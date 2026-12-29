@@ -2419,7 +2419,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             or len(self.request_ids) != self.num_seqs
         ):
             return False
-        host_off = getattr(cache_manager, "indexer_k_cache_block_offsets", None)
+        host_off = getattr(cache_manager, "host_kv_cache_block_offsets", None)
         index_mapper = getattr(cache_manager, "index_mapper", None)
         num_blocks_total = getattr(cache_manager, "blocks_in_primary_pool", None)
         page_scale = getattr(cache_manager, "indexer_k_cache_page_scale", None)
@@ -2460,9 +2460,23 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         max_cols = int(src_np.shape[3])
         if max_cols <= 0 or max_cols > int(dev_bt.shape[1]) or max_blocks_used > max_cols:
             return False
-        copy_idx = index_mapper.get_copy_index(list(self.request_ids), self.num_contexts, 1)
-        if copy_idx is None or len(copy_idx) != self.num_seqs:
-            return False
+        max_beam_width = int(getattr(cache_manager, "max_beam_width", 1))
+        if hasattr(index_mapper, "get_index"):
+            try:
+                copy_idx = [
+                    int(index_mapper.get_index(rid)) * max_beam_width for rid in self.request_ids
+                ]
+            except (KeyError, RuntimeError):
+                return False
+        else:
+            raw_copy_idx = index_mapper.get_copy_index(list(self.request_ids), self.num_contexts, 1)
+            if raw_copy_idx is None or len(raw_copy_idx) != self.num_seqs:
+                return False
+            copy_idx = (
+                raw_copy_idx.tolist()
+                if isinstance(raw_copy_idx, torch.Tensor)
+                else [int(r) for r in raw_copy_idx]
+            )
         src_max_row = int(src_np.shape[1])
         for row_i in copy_idx:
             if row_i < 0 or row_i >= src_max_row:
@@ -2559,13 +2573,20 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         sh_bt_row_stride_bytes = int(sh_bt_np.strides[0])
         can_memcmp = memcmp_fn is not None and src_np.strides[3] == 4 and sh_bt_np.strides[1] == 4
 
+        kv_cache_map = getattr(cache_manager, "kv_cache_map", None)
+        req_ids = self.request_ids
         for s in range(num_seqs):
             row_i = copy_idx[s]
             n_bt = min(int(nb_list[s]), max_cols)
             src_row = src_np[0, row_i, 0]
-            n_ix = min(n_bt + extra_blocks, max_cols)
-            while n_ix < max_cols and int(src_row[n_ix]) != 0:
-                n_ix += 1
+            kv_entry = kv_cache_map.get(req_ids[s]) if isinstance(kv_cache_map, dict) else None
+            if kv_entry is not None:
+                alloc_blocks = int(kv_entry.num_blocks)
+                n_ix = min(alloc_blocks if alloc_blocks > n_bt else n_bt, max_cols)
+            else:
+                n_ix = min(n_bt + extra_blocks, max_cols)
+                while n_ix < max_cols and int(src_row[n_ix]) > 0:
+                    n_ix += 1
             prev = rows_state[s]
             if prev is not None:
                 p_row_i, p_bt, p_ix = prev
@@ -2591,21 +2612,29 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                             )
                         )
                     if prefix_same:
-                        # Check for out-of-pool block IDs in the newly appended tail.
-                        tail_hi = n_ix if n_ix > n_bt else n_bt
-                        tail_lo = p_bt if p_bt < p_ix else p_ix
+                        # Check for negative or out-of-pool block IDs in the newly appended tail.
                         has_oob = False
-                        for col in range(tail_lo, tail_hi):
-                            if int(src_row[col]) >= num_blocks_i:
+                        for col in range(p_bt, n_bt):
+                            val = int(src_row[col])
+                            if val < 0 or val >= num_blocks_i:
                                 has_oob = True
                                 break
+                        if not has_oob and n_ix > n_bt:
+                            ix_lo = p_ix if p_ix > n_bt else n_bt
+                            for col in range(ix_lo, n_ix):
+                                val = int(src_row[col])
+                                if val < 0 or val >= num_blocks_i:
+                                    has_oob = True
+                                    break
                         if has_oob:
                             return False
                         actions.append((0, row_i, n_bt, n_ix, p_bt, p_ix))
                         continue
-            # Full-row miss: check entire active prefix for out-of-pool block IDs.
+            # Full-row miss: check entire active prefix for negative or out-of-pool block IDs.
             row_len = n_ix if n_ix > n_bt else n_bt
-            if row_len > 0 and int(src_row[:row_len].max()) >= num_blocks_i:
+            if row_len > 0 and (
+                int(src_row[:row_len].min()) < 0 or int(src_row[:row_len].max()) >= num_blocks_i
+            ):
                 return False
             actions.append((1, row_i, n_bt, n_ix, prev[1] if prev else 0, prev[2] if prev else 0))
             n_full_miss += 1

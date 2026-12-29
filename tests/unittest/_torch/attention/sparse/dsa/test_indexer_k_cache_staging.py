@@ -69,8 +69,11 @@ class _DummyIndexMapper:
     def __init__(self, req_to_row: dict[int, int]):
         self.req_to_row = req_to_row
 
+    def get_index(self, request_id: int) -> int:
+        return self.req_to_row[request_id]
+
     def get_copy_index(self, request_ids, num_contexts, beam_width):
-        return [self.req_to_row[rid] for rid in request_ids]
+        return torch.tensor([self.req_to_row[rid] for rid in request_ids], dtype=torch.int32)
 
 
 class _DummyCacheManager:
@@ -82,34 +85,43 @@ class _DummyCacheManager:
         tokens_per_block: int = 64,
         blocks_in_primary_pool: int = 1000,
         page_scale: int = 2,
+        max_beam_width: int = 1,
+        bad_page_index: int = -1,
+        use_kv_cache_map: bool = True,
     ):
         self.tokens_per_block = tokens_per_block
         self.max_blocks_per_seq = max_cols
         self.blocks_in_primary_pool = blocks_in_primary_pool
         self.indexer_k_cache_page_scale = page_scale
-        self.indexer_k_cache_block_offsets = torch.zeros(
-            (1, max_requests, 1, max_cols), dtype=torch.int32
+        self.max_beam_width = max_beam_width
+        self._bad_page_index = bad_page_index
+        self.host_kv_cache_block_offsets = torch.zeros(
+            (1, max_requests * max_beam_width, 2, max_cols), dtype=torch.int32
         )
         self.req_to_row: dict[int, int] = {}
         self.index_mapper = _DummyIndexMapper(self.req_to_row)
+        self.kv_cache_map: dict[int, SimpleNamespace] | None = {} if use_kv_cache_map else None
         self.pool_override: dict[int, int] = {}
         self.get_pool_calls = 0
 
     def set_request_blocks(self, req_id: int, row_idx: int, blocks: list[int]) -> None:
         self.req_to_row[req_id] = row_idx
-        self.indexer_k_cache_block_offsets[0, row_idx, 0].zero_()
+        slot = row_idx * self.max_beam_width
+        self.host_kv_cache_block_offsets[0, slot, 0].fill_(self._bad_page_index)
         if blocks:
-            self.indexer_k_cache_block_offsets[0, row_idx, 0, : len(blocks)] = torch.tensor(
+            self.host_kv_cache_block_offsets[0, slot, 0, : len(blocks)] = torch.tensor(
                 blocks, dtype=torch.int32
             )
+        if self.kv_cache_map is not None:
+            self.kv_cache_map[req_id] = SimpleNamespace(num_blocks=len(blocks))
 
     def get_pool_block_indices(self, num_seqs, *, request_ids, num_contexts, beam_width):
         self.get_pool_calls += 1
-        rows = self.index_mapper.get_copy_index(list(request_ids), num_contexts, beam_width)
-        out = self.indexer_k_cache_block_offsets[0, rows, 0, :].clone()
+        rows = [self.req_to_row[rid] * self.max_beam_width for rid in request_ids]
+        out = self.host_kv_cache_block_offsets[0, rows, 0, :].clone()
         for raw_id, phys_id in self.pool_override.items():
             out[out == raw_id] = phys_id
-        return out
+        return out.clamp(min=0, max=self.blocks_in_primary_pool - 1).to(torch.int32)
 
 
 class _DummyPool:
@@ -189,13 +201,14 @@ def _reference_tables(
     tpb = cache_manager.tokens_per_block
     scale = cache_manager.indexer_k_cache_page_scale
     for s, (rid, c_tok, n_tok) in enumerate(zip(request_ids, cached_tokens, new_tokens)):
-        row_i = cache_manager.req_to_row[rid]
-        raw = cache_manager.indexer_k_cache_block_offsets[0, row_i, 0].clone()
+        slot = cache_manager.req_to_row[rid] * cache_manager.max_beam_width
+        raw = cache_manager.host_kv_cache_block_offsets[0, slot, 0].clone()
         for raw_id, phys_id in cache_manager.pool_override.items():
             raw[raw == raw_id] = phys_id
+        clamped = raw.clamp(min=0, max=cache_manager.blocks_in_primary_pool - 1)
         n_blocks = (c_tok + n_tok + tpb - 1) // tpb
-        bt[s, :n_blocks] = raw[:n_blocks]
-        ix[s, :] = raw.clamp(min=0) * scale
+        bt[s, :n_blocks] = clamped[:n_blocks]
+        ix[s, :] = clamped * scale
     return bt, ix
 
 
@@ -634,3 +647,72 @@ def test_subclass_opt_out_use_incremental_ix_bt_shadow():
     exp_bt, exp_ix = _reference_tables(cm, [1], [64], [1], 4)
     assert torch.equal(md.block_table[:1, :2], exp_bt[:1, :2])
     assert torch.equal(md.indexer_k_cache_block_offsets[:1], exp_ix[:1])
+
+
+def test_incremental_handles_tensor_copy_idx_bad_page_tail_and_beam_stride():
+    # Cover V2 negative BAD_PAGE_INDEX (-1) tails without kv_cache_map,
+    # torch.Tensor get_copy_index fallback, and max_beam_width > 1 row stride.
+    class _TensorOnlyMapper:
+        def __init__(self, req_to_row: dict[int, int]):
+            self.req_to_row = req_to_row
+
+        def get_copy_index(self, request_ids, num_contexts, beam_width):
+            return torch.tensor([self.req_to_row[rid] for rid in request_ids], dtype=torch.int32)
+
+    cm = _DummyCacheManager(
+        max_requests=8,
+        max_cols=16,
+        tokens_per_block=64,
+        blocks_in_primary_pool=500,
+        page_scale=2,
+        bad_page_index=-1,
+        use_kv_cache_map=False,
+    )
+    cm.index_mapper = _TensorOnlyMapper(cm.req_to_row)
+    cm.set_request_blocks(10, 0, [0, 5, 9])
+    cm.set_request_blocks(11, 2, [12, 13])
+    md = _make_metadata(cm, _DummyPool(), max_num_sequences=4, max_cols=16)
+
+    # First call populates shadow; second call verifies ctypes memcmp accepts
+    # converted tensor row indices and stops at -1 tail entries (n_ix == 3, 2).
+    _set_batch(md, [10, 11], [128, 64], [1, 1])
+    md.prepare_for_indexer_k_cache()
+    assert cm.get_pool_calls == 0
+    shadow = next(iter(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS.values()))
+    assert shadow["rows_state"][0] == (0, 3, 3)
+    assert shadow["rows_state"][1] == (2, 2, 2)
+
+    _set_batch(md, [10, 11], [129, 65], [1, 1])
+    md.prepare_for_indexer_k_cache()
+    assert cm.get_pool_calls == 0
+    exp_bt, exp_ix = _reference_tables(cm, [10, 11], [129, 65], [1, 1], 4)
+    assert torch.equal(md.block_table, exp_bt)
+    assert torch.equal(md.indexer_k_cache_block_offsets, exp_ix)
+
+    # Active negative entry in [:n_bt] falls back to get_pool_block_indices().
+    cm.set_request_blocks(11, 2, [12, -1])
+    md.prepare_for_indexer_k_cache()
+    assert cm.get_pool_calls == 1
+    exp_bt, exp_ix = _reference_tables(cm, [10, 11], [129, 65], [1, 1], 4)
+    assert torch.equal(md.block_table[:2, :3], exp_bt[:2, :3])
+    assert torch.equal(md.indexer_k_cache_block_offsets[:2], exp_ix[:2])
+
+    # max_beam_width > 1 with get_index maps request slot -> slot * max_beam_width.
+    cm_beam = _DummyCacheManager(
+        max_requests=8,
+        max_cols=8,
+        tokens_per_block=64,
+        blocks_in_primary_pool=500,
+        page_scale=3,
+        max_beam_width=2,
+        bad_page_index=-1,
+        use_kv_cache_map=True,
+    )
+    cm_beam.set_request_blocks(50, 3, [0, 7])
+    md_beam = _make_metadata(cm_beam, _DummyPool(), max_num_sequences=4, max_cols=8)
+    _set_batch(md_beam, [50], [64], [1])
+    md_beam.prepare_for_indexer_k_cache()
+    assert cm_beam.get_pool_calls == 0
+    exp_bt, exp_ix = _reference_tables(cm_beam, [50], [64], [1], 4)
+    assert torch.equal(md_beam.block_table, exp_bt)
+    assert torch.equal(md_beam.indexer_k_cache_block_offsets, exp_ix)
