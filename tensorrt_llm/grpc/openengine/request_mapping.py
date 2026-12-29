@@ -587,13 +587,13 @@ def _image_loader_factory(
 def _video_loader_factory(
     llm: Any, budget: _DecodedMediaBudget, prepared: _PreparedInput
 ) -> _MediaLoader:
-    video_io = _media_io_for_model(
-        llm,
-        "video",
-        VideoMediaIO,
-        {**(prepared.video_kwargs or {}), "decoded_memory_reserver": budget.reserve},
-        prepared.video_defaults,
+    # The NumPy loader counts twice the retained RGB bytes at peak.
+    options = dict(prepared.video_kwargs or {})
+    options["max_decoded_frame_bytes"] = min(
+        budget._peak_limit, options.get("max_decoded_frame_bytes", budget._peak_limit)
     )
+    options["decoded_memory_reserver"] = budget.reserve
+    video_io = _media_io_for_model(llm, "video", VideoMediaIO, options, prepared.video_defaults)
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
         return await _load_media_item(item, video_io, index, "video")
@@ -705,7 +705,11 @@ def _prepare_input_from_request(
         if "media_io_kwargs" in request.extra.fields:
             video_kwargs = _video_options(request.extra["media_io_kwargs"])
         # A prepared decode can reuse media without invoking a loader.
-        if video_kwargs and request.kv.HasField("session"):
+        if (
+            video_kwargs
+            and request.kv.HasField("session")
+            and any(item.modality == generation_pb2.MODALITY_VIDEO for item in request.media)
+        ):
             raise ValueError("media_io_kwargs.video cannot be applied to a KV session")
     inputs = _base_input_from_request(request, llm)
     if not request.media:

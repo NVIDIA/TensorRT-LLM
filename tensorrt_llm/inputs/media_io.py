@@ -1351,14 +1351,34 @@ def _cv2_seek_and_grab(
         return False
 
 
+# Bound the index list and Counter even for tiny frames or missing dimensions.
+_MAX_VIDEO_FRAME_INDICES = 32 * 1024
+
+
+def _check_video_frame_bytes(peak_bytes: int, limit: int | None) -> None:
+    if limit is not None and peak_bytes > limit:
+        raise ValueError(
+            f"Decoded video frame buffers require {peak_bytes} bytes, "
+            f"exceeding the limit of {limit} bytes."
+        )
+
+
 def _select_video_frame_indices(
     frame_count: int,
     source_fps: float,
     num_frames: int,
     fps: float,
     select_video_frames: Optional[VideoFrameSelector],
+    *,
+    peak_bytes_per_frame: int = 0,
+    max_decoded_frame_bytes: int | None = None,
 ) -> list[int]:
     frame_budget = video_frame_budget(frame_count, source_fps, num_frames, fps)
+    if frame_budget > _MAX_VIDEO_FRAME_INDICES:
+        raise ValueError(
+            f"Video frame budget {frame_budget} exceeds the index limit of {_MAX_VIDEO_FRAME_INDICES}"
+        )
+    _check_video_frame_bytes(frame_budget * peak_bytes_per_frame, max_decoded_frame_bytes)
     if select_video_frames is None:
         return uniform_video_frame_indices(frame_count, frame_budget)
 
@@ -1410,9 +1430,9 @@ def _load_video_by_cv2(
                 without an extra frame-by-frame copy.
       `"pil"` - list[PIL.Image], one per sampled frame.
 
-    When `max_decoded_frame_bytes` or `decoded_memory_reserver` is set, the
-    counted peak frame buffers are sized from the first decoded frame and
-    checked before the frame stack is allocated. This covers buffers allocated
+    The loader checks the frame budget against the index and frame buffer
+    limits before selection. It checks the decoded dimensions again before
+    it allocates the frame stack. This covers buffers allocated
     here, not codec state, compressed input, Python overhead, or the process's
     complete memory peak. The reserver receives peak and retained byte estimates
     and may wait for sibling conversions to release their temporary buffers.
@@ -1463,8 +1483,27 @@ def _load_video_by_cv2(
         duration = frame_count / original_fps
         if not 0 < duration <= np.iinfo(np.int32).max:
             raise ValueError(f"Video duration exceeds the signed 32-bit seconds range: {duration}")
+        if format == "pt":
+            # The uint8 stack and one float32 tensor. A device transfer adds another tensor.
+            copies = 1 if torch.device(device).type == "cpu" else 2
+            peak_item_size = np.dtype(np.uint8).itemsize + copies * np.dtype(np.float32).itemsize
+        else:
+            # The RGB stack plus PIL copies or a compact truncated ndarray.
+            peak_item_size = 2 * np.dtype(np.uint8).itemsize
+        peak_bytes_per_frame = 0
+        if max_decoded_frame_bytes is not None:
+            # Some codecs report zero until the first decode. Check the actual size again below.
+            width = max(1, int(vidcap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+            height = max(1, int(vidcap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+            peak_bytes_per_frame = width * height * 3 * peak_item_size
         indices = _select_video_frame_indices(
-            frame_count, original_fps, num_frames, fps, select_video_frames
+            frame_count,
+            original_fps,
+            num_frames,
+            fps,
+            select_video_frames,
+            peak_bytes_per_frame=peak_bytes_per_frame,
+            max_decoded_frame_bytes=max_decoded_frame_bytes,
         )
         num_frames_to_sample = len(indices)
 
@@ -1561,30 +1600,8 @@ def _load_video_by_cv2(
                         H, W = fh, fw
                         frame_values = num_frames_to_sample * H * W * 3
                         retained_frame_bytes = frame_values * (4 if format == "pt" else 1)
-                        if format == "pt":
-                            # uint8 RGB stack + one float32 CHW tensor. A
-                            # non-CPU destination briefly adds another tensor.
-                            peak_item_size = (
-                                np.dtype(np.uint8).itemsize + np.dtype(np.float32).itemsize
-                            )
-                            peak_item_size += (
-                                np.dtype(np.float32).itemsize
-                                if torch.device(device).type != "cpu"
-                                else 0
-                            )
-                        else:
-                            # RGB stack plus PIL copies or a compact truncated ndarray.
-                            peak_item_size = 2 * np.dtype(np.uint8).itemsize
                         peak_decoded_frame_bytes = frame_values * peak_item_size
-                        if (
-                            max_decoded_frame_bytes is not None
-                            and peak_decoded_frame_bytes > max_decoded_frame_bytes
-                        ):
-                            raise ValueError(
-                                "Decoded video frame buffers require "
-                                f"{peak_decoded_frame_bytes} bytes, "
-                                f"exceeding the limit of {max_decoded_frame_bytes} bytes."
-                            )
+                        _check_video_frame_bytes(peak_decoded_frame_bytes, max_decoded_frame_bytes)
                         if decoded_memory_reserver is not None:
                             decoded_memory_reservation = decoded_memory_reserver(
                                 peak_decoded_frame_bytes, retained_frame_bytes
@@ -2488,6 +2505,12 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         runtime_kwargs: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         merged = super().merge_kwargs(default_kwargs, runtime_kwargs)
+        limit = (default_kwargs or {}).get("max_decoded_frame_bytes")
+        if limit is not None:
+            requested = merged.get("max_decoded_frame_bytes")
+            merged["max_decoded_frame_bytes"] = (
+                limit if requested is None else min(limit, requested)
+            )
         # `fps` and `num_frames` together determine the time window of the
         # sampled clip. If a request overrides one without the other, keeping
         # the server's value for the unmentioned key produces a clip that

@@ -538,6 +538,26 @@ def test_invalid_container_clock_is_rejected_before_decode(
     forged.grab.assert_not_called()
 
 
+def test_video_index_limit_precedes_sampling_without_a_byte_limit() -> None:
+    selector = Mock(return_value=[0])
+    with pytest.raises(ValueError, match="index limit"):
+        media_io._select_video_frame_indices(2**31 - 1, 30, -1, 30, selector)
+    selector.assert_not_called()
+
+
+def test_video_limit_precedes_frame_selection(sample_video_path: str) -> None:
+    selector = Mock(return_value=[0])
+    with pytest.raises(ValueError, match="Decoded video frame buffers"):
+        _load_video_by_cv2(
+            sample_video_path,
+            num_frames=0,
+            fps=0,
+            max_decoded_frame_bytes=1,
+            select_video_frames=selector,
+        )
+    selector.assert_not_called()
+
+
 def test_descending_frame_selection_is_rejected_before_decode(sample_video_path: str) -> None:
     capture = Mock(wraps=cv2.VideoCapture(sample_video_path))
     with (

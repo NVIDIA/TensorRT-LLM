@@ -1375,6 +1375,33 @@ async def test_video_request_overrides_model_sampling(
 
 
 @pytest.mark.asyncio
+async def test_video_budget_precedes_index_allocation(image_video_llm, monkeypatch) -> None:
+    cv2 = pytest.importorskip("cv2")
+    properties = {
+        cv2.CAP_PROP_FRAME_COUNT: 1000,
+        cv2.CAP_PROP_FPS: 30,
+        cv2.CAP_PROP_FRAME_WIDTH: 640,
+        cv2.CAP_PROP_FRAME_HEIGHT: 360,
+    }
+    capture = SimpleNamespace(isOpened=lambda: True, get=properties.get, release=lambda: None)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *_: capture)
+    monkeypatch.setattr(media_io, "_select_cv2_stream_buffered_backend", lambda: cv2.CAP_FFMPEG)
+    monkeypatch.setattr(media_io, "uniform_video_frame_indices", lambda *_: pytest.fail("indices"))
+    llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
+    server = OpenEngineInferenceServicer(llm, "test")
+    request = generation_pb2.GenerateRequest(request_id="video", model="test", prompt="<video_1>")
+    request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+    request.extra.update({"media_io_kwargs": {"video": {"num_frames": 0, "fps": 0}}})
+    context = FakeServicerContext()
+    with pytest.raises(AbortError):
+        async for _ in server.Generate(request, context):
+            pass
+    assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
+    assert "limit" in context.abort_details
+    assert llm.generate_kwargs is None
+
+
+@pytest.mark.asyncio
 async def test_video_server_defaults_are_request_local(image_video_llm, monkeypatch):
     async def load(loader, data):
         return loader._num_frames, loader._fps, loader._enable_fast_seek
@@ -1433,6 +1460,20 @@ async def test_unusable_media_options_are_invalid_before_loading(image_llm, opti
     assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
     assert "media_io_kwargs" in context.abort_details
     assert llm.generate_kwargs is None
+
+
+@pytest.mark.asyncio
+async def test_video_options_do_not_change_text_decode(image_video_llm) -> None:
+    llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
+    server = OpenEngineInferenceServicer(llm, "test")
+    request = generation_pb2.GenerateRequest(request_id="text", model="test", prompt="hello")
+    request.kv.session.session_id = "42"
+    request.kv.session.attributes_struct.update({"opaque_state": "a3Y="})
+    request.extra.update({"media_io_kwargs": {"video": {"fps": 2}}})
+    async for _ in server.Generate(request, FakeServicerContext()):
+        pass
+    assert llm.generate_kwargs["inputs"] == "hello"
+    assert llm.generate_kwargs["disaggregated_params"].ctx_request_id == 42
 
 
 def test_video_session_keeps_server_defaults_for_fallback(image_video_llm) -> None:
@@ -1649,7 +1690,11 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
     video_modality, video_defaults, video_runtime = created_with[0]
     assert video_modality == "video"
     assert video_defaults == {"num_frames": 4}
-    assert set(video_runtime) == {"decoded_memory_reserver"}
+    assert set(video_runtime) == {"decoded_memory_reserver", "max_decoded_frame_bytes"}
+    assert (
+        video_runtime["max_decoded_frame_bytes"]
+        == 2 * request_mapping._MAX_TOTAL_DECODED_MEDIA_BYTES
+    )
     assert callable(video_runtime["decoded_memory_reserver"])
     assert created_with[1] == ("image", None, None)
     audio_modality, audio_defaults, audio_runtime = created_with[2]
