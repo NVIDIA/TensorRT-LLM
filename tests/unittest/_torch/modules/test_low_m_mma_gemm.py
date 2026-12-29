@@ -462,3 +462,99 @@ def test_dispatcher_declines_inside_torch_compile():
     out = torch.compile(projection, backend="eager", fullgraph=True)(x)
     torch.testing.assert_close(out, x @ w.t())
     assert not dispatcher._prepared
+
+
+@pytest.mark.parametrize("rows", [2, 6])
+@torch.inference_mode()
+def test_sm103_router_oa_exact(rows, monkeypatch):
+    """Compare the two decode projections to their existing kernels, including graph replay."""
+    from tensorrt_llm._torch.modules.low_m_gemm import (
+        bf16_lowm_linear,
+        fp8_grouped_lowm,
+        sm103_dense_available,
+    )
+
+    if not sm103_dense_available(torch.device("cuda", torch.cuda.current_device())):
+        pytest.skip("requires an SM103 build and device")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+
+    gen = torch.Generator(device="cuda").manual_seed(704 + rows)
+
+    def rand(*shape):
+        return torch.randn(shape, device="cuda", generator=gen)
+
+    x = rand(rows, 5120).bfloat16()
+    router = rand(384, 5120).bfloat16()
+    att = rand(rows, 4096).bfloat16()
+    wo_a = rand(1024, 4096).to(torch.float8_e4m3fn)
+    blocks = torch.exp2(torch.randint(-6, 1, (8, 32), device="cuda", generator=gen).float())
+    rope = (torch.arange(rows, dtype=torch.int32, device="cuda"), rand(rows, 2, 32), 512)
+
+    def run(native):
+        if native:
+            logits = torch.ops.trtllm.low_m_router_sm103(x, router)
+        else:
+            logits = bf16_lowm_linear(x, router)
+        latent = fp8_grouped_lowm(
+            att, wo_a, blocks, 1024, inverse_rope=rope, n_tiles=2 if native and rows == 6 else 1
+        )
+        return logits, latent
+
+    for a, b in zip(run(True), run(False)):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = run(True)
+    for _ in range(3):
+        x.normal_(generator=gen)
+        att.normal_(generator=gen)
+        graph.replay()
+        for a, b in zip(output, run(False)):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+def test_sm103_low_m_dispatch(monkeypatch):
+    from tensorrt_llm._torch.autotuner import OptimizationProfile
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import Sm103RouterGemmRunner
+    from tensorrt_llm._torch.modules.low_m_gemm import (
+        sm103_dense_available,
+        sm103_o_a_two_tiles,
+        sm103_router_supported,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not sm103_dense_available(device):
+        pytest.skip("requires an SM103 build and device")
+
+    x = _act(6, 5120, 27)
+    weight = _bf16_weight(384, 5120, 31)
+    wo_a = torch.empty((1, 1024, 4096), device=device, dtype=torch.float8_e4m3fn)
+    runner = Sm103RouterGemmRunner()
+    bucket = runner.tuning_config.dynamic_tensor_specs[0].map_to_tuning_buckets
+    assert [bucket(m) for m in range(5, 9)] == [5, 6, 8, 8]
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    for rows in range(1, 7):
+        assert (1 in runner.get_valid_tactics([x[:rows], weight], OptimizationProfile())) == (
+            rows in (2, 6)
+        )
+        assert sm103_o_a_two_tiles(rows, wo_a) == (rows == 6)
+    assert not sm103_o_a_two_tiles(6, wo_a.expand(2, -1, -1))
+    assert not sm103_router_supported(x[:, :-1], weight)
+    misaligned = x.new_empty((6 * 5120 + 8,))[8:].view_as(x)
+    assert not sm103_router_supported(misaligned, weight)
+    with pytest.raises(RuntimeError, match="32-byte aligned"):
+        torch.ops.trtllm.low_m_router_sm103(misaligned, weight)
+    torch.testing.assert_close(
+        runner([x, weight], tactic=1),
+        (x.double() @ weight.double().t()).float(),
+        atol=1e-2,
+        rtol=1e-3,
+    )
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+    assert not sm103_o_a_two_tiles(6, wo_a)
+    assert 1 not in runner.get_valid_tactics([x, weight], OptimizationProfile())
+    # A cached native winner must fall back when PDL is disabled.
+    monkeypatch.setattr(
+        torch.ops.trtllm, "low_m_router_sm103", lambda *_: pytest.fail("unexpected native launch")
+    )
+    assert torch.equal(runner([x, weight], tactic=1), runner([x, weight], tactic=0))

@@ -194,12 +194,17 @@ class Csa2OProjection(OpWrapper):
             and _lowm_fits(m, g * r, d, wo_a)
             and _lowm_fits(m, wo_b.shape[0], g * r, wo_b)
         ):
-            from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm, mxfp8_lowm_linear
+            from tensorrt_llm._torch.modules.low_m_gemm import (
+                fp8_grouped_lowm,
+                mxfp8_lowm_linear,
+                sm103_o_a_two_tiles,
+            )
 
             latent = fp8_grouped_lowm(
                 att if att.is_contiguous() else att.contiguous(), wo_a.view(g * r, d),
                 wo_a_scale.view(g * r // _BLOCK, d // _BLOCK), r,
                 inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
+                n_tiles=2 if sm103_o_a_two_tiles(m, wo_a) else 1,
             )  # fmt: skip
             y = mxfp8_lowm_linear(latent, wo_b, wo_b_scale)
             return y if out is None else out.copy_(y)

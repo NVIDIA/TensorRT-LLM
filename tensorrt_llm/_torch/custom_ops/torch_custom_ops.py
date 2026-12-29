@@ -2665,6 +2665,44 @@ class RouterGemmRunner(TunableRunner):
         return bf16_lowm_linear(input, weight, torch.float32)
 
 
+def _sm103_router_bucket(m: int) -> int:
+    # Isolate M=6 without rounding a five-row call up to a native-only shape.
+    return m if m in (5, 6) else next_positive_power_of_2(m)
+
+
+class Sm103RouterGemmRunner(RouterGemmRunner):
+    """Profile the native tactic at exactly two and six rows, retaining both alternatives."""
+
+    tuning_config = replace(RouterGemmRunner.tuning_config,
+                            dynamic_tensor_specs=(DynamicTensorSpec(
+                                0, 0, (1, 2, 4, 5, 6, 8, 16, 32, 64),
+                                _sm103_router_bucket), ))
+
+    @staticmethod
+    def _native_applies(inputs: List[torch.Tensor]) -> bool:
+        from ..modules.low_m_gemm import sm103_router_supported
+        x, weight = inputs
+        return (weight.shape == (384, 5120) and weight.dtype == torch.bfloat16
+                and sm103_router_supported(x, weight))
+
+    def get_valid_tactics(self, inputs: List[torch.Tensor],
+                          profile: OptimizationProfile, **kwargs) -> List[int]:
+        tactics = super().get_valid_tactics(inputs, profile, **kwargs)
+        if self._native_applies(inputs):
+            tactics.append(1)
+        return tactics
+
+    def forward(self,
+                inputs: List[torch.Tensor],
+                tactic: int = -1) -> torch.Tensor:
+        if tactic == 1:
+            # Cached tactics can outlive the alignment or PDL setting used to tune them.
+            if self._native_applies(inputs):
+                return torch.ops.trtllm.low_m_router_sm103(*inputs)
+            tactic = 0 if self.small_m_applies(inputs) else -1
+        return super().forward(inputs, tactic)
+
+
 _ROUTER_GEMM_AUTOTUNED_OP = "trtllm::router_gemm_autotuned::gemm"
 
 
@@ -2683,9 +2721,12 @@ def small_m_applies_on_tuning_group(
 
 
 def router_gemm_autotuned(input: torch.Tensor,
-                          weight: torch.Tensor) -> torch.Tensor:
+                          weight: torch.Tensor,
+                          *,
+                          use_sm103_low_m: bool = False) -> torch.Tensor:
     """FP32 ``input @ weight.T`` for an MoE router on this bucket's faster kernel."""
-    if is_torch_compiling():
+    if is_torch_compiling() or (use_sm103_low_m
+                                and torch.compiler.is_compiling()):
         return torch.ops.trtllm.dsv3_router_gemm_op(input,
                                                     weight.t(),
                                                     bias=None,
@@ -2697,12 +2738,19 @@ def router_gemm_autotuned(input: torch.Tensor,
                                                     weight.t(),
                                                     bias=None,
                                                     out_dtype=torch.float32)
+    op = _ROUTER_GEMM_AUTOTUNED_OP
     runner = RouterGemmRunner()
+    if use_sm103_low_m and weight.shape == (384, 5120):
+        from ..modules.low_m_gemm import sm103_dense_available
+        if sm103_dense_available(input.device):
+            runner = Sm103RouterGemmRunner()
+            op += "::sm103"
     inputs = [input, weight]
     if not small_m_applies_on_tuning_group(runner, inputs):
         return runner(inputs)
-    _, tactic = tuner.choose_one(_ROUTER_GEMM_AUTOTUNED_OP, [runner],
-                                 runner.tuning_config, inputs)
+    _, tactic = tuner.choose_one(op, [runner], runner.tuning_config, inputs)
+    if tactic == 1 and isinstance(runner, Sm103RouterGemmRunner):
+        return runner(inputs, tactic=1)
     return runner(inputs, tactic=tactic if tactic in (-1, 0) else -1)
 
 
