@@ -3687,7 +3687,14 @@ class OpenAIServer:
                 postproc_args.stream_response_id = stream_response_id
                 postproc_args.stream_created = stream_created
                 if request.echo:
-                    postproc_args.prompt = prompt
+                    params = request.disaggregated_params
+                    if (params is not None
+                            and params.request_type == "generation_only"
+                            and params.echo_prompt is not None
+                            and not isinstance(prompt, str)):
+                        postproc_args.prompt = params.echo_prompt
+                    else:
+                        postproc_args.prompt = prompt
                 postproc_params = PostprocParams(
                     post_processor=completion_stream_post_processor
                     if request.stream else completion_response_post_processor,

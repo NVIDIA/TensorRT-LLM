@@ -2843,6 +2843,7 @@ class TestRequestTimeout:
                 id="cmpl-ctx",
                 object="text_completion",
                 model="m",
+                prompt_token_ids=[1, 2, 3, 4],
                 choices=[
                     CompletionResponseChoice(
                         index=0,
@@ -2903,7 +2904,7 @@ class TestRequestTimeout:
                 active_gen[req_id] = True
                 return (
                     f"{gen_worker.host}:{gen_worker.port}",
-                    {"match_length": 0, "num_tokens": 16},
+                    {"match_length": 0, "num_tokens": 4},
                     req_id,
                 )
 
@@ -2937,7 +2938,10 @@ class TestRequestTimeout:
             worker = CoordinatorClient(coord_url, config, request_timeout_s=5.0)
             assert isinstance(worker.gen_router, CoordinatorDelegatingRouter)
             assert isinstance(worker.gen_router._local, KvCacheAwareRouter)
-            worker.gen_router._local.routing_key = lambda req: {"tokens": [1, 2, 3, 4]}
+            worker.gen_router._local.routing_key_with_ids = lambda req: (
+                {"tokens": [1, 2, 3, 4]},
+                [[1, 2, 3, 4]],
+            )
             worker.start = AsyncMock()
             service = OpenAIDisaggregatedService(config, worker, _make_client, req_timeout_secs=5)
             await service.setup()
@@ -2978,8 +2982,9 @@ class TestRequestTimeout:
                         await asyncio.gather(wait_ctx, return_exceptions=True)
 
                 # Hold CTX prefill past the GEN lease expiry; GEN reservation must stay alive.
+                (reservation_id,) = active_gen
                 await asyncio.sleep(lease_s * 1.6)
-                assert len(active_gen) == 1
+                assert list(active_gen) == [reservation_id]
                 assert len(coordinator._reservation_tasks) == 1
                 assert finish_calls == []
 
@@ -2988,8 +2993,7 @@ class TestRequestTimeout:
                 await asyncio.wait_for(worker.gen_router._finish_queue.join(), timeout=5.0)
 
                 assert received == b"data: after-ctx\n\n"
-                assert len(finish_calls) == 1
-                assert finish_calls[0][1] is True
+                assert finish_calls == [(reservation_id, True)]
                 assert active_gen == {}
                 assert coordinator._reservation_tasks == {}
             finally:

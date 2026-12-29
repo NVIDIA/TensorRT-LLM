@@ -23,6 +23,7 @@ import xgrammar
 from pydantic import (BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt,
                       PrivateAttr, field_validator, model_serializer,
                       model_validator)
+from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypeAlias
 
 from tensorrt_llm.kv_hints import KvHintsEnvelope
@@ -206,6 +207,15 @@ class DisaggregatedParams(OpenAIBaseModel):
     resolved_thinking: Optional[bool] = None
     # Orchestrator -> generation worker: seconds since arrival at the orchestrator.
     orig_elapsed_s: Optional[float] = None
+    # The generation worker echoes this text and uses the context worker's IDs for inference.
+    echo_prompt: SkipJsonSchema[Optional[str]] = Field(default=None, repr=False)
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_echo_prompt(self, handler: Any):
+        data = handler(self)
+        if self.echo_prompt is None:
+            data.pop("echo_prompt", None)
+        return data
 
     @field_validator("request_type")
     @classmethod

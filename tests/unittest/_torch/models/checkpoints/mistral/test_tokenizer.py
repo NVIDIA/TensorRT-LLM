@@ -113,7 +113,7 @@ def test_cached_tekken_backend_after_worker_restore(tokenizer, tmp_path, monkeyp
     for cleanup in (None, False):
         ids = []
         text, states = "", None
-        for chunk in ("hello", " ", ".", " '", "r", "e", " ."):
+        for chunk in ("hello", " ", ".", " '", "r", "e", " .", *"  ' re", *" ' ."):
             tokens = _text(restored, chunk)
             ids.extend(tokens)
             updated, states = restored.decode_incrementally(

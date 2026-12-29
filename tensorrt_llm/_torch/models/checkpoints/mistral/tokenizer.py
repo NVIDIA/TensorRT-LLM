@@ -729,11 +729,14 @@ class MistralTokenizer(TransformersTokenizer):
         if not flush and (
             text.endswith("�")
             or (hold_trailing_whitespace and text and text[-1].isspace())
-            or (cleanup and text.endswith((" ", " '", " 'r", " 'v", " n", " n'")))
+            or (cleanup and text.endswith(" "))
         ):
             return prev_text or "", {"pending_ids": pending}
         if cleanup:
             text = self.clean_up_tokenization(text)
+            # Cleanup can turn a spaced apostrophe into the start of a contraction.
+            if not flush and text.endswith((" '", " 'r", " 'v", " n", " n'")):
+                return prev_text or "", {"pending_ids": pending}
         return (prev_text or "") + text, {}
 
     def hf_decode_incrementally(

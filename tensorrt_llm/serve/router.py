@@ -1664,6 +1664,10 @@ def _matches_completion_ids(request: OpenAIRequest,
         return True
     if not isinstance(request, CompletionRequest):
         return False
+    # An external engine truncates ID prompts after the HTTP handoff.
+    limit = request.truncate_prompt_tokens
+    if limit is not None and any(len(ids) > limit for ids in expected):
+        return False
     prompt = request.prompt
     return prompt == expected or (len(expected) == 1 and prompt == expected[0])
 
@@ -3444,6 +3448,8 @@ class CoordinatorDelegatingRouter(Router):
         self._coordinator_url_raw = coordinator_url
         self._coordinator_url = coordinator_base_url(coordinator_url)
         self._local = local_router
+        if isinstance(local_router, BlockHashMixin):
+            local_router.disable_prompt_write_back()
         self._role = role  # "context" | "generation"
         self._completion_ids: dict[int, list[list[int]]] = {}
         self._request_timeout_s = request_timeout_s

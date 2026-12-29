@@ -233,6 +233,7 @@ def test_cached_tekken_text_chat():
     from tensorrt_llm.inputs.utils import rendered_hf_chat_template_source
     from tensorrt_llm.serve.render.chat import render_conversation
     from tensorrt_llm.serve.render.prompt_embeds import resource_continuation
+    from tensorrt_llm.serve.render.prompt_types import UnsupportedRenderError
     from tensorrt_llm.tokenizer import TransformersTokenizer
 
     tokenizer = load_tekken("bundled")
@@ -299,6 +300,11 @@ def test_cached_tekken_text_chat():
             asyncio.run(render([*_HI, assistant, developer, user]))
         with pytest.raises(ChatRejectedError):
             asyncio.run(render([*_HI, {"role": "tool", "content": "oops", "tool_call_id": "abc"}]))
+        with pytest.raises(UnsupportedRenderError, match="named function"):
+            asyncio.run(render(hi, forced_prefix="<call>"))
+        prefixed = asyncio.run(render([user], chat_template=block_template, forced_prefix="<call>"))
+        assert prefixed.text == "Note:[h][i]<call>"
+        assert prefixed.prefix_applied
         assert asyncio.run(render([user], chat_template=block_template)).text == "Note:[h][i]"
         assert (
             asyncio.run(render([developer, user], chat_template=block_template)).text

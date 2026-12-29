@@ -124,6 +124,99 @@ async def test_completion_with_prompt_embeds_is_client_error() -> None:
 
 
 @pytest.mark.asyncio
+async def test_truncated_engine_prompt_does_not_credit_the_http_prefix(monkeypatch):
+    service = _make_service("context_first")
+    service._config.conditional_disagg_config = ConditionalDisaggConfig(max_local_prefill_length=3)
+    router = KvCacheAwareRouter(
+        server_role=ServerRole.GENERATION, servers=["gen:8000"], tokens_per_block=2
+    )
+    service._gen_router = router
+    monkeypatch.setattr(router, "_poll_server_on_finish", mock.Mock())
+
+    # The last token is outside the KV block keys. Only the first block is resident.
+    first = CompletionRequest(model="m", prompt=[1, 2, 3])
+    await router.get_next_server(first)
+    await router.finish_request(first)
+    truncated = CompletionRequest(model="m", prompt=[1, 2, 3, 4, 5], truncate_prompt_tokens=2)
+    _, need_context = await service._check_conditional_disagg(truncated, 1)
+    assert not need_context
+    await router.finish_request(truncated)
+
+    later = CompletionRequest(model="m", prompt=[1, 2, 3, 4, 5, 6, 7])
+    _, need_context = await service._check_conditional_disagg(later, 2)
+    assert need_context
+    await router.finish_request(later, success=False)
+
+
+@pytest.mark.asyncio
+async def test_delegated_context_keeps_text_for_selected_worker(monkeypatch):
+    from tensorrt_llm.serve.router import CoordinatorDelegatingRouter
+
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    service = _make_service("context_first")
+    frontend = KvCacheAwareRouter(server_role=ServerRole.CONTEXT, servers=["ctx-a"])
+    fingerprint = {"digest": "a", "compared": {"tokenizer": {"complete": True}}}
+    frontend.set_published_render_fingerprints({"ctx-a": fingerprint})
+    resources = SimpleNamespace(fingerprint=lambda: fingerprint)
+    monkeypatch.setattr(frontend, "_render_resources", lambda model: resources)
+    tokenizer = mock.Mock(return_value={"input_ids": [11]})
+    tokenizer.encode.return_value = [11]
+    frontend._tokenizers["m"] = tokenizer
+    local = CompletionRequest(model="m", prompt="hello")
+    frontend._tokenize(local)
+    assert local.prompt == [11]
+
+    router = CoordinatorDelegatingRouter("http://coordinator", frontend, "context")
+    info = {"server_info": {"render_fingerprint": {**fingerprint, "digest": "b"}}}
+    router._post_select = AsyncMock(return_value={"server": "ctx-b", "info": info})
+    service._ctx_router = router
+    service._ctx_client = AsyncMock()
+    service._gen_client = AsyncMock()
+
+    async def context(request, *, server, req_id, **kwargs):
+        assert server == "ctx-b"
+        assert request.prompt == "hello"
+        return _make_completion_response("", "length", req_id, prompt_token_ids=[22])
+
+    service._ctx_client.send_request.side_effect = context
+    await service._send_disagg_request(CompletionRequest(model="m", prompt="hello"))
+    assert service._gen_client.send_request.await_args.args[0].prompt == [22]
+
+
+@pytest.mark.asyncio
+async def test_conditional_disagg_uses_effective_text_encoding(monkeypatch):
+    service = _make_service("context_first")
+    service._config.conditional_disagg_config = ConditionalDisaggConfig(max_local_prefill_length=1)
+    router = KvCacheAwareRouter(
+        server_role=ServerRole.GENERATION, servers=["gen:8000"], tokens_per_block=2
+    )
+    service._gen_router = router
+    monkeypatch.setattr(router, "_poll_server_on_finish", mock.Mock())
+
+    def encode(text, *, add_special_tokens=True, truncation=False, max_length=None):
+        ids = ([1] if add_special_tokens else []) + [2, 3, 4, 5]
+        return ids[-max_length:] if truncation else ids
+
+    tokenizer = mock.Mock(spec=["encode"], return_value={"input_ids": encode("hello")})
+    tokenizer.encode.side_effect = encode
+    router._tokenizers["m"] = tokenizer
+    cached = CompletionRequest(model="m", prompt=encode("hello"))
+    await router.get_next_server(cached)
+    await router.finish_request(cached)
+
+    # Only the default encoding matches the two cached blocks and leaves one token to prefill.
+    for options, expected in [
+        ({}, False),
+        ({"add_special_tokens": False}, True),
+        ({"truncate_prompt_tokens": 3}, True),
+    ]:
+        request = CompletionRequest(model="m", prompt="hello", **options)
+        _, need_context = await service._check_conditional_disagg(request, 1)
+        assert need_context is expected
+        await router.finish_request(request, success=False)
+
+
+@pytest.mark.asyncio
 async def test_conditional_disagg_uses_selected_server_match_length():
     service = _make_service("context_first")
     service._config.conditional_disagg_config = ConditionalDisaggConfig(max_local_prefill_length=32)
@@ -846,6 +939,59 @@ async def test_is_ready_waits_for_router_preparation():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_context_first_echo_preserves_original_text(tmp_path, stream):
+    from test_common.serve.app_factory import AggConfig, isolated_serve_env
+    from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedStep
+
+    from tensorrt_llm.serve.openai_client import MSGPACK_HEADERS, _encode_request_body
+
+    service = _make_service("context_first")
+    service.is_ready = AsyncMock(return_value=True)
+    service._ctx_router.get_next_server.return_value = ("ctx:9000", {})
+    service._ctx_client = AsyncMock()
+    service._ctx_client.send_request.return_value = _make_completion_response(
+        "", "length", prompt_token_ids=[6, 5]
+    )
+    service._gen_client = AsyncMock(spec=OpenAIHttpClient)
+    prompt = "hello  hi! "
+    await service.openai_completion(
+        CompletionRequest(model="fake-model", prompt=prompt, echo=True, stream=stream)
+    )
+    request = service._gen_client.send_request.await_args.args[0]
+    assert request.prompt == [6, 5]
+    assert "echo_prompt" not in DisaggregatedParams.model_json_schema()["properties"]
+    assert "echo_prompt" not in DisaggregatedParams(request_type="context_only").model_dump()
+
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(
+            AggConfig(role=ServerRole.GENERATION, num_postprocess_workers=1)
+        )
+        assert isinstance(server.generator, FakeLLM)
+        server.generator.script(
+            ScriptedOutput(
+                steps=(
+                    ScriptedStep(text="ok", token_ids=(7,)),
+                    ScriptedStep(text="!", token_ids=(8,), finish_reason="stop"),
+                )
+            )
+        )
+        response = env.client(server.app).post(
+            "/v1/completions", headers=MSGPACK_HEADERS, content=_encode_request_body(request)
+        )
+        assert response.status_code == 200, response.text
+        if stream:
+            chunks = [
+                msgspec.json.decode(line[6:])["choices"][0]["text"]
+                for line in response.iter_lines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+            assert chunks == [prompt + "ok", "!"]
+        else:
+            assert response.json()["choices"][0]["text"] == prompt + "ok!"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
 @pytest.mark.parametrize("schedule_style", ["context_first", "generation_first"])
 async def test_send_disagg_request(monkeypatch, stream, schedule_style):
@@ -1560,7 +1706,7 @@ async def test_gen_first_keeps_text_options_on_both_workers(
     monkeypatch.setattr(kv, "_write_back_decision", lambda *a, **kw: SimpleNamespace(allowed=True))
 
     async def select(request, **kwargs):
-        assert kv._tokenize(request) == [[1, 2, 3, 4, 5]]
+        assert kv._tokenize(request) == [[4, 5]]
         return "gen:9001", {"server_info": {"render_fingerprint": fp}}
 
     service._gen_router.get_next_server.side_effect = select
@@ -1606,31 +1752,100 @@ async def test_gen_first_rechecks_delegated_selection(generation_first_stream_se
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid_buffer", [False, True])
-async def test_gen_first_chat_rejects_unverified_history(
-    generation_first_stream_service, invalid_buffer
-):
+@pytest.mark.parametrize("case", ["chat", "invalid_buffer", "responses"])
+async def test_gen_first_rejects_unverified_history(generation_first_stream_service, case):
     service = generation_first_stream_service
     ctx = service._ctx_router.render_fingerprints.return_value["ctx:9000"]
     ctx["text_digest"] = "same"
     service._gen_router.render_fingerprints.return_value["gen:9001"] = dict(
         ctx, digest="different-template"
     )
-    request = ChatCompletionRequest(
-        model="m",
-        messages=[{"role": "user", "content": "hi"}],
-        prompt_token_ids_b64="AQ==" if invalid_buffer else None,
-    )
     with pytest.raises(HTTPException) as error:
-        await service._send_disagg_request(request)
+        if case == "responses":
+            service.is_ready = AsyncMock(return_value=True)
+            await service.openai_responses(
+                ResponsesRequest(model="m", input="hi", prompt_token_ids=[1])
+            )
+        else:
+            await service._send_disagg_request(
+                ChatCompletionRequest(
+                    model="m",
+                    messages=[{"role": "user", "content": "hi"}],
+                    prompt_token_ids_b64="AQ==" if case == "invalid_buffer" else None,
+                )
+            )
     assert error.value.status_code == 400
-    if invalid_buffer:
+    if case == "invalid_buffer":
         service._ctx_router.get_next_server.assert_not_called()
     else:
         service._ctx_router.finish_request.assert_awaited_once()
     service._gen_router.get_next_server.assert_not_called()
     service._ctx_client.send_request.assert_not_called()
     service._gen_client.send_request.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_gen_first_renews_context_while_waiting_for_generation(
+    generation_first_stream_service, monkeypatch, timeout
+):
+    from tensorrt_llm.serve import openai_client, openai_disagg_service
+    from tensorrt_llm.serve.router import CoordinatorDelegatingRouter
+
+    service = generation_first_stream_service
+    router = AsyncMock(spec=CoordinatorDelegatingRouter)
+    router.reservation_renewal_interval_s = 60.0
+    fingerprint = service._ctx_router.render_fingerprint("ctx:9000")
+    router.render_fingerprint.return_value = fingerprint
+    router.get_next_server.return_value = (
+        "ctx:9000",
+        {"server_info": {"render_fingerprint": fingerprint}},
+    )
+    service._ctx_router = router
+    monkeypatch.setattr(openai_client, "ClientMetricsCollector", mock.Mock())
+    client = OpenAIHttpClient(router, ServerRole.CONTEXT, session=mock.Mock())
+    service._ctx_client = client
+    now = 0.0
+    expiry = 180.0
+
+    async def sleep(delay):
+        nonlocal now
+        if now >= 240.0:
+            await asyncio.Future()
+        now += delay
+
+    async def renew(request, *, req_id, timeout_s):
+        nonlocal expiry
+        if req_id == 42 and now < expiry:
+            expiry = now + 180.0
+
+    async def select(request, **kwargs):
+        await asyncio.sleep(0)
+        assert 180.0 < now < expiry
+        if timeout:
+            raise TimeoutError
+        return "gen:9001", {}
+
+    async def post(*args):
+        assert 180.0 < now < expiry
+        yield _make_completion_response("", "length").model_dump()
+
+    monkeypatch.setattr(openai_disagg_service, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(openai_client, "_monotonic", lambda: now)
+    monkeypatch.setattr(openai_client, "_async_sleep", sleep)
+    monkeypatch.setattr(client, "_post_with_retry", post)
+    router.renew_request.side_effect = renew
+    service._gen_router.get_next_server.side_effect = select
+    request = CompletionRequest(model="m", prompt="hi")
+    if timeout:
+        with pytest.raises(TimeoutError):
+            await service._send_disagg_request(request)
+    else:
+        await service._send_disagg_request(request)
+    router.finish_request.assert_awaited_once()
+    assert router.finish_request.await_args.kwargs == {"success": not timeout, "req_id": 42}
+    assert not client._pending_renewals
+    assert all(task.done() for task in client._active_renewals)
 
 
 @pytest.mark.asyncio

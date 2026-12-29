@@ -30,6 +30,7 @@ from tensorrt_llm.bindings.internal.batch_manager import BlockKey as _NativeBloc
 from tensorrt_llm.bindings.internal.batch_manager import BlockKeyHasher as _NativeBlockKeyHasher
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.prefix_token_cache import PrefixTokenCache, create_prefix_token_cache
+from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.inputs.utils import ChatRejectedError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime import kv_cache_hash
@@ -185,6 +186,12 @@ class BlockHashMixin:
 
     Used by routers that need KV-cache-aware prefix matching.
     """
+
+    _prompt_write_back_enabled = True
+
+    def disable_prompt_write_back(self) -> None:
+        """Keep the original prompt if the coordinator can select a worker unknown to this router."""
+        self._prompt_write_back_enabled = False
 
     def _init_block_hashing(
         self,
@@ -535,8 +542,7 @@ class BlockHashMixin:
             # The router has no tokenizer for Harmony to fall back to; the worker answers it.
             logger.debug(f"Router could not convert the messages ({error}); routing on no ids.")
             return []
-        if _generation_first(request):
-            # Both workers render the original messages after the service verifies placement.
+        if not self._prompt_write_back_enabled or _generation_first(request):
             return rendered.token_ids
         # A forwarded request is an ordinary chat request carrying prompt_token_ids, so the
         # worker cannot see the rendered text and decides nothing from it: usage adjustments
@@ -606,10 +612,19 @@ class BlockHashMixin:
             assert isinstance(prompts, list) and isinstance(prompts[0], str)
 
         tokenizer = self._get_tokenizer(request.model)
-        token_lists = [tokenizer(prompt)["input_ids"] for prompt in prompts]
+        token_lists = [
+            tokenize_prompt(
+                tokenizer,
+                prompt,
+                add_special_tokens=request.add_special_tokens,
+                truncate_prompt_tokens=request.truncate_prompt_tokens,
+            )
+            for prompt in prompts
+        ]
         # Worker-side text options and echo cannot be reconstructed from placement IDs.
         if (
-            not _generation_first(request)
+            self._prompt_write_back_enabled
+            and not _generation_first(request)
             and not request.echo
             and request.add_special_tokens
             and request.truncate_prompt_tokens is None

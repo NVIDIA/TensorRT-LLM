@@ -347,6 +347,17 @@ async def render_conversation(
     token ids, which ``truncate_prompt_tokens`` truncates even when ``tokenize`` is off; a
     truncation that would cut the media's tokens raises ``ValueError``.
     """
+    if (
+        forced_prefix is not None
+        and is_hf_mistral_tokenizer(res.tokenizer)
+        and uses_tokenizer_native_renderer(
+            res.tokenizer, res.processor, chat_template or res.default_chat_template
+        )
+    ):
+        raise UnsupportedRenderError(
+            "tool_choice with a named function is not supported when the Mistral "
+            "chat template renders token ids."
+        )
     native_ids = (tokenize or prefer_native_ids) and _prompt_is_native_ids(
         res,
         chat_template=chat_template,

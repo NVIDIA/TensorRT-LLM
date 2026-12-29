@@ -586,8 +586,9 @@ class OpenAIDisaggregatedService(OpenAIService):
             request.disaggregated_params.request_type = "generation_only"
             request.disaggregated_params.schedule_style = self._schedule_style
             request.disaggregated_params.ctx_usage = _ctx_usage_info(ctx_response)
-            # Replace the string prompt with prompt_tokens_ids
             if isinstance(request, CompletionRequest):
+                if request.echo and isinstance(request.prompt, str):
+                    request.disaggregated_params.echo_prompt = request.prompt
                 request.prompt = ctx_response.prompt_token_ids
             elif isinstance(request, (ChatCompletionRequest, ResponsesRequest)):
                 # Relay the base64 token-id string verbatim (no int-list
@@ -762,7 +763,7 @@ class OpenAIDisaggregatedService(OpenAIService):
 
     async def _reserve_matching_generation(
         self,
-        request: CompletionRequest | ChatCompletionRequest,
+        request: CompletionRequest | ChatCompletionRequest | ResponsesRequest,
         req_id: int,
         ctx_server: str,
         ctx_info: dict,
@@ -772,7 +773,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         rejection = HTTPException(
             status_code=400,
             detail="Cannot verify text tokenization across context and generation workers. "
-            "Send prompt token IDs or use context-first scheduling.",
+            "Use context-first scheduling.",
         )
         context = self._ctx_router.render_fingerprint(ctx_server)
         ctx_metadata = ctx_info.get("server_info") or {}
@@ -825,6 +826,8 @@ class OpenAIDisaggregatedService(OpenAIService):
         disagg_request_id = await self._coordinator.get_disagg_request_id()
         if hooks:
             hooks.on_disagg_request_id(disagg_request_id)
+        ctx_placement_started_at = None
+        ctx_renew_task = None
         if need_ctx:
             # arrival->here = pre-ctx wait in the orchestrator/fleet.
             if hooks:
@@ -843,10 +846,16 @@ class OpenAIDisaggregatedService(OpenAIService):
                         status_code=400, detail="Invalid prompt_token_ids_b64."
                     ) from error
             ctx_req = self._get_ctx_request(request, disagg_request_id)
+            ctx_placement_started_at = time.monotonic()
             ctx_server, ctx_server_info = await self._ctx_router.get_next_server(
                 ctx_req, req_id=disagg_request_id
             )
         try:
+            if ctx_req is not None and isinstance(self._ctx_router, CoordinatorDelegatingRouter):
+                # GEN placement can outlast the CTX lease. The CTX client adopts this task on send.
+                ctx_renew_task = self._ctx_client.start_reservation_renewal(
+                    ctx_req, disagg_request_id, started_at=ctx_placement_started_at
+                )
             # Routing can tokenize the prompt. Forward only the prompt fields,
             # keeping GEN streaming, affinity and disaggregation settings separate.
             if isinstance(ctx_req, CompletionRequest):
@@ -866,7 +875,7 @@ class OpenAIDisaggregatedService(OpenAIService):
             if need_ctx and (
                 (isinstance(gen_req, CompletionRequest) and isinstance(gen_req.prompt, str))
                 or (
-                    isinstance(gen_req, ChatCompletionRequest)
+                    isinstance(gen_req, (ChatCompletionRequest, ResponsesRequest))
                     and gen_req.prompt_token_ids is None
                     and not gen_req.prompt_token_ids_b64
                 )
@@ -876,18 +885,25 @@ class OpenAIDisaggregatedService(OpenAIService):
                 gen_server = await self._reserve_matching_generation(
                     gen_req, disagg_request_id, ctx_server, ctx_server_info or {}
                 )
+            # No orig_elapsed_s before the context phase: GEN admission keeps it FCFS.
+            if not need_ctx or request.stream:
+                gen_response = await self._gen_client.send_request(
+                    gen_req, server=gen_server, hooks=hooks, req_id=disagg_request_id
+                )
+                if not need_ctx:
+                    return gen_response
         except (Exception, asyncio.CancelledError):
             if ctx_req is not None:
-                await self._ctx_router.finish_request(
-                    ctx_req, success=False, req_id=disagg_request_id
-                )
+                try:
+                    if ctx_renew_task is not None:
+                        await self._ctx_client.stop_reservation_renewal(
+                            disagg_request_id, ctx_renew_task
+                        )
+                finally:
+                    await self._ctx_router.finish_request(
+                        ctx_req, success=False, req_id=disagg_request_id
+                    )
             raise
-        # No orig_elapsed_s before the context phase: GEN admission keeps it FCFS.
-
-        if not need_ctx:
-            return await self._gen_client.send_request(
-                gen_req, server=gen_server, hooks=hooks, req_id=disagg_request_id
-            )
 
         if request.stream:
             # For streaming gen_first requests, the gen client returns a lazy
@@ -899,18 +915,6 @@ class OpenAIDisaggregatedService(OpenAIService):
             #
             # Fix: eagerly start consuming the gen generator in a background
             # task so the HTTP POST fires, then pipe chunks through a queue.
-            try:
-                gen_response = await self._gen_client.send_request(
-                    gen_req, server=gen_server, hooks=hooks, req_id=disagg_request_id
-                )
-            except (Exception, asyncio.CancelledError):
-                # No context task owns the context reservation yet (e.g. a pooled
-                # generation router found no seat): release it here.
-                await self._ctx_router.finish_request(
-                    ctx_req, success=False, req_id=disagg_request_id
-                )
-                raise
-
             queue: asyncio.Queue = asyncio.Queue()
             gen_error: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             error_observer = _SseErrorObserver(responses_api=isinstance(request, ResponsesRequest))
