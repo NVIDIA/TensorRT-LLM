@@ -456,11 +456,18 @@ class AsyncQueue:
         self._q = collections.deque()
         self._event = asyncio.Event()
         self._tainted = False
-        self._sync_q = _SyncQueue(self)
+        self._loop = asyncio.get_event_loop()
+        self._sync_ref = None
 
     @property
     def sync_q(self):
-        return self._sync_q
+        # The synchronous view keeps the queue alive. The reverse reference
+        # must be weak so unread outputs are released even with GC disabled.
+        view = self._sync_ref() if self._sync_ref is not None else None
+        if view is None:
+            view = _SyncQueue(self, self._loop)
+            self._sync_ref = weakref.ref(view)
+        return view
 
     def full(self) -> bool:
         return len(self._q) == self._q.maxlen
@@ -628,6 +635,104 @@ class _SyncQueue:
                     time.sleep(0.01)
 
 
+def _wake_result_queues(
+        refs: tuple[weakref.ReferenceType[AsyncQueue], ...]) -> None:
+    for ref in refs:
+        if (queue := ref()) is not None:
+            try:
+                queue.notify()
+            except (Exception, asyncio.CancelledError) as exc:
+                exc.__traceback__ = None
+                logger.error(f"Failed to wake a result reader: {exc}")
+
+
+def notify_result_queues(loop: asyncio.AbstractEventLoop,
+                         queues: Iterable[_SyncQueue]) -> None:
+    """Schedule one weak wakeup for a batch, including on a paused loop.
+
+    A synchronous reader can already consume these frames. Retry only the
+    notification. A paused loop processes the callback when it resumes.
+    """
+    refs = None
+    for attempt in range(2):
+        try:
+            if loop.is_closed():
+                return
+            if refs is None:
+                refs = tuple(weakref.ref(q._aq) for q in queues)
+            loop.call_soon_threadsafe(_wake_result_queues, refs)
+            return
+        except (Exception, asyncio.CancelledError) as exc:
+            # A retained scheduling error must not keep the dispatcher alive.
+            exc.__traceback__ = None
+            if attempt:
+                logger.error(f"Failed to schedule a result wakeup: {exc}")
+
+
+def _put_plain_result(queue: Queue,
+                      item: object,
+                      front: bool,
+                      *,
+                      fallback: bool = False) -> None:
+    # Result queues are unbounded. The reader cannot acquire the mutex
+    # until we commit the append or roll back the task count.
+    with queue.not_empty:
+        count = queue.unfinished_tasks
+        queue.not_empty.notify()
+        queue.unfinished_tasks = count + 1
+        try:
+            if fallback:
+                append = collections.deque.appendleft if front else collections.deque.append
+                append(queue.queue, item)
+            elif front:
+                queue.queue.appendleft(item)
+            else:
+                queue._put(item)
+        except BaseException:
+            queue.unfinished_tasks = count
+            raise
+
+
+def put_result_queue(queue: Queue | _SyncQueue,
+                     item: object,
+                     *,
+                     front: bool = False,
+                     notify: bool = True) -> None:
+    """Transfer a result to its queue. Only a rejected insertion raises.
+
+    Use notify=False when the dispatcher batches calls to notify_result_queues.
+    """
+    if isinstance(queue, _SyncQueue):
+        wake = (queue, ) if notify else ()
+        if front:
+            queue.put_front_nowait(item)
+        else:
+            queue.put_nowait(item)
+        if notify:
+            notify_result_queues(queue.loop, wake)
+    elif isinstance(queue, Queue):
+        _put_plain_result(queue, item, front)
+    else:
+        queue.put(item)
+
+
+def put_result_error(queue: Queue | _SyncQueue,
+                     error: BaseException,
+                     *,
+                     front: bool = False,
+                     notify: bool = True) -> None:
+    """Wake existing readers on their shared queue after an insertion fails."""
+    if isinstance(queue, _SyncQueue):
+        append = collections.deque.appendleft if front else collections.deque.append
+        append(queue._aq._q, error)
+        if notify:
+            notify_result_queues(queue.loop, (queue, ))
+    elif isinstance(queue, Queue):
+        _put_plain_result(queue, error, front, fallback=True)
+    else:
+        queue.put(error)
+
+
 def put_queue_front(queue: object,
                     item: object,
                     *,
@@ -646,10 +751,7 @@ def put_queue_front(queue: object,
             queue.put_front_nowait(item)
         return
     if isinstance(queue, Queue):
-        with queue.not_empty:
-            queue.queue.appendleft(item)
-            queue.unfinished_tasks += 1
-            queue.not_empty.notify()
+        _put_plain_result(queue, item, front=True)
         return
     put = getattr(queue, "put", None)
     if callable(put):

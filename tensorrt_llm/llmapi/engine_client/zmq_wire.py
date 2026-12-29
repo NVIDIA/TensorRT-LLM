@@ -66,6 +66,8 @@ from tensorrt_llm.executor.zmq_wire.tensor_handles import (
     is_local_tensor_handle,
     release_external_tensor_handle,
     request_tensor_handles,
+    tensor_export_key,
+    validate_cpu_exports,
 )
 from tensorrt_llm.executor.zmq_wire.transport import (
     ENGINE_DEAD_SENTINEL_SUB_TAG,
@@ -615,6 +617,7 @@ def proxy_send_request(
     handles = []
     local_handles: list[object] = []
     unmaterializable_handles: list[object] = []
+    all_handles: tuple[object, ...] = ()
     if isinstance(request, GenerationRequest):
         if isinstance(request.multimodal_params, pb.request_pb2.MultimodalInput):
             unmaterializable_handles.extend(external_tensor_handles_in(request.multimodal_params))
@@ -631,61 +634,23 @@ def proxy_send_request(
                 )
                 if h is not None
             )
-        seen_handle_ids: set[int] = set()
-        seen_local_keys: set[tuple[int, int]] = set()
-        seen_export_indices: set[int] = set()
-
-        def _local_key(handle_obj: object) -> tuple[int, int] | None:
-            try:
-                encoded = encode_external_tensor_handle(handle_obj, for_release=True)
-            except (KeyError, TypeError, ValueError):
-                return None
-            if encoded.WhichOneof("transport") == "local":
-                return (int(encoded.local.producer_pid), int(encoded.local.local_token))
-            return None
-
-        def _export_index(handle_obj: object) -> int | None:
-            if isinstance(handle_obj, pb.common_pb2.ExternalTensorHandle) and handle_obj.HasField(
-                "request_export_index"
-            ):
-                return int(handle_obj.request_export_index)
-            return None
-
-        for h in unmaterializable_handles:
-            if is_local_tensor_handle(h):
-                local_key = _local_key(h)
-                if local_key is not None:
-                    if local_key in seen_local_keys:
-                        continue
-                    seen_local_keys.add(local_key)
-            else:
-                export_index = _export_index(h)
-                if export_index is not None:
-                    if export_index in seen_export_indices:
-                        continue
-                    seen_export_indices.add(export_index)
-            if id(h) not in seen_handle_ids:
-                seen_handle_ids.add(id(h))
-                handles.append(h)
-        for h in request_tensor_handles(request):
-            if is_local_tensor_handle(h):
-                local_key = _local_key(h)
-                if local_key is not None:
-                    if local_key in seen_local_keys:
-                        continue
-                    seen_local_keys.add(local_key)
-                elif id(h) in seen_handle_ids:
-                    continue
-                seen_handle_ids.add(id(h))
-                local_handles.append(h)
-            else:
-                export_index = _export_index(h)
-                if export_index is not None:
-                    if export_index in seen_export_indices:
-                        continue
-                    seen_export_indices.add(export_index)
-                if id(h) not in seen_handle_ids:
-                    seen_handle_ids.add(id(h))
+        seen_exports: set[tuple] = set()
+        all_handles = (*unmaterializable_handles, *request_tensor_handles(request))
+        for h in all_handles:
+            key = tensor_export_key(h)
+            local = is_local_tensor_handle(h)
+            if local:
+                try:
+                    encoded = encode_external_tensor_handle(h, for_release=True)
+                    key = ("local", encoded.local.producer_pid, encoded.local.local_token)
+                except (KeyError, TypeError, ValueError):
+                    # An invalid alias must not mask a valid local token.
+                    key = ("object", id(h))
+            if key not in seen_exports:
+                seen_exports.add(key)
+                if local and not any(h is item for item in unmaterializable_handles):
+                    local_handles.append(h)
+                else:
                     handles.append(h)
     export_lock = threading.Lock() if (handles or local_handles) else None
 
@@ -703,6 +668,11 @@ def proxy_send_request(
                             release_external_tensor_handle(handle)
 
     strict = mode == "strict"
+    try:
+        validate_cpu_exports(all_handles)
+    except ValueError as exc:
+        _release_exports()
+        raise StrictProtoWireError(str(exc)) from exc
     if any(is_local_tensor_handle(handle) for handle in unmaterializable_handles):
         if strict:
             _release_exports()
@@ -816,10 +786,11 @@ def proxy_send_request(
                 if not legacy_materialized_cpu or restored_released:
                     return
                 restored_released = True
-                seen_restored: set[int] = set()
+                seen_restored: set[tuple] = set()
                 for restored in request_tensor_handles(request):
-                    if not is_local_tensor_handle(restored) and id(restored) not in seen_restored:
-                        seen_restored.add(id(restored))
+                    key = tensor_export_key(restored)
+                    if not is_local_tensor_handle(restored) and key not in seen_restored:
+                        seen_restored.add(key)
                         release_external_tensor_handle(restored)
 
             if legacy_materialized_cpu:

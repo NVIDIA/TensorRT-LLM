@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
-import atexit
 import os
 import threading
 import time
@@ -75,9 +74,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         super().__init__(model_world_size, postproc_worker_config,
                          is_llm_executor)
 
-        self._memory_control_lock = threading.Lock()
-        self._shutdown_in_progress = False
-        self._response_close_pending = False
+        self._memory_control_lock = threading.RLock()
         self._stream_end = None
         self._memory_control_failed = False
         self._memory_operation_active: str | None = None
@@ -708,7 +705,11 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         return config[0] if config and isinstance(config[0], dict) else {}
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
-        """Keep the memory gate closed until the RPC send has finished."""
+        """Keep the memory gate closed until the RPC send has finished.
+
+        Do not release or replay input handles, even on a send error.
+        Call shutdown from normal cleanup after submit returns or unwinds.
+        """
         return self._submit_rpc(request,
                                 self._memory_control(require_running=True),
                                 preserve_id=True)
@@ -762,7 +763,39 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                                             async_call=False)
         return sorted(gpu_ids)
 
+    def _abort_ray_stop(self, result) -> None:
+        """Order cancellation dispatch before actor retirement, without blocking the pump."""
+        route = getattr(result, "_ray_route", None)
+        with self._memory_control_lock:
+            if self.doing_shutdown or not getattr(self, "workers", None):
+                return
+            if route is not None:
+                # A context final may still have an outstanding KV transfer.
+                context = getattr(result.disaggregated_params, "request_type",
+                                  None) == "context_only"
+                if route.abort_sent or (route.backend_final and not context):
+                    return
+            leader = self.workers[0]
+            wire_id = result.request_id if route is None else route.wire_id
+            pending = leader.abort_request.remote(request_id=wire_id)
+            if route is not None:
+                route.abort_sent = True
+        try:
+            ray.get(pending, timeout=30.0)
+        except ray.exceptions.RayActorError:
+            # This exact actor died while the cancel was in flight.
+            return
+
     def abort_request(self, request_id: int) -> None:
+        with self._rpc_results_lock:
+            route = getattr(self._results.get(request_id), "_ray_route", None)
+            if route is None and self._ray_routes is not None and request_id in self._ray_routes:
+                # A stale public ID can equal a different request's private ID.
+                return
+        self._abort_wire_request(
+            route.wire_id if route is not None else request_id)
+
+    def _abort_wire_request(self, request_id: int) -> None:
         self.call_all_ray_workers("abort_request",
                                   leader_only=True,
                                   async_call=False,
@@ -773,53 +806,44 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         for result in list(self._results.values()):
             result.abort()
 
-    def shutdown(self) -> None:
-        client = getattr(self, "rpc_client", None)
-        if threading.current_thread() in (getattr(self, "main_loop_thread",
-                                                  None),
-                                          getattr(client, "_loop_thread",
-                                                  None)):
-            # A submitter may hold the memory gate while waiting on this reader.
-            # Leave both the gate and the joins to a separate thread.
-            if not getattr(self, "_shutdown_in_progress", False):
-                threading.Thread(target=self.shutdown, daemon=True).start()
-            return
+    _workers_stopped = False
+    _response_closed = False
+    _transport_closed = False
+
+    def _teardown_complete(self):
+        return self._workers_stopped and self._response_closed
+
+    def _shutdown_backend(self):
         with self._memory_control_lock:
-            stopped = hasattr(
-                self, "_shutdown_event") and self._shutdown_event.is_set()
-            if (getattr(self, "_shutdown_in_progress", False) or
-                (stopped
-                 and not getattr(self, "_response_close_pending", False))):
-                return
             self.doing_shutdown = True
-            self._shutdown_in_progress = True
         try:
-            try:
-                if not stopped:
-                    self._shutdown_workers()
-                    if hasattr(self, "_shutdown_event"):
-                        self._shutdown_event.set()
-            finally:
-                close_error = self._stop_response_loop()
-            if close_error is not None:
-                raise close_error
-            atexit.unregister(self.shutdown)
+            if not self._workers_stopped:
+                self._shutdown_workers()
+                self._workers_stopped = True
+                if hasattr(self, "_shutdown_event"):
+                    self._shutdown_event.set()
         finally:
-            with self._memory_control_lock:
-                self._shutdown_in_progress = False
+            close_error = None if self._response_closed else self._stop_response_loop(
+            )
+        if close_error is not None:
+            raise close_error
 
     def _stop_response_loop(self) -> BaseException | None:
-        self._response_close_pending = True
         failure = None
         client = getattr(self, "rpc_client", None)
         thread = getattr(self, "main_loop_thread", None)
         try:
-            if client is not None:
-                if thread is not None and self._stream_end is not None:
+            if client is not None and not self._transport_closed:
+                if thread is not None and getattr(self, "_stream_end",
+                                                  None) is not None:
                     client._cancel_stream(
                         self._stream_end,
                         RPCCancelled("Ray executor shut down"))
-                client.close()
+                client.close(wait=False)
+                if client._transport_closed is False:
+                    raise RuntimeError(
+                        "Ray RPC client deferred transport close")
+                self._transport_closed = True
         except Exception as error:
             failure = error
             logger.warning(f"Failed to close Ray RPC client: {error}")
@@ -828,9 +852,9 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             if thread.is_alive():
                 return failure or TimeoutError(
                     "Ray response dispatch is still running")
-        if self._results:
+        if getattr(self, "_results", None):
             self._fail_rpc_results(RuntimeError("Ray executor shut down"))
-        self._response_close_pending = failure is not None
+        self._response_closed = failure is None
         return failure
 
     def _shutdown_workers(self) -> None:

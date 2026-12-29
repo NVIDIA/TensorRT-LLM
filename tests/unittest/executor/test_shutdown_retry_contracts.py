@@ -141,31 +141,16 @@ class _FakeRay:
         return None
 
 
-def _ray_executor(ray, per_layer_dynamic=True):
-    cls = _extract_class(
-        _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
-        "RayExecutor",
-        {"shutdown", "_shutdown_workers_collectively", "_shutdown_workers", "_stop_response_loop"},
-        {
-            "ray": ray,
-            "atexit": __import__("atexit"),
-            "threading": threading,
-            "uses_collective_shutdown": _uses_collective_shutdown,
-            "time": __import__("time"),
-            "logger": SimpleNamespace(
-                warning=lambda *args, **kwargs: None, debug=lambda *args, **kwargs: None
-            ),
-            "logger_debug": lambda *args, **kwargs: None,
-        },
-    )
-    executor = cls()
+def _ray_executor(cls, ray, per_layer_dynamic=True):
+    cls._shutdown_workers.__globals__["ray"] = ray
+    executor = object.__new__(cls)
     executor._memory_control_lock = threading.Lock()
     executor._results = {}
     executor.worker_kwargs = {"llm_args": _llm_args(per_layer_dynamic)}
     executor._shutdown_event = threading.Event()
     executor.main_loop = None
     executor.main_loop_task_obj = None
-    executor.rpc_client = SimpleNamespace(close=lambda: None)
+    executor.rpc_client = SimpleNamespace(close=lambda **kwargs: None, _transport_closed=True)
     executor.placement_group = None
     executor.bundle_indices = None
     executor.has_start_local_cluser = False
@@ -173,10 +158,10 @@ def _ray_executor(ray, per_layer_dynamic=True):
     return executor
 
 
-def test_ray_shutdown_failure_preserves_actors_for_retry():
+def test_ray_shutdown_failure_preserves_actors_for_retry(ray_executor_cls):
     ray = _FakeRay()
     worker = _RayWorker([_Ref([RuntimeError("cleanup failed")]), _Ref([None])])
-    executor = _ray_executor(ray)
+    executor = _ray_executor(ray_executor_cls, ray)
     executor.workers = [worker]
 
     with pytest.raises(RuntimeError, match="cleanup failed"):
@@ -192,11 +177,11 @@ def test_ray_shutdown_failure_preserves_actors_for_retry():
     assert executor.workers is None
 
 
-def test_ray_shutdown_timeout_reuses_pending_ref():
+def test_ray_shutdown_timeout_reuses_pending_ref(ray_executor_cls):
     ray = _FakeRay()
     pending = _Ref([_Timeout("still running"), None])
     worker = _RayWorker([pending])
-    executor = _ray_executor(ray)
+    executor = _ray_executor(ray_executor_cls, ray)
     executor.workers = [worker]
 
     with pytest.raises(_Timeout, match="still running"):
@@ -208,11 +193,11 @@ def test_ray_shutdown_timeout_reuses_pending_ref():
     assert executor.workers is None
 
 
-def test_ray_dead_actor_falls_through_to_forced_teardown():
+def test_ray_dead_actor_falls_through_to_forced_teardown(ray_executor_cls):
     ray = _FakeRay()
     dead = _RayWorker([_Ref([_ActorDied("actor died")])])
     live = _RayWorker([_Ref([None])])
-    executor = _ray_executor(ray)
+    executor = _ray_executor(ray_executor_cls, ray)
     executor.workers = [dead, live]
 
     executor.shutdown()
@@ -222,10 +207,10 @@ def test_ray_dead_actor_falls_through_to_forced_teardown():
     assert executor._pending_shutdown_refs is None
 
 
-def test_ray_shutdown_without_per_layer_eplb_tears_down_best_effort():
+def test_ray_shutdown_without_per_layer_eplb_tears_down_best_effort(ray_executor_cls):
     ray = _FakeRay()
     worker = _RayWorker([_Ref([RuntimeError("cleanup failed")])])
-    executor = _ray_executor(ray, per_layer_dynamic=False)
+    executor = _ray_executor(ray_executor_cls, ray, per_layer_dynamic=False)
     executor.workers = [worker]
 
     executor.shutdown()

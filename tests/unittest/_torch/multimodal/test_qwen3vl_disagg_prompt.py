@@ -777,7 +777,7 @@ def test_prefill_releases_each_handoff_export_it_does_not_submit(
                 SharedTensorContainer.from_tensor(cpu_view).dump_to_dict(),
             ]
             assert exports[0]["storage_handle"] == exports[1]["storage_handle"]
-            assert exports[0]["metadata"] != exports[1]["metadata"]
+            assert exports[0]["trtllm_export_id"] != exports[1]["trtllm_export_id"]
             handoff = DisaggregatedParams(
                 request_type="context_and_generation",
                 multimodal_embedding_handles=exports,

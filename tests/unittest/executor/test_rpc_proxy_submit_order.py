@@ -13,7 +13,6 @@ for it forever (seen as 1800 s request timeouts in disaggregated serving).
 import asyncio
 import atexit
 import gc
-import importlib.util
 import os
 import threading
 import types
@@ -85,13 +84,9 @@ class _MixinProxy(RpcExecutorMixin, GenerationExecutor):
 _MixinProxy.__abstractmethods__ = frozenset()
 
 
-def _proxy_classes():
-    classes = [_MixinProxy]
-    if importlib.util.find_spec("ray") is not None:
-        from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
-
-        classes.append(RayExecutor)
-    return classes
+@pytest.fixture(params=["_MixinProxy", "RayExecutor"])
+def cls(request, ray_executor_cls):
+    return _MixinProxy if request.param == "_MixinProxy" else ray_executor_cls
 
 
 def _make_proxy(cls, rpc_client_factory):
@@ -103,7 +98,7 @@ def _make_proxy(cls, rpc_client_factory):
     proxy.doing_shutdown = False
     proxy._fatal_error = None
     proxy._shutdown_event = threading.Event()
-    proxy._memory_control_lock = threading.Lock()
+    proxy._memory_control_lock = threading.RLock()
     proxy._memory_control_failed = False
     proxy._memory_operation_active = None
     proxy._memory_parked_tags = set()
@@ -117,7 +112,6 @@ def _request() -> GenerationRequest:
     return GenerationRequest([1, 2, 3], SamplingParams(max_tokens=1))
 
 
-@pytest.mark.parametrize("cls", _proxy_classes(), ids=lambda c: c.__name__)
 def test_response_arriving_during_send_is_delivered(cls):
     proxy = _make_proxy(cls, _RacingRpcClient)
     request = _request()
@@ -133,7 +127,6 @@ def test_response_arriving_during_send_is_delivered(cls):
     assert request.id not in proxy._results
 
 
-@pytest.mark.parametrize("cls", _proxy_classes(), ids=lambda c: c.__name__)
 def test_failed_send_leaves_no_registration(cls):
     proxy = _make_proxy(cls, lambda _proxy: _FailingRpcClient())
     request = _request()
@@ -388,13 +381,11 @@ def test_abandoned_queue_releases_unread_final_on_paused_loop(collective_proxy, 
         proxy.handle_responses([final])
         release.assert_not_called()
         del result
-        gc.collect()
         release.assert_called_once_with(final)
     finally:
         loop.close()
 
 
-@pytest.mark.parametrize("cls", _proxy_classes(), ids=lambda c: c.__name__)
 def test_interrupted_submit_discards_an_already_queued_final(cls, monkeypatch):
     from tensorrt_llm.llmapi.engine_client import rpc_proxy_mixin
 

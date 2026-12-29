@@ -3,6 +3,7 @@
 
 import json
 import os
+import socket
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -165,7 +166,7 @@ def test_prefill_result_reclaims_new_exports_once_and_leaves_consumed_inputs(
         owner.release(
             SimpleNamespace(
                 disaggregated_params=DisaggregatedParams(
-                    mrope_position_ids_handle=dict(handles[0]),
+                    mrope_position_ids_handle=dict(handles[0], host_id=socket.gethostname()),
                     mrope_position_deltas_handle=dict(handles[1]),
                 )
             )
@@ -185,7 +186,9 @@ def test_encoder_release_reports_failure_and_deduplicates_output_exports(monkeyp
     result.outputs = [
         SimpleNamespace(
             disaggregated_params=DisaggregatedParams(
-                multimodal_embedding_handles=[dict(handles[0])],
+                multimodal_embedding_handles=[
+                    dict(handles[0], metadata={"image_grid_thw": [1, 1, 4]})
+                ],
                 mrope_position_ids_handle=dict(handles[1]),
                 mrope_position_deltas_handle=dict(handles[2]),
             )
@@ -207,6 +210,22 @@ def test_encoder_release_reports_failure_and_deduplicates_output_exports(monkeyp
     assert released == handles
     if failure:
         release(handles[0])
+
+
+def test_failed_view_keeps_only_unopened_exports_for_cleanup(monkeypatch):
+    result, _tensors = native_result()
+    embeddings, mrope = oe.take_encoder_exports(result.disaggregated_params)
+    pending = [*embeddings, dict(embeddings[0]), *mrope]
+
+    def fail_view(self):
+        raise RuntimeError("invalid view")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SharedTensorContainer, "get_local_view", fail_view)
+        with pytest.raises(RuntimeError, match="invalid view"):
+            oe._open_encoder_exports(pending)
+    assert pending == list(mrope)
+    assert oe._release(pending)
 
 
 def test_native_exports_roundtrip_once_with_metadata_and_mrope(tmp_path):

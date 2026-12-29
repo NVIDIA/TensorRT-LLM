@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import atexit
 import collections
 import concurrent.futures
@@ -46,10 +47,10 @@ from tensorrt_llm.logger import logger
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import customized_gc_thresholds, mpi_rank, nvtx_range_debug
+from ...executor import mpi_session as mpi
 from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                                      RemoteMpiCommSessionClient,
-                                     _rank_completed,
                                      validate_session_world_size)
 from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_START_TIMEOUT,
                                  PROFILE_STOP_TIMEOUT, PROFILE_STOP_TIMEOUT_S,
@@ -77,7 +78,8 @@ from ..llm_args import TorchLlmArgs
 from ..thinking_budget import split_thinking_budget_processor
 from ..tracer import enable_llm_tracer, get_tracer, global_tracer
 from ..utils import (AsyncQueue, ManagedThread, _SyncQueue, enable_llm_debug,
-                     logger_debug, print_colored)
+                     logger_debug, notify_result_queues, print_colored,
+                     put_result_error, put_result_queue)
 from .executor import GenerationExecutor
 from .postproc_worker import PostprocWorker
 from .prompt_tail import PromptTailPolicy
@@ -483,6 +485,25 @@ def _signal_terminal_published(result: object) -> None:
         published.set()
 
 
+def _worker_future_error(
+        future: concurrent.futures.Future) -> BaseException | None:
+    """Read a completed worker task, including a delivered body error."""
+    if future.cancelled():
+        return concurrent.futures.CancelledError("MPI worker task cancelled")
+    error = future.exception()
+    if error is not None:
+        return error
+    value = future.result()
+    return value if isinstance(value, BaseException) else None
+
+
+def _worker_tasks_returned(
+        futures: Iterable[concurrent.futures.Future]) -> bool:
+    # A cancelled task or a lost reply cannot prove that rank zero stopped.
+    return all(f.done() and not f.cancelled() and f.exception() is None
+               for f in futures)
+
+
 class GenerationExecutorProxy(GenerationExecutor):
     READY_SIGNAL = b"READY"
     WORKER_PROCESS_IDENTITIES_SIGNAL = b"WORKER_PROCESS_IDENTITIES"
@@ -506,6 +527,10 @@ class GenerationExecutorProxy(GenerationExecutor):
     _worker_response_shm_token: Optional[str] = None
     # Set True if the OS process monitor observed rank 0 exit.
     _rank0_process_dead: bool = False
+    _worker_exit: WorkerProcessIdentity | None = None
+    _monitor_closed: bool = False
+    _mpi_joins_released: bool = False
+    _worker_error_queued: bool = False
     # Handles whose per-row decode error was already logged (cleared on completion).
     _wire_decode_logged_handles: Optional[set[int]] = None
     # Deferred shutdown sentinel send error recorded in pre_shutdown() and
@@ -870,33 +895,71 @@ class GenerationExecutorProxy(GenerationExecutor):
             if self._wire_decode_logged_handles is not None:
                 self._wire_decode_logged_handles.discard(client_id)
 
+    def _borrowed_pool(self) -> mpi.MpiPoolSession | None:
+        """A reuse factory can delegate submit to a pool it keeps alive."""
+        session = getattr(self, "mpi_session", None)
+        if isinstance(session, mpi.MpiPoolSession):
+            return None if self._owns_mpi_session else session
+        delegate = getattr(getattr(session, "submit", None), "__self__", None)
+        return delegate if isinstance(delegate, mpi.MpiPoolSession) else None
+
+    def _observe_worker_exit(self,
+                             *,
+                             final: bool = False
+                             ) -> WorkerProcessIdentity | None:
+        # Keep the identity across callbacks and monitor teardown. A completed
+        # worker task does not disprove a later exit of the process.
+        with self._get_admission_lock():
+            monitor = getattr(self, "_worker_process_monitor", None)
+            find = getattr(monitor, "find_dead_worker", None)
+            if (self._worker_exit is None and find is not None
+                    and not self._monitor_closed):
+                self._worker_exit = find()
+                if self._worker_exit is not None and self._worker_exit.rank == 0:
+                    self._rank0_process_dead = True
+            if final:
+                self._monitor_closed = True
+            return self._worker_exit
+
+    def _session_error(self) -> BaseException | None:
+        session = self._borrowed_pool() or getattr(self, "mpi_session", None)
+        try:
+            error = mpi.check_batch_error(session,
+                                          getattr(self, "mpi_futures", ()))
+            if isinstance(error, BaseException):
+                return error
+        except Exception as exc:  # noqa: BLE001 - keep the monitor running
+            logger.debug(f"check_worker_error failed (ignored): {exc!r}")
+        if isinstance(session, MpiSession) and session._is_abandoned() is True:
+            return RuntimeError("MPI session retired")
+        return None
+
+    def _unexpected_worker_exit(self) -> BaseException | None:
+        completed = False
+        for future in getattr(self, "mpi_futures", ()):
+            if future.done():
+                completed = True
+                error = _worker_future_error(future)
+                if error is not None:
+                    return error
+        if completed:
+            return RuntimeInitError("MPI worker exited unexpectedly",
+                                    reason="worker_died")
+        return None
+
     def _check_mpi_futures(self) -> bool:
-        """Check if any MPI worker future has completed (crashed/exited).
-
-        If a dead worker is found, records the fatal error and calls
-        ``pre_shutdown()``.
-
-        Returns:
-            True if a dead worker was detected.
-        """
-        if not hasattr(self, 'mpi_futures') or not self.mpi_futures:
+        error = self._unexpected_worker_exit()
+        if error is None:
             return False
-        for f in self.mpi_futures:
-            if f.done():
-                exc = f.exception() if not f.cancelled() else None
-                error = exc or RuntimeError("MPI worker exited unexpectedly")
-                self._set_fatal_error(error)
-                if not self.doing_shutdown:
-                    self.pre_shutdown()
-                return True
-        return False
+        self._set_fatal_error(error)
+        if not self.doing_shutdown:
+            self.pre_shutdown()
+        return True
 
     def _check_mpi_workers(self) -> bool:
         """Check OS process handles and MPI futures for worker death."""
-        dead_worker = self._worker_process_monitor.find_dead_worker()
+        dead_worker = self._observe_worker_exit()
         if dead_worker is not None:
-            if dead_worker.rank == 0:
-                self._rank0_process_dead = True
             self._set_fatal_error(
                 RuntimeError("MPI worker rank "
                              f"{dead_worker.rank} (pid {dead_worker.pid}) "
@@ -948,7 +1011,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         if self._drain_error_queue():
             return self._fatal_error is None and not self.doing_shutdown
 
-        if self._check_mpi_workers():
+        if self._check_mpi_workers() or self._check_remote_worker_death():
             return False
 
         return True
@@ -1014,35 +1077,77 @@ class GenerationExecutorProxy(GenerationExecutor):
                 except (AttributeError, TypeError):
                     pass
                 to_notify.append(result)
-        # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
-        # the awaiting event loop, not just the sync Queue path.
         for result in to_notify:
             try:
                 if pool is not None:
                     pool.fail(result, error, self._retire_postprocessed_result)
                 else:
                     try:
-                        result.queue.put(error)
-                    finally:
-                        if retire_on_direct:
-                            req_id = getattr(result, "request_id", None)
-                            if req_id is not None:
-                                self._retire_postprocessed_result(
-                                    req_id, result)
-                        _signal_terminal_published(result)
+                        put_result_queue(result.queue, error)
+                    except (Exception, asyncio.CancelledError) as exc:
+                        release_undelivered_response(error)
+                        put_result_error(
+                            result.queue,
+                            EngineDeadError(exc.with_traceback(None)))
+                    if retire_on_direct:
+                        req_id = getattr(result, "request_id", None)
+                        if req_id is not None:
+                            self._retire_postprocessed_result(req_id, result)
+                    _signal_terminal_published(result)
             except AsyncQueue.EventLoopShutdownError:
                 logger.debug(
                     f"Event loop closed for request {result.request_id}")
-            except Exception:  # noqa: BLE001 - a full/closed queue must not stop the sweep
-                pass
+            except (Exception, asyncio.CancelledError) as exc:
+                exc.__traceback__ = None
+                logger.warning(
+                    f"Terminal result queue failed: {type(exc).__name__}")
         return len(to_notify)
+
+    def _release_mpi_joins(self, *, force: bool = False) -> None:
+        """Retire a failed world before a result can wake the session owner."""
+        if self._mpi_joins_released:
+            return
+        session = getattr(self, "mpi_session", None)
+        borrowed = self._borrowed_pool()
+        release = getattr(borrowed or session, "release_exit_joins", None)
+        if release is None:
+            return
+        futures = getattr(self, "mpi_futures", ())
+        if not force and self._worker_exit is None and futures:
+            if borrowed is not None:
+                # The pool guards admission until the other tasks return.
+                # The shutdown deadline still bounds a missing peer.
+                done = [f for f in futures if f.done()]
+                if done and _worker_tasks_returned(done):
+                    return
+            elif (not self._owns_mpi_session
+                  and isinstance(session, MpiCommSession)
+                  and all(mpi._rank_completed(f) for f in futures)
+                  and _worker_tasks_returned(f for f in futures if f.done())):
+                return
+        try:
+            release()
+            self._mpi_joins_released = True
+        except Exception as exc:  # noqa: BLE001 - preserve the worker error
+            logger.debug(f"MPI session exit-join release failed: {exc!r}")
 
     def _mark_engine_dead(self,
                           error: Optional[BaseException] = None,
                           *,
-                          unlink_pending_shm: bool = True) -> None:
+                          unlink_pending_shm: bool = True,
+                          queue_error: bool = False) -> None:
         """Set the sticky flag and push EngineDeadError onto pending results."""
+        if getattr(self, "mpi_session", None) is not None:
+            self._observe_worker_exit()
+            self._release_mpi_joins()
+            futures = getattr(self, "mpi_futures", ())
+            unlink_pending_shm = unlink_pending_shm and (
+                self._rank0_process_dead or
+                (bool(futures) and _worker_tasks_returned(futures)))
         with self._get_admission_lock():
+            if queue_error and not self._worker_error_queued:
+                self._error_queue.put_nowait(error)
+                self._worker_error_queued = True
             already_dead = self._engine_dead
             self._engine_dead = True
             if unlink_pending_shm:
@@ -1059,24 +1164,6 @@ class GenerationExecutorProxy(GenerationExecutor):
                                     use_postproc_pool=True,
                                     postproc_pool=pool,
                                     retire_on_direct=True)
-            # Unregister stuck exit joins before interpreter shutdown. Once
-            # this proxy's batch has returned, a shared session can already
-            # be dispatching another proxy's workers.
-            session = getattr(self, 'mpi_session', None)
-            release = getattr(session, 'release_exit_joins', None)
-            if release is not None:
-                try:
-                    futures = getattr(self, 'mpi_futures', None)
-                    if (getattr(self, '_owns_mpi_session', False)
-                            or not isinstance(session,
-                                              (MpiCommSession, MpiPoolSession))
-                            or not futures
-                            or not all(map(_rank_completed, futures))):
-                        release()
-                except Exception as e:  # noqa: BLE001 - best-effort cleanup
-                    logger.debug(
-                        f"MPI session exit-join release failed (ignored): {e!r}"
-                    )
         # Unlink any outstanding request-side SHM segments only when the worker
         # is confirmed dead, never on transient transport send timeouts.
         if unlink_pending_shm:
@@ -1091,8 +1178,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         pending requests, so they fail fast without waiting for the next poll
         tick. Propagation is therefore no longer gated by the poll interval.
         """
-        self._error_queue.put_nowait(error)
-        self._mark_engine_dead(error)
+        self._mark_engine_dead(error, queue_error=True)
 
     def _check_remote_worker_death(self) -> bool:
         """Poll a remote (pre-spawned) MPI session for forwarded worker deaths.
@@ -1108,17 +1194,11 @@ class GenerationExecutorProxy(GenerationExecutor):
         Returns:
             True if a dead worker was detected.
         """
-        check = getattr(self.mpi_session, "check_worker_error", None)
-        if check is None:
-            return False
-        try:
-            error = check()
-        except Exception as exc:  # noqa: BLE001 - monitor must not die
-            logger.debug(f"check_worker_error failed (ignored): {exc!r}")
-            return False
+        error = self._session_error()
         if error is None:
             return False
-        logger.error(f"Remote MPI worker death reported: {error!r}")
+        logger.error(f"MPI worker failure reported: {error!r}")
+        self._release_mpi_joins(force=True)
         self._handle_worker_death(error)
         self._set_fatal_error(error)
         if not self.doing_shutdown:
@@ -1819,13 +1899,10 @@ class GenerationExecutorProxy(GenerationExecutor):
             clear_pending_shm = clear_proxy_pending_shm_handle
 
         frontend_postproc = getattr(self, "_frontend_postproc_pool", None)
-        async_queues = []
-        event_loop = None
+        async_queues = {}
 
         def process_res(res):
             client_id = res.client_id
-            nonlocal event_loop
-            nonlocal async_queues
 
             if clear_pending_shm is not None and client_id is not None:
                 clear_pending_shm(self._frontend_id,
@@ -1977,13 +2054,18 @@ class GenerationExecutorProxy(GenerationExecutor):
                     release_undelivered_response(res)
                 return
             queue = result.queue
+            try:
+                put_result_queue(queue, res, notify=False)
+            except (Exception, asyncio.CancelledError) as exc:
+                release_undelivered_response(res)
+                self._fail_results_once([result],
+                                        EngineDeadError(
+                                            exc.with_traceback(None)),
+                                        use_postproc_pool=False,
+                                        retire_on_direct=True)
+                return
             if isinstance(queue, _SyncQueue):
-                queue.put_nowait(res)
-                async_queues.append(queue)
-                # all the loops are identical
-                event_loop = event_loop or queue.loop
-            else:
-                queue.put(res)
+                async_queues.setdefault(queue.loop, []).append(queue)
 
         res = res if isinstance(res, list) else [res]
 
@@ -2024,13 +2106,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 f"Failed to release undelivered response after shutdown sentinel: {error}"
                             )
         finally:
-            if async_queues:
-                try:
-                    _SyncQueue.notify_many(event_loop, async_queues)
-                except AsyncQueue.EventLoopShutdownError:
-                    logger.warning(
-                        "proxy.py: EventLoopShutdownError because event loop is not running"
-                    )
+            for loop, queues in async_queues.items():
+                notify_result_queues(loop, queues)
 
         return keep_running
 
@@ -2217,47 +2294,29 @@ class GenerationExecutorProxy(GenerationExecutor):
         raise error from cause
 
     def _detect_worker_death_during_init(self) -> Optional[BaseException]:
-        """Detect a worker death without recording or tearing anything down.
+        """Remember an observed exit without starting teardown.
 
         The runtime checks (_check_mpi_workers, _check_remote_worker_death)
         mark the engine dead as a side effect of detection, and marking
         before the abort would defang it (see _fail_initialization), so the
         init wait loop needs detection kept separate from handling.
         """
-        dead_worker = self._worker_process_monitor.find_dead_worker()
+        dead_worker = self._observe_worker_exit()
         if dead_worker is not None:
             return RuntimeInitError(
                 f"MPI worker rank {dead_worker.rank} (pid {dead_worker.pid}) "
                 "exited unexpectedly",
                 reason="worker_died")
-        for fut in self.mpi_futures:
-            if fut.done():
-                # exception() raises CancelledError on a cancelled future,
-                # which would escape the init wait loop without the ordered
-                # teardown; a cancelled worker future still means this rank
-                # can never come up, so report it as a death instead.
-                exc = fut.exception() if not fut.cancelled() else None
-                return exc or RuntimeInitError("MPI worker exited unexpectedly",
-                                               reason="worker_died")
-        check = getattr(self.mpi_session, "check_worker_error", None)
-        if check is None:
-            return None
-        try:
-            return check()
-        except Exception as exc:  # noqa: BLE001 - detection must not die
-            logger.debug(f"check_worker_error failed (ignored): {exc!r}")
-            return None
+        return self._unexpected_worker_exit() or self._session_error()
 
     def _start_executor_workers(self, worker_kwargs):
 
         self_ref = weakref.ref(self)
 
-        def mpi_done_callback(future: concurrent.futures.Future):
-            # This is called when the MPI worker is done, so future.exception()
-            # will not block.
-            if future.exception() is not None:
-                if self_ := self_ref():
-                    self_._handle_worker_death(future.exception())
+        def mpi_done_callback(future: concurrent.futures.Future) -> None:
+            error = _worker_future_error(future)
+            if error is not None and (proxy := self_ref()) is not None:
+                proxy._handle_worker_death(error)
 
         tracer_init_kwargs = get_tracer().init_kwargs if enable_llm_tracer(
         ) else None
@@ -2277,8 +2336,11 @@ class GenerationExecutorProxy(GenerationExecutor):
         # (it is only consumed by the proxy / rank-0 leader).
         mpi_worker_kwargs = {
             k: v
-            for k, v in worker_kwargs.items() if k != 'tokenizer'
+            for k, v in worker_kwargs.items()
+            if k not in ('tokenizer', '_return_task_error')
         }
+        if self._borrowed_pool() is not None:
+            mpi_worker_kwargs["_return_task_error"] = True
         worker_process_identities_signal = (
             self.WORKER_PROCESS_IDENTITIES_SIGNAL
             if self._can_monitor_worker_processes() else None)
@@ -2331,6 +2393,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         worker_processes_registered = False
 
         while True:
+            status = None
             if self.worker_init_status_queue.poll(1):
                 status = self.worker_init_status_queue.get()
                 # Send ACK to the worker
@@ -2349,11 +2412,12 @@ class GenerationExecutorProxy(GenerationExecutor):
 
                 # Backward compatibility for workers that only publish their
                 # identities together with READY.
-                if (signal == self.READY_SIGNAL
-                        and not worker_processes_registered):
+                if signal != self.READY_SIGNAL:
+                    return status
+                if not worker_processes_registered:
                     self._register_worker_processes(status)
-                return status
 
+            # A queued READY must not hide a rank that already exited.
             death = self._detect_worker_death_during_init()
             if death is not None:
                 # A non-leader rank that fails here has no status queue, so its
@@ -2368,6 +2432,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 message = f"Executor worker died during initialization: {death}"
                 logger.error(message)
                 self._fail_initialization(RuntimeError(message), death)
+            if status is not None:
+                return status
             self._handle_background_error()
 
     def _register_worker_processes(self, status: tuple) -> None:
@@ -2434,7 +2500,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                     return
                 self.doing_shutdown = True
 
-        self._worker_process_monitor.close()
+        # Keep process handles through the worker wait. A peer can still exit
+        # after the sentinel or after its task returned.
+        if self._observe_worker_exit() is not None:
+            self._release_mpi_joins(force=True)
 
         # Wake the error monitor thread immediately so it exits cleanly
         if hasattr(self, '_shutdown_event'):
@@ -2529,6 +2598,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                                   int]] = (("cancel", request.id) if isinstance(
                                       request, CancellingRequest) else None)
         sender_for_wire: object = self._request_sender
+        wire_rejected = False
         if ((is_submission or dedup_key is not None)
                 and self._request_sender is not None
                 and hasattr(self._request_sender, "close_submissions")):
@@ -2537,10 +2607,13 @@ class GenerationExecutorProxy(GenerationExecutor):
             class _SenderPolicyView:
 
                 def send(self, payload, *, on_drop=None):
-                    return parent_sender.send(payload,
-                                              on_drop=on_drop,
-                                              is_submission=is_submission,
-                                              dedup_key=dedup_key)
+                    nonlocal wire_rejected
+                    accepted = parent_sender.send(payload,
+                                                  on_drop=on_drop,
+                                                  is_submission=is_submission,
+                                                  dedup_key=dedup_key)
+                    wire_rejected = accepted is False
+                    return accepted
 
             sender_for_wire = _SenderPolicyView()
         wire_mode = self._serve_engine_wire_mode
@@ -2568,15 +2641,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                                                     None),
                                   pre_send_check=pre_send_check):
                 return True
-            # In strict mode a False return only occurs when a closed
-            # _RequestSender dropped the frame during shutdown; never fall back
-            # to pickle.
-            if wire_mode == "strict":
-                return False
-            if self._request_sender is not None and (
-                    getattr(self._request_sender, "_closed", False) or
-                (is_submission and getattr(self._request_sender,
-                                           "_submissions_closed", False))):
+            # A sender rejection ran the frame's drop callback. A pickle
+            # retry would send descriptors that it already reclaimed.
+            if wire_mode == "strict" or wire_rejected:
                 return False
         if (isinstance(request, GenerationRequest)
                 and request.sampling_params._begin_suppress_token_ids):
@@ -2595,17 +2662,57 @@ class GenerationExecutorProxy(GenerationExecutor):
                     begin_suppress_token_ids=sp._begin_suppress_token_ids)
             ]
             sp._begin_suppress_token_ids = ()
+        on_drop = None
+        if is_submission and (request.multimodal_params is not None
+                              or request.disaggregated_params is not None):
+            from ...executor.zmq_wire.tensor_handles import (
+                release_external_tensor_handle, request_tensor_handles,
+                tensor_export_key, validate_cpu_exports)
+
+            # Keep only the descriptors in the payload. The caller can
+            # discard its input containers after serialization.
+            handles = list(request_tensor_handles(request))
+            pending = {tensor_export_key(h): h for h in handles}
+
+            def release_pending() -> None:
+                while pending:
+                    release_external_tensor_handle(pending.popitem()[1])
+
+            if pending:
+                on_drop = release_pending
+                if wire_mode == "off":
+                    try:
+                        validate_cpu_exports(handles)
+                    except ValueError:
+                        release_pending()
+                        raise
+
         if self._request_sender is None:
             self.request_queue.put(request)
             return True
+        if wire_mode == "auto" and (
+                getattr(self._request_sender, "_closed", False) or
+            (is_submission
+             and getattr(self._request_sender, "_submissions_closed", False))):
+            if on_drop is not None:
+                on_drop()
+            return False
+        try:
+            payload = pickle.dumps(request, pickle.HIGHEST_PROTOCOL)
+        except BaseException:
+            if on_drop is not None:
+                on_drop()
+            raise
         if hasattr(self._request_sender, "close_submissions"):
-            accepted = self._request_sender.send(pickle.dumps(
-                request, pickle.HIGHEST_PROTOCOL),
-                                                 is_submission=is_submission,
-                                                 dedup_key=dedup_key)
-        else:
             accepted = self._request_sender.send(
-                pickle.dumps(request, pickle.HIGHEST_PROTOCOL))
+                payload,
+                is_submission=is_submission,
+                dedup_key=dedup_key,
+                **({
+                    "on_drop": on_drop
+                } if on_drop is not None else {}))
+        else:
+            accepted = self._request_sender.send(payload)
         return accepted is not False
 
     def _close_request_sender(self, send_sentinel: bool = False) -> None:
@@ -2708,6 +2815,109 @@ class GenerationExecutorProxy(GenerationExecutor):
             abandon()
         return True
 
+    def _wait_for_worker_shutdown(self) -> None:
+        """Bound all worker waits by one deadline, including a late failure."""
+        deadline = time.monotonic() + self._WORKER_SHUTDOWN_TIMEOUT_S
+        pending = set(self.mpi_futures)
+        while True:
+            for future in tuple(pending):
+                if future.done():
+                    pending.remove(future)
+                    error = _worker_future_error(future)
+                    if error is not None:
+                        # A waiter can run before the completion callback.
+                        self._handle_worker_death(error)
+                        super()._set_fatal_error(error)
+            if self._observe_worker_exit() is not None:
+                self._check_mpi_workers()
+                return
+            if (error := self._session_error()) is not None:
+                self._release_mpi_joins(force=True)
+                self._set_fatal_error(error)
+                return
+            if not pending:
+                return
+            if self._engine_dead:
+                deadline = min(deadline, time.monotonic() + 5.0)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stuck = [
+                    i for i, f in enumerate(self.mpi_futures) if f in pending
+                ]
+                error = TimeoutError(
+                    f"MPI worker future(s) {stuck} timed out on shutdown")
+                logger.warning(str(error))
+                self._release_mpi_joins(force=True)
+                self._mark_engine_dead(error)
+                return
+            concurrent.futures.wait(
+                pending,
+                timeout=min(0.1, remaining),
+                return_when=concurrent.futures.FIRST_COMPLETED)
+
+    def _close_worker_monitor(self) -> bool:
+        """Drain process exits and retain request buffers until intake stops."""
+        monitor = getattr(self, "_worker_process_monitor", None)
+        if self._observe_worker_exit(final=True) is not None:
+            self._check_mpi_workers()
+        elif not self._engine_dead and isinstance(
+                getattr(self, "mpi_session", None), RemoteMpiCommSessionClient):
+            self._check_remote_worker_death()
+        futures = tuple(self.mpi_futures)
+        stopped = self._rank0_process_dead or (bool(futures) and
+                                               _worker_tasks_returned(futures))
+        if (self._engine_dead and not stopped and futures
+                and self._serve_engine_wire_mode != "off"
+                and self._wire_session_key is not None and sys is not None
+                and not sys.is_finalizing()):
+            # reset_proxy_wire_state(unlink_pending_shm=False) drops tracking.
+            # Keep the session key until the last task returns or rank 0 exits.
+            from .zmq_wire import (_PROXY_PENDING_SHM, _PROXY_SEQ_LOCK,
+                                   reset_proxy_wire_state)
+            key = self._wire_session_key
+            frontend_id = self._frontend_id
+            with _PROXY_SEQ_LOCK:
+                unread = (key, frontend_id) in _PROXY_PENDING_SHM
+
+            def reset() -> None:
+                reset_proxy_wire_state(frontend_id, session_key=key)
+
+            if unread and monitor is not None and monitor.is_monitoring_rank(0):
+
+                def watch_leader() -> None:
+                    try:
+                        while not _worker_tasks_returned(futures):
+                            if monitor.find_dead_worker(rank=0) is not None:
+                                break
+                            time.sleep(0.1)
+                        reset()
+                    finally:
+                        monitor.close()
+
+                try:
+                    threading.Thread(target=watch_leader,
+                                     name="proxy_deferred_shm_sweep",
+                                     daemon=True).start()
+                    return False
+                except RuntimeError as exc:
+                    logger.warning(f"Cannot monitor request SHM cleanup: {exc}")
+
+            def completed(_: concurrent.futures.Future) -> None:
+                if _worker_tasks_returned(futures):
+                    reset()
+
+            if unread:
+                for future in futures:
+                    future.add_done_callback(completed)
+            else:
+                self._reset_proxy_wire_state(unlink_pending_shm=False)
+        else:
+            self._reset_proxy_wire_state(
+                unlink_pending_shm=stopped or not self._engine_dead)
+        if monitor is not None:
+            monitor.close()
+        return stopped
+
     def shutdown(self):
         if not getattr(self, "workers_started", False):
             self._close_frontend_services()
@@ -2718,7 +2928,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 sentinel_err = exc
             self._abandon_request_queue_if_sender_alive()
             self._cleanup_multi_frontend_ipc_dir()
-            self._reset_proxy_wire_state()
+            if not self._monitor_closed:
+                self._reset_proxy_wire_state()
             if sentinel_err is not None:
                 raise sentinel_err
             return
@@ -2728,43 +2939,7 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         logger_debug('Proxy.shutdown...\n', "yellow")
 
-        # An abruptly-killed worker world (MPI_Abort, SIGKILL, OOM) never
-        # completes its mpi4py futures: give them one short collective grace
-        # instead of blocking on each, and skip the ones still pending.
-        if self._engine_dead:
-            concurrent.futures.wait(self.mpi_futures, timeout=5.0)
-        else:
-            # A worker that dies *after* delivering its results (e.g. a segfault
-            # in its own teardown) queues no error, so _engine_dead is still
-            # False. Bound the wait with one deadline shared by all futures so
-            # that cannot wedge shutdown; pre_shutdown has already asked the
-            # workers to quit.
-            _, pending = concurrent.futures.wait(
-                self.mpi_futures, timeout=self._WORKER_SHUTDOWN_TIMEOUT_S)
-            if pending:
-                stuck = [
-                    i for i, f in enumerate(self.mpi_futures) if f in pending
-                ]
-                logger.warning(
-                    f"MPI worker future(s) {stuck} did not complete within "
-                    f"{self._WORKER_SHUTDOWN_TIMEOUT_S}s of shutdown; treating "
-                    "the worker world as dead")
-                # Route the rest of teardown through the dead-engine path:
-                # skip the stuck futures, bound the dispatcher join and
-                # abandon (rather than join) the session.
-                self._mark_engine_dead(
-                    TimeoutError(
-                        f"MPI worker future(s) {stuck} timed out on shutdown"))
-
-        for f in self.mpi_futures:
-            if self._engine_dead and not f.done():
-                continue
-            try:
-                f.result()
-            except:
-                # The errors are already captured in mpi_done_callback, ignored
-                # here
-                pass
+        self._wait_for_worker_shutdown()
 
         # step2: notify the background threads to quit
         if (hasattr(self, '_error_monitor_thread')
@@ -2784,6 +2959,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                    ) and self._profile_control_executor is not None:
             self._profile_control_executor.shutdown(wait=True)
             self._profile_control_executor = None
+
+        # Retire before a terminal result can wake the pool owner.
+        rank0_gone = self._close_worker_monitor()
 
         # step3: finish all remaining work
         self._close_frontend_services()
@@ -2819,20 +2997,14 @@ class GenerationExecutorProxy(GenerationExecutor):
         # owning ``_profile_control_executor`` was just drained above.
         if self.profile_ack_queue is not None:
             self.profile_ack_queue.close()
-        self._reset_proxy_wire_state()
-
-        mpi_futures = getattr(self, "mpi_futures", None)
-        rank0_gone = bool(getattr(self, "_rank0_process_dead",
-                                  False)) or (bool(mpi_futures)
-                                              and all(f.done()
-                                                      for f in mpi_futures))
         if (not dispatcher_still_alive and rank0_gone
                 and getattr(self, "_num_frontends", 1) <= 1):
             self._sweep_worker_response_shm()
 
         self.workers_started = False
         if self._owns_mpi_session:
-            if self._engine_dead:
+            if self._engine_dead and (self._borrowed_pool() is None
+                                      or self._mpi_joins_released):
                 # Anything joining a dead worker world blocks forever.
                 self.mpi_session.abandon()
             else:
@@ -2948,6 +3120,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                 executor=self,
                 disaggregated_params=request.disaggregated_params,
                 logprob_params=logprob_params)
+            from .rpc_proxy_mixin import _UnreadResponses
+
+            _UnreadResponses(result)
             if frontend_postproc is not None or thinking is not None:
                 result._postproc_terminal_published = threading.Event()
             lock = getattr(self, "_thinking_lock", None)

@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import errno
+import json
+import pickle
 import subprocess
+import sys
 import threading
 from collections.abc import AsyncIterator, Iterator
-from concurrent.futures import CancelledError, Future
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,15 +19,20 @@ import zmq
 
 from tensorrt_llm.executor import rpc_worker, rpc_worker_mixin
 from tensorrt_llm.executor.base_worker import BaseWorker
+from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.rpc import (
     RPCCancelled,
     RPCClient,
     RPCError,
     RPCServer,
     RPCStreamingError,
+    RPCTimeout,
 )
+from tensorrt_llm.executor.rpc.rpc_client import RPCNotSent
 from tensorrt_llm.executor.rpc.rpc_common import RPCRequest, RPCResponse, get_unique_ipc_addr
 from tensorrt_llm.executor.rpc_worker import RpcWorker
+from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -45,6 +54,12 @@ async def test_only_registered_controls_receive_callbacks_and_errors_decode() ->
 
         def echo(self, value: int) -> int:
             return value
+
+        def cancel(self) -> None:
+            raise RPCCancelled("Server is shutting down, request cancelled")
+
+        def missing(self, number: int) -> None:
+            raise OSError(number, "missing shard", "weights.safetensors")
 
         def fail(self, cancel: bool) -> None:
             if cancel:
@@ -69,6 +84,34 @@ async def test_only_registered_controls_receive_callbacks_and_errors_decode() ->
                 assert type(error.cause) is (TimeoutError if cancel else RuntimeError)
                 assert ("deadline" if cancel else "worker") in str(error.cause)
                 assert error.traceback
+            assert await client.echo(3).remote_async(timeout=5) == 3
+        with pytest.raises(RPCCancelled) as cancelled:
+            await client.cancel().remote_async(timeout=5)
+        assert cancelled.value.cause is None
+        assert client.echo(4).remote(timeout=5) == 4
+        for number, expected in ((errno.ENOENT, FileNotFoundError), (errno.EIO, OSError)):
+            with pytest.raises(RPCError) as missing:
+                client.missing(number).remote(timeout=5)
+            cause = missing.value.cause
+            assert type(cause) is expected
+            assert cause.errno == number and cause.filename == "weights.safetensors"
+            assert cause.strerror == "missing shard"
+
+
+@pytest.mark.asyncio
+async def test_server_timeout_does_not_claim_the_handler_rejected_the_call() -> None:
+    async def pending() -> None:
+        await asyncio.Event().wait()
+
+    with RPCServer(SimpleNamespace(hold=pending)) as server:
+        response = await asyncio.wait_for(
+            server._process_request(
+                RPCRequest("1", method_name="hold", args=(), kwargs={}, timeout=0.01)
+            ),
+            2,
+        )
+        assert isinstance(response.error, RPCTimeout)
+        assert response.error.cause is None
 
 
 def test_shutdown_bypasses_long_poll_and_backpressured_reply(
@@ -186,11 +229,20 @@ def _rank_zero(
 def test_lost_cleanup_reply_wakes_followers_from_rank_task(
     retryable: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    worker = RpcWorker()
+    worker = RpcWorker(num_workers=2)
     commands = []
     original = RPCServer._put_response
+    reading, preparing = threading.Event(), threading.Event()
+
+    def shutdown(self: BaseWorker) -> None:
+        preparing.set()
+        if not retryable:
+            assert reading.wait(5)
 
     async def put(server: RPCServer, req: RPCRequest, response: RPCResponse) -> None:
+        if req.method_name == "fetch_kv_cache_capacity_async":
+            reading.set()
+            await asyncio.wait_for(server._shutdown_event.wait(), 5)
         if req.method_name == "shutdown" and (retryable or response.error is None):
             raise zmq.Again()
         await original(server, req, response)
@@ -202,14 +254,18 @@ def test_lost_cleanup_reply_wakes_followers_from_rank_task(
     )
     monkeypatch.setattr(rpc_worker, "mpi_comm", lambda: comm)
     monkeypatch.setattr(BaseWorker, "setup_engine", lambda self: None)
-    monkeypatch.setattr(BaseWorker, "shutdown", lambda self: None)
+    monkeypatch.setattr(BaseWorker, "shutdown", shutdown)
+    monkeypatch.setattr(worker, "fetch_kv_cache_capacity", lambda: {"blocks": 17})
     monkeypatch.setattr(RPCServer, "_put_response", put)
     with _rank_zero(worker, False, monkeypatch) as (client, rank):
         client.setup_engine().remote(timeout=5)
         reply = client._control_future("shutdown", timeout=5)
         if not retryable:
+            assert preparing.wait(5)
+            capacity = client.fetch_kv_cache_capacity_async().remote_future(timeout=5)
             with pytest.raises(RPCError, match="Failed to send"):
                 reply.result(timeout=5)
+            assert json.loads(capacity.result(timeout=5)) == {"blocks": 17}
         with pytest.raises(RuntimeError, match="Failed to send RPC shutdown"):
             rank.result(timeout=5)
         assert commands == [("test-rank-zero", "abort")]
@@ -334,3 +390,224 @@ async def test_unroutable_stream_batch_is_discarded_once(monkeypatch: pytest.Mon
         server.bind(get_unique_ipc_addr())
         assert await asyncio.wait_for(server._send_response(req, response), 5) is None
     discard.assert_called_once_with(response.result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_wire_shutdown_rejects_next_call_without_sending(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    busy, queued = threading.Event(), threading.Event()
+
+    async def hold() -> None:
+        busy.set()
+        await asyncio.Event().wait()
+
+    with RPCServer(SimpleNamespace(hold=hold), num_workers=1) as server:
+        server.bind(get_unique_ipc_addr())
+        server.start()
+        with RPCClient(server.address, hmac_key=server.hmac_key) as client:
+            sent = []
+            put = client._client_socket.put_async
+
+            async def send(req: RPCRequest) -> None:
+                await put(req)
+                sent.append(req.method_name)
+                if req.method_name == "queued":
+                    queued.set()
+
+            monkeypatch.setattr(client._client_socket, "put_async", send)
+            await client.hold().remote_async(need_response=False)
+            assert await asyncio.to_thread(busy.wait, 3)
+            call = client.queued()
+            pending = asyncio.ensure_future(
+                call.remote_streaming(timeout=5).__anext__()
+                if streaming
+                else call.remote_async(timeout=5)
+            )
+            assert await asyncio.to_thread(queued.wait, 3)
+            # The caller cannot consume its reply until shutdown returns.
+            server.shutdown()
+            with pytest.raises(RPCCancelled):
+                await pending
+            with pytest.raises(RPCNotSent):
+                client.echo().remote(timeout=2)
+            assert sent == ["hold", "queued"]
+
+
+@pytest.mark.asyncio
+async def test_drain_releases_queued_exports_after_a_reply_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker = RpcWorker()
+    server = RPCServer(worker)
+    server._requests = asyncio.Queue()
+    server._CONTROL_SEND_TIMEOUT = 0.1
+    started = asyncio.Event()
+
+    async def blocked(*args: object) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "_send_response", blocked)
+    server._requests.put_nowait(RPCRequest("first", method_name="echo", args=(), kwargs={}))
+    view = torch.zeros(1)
+    handles = [SharedTensorContainer.from_tensor(view).dump_to_dict() for _ in range(3)]
+    # The legacy handoff repeats one untagged export in a separate dictionary.
+    handles[0].pop("trtllm_export_id")
+    request = GenerationRequest(
+        [1],
+        SamplingParams(max_tokens=1),
+        multimodal_params=MultimodalParams(multimodal_data={"multimodal_embedding": handles}),
+        disaggregated_params=DisaggregatedParams(
+            multimodal_embedding_handles=[dict(handles[0]), dict(handles[1])]
+        ),
+    )
+    server._requests.put_nowait(
+        RPCRequest("later", method_name="submit", args=(request,), kwargs={}, need_response=False)
+    )
+    release = Mock(wraps=SharedTensorContainer.release_dict)
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", release)
+    await asyncio.wait_for(server._drain_pending_requests(), 3)
+    assert started.is_set() and server._requests.empty()
+    assert release.call_count == 3
+    assert request.disaggregated_params.multimodal_embedding_handles is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_releases_only_unstarted_submits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = RpcWorker()
+    entered, resume = threading.Event(), threading.Event()
+    started, released = [], []
+
+    def submit(value: str) -> None:
+        started.append(value)
+        entered.set()
+        assert resume.wait(5)
+
+    monkeypatch.setattr(worker, "submit", submit)
+    monkeypatch.setattr(worker, "_discard_submit", released.append)
+    with RPCServer(worker, num_workers=1, async_run_task=True) as server:
+
+        def dispatch(value: str) -> asyncio.Task:
+            req = RPCRequest(value, method_name="submit", args=(value,), kwargs={}, timeout=5)
+            return asyncio.create_task(server._process_request(req))
+
+        try:
+            running = dispatch("running")
+            assert await asyncio.to_thread(entered.wait, 3)
+            queued = dispatch("queued")
+            await asyncio.sleep(0)
+            for task in (running, queued):
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            resume.set()
+            assert isinstance(server._executor, ThreadPoolExecutor)
+            server._executor.shutdown()
+    assert started == ["running"]
+    assert released == ["queued"]
+
+
+def test_only_unaliased_int32_encoder_lists_can_be_compacted() -> None:
+    def rpc(tokens: list, *, alias: bool = False) -> RPCRequest:
+        request = GenerationRequest(
+            [1], SamplingParams(max_tokens=1), encoder_input_token_ids=tokens
+        )
+        if alias:
+            request.multimodal_params = MultimodalParams(multimodal_data={"tokens": tokens})
+        return pickle.loads(
+            pickle.dumps(RPCRequest("1", method_name="submit", args=(request,), kwargs={}))
+        )
+
+    values = [-(1 << 31), 1234, (1 << 31) - 1]
+    with RPCServer(RpcWorker()) as server:
+        server._requests = asyncio.Queue()
+        first, waiting = rpc(values), rpc(values)
+        server._queue_request(first)
+        server._queue_request(waiting)
+        assert first.args[0].encoder_input_token_ids == values
+        assert server._requests.get_nowait() is first
+        if sys.implementation.name == "cpython":
+            assert waiting.args[0].encoder_input_token_ids is None
+        assert server._unpack(server._requests.get_nowait()) is waiting
+        assert type(waiting.args[0].encoder_input_token_ids) is list
+        assert waiting.args[0].encoder_input_token_ids == values
+    held = rpc(values)
+    owner = held.args[0]
+    assert RpcWorker._rpc_compact_request(held) is None
+    assert owner.encoder_input_token_ids == values
+    aliased = rpc(values, alias=True)
+    assert RpcWorker._rpc_compact_request(aliased) is None
+    assert (
+        aliased.args[0].encoder_input_token_ids
+        is aliased.args[0].multimodal_params.multimodal_data["tokens"]
+    )
+    for invalid in ([True], [1 << 31], [1.0], [[1]]):
+        req = rpc(invalid)
+        assert RpcWorker._rpc_compact_request(req) is None
+        assert req.args[0].encoder_input_token_ids == invalid
+
+
+def test_capacity_and_transport_stop_during_collective_prepare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = RpcWorker()
+    worker._rpc_shutdown_state = "running"
+    worker._rpc_collective_shutdown = True
+    worker.engine = SimpleNamespace(get_kv_cache_capacity=lambda: {"blocks": 17})
+    entered, resume = threading.Event(), threading.Event()
+    comm = Mock(allgather=lambda local: [local])
+    monkeypatch.setattr(rpc_worker, "mpi_comm", lambda: comm)
+    monkeypatch.setattr(rpc_worker, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(worker, "fetch_kv_cache_capacity", worker.engine.get_kv_cache_capacity)
+
+    def shutdown(self: BaseWorker) -> None:
+        entered.set()
+        assert resume.wait(5)
+
+    monkeypatch.setattr(BaseWorker, "shutdown", shutdown)
+    with RPCServer(worker, num_workers=2) as server:
+        server.bind(get_unique_ipc_addr())
+        server.start()
+        with RPCClient(server.address, hmac_key=server.hmac_key) as client:
+            received = threading.Event()
+            get = server._client_socket.get_async_noblock
+            states = []
+            check = worker._check_rpc_transport_shutdown
+
+            async def receive(**kwargs: object) -> tuple:
+                req, identity = await get(**kwargs)
+                if req.method_name == "_rpc_shutdown":
+                    received.set()
+                return req, identity
+
+            def check_stop() -> None:
+                states.append(worker._rpc_shutdown_state)
+                check()
+
+            monkeypatch.setattr(server._client_socket, "get_async_noblock", receive)
+            monkeypatch.setattr(worker, "_check_rpc_transport_shutdown", check_stop)
+            prepare = client._control_future("shutdown", timeout=5)
+            try:
+                assert entered.wait(3)
+                snapshot = client.fetch_kv_cache_capacity_async().remote(timeout=1)
+                assert json.loads(snapshot) == {"blocks": 17}
+                stop = client._rpc_shutdown().remote_future(timeout=5)
+                assert received.wait(3)
+            finally:
+                resume.set()
+            prepare.result(timeout=3)
+            with pytest.raises(RPCError, match="before collective shutdown commits"):
+                stop.result(timeout=3)
+            assert states == ["ready"]
+            client.commit_shutdown().remote(timeout=3)
+            comm.bcast.assert_called_once_with("commit", root=0)

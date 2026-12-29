@@ -92,3 +92,4 @@ class RPCResponse:
     is_streaming: bool = False  # True if more responses coming
     chunk_index: int = 0  # For ordering streaming responses
     stream_status: Literal['start', 'data', 'end', 'error'] = 'data'
+    server_stopped: bool = False  # A request error alone does not imply server shutdown.

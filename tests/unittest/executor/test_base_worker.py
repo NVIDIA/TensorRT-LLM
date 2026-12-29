@@ -1,10 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-import importlib
-import importlib.util
 import pickle
 import re
-import sys
 import time
 import warnings
 import weakref
@@ -13,7 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, RLock
-from types import MethodType, ModuleType, SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
@@ -50,7 +47,8 @@ from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
                                          context_length_exceeded_message)
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
+from tensorrt_llm.llmapi.engine_client.rpc_proxy import \
+    GenerationExecutorRpcProxy
 from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
@@ -1357,47 +1355,13 @@ def test_context_token_worker_rejects_closed_admission_before_reserving(
     worker._context_cancellation_reservations.reserve.assert_not_called()
 
 
-def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
-    """Load the real Ray executor with cluster-only imports stubbed."""
-    importlib.import_module("tensorrt_llm.executor.ray.utils")
-    dependencies = {
-        name: ModuleType(name)
-        for name in (
-            "ray",
-            "ray.util",
-            "ray.util.placement_group",
-            "ray.util.scheduling_strategies",
-            "tensorrt_llm.executor.ray.gpu_worker",
-        )
-    }
-    placement = dependencies["ray.util.placement_group"]
-    placement.get_current_placement_group = MagicMock()
-    placement.placement_group = MagicMock()
-    dependencies[
-        "ray.util.scheduling_strategies"].PlacementGroupSchedulingStrategy = MagicMock(
-        )
-    gpu_worker = dependencies["tensorrt_llm.executor.ray.gpu_worker"]
-    gpu_worker.RayGPUWorker = MagicMock()
-    gpu_worker.RayWorkerWrapper = MagicMock()
-    for name, module in dependencies.items():
-        monkeypatch.setitem(sys.modules, name, module)
-    package_root = Path(base_worker.__file__).parents[1]
-    source = package_root / "llmapi/engine_client/ray_executor.py"
-    spec = importlib.util.spec_from_file_location(
-        "tensorrt_llm.llmapi.engine_client._submit_test", source)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.RayExecutor
-
-
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("executor_kind", ["rpc", "ray"])
+@pytest.mark.parametrize("executor_kind", ["rpc", "RayExecutor"])
 @pytest.mark.parametrize("unsupported_adapter", [False, True])
 def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
-        monkeypatch: pytest.MonkeyPatch, executor_kind: str,
+        ray_executor_cls: type, executor_kind: str,
         unsupported_adapter: bool) -> None:
-    executor_class = RpcExecutorMixin if executor_kind == "rpc" else _load_ray_executor(
-        monkeypatch)
+    executor_class = GenerationExecutorRpcProxy if executor_kind == "rpc" else ray_executor_cls
     if unsupported_adapter:
         with pytest.warns(DeprecationWarning,
                           match="prompt_adapter_request is deprecated"):
@@ -1411,27 +1375,34 @@ def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
             prompt_token_ids=[10, 11],
             sampling_params=SamplingParams(max_tokens=1))
     peer_result = object()
-    proxy = MagicMock(_results={8: peer_result},
-                      _fatal_error=None,
-                      _handle_background_error=None,
-                      doing_shutdown=False)
-    proxy._get_next_client_id.return_value = 7
-    proxy._get_logprob_params.return_value = None
+    proxy: Any = object.__new__(executor_class)
+    proxy._results = {8: peer_result}
+    proxy._last_client_id = 6
+    proxy._rpc_results_lock = Lock()
+    proxy._shutdown_event = Event()
+    proxy._fatal_error = None
+    proxy.doing_shutdown = False
+    if executor_kind == "RayExecutor":
+        proxy._memory_control_lock = RLock()
+        proxy._memory_operation_active = None
+        proxy._memory_control_failed = False
+        proxy._memory_parked_tags = set()
+    proxy.rpc_client = MagicMock()
 
     if unsupported_adapter:
         with pytest.raises(RequestRejectedError,
                            match="Prompt adapters are not supported"):
-            executor_class.submit(proxy, request)
+            proxy.submit(request)
         proxy.rpc_client.submit.assert_not_called()
-        proxy._get_next_client_id.assert_not_called()
+        assert proxy._last_client_id == 6
         assert request.id is None
         assert proxy._results == {8: peer_result}
     else:
-        result = executor_class.submit(proxy, request)
+        result = proxy.submit(request)
         proxy.rpc_client.submit.assert_called_once_with(request)
         proxy.rpc_client.submit.return_value.remote.assert_called_once_with(
             need_response=False)
-        assert request.id == 7
+        assert request.id == proxy._last_client_id == 7
         assert proxy._results == {7: result, 8: peer_result}
 
 

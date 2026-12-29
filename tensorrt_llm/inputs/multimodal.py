@@ -26,6 +26,7 @@ import torch
 import transformers as _hf
 from blake3 import blake3 as default_hasher  # noqa: F401
 
+from tensorrt_llm._tensor_export import native_export_key
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.inputs.tokenization import MediaTokenizer as _MediaTokenizer
 from tensorrt_llm.inputs.tokenization import (_can_defer_tokenization,
@@ -1264,7 +1265,7 @@ class MultimodalParams:
         if isinstance(input_data, dict):
             if operation in ("to_tensor", "detach_handles", "release_handles"
                              ) and self._is_shared_tensor_dict(input_data):
-                key = id(input_data)
+                key = native_export_key(input_data)
                 if operation == "detach_handles":
                     seen = kwargs["seen"]
                     if key not in seen:
@@ -1426,7 +1427,7 @@ class MultimodalParams:
         if data is None:
             return  # Nothing to restore
 
-        resolved: dict[int, torch.Tensor | None] = {}
+        resolved: dict[tuple, torch.Tensor | None] = {}
         try:
             restored_data = self._apply_tensor_operation(data,
                                                          "to_tensor",
@@ -1912,7 +1913,11 @@ def release_unsubmitted_exports(
     *,
     release: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
-    """Detach one-shot exports from both views of a rejected request."""
+    """Detach one-shot exports from both views of a rejected request.
+
+    Copies of a CPU export must preserve its ID. A legacy producer can
+    transfer only one untagged reference per storage in a request.
+    """
     if release is None:
         from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
         release = SharedTensorContainer.release_dict
@@ -1936,20 +1941,7 @@ def release_unsubmitted_exports(
     seen = set()
     for handle in handles:
         try:
-            # Each CPU export has a producer ID. CUDA and local handles
-            # already identify a single reference counter or token.
-            metadata = handle.get("metadata")
-            export_id = metadata.get("trtllm_export_id") if isinstance(
-                metadata, dict) else None
-            if isinstance(export_id, str):
-                key = ("cpu", export_id)
-            elif "ref_counter_handle" in handle:
-                key = ("cuda", handle["ref_counter_handle"],
-                       handle["ref_counter_offset"])
-            elif "local_token" in handle:
-                key = ("local", handle["producer_pid"], handle["local_token"])
-            else:
-                key = ("legacy", id(handle))
+            key = native_export_key(handle)
             if key not in seen:
                 seen.add(key)
                 release(handle)

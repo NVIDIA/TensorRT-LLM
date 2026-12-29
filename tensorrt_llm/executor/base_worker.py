@@ -35,6 +35,7 @@ import torch
 
 from tensorrt_llm.logger import logger
 
+from .._tensor_export import native_export_key
 from .._torch.peft.lora.manager import LoraManager
 from .._torch.pyexecutor.iteration_stats import IterationStatsRecord
 from .._torch.pyexecutor.llm_request import (LlmResponse,
@@ -1112,20 +1113,33 @@ class BaseWorker(GenerationExecutor):
                 request, "_accepts_external_tensor_results", False):
             external_tensor_clients.add(client_id)
 
-        mm_handle_ids: set[int] = set()
-        use_verified_handles = (request.multimodal_params is not None
-                                and getattr(request.multimodal_params,
-                                            "_require_verified_handles", False))
-        if (request.multimodal_params is not None
-                and request.disaggregated_params is not None):
-            from .zmq_wire.tensor_handles import (
-                _collect_external_tensor_handles, iter_verified_tensor_handles)
-            collect_handles = (iter_verified_tensor_handles
-                               if use_verified_handles else
-                               _collect_external_tensor_handles)
-            mm_handle_ids.update(
-                id(h) for h in collect_handles(
-                    request.multimodal_params.multimodal_data))
+        # Only multimodal_data goes through to_tensor. The handoff can
+        # repeat its handles or carry surplus exports that no worker opens.
+        unused_handles = {}
+        if disaggregated_params is not None:
+            handoff = (
+                getattr(disaggregated_params, "multimodal_embedding_handles",
+                        None),
+                getattr(disaggregated_params, "mrope_position_ids_handle",
+                        None),
+                getattr(disaggregated_params, "mrope_position_deltas_handle",
+                        None),
+            )
+            if any(h is not None for h in handoff):
+                from .zmq_wire.tensor_handles import (
+                    _collect_external_tensor_handles,
+                    iter_verified_tensor_handles)
+                mm = request.multimodal_params
+                verified = getattr(mm, "_require_verified_handles", False)
+                collect_handles = (iter_verified_tensor_handles if verified else
+                                   _collect_external_tensor_handles)
+                unused_handles = {
+                    native_export_key(h): h
+                    for h in collect_handles(*handoff)
+                }
+                if unused_handles and mm is not None:
+                    for h in collect_handles(mm.multimodal_data):
+                        unused_handles.pop(native_export_key(h), None)
 
         enqueued = False
         try:
@@ -1152,27 +1166,14 @@ class BaseWorker(GenerationExecutor):
                     raise RequestError(str(error)) from error
             enqueued = True
         finally:
+            if unused_handles:
+                from .zmq_wire.tensor_handles import \
+                    release_external_tensor_handle
+                for handle in unused_handles.values():
+                    release_external_tensor_handle(handle)
             if not enqueued:
                 if request.multimodal_params is not None:
                     request.multimodal_params.release_handles()
-                if request.disaggregated_params is not None:
-                    from .zmq_wire.tensor_handles import (
-                        _collect_external_tensor_handles,
-                        iter_verified_tensor_handles,
-                        release_external_tensor_handle)
-                    collect_handles = (iter_verified_tensor_handles
-                                       if use_verified_handles else
-                                       _collect_external_tensor_handles)
-
-                    dp = request.disaggregated_params
-                    for h in collect_handles(
-                            getattr(dp, "multimodal_embedding_handles", None),
-                            getattr(dp, "mrope_position_ids_handle", None),
-                            getattr(dp, "mrope_position_deltas_handle", None),
-                    ):
-                        if id(h) not in mm_handle_ids:
-                            mm_handle_ids.add(id(h))
-                            release_external_tensor_handle(h)
                 self._results.pop(client_id, None)
                 if origins is not None:
                     origins.pop(client_id, None)

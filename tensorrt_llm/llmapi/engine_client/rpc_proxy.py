@@ -12,12 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import atexit
 import copy
 import json
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, Future, wait
+from concurrent.futures import FIRST_COMPLETED, CancelledError, Future, wait
 from typing import List, Optional, Union
 
 from ...executor import mpi_session as mpi
@@ -359,11 +358,28 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         """Get serialized DataTransceiverState from worker runtime via RPC."""
         return self.rpc_client.get_data_transceiver_state().remote()
 
+    def _borrowed_batch_returned(self):
+        # Late cleanup must not inspect or retire the next borrower's batch.
+        futures = getattr(self, "worker_futures", None)
+        session = self.mpi_session
+        pool = getattr(getattr(session, "submit", None), "__self__", None)
+        return (not self._owns_mpi_session and futures
+                and isinstance(pool, (mpi.MpiCommSession, MpiPoolSession))
+                and all(mpi._rank_completed(future) for future in futures))
+
+    def _batch_error(self):
+        # A plain Future cancelled before dispatch need not wake wait().
+        if any(f.cancelled() for f in self.worker_futures):
+            return CancelledError("RPC worker future was cancelled")
+        if self._borrowed_batch_returned():
+            return None
+        return mpi.check_batch_error(self.mpi_session, self.worker_futures)
+
     def _check_worker_failure(self) -> None:
         for worker in self.worker_futures:
             if worker.done():
                 worker.result()
-        error = mpi.check_batch_error(self.mpi_session, self.worker_futures)
+        error = self._batch_error()
         if isinstance(error, BaseException):
             raise error
 
@@ -449,8 +465,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         try:
             while not call.done():
                 if failure is None:
-                    error = mpi.check_batch_error(self.mpi_session,
-                                                  self.worker_futures)
+                    error = self._batch_error()
                     if isinstance(error, BaseException):
                         failure = error
                         deadline = min(deadline, time.monotonic() + 1.0)
@@ -485,6 +500,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         except BaseException as error:
             self._stream_drain_error = error
         self._shutdown_call("commit_shutdown")
+        self._remote_done = True
 
     def abort_request(self, request_id: int) -> None:
         return self.rpc_client.abort_request(request_id).remote()
@@ -512,120 +528,38 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
     def stop_profile(self) -> None:
         return self.rpc_client.stop_engine_profile().remote(need_response=True)
 
-    _shutdown_attempt = None
-    _shutdown_owner = None
+    @property
+    def _shutdown_owner(self):
+        attempt = self._shutdown_attempt
+        return None if attempt is None else attempt.runner
+
     _stream_end = None
     _stream_drain_error: Optional[BaseException] = None
     _stream_error: Optional[BaseException] = None
-    _retry_timer: Optional[threading.Timer] = None
     _cleanup_acknowledged = False
     _close_failed = False
     _fatal_error: Optional[BaseException] = None
 
-    _joining_session = None
-    _owner_cleanup = None
+    _remote_done = False
+    _workers_finished = False
 
-    def shutdown(self):
-        self._shutdown_with_owner(None)
+    def _teardown_complete(self):
+        event = getattr(self, "_shutdown_event", None)
+        return event is not None and event.is_set() and not self._close_failed
 
-    def _shutdown_with_owner(self, cleanup, owner_session=None):
-        # The proxy and LLM can each initiate teardown. A reentrant LLM
-        # leaves its cleanup with the active attempt instead of joining it.
-        attempt = None
-        owner = False
-        succeeded = False
-        failure = None
+    def _shutdown_backend(self):
         try:
-            with self._shutdown_lock:
-                session = self._joining_session
-                if session is None:
-                    session = self.mpi_session
-                if session is None:
-                    session = owner_session
-                if session is not None:
-                    mpi.check_completion_thread(session)
-                if cleanup is not None and self._owner_cleanup is None:
-                    self._owner_cleanup = cleanup
-                attempt = self._shutdown_attempt
-                if attempt is None:
-                    if (self._shutdown_event.is_set() and not self._close_failed
-                            and self._owner_cleanup is None):
-                        return
-                    attempt = Future()
-                    owner = True
-                    self._joining_session = session
-                    self._shutdown_owner = threading.current_thread()
-                    self._shutdown_attempt = attempt
-                elif (self._shutdown_owner is threading.current_thread()
-                      or (self._shutdown_event.is_set()
-                          and self.rpc_client._in_worker_thread() is True)):
-                    return
-            if not owner:
-                while True:
-                    try:
-                        return attempt.result(timeout=0.1)
-                    except TimeoutError:
-                        if attempt.done():
-                            return attempt.result()
-
-            if self._retry_timer is not None:
-                self._retry_timer.cancel()
-                self._retry_timer = None
             if self._close_failed:
                 self._close_client()
-            elif not self._shutdown_event.is_set():
+            else:
                 self._shutdown_once()
-            succeeded = True
         except BaseException as error:
-            failure = error
-            if owner:
-                deferred = self._stream_drain_error
-                if deferred is not None and error is not deferred and error.__cause__ is None:
-                    raise error from deferred
+            deferred = self._stream_drain_error
+            if deferred is not None and error is not deferred and error.__cause__ is None:
+                raise error from deferred
             raise
         finally:
-            if owner:
-                self._complete_shutdown(attempt, succeeded, failure)
-
-    def _complete_shutdown(self, attempt, succeeded, failure):
-        # Decide whether an owner joined and settle an unowned attempt under
-        # the same lock. A late LLM caller can then claim its own cleanup.
-        release = None
-        try:
-            with self._shutdown_lock:
-                if self._shutdown_event.is_set() and not self._close_failed:
-                    atexit.unregister(self.shutdown)
-                    release = self._owner_cleanup
-                if release is None:
-                    self._settle_shutdown(attempt, succeeded, failure)
-                    return
-            release()
-        except BaseException as error:
-            if failure is None:
-                succeeded = False
-                failure = error
-                raise
-            logger.warning("Owner cleanup failed after RPC shutdown failure")
-        finally:
-            # The LLM retains its own session if its local cleanup fails.
-            if self._shutdown_attempt is attempt:
-                with self._shutdown_lock:
-                    if release is not None:
-                        self._owner_cleanup = None
-                    self._settle_shutdown(attempt, succeeded, failure)
-
-    def _settle_shutdown(self, attempt, succeeded, failure):
-        try:
-            if succeeded:
-                attempt.set_result(None)
-            else:
-                if failure is None:
-                    failure = RuntimeError("Interrupted RPC shutdown")
-                attempt.set_exception(failure)
-        finally:
             self._stream_drain_error = None
-            self._joining_session = None
-            self._shutdown_owner = self._shutdown_attempt = None
 
     def _arm_retry_drain(self) -> None:
         # Cleanup may have stopped rank zero's stream. A retry needs the
@@ -639,7 +573,9 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
         def expire():
             with self._shutdown_lock:
+                active = self._shutdown_attempt
                 if (self._retry_timer is not timer
+                        or (active is not None and active.timer is timer)
                         or self._response_loop_finished or end.is_set()):
                     return
                 error = TimeoutError(
@@ -650,14 +586,22 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
         timer = threading.Timer(self._COLLECTIVE_SHUTDOWN_TIMEOUT_S, expire)
         timer.daemon = True
-        self._retry_timer = timer
-        timer.start()
+        with self._shutdown_lock:
+            self._retry_timer = timer
+        try:
+            timer.start()
+        except BaseException:
+            # A failed timer must not orphan the consumer or mask the
+            # retryable cleanup error. Order its failure on the reader.
+            expire()
 
     def _shutdown_once(self):
         with self._rpc_results_lock:
             self.doing_shutdown = True
         try:
-            self.shutdown_remote()
+            if not self._remote_done:
+                self.shutdown_remote()
+                self._remote_done = True
         except BaseException as error:
             if (not self._cleanup_acknowledged and isinstance(error, RPCError)
                     and isinstance(error.cause, RpcCleanupError)):
@@ -672,7 +616,9 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             raise
 
         try:
-            self._finish_shutdown()
+            if not self._workers_finished:
+                self._finish_shutdown()
+                self._workers_finished = True
         except BaseException as error:
             self._retire_workers(error)
             raise
@@ -772,7 +718,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             thread.join(timeout=2.0)
         if thread and thread.is_alive() and not self._response_loop_finished:
             end = self._stream_end
-            if end is None:
+            if end is None or not self._uses_collective_shutdown():
                 return failure
             if (self._close_failed or self._stream_drain_error is None
                     or self.rpc_client._has_pending_stream_data(end)):
@@ -787,6 +733,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                          error: BaseException,
                          *,
                          launched: bool = True) -> None:
+        returned = self._borrowed_batch_returned()
         session, self.mpi_session = self.mpi_session, None
         if session is None:
             return
@@ -798,7 +745,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                     session.shutdown(wait=False)
             elif self._owns_mpi_session:
                 session.shutdown_abort(reason=error)
-            else:
+            elif not returned:
                 session.release_exit_joins()
         except BaseException as cleanup_error:
             logger.warning(f"Failed to retire RPC workers: {cleanup_error}")
@@ -821,7 +768,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         elif not self._owns_mpi_session:
             pending = set(futures)
             while pending:
-                error = mpi.check_batch_error(self.mpi_session, futures)
+                error = self._batch_error()
                 if isinstance(error, BaseException):
                     raise error
                 done, pending = wait(pending,
@@ -837,10 +784,16 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         if self.mpi_session is not None and self._owns_mpi_session:
             if collective and isinstance(self.mpi_session, MpiPoolSession):
                 # Converged. The watchdog now owns the only disconnect.
-                session, self.mpi_session = self.mpi_session, None
-                session.shutdown_abort(
-                    grace=self._COLLECTIVE_SHUTDOWN_TIMEOUT_S,
-                    raise_on_timeout=True)
+                try:
+                    self.mpi_session.shutdown_abort(
+                        grace=self._COLLECTIVE_SHUTDOWN_TIMEOUT_S,
+                        raise_on_timeout=True)
+                except Exception:
+                    # The watchdog reported a completed failure. A cancellation
+                    # before it starts instead leaves the session for retirement.
+                    self.mpi_session = None
+                    raise
+                self.mpi_session = None
                 return
             self.mpi_session.shutdown()
         self.mpi_session = None

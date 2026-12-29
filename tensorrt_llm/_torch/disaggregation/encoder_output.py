@@ -21,6 +21,7 @@ from typing import Any
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from tensorrt_llm._tensor_export import native_export_key
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.shared_tensor.shared_tensor import str_to_torch_dtype
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
@@ -140,13 +141,36 @@ def _model_digest(llm: Any) -> str:
 
 def _release(handles: list[dict]) -> bool:
     succeeded = True
+    seen = set()
     for handle in handles:
+        key = native_export_key(handle)
+        if key in seen:
+            continue
+        seen.add(key)
         try:
             SharedTensorContainer.release_dict(handle)
         except Exception as error:
             succeeded = False
             logger.error(f"Failed to release abandoned encoder export: {error}")
     return succeeded
+
+
+def _open_encoder_exports(pending: list[dict]) -> list[Any]:
+    """Remove CPU aliases once storage opens, before constructing a view can fail."""
+    resolved = {}
+    unopened = {native_export_key(h): h for h in pending}
+    try:
+        for handle in pending:
+            key = native_export_key(handle)
+            if key not in resolved:
+                container = SharedTensorContainer.from_dict(handle)
+                if key[0] in ("cpu", "untagged_cpu"):
+                    unopened.pop(key)
+                resolved[key] = container.get_local_view()
+                unopened.pop(key, None)
+        return [resolved[native_export_key(h)] for h in pending]
+    finally:
+        pending[:] = unopened.values()
 
 
 def _encoder_byte_limits(
@@ -208,12 +232,12 @@ def _result_disaggregated_params(result: Any) -> Iterator[DisaggregatedParams]:
 
 
 def release_encoder_result(result: Any) -> bool:
-    pending = {}
+    pending = []
     for params in _result_disaggregated_params(result):
         embeddings, mrope = take_encoder_exports(params)
-        for handle in [*embeddings, *(handle for handle in mrope if handle is not None)]:
-            pending.setdefault(json.dumps(handle, sort_keys=True), handle)
-    return _release(list(pending.values()))
+        pending.extend(embeddings)
+        pending.extend(handle for handle in mrope if handle is not None)
+    return _release(pending)
 
 
 class PrefillResultExports:
@@ -236,9 +260,7 @@ class PrefillResultExports:
                 value = mrope_config.get(key)
                 if isinstance(value, dict):
                     input_handles.append(value)
-        self._seen = {
-            json.dumps(handle, sort_keys=True) for handle in input_handles if handle is not None
-        }
+        self._seen = {native_export_key(handle) for handle in input_handles if handle is not None}
 
     @staticmethod
     def has_exports(result: Any) -> bool:
@@ -258,7 +280,7 @@ class PrefillResultExports:
                 ):
                     if handle is None:
                         continue
-                    key = json.dumps(handle, sort_keys=True)
+                    key = native_export_key(handle)
                     if key not in self._seen:
                         self._seen.add(key)
                         pending.append(handle)
@@ -405,10 +427,7 @@ class EncoderCache:
                 if handle is not None
             ]
             total = 0
-            for name in names:
-                handle = pending[0]
-                tensor = SharedTensorContainer.from_dict(handle).get_local_view()
-                pending.pop(0)
+            for name, tensor in zip(names, _open_encoder_exports(pending), strict=True):
                 total += tensor.numel() * tensor.element_size()
                 if total > self._max_tensor_bytes:
                     raise ValueError("encoder output exceeds the shared-cache tensor limit")

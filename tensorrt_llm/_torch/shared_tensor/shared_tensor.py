@@ -368,15 +368,15 @@ class SharedTensorContainer:
                                 storage_handle, tensor_info['storage_size'],
                                 str_to_torch_dtype(
                                     tensor_info['storage_dtype']))
+            meta_data = (tensor_info['tensor_storage_offset'],
+                         tuple(tensor_info['tensor_size']),
+                         tuple(tensor_info['tensor_stride']), False
+                         )  # requires_grad is always False for cpu tensor
             storage = reductions.rebuild_storage_filename(*storage_metadata)
             if not isinstance(storage, torch.storage.TypedStorage):
                 storage = reductions.rebuild_typed_storage(
                     storage, str_to_torch_dtype(tensor_info['storage_dtype']))
 
-            meta_data = (tensor_info['tensor_storage_offset'],
-                         tuple(tensor_info['tensor_size']),
-                         tuple(tensor_info['tensor_stride']), False
-                         )  # requires_grad is always False for cpu tensor
             tensor_handle = (torch.Tensor, storage, meta_data)
             return tensor_handle
         except KeyError as e:
@@ -549,7 +549,7 @@ class SharedTensorContainer:
                 meta_data, storage_metadata)
             # Each increment creates a distinct export, even for the same view.
             # Preserve its identity when a handoff copies or serializes the dict.
-            tensor_dict["metadata"] = {"trtllm_export_id": uuid4().hex}
+            tensor_dict["trtllm_export_id"] = uuid4().hex
             reductions.shared_cache[
                 storage_metadata[1]] = reductions.StorageWeakRef(storage)
             storage._shared_incref()

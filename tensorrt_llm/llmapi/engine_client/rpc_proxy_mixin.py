@@ -17,11 +17,11 @@ import asyncio
 import atexit
 import os
 import threading
-import weakref
 from collections import deque
 from concurrent.futures import Future
 from contextlib import AbstractContextManager, aclosing, nullcontext
 from copy import copy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, List, Optional
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
@@ -33,7 +33,7 @@ from ...executor.rpc.rpc_common import RPCCancelled, get_unique_ipc_addr
 from ...executor.utils import EngineDeadError, ErrorResponse, RequestRejectedError, is_llm_response
 from ...logger import logger
 from ..tracer import global_tracer
-from ..utils import _SyncQueue
+from ..utils import _SyncQueue, notify_result_queues, put_result_error, put_result_queue
 from .postproc_worker import PostprocWorker
 from .result import GenerationResult
 
@@ -62,6 +62,8 @@ class _UnreadResponses:
 
     def __init__(self, result: GenerationResult) -> None:
         self.frames: deque = result.aqueue._q if result.aqueue is not None else result.queue.queue
+        queue = result.aqueue if result.aqueue is not None else result.queue
+        setattr(queue, "_rpc_unread", self)
 
     def discard(self) -> None:
         while self.frames:
@@ -71,11 +73,13 @@ class _UnreadResponses:
         self.discard()
 
 
-def _notify_queues(refs: tuple[weakref.ReferenceType[_SyncQueue], ...]) -> None:
-    """A paused loop must not retain an abandoned result queue."""
-    for ref in refs:
-        if (queue := ref()) is not None:
-            queue._aq.notify()
+@dataclass
+class _RayRoute:
+    """Identity shared by both result views, independent of the reusable public ID."""
+
+    wire_id: int
+    backend_final: bool = False
+    abort_sent: bool = False
 
 
 class RpcExecutorMixin(_ExecutorBase):
@@ -89,6 +93,21 @@ class RpcExecutorMixin(_ExecutorBase):
 
     The inheriting class should call init_rpc_executor() to set up RPC client.
     """
+
+    _shutdown_attempt = None
+    _owner_cleanup = None
+    _joining_session = None
+    _ray_routes: dict[int, int] | None = None
+    _last_wire_id = -1
+    _retry_timer: threading.Timer | None = None
+
+    def shutdown(self) -> None:
+        self._shutdown_with_owner(None)
+
+    def _shutdown_with_owner(self, cleanup, owner_session=None) -> None:
+        from .executor_shutdown import shutdown_with_owner
+
+        shutdown_with_owner(self, cleanup, owner_session)
 
     def init_rpc_executor(self):
         self.rpc_addr = get_unique_ipc_addr()
@@ -151,6 +170,7 @@ class RpcExecutorMixin(_ExecutorBase):
         atexit.register(self.shutdown)
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
+        """Submit once. Do not release or replay input handles, even on a send error."""
         return self._submit_rpc(request, nullcontext())
 
     def _submit_rpc(
@@ -165,6 +185,8 @@ class RpcExecutorMixin(_ExecutorBase):
         frontend_inputs = request.multimodal_params
         unread = None
         unsent = True
+        same_request = False
+        route = None
         try:
             if request.prompt_adapter_request is not None:
                 raise RequestRejectedError(
@@ -182,7 +204,6 @@ class RpcExecutorMixin(_ExecutorBase):
                     logprob_params=logprob_params,
                 )
                 unread = _UnreadResponses(result)
-                setattr(result.queue, "_rpc_unread", unread)
                 result._rpc_shutdown_event = getattr(self, "_shutdown_event", None)
                 with self._rpc_results_lock:
                     fatal = getattr(self, "_fatal_error", None)
@@ -191,14 +212,42 @@ class RpcExecutorMixin(_ExecutorBase):
                             fatal or RuntimeError("RPC executor is shutting down")
                         ) from fatal
                     if request.id in self._results:
+                        # A final can retire this registration as soon as we unlock.
+                        same_request = (
+                            getattr(self._results[request.id], "_generation_request", None)
+                            is request
+                        )
                         raise RequestRejectedError(f"Duplicate RPC request ID: {request.id}")
                     self._results[request.id] = result
+                    if preserve_id:
+                        # Ray callers may reuse a public ID immediately. Stale
+                        # replies and cancels must never reach its successor.
+                        if self._ray_routes is None:
+                            self._ray_routes = {}
+                        wire_id = self._last_wire_id + 1
+                        if wire_id < request.id < (1 << 63):
+                            wire_id = request.id
+                        self._last_wire_id = wire_id
+                        route = _RayRoute(wire_id)
+                        result._ray_route = route
+                        self._ray_routes[wire_id] = request.id
+                if frontend_inputs is not None or request.disaggregated_params is not None:
+                    from ...executor.zmq_wire.tensor_handles import (
+                        request_tensor_handles,
+                        validate_cpu_exports,
+                    )
+
+                    validate_cpu_exports(request_tensor_handles(request))
                 with nvtx_range_debug("RPCExecutor.submit", color="green", category="Proxy"):
                     # On interruption the reader may still be serializing the request.
                     # Keep its view independent of frontend abandonment.
                     if frontend_inputs is not None:
                         request.multimodal_params = copy(frontend_inputs)
-                    call = self.rpc_client.submit(request)
+                    outbound = request
+                    if route is not None and route.wire_id != request.id:
+                        outbound = copy(request)
+                        outbound.id = route.wire_id
+                    call = self.rpc_client.submit(outbound)
                     unsent = False
                     try:
                         call.remote(need_response=False)
@@ -207,7 +256,11 @@ class RpcExecutorMixin(_ExecutorBase):
                         raise
             return result
         except BaseException:
+            if same_request:
+                raise
             with self._rpc_results_lock:
+                if route is not None and self._ray_routes is not None:
+                    self._ray_routes.pop(route.wire_id, None)
                 current = self._results.get(request.id)
                 if result is not None and current is result:
                     del self._results[request.id]
@@ -231,63 +284,101 @@ class RpcExecutorMixin(_ExecutorBase):
         if responses and not isinstance(responses[0], list):
             responses = [responses]
 
-        for batch in responses:
-            global_tracer().log_instant("RPC.get")
-            with self._rpc_results_lock:
-                for response in batch:
-                    client_id = response.client_id
-                    result = self._results.get(client_id)
-                    if result is None:
-                        undelivered.append(response)
-                        continue
-                    queue = result.queue
-                    if isinstance(queue, _SyncQueue):
-                        queue.put_nowait(response)
-                        by_loop.setdefault(queue.loop, set()).add(queue)
-                    else:
-                        queue.put(response)
-
-                    if (
-                        (
-                            is_llm_response(response)
-                            and (response.has_error() or response.result.is_final)
+        retired = []
+        result = queue = None
+        try:
+            for batch in responses:
+                global_tracer().log_instant("RPC.get")
+                with self._rpc_results_lock:
+                    for response in batch:
+                        wire_id = response.client_id
+                        routes = self._ray_routes
+                        client_id = wire_id if routes is None else routes.get(wire_id)
+                        result = self._results.get(client_id)
+                        route = getattr(result, "_ray_route", None)
+                        if result is None or (
+                            routes is not None and (route is None or route.wire_id != wire_id)
+                        ):
+                            undelivered.append(response)
+                            continue
+                        queue = result.queue
+                        terminal = (
+                            (
+                                is_llm_response(response)
+                                and (response.has_error() or response.result.is_final)
+                            )
+                            or isinstance(response, ErrorResponse)
+                            or (isinstance(response, PostprocWorker.Output) and response.is_final)
                         )
-                        or isinstance(response, ErrorResponse)
-                        or (isinstance(response, PostprocWorker.Output) and response.is_final)
-                    ):
-                        self._results.pop(client_id, None)
-
-        self._notify_results(by_loop)
-        for response in undelivered:
-            logger.warning(f"Undeliverable response for client_id: {response.client_id}")
-            release_undelivered_response(response)
+                        if route is not None:
+                            if isinstance(response, PostprocWorker.Output):
+                                route.abort_sent |= response.abort_sent
+                                route.backend_final = terminal and not response.should_abort
+                            else:
+                                route.backend_final = terminal
+                        try:
+                            put_result_queue(queue, response, notify=False)
+                        except (Exception, asyncio.CancelledError) as exc:
+                            undelivered.append(response)
+                            self._queue_error(queue, exc.with_traceback(None))
+                            terminal = True
+                        if isinstance(queue, _SyncQueue):
+                            by_loop.setdefault(queue.loop, set()).add(queue)
+                        if terminal:
+                            retired.append(self._results.pop(client_id))
+                            if routes is not None:
+                                routes.pop(wire_id, None)
+            self._notify_results(by_loop)
+        finally:
+            # An unread disposer can re-enter this executor. Drop the last
+            # references outside the lock, including on notification errors.
+            result = queue = None
+            by_loop.clear()
+            retired.clear()
+            for response in undelivered:
+                release_undelivered_response(response)
 
     def _fail_rpc_results(self, cause: BaseException) -> None:
         """Publish a terminal error after the last batch from the reader."""
         by_loop = {}
-        with self._rpc_results_lock:
-            for result in self._results.values():
-                if result is None:
-                    continue
-                queue = result.queue
-                error = EngineDeadError(cause)
-                if isinstance(queue, _SyncQueue):
-                    queue.put_nowait(error)
-                    by_loop.setdefault(queue.loop, set()).add(queue)
-                else:
-                    queue.put(error)
-            self._results.clear()
-        self._notify_results(by_loop)
+        result = queue = None
+        retired = []
+        try:
+            with self._rpc_results_lock:
+                retired = list(self._results.values())
+                for result in retired:
+                    if result is None:
+                        continue
+                    queue = result.queue
+                    self._queue_error(queue, cause)
+                    if isinstance(queue, _SyncQueue):
+                        by_loop.setdefault(queue.loop, set()).add(queue)
+                self._results.clear()
+                if self._ray_routes is not None:
+                    self._ray_routes.clear()
+            self._notify_results(by_loop)
+        finally:
+            result = queue = None
+            by_loop.clear()
+            retired.clear()
+
+    @staticmethod
+    def _queue_error(queue, cause):
+        try:
+            put_result_error(queue, EngineDeadError(cause), notify=False)
+        except (Exception, asyncio.CancelledError) as error:
+            # A damaged queue must not strand the other consumers.
+            error.__traceback__ = None
+            logger.error(f"Failed to publish terminal RPC result: {type(error).__name__}")
 
     @staticmethod
     def _notify_results(by_loop: dict[asyncio.AbstractEventLoop, set[_SyncQueue]]) -> None:
-        for loop, queues in by_loop.items():
-            try:
-                loop.call_soon_threadsafe(_notify_queues, tuple(map(weakref.ref, queues)))
-            except RuntimeError:
-                # Synchronous readers can still consume the deque after loop closure.
-                if not loop.is_closed():
-                    raise
+        try:
+            for loop, queues in by_loop.items():
+                notify_result_queues(loop, queues)
+        finally:
+            for queues in by_loop.values():
+                queues.clear()
 
     @staticmethod
     def _discard_responses(responses: list) -> None:

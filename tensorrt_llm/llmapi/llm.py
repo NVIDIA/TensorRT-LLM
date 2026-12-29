@@ -121,12 +121,15 @@ def _release_unsubmitted_exports(
 
 def _release_unused_exports(handles: list[dict[str, Any]],
                             retained: list[dict[str, Any]]) -> None:
-    """Match aliases one for one. Independent exports can have equal descriptors."""
+    """Keep all aliases of a retained export and release each unused export once."""
+    from tensorrt_llm._tensor_export import native_export_key
     from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    seen = {native_export_key(h) for h in retained}
     for handle in handles:
-        if handle in retained:
-            retained.remove(handle)
+        key = native_export_key(handle)
+        if key in seen:
             continue
+        seen.add(key)
         try:
             SharedTensorContainer.release_dict(handle)
         except Exception as error:
@@ -2422,25 +2425,40 @@ class BaseLLM:
 
     @set_api_status("beta")
     def shutdown(self) -> None:
+        """Stop the executor and release resources owned by this LLM.
+
+        Do not call this synchronously from a signal handler. Notify the
+        lifecycle owner and wake it even if it is waiting for results. Run
+        shutdown in normal cleanup after submission returns or unwinds,
+        including on errors, without waiting for generation to finish.
+        """
         try:
             self._shutdown_resources()
         finally:
             self._record_usage_shutdown()
+            # A worker Future or a session may retain this exception's
+            # traceback until process exit. Leave only the owned handles.
+            del self
 
     def _shutdown_resources(self) -> None:
         """Release executors and any LLM-owned MPI session."""
         executor = getattr(self, "_executor", None)
+        if executor is not None and hasattr(type(executor),
+                                            "_shutdown_with_owner"):
+            from .engine_client.executor_shutdown import OwnerCleanup
+
+            cleanup = self.__dict__.setdefault("_owner_cleanup",
+                                               OwnerCleanup(self))
+            session = getattr(self, "mpi_session", None)
+            del self
+            executor._shutdown_with_owner(cleanup, session)
+            return
+        cleanup = self.__dict__.get("_owner_cleanup")
+        if cleanup is not None:
+            del self
+            cleanup()
+            return
         if executor is not None:
-            if hasattr(type(executor), "_shutdown_with_owner"):
-
-                def release_owner():
-                    if getattr(self, "_executor", None) is executor:
-                        self._release_owner_resources()
-                        self._executor = None
-
-                executor._shutdown_with_owner(
-                    release_owner, getattr(self, "mpi_session", None))
-                return
             executor.shutdown()
             self._executor = None
         self._release_owner_resources()
@@ -2569,7 +2587,26 @@ class BaseLLM:
         raise RuntimeError("LLM object can not be pickled.")
 
     def __del__(self):
-        self.shutdown()
+        # GC may be running on a thread that holds the RPC submission lock.
+        # Queue only the handles needed for cleanup, never the frontend.
+        executor = getattr(self, "_executor", None)
+        cleanup = self.__dict__.get("_owner_cleanup")
+        if executor is not None and hasattr(type(executor),
+                                            "_shutdown_with_owner"):
+            from .engine_client.executor_shutdown import OwnerCleanup
+
+            if cleanup is None:
+                cleanup = OwnerCleanup(self)
+            threading.Thread(target=executor._shutdown_with_owner,
+                             args=(cleanup, cleanup.session),
+                             daemon=True).start()
+        elif cleanup is not None:
+            if cleanup.encoder is not None or cleanup.session is not None:
+                threading.Thread(target=cleanup, daemon=True).start()
+        else:
+            self.shutdown()
+            return
+        self._record_usage_shutdown()
 
 
 @append_docstring(TORCH_LLM_DOCSTRING)

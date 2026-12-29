@@ -4,6 +4,8 @@
 
 import asyncio
 import gc
+import json
+import os
 import pickle
 import threading
 from contextlib import contextmanager
@@ -28,13 +30,7 @@ from tensorrt_llm.sampling_params import SamplingParams
 pytestmark = pytest.mark.cpu_only
 
 
-def _proxy(ray=False):
-    cls: type = GenerationExecutorRpcProxy
-    if ray:
-        pytest.importorskip("ray")
-        from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
-
-        cls = RayExecutor
+def _proxy(cls: type = GenerationExecutorRpcProxy):
     proxy = object.__new__(cls)
     proxy._results = {}
     proxy._last_client_id = 0
@@ -44,8 +40,8 @@ def _proxy(ray=False):
     proxy.doing_shutdown = False
     proxy._fatal_error = None
     proxy.rpc_client = Mock()
-    if ray:
-        proxy._memory_control_lock = threading.Lock()
+    if cls is not GenerationExecutorRpcProxy:
+        proxy._memory_control_lock = threading.RLock()
         proxy._memory_control_failed = False
         proxy._memory_operation_active = None
         proxy._memory_parked_tags = set()
@@ -59,15 +55,24 @@ def _request():
 
 
 @pytest.mark.parametrize("independent", [False, True])
-@pytest.mark.parametrize("entry", ["frontend", "rpc", "ray"])
-def test_unsent_cpu_exports_survive_descriptor_copies(monkeypatch, entry, independent):
-    proxy = _proxy(ray=entry == "ray")
+@pytest.mark.parametrize("entry", ["frontend", "direct", "rpc", "RayExecutor"])
+def test_unsent_cpu_exports_survive_descriptor_copies(
+    monkeypatch, entry, independent, ray_executor_cls
+):
+    proxy = _proxy(ray_executor_cls) if entry == "RayExecutor" else _proxy()
     view = torch.zeros(1)
     first = SharedTensorContainer.from_tensor(view).dump_to_dict()
-    other = SharedTensorContainer.from_tensor(view).dump_to_dict() if independent else dict(first)
+    assert "metadata" not in first
+    first["metadata"] = {"retained_token_counts": [1]}
+    other = (
+        SharedTensorContainer.from_tensor(view).dump_to_dict()
+        if independent
+        else json.loads(json.dumps(first))
+    )
+    other["metadata"] = first["metadata"]
     request = _request()
     request.multimodal_params = MultimodalParams(
-        multimodal_data={"multimodal_embedding": [first, first]}
+        multimodal_data={"multimodal_embedding": [first, dict(first)]}
     )
     handoff = DisaggregatedParams(multimodal_embedding_handles=[other, first])
     request.disaggregated_params = handoff
@@ -75,6 +80,10 @@ def test_unsent_cpu_exports_survive_descriptor_copies(monkeypatch, entry, indepe
     monkeypatch.setattr(SharedTensorContainer, "release_dict", release)
     if entry == "frontend":
         release_unsubmitted_exports(request.multimodal_params, handoff)
+    elif entry == "direct":
+        from tensorrt_llm.executor.grpc.direct_adapter import _release_request_handles
+
+        _release_request_handles(request)
     else:
         proxy.rpc_client.submit.return_value.remote.side_effect = RPCNotSent("closed")
         with pytest.raises(RPCNotSent):
@@ -85,19 +94,56 @@ def test_unsent_cpu_exports_survive_descriptor_copies(monkeypatch, entry, indepe
     assert not proxy._results
 
 
+def test_retained_cpu_copy_keeps_its_reference_when_layout_changes(monkeypatch):
+    from tensorrt_llm.llmapi.llm import _release_unused_exports
+
+    tensor = torch.zeros(2)
+    retained, spare = [SharedTensorContainer.from_tensor(tensor).dump_to_dict() for _ in range(2)]
+    handed_off = json.loads(json.dumps(retained))
+    handed_off["metadata"] = {"retained_token_counts": [1, 1]}
+    release = Mock(wraps=SharedTensorContainer.release_dict)
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", release)
+    _release_unused_exports([retained, spare, dict(spare)], [handed_off])
+    release.assert_called_once_with(spare)
+    torch.testing.assert_close(SharedTensorContainer.from_dict(handed_off).get_local_view(), tensor)
+
+
+def test_legacy_cpu_views_do_not_authorize_a_second_release(monkeypatch):
+    view = torch.ones(1)
+    export = SharedTensorContainer.from_tensor(view).dump_to_dict()
+    export.pop("trtllm_export_id")
+    mm = MultimodalParams(multimodal_data={"multimodal_embedding": [export]})
+    dp = DisaggregatedParams(multimodal_embedding_handles=[dict(export)])
+    release = Mock(wraps=SharedTensorContainer.release_dict)
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", release)
+    proxy = _proxy()
+    request = _request()
+    request.multimodal_params = mm
+    request.disaggregated_params = dp
+    with pytest.raises(ValueError, match="require trtllm_export_id"):
+        proxy.submit(request)
+    proxy.rpc_client.submit.assert_not_called()
+    assert not proxy._results
+    release.assert_called_once()
+    assert release.call_args.args[0]["storage_handle"] == export["storage_handle"]
+
+
 def _encoder_final():
+    def handle(token):
+        return {"method_key": 3, "producer_pid": os.getpid(), "local_token": token}
+
     result = SimpleNamespace(
-        mm_embedding_handles=[{"name": "embedding"}],
-        mrope_position_ids_handle={"name": "ids"},
-        mrope_position_deltas_handle={"name": "deltas"},
+        mm_embedding_handles=[handle(1)],
+        mrope_position_ids_handle=handle(2),
+        mrope_position_deltas_handle=handle(3),
         context_logits=None,
         generation_logits=None,
     )
     return LlmResponse(1, client_id=1, result=LlmResult(b"", result, is_final=True))
 
 
-def test_ray_guard_interruption_preserves_sent_inputs(monkeypatch):
-    proxy = _proxy(ray=True)
+def test_ray_guard_interruption_preserves_sent_inputs(ray_executor_cls, monkeypatch):
+    proxy = _proxy(ray_executor_cls)
     release = Mock()
     monkeypatch.setattr(SharedTensorContainer, "release_dict", release)
     request = _request()
@@ -116,7 +162,7 @@ def test_ray_guard_interruption_preserves_sent_inputs(monkeypatch):
         proxy.submit(request)
     assert not proxy._results
     assert request.disaggregated_params.multimodal_embedding_handles == [{"name": "input"}]
-    assert [c.args[0]["name"] for c in release.call_args_list] == ["embedding", "ids", "deltas"]
+    assert [c.args[0]["local_token"] for c in release.call_args_list] == [1, 2, 3]
 
 
 @pytest.mark.parametrize("path", ["error", "stop", "pipe", "unread", "frontend", "read"])
@@ -180,14 +226,16 @@ def test_formatted_final_owns_only_fresh_exports(path, monkeypatch):
                     return
                 del result
                 gc.collect()
-    assert [c.args[0]["name"] for c in release.call_args_list] == ["ids", "deltas"]
+    assert [c.args[0]["local_token"] for c in release.call_args_list] == [2, 3]
 
 
 @pytest.mark.parametrize("termination", ["stream", "memory", "shutdown"])
-def test_ray_terminal_drains_received_finals_before_failing_unmatched(monkeypatch, termination):
+def test_ray_terminal_drains_received_finals_before_failing_unmatched(
+    ray_executor_cls, monkeypatch, termination
+):
     import atexit
 
-    proxy = _proxy(ray=True)
+    proxy = _proxy(ray_executor_cls)
     import ray
 
     kill = Mock()
@@ -247,11 +295,16 @@ def test_ray_terminal_drains_received_finals_before_failing_unmatched(monkeypatc
             with pytest.raises(EngineDeadError):
                 unmatched.result(timeout=0)
             assert unmatched.queue.empty()
+            error, message = {
+                "stream": (EngineDeadError, "response stream ended unexpectedly"),
+                "memory": (RuntimeError, "sleep/wakeup failed"),
+                "shutdown": (EngineDeadError, "executor is shutting down"),
+            }[termination]
             for operation in (
                 lambda: proxy.submit(_request()),
                 lambda: proxy.collective_rpc("run"),
             ):
-                with pytest.raises(RuntimeError):
+                with pytest.raises(error, match=message):
                     operation()
         finally:
             resume.set()
@@ -259,8 +312,8 @@ def test_ray_terminal_drains_received_finals_before_failing_unmatched(monkeypatc
         assert proxy.workers is None
 
 
-def test_ray_rejection_releases_only_unsent_inputs(monkeypatch):
-    proxy = _proxy(ray=True)
+def test_ray_rejection_releases_only_unsent_inputs(ray_executor_cls, monkeypatch):
+    proxy = _proxy(ray_executor_cls)
     release = Mock()
     monkeypatch.setattr(
         "tensorrt_llm.executor.zmq_wire.tensor_handles.release_external_tensor_handle", release
@@ -282,9 +335,9 @@ def test_ray_rejection_releases_only_unsent_inputs(monkeypatch):
             assert request.disaggregated_params.multimodal_embedding_handles == [handle]
 
 
-@pytest.mark.parametrize("ray", [False, True])
-def test_ambiguous_send_survives_upstream_abandonment(ray):
-    proxy = _proxy(ray=ray)
+@pytest.mark.parametrize("backend", ["rpc", "RayExecutor"])
+def test_ambiguous_send_survives_upstream_abandonment(backend, ray_executor_cls):
+    proxy = _proxy(ray_executor_cls) if backend == "RayExecutor" else _proxy()
     original = torch.zeros(1)
     handle = SharedTensorContainer.from_tensor(original, local=True).dump_to_dict()
     params = MultimodalParams(multimodal_data={"multimodal_embedding": [handle]})
@@ -300,8 +353,8 @@ def test_ambiguous_send_survives_upstream_abandonment(ray):
     assert not proxy._results
 
 
-def test_ray_close_retry_does_not_repeat_actor_cleanup(monkeypatch):
-    proxy = _proxy(ray=True)
+def test_ray_close_retry_does_not_repeat_actor_cleanup(ray_executor_cls, monkeypatch):
+    proxy = _proxy(ray_executor_cls)
     import ray
 
     actor = proxy.workers[0]
@@ -322,22 +375,47 @@ def test_ray_close_retry_does_not_repeat_actor_cleanup(monkeypatch):
     remove.assert_called_once_with(group)
 
 
-def test_ray_duplicate_submission_cannot_reclaim_live_request():
-    proxy = _proxy(ray=True)
+def test_ray_duplicate_submission_cannot_reclaim_live_request(ray_executor_cls):
+    proxy = _proxy(ray_executor_cls)
     request = _request().set_id(19)
     original = torch.zeros(1)
     handle = SharedTensorContainer.from_tensor(original, local=True).dump_to_dict()
     request.multimodal_params = MultimodalParams(multimodal_data={"multimodal_embedding": [handle]})
     accepted = proxy.submit(request)
+    other = _request().set_id(19)
+    spare = SharedTensorContainer.from_tensor(original, local=True).dump_to_dict()
+    other.multimodal_params = MultimodalParams(multimodal_data={"multimodal_embedding": [spare]})
+    with pytest.raises(RequestRejectedError):
+        proxy.submit(other)
+    assert proxy._results == {19: accepted}
+    with pytest.raises(RuntimeError, match="missing"):
+        SharedTensorContainer.from_dict(spare).get_local_view()
+
+    lock = proxy._rpc_results_lock
+    final = ErrorResponse(19, "complete", 19)
+
+    @contextmanager
+    def retire_on_unlock():
+        try:
+            with lock:
+                yield
+        finally:
+            proxy._rpc_results_lock = lock
+            proxy.handle_responses([final])
+
+    proxy._rpc_results_lock = retire_on_unlock()
     with pytest.raises(RequestRejectedError):
         proxy.submit(request)
-    assert proxy._results == {19: accepted}
+    assert not proxy._results
+    assert accepted.queue.get_nowait() is final
     assert SharedTensorContainer.from_dict(handle).get_local_view() is original
 
 
-@pytest.mark.parametrize("ray", [False, True])
-def test_rpc_preparation_failure_releases_once_and_preserves_cause(ray, monkeypatch):
-    proxy = _proxy(ray=ray)
+@pytest.mark.parametrize("backend", ["rpc", "RayExecutor"])
+def test_rpc_preparation_failure_releases_once_and_preserves_cause(
+    backend, ray_executor_cls, monkeypatch
+):
+    proxy = _proxy(ray_executor_cls) if backend == "RayExecutor" else _proxy()
     request = _request()
     handle = SharedTensorContainer.from_tensor(torch.zeros(1)).dump_to_dict()
     request.multimodal_params = MultimodalParams(multimodal_data={"multimodal_embedding": [handle]})
@@ -379,7 +457,7 @@ def test_failed_frontend_shard_enqueue_releases_raw_final(monkeypatch):
     result.abort = Mock()
     retire = Mock()
     pool.submit(_encoder_final(), result, retire)
-    assert [c.args[0]["name"] for c in release.call_args_list] == ["embedding", "ids", "deltas"]
+    assert [c.args[0]["local_token"] for c in release.call_args_list] == [1, 2, 3]
     retire.assert_called_once_with(1, result)
     assert not pool._pending and not pool._pending_counts
     with pytest.raises(EngineDeadError):
@@ -387,12 +465,12 @@ def test_failed_frontend_shard_enqueue_releases_raw_final(monkeypatch):
 
 
 @pytest.mark.parametrize("reader", [False, True])
-def test_ray_internal_shutdown_never_waits_on_submitter(reader):
-    proxy = _proxy(ray=True)
+def test_ray_internal_shutdown_never_waits_on_submitter(ray_executor_cls, reader):
+    proxy = _proxy(ray_executor_cls)
     finished = threading.Event()
     callers = []
     proxy._shutdown_workers = lambda: callers.append(threading.current_thread())
-    proxy.rpc_client.close.side_effect = finished.set
+    proxy.rpc_client.close.side_effect = lambda **kwargs: finished.set()
     internal = threading.Thread(target=proxy.shutdown)
     if reader:
         proxy.rpc_client._loop_thread = internal
@@ -408,8 +486,8 @@ def test_ray_internal_shutdown_never_waits_on_submitter(reader):
     assert not callers[0].is_alive()
 
 
-def test_ray_partial_initialization_still_releases_local_cluster(monkeypatch):
-    proxy = _proxy(ray=True)
+def test_ray_partial_initialization_still_releases_local_cluster(ray_executor_cls, monkeypatch):
+    proxy = _proxy(ray_executor_cls)
     import ray
 
     del proxy.rpc_client, proxy._shutdown_event, proxy.workers

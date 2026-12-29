@@ -215,6 +215,7 @@ class RpcWorkerMixin(_WorkerBase):
                         break
                     # fetch_responses drains _response_queue batch-wise; Output
                     # batches ride the RPC stream exactly like final responses.
+                    self._cancel_formatted_stops(batch)
                     self._response_queue.put(batch)
             finally:
                 try:
@@ -226,6 +227,24 @@ class RpcWorkerMixin(_WorkerBase):
             target=_collect_postproc_outputs, name="rpc_worker_postproc_collector", daemon=True
         )
         self._postproc_collector_thread.start()
+
+    def _cancel_formatted_stops(self, batch):
+        """Cancel at rank zero before the frontend retires a locally completed request."""
+        from ..llmapi.engine_client.postproc_worker import PostprocWorker
+
+        for index, output in enumerate(batch):
+            if (
+                isinstance(output, PostprocWorker.Output)
+                and output.should_abort
+                and not output.abort_sent
+            ):
+                try:
+                    self.abort_request(output.client_id)
+                except Exception as exc:
+                    # Leave the cancellation to the consumer of this frame.
+                    logger.warning(f"Failed to cancel formatted stop: {exc}")
+                else:
+                    batch[index] = output._replace(abort_sent=True)
 
     def shutdown_postproc_workers(self) -> None:
         """Best-effort teardown of the local postproc pool (idempotent)."""

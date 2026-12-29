@@ -243,7 +243,13 @@ def apply_post_processor_hook(hook: PostProcessorHook, result, streaming: bool) 
             result._terminal_error = exc
             result._done = True
             result._aborted = True
-            abort = getattr(result, "abort", None)
+            abort = (
+                None
+                if chunk.aborted
+                else (
+                    getattr(result, "_abort_on_local_stop", None) or getattr(result, "abort", None)
+                )
+            )
             if callable(abort):
                 try:
                     abort()
@@ -271,7 +277,13 @@ def apply_post_processor_hook(hook: PostProcessorHook, result, streaming: bool) 
             # Cancel the engine request to stop wasted generation (on the worker
             # path the proxy does the actual cancel via should_abort). getattr
             # guard is defensive; real results always define abort().
-            abort = getattr(result, "abort", None)
+            abort = (
+                None
+                if chunk.aborted
+                else (
+                    getattr(result, "_abort_on_local_stop", None) or getattr(result, "abort", None)
+                )
+            )
             if callable(abort):
                 try:
                     abort()

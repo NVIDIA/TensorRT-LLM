@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import socket
 import struct
@@ -382,18 +383,34 @@ def test_encoder_only_result_publishes_all_external_tensors() -> None:
     assert response.result.mrope_position_deltas_handle == _with_host(deltas)
 
 
-def test_cpu_handle_is_forwarded_without_consuming_the_export_twice() -> None:
+@pytest.mark.parametrize("prebuilt", [False, True])
+def test_cpu_handle_is_forwarded_without_consuming_the_export_twice(prebuilt: bool) -> None:
     tensor = torch.arange(20, dtype=torch.float32).reshape(4, 5)[1:, ::2]
     handle = SharedTensorContainer.from_tensor(tensor).dump_to_dict()
+    assert "metadata" not in handle
     handle["metadata"] = {"image_grid_thw": [[1, 2, 2]]}
     mm = MultimodalParams(multimodal_data={"multimodal_embedding": [handle]})
+    original = None
+    if prebuilt:
+        original = (
+            encode_generation_requests([_request(mm)], strict=True).submit_batch.requests[0].mm
+        )
+        original.embedding_items[0].handle.ClearField("request_export_index")
+        mm = cast(MultimodalParams, original)
     dp = DisaggregatedParams(
         request_type="context_only",
-        multimodal_embedding_handles=[handle],
+        multimodal_embedding_handles=[json.loads(json.dumps(handle))],
         multimodal_hashes=[[1] * 8],
     )
     rebuilt, wire = _round_trip(_request(mm, dp))
-    assert wire.mm.embedding_items[0].handle.shm_or_blob.HasField("torch_shm")
+    descriptor = wire.mm.embedding_items[0].handle
+    assert descriptor.shm_or_blob.HasField("torch_shm")
+    assert descriptor.HasField("request_export_index")
+    assert (
+        descriptor.request_export_index == wire.mm.disagg_embedding_handles[0].request_export_index
+    )
+    if original is not None:
+        assert not original.embedding_items[0].handle.HasField("request_export_index")
     expected_handle = _with_host(handle)
     assert rebuilt.disaggregated_params.multimodal_embedding_handles == [expected_handle]
     assert rebuilt.multimodal_params.embeddings == [expected_handle]
@@ -406,6 +423,145 @@ def test_cpu_handle_is_forwarded_without_consuming_the_export_twice() -> None:
     torch.testing.assert_close(restored, tensor)
     assert restored.stride() == tensor.stride()
     assert restored.storage_offset() == tensor.storage_offset()
+
+
+def test_cpu_layout_and_lease_survive_legacy_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Decline:
+        def send(self, frame, **kwargs):
+            return False
+
+    handle = SharedTensorContainer.from_tensor(torch.ones(2)).dump_to_dict()
+    handle.update(
+        metadata={"retained_token_counts": [2, 0]},
+        expires_at_unix_ms=2**48,
+        host_id=socket.gethostname(),
+    )
+    old_id = handle["trtllm_export_id"]
+    alias = json.loads(json.dumps(handle))
+    mm = MultimodalParams(multimodal_data={"image": {"a": handle, "b": alias}})
+    released = _record_releases(monkeypatch)
+    assert not proxy_send_request(
+        _Queue(), _request(mm), mode="auto", request_sender=Decline(), peer_protocol_minor=2
+    )
+    assert not released
+    assert alias == handle
+    assert handle["trtllm_export_id"] != old_id
+    assert handle["metadata"] == {"retained_token_counts": [2, 0]}
+    assert handle["host_id"] == socket.gethostname()
+    assert handle["expires_at_unix_ms"] == 2**48
+    mm.release_handles()
+    assert released == [handle]
+
+
+def test_prebuilt_cpu_drop_accounts_for_copies_and_distinct_exports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released = _record_releases(monkeypatch)
+    view = torch.ones(2)
+    first, second = [SharedTensorContainer.from_tensor(view).dump_to_dict() for _ in range(2)]
+    mm = pb.request_pb2.MultimodalInput(mode=pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS)
+    mm.embedding_items.add().handle.CopyFrom(encode_external_tensor_handle(first))
+    dp = DisaggregatedParams(multimodal_embedding_handles=[dict(first), second])
+    with pytest.raises(StrictProtoWireError, match="protocol v1.3"):
+        proxy_send_request(
+            _Queue(), _request(cast(MultimodalParams, mm), dp), mode="strict", peer_protocol_minor=2
+        )
+    assert sorted(h["trtllm_export_id"] for h in released) == sorted(
+        [first["trtllm_export_id"], second["trtllm_export_id"]]
+    )
+
+
+@pytest.mark.parametrize("mode", ["strict", "auto"])
+def test_legacy_cpu_copy_rejected_before_transfer(mode, monkeypatch):
+    handle = SharedTensorContainer.from_tensor(torch.ones(1)).dump_to_dict()
+    handle.pop("trtllm_export_id")
+    mm = MultimodalParams(multimodal_data={"multimodal_embedding": [handle, dict(handle)]})
+    released = _record_releases(monkeypatch)
+    queue = _Queue()
+    with pytest.raises(StrictProtoWireError, match="require trtllm_export_id"):
+        proxy_send_request(queue, _request(mm), mode=mode)
+    assert not queue.sent
+    assert released == [_with_host(handle)]
+
+
+def test_v1_3_preserves_cpu_export_id_without_layout():
+    handle = SharedTensorContainer.from_tensor(torch.ones(1)).dump_to_dict()
+    mm = MultimodalParams(multimodal_data={"multimodal_embedding": [handle]})
+    queue = _Queue()
+    assert proxy_send_request(queue, _request(mm), mode="strict", peer_protocol_minor=3)
+    (raw,) = queue.sent
+    _, _, payload = unpack_raw_frame(raw, queue.hmac_key)
+    (wire,) = pb.session_pb2.ClientMessage.FromString(payload).submit_batch.requests
+    properties = wire.mm.embedding_items[0].handle.metadata.values
+    assert properties["trtllm_export_id"].text == handle["trtllm_export_id"]
+    (rebuilt,) = worker_decode_raw_frame(raw, queue.hmac_key)
+    (decoded,) = rebuilt.multimodal_params.embeddings
+    assert decoded == _with_host(handle)
+    assert "metadata" not in decoded
+    rebuilt.multimodal_params.release_handles()
+
+
+def test_legacy_cpu_index_and_reserved_id_are_preserved():
+    handle = SharedTensorContainer.from_tensor(torch.ones(1)).dump_to_dict()
+    export_id = handle.pop("trtllm_export_id")
+    old = dict(handle, metadata={"trtllm_export_id": export_id})
+    decoded = decode_external_tensor_handle(encode_external_tensor_handle(old), for_release=True)
+    assert decoded["trtllm_export_id"] == export_id
+    assert "metadata" not in decoded
+    mm = MultimodalParams(multimodal_data={"multimodal_embedding": [handle, handle]})
+    rebuilt, _ = _round_trip(_request(mm))
+    rebuilt.multimodal_params.to_tensor("multimodal_data")
+    first, second = rebuilt.multimodal_params.embeddings
+    assert first is second
+
+
+@pytest.mark.parametrize("mode", ["wire_rejected", "pickle_drop", "prebuilt_pickle_drop"])
+def test_batched_auto_drop_does_not_replay_or_leak_cpu_exports(monkeypatch, mode):
+    from queue import Queue
+    from unittest.mock import Mock
+
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy, _RequestSender
+
+    class FailingQueue(_Queue):
+        def put(self, batch):
+            raise OSError("lost worker")
+
+    queue = FailingQueue()
+    errors = Queue()
+    rejected = mode == "wire_rejected"
+    if not rejected:
+        queue.hmac_key = b""
+    sender = _RequestSender(queue, errors, "auto", max_pending=0 if rejected else None)
+    send = Mock(wraps=sender.send)
+    monkeypatch.setattr(sender, "send", send)
+    proxy = SimpleNamespace(
+        _request_sender=sender,
+        _frontend_postproc_pool=None,
+        _serve_engine_wire_mode="auto",
+        request_queue=queue,
+        peer_protocol_minor=4,
+    )
+    released = _record_releases(monkeypatch)
+    tensor = torch.ones(2)
+    first, second = [SharedTensorContainer.from_tensor(tensor).dump_to_dict() for _ in range(2)]
+    mm = MultimodalParams(multimodal_data={"multimodal_embedding": [first, dict(first), second]})
+    if mode == "prebuilt_pickle_drop":
+        wire = encode_generation_requests([_request(mm)], strict=True).submit_batch.requests[0]
+        mm = cast(MultimodalParams, wire.mm)
+    try:
+        assert GenerationExecutorProxy._send_request(proxy, _request(mm)) is not rejected
+    finally:
+        sender.close(timeout=5)
+    # A capacity rejection has already run the frame's on_drop. Never retry via pickle.
+    send.assert_called_once()
+    if not rejected:
+        assert str(errors.get_nowait()) == "lost worker"
+        assert get_global_wire_stats()["pickle_fallbacks"] == 1
+        reset_global_wire_stats()
+    send.call_args.kwargs["on_drop"]()
+    assert sorted(h["trtllm_export_id"] for h in released) == sorted(
+        [first["trtllm_export_id"], second["trtllm_export_id"]]
+    )
 
 
 def test_process_local_descriptor_round_trip() -> None:
@@ -1020,7 +1176,7 @@ def test_v1_2_peer_accepts_preprocessed_cpu_handle_in_strict_mode() -> None:
     mm.to_handle("multimodal_data")
     # Alias the same CPU handle across two paths to verify legacy materialization consumes it once.
     handle = mm.multimodal_data["image"]["pixel_values"]
-    mm.multimodal_data["image"]["pixel_values_alias"] = handle
+    mm.multimodal_data["image"]["pixel_values_alias"] = dict(handle)
     req = _request(mm, request_id=401)
     queue = _Queue()
     assert proxy_send_request(queue, req, mode="strict", peer_protocol_minor=2) is True
@@ -1076,7 +1232,11 @@ def test_get_local_view_failure_does_not_double_release_consumed_handle(
         return c
 
     monkeypatch.setattr(SharedTensorContainer, "from_dict", staticmethod(_failing_view))
-    mm = MultimodalParams(multimodal_data={"multimodal_embedding": [consumed, untouched]})
+    mm = MultimodalParams(
+        multimodal_data={
+            "multimodal_embedding": [consumed, dict(consumed), untouched, dict(untouched)]
+        }
+    )
     with pytest.raises(RuntimeError, match="bad view"):
         mm.to_tensor("multimodal_data")
     assert {entry["storage_handle"] for entry in released} == {untouched["storage_handle"]}
@@ -1130,7 +1290,9 @@ def test_v1_2_legacy_get_local_view_failure_does_not_double_release_consumed_han
 
     monkeypatch.setattr(SharedTensorContainer, "from_dict", staticmethod(_failing_view))
     req = _request(
-        MultimodalParams(multimodal_data={"image": {"a": consumed, "b": untouched}}),
+        MultimodalParams(
+            multimodal_data={"image": {"a": consumed, "alias": dict(consumed), "b": untouched}}
+        ),
         request_id=503,
     )
     queue = _Queue()
@@ -1246,7 +1408,7 @@ def test_base_worker_submit_failure_releases_unopened_multimodal_handles(
     consumed_req = _request(
         MultimodalParams(multimodal_data={"multimodal_embedding": [consumed]}),
         dp=DisaggregatedParams(
-            request_type="context_only", multimodal_embedding_handles=[consumed]
+            request_type="context_only", multimodal_embedding_handles=[dict(consumed)]
         ),
         request_id=604,
     )
@@ -1260,6 +1422,25 @@ def test_base_worker_submit_failure_releases_unopened_multimodal_handles(
     with pytest.raises(ValueError, match="engine enqueue boom"):
         worker.submit(consumed_req)
     assert released == []
+
+    # The worker consumes attached inputs and discards only the surplus increment.
+    view = torch.ones(2)
+    used, spare = [SharedTensorContainer.from_tensor(view).dump_to_dict() for _ in range(2)]
+    req = _request(
+        MultimodalParams(multimodal_data={"multimodal_embedding": [used, dict(used)]}),
+        dp=DisaggregatedParams(multimodal_embedding_handles=[dict(used), spare]),
+        request_id=605,
+    )
+
+    def enqueue(r: GenerationRequest) -> int:
+        r.multimodal_params.to_tensor("multimodal_data")
+        a, b = r.multimodal_params.embeddings
+        assert a is b
+        return 99
+
+    worker._enqueue_request = enqueue
+    worker.submit(req)
+    assert released == [_with_host(spare)]
 
 
 def test_local_handle_in_multimodal_embedding_materializes_by_value() -> None:

@@ -15,15 +15,12 @@ from time import monotonic
 from types import MappingProxyType
 from weakref import WeakKeyDictionary
 
-import zmq
-
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ...disaggregated_params import DisaggregatedParams
 from ...executor.utils import EngineDeadError, ErrorResponse, PostprocWorkerConfig, ResponseWrapper
 from ...executor.zmq_wire.codec import ZmqStepResponse
-from ...executor.zmq_wire.transport import StrictProtoWireError
 from ...logger import logger
-from ..utils import AsyncQueue, put_queue_front
+from ..utils import put_result_error, put_result_queue
 from .postproc_worker import PostprocProcessor, PostprocWorker
 from .result import CompletionOutput, GenerationResult
 
@@ -244,6 +241,8 @@ class _Shard:
                     self.processor.end_record(item.client_id, item.reason)
                 else:
                     process(self, *item)
+                # An idle shard must not keep the last consumer alive.
+                del item
         finally:
             self.completion_state.clear()
             self.processor.close_records()
@@ -280,13 +279,7 @@ class FrontendPostprocPool:
         front: bool = False,
     ) -> None:
         try:
-            if front:
-                put_queue_front(result.queue, output, notify=True)
-            else:
-                result.queue.put(output)
-        except AsyncQueue.EventLoopShutdownError:
-            # The deque already owns this output. Synchronous readers can still consume it.
-            logger.debug(f"Event loop closed for postprocessed request {result.request_id}")
+            put_result_queue(result.queue, output, front=front)
         except BaseException:
             release_undelivered_response(output)
             raise
@@ -305,8 +298,8 @@ class FrontendPostprocPool:
             return
         try:
             result.abort()
-        except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
-            logger.debug(f"Unable to cancel postprocessed request {result.request_id}: {exc}")
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - still publish the terminal frame
+            logger.warning(f"Unable to cancel postprocessed request {result.request_id}: {exc}")
 
     def _claim_final_locked(
         self,
@@ -346,7 +339,7 @@ class FrontendPostprocPool:
     def _publish_terminal(
         self,
         result: GenerationResult,
-        output: object,
+        output: Response | PostprocWorker.Output | None,
         retire: Retire,
         *,
         front: bool = False,
@@ -356,13 +349,38 @@ class FrontendPostprocPool:
             published = Event()
             result._postproc_terminal_published = published
         try:
+            retire(result.request_id, result)
+        finally:
             try:
-                retire(result.request_id, result)
-            finally:
                 if output is not None:
                     self._put_output(result, output, front=front)
+            except Exception as exc:  # noqa: BLE001 - report rejection to existing readers
+                logger.error(f"Rejected terminal response for request {result.request_id}: {exc}")
+                try:
+                    put_result_error(
+                        result.queue, EngineDeadError(exc.with_traceback(None)), front=front
+                    )
+                except Exception as failure:  # noqa: BLE001 - keep other requests running
+                    logger.error(f"Failed to deliver request {result.request_id} error: {failure}")
+                else:
+                    published.set()
+            else:
+                published.set()
+
+    def _abort_and_publish(
+        self,
+        result: GenerationResult,
+        output: Response | PostprocWorker.Output,
+        retire: Retire,
+    ) -> None:
+        try:
+            if isinstance(output, PostprocWorker.Output) and output.stop_string_matched:
+                self._mark_stop_string_matched(result)
+            self._abort_result_best_effort(result)
+            if result._aborted and isinstance(output, PostprocWorker.Output):
+                output = output._replace(abort_sent=True)
         finally:
-            published.set()
+            self._publish_terminal(result, output, retire)
 
     def claim_unavailable(
         self,
@@ -403,6 +421,13 @@ class FrontendPostprocPool:
 
             return False, _finalize
 
+    @staticmethod
+    def _discard_record_locked(shard: _Shard, client_id: int, reason: str) -> None:
+        try:
+            shard.queue.put(_DiscardRecord(client_id, reason))
+        except Exception as exc:  # noqa: BLE001 - shard exit will close the record
+            logger.error(f"Failed to discard postprocessing record for request {client_id}: {exc}")
+
     def discard(self, result: GenerationResult, retire: Retire) -> bool:
         """Claim terminal state for a failed submission and drop any shard state."""
         shard = self._shards[result.request_id % len(self._shards)]
@@ -413,7 +438,7 @@ class FrontendPostprocPool:
             self._pending_counts.pop(result, None)
             was_pending = self._pending.pop(result, None) is not None
             if was_pending and not self._closed and not shard.dead:
-                shard.queue.put(_DiscardRecord(result.request_id))
+                self._discard_record_locked(shard, result.request_id, "rollback")
         try:
             retire(result.request_id, result)
         finally:
@@ -436,9 +461,25 @@ class FrontendPostprocPool:
                         claimed = self._claim_final_locked(result, retire, reason="shard_exit")
                         if claimed is not None:
                             retired.append((result, claimed))
+        self._fail_retired(retired, error, abort=True)
+        self._drain_shard(shard)
+
+    def _fail_retired(
+        self,
+        retired: list[tuple[GenerationResult, Retire]],
+        error: EngineDeadError,
+        *,
+        abort: bool,
+    ) -> None:
+        publish = self._abort_and_publish if abort else self._publish_terminal
         for result, retire in retired:
-            self._abort_result_best_effort(result)
-            self._publish_terminal(result, error, retire)
+            try:
+                publish(result, error, retire)
+            except Exception as exc:  # noqa: BLE001 - finish other requests and drain the shard
+                logger.error(f"Failed to end postprocessing for request {result.request_id}: {exc}")
+
+    @staticmethod
+    def _drain_shard(shard: _Shard) -> None:
         while True:
             try:
                 item = shard.queue.get_nowait()
@@ -464,18 +505,20 @@ class FrontendPostprocPool:
                     )
                     claimed_retire = self._claim_final_locked(result, retire, reason="shard_exit")
                 else:
+                    was_pending = result in self._pending
                     self._pending[result] = retire
                     self._pending_counts[result] = self._pending_counts.get(result, 0) + 1
                     try:
                         shard.queue.put((response, result))
                         return
                     except Exception as error:
-                        shard_error = EngineDeadError(error)
+                        shard_error = EngineDeadError(error.with_traceback(None))
                         claimed_retire = self._claim_final_locked(result, retire)
+                        if was_pending:
+                            self._discard_record_locked(shard, result.request_id, "error")
         try:
-            if claimed_retire is not None:
-                self._abort_result_best_effort(result)
-                self._publish_terminal(result, shard_error, claimed_retire)
+            if claimed_retire is not None and shard_error is not None:
+                self._abort_and_publish(result, shard_error, claimed_retire)
         finally:
             release_undelivered_response(response)
 
@@ -503,7 +546,7 @@ class FrontendPostprocPool:
             was_pending = result in self._pending
             claimed_retire = self._claim_final_locked(result, retire, reason=reason)
             if claimed_retire is not None and was_pending and not self._closed and not shard.dead:
-                shard.queue.put(_DiscardRecord(result.request_id, reason))
+                self._discard_record_locked(shard, result.request_id, reason)
         if claimed_retire is not None:
             self._publish_terminal(result, error, claimed_retire, front=front)
 
@@ -597,12 +640,17 @@ class FrontendPostprocPool:
             processor.end_record(client_id, "postprocessing_error")
             output = ErrorResponse(client_id, f"Postprocessing error: {exc}", client_id)
             final = abort = True
+        except BaseException:
+            release_undelivered_response(response)
+            raise
+        replaced = output is None or (isinstance(output, ErrorResponse) and output is not response)
+        if replaced:
+            release_undelivered_response(response)
         if final:
             _clear_completion_state(shard.completion_state, client_id)
 
         retire: Retire | None = None
         end_reason = "shutdown"
-        stop_matched = isinstance(output, PostprocWorker.Output) and output.stop_string_matched
         if final:
             with self._lock:
                 retire = self._pending.pop(result, None)
@@ -612,29 +660,30 @@ class FrontendPostprocPool:
                 else:
                     end_reason = self._finished.get(result, "shutdown")
             if retire is not None:
-                if abort:
-                    if stop_matched:
-                        self._mark_stop_string_matched(result)
-                    self._abort_result_best_effort(result)
-                if abort and result._aborted and isinstance(output, PostprocWorker.Output):
-                    output = output._replace(abort_sent=True)
-                self._publish_terminal(result, output, retire)
+                if abort and output is not None:
+                    self._abort_and_publish(result, output, retire)
+                else:
+                    self._publish_terminal(result, output, retire)
         else:
             with self._lock:
                 pending = result in self._pending
             if abort and pending:
-                if stop_matched:
+                if isinstance(output, PostprocWorker.Output) and output.stop_string_matched:
                     self._mark_stop_string_matched(result)
                 self._abort_result_best_effort(result)
             if abort and result._aborted and isinstance(output, PostprocWorker.Output):
                 output = output._replace(abort_sent=True)
+            rejection = None
             with self._lock:
                 retire = self._pending.get(result)
                 if retire is not None:
                     try:
                         if output is not None:
                             self._put_output(result, output)
-                    finally:
+                    except Exception as exc:  # noqa: BLE001 - only this stream lost a chunk
+                        rejection = EngineDeadError(exc.with_traceback(None))
+                        self._claim_final_locked(result, retire)
+                    else:
                         remaining = self._pending_counts.get(result, 0) - 1
                         if remaining <= 0:
                             self._pending_counts.pop(result, None)
@@ -642,15 +691,15 @@ class FrontendPostprocPool:
                             self._pending_counts[result] = remaining
                 else:
                     end_reason = self._finished.get(result, "shutdown")
+            if rejection is not None and retire is not None:
+                _clear_completion_state(shard.completion_state, client_id)
+                processor.end_record(client_id, "error")
+                self._abort_and_publish(result, rejection, retire)
         if retire is None:
             _clear_completion_state(shard.completion_state, client_id)
             processor.end_record(client_id, end_reason)
-        if (
-            retire is None
-            or output is None
-            or (isinstance(output, ErrorResponse) and output is not response)
-        ):
-            release_undelivered_response(response)
+            if not replaced:
+                release_undelivered_response(response)
 
     def shutdown(self, timeout: float = 5.0, *, error: EngineDeadError | None = None) -> None:
         """Close admission and drain accepted work up to a shared deadline."""
@@ -672,18 +721,11 @@ class FrontendPostprocPool:
                 claimed = self._claim_final_locked(result, retire, reason="shutdown")
                 if claimed is not None:
                     retired.append((result, claimed))
-        for result, retire in retired:
-            self._publish_terminal(result, error, retire)
+        self._fail_retired(retired, error, abort=False)
 
         # Release any responses still waiting in any shard queue (including a
         # blocked shard or one that exited concurrently with shutdown).
         for shard in self._shards:
-            while True:
-                try:
-                    item = shard.queue.get_nowait()
-                except Empty:
-                    break
-                if isinstance(item, tuple):
-                    release_undelivered_response(item[0])
+            self._drain_shard(shard)
             if shard.thread.is_alive():
                 shard.queue.put(None)

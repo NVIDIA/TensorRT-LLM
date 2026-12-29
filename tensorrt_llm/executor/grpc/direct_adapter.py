@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, NamedTuple, Protocol
 
+from tensorrt_llm._tensor_export import native_export_key
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmResponse,
     LlmResult,
@@ -224,24 +225,25 @@ def _release_request_handles(request: GenerationRequest | None) -> None:
     collect_handles = (
         iter_verified_tensor_handles if use_verified_handles else _collect_external_tensor_handles
     )
-    candidate_mm_ids: set[int] = set()
+    candidate_mm_ids: set[tuple] = set()
     if mp is not None:
         try:
             candidate_mm_ids.update(
-                id(h) for h in collect_handles(getattr(mp, "multimodal_data", None))
+                native_export_key(h) for h in collect_handles(getattr(mp, "multimodal_data", None))
             )
         except Exception as exc:
             logger.warning(f"Failed to inspect multimodal handles before release: {exc}")
-    mm_handle_ids: set[int] = set(candidate_mm_ids) if _release_mp_handles(mp) else set()
+    mm_handle_ids: set[tuple] = set(candidate_mm_ids) if _release_mp_handles(mp) else set()
     handles_to_release = collect_handles(
         getattr(dp, "multimodal_embedding_handles", None),
         getattr(dp, "mrope_position_ids_handle", None),
         getattr(dp, "mrope_position_deltas_handle", None),
     )
     for handle in handles_to_release:
-        if id(handle) in mm_handle_ids:
+        key = native_export_key(handle)
+        if key in mm_handle_ids:
             continue
-        mm_handle_ids.add(id(handle))
+        mm_handle_ids.add(key)
         try:
             release_external_tensor_handle(handle)
         except Exception as exc:

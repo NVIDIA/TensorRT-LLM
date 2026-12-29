@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import sys
+from array import array
 from collections.abc import AsyncGenerator, Callable
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from datetime import timedelta
@@ -24,6 +26,7 @@ from ._load_balance_env import uses_collective_shutdown
 from .base_worker import BaseWorker
 from .request import GenerationRequest
 from .rpc import RPCServer
+from .rpc.rpc_common import RPCRequest
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import PostprocWorkerConfig, RequestError
 
@@ -118,6 +121,49 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             "shutdown": self.shutdown,
             "commit_shutdown": self.commit_shutdown,
         }
+
+    @property
+    def _rpc_request_disposers(
+            self) -> dict[str, Callable[[GenerationRequest], None]]:
+        return {"submit": self._discard_submit}
+
+    @staticmethod
+    def _discard_submit(request: GenerationRequest) -> None:
+        if request.multimodal_params is None and request.disaggregated_params is None:
+            return
+        from ..inputs.multimodal import release_unsubmitted_exports
+        from .zmq_wire.tensor_handles import release_external_tensor_handle
+
+        release_unsubmitted_exports(request.multimodal_params,
+                                    request.disaggregated_params,
+                                    release=release_external_tensor_handle)
+
+    @staticmethod
+    def _rpc_compact_request(req: RPCRequest) -> Callable[[], None] | None:
+        """Store an unaliased encoder list as int32 only in the receive queue."""
+        if (req.method_name != "submit" or len(req.args) != 1 or req.kwargs
+                or type(req.args[0]) is not GenerationRequest):
+            return None
+        request = req.args[0]
+        tokens = getattr(request, "encoder_input_token_ids", None)
+        # Each object has one owner, one local and the getrefcount argument.
+        if (type(tokens) is not list or not tokens
+                or sys.implementation.name != "cpython"
+                or sys.getrefcount(request) != 3 or sys.getrefcount(tokens) != 3
+                or not all(type(token) is int for token in tokens)):
+            return None
+        try:
+            packed = array("i", tokens)
+        except OverflowError:
+            return None
+        if packed.itemsize != 4:
+            return None
+        request.encoder_input_token_ids = None
+
+        def restore() -> None:
+            request.encoder_input_token_ids = packed.tolist()
+
+        return restore
 
     def _setup_rank_zero(self) -> None:
         try:
@@ -374,6 +420,13 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         self._rpc_shutdown_state = "ready"
         logger_debug(f"[worker] RpcWorker #{mpi_rank()} is shutdown",
                      color="yellow")
+
+    def _check_rpc_transport_shutdown(self) -> None:
+        # A transport stop cannot replace the command that releases followers.
+        if self._rpc_collective_shutdown and self._rpc_shutdown_state in (
+                "closing", "ready", "retryable", "aborting"):
+            raise RuntimeError(
+                "Cannot stop RPC transport before collective shutdown commits")
 
     def commit_shutdown(self) -> None:
         """Commit an all-rank cleanup after its RPC response was acknowledged."""

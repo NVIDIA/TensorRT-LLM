@@ -278,6 +278,7 @@ class GenerationResultBase:
         # every subsequent call instead of looking successful.
         self._terminal_error: Optional[BaseException] = None
         self._rpc_shutdown_event: threading.Event | None = None
+        self._ray_route = None
         self._prompt_logprob_tail_id: int | None = None
         self._aborted = False
         # Per-output string stop reasons matched during detokenization.
@@ -341,10 +342,14 @@ class GenerationResultBase:
         from ...executor.rpc.rpc_common import RPCCancelled
 
         executor_ref = getattr(self, "_executor", None)
+        executor = executor_ref() if executor_ref is not None else None
         terminal = getattr(self, "_rpc_shutdown_event", None)
-        if ((hasattr(self, "_executor") and
-             (executor_ref is None or executor_ref() is None))
+        if ((hasattr(self, "_executor") and executor is None)
                 or (terminal is not None and terminal.is_set())):
+            self._aborted = True
+            return
+        if executor is not None and hasattr(type(executor), "_abort_ray_stop"):
+            executor._abort_ray_stop(self)
             self._aborted = True
             return
         try:
@@ -1558,7 +1563,12 @@ class GenerationResult(GenerationResultBase):
         """Abort the generation request.
         """
         assert self._executor is not None, "The executor is not set for this result."
-        self._executor().abort_request(self.request_id)
+        executor = self._executor()
+        if self._ray_route is None:
+            executor.abort_request(self.request_id)
+        else:
+            abort_wire = getattr(executor, "_abort_wire_request")
+            abort_wire(self._ray_route.wire_id)
         super().abort()
 
     def clear_logprob_params(self) -> None:

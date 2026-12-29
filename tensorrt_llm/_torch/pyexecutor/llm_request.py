@@ -912,7 +912,13 @@ def release_undelivered_response(response: Any) -> None:
     Their handoff metadata can also contain borrowed request handles.
     """
     if handles := getattr(response, "output_handles", None):
-        _release_output_handles(handles)
+        # The frontend formatter also accepts wire descriptors, including
+        # non-native leases that a local tensor container cannot release.
+        from tensorrt_llm.executor.zmq_wire.tensor_handles import \
+            release_external_tensor_handle
+
+        for handle in handles:
+            release_external_tensor_handle(handle)
         return
     has_error = getattr(response, "has_error", None)
     if callable(has_error) and has_error():

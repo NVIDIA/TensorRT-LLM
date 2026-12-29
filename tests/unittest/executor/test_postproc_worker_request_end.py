@@ -30,7 +30,15 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
 from tensorrt_llm.bindings.executor import FinishReason
-from tensorrt_llm.executor.utils import ErrorResponse, RequestError, RequestRejectedError
+from tensorrt_llm.executor.request import GenerationRequest
+from tensorrt_llm.executor.utils import (
+    EngineDeadError,
+    ErrorResponse,
+    PostprocWorkerConfig,
+    RequestError,
+    RequestRejectedError,
+)
+from tensorrt_llm.llmapi.engine_client.frontend_postproc import FrontendPostprocPool
 from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
 from tensorrt_llm.llmapi.engine_client.postprocessor_hook import (
     PostProcessorHookChunk,
@@ -580,3 +588,395 @@ def test_prefill_final_replaces_partial_metadata_without_mutating_inputs() -> No
     assert partial.disaggregated_params.mrope_position_ids_handle is None
     assert final.disaggregated_params.mrope_position_ids_handle == {"name": "ids"}
     assert final.output_handles == ({"name": "ids"}, {"name": "deltas"})
+
+
+def _export_response(request_id: int = 7, *, final: bool = True) -> LlmResponse:
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmResult
+
+    raw = _inline_response(request_id, is_final=final)
+    exports = SimpleNamespace(**dict.fromkeys(LlmResult.py_result_properties))
+    exports.mm_embedding_handles = [_local_handle(request_id)]
+    raw.result = LlmResult(raw.result, exports, is_final=final)
+    return raw
+
+
+def _local_handle(token: int) -> dict[str, int]:
+    import os
+
+    return {"method_key": 3, "producer_pid": os.getpid(), "local_token": token}
+
+
+@pytest.fixture
+def released(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+    tokens = []
+    monkeypatch.setattr(
+        SharedTensorContainer,
+        "release_dict",
+        lambda handle: tokens.append(handle.get("local_token", -1)),
+    )
+    return tokens
+
+
+@pytest.mark.parametrize("frontend", [False, True])
+def test_deferred_formatter_only_sees_live_handles(frontend: bool, released: list[int]) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.executor.request import PostprocArgs, PostprocParams
+    from tensorrt_llm.llmapi.engine_client.result import GenerationResultBase
+
+    observed = []
+
+    def format_response(record: GenerationResultBase, args: PostprocArgs) -> str:
+        observed.append(
+            (list(released), record.disaggregated_params, record.outputs[1].disaggregated_params)
+        )
+        return "done"
+
+    sampling = SamplingParams(n=2, best_of=2, top_k=8)
+    formatter = PostprocParams(post_processor=format_response, postproc_args=PostprocArgs())
+    handoff = DisaggregatedParams(multimodal_embedding_handles=[_local_handle(10)])
+    first = _export_response(final=False)
+    first.result._result.sequence_index = 1
+    first.result._result.finish_reasons = [FinishReason.LENGTH]
+    first.result._py_result.mm_embedding_handles = None
+    first.result._py_result.mrope_position_ids_handle = _local_handle(11)
+    first.result._py_result.mrope_position_deltas_handle = _local_handle(12)
+    last = _inline_response(is_final=True)
+    if frontend:
+        request = GenerationRequest(
+            [1], sampling, postproc_params=formatter, streaming=False
+        ).set_id(7)
+        result = GenerationResult(request, disaggregated_params=handoff)
+        pool = FrontendPostprocPool(PostprocWorkerConfig(num_postprocess_workers=1))
+        try:
+            for response in (first, last):
+                pool.submit(response, result, lambda *_: None)
+            assert result.queue.get(timeout=2).res == "done"
+        finally:
+            pool.shutdown()
+    else:
+        worker = _worker(
+            None,
+            [
+                [
+                    PostprocWorker.Input(first, sampling, formatter, handoff, streaming=False),
+                    PostprocWorker.Input(last),
+                ]
+            ],
+        )
+        worker._record_creator = PostprocWorker.default_record_creator
+        worker._tokenizer = None
+        (batch,) = asyncio.run(_drain(worker))
+        assert len(batch) == 1 and batch[0].res == "done" and not batch[0].output_handles
+
+    assert released == [11, 12]
+    assert len(observed) == 1
+    at_callback, current, prior = observed[0]
+    assert at_callback == [11, 12]
+    for params in (current, prior, handoff):
+        assert params.mrope_position_ids_handle is params.mrope_position_deltas_handle is None
+        assert params.multimodal_embedding_handles == [_local_handle(10)]
+    assert first.result.mrope_position_ids_handle == _local_handle(11)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_packed_formatter_failure_accounts_for_the_whole_batch(
+    cancel: bool, released: list[int]
+) -> None:
+    import pickle
+
+    from tensorrt_llm.executor.packed_postproc import PackedPostprocDelivery
+
+    packed = PackedPostprocDelivery(pickle.dumps([_export_response(i) for i in (2, 3)]))
+    worker = _worker(
+        None,
+        [
+            [
+                PostprocWorker.Input(_export_response(1)),
+                packed,
+                PostprocWorker.Input(_export_response(4)),
+                None,
+                PostprocWorker.Input(_export_response(5)),
+            ]
+        ],
+    )
+
+    def format_response(inp: PostprocWorker.Input, client_id: int, request: object) -> tuple:
+        if client_id == 2:
+            if cancel:
+                raise asyncio.CancelledError()
+            raise ValueError("formatter failed")
+        return client_id, None, None, None
+
+    worker._handle_record = format_response
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(_drain(worker))
+        assert sorted(released) == [1, 2, 3, 4, 5]
+    else:
+        (batch,) = asyncio.run(_drain(worker))
+        assert [item.client_id for item in batch] == [1, 2, 3, 4]
+        assert isinstance(batch[1], ErrorResponse)
+        assert worker._to_stop.is_set()
+        assert released == [2, 5]
+
+
+@pytest.mark.asyncio
+async def test_marker_failure_after_send_preserves_the_delivered_batch(
+    monkeypatch: pytest.MonkeyPatch, released: list[int]
+) -> None:
+    import zmq
+
+    from tensorrt_llm.executor import ipc
+
+    reader = ipc.ZeroMqQueue(is_async=True, is_server=True, socket_type=zmq.PULL)
+    pipe = ipc.ZeroMqQueue(reader.address, is_async=True, is_server=False, socket_type=zmq.PUSH)
+    worker = _worker(None, [[PostprocWorker.Input(_export_response())]])
+    worker._handle_record = Mock(return_value=("ok", None, None, None))
+    worker._push_pipes = [pipe]
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(ipc, "nvtx_mark", Mock(side_effect=RuntimeError("send marker")))
+            with pytest.raises(RuntimeError, match="send marker"):
+                await asyncio.wait_for(worker._batched_put(), 5)
+        (delivered,) = await asyncio.wait_for(reader.get_async(), 5)
+        assert delivered.output_handles == (_local_handle(7),)
+        assert not released
+    finally:
+        pipe.close()
+        reader.close()
+
+
+@pytest.mark.parametrize("reject_discard", [False, True])
+def test_shard_rejection_ends_partial_request(
+    reject_discard: bool, released: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = GenerationResult(GenerationRequest([1], SamplingParams(), streaming=True).set_id(7))
+    result.abort = Mock(side_effect=RuntimeError("abort failed"))
+    hook = _InlineHook()
+    pool = FrontendPostprocPool(
+        PostprocWorkerConfig(num_postprocess_workers=1),
+        tokenizer=SimpleNamespace(decode=lambda *args, **kwargs: "text"),
+    )
+    shard = pool._shards[0]
+    shard.processor._post_processor_hook = hook
+    retire = Mock()
+    try:
+        pool.submit(_inline_response(), result, retire)
+        result._result_step(timeout=2)
+        assert hook.state == {7: "text"}
+        assert (7, 0) in shard.completion_state
+        queue = shard.queue
+
+        def reject(item: object) -> None:
+            assert pool._lock.locked()
+            if isinstance(item, tuple) or reject_discard:
+                raise MemoryError("work queue full")
+            queue.put(item)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                shard,
+                "queue",
+                SimpleNamespace(put=reject, get=queue.get, get_nowait=queue.get_nowait),
+            )
+            pool.submit(_export_response(), result, retire)
+        with pytest.raises(EngineDeadError, match="work queue full"):
+            result.result(timeout=2)
+        retire.assert_called_once_with(7, result)
+        assert released == [7]
+        # The next request is a FIFO barrier for the discard.
+        later = GenerationResult(GenerationRequest([1], SamplingParams()).set_id(8))
+        pool.submit(_inline_response(8, is_final=True), later, lambda *_: None)
+        later.result(timeout=2)
+        assert (7 in shard.processor._records) is reject_discard
+        assert ((7, 0) in shard.completion_state) is reject_discard
+        assert hook.ended == ([] if reject_discard else [(7, "error")])
+    finally:
+        pool.shutdown()
+    assert not hook.state and not shard.processor._records
+
+
+@pytest.mark.parametrize("on_exit", [False, True])
+def test_shutdown_rejection_preserves_other_readers_and_drain(
+    on_exit: bool, released: list[int]
+) -> None:
+    from threading import Event
+
+    pool = FrontendPostprocPool(PostprocWorkerConfig(num_postprocess_workers=1))
+    shard = pool._shards[0]
+    entered, resume = Event(), Event()
+
+    def blocked(*args: object, **kwargs: object) -> None:
+        entered.set()
+        assert resume.wait(5)
+
+    shard.processor.process = blocked
+    first, second = [
+        GenerationResult(GenerationRequest([1], SamplingParams()).set_id(i)) for i in (7, 8)
+    ]
+    first.abort = second.abort = Mock()
+    first.queue = SimpleNamespace(put=Mock(side_effect=MemoryError("unavailable")))
+    retire = Mock()
+    try:
+        pool.submit(_export_response(), first, retire)
+        assert entered.wait(2)
+        pool.submit(_export_response(8), second, retire)
+        if on_exit:
+            pool._on_shard_exit(shard)
+        else:
+            pool.shutdown(timeout=0)
+        assert released == [8]
+        assert retire.call_count == 2
+        assert not first._postproc_terminal_published.is_set()
+        with pytest.raises(EngineDeadError):
+            second.result(timeout=1)
+    finally:
+        resume.set()
+        pool.shutdown()
+        shard.thread.join(timeout=2)
+    assert not shard.thread.is_alive() and released == [8, 7]
+
+
+@pytest.mark.parametrize("read", [False, True])
+def test_idle_frontend_releases_only_an_unread_wire_final(
+    read: bool, released: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import weakref
+    from threading import Event
+
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResponse, ZmqStepResult
+    from tensorrt_llm.executor.zmq_wire.tensor_handles import VerifiedTensorHandle
+    from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.llm import RequestOutput
+
+    proxy = object.__new__(GenerationExecutorProxy)
+    proxy.workers_started = False
+    GenerationExecutor.__init__(proxy, is_llm_executor=True)
+    proxy._engine_dead = False
+    proxy._num_frontends = 1
+    proxy._start_dispatch_threads = lambda: None
+    proxy._send_request = lambda request: True
+    pool = FrontendPostprocPool(PostprocWorkerConfig(num_postprocess_workers=1))
+    proxy._frontend_postproc_pool = pool
+    loop = asyncio.new_event_loop()
+
+    async def submit() -> GenerationResult:
+        return proxy.submit(GenerationRequest([1], SamplingParams()))
+
+    try:
+        result = loop.run_until_complete(submit())
+        consumer = RequestOutput._from_generation_result(result)
+        dropped = Event()
+        ref = weakref.ref(result, lambda _: dropped.set())
+        handles = [
+            VerifiedTensorHandle(_local_handle(7)),
+            VerifiedTensorHandle(transport="nixl"),
+            VerifiedTensorHandle(method_key=3, local_token=8),
+        ]
+        final = ZmqStepResponse(
+            client_id=result.request_id,
+            request_id=result.request_id,
+            result=ZmqStepResult(
+                is_final=True,
+                output_token_ids=[[1]],
+                finish_reasons=[FinishReason.LENGTH],
+                mm_embedding_handles=handles,
+            ),
+        )
+        wake = Mock(side_effect=[MemoryError("wake"), MemoryError("again") if read else None])
+        monkeypatch.setattr(loop, "call_soon_threadsafe", wake)
+        pool.submit(final, result, proxy._retire_postprocessed_result)
+        assert result._postproc_terminal_published.wait(2)
+        assert wake.call_count == 2 and not proxy._results
+        del result
+        assert dropped.wait(2) and ref() is None
+        assert released == []
+        if read:
+            with pytest.warns(UserWarning, match="sync API"):
+                consumer.result(timeout=0)
+            assert consumer.disaggregated_params.multimodal_embedding_handles == handles
+        del consumer
+        assert released == ([] if read else [7])
+        assert pool._shards[0].thread.is_alive()
+    finally:
+        pool.shutdown()
+        loop.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final", [False, True])
+async def test_rejected_chunk_wakes_shared_reader_and_keeps_shard_alive(
+    final: bool, released: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm.llmapi.llm import RequestOutput
+
+    result = GenerationResult(GenerationRequest([1], SamplingParams(), streaming=True).set_id(7))
+    result.abort = Mock()
+    consumer = RequestOutput._from_generation_result(result)
+    pool = FrontendPostprocPool(PostprocWorkerConfig(num_postprocess_workers=1))
+    reader = asyncio.create_task(consumer.aresult())
+    try:
+        await asyncio.sleep(0)
+        assert not reader.done()
+        monkeypatch.setattr(result.queue, "put_nowait", Mock(side_effect=MemoryError("rejected")))
+        pool.submit(_export_response(final=final), result, lambda *_: None)
+        with pytest.raises(EngineDeadError, match="rejected"):
+            await asyncio.wait_for(reader, 2)
+        assert released == [7] and result.aqueue.empty()
+        assert not pool._pending and not pool._pending_counts
+        assert pool._shards[0].thread.is_alive()
+    finally:
+        reader.cancel()
+        pool.shutdown()
+
+
+@pytest.mark.parametrize("front", [False, True])
+def test_plain_result_queue_accounts_before_transferring_ownership(
+    front: bool, released: list[int]
+) -> None:
+    class BrokenCount(int):
+        def __add__(self, value: int) -> int:
+            raise MemoryError("accounting")
+
+    result = GenerationResult(GenerationRequest([1], SamplingParams()).set_id(7))
+    result.queue.unfinished_tasks = BrokenCount()
+    frame = PostprocWorker.Output(7, "final", True, output_handles=(_local_handle(7),))
+    with pytest.raises(MemoryError, match="accounting"):
+        FrontendPostprocPool._put_output(result, frame, front=front)
+    assert result.queue.empty() and result.queue.unfinished_tasks == 0
+    assert released == [7]
+    result.queue.unfinished_tasks = 0
+    result.queue.put("first")
+    FrontendPostprocPool._put_output(result, ErrorResponse(7, "error", 7), front=front)
+    assert result.queue.unfinished_tasks == 2
+    items = [result.queue.get_nowait(), result.queue.get_nowait()]
+    assert items[int(front)] == "first"
+    result.queue.task_done()
+    result.queue.task_done()
+    assert result.queue.unfinished_tasks == 0
+
+
+def test_formatter_replacement_releases_raw_before_abort_and_rejected_error(
+    released: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = FrontendPostprocPool(PostprocWorkerConfig(num_postprocess_workers=1))
+    result = GenerationResult(GenerationRequest([1], SamplingParams()).set_id(7))
+    at_abort = []
+
+    def abort() -> None:
+        at_abort.extend(released)
+        raise RuntimeError("failed cancellation")
+
+    result.abort = abort
+    pool._shards[0].processor.process = Mock(side_effect=ValueError("bad format"))
+    monkeypatch.setattr(pool, "_put_output", Mock(side_effect=MemoryError("rejected error")))
+    try:
+        pool.submit(_export_response(), result, lambda *_: None)
+        with pytest.raises(EngineDeadError, match="rejected error"):
+            result.result(timeout=2)
+        assert at_abort == released == [7]
+    finally:
+        pool.shutdown()
