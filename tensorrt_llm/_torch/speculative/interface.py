@@ -386,17 +386,6 @@ def draft_prompt_lookahead(spec_config) -> Optional[int]:
     return None
 
 
-def draft_uses_target_offsets(attn_metadata, draft) -> bool:
-    """A forward using the target itself or its explicitly hosted layers reads target offsets."""
-    if draft is None:
-        return False
-    target = getattr(attn_metadata, "kv_cache_manager", None)
-    if draft is target:
-        return True
-    return (getattr(target, "holds_draft_layers", False) is True
-            and getattr(attn_metadata, "draft_kv_cache_manager", None) is None)
-
-
 def prepare_attn_metadata_for_draft_replay(attn_metadata,
                                            draft_kv_cache_manager):
     """
@@ -407,8 +396,8 @@ def prepare_attn_metadata_for_draft_replay(attn_metadata,
     Call restore_attn_metadata_after_draft_replay in a finally block.
     Returns saved state or None if no-op.
     """
-    if (draft_kv_cache_manager is None or draft_uses_target_offsets(
-            attn_metadata, draft_kv_cache_manager)):
+    if (draft_kv_cache_manager is None
+            or draft_kv_cache_manager is attn_metadata.kv_cache_manager):
         return None
     if not isinstance(attn_metadata, TrtllmAttentionMetadata):
         return None
@@ -467,6 +456,37 @@ def restore_attn_metadata_after_draft_replay(attn_metadata, saved_state):
         attn_metadata._flash_mla_metadata_valid = False
     attn_metadata.restore_after_draft_forward(
         saved_state.get('saved_backend_state'))
+
+
+def advance_draft_runtime_kv_lens(attn_metadata, num_rows: int) -> None:
+    """Advance the host KV lengths of the first ``num_rows`` rows by one token.
+
+    A draft loop advances the device lengths (``kv_lens_cuda``) after each draft
+    step. The single-token decode kernels size their shared memory from the
+    largest host length (``kv_lens_runtime``) and index it with the device
+    lengths, so the host lengths have to move with them and stay an upper bound.
+
+    After the verification step a generation row's device length can also grow
+    by one, when all its draft tokens and the bonus token were accepted, so the
+    first draft step advances every row, not only the context rows.
+
+    The lengths stay within ``max_seq_len``, the longest sequence the KV cache holds, which also
+    bounds the device lengths. The host lengths are preset to that bound for the draft layers that
+    attend over a window, and advancing them past it would make a CUDA graph capture bake a bound
+    longer than the window.
+
+    This advance is in place. The attention metadata caches the host maximum for each forward as
+    ``generation_max_kv_len``. The cache key is the identity of the tensor, so the cache does not
+    see this change. Call ``attn_metadata.update_for_spec_dec()`` after this function to refresh it.
+    """
+    runtime = getattr(attn_metadata, "kv_lens_runtime", None)
+    if runtime is None:
+        return
+    rows = runtime[:num_rows]
+    rows += 1
+    max_seq_len = getattr(attn_metadata, "max_seq_len", None)
+    if isinstance(max_seq_len, int):
+        rows.clamp_(max=max_seq_len)
 
 
 def get_force_num_accepted_tokens() -> int:
@@ -5160,10 +5180,8 @@ class SpecWorkerBase(nn.Module, ABC):
             return torch.empty(0, dtype=torch.int32, device="cuda")
 
     def get_draft_kv_cache_manager(self, resource_manager):
-        """Return the manager or view used by the draft forward pass.
-
-        Prefer the registered draft manager when separate draft KV is enabled.
-        Otherwise use the target's draft view, which may be the target itself.
+        """
+        Get the draft KV cache manager if using separate KV cache layouts.
         """
         if self.use_separate_draft_kv_cache and resource_manager is not None:
             draft = resource_manager.get_resource_manager(
@@ -5200,8 +5218,8 @@ class SpecWorkerBase(nn.Module, ABC):
 
         # draft_kv_cache_manager is None if using two-engine speculative decoding
         # or not enabling separate draft KV cache.
-        if (draft_kv_cache_manager is None or draft_uses_target_offsets(
-                attn_metadata, draft_kv_cache_manager)):
+        if (draft_kv_cache_manager is None
+                or draft_kv_cache_manager is attn_metadata.kv_cache_manager):
             if (enable_draft_locality_domain_forkjoin or not getattr(
                     attn_metadata, 'locality_domain_enabled', False)):
                 yield attn_metadata
