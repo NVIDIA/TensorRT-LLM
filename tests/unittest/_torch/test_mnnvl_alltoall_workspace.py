@@ -618,8 +618,10 @@ def test_restore_rejects_ready_payload_without_peer_confirmation(
 
 
 @pytest.mark.cpu_only
-def test_interrupted_mnnvl_wakeup_stops_workers_after_peer_commit(
+@pytest.mark.parametrize("early_commit", [True, False])
+def test_interrupted_wakeup_stops_workers_after_local_mutation(
     monkeypatch: pytest.MonkeyPatch,
+    early_commit: bool,
 ) -> None:
     from tensorrt_llm._torch import virtual_memory
     from tensorrt_llm.executor.base_worker import BaseWorker
@@ -629,7 +631,7 @@ def test_interrupted_mnnvl_wakeup_stops_workers_after_peer_commit(
     engine = worker.engine
     engine._sleep_wakeup_lock = nullcontext()
     engine.control_action.return_value = nullcontext()
-    engine._has_mnnvl_checkpoint_resources.return_value = True
+    engine._has_mnnvl_checkpoint_resources.return_value = early_commit
     comm = engine._sleep_wakeup_comm
     comm.iprobe.return_value = True
 
@@ -644,15 +646,19 @@ def test_interrupted_mnnvl_wakeup_stops_workers_after_peer_commit(
     cause = mnnvl._UnconfirmedDecision("peer accepted")
     interrupt = KeyboardInterrupt()
     interrupt.__cause__ = cause
-    engine._run_mnnvl_checkpoint_resources.side_effect = interrupt
+    materialize = Mock()
+    if early_commit:
+        engine._run_mnnvl_checkpoint_resources.side_effect = interrupt
+    else:
+        materialize.side_effect = interrupt
     monkeypatch.setattr(torch.cuda, "synchronize", Mock())
-    monkeypatch.setattr(virtual_memory, "materialize_with_tag", Mock())
+    monkeypatch.setattr(virtual_memory, "materialize_with_tag", materialize)
 
     with pytest.raises(KeyboardInterrupt) as caught:
         BaseWorker._multi_rank_sleep_wakeup(worker, "wakeup", [])
 
     assert caught.value is interrupt and caught.value.__cause__ is cause
-    assert comm.recv.return_value["phase"] == "commit"
+    assert comm.recv.return_value["phase"] == ("commit" if early_commit else "abort")
     worker._fail_stop_divergent_sleep_wakeup.assert_called_once()
 
 

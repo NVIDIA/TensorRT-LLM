@@ -178,6 +178,63 @@ def test_dspark_keeps_initial_head_on_refit(monkeypatch, tp_size, mpi_disabled, 
     assert create.call_count == int(tp_size == 4)
 
 
+@pytest.mark.parametrize("outcome", ["success", "constructor", "refused", "terminal"])
+def test_group_sharded_draft_requires_confirmation(monkeypatch, outcome):
+    from tensorrt_llm._torch.speculative.group_sharded_draft_head import GroupShardedDraftHead
+
+    mapping = Mapping(
+        world_size=2,
+        rank=0,
+        tp_size=2,
+        gpus_per_node=2,
+        enable_attention_dp=True,
+        enable_lm_head_tp_in_adp=True,
+    )
+    error = MemoryError("draft") if outcome == "constructor" else None
+    confirm = Mock(return_value=None if outcome == "success" else 0)
+    if outcome == "terminal":
+        confirm.side_effect = gss.RuntimeInitError("failed vote")
+    monkeypatch.setattr(
+        gss.PeerBuffers, "create", Mock(return_value=types.SimpleNamespace(confirm=confirm))
+    )
+    monkeypatch.setattr(
+        GroupShardedDraftHead, "__init__", Mock(side_effect=error, return_value=None)
+    )
+    if outcome == "terminal":
+        with pytest.raises(gss.RuntimeInitError, match="failed vote"):
+            GroupShardedDraftHead.create(mapping, 16384, 64, 8)
+    else:
+        head = GroupShardedDraftHead.create(mapping, 16384, 64, 8)
+        assert (head is not None) == (outcome == "success")
+    confirm.assert_called_once_with(error)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_dspark_draft_keeps_group_decision_on_refit(monkeypatch, accepted):
+    from tensorrt_llm._torch.models import modeling_dspark as draft
+    from tensorrt_llm._torch.speculative.group_sharded_draft_head import GroupShardedDraftHead
+
+    group = object() if accepted else None
+    create = Mock(return_value=group)
+    monkeypatch.setattr(GroupShardedDraftHead, "create", create)
+    monkeypatch.setattr(draft, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(draft, "fuse_megamoe_shared_experts", Mock())
+    model = types.SimpleNamespace(
+        mtp_layers=[],
+        modules=lambda: [],
+        uses_lagged_pre=True,
+        _draft_group_prepared=False,
+        model_config=types.SimpleNamespace(mapping=types.SimpleNamespace(enable_attention_dp=True)),
+        config=types.SimpleNamespace(vocab_size=16384, hidden_size=64),
+        _prepare_tp_attention=Mock(),
+        _compact_tp_argmax=types.SimpleNamespace(group=None, markov_workspace=object()),
+    )
+    for _ in range(2):
+        draft.DSv4DSparkDraftModel.post_load_weights(model)
+        assert model._compact_tp_argmax.group is group
+    create.assert_called_once()
+
+
 def test_dspark_draft_declines_split_on_load_and_refit(monkeypatch):
     from tensorrt_llm._torch.speculative.group_sharded_draft_head import GroupShardedDraftHead
 

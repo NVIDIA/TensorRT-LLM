@@ -2581,6 +2581,7 @@ class DSv4DSparkDraftModel(nn.Module):
         self.embed_tokens: Optional[nn.Module] = None
         self.lm_head: Optional[nn.Module] = None
         self._compact_tp_argmax = CompactTPArgmax()
+        self._draft_group_prepared = False
 
         # Scalar attention params for the captured-context draft attention. These
         # are the dense (compress_ratio == 0) DSparkAttention constants — see the
@@ -2646,7 +2647,7 @@ class DSv4DSparkDraftModel(nn.Module):
             )
         if (
             self.uses_lagged_pre
-            and self._compact_tp_argmax.group is None
+            and not self._draft_group_prepared
             and get_sm_version() in (100, 103)
         ):
             # The attention-DP group's split head: an IPC allocation (collective over the group).
@@ -2658,6 +2659,8 @@ class DSv4DSparkDraftModel(nn.Module):
                 self.config.hidden_size,
                 _GROUP_DRAFT_HEAD_MAX_ROWS,
             )
+            # A clean refusal also fixes the layout for subsequent weight refits.
+            self._draft_group_prepared = True
         if self.uses_lagged_pre and not self.model_config.mapping.enable_attention_dp:
             for stage in self.mtp_layers:
                 # The deferred MoE boundaries use the stage's all-reduce workspace: resolve it

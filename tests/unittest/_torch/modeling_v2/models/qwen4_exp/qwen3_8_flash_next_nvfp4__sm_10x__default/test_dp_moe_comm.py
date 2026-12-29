@@ -784,3 +784,41 @@ def test_cute_dsl_nvfp4_grouped_gemm_op_selects_k2_on_sm103_and_falls_back(monke
     monkeypatch.setattr(fc2_mod, "_use_k2", lambda _dev: False)
     assert fc2_mod.cute_dsl_nvfp4_grouped_gemm(**common) == "stock_out"
     assert len(stock_calls) == 1
+
+
+def test_fused_dispatch_zero_copy_preparation_defers_allocation(monkeypatch):
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.distributed import mnnvl_memory
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        dep_a2a_dispatch_fused as op,
+    )
+    from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_one_sided
+
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DISP2K_ZC", "1")
+    monkeypatch.setattr(op._dep_a2a_config, "COMM_2K", True)
+    allocate = Mock()
+    monkeypatch.setattr(mnnvl_memory, "MnnvlMemory", allocate)
+    indices = SimpleNamespace(
+        MOE_A2A_SENTINEL_MAX_NUM_TOKENS_INDEX=0,
+        MOE_A2A_SENTINEL_PAYLOAD_FORMAT_INDEX=1,
+        MOE_A2A_SENTINEL_FORMAT_NVFP4=1,
+        MOE_A2A_SENTINEL_HIDDEN_SIZE_INDEX=2,
+        MOE_A2A_TOP_K_INDEX=3,
+        MOE_A2A_SENTINEL_LANDING_OFFSET_INDEX=4,
+        MOE_A2A_SENTINEL_COMBINE_LANDING_OFFSET_INDEX=5,
+        MOE_A2A_SENTINEL_STATE_OFFSET_INDEX=6,
+        MOE_A2A_TOPK_TARGET_RANKS_OFFSET_INDEX=7,
+    )
+    monkeypatch.setattr(nvlink_one_sided, "_tllm_internal", SimpleNamespace(thop=indices))
+    # 32 rows with 256 hidden columns. The three top-k landing spans
+    # occupy 512 bytes each, but zero-copy weights need only 256 bytes.
+    comm = SimpleNamespace(
+        workspace=torch.empty((4, 8192), dtype=torch.uint8),
+        moe_a2a_metainfo=[8, 1, 256, 4, 0, 6144, 0, 0],
+    )
+    layout = op.build(comm, 0, 4, 256, 8, 4, prepare_only=True)
+    assert (layout.zc_pay_sz, layout.zc_sf_sz, layout.zc_wt_sz) == (4096, 512, 256)
+    assert layout.zc_set == 4864
+    assert layout.zc_mem is None and layout.zc_ws is None
+    allocate.assert_not_called()

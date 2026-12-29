@@ -649,7 +649,8 @@ def test_mnnvl_moe_restore_failure_marks_earlier_workspace_broken(monkeypatch, e
     with pytest.raises(exc, match="second restore failed"):
         MnnvlMoe.checkpoint_restore(_FakeComm())
 
-    first._checkpoint_restore_failed.assert_called_once_with()
+    first.checkpoint_fail_closed.assert_called_once_with()
+    first._checkpoint_restore_failed.assert_not_called()
     first._checkpoint_restore_complete.assert_not_called()
     second._checkpoint_restore_complete.assert_not_called()
 
@@ -1721,3 +1722,44 @@ def test_reserved_address_range_is_not_shared_across_communicator_sizes(
     assert not comm_cache_cls._address_window_fits(quarter, 1)
     # A matching rank count does not excuse an allocation that overruns the slot.
     assert not comm_cache_cls._address_window_fits(stride, 2)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("outcome", ["ready", "refusal", "failure"])
+def test_helix_workspace_requires_mnnvl_readiness(monkeypatch, outcome):
+    from tensorrt_llm._torch.distributed import ops
+
+    mapping = Mapping(world_size=2, rank=0, cp_size=2)
+    cache = {}
+    helix = ops.HelixAllToAllNative
+    workspace = Mock()
+    allocate = Mock(return_value=workspace)
+
+    def exchange(comm, ready, *, decide, operation):
+        assert mapping not in cache
+        workspace.publish.assert_not_called()
+        allocate.assert_called_once_with(mapping, 128, defer_release=True)
+        assert ready
+        if outcome == "failure":
+            raise mnnvl.MnnvlCollectiveError("communication failed")
+        return decide([ready, outcome == "ready"])
+
+    monkeypatch.setattr(helix, "_cache", cache)
+    monkeypatch.setattr(ops.MnnvlMemory, "initialize", Mock())
+    monkeypatch.setattr(ops, "HelixCpMnnvlMemory", allocate)
+    thop = Mock()
+    monkeypatch.setattr(ops, "_tllm_internal", SimpleNamespace(thop=thop))
+    thop.get_helix_workspace_size_per_rank.return_value = 128
+    monkeypatch.setattr(torch.ops.trtllm, "initialize_helix_workspace", Mock(), raising=False)
+    monkeypatch.setattr(torch.cuda, "synchronize", Mock())
+    monkeypatch.setattr(mnnvl, "_allocation_allgather", exchange)
+    if outcome == "ready":
+        instance = helix.get(mapping)
+        assert helix.get(mapping) is cache[mapping] is instance
+        workspace.publish.assert_called_once_with()
+    else:
+        with pytest.raises(mnnvl.MnnvlCollectiveError):
+            helix.get(mapping)
+        workspace.publish.assert_not_called()
+        assert not cache
+    allocate.assert_called_once_with(mapping, 128, defer_release=True)

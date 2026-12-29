@@ -82,7 +82,10 @@ class MnnvlMoe:
         workspaces = (MnnvlMoe.moe_workspace, MnnvlMoe.moe_prepare_workspace)
         restored_workspaces = []
         initializing = None
-        can_rollback = True
+        # A peer can start initializing the main workspace as soon as it
+        # accepts the last remap. Only a confirmed frontend refusal proves
+        # that all peers have finished accessing the restored mappings.
+        can_rollback = False
         local_error = None
         try:
             for workspace in workspaces:
@@ -108,8 +111,6 @@ class MnnvlMoe:
                     instance._dispatch_state = {}
             except BaseException as error:
                 local_error = error
-            # A peer may publish both workspaces once it receives our acceptance.
-            can_rollback = False
             failure = _allocation_allgather(
                 comm,
                 None if local_error is None else type(local_error).__name__,
