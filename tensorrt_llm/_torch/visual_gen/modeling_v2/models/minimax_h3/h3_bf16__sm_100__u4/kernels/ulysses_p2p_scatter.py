@@ -17,7 +17,6 @@ with peer-first Triton fallback for non-Ulysses-4/8 or non-SM100 shapes.
 """
 
 import contextlib
-import ctypes
 import statistics
 from dataclasses import dataclass
 from functools import lru_cache
@@ -95,17 +94,6 @@ _CUTE_OUT_SMEM_U32S = _CUTE_OUT_BLOCK_M * _CUTE_OUT_ROW_HEADS_BYTES // 4  # 1,79
 
 _UNAVAILABLE = object()
 _OUT_CUTE_CACHE: dict[tuple[int, int, int, bool, bool], object] = {}
-_PRE_COLLECTIVE_ERRORS = (
-    RuntimeError,
-    OSError,
-    ValueError,
-    TypeError,
-    AttributeError,
-    ImportError,
-    KeyError,
-    AssertionError,
-    ctypes.ArgumentError,
-)
 
 
 @lru_cache(maxsize=256)
@@ -858,7 +846,7 @@ def _try_create_workspace(
                     backend = symm_mem.get_backend(device)
                     if backend != "CUDA":
                         detail = f"symm_mem backend is {backend!r}, expected 'CUDA'"
-                except _PRE_COLLECTIVE_ERRORS as exc:
+                except (ImportError, RuntimeError) as exc:
                     detail = f"symm_mem unavailable: {type(exc).__name__}: {exc}"
             if not detail:
                 pg_nccl = getattr(dist, "ProcessGroupNCCL", None)
@@ -868,7 +856,7 @@ def _try_create_workspace(
                         detail = (
                             f"group backend {type(pg_backend).__name__} is not ProcessGroupNCCL"
                         )
-                except _PRE_COLLECTIVE_ERRORS as exc:
+                except (AttributeError, RuntimeError) as exc:
                     detail = f"group backend check failed: {type(exc).__name__}: {exc}"
 
         ok, reason, extras = _agree_group(group, not detail, detail, (qkv_req, out_req))
@@ -894,7 +882,7 @@ def _try_create_workspace(
             out_buf = symm_mem.empty(out_total_bytes, dtype=torch.uint8, device=device)
             if buf.untyped_storage().data_ptr() == out_buf.untyped_storage().data_ptr():
                 detail = "symm_mem returned aliased storage for qkv_buf and out_buf"
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except (OSError, RuntimeError) as exc:
             detail = (
                 f"symm_mem.empty({qkv_total_bytes}, {out_total_bytes}) failed: "
                 f"{type(exc).__name__}: {exc}"
@@ -949,7 +937,7 @@ def _try_create_workspace(
                 if out_pad > 0:
                     out_handle.get_signal_pad(rank, (out_pad,), torch.uint8).zero_()
                 torch.cuda.synchronize(device)
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except (OSError, RuntimeError) as exc:
             detail = f"rendezvous failed: {type(exc).__name__}: {exc}"
 
         ok, reason, pad_sizes = _agree_group(group, not detail, detail, pad_nbytes)
@@ -982,7 +970,7 @@ def _try_create_workspace(
                 t.data_ptr() % 32 != 0 for t in out_peer_bufs
             ):
                 detail = "peer buffer data_ptr is not 32-byte aligned"
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except RuntimeError as exc:
             detail = f"get_buffer failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -1007,7 +995,7 @@ def _try_create_workspace(
                     torch.int64
                 ).fill_(out_marker)
             torch.cuda.synchronize(device)
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except RuntimeError as exc:
             detail = f"marker push failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -1031,7 +1019,7 @@ def _try_create_workspace(
             buf[: world_size * _MARKER_BYTES].zero_()
             out_buf[: world_size * _MARKER_BYTES].zero_()
             torch.cuda.synchronize(device)
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except RuntimeError as exc:
             detail = f"marker check failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -1064,7 +1052,7 @@ def _try_create_workspace(
                 torch.tensor(out_peer_ptrs_host[0], dtype=torch.int64, device=device),
                 torch.tensor(out_peer_ptrs_host[1], dtype=torch.int64, device=device),
             )
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except RuntimeError as exc:
             detail = f"barrier/ptr setup failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)

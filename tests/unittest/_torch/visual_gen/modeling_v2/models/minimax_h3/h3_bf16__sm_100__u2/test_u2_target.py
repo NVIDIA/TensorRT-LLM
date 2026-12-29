@@ -351,11 +351,20 @@ def test_u2_sm100_cuda_ops_parity_against_reference() -> None:
         atol=2.5e-2,
         rtol=2.5e-2,
     )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2.kernels import (
+        dit_attn_online_sfu_cute as sfu_k,
+    )
+
+    sfu_k._compiled_sfu.clear()
+    sfu_k._compiled_hybrid.clear()
     torch.testing.assert_close(
         dit_attn_online_sfu.h3_dit_attn_online_sfu(q, k, v),
         dit_attn_online_sfu.h3_dit_attn_online_sfu.reference(q, k, v),
         atol=2.5e-2,
         rtol=2.5e-2,
+    )
+    assert len(sfu_k._compiled_sfu) > 0, (
+        "Expected SM100 CuTe Online-SFU kernel dispatch, not SDPA fallback"
     )
 
     # 3. VAE QKV + persistent CuTe-DSL D=64 attention in stock FP16 (v2_deg3 + prescaled_q)
@@ -386,19 +395,31 @@ def test_u2_sm100_cuda_ops_parity_against_reference() -> None:
     )
     torch.testing.assert_close(va_pre, var, atol=2.5e-2, rtol=2.5e-2)
 
-    # 4. Hybrid poly+SFU DiT attention (normal + extreme-norm heads)
+    # 4. Hybrid poly+SFU DiT attention (normal + extreme-norm heads, exercising compiled CuTe hybrid kernel)
+    def _make_qk_max(qt: torch.Tensor, kt: torch.Tensor) -> torch.Tensor:
+        qn = qt.float().norm(dim=-1).amax(dim=(0, 1))
+        kn = kt.float().norm(dim=-1).amax(dim=(0, 1))
+        q_inf = qt.float().abs().amax(dim=(0, 1, 3))
+        k_inf = kt.float().abs().amax(dim=(0, 1, 3))
+        return torch.stack((torch.stack((qn, kn)), torch.stack((q_inf, k_inf)))).contiguous()
+
+    qk_max_norm = _make_qk_max(q, k)
     torch.testing.assert_close(
-        dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu(q, k, v),
+        dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu(q, k, v, precomputed_qk_max=qk_max_norm),
         dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu.reference(q, k, v),
         atol=2.5e-2,
         rtol=2.5e-2,
+    )
+    assert len(sfu_k._compiled_hybrid) > 0, (
+        "Expected SM100 CuTe Hybrid-Poly+SFU kernel dispatch, not SDPA fallback"
     )
     qh = q.clone()
     kh = k.clone()
     qh[:, :, 0, :] *= 40.0
     kh[:, :, 0, :] *= 40.0
+    qk_max_ext = _make_qk_max(qh, kh)
     torch.testing.assert_close(
-        dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu(qh, kh, v),
+        dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu(qh, kh, v, precomputed_qk_max=qk_max_ext),
         dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu.reference(qh, kh, v),
         atol=3e-2,
         rtol=3e-2,

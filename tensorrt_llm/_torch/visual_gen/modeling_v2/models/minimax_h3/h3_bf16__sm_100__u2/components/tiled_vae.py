@@ -24,7 +24,7 @@ Zero-SM Copy-Engine peer transfer and post-stage tiling:
     22.39 ms Rank-0 lag behind Rank 1.
 
   Benchmarkable 2-rank transfer & split modes (all bit-exact at matching tile splits):
-    1. ``TRTLLM_H3_VAE_RECV_MODE=ce_p2p`` (default):
+    1. ``ce_p2p`` (default):
        Zero-SM Copy-Engine peer DMA over ``torch.distributed._symmetric_memory`` (native
        ``cudart.cudaMemcpyAsync`` D2D on Rank 1's dedicated ``ce_stream``, falling back to
        contiguous peer ``copy_``) + lightweight 4-channel ``put_signal``/``wait_signal`` ring
@@ -33,16 +33,11 @@ Zero-SM Copy-Engine peer transfer and post-stage tiling:
        zero SM contention with Rank 0's local decoder while Rank 1's Copy Engine pushes tiles in
        the background with 0 SMs. Falls back collectively and cleanly to ``delayed_nccl`` whenever
        single-node SymmMem / P2P is unavailable.
-    2. ``TRTLLM_H3_VAE_RECV_MODE=delayed_nccl``:
+    2. ``delayed_nccl`` (collective fallback):
        Posts NCCL ``irecv`` on ``compute_stream`` AFTER Rank 0's local ``decoder(...)`` finishes
        (0.00 ms NCCL-vs-decoder SM overlap), while still overlapping fused Triton stitching on
        ``stitch_stream`` behind the next clip's decode.
-    3. ``TRTLLM_H3_VAE_RECV_MODE=incumbent_early_nccl``:
-       Legacy early NCCL control (early NCCL ``irecv`` posted on ``stitch_stream`` before
-       Rank 0's local decode).
-    4. Parameterizable tile split rebalancing via ``TRTLLM_H3_VAE_TILE_SPLIT`` (e.g.
-       ``14,14``, ``13,15`` / ``rebalance_13_15``, or per-clip ``13,15;14,14``) and legacy
-       ``TRTLLM_H3_VAE_CLIP_SHIFT`` (now honored regardless of ``TRTLLM_H3_AUDIO_VAE_RANK``).
+    3. Adaptive multi-clip tile split rebalancing across the 2 ranks.
 """
 
 from __future__ import annotations
@@ -87,7 +82,7 @@ except (ImportError, AttributeError, OSError):
     _CUDART_MEMCPY_ASYNC = None
     _CUDART_D2D = None
 
-_VAE_RECV_MODES: frozenset[str] = frozenset({"ce_p2p", "delayed_nccl", "incumbent_early_nccl"})
+_VAE_RECV_MODES: frozenset[str] = frozenset({"ce_p2p", "delayed_nccl"})
 
 
 def available_device_bytes(device: torch.device) -> int:
@@ -102,8 +97,7 @@ def resolve_vae_recv_mode(override: str | None = None) -> str:
     key = raw.strip().lower() or "ce_p2p"
     if key not in _VAE_RECV_MODES:
         raise ValueError(
-            f"Unsupported VAE receive mode {raw!r}; expected one of "
-            "'ce_p2p', 'delayed_nccl', or 'incumbent_early_nccl'."
+            f"Unsupported VAE receive mode {raw!r}; expected 'ce_p2p' or 'delayed_nccl'."
         )
     return key
 
@@ -254,7 +248,7 @@ def _parse_tile_split_spec(
     num_chunks: int,
     count: int,
 ) -> list[tuple[int, int]] | None:
-    """Parse ``TRTLLM_H3_VAE_TILE_SPLIT`` into deterministic per-clip ``(n0, n1)`` pairs.
+    """Parse a tile-split spec into deterministic per-clip ``(n0, n1)`` pairs.
 
     Accepted forms:
       - ``""`` / ``"auto"`` / ``"default"`` -> returns ``None`` (fall back to ``CLIP_SHIFT``)
@@ -305,14 +299,10 @@ def _parse_tile_split_spec(
         sep = "/" if "/" in seg else ","
         parts = [p.strip() for p in seg.split(sep) if p.strip()]
         if len(parts) != 2:
-            raise ValueError(
-                f"Invalid TRTLLM_H3_VAE_TILE_SPLIT token {seg!r}; expected 'n0,n1' or 'n0/n1'."
-            )
+            raise ValueError(f"Invalid tile split token {seg!r}; expected 'n0,n1' or 'n0/n1'.")
         n0_v, n1_v = int(parts[0]), int(parts[1])
         if n0_v <= 0 or n1_v <= 0:
-            raise ValueError(
-                f"TRTLLM_H3_VAE_TILE_SPLIT counts must be positive, got ({n0_v}, {n1_v})."
-            )
+            raise ValueError(f"Tile split counts must be positive, got ({n0_v}, {n1_v}).")
         pairs.append(_clamp_pair(n0_v, n1_v))
 
     if not pairs:
@@ -800,8 +790,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         ``put_signal``/``wait_signal`` ring (clean collective fallback to ``delayed_nccl``).
       - ``delayed_nccl``: Post-decode NCCL ``irecv`` on ``compute_stream`` (0% SM contention
         with Rank 0's local decoder) + overlapped fused Triton stitch on ``stitch_stream``.
-      - ``incumbent_early_nccl``: Legacy early NCCL ``irecv`` control.
-      - Parameterizable tile split rebalancing (``TRTLLM_H3_VAE_TILE_SPLIT=13,15`` etc.).
+      - Adaptive tile split rebalancing across clips.
     """
 
     tile_parallel_group: dist.ProcessGroup | None = None
@@ -1388,14 +1377,14 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         """Deterministic per-clip ``(n0, n1)`` tile split identical on both ranks.
 
         Priority:
-          1. Explicit ``TRTLLM_H3_VAE_TILE_SPLIT`` or ``TRTLLM_H3_VAE_POST_PROFILE``:
+          1. Explicit tile-split specification:
              - Static presets: ``b0`` (``15,13;14,14``), ``b1`` (Clips 0..2 ``15,13``),
                ``b2`` (Clips 0..3 ``15,13``), ``b3`` (Clips 0..4 ``15,13``), ``14,14``, etc.
              - Adaptive binning-aware solver: ``adaptive`` / ``b4`` / ``b5`` / ``b5_adapt`` ->
                uses bit-identical live speed ratio (env override > self-measured VAE EMA >
                denoise ``OnlineTokenRebalancer``/``U2AsymPlan`` ratio > 1.0) and active
                ``audio_rank`` to place ``|k|`` shifted clips strictly within ``{13, 14, 15}``.
-          2. ``TRTLLM_H3_VAE_CLIP_SHIFT`` (signed per-clip Rank0->Rank1 shifts).
+          2. Signed per-clip Rank0->Rank1 shifts.
           3. Default static fallback: ``audio_clip0_15_13`` when Rank 1
              hosts Audio VAE, else symmetric ``(14, 14)``.
         Applies only when all tiles share shape and clamps cleanly within ``[1, count]``.
@@ -1586,7 +1575,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         clip_splits: list[tuple[int, int]],
         reuse_out_buffer: bool,
     ) -> torch.Tensor:
-        """2-rank pipelined decode supporting ``ce_p2p``, ``delayed_nccl``, and ``incumbent_early_nccl``."""
+        """2-rank pipelined decode supporting ``ce_p2p`` with collective ``delayed_nccl`` fallback."""
         batch = z.shape[0]
         is_cuda = z.device.type == "cuda"
         use_async = is_cuda and _async_stitch_enabled()
@@ -1842,28 +1831,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             chunk_in = [clip_z[..., y : y + h, x : x + w] for y, h, x, w in own_tiles]
             slot = i & 1
 
-            # Mode: incumbent_early_nccl (legacy early-NCCL control) posts non-blocking irecv
-            # on stitch_stream BEFORE Rank 0 decodes Clip i (i >= 1).
-            early_recv_buf: torch.Tensor | None = None
-            early_recv_reqs: list[dist.Work] | None = None
-            if (
-                active_mode == "incumbent_early_nccl"
-                and use_async
-                and tile_tail_shape is not None
-                and tile_dtype is not None
-            ):
-                assert stitch_stream is not None
-                with torch.cuda.stream(stitch_stream):
-                    if recv_ring is not None and all_same_n1:
-                        early_recv_buf = recv_ring[slot]
-                    else:
-                        early_recv_buf = torch.empty(
-                            (n1 * batch, *tile_tail_shape), dtype=tile_dtype, device=z.device
-                        )
-                    early_recv_reqs = dist.batch_isend_irecv(
-                        [dist.P2POp(dist.irecv, early_recv_buf, peer_rank, group=group)]
-                    )
-
             local = _record_and_decode(chunk_in)
 
             # On Clip 0, verify actual decoded tile size fits the SymmMem ring slot
@@ -1995,35 +1962,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                     sd_ev.record(stitch_stream)
                     delayed_stitch_done[slot] = sd_ev
 
-            # Mode 3: Legacy early NCCL
-            elif active_mode == "incumbent_early_nccl" and use_async:
-                assert compute_stream is not None and stitch_stream is not None
-                local_done = torch.cuda.Event()
-                local_done.record(compute_stream)
-                with torch.cuda.stream(stitch_stream):
-                    if early_recv_buf is not None and early_recv_reqs is not None:
-                        recv_buf = early_recv_buf
-                        for req in early_recv_reqs:
-                            req.wait()
-                    else:
-                        if recv_ring is not None and all_same_n1:
-                            recv_buf = recv_ring[slot]
-                        else:
-                            recv_buf = torch.empty(
-                                (n1 * batch, *local.shape[1:]),
-                                dtype=local.dtype,
-                                device=local.device,
-                            )
-                        for req in dist.batch_isend_irecv(
-                            [dist.P2POp(dist.irecv, recv_buf, peer_rank, group=group)]
-                        ):
-                            req.wait()
-                    stitch_stream.wait_event(local_done)
-                    local.record_stream(stitch_stream)
-                    recv_buf.record_stream(stitch_stream)
-                    _dispatch_clip_stitch(i, slot, n0, local, recv_buf, on_stitch_stream=True)
-
-            # Sync fallback (TRTLLM_H3_VAE_ASYNC_STITCH=0 or non-CUDA)
+            # Non-CUDA synchronous fallback
             else:
                 if recv_ring is not None and all_same_n1:
                     recv_buf = recv_ring[slot]

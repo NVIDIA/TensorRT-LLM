@@ -11,7 +11,7 @@ FMHA execution using zero-copy split QKV buffers ``[3, B, S_total, H_0, 128]`` a
 
 Jointly supports:
   - Asymmetric tail head splits (e.g., ``12+2``, ``13+1``, ``11+3``, ``10+4``, ``7+7``)
-    configured via ``H3_ULYSSES_OUT_OVERLAP`` (alias ``TRTLLM_H3_ULYSSES_OUT_OVERLAP``).
+    active on SM100 Ulysses-4.
   - Heterogeneous per-rank Ulysses-4 head partitions (``H3HeteroFmhaSchedule``) via dynamic
     ``head_offset`` / ``full_heads`` and per-rank split ``H_0 = local_heads - tail_heads``,
     ``H_1 = tail_heads``.

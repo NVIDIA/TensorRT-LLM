@@ -18,13 +18,13 @@ The resulting steady-state timings feed:
   1. **Exact Integer Minimax + Near-Minimax Interleaving Head Scheduler** for Ulysses-4
      FMHA: preserves pure-FMHA steady-state speed ordering by default
      (``gemm_blend_weight=0.0``; optionally blendable with hot Phase-A GEMM speeds via
-     ``TRTLLM_H3_HETERO_FMHA_GEMM_BLEND``), enumerates all valid integer tuples
+     ``gemm_blend``), enumerates all valid integer tuples
      ``(h_0, h_1, h_2, h_3)`` summing to 56 within ``|h_r - round(h_r*)| <= 2``, forms the
      near-minimax candidate set ``C`` within ``near_minimax_tol`` (default 2.5%) of the
      exact integer minimax barrier cost ``c_min = min_h max_r(h_r / s_r)``, interleaves
      tuples from ``C`` with ``cost_penalty_alpha = 1.5``, and supports deterministic
      centered Bresenham interleaving of uniform ``(14, 14, 14, 14)`` layers controlled by
-     ``uniform_layer_fraction`` / ``TRTLLM_H3_HETERO_FMHA_UNIFORM_FRAC`` (default ``0.0``;
+     ``uniform_layer_fraction`` (default ``0.0``;
      tunable for coupled FMHA/GEMM SwPowerCap balance without collapsing onto a single peer
      or creating bursty consecutive-layer spikes).
   2. **Shared hot Phase-A GEMM calibration** seeded directly into
@@ -91,18 +91,16 @@ _DEFAULT_MIN_SPREAD = 0.015  # 1.5% minimum speed spread before shifting integer
 _DEFAULT_NEAR_MINIMAX_TOL = 0.025  # 2.5% near-minimax candidate band around c_min
 _DEFAULT_COST_PENALTY_ALPHA = 1.5  # head^2 weight per unit relative cost excess over c_min
 # disabled by default (falsified +496..+723 ms VF_BUBBLE_TRAP on 4xGB200); override via
-# TRTLLM_H3_HETERO_FMHA_MULTIRANK=1
+# Multi-rank hetero FMHA head balancing.
 _DEFAULT_MULTIRANK_POWER_WINDOW = False
 # 3.5% max 1-layer un-breathed cost excursion for multi-rank sibling tuples (strictly inside ~5-6% transient
 # SwPowerCap breather boost)
 _DEFAULT_MULTIRANK_TOL = 0.035
 # ~37 ms sliding window matching GB200 SwPowerCap averaging horizon for multi-rank barrier cost
 _DEFAULT_POWER_WINDOW_LAYERS = 3
-_DEFAULT_GEMM_BLEND_WEIGHT = (
-    0.0  # pure-FMHA speed ordering by default; configurable via TRTLLM_H3_HETERO_FMHA_GEMM_BLEND
-)
+_DEFAULT_GEMM_BLEND_WEIGHT = 0.0  # Pure-FMHA speed ordering by default.
 # fraction of layers interleaved as uniform (14,14,14,14) via Bresenham; configurable via
-# TRTLLM_H3_HETERO_FMHA_UNIFORM_FRAC
+# Fraction of layers kept uniform.
 _DEFAULT_UNIFORM_LAYER_FRACTION = 0.0
 _DEFAULT_MAX_LOCAL_HEADS = 32  # upper bound supported by _UlyssesP2POutCute / QKV P2P scatter
 _DEFAULT_CLOSED_LOOP_MIN_HEADS = (
@@ -139,7 +137,7 @@ _DEFAULT_CLOSED_LOOP_EMA_AGREE_TOL = (
     0.015  # max |v_meas_rel - v_ema| agreement tolerance for discrete-optimum early-stop
 )
 # conservative Phase-B damping toward uniform 1.0 (keeps Phase-B uniform (14,14,14,14) unless extreme verified
-# spread warrants shifting); override via TRTLLM_H3_CLOSED_LOOP_PHASE_B_DAMPING
+# spread warrants shifting).
 _DEFAULT_CLOSED_LOOP_PHASE_B_DAMPING = 1.0
 # GB200 SwPowerCap full-layer barrier-breather un-inflation coefficient: v_unbreathed = v_meas / (1 + gamma *
 # excess_wait_frac)
@@ -775,7 +773,7 @@ class H3ClosedLoopController:
         heads -> installs updated ``H3RuntimeLayerFmhaPlan`` via ``set_runtime_fmha_plans`` with
         **ZERO Dynamo guards, ZERO ``torch.compile`` recompiles, and ZERO CuTe-DSL JIT compiles**.
       - **Phase A (GEMM/MLP):** warmup-only closed-loop update enabled by default
-        (``TRTLLM_H3_CLOSED_LOOP_PHASE_A=1``; disable via ``=0``). Captures real steady-state
+        Captures real steady-state
         49-layer tile-normalized DiT GEMM times across all 16 window steps (784 layer samples/rank),
         publishes the 20% trimmed mean once at the end of warmup, and locks Phase-A updates.
         Downstream planning applies calibrated ``damping=0.70`` and strict symmetric bounds

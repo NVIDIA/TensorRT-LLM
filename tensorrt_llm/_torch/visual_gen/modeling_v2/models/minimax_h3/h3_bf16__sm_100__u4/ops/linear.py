@@ -10,13 +10,12 @@ R3 upgrades over ``comb_v12`` (Wave-4 GB200 ``perfkit.power`` steady-state verif
    - Therefore R3 defaults ``to_out`` to unpinned (``None``) for ``M <= 9216`` ONLY and
      retains exact ``comb_v12`` stock tactics (``tile_210`` for ``9216 < M <= 12288``,
      ``tile_511`` for ``M > 12288``). Explicit ``unpinned``, ``m_aware``, ``stock``, and all
-     verified SM100 ``id_66`` tile aliases remain selectable via ``TRTLLM_H3_TO_OUT_TACTIC``.
+     verified SM100 ``id_66`` tile aliases are registered for ``to_out``.
    - ``ffn_down`` (``N=5376, K=14336``) retains the ``comb_v12`` M-aware wave-efficiency
-     selector by default (``TRTLLM_H3_FFN_DOWN_TACTIC=m_aware``).
+     m-aware selector by default.
 2. **CuTe-DSL fused Projection + Gated-Residual + AdaLN selector (OFF by default):**
    - Wave-4 ABBA measured ``+1.4%..+13.7%`` regression vs cuBLASLt + CuTe AdaLN across all
-     shapes; ``TRTLLM_H3_PROJ_ADALN_MODE`` is strictly ``"off"`` by default (and disabled
-     whenever ``TRTLLM_H3_PROJ_ADALN=0``).
+     shapes.
    - All hot-path mode checks are cached at import time (zero ``os.environ`` reads inside
      ``torch.compile(fullgraph=True)`` traced regions).
 """

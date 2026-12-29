@@ -54,7 +54,6 @@ from ..ops.vae import (
     h3_vae_unpatchify_fp16,
     h3_vae_video_to_uint8,
     is_vae_fast_decode_active,
-    vae_decoder_fusion_enabled,
     vae_rmsnorm_cute_available,
     vae_rmsnorm_mode_name,
 )
@@ -268,7 +267,7 @@ def _fused_decoder_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     num_patches = hidden_states.shape[1]
 
     fast_active = is_vae_fast_decode_active()
-    decoder_fusion = fast_active and vae_decoder_fusion_enabled()
+    decoder_fusion = fast_active
 
     block0_pre_norm: torch.Tensor | None = None
     if decoder_fusion and len(self.transformer_blocks) > 0:

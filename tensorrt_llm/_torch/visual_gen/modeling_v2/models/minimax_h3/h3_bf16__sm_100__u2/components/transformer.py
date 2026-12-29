@@ -1173,9 +1173,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
             return default
         valid = ("stock", "bit_exact_time_proj_batch_norm")
         if norm not in valid:
-            raise ValueError(
-                f"Unsupported TRTLLM_H3_ADALN_PLAN_MODE={raw!r}; expected one of {valid}."
-            )
+            raise ValueError(f"Unsupported adaln_plan_mode={raw!r}; expected one of {valid}.")
         return norm
 
     @staticmethod
@@ -1281,7 +1279,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
     ) -> Optional[list[MiniMaxH3StepAdaLN]]:
         """Batch cross-step ``time_embedder``, ``adaln_proj``, and ``norm_out`` once per request.
 
-        Modes (selected via ``mode``, instance ``adaln_plan_mode``, or ``TRTLLM_H3_ADALN_PLAN_MODE``):
+        Modes (selected via ``mode`` or instance ``adaln_plan_mode``):
           - ``stock`` (default): stock per-step ``time_proj``/``time_embedder`` and ``norm_out``.
           - ``bit_exact_time_proj_batch_norm``: batched ``time_proj``, bit-exact per-step
             ``time_embedder``, back-to-back ``adaln_proj`` launches, and single batched

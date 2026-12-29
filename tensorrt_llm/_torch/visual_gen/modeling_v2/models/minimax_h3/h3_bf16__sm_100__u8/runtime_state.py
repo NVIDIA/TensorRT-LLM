@@ -73,7 +73,6 @@ class U8RuntimeState:
         self.cublaslt_handles: dict[int, ctypes.c_void_p] = {}
         self.cublaslt_workspaces: dict[tuple[int, int], torch.Tensor] = {}
         self.cublaslt_plan_cache: dict[Any, Any] = {}
-        self.cublaslt_runtime_route_overrides: dict[Any, Any] = {}
         self.registered_to_out_rows: set[int] = set()
         self.prev_tunable_state: TunableSnapshot | None = None
 
@@ -189,7 +188,6 @@ class U8RuntimeState:
         self.cublaslt_handles.clear()
         self.cublaslt_workspaces.clear()
         self.cublaslt_plan_cache.clear()
-        self.cublaslt_runtime_route_overrides.clear()
         self.registered_to_out_rows.clear()
         self.valid_seq_anchors.clear()
         self.audio_direct_warm_keys.clear()

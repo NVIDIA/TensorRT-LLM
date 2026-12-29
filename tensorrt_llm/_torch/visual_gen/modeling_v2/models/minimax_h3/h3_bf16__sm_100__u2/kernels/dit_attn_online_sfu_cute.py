@@ -2127,6 +2127,51 @@ def dit_attn_online_sfu_cute(
         return torch.empty_like(q)
 
     is_prefix, valid_len = _resolve_valid_len(s_pad, key_padding_mask, valid_seq_len)
+    if (
+        _CUTE_DSL_AVAILABLE
+        and is_prefix
+        and batch == 1
+        and is_supported_heads(heads)
+        and head_dim == D
+        and MIN_SEQ_LEN <= valid_len <= s_pad
+        and q.is_cuda
+        and k.device == q.device
+        and v.device == q.device
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and tuple(torch.cuda.get_device_capability(q.device)) in ((10, 0), (10, 3))
+    ):
+        with torch.inference_mode(False), torch.no_grad():
+            q_c = _ensure_aligned_32(q)
+            k_c = _ensure_aligned_32(k)
+            v_c = _ensure_aligned_32(v)
+            out = torch.empty((1, s_pad, heads, D), dtype=torch.bfloat16, device=q_c.device)
+            q_v = q_c[:, :valid_len].view(1, valid_len, heads, D)
+            k_v = k_c[:, :valid_len].view(1, valid_len, heads, D)
+            v_v = v_c[:, :valid_len].view(1, valid_len, heads, D)
+            o_v = out[:, :valid_len].view(1, valid_len, heads, D)
+            s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
+            if s_main > 0:
+                tail_len = valid_len - s_main
+                run_online_sfu(
+                    q_v[:, :s_main].view(1, s_main, heads, D),
+                    k_v,
+                    v_v,
+                    o_v[:, :s_main].view(1, s_main, heads, D),
+                )
+                _run_tail_attn_u2(
+                    q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                    k_v,
+                    v_v,
+                    o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                    q_c.device,
+                )
+            else:
+                run_online_sfu(q_v, k_v, v_v, o_v)
+            if valid_len < s_pad:
+                out[:, valid_len:].zero_()
+            return out
     return _fallback_sdpa(q, k, v, key_padding_mask, valid_seq_len)
 
 
@@ -2167,6 +2212,82 @@ def dit_attn_hybrid_poly_sfu_cute(
         return torch.empty_like(q)
 
     is_prefix, valid_len = _resolve_valid_len(s_pad, key_padding_mask, valid_seq_len)
+    if (
+        _CUTE_DSL_AVAILABLE
+        and is_prefix
+        and batch == 1
+        and is_supported_heads(heads)
+        and head_dim == D
+        and MIN_SEQ_LEN <= valid_len <= s_pad
+        and q.is_cuda
+        and k.device == q.device
+        and v.device == q.device
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and tuple(torch.cuda.get_device_capability(q.device)) in ((10, 0), (10, 3))
+    ):
+        with torch.inference_mode(False), torch.no_grad():
+            q_c = _ensure_aligned_32(q)
+            k_c = _ensure_aligned_32(k)
+            v_c = _ensure_aligned_32(v)
+            out = torch.empty((1, s_pad, heads, D), dtype=torch.bfloat16, device=q_c.device)
+            q_v = q_c[:, :valid_len].view(1, valid_len, heads, D)
+            k_v = k_c[:, :valid_len].view(1, valid_len, heads, D)
+            v_v = v_c[:, :valid_len].view(1, valid_len, heads, D)
+            o_v = out[:, :valid_len].view(1, valid_len, heads, D)
+            resolved_fma_chunks = None if int(fma_chunks) < 0 else int(fma_chunks)
+            s_main = _tail_split_rows_u2(valid_len, valid_len, heads, q_c.device)
+            if _valid_qk_max(precomputed_qk_max, q_c.device, heads):
+                assert precomputed_qk_max is not None
+                if s_main > 0:
+                    tail_len = valid_len - s_main
+                    run_hybrid_poly_sfu(
+                        q_v[:, :s_main].view(1, s_main, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, :s_main].view(1, s_main, heads, D),
+                        precomputed_qk_max,
+                        fma_chunks=resolved_fma_chunks,
+                    )
+                    _run_tail_attn_u2(
+                        q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        q_c.device,
+                    )
+                else:
+                    run_hybrid_poly_sfu(
+                        q_v,
+                        k_v,
+                        v_v,
+                        o_v,
+                        precomputed_qk_max,
+                        fma_chunks=resolved_fma_chunks,
+                    )
+            else:
+                if s_main > 0:
+                    tail_len = valid_len - s_main
+                    run_online_sfu(
+                        q_v[:, :s_main].view(1, s_main, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, :s_main].view(1, s_main, heads, D),
+                        fma_chunks=resolved_fma_chunks,
+                    )
+                    _run_tail_attn_u2(
+                        q_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        k_v,
+                        v_v,
+                        o_v[:, s_main:valid_len].view(1, tail_len, heads, D),
+                        q_c.device,
+                    )
+                else:
+                    run_online_sfu(q_v, k_v, v_v, o_v, fma_chunks=resolved_fma_chunks)
+            if valid_len < s_pad:
+                out[:, valid_len:].zero_()
+            return out
     return _fallback_sdpa(q, k, v, key_padding_mask, valid_seq_len)
 
 
@@ -2192,8 +2313,6 @@ def cache_summary() -> dict[str, object]:
         "sfu_compiled_keys": [list(k) for k in sorted(_compiled_sfu.keys())],
         "hybrid_compiled_count": len(_compiled_hybrid),
         "hybrid_compiled_keys": [list(k) for k in sorted(_compiled_hybrid.keys())],
-        "sfu_failed": False,
-        "hybrid_failed": False,
         "available": bool(dit_attn_online_sfu_available()),
         "active_online_exp2_fma_chunks": list(active_chunks),
         "active_online_exp2_fma_mask": online_exp2_fma_chunk_mask(active_chunks),

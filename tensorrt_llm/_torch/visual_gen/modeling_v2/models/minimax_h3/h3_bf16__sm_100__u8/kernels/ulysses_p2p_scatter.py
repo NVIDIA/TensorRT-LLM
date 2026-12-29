@@ -102,17 +102,6 @@ _CUTE_OUT_SMEM_U32S = _CUTE_OUT_BLOCK_M * _CUTE_OUT_ROW_HEADS_BYTES // 4  # 1,79
 _UNAVAILABLE = object()
 _OUT_CUTE_CACHE: dict[tuple[int, int, int], object] = {}
 _OUT_DELEG_NATIVE_CUTE_CACHE: dict[tuple[int, int, int], object] = {}
-_PRE_COLLECTIVE_ERRORS = (
-    RuntimeError,
-    OSError,
-    ValueError,
-    TypeError,
-    AttributeError,
-    ImportError,
-    KeyError,
-    AssertionError,
-    ctypes.ArgumentError,
-)
 
 
 def set_hot_timing_recorder(recorder: object | None) -> object | None:
@@ -406,7 +395,7 @@ def _try_create_workspace(
                     backend = symm_mem.get_backend(device)
                     if backend != "CUDA":
                         detail = f"symm_mem backend is {backend!r}, expected 'CUDA'"
-                except _PRE_COLLECTIVE_ERRORS as exc:
+                except (ImportError, RuntimeError) as exc:
                     detail = f"symm_mem unavailable: {type(exc).__name__}: {exc}"
             if not detail:
                 pg_nccl = getattr(dist, "ProcessGroupNCCL", None)
@@ -416,7 +405,7 @@ def _try_create_workspace(
                         detail = (
                             f"group backend {type(pg_backend).__name__} is not ProcessGroupNCCL"
                         )
-                except _PRE_COLLECTIVE_ERRORS as exc:
+                except (AttributeError, RuntimeError) as exc:
                     detail = f"group backend check failed: {type(exc).__name__}: {exc}"
 
         ok, reason, extras = _agree_group(group, not detail, detail, (qkv_req, out_req))
@@ -437,7 +426,7 @@ def _try_create_workspace(
             if hasattr(symm_mem, "enable_symm_mem_for_group"):
                 symm_mem.enable_symm_mem_for_group(group_name)
             buf = symm_mem.empty(total_bytes, dtype=torch.uint8, device=device)
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except (OSError, RuntimeError) as exc:
             detail = f"symm_mem.empty({total_bytes}) failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -470,7 +459,7 @@ def _try_create_workspace(
             else:
                 handle.get_signal_pad(rank, (pad_nbytes,), torch.uint8).zero_()
                 torch.cuda.synchronize(device)
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except (OSError, RuntimeError) as exc:
             detail = f"rendezvous failed: {type(exc).__name__}: {exc}"
 
         ok, reason, pad_sizes = _agree_group(group, not detail, detail, pad_nbytes)
@@ -494,7 +483,7 @@ def _try_create_workspace(
                     peer_bufs.append(handle.get_buffer(p, (total_bytes,), torch.uint8, base_offset))
             if any(t.data_ptr() % 32 != 0 for t in peer_bufs):
                 detail = "peer buffer data_ptr is not 32-byte aligned"
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except RuntimeError as exc:
             detail = f"get_buffer failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -515,7 +504,7 @@ def _try_create_workspace(
                     torch.int64
                 ).fill_(marker)
             torch.cuda.synchronize(device)
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except RuntimeError as exc:
             detail = f"marker push failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -534,7 +523,7 @@ def _try_create_workspace(
                 detail = f"marker mismatch: seen {seen}, expected {expected}"
             buf[: world_size * _MARKER_BYTES].zero_()
             torch.cuda.synchronize(device)
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except RuntimeError as exc:
             detail = f"marker check failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -571,7 +560,7 @@ def _try_create_workspace(
                     device=device,
                 ),
             )
-        except _PRE_COLLECTIVE_ERRORS as exc:
+        except RuntimeError as exc:
             detail = f"barrier/ptr setup failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)

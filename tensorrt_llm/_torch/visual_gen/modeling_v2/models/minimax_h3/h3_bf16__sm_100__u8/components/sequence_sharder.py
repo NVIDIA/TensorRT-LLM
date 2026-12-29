@@ -95,7 +95,7 @@ _ASYM_CAL_MEAS_S = 1.5
 _ASYM_CAL_TAIL_S = 0.6
 _ASYM_CAL_PILOT_ITERS_SEG1 = 16
 _ASYM_CAL_PILOT_ITERS_QKV = 64
-# Legacy iteration defaults preserved for explicit H3_ASYM_SHARD_CAL_*_ITERS overrides.
+# Default calibration iteration counts.
 _ASYM_CAL_WARM_ITERS = 400
 _ASYM_CAL_MEAS_ITERS = 250
 _ASYM_CAL_TAIL_ITERS = 80
@@ -222,7 +222,7 @@ _WARMUP_CAL_DEFAULT_FMHA_BLEND = (
     0.35  # 65% uniform Seg1 + 35% matched-alpha direct FMHA (prevents warmup r5/r1 rank flips)
 )
 
-# Legacy hot steady-state (55C SwPowerCap) Segment-1 calibration constants (opt-in via H3_ASYM_HOT_CAL=1).
+# Hot steady-state (55C SwPowerCap) Segment-1 calibration constants.
 _ASYM_HOT_DEFAULT_MIN_STEPS = 10
 _ASYM_HOT_DEFAULT_WINDOW_STEPS = 10
 _ASYM_HOT_DEFAULT_MIN_SAMPLES = 25
@@ -381,7 +381,7 @@ def set_seg2_head_counts(
     """Register per-rank Seg2 attention head counts ``H_r`` for Seg1/Seg2 power-cap co-design.
 
     Computes and caches the corresponding Seg1 duty-cycle scale vector (using
-    ``H3_ASYM_SEG2_DUTY_COUPLING`` if ``powercap_coupling is None``) and invalidates cached
+    default duty coupling if ``powercap_coupling is None``) and invalidates cached
     partitions for ``group_name``.
     """
     key = group_name or "default"
@@ -701,7 +701,7 @@ def segment1_work_components_us(
     """Return ``(compute_us, hbm_us)`` of one Segment-1 DiT block at local row count ``m``.
 
     When ``seg1_cost_table`` is provided or ``use_measured_lut`` is enabled (default ``True`` via
-    ``H3_ASYM_MEASURED_LUT=1``), returns the empirical steady-state GB200 SM100 Segment-1 cost
+    enabled), returns the empirical steady-state GB200 SM100 Segment-1 cost
     from the active measured LUT (supporting both v8 ``[4352, 5248]`` active-kernel tables and
     legacy ``[4352, 5120]`` 5-tuple tables). Outside the active LUT range or when
     ``use_measured_lut=False``, evaluates the analytical SM100 tile-and-wave model.
@@ -1356,7 +1356,7 @@ def compute_asymmetric_shard_rows(
 ) -> tuple[int, tuple[int, ...]]:
     """Compute min-max optimal ``align``-aligned per-rank token counts ``M_0..M_{W-1}``.
 
-    When ``tile_aware`` is enabled (default ``True`` via ``H3_ASYM_TILE_SOLVER=1``) and
+    When ``tile_aware`` is enabled (default ``True``) and
     ``mean_rows >= 1024``, solves the exact discrete minimax + scatter-grid + min-total-cost
     problem over the active GB200 Segment-1 cost LUT (with optional joint Seg2 skew offsets
     ``rank_offset_us``, Seg2 head-allocation duty scaling ``seg2_duty_scale``, and cliff
@@ -1437,7 +1437,7 @@ def compute_asymmetric_shard_rows(
                 eff_max_m = min(eff_max_m, out_slot_max)
             # Default cap of 5056 (strictly < _ASYM_SWIGLU_BANDED_THRESHOLD = 5120) when
             # mean_rows < 5120: unlocks M=4880..5056 for fast ranks while eliminating any
-            # banded=True CuTe-DSL JIT transition. Set H3_ASYM_SHARD_MAX_M=5120 (or 5248) to
+            # banded=True CuTe-DSL JIT transition.
             # explore larger M with a calibrated v9 LUT.
             if mean_rows < _ASYM_SWIGLU_BANDED_THRESHOLD:
                 non_banded_max = (_ASYM_DEFAULT_NON_BANDED_MAX_M // eff_align) * eff_align

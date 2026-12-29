@@ -32,14 +32,14 @@ _VALID_TEXT_ENC_MODES = ("baseline", "eager_opt")
 
 
 def resolve_text_encoder_mode(mode: str | None = None) -> str:
-    """Resolve active text-encoder mode from argument or ``TRTLLM_H3_TEXT_ENC_MODE``."""
+    """Resolve active text-encoder mode from explicit argument or deployed default."""
     raw = mode if mode is not None else "eager_opt"
     norm = str(raw).strip().lower()
     if not norm:
         return "eager_opt"
     if norm not in _VALID_TEXT_ENC_MODES:
         raise ValueError(
-            f"Unsupported TRTLLM_H3_TEXT_ENC_MODE={raw!r}; expected one of {_VALID_TEXT_ENC_MODES}."
+            f"Unsupported text_enc_mode={raw!r}; expected one of {_VALID_TEXT_ENC_MODES}."
         )
     return norm
 

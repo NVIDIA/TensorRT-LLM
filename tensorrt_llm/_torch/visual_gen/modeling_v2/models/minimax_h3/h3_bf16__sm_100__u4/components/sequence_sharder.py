@@ -50,15 +50,15 @@ if TYPE_CHECKING:
 # Online-calibrated heterogeneous Ulysses-4 token-GEMM load balancing
 # ---------------------------------------------------------------------------
 _HETERO_TOKEN_SUPPORTED_WORLD = 4
-# SM100 2-CTA tcgen05 (256-row M-tile) alignment; configurable via TRTLLM_H3_HETERO_TOKEN_TILE
+# SM100 2-CTA tcgen05 (256-row M-tile) alignment.
 _DEFAULT_HETERO_TILE_ALIGN = 256
 # tight tail-rank row alignment eliminating up to 224 empty padding rows on rank W-1; configurable via
-# TRTLLM_H3_HETERO_TAIL_ALIGN
+# Tail alignment.
 _DEFAULT_HETERO_TAIL_ALIGN = 32
-# matches deployed slot_m2_2cta_gm19 2-CTA 256-row M-tile; override via TRTLLM_H3_HETERO_SWIGLU_TILE_M
+# Matches deployed slot_m2_2cta_gm19 2-CTA 256-row M-tile.
 _DEFAULT_SWIGLU_TILE_M = 256
 # SwPowerCap coupled thermal/clock feedback damping for uncoupled startup calibration; configurable via
-# TRTLLM_H3_HETERO_TOKEN_DAMPING
+# Token damping factor.
 _DEFAULT_SWPOWERCAP_COUPLE_DAMPING = 0.65
 # calibrated damping for in-situ 16-step warmup Phase-A measurements (offloads pacing rank on 6-7%+ nodes like T18
 # while avoiding overshoot on 3.7-5.2% T14)
@@ -171,7 +171,7 @@ def plan_hetero_token_rows(
     """Solve for optimal tile-aligned per-rank token rows ``(M_0, ..., M_{W-1})``.
 
     Uses exact greedy minimax water-filling over ``align``-row tiles (``align=256`` by default
-    for SM100 2-CTA ``tcgen05`` tile alignment; override via ``TRTLLM_H3_HETERO_TOKEN_TILE``)
+    for SM100 2-CTA ``tcgen05`` tile alignment)
     with ``SwPowerCap`` coupled-feedback damping (``damping=0.65`` by default when
     ``hetero_fmha`` is active, clamped to ``(0.0, 1.0]``) and a 1.0% raw-spread homogeneity
     deadband so homogeneous nodes stay on exact uniform sharding.
@@ -929,7 +929,6 @@ def _resolve_dit_token_partition(
     """Return ``(rank_rows, rank_offsets, is_uneven)`` for DiT sequence sharding.
 
     Automatically falls back to exact uniform partitioning when:
-      - ``TRTLLM_H3_HETERO_TOKEN_BALANCE=0``,
       - ``ulysses_size != 4`` or ``ring_size != 1`` or ``batch_size != 1``,
       - attention backend cannot honour trailing padding (``not supports_key_padding_mask``),
       - group opted out (e.g., async Ulysses or fused-QKV inner attention),

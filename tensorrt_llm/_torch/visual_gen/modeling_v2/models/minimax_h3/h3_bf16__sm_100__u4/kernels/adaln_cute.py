@@ -7,7 +7,7 @@
 
 Implements SM100 CuTe-DSL ``gate_res_norm_mod`` (``D = 5376, eps = 1e-5,
 gate_col = 2, shift_col = 3, scale_col = 4``) with configurable launch modes:
-- ``TRTLLM_H3_ADALN_MODE``:
+- AdaLN kernel mode:
   * ``v1`` (default): pre-barrier ``w/scale/shift`` load hoisting.
   * ``stock``: 1-row/CTA 224-thread SM100 kernel.
   * ``v2``: 4-row CTA register-pinned ``w``.
@@ -15,9 +15,9 @@ gate_col = 2, shift_col = 3, scale_col = 4``) with configurable launch modes:
     256-bit vector loads and register-pinned ``w`` across rows.
   * ``persist_smem``: 7-warp (224-thread/CTA) persistent grid-strided kernel
     caching ``w`` once per CTA in 10.5 KB bank-conflict-free shared memory.
-- ``TRTLLM_H3_ADALN_PF_MODE``: ``off`` (default), ``stock`` (``pf_dist=925``), ``auto``
+- Prefetch mode: ``off`` (default).
   (``304`` for ``M <= 12288``, ``925`` for ``M > 12288``), or ``short`` (``304``).
-- ``TRTLLM_H3_ADALN_MINB`` (default ``5``) and ``TRTLLM_H3_ADALN_M_POLICY``
+- Minimum batch threshold (default ``5``) and M-policy
   (``first`` default | ``normal``).
 - Shared PTX helpers ``st_shared_v4``, ``pack_bf16x2_from_f32_bits``, and
   ``_ld_row_f32_as_bf16x2`` exported for ``adaln_sharded_cute.py`` (including bit-exact

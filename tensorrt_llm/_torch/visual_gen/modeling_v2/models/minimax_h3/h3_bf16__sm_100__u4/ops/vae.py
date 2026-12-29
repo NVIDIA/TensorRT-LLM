@@ -712,10 +712,6 @@ class H3VaeVideoToUint8(OpWrapper):
 
 
 _VAE_FAST_DECODE_ACTIVE: ContextVar[bool] = ContextVar("_h3_vae_fast_decode_active", default=False)
-_VAE_ATTENTION_BACKEND: ContextVar[str | None] = ContextVar(
-    "_h3_vae_attention_backend", default=None
-)
-_VAE_RMSNORM_MODE: ContextVar[str | None] = ContextVar("_h3_vae_rmsnorm_mode", default=None)
 
 
 def is_vae_fast_decode_active() -> bool:
@@ -733,77 +729,20 @@ def vae_fast_decode_context(enabled: bool = True) -> Iterator[None]:
         _VAE_FAST_DECODE_ACTIVE.reset(token)
 
 
-def _normalize_rmsnorm_mode(raw: str | None) -> str | None:
-    if raw is None:
-        return None
-    normalized = raw.strip().lower()
-    if not normalized:
-        return None
-    if normalized in ("triton_w8", "nonpers_w8", "triton"):
-        return "nonpers_w8"
-    if normalized in ("cute_v8_2warp", "cute", "cute_2warp", "2warp"):
-        return "cute_v8_2warp" if vae_rmsnorm_cute_available() else "nonpers_w8"
-    if normalized in ("cute_v8_1warp", "cute_1warp", "1warp"):
-        return "cute_v8_1warp" if vae_rmsnorm_cute_available() else "nonpers_w8"
-    if normalized == "stock":
-        return "stock"
-    return normalized
-
-
 def vae_rmsnorm_mode_name() -> str:
     """Return the active Video VAE scaled-residual RMSNorm mode (``cute_v8_2warp`` default on SM100+)."""
-    override = _normalize_rmsnorm_mode(_VAE_RMSNORM_MODE.get())
-    if override is not None:
-        return override
     if vae_rmsnorm_cute_available():
         return "cute_v8_2warp"
     return _triton_vae_rmsnorm_mode_name()
 
 
-def vae_decoder_fusion_enabled() -> bool:
-    """Return whether R3 decoder prologue/epilogue/unpatchify CuTe-DSL fusions are enabled."""
-    return True
-
-
-@contextmanager
-def vae_rmsnorm_mode_context(mode: str | None) -> Iterator[None]:
-    """Temporarily override the Video VAE RMSNorm mode (e.g. ``"nonpers_w8"`` or ``"cute_v8_1warp"``)."""
-    normalized = None if mode is None else mode.strip().lower()
-    token = _VAE_RMSNORM_MODE.set(normalized)
-    try:
-        yield
-    finally:
-        _VAE_RMSNORM_MODE.reset(token)
-
-
-def _env_vae_attention_backend() -> str | None:
-    return None
-
-
 def vae_attention_backend_name() -> str:
     """Return the active Video VAE D=64 attention backend (``kf_d64_cute`` default, ``fa4`` fallback)."""
-    override = _VAE_ATTENTION_BACKEND.get()
-    if override is not None:
-        return override
-    env_override = _env_vae_attention_backend()
-    if env_override is not None:
-        return env_override
     if vae_sdpa_kf_available():
         return "kf_d64_cute"
     if vae_attention_available(backend="fa4"):
         return "fa4"
     return _fa4_vae_attention_backend_name()
-
-
-@contextmanager
-def vae_attention_backend_context(backend: str | None) -> Iterator[None]:
-    """Temporarily override the Video VAE attention backend (e.g. ``"fa4"``) for tests."""
-    normalized = None if backend is None else backend.strip().lower()
-    token = _VAE_ATTENTION_BACKEND.set(normalized)
-    try:
-        yield
-    finally:
-        _VAE_ATTENTION_BACKEND.reset(token)
 
 
 def cleanup_vae_attention_caches() -> None:
@@ -893,12 +832,7 @@ class H3VaeAttentionKfD64(OpWrapper):
 
 
 def _resolve_vae_attention_backend(backend: str | None) -> str | None:
-    if backend is not None:
-        return backend.strip().lower()
-    override = _VAE_ATTENTION_BACKEND.get()
-    if override is not None:
-        return override
-    return _env_vae_attention_backend()
+    return backend.strip().lower() if backend is not None else None
 
 
 class H3VaeAttention(OpWrapper):
@@ -1629,12 +1563,9 @@ __all__ = [
     "get_vae_after_first_block_callback",
     "is_vae_fast_decode_active",
     "vae_after_first_block_callback",
-    "vae_attention_backend_context",
     "vae_attention_backend_name",
-    "vae_decoder_fusion_enabled",
     "vae_fast_decode_context",
     "vae_rmsnorm_cute_available",
-    "vae_rmsnorm_mode_context",
     "vae_rmsnorm_mode_name",
     "warmup_vae_rmsnorm_cute",
 ]

@@ -7,7 +7,7 @@
 
 Provides symbolic-``M`` persistent 2-CTA ``tcgen05`` BF16 GEMM kernels for:
   - ``ffn_down`` Mode 0 (``c21_192x2_g1_gn7_ac``, ``K=14336, N=5376``),
-    gated by ``TRTLLM_H3_FFN_DOWN_C21`` (default ``"1"``).
+    enabled on SM100 for ``h3_bf16__sm_100__u2``.
   - Two-source full-K ``to_out`` (``LinearGemmTwoSourceMode0C21Sm100`` and
     local-first 3-slab ``LinearGemmTwoSourceLocalFirstC21Sm100``, ``K=7168, N=5376``).
 """
