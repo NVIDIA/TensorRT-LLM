@@ -527,12 +527,19 @@ def test_early_host_fatal_broadcasts_shutdown_after_drain(monkeypatch, fatal_ran
         ex.executor_request_queue = ExecutorRequestQueue(ex.dist, 8, False, 0)
         ex.request_broadcaster = RequestBroadcaster(ex.dist, ex.hang_detector)
         ex._handle_special_queue_items = Mock(wraps=ex._handle_special_queue_items)
-        assert ex._sync_context_intake() == 0
+        # One rank still has work. Neither rank may park in the idle probe.
+        ex._fetch_and_enqueue_requests(ex.waiting_queue, rank)
+        ex._handle_special_queue_items.assert_not_called()
+        if rank == 0:
+            ex.executor_request_queue.enqueue_cancel_request(11)
+        ex._fetch_and_enqueue_requests(ex.waiting_queue, rank)
+        assert ex.canceled_req_ids == [11]
+        ex.canceled_req_ids.clear()
+        ex._handle_special_queue_items.reset_mock()
         if rank == fatal_rank:
             ex._fatal_error = RuntimeError("fatal")
             ex._handle_errors("fatal", charge_budget=False)
-        hint = ex._sync_context_intake()
-        ex._fetch_and_enqueue_requests(ex.waiting_queue, 0, hint)
+        ex._fetch_and_enqueue_requests(ex.waiting_queue, 0)
         (marker,) = ex._handle_special_queue_items.call_args.args[0]
         assert marker.is_shutdown_request
         assert not ex.executor_request_queue.can_enqueue_request()

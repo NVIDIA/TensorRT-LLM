@@ -361,13 +361,14 @@ def test_context_first_shutdown_waits_for_published_send(outcome: str) -> None:
 
         # The response is already public but GEN has not registered yet.
         h.coordinator.poll_progress_when_idle(batch_is_empty=True)
-        ex._sync_context_intake()
+        idle, _ = ex._sync_context_intake(idle=False)
+        assert not idle
         assert not ex.should_stop_processing
         h.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
         if outcome == "missing_peer":
             req.py_kv_transfer_timed_out = True
             with pytest.raises(RuntimeError, match="Timed-out context sends differ"):
-                ex._sync_context_intake()
+                ex._sync_context_intake(idle=False)
             h.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
             return True
         # A peer that releases first must still join the next status poll.
@@ -375,7 +376,7 @@ def test_context_first_shutdown_waits_for_published_send(outcome: str) -> None:
             if rank == owner:
                 h.transceiver.finish_send(req, outcome=outcome)
             h.coordinator.poll_progress_when_idle(batch_is_empty=True)
-            ex._sync_context_intake()
+            ex._sync_context_intake(idle=False)
             assert ex.should_stop_processing == (owner == 1)
         h.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(1)
         assert h.effects.terminated == [req]

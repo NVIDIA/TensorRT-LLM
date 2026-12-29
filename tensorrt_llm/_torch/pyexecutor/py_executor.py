@@ -4923,10 +4923,11 @@ class PyExecutor:
             not self.disagg.has_retiring_gen_receives and \
             not self._has_pending_context_retirement()
 
-    def _sync_context_intake(self) -> Optional[int]:
+    def _sync_context_intake(self, idle: bool) -> tuple[bool, Optional[int]]:
         """Agree on shutdown before rank zero can block on an empty queue.
 
-        Return a queue hint so this vote replaces the busy-path count probe.
+        Return a shared idle decision and a queue hint so this vote replaces
+        the busy-path count probe.
         """
         fatal = self._fatal_error is not None
         sends = self.async_transfer_manager.requests_in_transfer()
@@ -4938,9 +4939,10 @@ class PyExecutor:
         can_hint = (queue.batch_wait_timeout_ms == 0
                     and not self.request_broadcaster.sync_clock)
         votes = self._context_votes(fatal, bool(sends), expired, queued,
-                                    can_hint)
-        self._context_sends_pending = any(row[1] for row in votes)
-        if any(row[2] for row in votes):
+                                    can_hint, idle)
+        failures, pending, timeouts, arrivals, hints, idle_ranks = zip(*votes)
+        self._context_sends_pending = any(pending)
+        if any(timeouts):
             # A session that failed to start on a peer cannot win the
             # transceiver's retirement vote. Escalate through the executor's
             # crash path without unpinning potentially live source blocks.
@@ -4948,16 +4950,18 @@ class PyExecutor:
             if any(ids != owners[0] for ids in owners):
                 raise RuntimeError(
                     "Timed-out context sends differ across ranks at shutdown")
-        if any(row[0] for row in votes):
+        if any(failures):
             if not fatal:
                 message = "Fatal error on another context rank"
                 self._fatal_error = RuntimeError(message)
                 self._handle_errors(message, charge_budget=False)
             # The drain can replace the snapshotted queue with a sentinel.
-            return None
-        if not all(row[4] for row in votes):
-            return None
-        return int(any(row[3] for row in votes))
+            return False, None
+        # A rank without a local send has no poll timeout to wake its queue.
+        # Keep the group polling if only some peers still own sends.
+        idle = all(idle_ranks) and (not self._context_sends_pending
+                                    or all(pending))
+        return idle, int(any(arrivals)) if all(hints) else None
 
     def _has_pending_context_retirement(self) -> bool:
         """Keep qualified source retirement live after the logical result leaves.
@@ -12210,8 +12214,8 @@ class PyExecutor:
                 DP ranks (or on this rank when attention DP is off).
             new_requests_hint: Rank 0's pending-request count or nonempty
                 flag shared in the ADP rank-state or context intake vote.
-                On the busy path, 0 skips the
-                fetch entirely and > 0 skips the request-count probe broadcast
+                On the busy path, 0 skips the fetch entirely and a positive
+                value skips the request-count probe broadcast
                 (both save one host collective per iteration); the idle path
                 ignores the hint and keeps the blocking probe as the wake
                 mechanism. A request enqueued after the snapshot is picked up
@@ -12254,6 +12258,10 @@ class PyExecutor:
                 and not self.is_shutdown
                 and not self._has_pending_connector_transfers()
                 and not pending_retirement)
+        if ((getattr(self, "_early_host_work", False)
+             or getattr(self, "_overlap_ctx_finish_first", False))
+                and self.dist.world_size > 1):
+            idle, new_requests_hint = self._sync_context_intake(idle)
         # Only trust the hint on the busy path; `idle`, `control_pending` and
         # the hint are identical on all ranks, so every rank takes the same
         # branch. A connector delivers prefix-load completions through this
@@ -13131,9 +13139,6 @@ class PyExecutor:
                     LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION)
             all_rank_states = None
             new_requests_hint = None
-            if ((self._early_host_work or self._overlap_ctx_finish_first)
-                    and self.dist.world_size > 1):
-                new_requests_hint = self._sync_context_intake()
 
         if self.kv_cache_transceiver is not None:
             self._maybe_advance_benchmark_stage(total_num_live_requests)
