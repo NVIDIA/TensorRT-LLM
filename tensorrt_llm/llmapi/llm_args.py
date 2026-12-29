@@ -316,15 +316,15 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
     power_probe: bool = Field(
         default=False,
         description=(
-            "Probe eager decode power via NVML during KV-cache estimation "
-            "(before capture) to prune power-saturated decode CUDA graph batch "
-            "sizes and return their graph pool memory to the KV cache. If "
-            "estimation is skipped or leaves the power boundary unresolved, "
-            "the probe runs again before final capture, with a default context "
-            "when expected_isl or expected_osl is unset. Also enabled "
-            "automatically when power_probe_cutoff or "
-            "power_probe_window_seconds is set unless power_probe is "
-            "explicitly false."),
+            "Probe eager decode power with NVML during KV cache estimation, "
+            "before CUDA graph capture. The probe removes power-saturated "
+            "decode CUDA graph batch sizes, and their graph pool memory goes "
+            "to the KV cache. If estimation is skipped or does not find the "
+            "power boundary, the probe runs again before final capture. "
+            "Without expected_isl and expected_osl, the probe uses a default "
+            "context length. Setting power_probe_cutoff or "
+            "power_probe_window_seconds also enables the probe, unless "
+            "power_probe is explicitly false."),
         status="prototype",
     )
 
@@ -333,9 +333,14 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
         gt=0.0,
         le=1.0,
         description=(
-            "Fraction of the board power limit at or above which eager decode "
-            "is treated as power-saturated. Setting this field also enables "
-            "the power probe unless power_probe is explicitly false."),
+            "Fraction of the board power limit that marks eager decode as "
+            "power-saturated. The probe prunes a batch size only when the "
+            "least-busy rank keeps a kernel resident for at least 90% of the "
+            "window. One of these conditions must also be true. Power reaches "
+            "this fraction of the limit. Power reaches 95% of the measured "
+            "saturation ceiling. Power or thermal policy caps the clocks for "
+            "at least half of the window. Setting this field also enables the "
+            "power probe, unless power_probe is explicitly false."),
         status="prototype",
     )
 

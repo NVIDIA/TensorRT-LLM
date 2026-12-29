@@ -3,20 +3,17 @@
 
 """Estimation-time (pre-KV) NVML power probe for decode CUDA graph capture.
 
-When ``cuda_graph_config.power_probe`` is enabled (explicitly or by setting
-``power_probe_cutoff`` / ``power_probe_window_seconds``), this
-module binary-searches the candidate decode CUDA graph batch sizes in eager mode
-before KV-cache estimation capture and prunes batch sizes where the GPU is
-already saturated: the least-busy rank keeps a kernel resident for nearly the
-whole window AND the GPU is at its power wall (``power_probe_cutoff`` of the
-enforced limit, clock-capped by power/thermal policy, or close to a measured
-saturation ceiling). Dropping those graphs before estimation capture keeps their
-graph pools out of peak profiling memory, returning that HBM directly to the
-final KV cache.
+Enable the probe with ``cuda_graph_config.power_probe``, or set ``power_probe_cutoff`` or
+``power_probe_window_seconds``. The probe binary-searches the candidate decode CUDA graph batch
+sizes in eager mode, before KV cache estimation capture. It prunes each batch size where the GPU
+is saturated. The least-busy rank keeps a kernel resident for nearly the full window, and the GPU
+is at its power wall. The power wall is ``power_probe_cutoff`` of the enforced limit, a power or
+thermal clock cap, or a value near a measured saturation ceiling. The pruned graph pools stay out
+of peak profiling memory, so that HBM goes to the final KV cache.
 
-If temporary KV capacity during estimation cannot fit the upper end of the
-ladder and no cutoff is found up to the temporary-KV limit, the probe defers to
-final warmup; otherwise final warmup skips re-probing.
+The probe defers to final warmup in one case. The temporary KV cache cannot fit the upper end of
+the ladder, and the probe finds no cutoff up to that limit. Otherwise, final warmup does not probe
+again.
 """
 
 from __future__ import annotations
