@@ -25,6 +25,9 @@ from .linear import Linear, TensorParallelMode
 
 # A model's gather of an LMHead's vocabulary shards (enable_logits_gather_op).
 LogitsGatherOp = Callable[[torch.Tensor], Optional[torch.Tensor]]
+# A model's projection of an LMHead's input and weight to the complete logits (enable_logits_projection_op).
+LogitsProjectionOp = Callable[[torch.Tensor, torch.Tensor],
+                              Optional[torch.Tensor]]
 
 
 def _matmul_with_output_dtype(input: torch.Tensor, weight: torch.Tensor,
@@ -228,6 +231,7 @@ class LMHead(Linear):
                     "mode")
         self.output_dtype = output_dtype
         self._logits_gather_op: Optional[LogitsGatherOp] = None
+        self._logits_projection_op: Optional[LogitsProjectionOp] = None
         self.context_logits_workspace: ContextLogitsWorkspace | None = None
 
     @property
@@ -251,6 +255,14 @@ class LMHead(Linear):
             raise ValueError("a logits gather op replaces the vocabulary "
                              "all-gather of a column-parallel LMHead")
         self._logits_gather_op = op
+
+    def enable_logits_projection_op(self,
+                                    op: Optional[LogitsProjectionOp]) -> None:
+        """Try ``op(input, weight)`` before the gather op (None: no try); it
+        returns the complete logits, or None on every rank to keep that path."""
+        if op is not None and self._logits_gather_op is None:
+            raise ValueError("a logits projection op needs a logits gather op")
+        self._logits_projection_op = op
 
     def prepare_context_logits_workspace(self) -> None:
         """Reserve and warm projection, vocabulary-gather and conversion buffers."""
@@ -292,6 +304,10 @@ class LMHead(Linear):
             weight = self.weight[slice_start:slice_end, :]
             output = _matmul_with_output_dtype(input, weight, self.output_dtype)
         elif self._logits_gather_op is not None:
+            if self._logits_projection_op is not None:
+                projected = self._logits_projection_op(input, self.weight)
+                if projected is not None:
+                    return projected
             shard = self.local_logits(input)
             output = self._logits_gather_op(shard)
             if output is None:

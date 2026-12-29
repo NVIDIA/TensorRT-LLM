@@ -59,7 +59,8 @@ Engram look-back and speculative decoding:
 * the speculative (DSpark) draft model and worker are the engine's (`SpecDecOneEngineForCausalLM` builds them
   from `speculative_config`; the draft stages live in the same checkpoint, `mtp.*`); this target only captures
   the residual stream the draft reads. In the low-latency decode the LM head gathers the vocabulary shards of the
-  verify rows and of the draft block over peer memory.
+  verify rows and of the draft block over peer memory; on TP16 each rank projects half of its shard and the 16
+  halves are gathered, over the multicast logit gather where every rank has it (`_ReplicaLogits`).
 """
 
 import contextlib
@@ -250,6 +251,8 @@ from .attention import (
     positions_read_behind_plans,
     prefetch_step_plans,
 )
+from .kernels.tp16_logit_gather import Tp16LogitGather
+from .ops.comm.tp16_logit_gather import tp16_logit_gather
 from .ops.engram.engram_gate_collapse_norm import (
     engram_gate_collapse_norm,
     engram_gate_collapse_norm_takes,
@@ -305,6 +308,8 @@ _WKV_WHOLE_LOWM_BYTES = 20 << 20  # 20 MiB
 _ENGRAM_STAGGER_AT = 3
 # The rows of an LL decode step: one request's token and its five drafts.
 _LL_ROWS = 6
+# The TP16 LL head's 16-rank gather: room for six rows of a half shard (8080 BF16 columns).
+_REPLICA_SHARD_BYTES = 128 * 1024  # 128 KiB
 _RING = ENGRAM_RING  # positions of history per slot (the family's ring)
 _MAX_REQS = 4096
 # `on_step` writes up to this many values (rows and look-back seeds) by fills on a one-request generation server
@@ -2887,6 +2892,103 @@ def _configure_peer_logits(
     return peer
 
 
+class _ReplicaLogits:
+    """The TP16 low-latency head (`speculative/head16`): each rank projects its replica's half of its TP8 vocabulary
+    shard, and the 16 halves are gathered in vocabulary order by the multicast logit gather where every rank took it,
+    else by the 16-rank peer-memory gather. Other inputs return None (the replica's gather)."""
+
+    def __init__(self, workspace, first: int, rows: int, shapes: tuple[tuple[int, ...], ...]):
+        self.workspace, self.first, self.rows, self.shapes = workspace, first, rows, shapes
+        self.multicast: Optional[Tp16LogitGather] = None
+
+    def __call__(self, x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
+        if x.shape not in self.shapes or x.dtype != torch.bfloat16 or x.device != weight.device:
+            return None
+        # The half reads the live parameter, so a refit's in-place update reaches it.
+        shard = torch.nn.functional.linear(x.contiguous(), weight.narrow(0, self.first, self.rows))
+        flat = shard.view(-1, self.rows)
+        if self.multicast is None:
+            logits = engram_ll_allgather(self.workspace, flat)
+        else:
+            logits = tp16_logit_gather(self.multicast, flat)
+        if torch.cuda.is_current_stream_capturing():
+            logger.info_once(
+                f"DeepSeek-V4.1 tep8: captured the TP16 half-shard LM head of {flat.shape[0]} rows "
+                f"({'multicast' if self.multicast is not None else 'peer-memory'} gather)",
+                key=f"v41_tep8_replica_logits_{flat.shape[0]}",
+            )
+        return logits.view(*x.shape[:-1], -1)
+
+
+def _configure_replica_logits(config: ModelConfig, head: nn.Module) -> Optional[_ReplicaLogits]:
+    """At load, for the TP16 low-latency decode (after `_configure_peer_logits`): the half-shard head of every rank and
+    its 16-rank gather, or None on every rank. Collective over the 16 ranks."""
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.distributed.ll_allgather import LowLatencyAllGather
+    from tensorrt_llm._torch.speculative.head16 import (
+        half_rows,
+        peer_buffers16,
+        replica_layout,
+        replica_shape_ok,
+    )
+
+    from .kernels.tp16_logit_gather import VOCAB, WIDTH, prepare_tp16_logit_gather
+
+    dist = Distributed.get(config.mapping)
+    layout = replica_layout(head.mapping)
+    # The half is a plain projection of the dense weight: no LoRA, no locality-domain shards.
+    eligible = (
+        layout is not None
+        and replica_shape_ok(head.out_features, head.num_embeddings)
+        and head.supports_context_logits_workspace
+        and head.weight.is_contiguous()
+    )
+    if not all(dist.tp_allgather(eligible, small_payload=True)):
+        return None
+    replica, rank, world = layout
+    first, rows = half_rows(head.out_features, replica)
+    made = peer_buffers16(
+        world, LowLatencyAllGather.buffer_bytes(world.tp_size, _REPLICA_SHARD_BYTES)
+    )
+    workspace = None
+    if made is not None:
+        peers, keepalive = made
+        # Vocabulary shard s is the half of replica s % 2 at replica rank s // 2.
+        ordered = [peers[s // 2 + (s % 2) * head.mapping.tp_size] for s in range(world.tp_size)]
+        try:
+            workspace = LowLatencyAllGather(
+                2 * rank + replica,
+                world.tp_size,
+                ordered,
+                _REPLICA_SHARD_BYTES,
+                keepalive=keepalive,
+            )
+        except torch.cuda.OutOfMemoryError as exc:
+            logger.warning(f"DeepSeek-V4.1 tep8: no TP16 half-shard LM head gather ({exc})")
+    spec = config.spec_config
+    ready = ll_allgather_takes(workspace, spec.tokens_per_gen_step, rows, torch.bfloat16)
+    if not all(dist.tp_allgather(ready, small_payload=True)):
+        logger.warning(
+            "DeepSeek-V4.1 tep8: the TP16 half-shard LM head has no gather; keeping the replica's"
+        )
+        return None
+    hidden = head.weight.shape[1]
+    replica_logits = _ReplicaLogits(
+        workspace, first, rows, ((spec.tokens_per_gen_step, hidden), (1, spec.block_size, hidden))
+    )
+    if rows == WIDTH and head.num_embeddings == VOCAB:
+        replica_logits.multicast = prepare_tp16_logit_gather(config.mapping, workspace.rank)
+    # Both shapes compile before any capture; every rank issues the same gathers.
+    for shape in replica_logits.shapes:
+        replica_logits(head.weight.new_zeros(shape), head.weight)
+    torch.cuda.synchronize()
+    logger.info(
+        "DeepSeek-V4.1 tep8: the TP16 LM head projects half of each shard and gathers the halves over "
+        + ("the multicast logit gather" if replica_logits.multicast is not None else "peer memory")
+    )
+    return replica_logits
+
+
 def _tp_replicas(core) -> int:
     """The attention replicas of `core` (a `ModelingV2Core`, or None before it is built): its attention mapping's PP
     coordinate counts them when it is not the layer mapping itself (`Mapping.split_tp_replicas`)."""
@@ -2923,6 +3025,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
     _tp16_replicas: bool = False
     #: The LM head's peer-memory gather, made at the first load; captured graphs keep using it.
     _peer_logits: Optional[_PeerLogits] = None
+    #: The TP16 LM head's half-shard projection, made with the peer-memory gather.
+    _replica_logits: Optional[_ReplicaLogits] = None
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:
@@ -3040,6 +3144,9 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
                 self.model_config, self.lm_head, self._tp16_replicas
             )
             self.lm_head.enable_logits_gather_op(self._peer_logits)
+            if self._tp16_replicas and self._peer_logits is not None:
+                self._replica_logits = _configure_replica_logits(self.model_config, self.lm_head)
+                self.lm_head.enable_logits_projection_op(self._replica_logits)
 
 
 class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images(DeepseekV41ImageModel):
