@@ -4240,6 +4240,7 @@ def test_v2_block_reuse_commit_saves_ssm_snapshot_at_snapshot_point():
 
 # KvCacheTransceiverV2.commit_blocks_for_reuse keeps a received prompt that is not verified
 # as written out of the reuse tree; the release-time commit must not publish it either.
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("verified", [False, True])
 def test_v2_hybrid_free_resources_commits_received_prompt_only_if_verified(mocker, verified):
     mgr = object.__new__(MambaHybridCacheManagerV2)

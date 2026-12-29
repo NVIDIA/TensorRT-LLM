@@ -9371,6 +9371,7 @@ def test_try_commit_generation_blocks_commits_only_materialized_prefix(
 
 # KvCacheTransceiverV2.commit_blocks_for_reuse keeps a received prompt that is not verified
 # as written out of the reuse tree; the decode commit must not publish it either.
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("verified", [False, True])
 def test_try_commit_generation_blocks_publishes_received_prompt_only_if_verified(
     verified: bool,
