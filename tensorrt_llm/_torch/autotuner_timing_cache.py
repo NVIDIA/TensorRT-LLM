@@ -31,16 +31,19 @@ Kernels that every tactic of a shape launches (for example a MoE routing kernel)
 to every tactic. They do not take part in the identity of one tactic. Instead, the timings of a
 shape that this process uses all have the same identities of these kernels, so they compare.
 
-Each timing is a file of its own, ``entries/<unit>/<tactic>.<identity>.json``, written once and
+A process keeps the timings of a tuning pass in memory. At the end of the pass, it writes the
+timings of each shape to one file, ``entries/<unit>/<writer>.json``. A file is written once and
 never changed. Processes and jobs can thus share the directory, or copies of it, without locks.
 Set ``TRTLLM_AUTOTUNER_TIMING_CACHE_WRITE=0`` to only read it.
 """
 
+import atexit
 import hashlib
 import json
 import math
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -55,8 +58,8 @@ from .autotuner_kernel_ids import KernelIds, canonical_name
 TIMING_CACHE_DIR_ENV = "TRTLLM_AUTOTUNER_TIMING_CACHE_DIR"
 #: Set to 0 to read the directory only.
 TIMING_CACHE_WRITE_ENV = "TRTLLM_AUTOTUNER_TIMING_CACHE_WRITE"
-#: Format of the entries; a change of what an entry holds or means takes another value.
-FORMAT = 1
+#: Format of the files of entries; a change of what a file holds or means takes another value.
+FORMAT = 2
 ENTRIES_DIR = "entries"
 #: Modules of the kernels that runners call, whose source is part of a runner's fingerprint.
 _KERNEL_PACKAGES = (
@@ -233,7 +236,12 @@ class TimingCache:
         self._device: Optional[Dict[str, str]] = None
         self._ids: Optional[KernelIds] = None
         self._units: Dict[str, Dict[str, List[dict]]] = {}
+        #: Timings not written yet: by unit, the unit's description and the entries.
+        self._pending: Dict[str, Tuple[dict, List[dict]]] = {}
+        self._writer = _digest([socket.gethostname(), os.getpid(), time.time_ns()], 16)
+        self._flushes = 0
         self._lock = threading.Lock()
+        atexit.register(self.flush)
         self.hits = 0
         self.misses = 0
         self.written = 0
@@ -292,9 +300,12 @@ class TimingCache:
                 continue
             try:
                 with open(directory / name) as f:
-                    entry = json.load(f)
-                found.setdefault(entry["tactic"], []).append(entry)
-            except (OSError, ValueError, KeyError):
+                    data = json.load(f)
+                if data.get("v") != FORMAT:
+                    continue
+                for entry in data["entries"]:
+                    found.setdefault(entry["tactic"], []).append(entry)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
         for entries in found.values():
             entries.sort(key=lambda e: -e.get("time", 0))
@@ -348,7 +359,10 @@ class TimingCache:
 
     def add(self, unit: str, description: dict, tactic: Any, ms: float,
             names: Optional[Set[str]]) -> None:
-        """Keep the timing ``ms`` of ``tactic``, which launched the kernels ``names``."""
+        """Keep the timing ``ms`` of ``tactic``, which launched the kernels ``names``.
+
+        The timing is written with the others of its unit by :meth:`flush`.
+        """
         i = tactic_id(tactic)
         if not self.write or i is None or names is None or not math.isfinite(ms) or ms <= 0:
             return
@@ -356,23 +370,37 @@ class TimingCache:
         if not table:
             return
         kernels = {name: table.get(name, "") for name in sorted(names)}
-        entry = {"v": FORMAT, "unit": description, "tactic": i, "ms": ms, "kernels": kernels,
-                 "time": time.time()}
-        directory = self.directory / ENTRIES_DIR / unit[:2] / unit
-        path = directory / f"{_digest(i, 16)}.{_digest(kernels, 16)}.json"
-        if path.exists():
+        if any(e["kernels"] == kernels for e in self._entries(unit).get(i, ())):
             return
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-            tmp = directory / f".{path.name}.{os.getpid()}.tmp"
-            with open(tmp, "w") as f:
-                json.dump(entry, f, sort_keys=True)
-            os.replace(tmp, path)
+        entry = {"tactic": i, "ms": ms, "kernels": kernels, "time": time.time()}
+        with self._lock:
+            entries = self._pending.setdefault(unit, (description, []))[1]
+            if any(e["tactic"] == i and e["kernels"] == kernels for e in entries):
+                return
+            entries.append(entry)
             self.written += 1
-        except OSError as e:
-            logger.warning_once(f"[AutoTuner] timing cache: cannot write {directory}: {e}",
-                                key="autotuner_timing_cache_write")
-            self.write = False
+
+    def flush(self) -> None:
+        """Write the timings that :meth:`add` kept, one file for each unit."""
+        with self._lock:
+            pending, self._pending = self._pending, {}
+            self._flushes += 1
+            name = f"{self._writer}-{self._flushes}.json"
+        for unit, (description, entries) in pending.items():
+            if not self.write:
+                return
+            directory = self.directory / ENTRIES_DIR / unit[:2] / unit
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                tmp = directory / f".{name}.tmp"
+                with open(tmp, "w") as f:
+                    json.dump({"v": FORMAT, "unit": description, "entries": entries}, f,
+                              sort_keys=True)
+                os.replace(tmp, directory / name)
+            except OSError as e:
+                logger.warning_once(f"[AutoTuner] timing cache: cannot write {directory}: {e}",
+                                    key="autotuner_timing_cache_write")
+                self.write = False
 
 
 def eligible(runner: Any, tuning_config: Any) -> bool:

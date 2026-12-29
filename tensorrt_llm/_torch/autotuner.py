@@ -1962,7 +1962,10 @@ class AutoTuner:
     def _log_timing_cache(self, log: Callable[[str], None]) -> None:
         cache = self.timing_cache()
         self._timing_plans.clear()
-        if cache is None or not (cache.hits or cache.misses):
+        if cache is None:
+            return
+        cache.flush()
+        if not (cache.hits or cache.misses):
             return
         ids = cache.kernel_ids()
         log(f"[Autotuner] Timing cache: {cache.hits} reused, {cache.misses} timed, "
