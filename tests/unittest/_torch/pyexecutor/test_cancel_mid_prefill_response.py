@@ -117,7 +117,7 @@ def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, cas
     executor.canceled_req_ids = [request.py_request_id]
     executor._handle_canceled_requests()
 
-    def create(req, cache):
+    def create(req, cache, **_):
         if req is request:
             raise RuntimeError("no result")
         return Mock()
