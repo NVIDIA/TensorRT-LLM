@@ -9,8 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.shared_expert_scales import ue8m0_codes
 from tensorrt_llm.math_utils import ceil_div, pad_up
-from tensorrt_llm.quantization.utils.fp8_utils import unpack_col_major_tma_aligned_packed_tensor
 
 # The routed FC1 interleaves gate and up rows in groups of this many.
 _GATE_UP_INTERLEAVE = 16
@@ -59,8 +59,11 @@ def _mxfp8_quant_kernel(
     xv = tl.load(x_ptr + row * stride_x + c + tl.arange(0, CHUNK)).to(tl.float32)
     blocks: tl.constexpr = CHUNK // 32
     xb = tl.reshape(xv, (blocks, 32))
-    bits = (tl.max(tl.abs(xb), axis=1) * (1.0 / 448.0)).to(tl.int32, bitcast=True)
+    peak = tl.max(tl.abs(xb), axis=1)
+    bits = (peak * (1.0 / 448.0)).to(tl.int32, bitcast=True)
     e8 = tl.minimum((bits >> 23) + ((bits & 0x7FFFFF) != 0).to(tl.int32), 254)
+    # The two smallest decode multipliers share the FP32 exponent field.
+    e8 = tl.where(peak <= 448.0 * 5.877471754111438e-39, 0, tl.maximum(e8, 1))
     # 2**(127 - e8): the exact reciprocal of the decode scale.
     encode = ((254 - e8) << 23).to(tl.float32, bitcast=True)
     q = tl.reshape((xb * encode[:, None]).to(tl.float8e4nv), (CHUNK,))
@@ -97,20 +100,20 @@ def _ue8m0_row_scales(scale: torch.Tensor, rows: int, cols: int) -> Optional[tor
     """Per-row UE8M0 exponents of 128-wide K blocks, or None unless every scale is a power of two."""
     if scale.dtype == torch.int32:
         # DeepGEMM's packed per-row UE8M0 layout.
-        scale = unpack_col_major_tma_aligned_packed_tensor(scale, rows, ceil_div(cols, _FP8_BLOCK))
-    elif scale.dtype == torch.float32 and scale.shape == (
+        blocks = ceil_div(cols, _FP8_BLOCK)
+        if scale.shape != (rows, ceil_div(blocks, 4)):
+            return None
+        codes = scale.contiguous().view(torch.uint8)[:, :blocks]
+        return None if (codes == 255).any() else codes
+    if scale.dtype != torch.float32 or scale.shape != (
         ceil_div(rows, _FP8_BLOCK),
         ceil_div(cols, _FP8_BLOCK),
     ):
-        scale = scale.repeat_interleave(_FP8_BLOCK, dim=0)[:rows]
-    else:
         return None
-    bits = scale.contiguous().view(torch.int32)
-    exponent = (bits >> 23) & 0xFF
-    is_power_of_two = (bits >= 0) & ((bits & 0x7FFFFF) == 0) & (exponent > 0) & (exponent < 255)
-    if not bool(is_power_of_two.all()):
+    codes, exact = ue8m0_codes(scale)
+    if not exact.all():
         return None
-    return exponent.to(torch.uint8)
+    return codes.repeat_interleave(_FP8_BLOCK, dim=0)[:rows]
 
 
 def _blocked_scale_factors(row_scales: torch.Tensor) -> torch.Tensor:

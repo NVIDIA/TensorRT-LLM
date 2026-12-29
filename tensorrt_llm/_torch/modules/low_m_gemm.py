@@ -1566,8 +1566,8 @@ def mxfp8_lowm_linear(
     return (out, out2) if split_n else out
 
 
-def _is_bf16_value(value: float) -> bool:
-    """Whether ``value`` (rounded to FP32) is exactly a BF16 value."""
+def _is_positive_bf16_value(value: float) -> bool:
+    """Whether ``value`` (rounded to FP32) is exactly a positive finite BF16 value."""
     import struct
 
     try:
@@ -1583,7 +1583,7 @@ def swiglu_out_supported(m: int, k: int, weight: torch.Tensor, limit: Optional[f
     return (
         limit is not None
         and limit > 0.0
-        and _is_bf16_value(limit)
+        and _is_positive_bf16_value(limit)
         and weight.dtype == torch.float8_e4m3fn
         and weight.dim() == 2
         and weight.shape[1] == k
@@ -1683,6 +1683,25 @@ def bf16_lowm_linear(
     return out if rows == m else out[:m]
 
 
+def stage_mxfp8_linear_scale(
+    module: torch.nn.Module, rows: torch.Tensor
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Validate row-major scales for a warm cache without mutating captured storage."""
+    cached = getattr(module, "_lowm_scale_lin", None)
+    if cached is None:
+        return None
+    n, k = module.weight.shape
+    if (
+        rows.shape != (n, k // 32)
+        or cached.shape != rows.shape
+        or not cached.is_contiguous()
+        or cached.dtype != rows.dtype
+        or cached.device != rows.device
+    ):
+        raise ValueError("Refit changed the layout of the cached MXFP8 scales")
+    return cached, rows
+
+
 def mxfp8_linear_scale(module: torch.nn.Module, *, refresh: bool = False) -> Optional[torch.Tensor]:
     """Linear [N, K/32] UE8M0 scales of an MXFP8 ``Linear`` (cached on the module).
 
@@ -1705,8 +1724,7 @@ def mxfp8_linear_scale(module: torch.nn.Module, *, refresh: bool = False) -> Opt
         lin = unswizzle_sf(scale, n, k, 32)[:n, : k // 32].contiguous()
     if cached is not None:
         # Refit must preserve the address that captured projections read.
-        if cached.shape != lin.shape or cached.dtype != lin.dtype or cached.device != lin.device:
-            raise ValueError("Refit changed the layout of the cached MXFP8 scales")
+        stage_mxfp8_linear_scale(module, lin)
         with torch.inference_mode():
             cached.copy_(lin)
         return cached
@@ -1789,6 +1807,7 @@ __all__ = [
     "lowm_mma_options",
     "lowm_tiles",
     "mxfp8_linear_scale",
+    "stage_mxfp8_linear_scale",
     "mxfp8_lowm_index_query",
     "mxfp8_lowm_linear",
     "prepare_low_m_gemm",

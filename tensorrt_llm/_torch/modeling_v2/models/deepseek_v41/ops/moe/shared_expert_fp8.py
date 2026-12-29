@@ -98,7 +98,12 @@ def deep_gemm_weight_scale(
     if out is None:
         return packed
     # Graphs retain the address from warm-up, even when refitting outside inference mode.
-    if out.shape != packed.shape or out.dtype != packed.dtype or out.device != packed.device:
+    if (
+        out.shape != packed.shape
+        or out.dtype != packed.dtype
+        or out.device != packed.device
+        or out.stride() != packed.stride()
+    ):
         raise ValueError("Refit changed the shared expert scale layout")
     with torch.inference_mode():
         return out.copy_(packed)

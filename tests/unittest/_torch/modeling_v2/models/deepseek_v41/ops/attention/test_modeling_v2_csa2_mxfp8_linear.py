@@ -55,13 +55,16 @@ SM103 = pytest.mark.skipif(
 
 
 @pytest.mark.cpu_only
-def test_ue8m0_reserved_scale():
+def test_ue8m0_reserved_scale() -> None:
     codes = torch.tensor([[0, 127, 254]], dtype=torch.uint8)
     values = torch.tensor([[2.0**-127, 1.0, 2.0**127]], dtype=torch.float32)
     assert torch.equal(mxfp8_row_scales(codes, (1, 96)), codes)
     assert torch.equal(mxfp8_row_scales(values, (1, 96)), codes)
     with pytest.raises(ValueError, match="exact UE8M0"):
         mxfp8_row_scales(torch.tensor([[3.0]], dtype=torch.float32), (1, 32))
+    with pytest.raises(ValueError, match="exact UE8M0"):
+        near = torch.nextafter(torch.ones(1, 1, dtype=torch.float32), torch.tensor(2.0))
+        mxfp8_row_scales(near, (1, 32))
 
     scales = torch.tensor([[0, 127, 254, 255]], dtype=torch.uint8)
     with pytest.raises(ValueError, match="finite"):

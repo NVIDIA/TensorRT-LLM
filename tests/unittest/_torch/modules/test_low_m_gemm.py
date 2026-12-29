@@ -635,7 +635,7 @@ def test_fp8_lowm_rms_norm_matches_norm_then_gemm(m):
 
 @_skip_no_lowm_fp8
 @torch.inference_mode()
-def test_fp8_lowm_ue8m0_endpoints():
+def test_fp8_lowm_ue8m0_endpoints() -> None:
     """Use known dot products to check each scale decoder independently."""
     k = 512
     x = torch.ones((1, k), device="cuda", dtype=torch.bfloat16)
@@ -1212,7 +1212,7 @@ def test_race_times_device_work_not_host_launch(pdl: str, monkeypatch) -> None:
 @pytest.mark.parametrize("rows", [2, 6])
 @pytest.mark.parametrize("width", [320, 384])
 @torch.inference_mode()
-def test_sm103_gate_up_exact(rows, width, monkeypatch):
+def test_sm103_gate_up_exact(rows, width, monkeypatch) -> None:
     """Compare SM103 gate-up and CuTe after refitting the captured UE8M0 scales."""
     from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
@@ -1263,13 +1263,13 @@ def test_sm103_gate_up_exact(rows, width, monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_shared_tile_round_trip_and_rejection():
+def test_shared_tile_round_trip_and_rejection() -> None:
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.modules.linear import _shared_tile_scale
     from tensorrt_llm._torch.modules.shared_expert_scales import prepare_shared_tiles
 
-    module = SimpleNamespace(pack_shared_ue8m0_tiles=True)
+    module = SimpleNamespace(shared_expert_refit=True)
     tiny = _shared_tile_scale(module, torch.tensor([[0]], dtype=torch.uint8))
     assert tiny.item() == 2.0**-127
     weight = torch.ones((128, 384)).to(torch.float8_e4m3fn)
@@ -1292,7 +1292,7 @@ def test_shared_tile_round_trip_and_rejection():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("scale_first", [False, True])
-def test_shared_tile_split_hf_buckets(scale_first):
+def test_shared_tile_split_hf_buckets(scale_first) -> None:
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.modules.linear import (
@@ -1304,7 +1304,7 @@ def test_shared_tile_split_hf_buckets(scale_first):
     module = SimpleNamespace(
         bias=None,
         has_weight_only_quant=False,
-        pack_shared_ue8m0_tiles=True,
+        shared_expert_refit=True,
         weight=torch.empty((128, 128), dtype=torch.float8_e4m3fn),
         weight_scale=torch.empty((1, 1)),
         weight_scale_block128=torch.empty((1, 1)),
@@ -1331,12 +1331,17 @@ def test_shared_tile_split_hf_buckets(scale_first):
 
 
 @pytest.mark.cpu_only
-def test_mxfp8_refit_preserves_captured_scales(monkeypatch):
+def test_mxfp8_refit_preserves_captured_scales(monkeypatch) -> None:
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     linear = torch.nn.Linear(64, 8, bias=False)
     linear.weight_scale = torch.zeros((8, 2), dtype=torch.uint8)
-    captured = _mod.mxfp8_linear_scale(linear)
+    assert _mod.stage_mxfp8_linear_scale(linear, linear.weight_scale) is None
+    with torch.inference_mode():
+        captured = _mod.mxfp8_linear_scale(linear)
     linear.weight_scale = torch.full((8, 2), 127, dtype=torch.uint8)
+    staged = _mod.stage_mxfp8_linear_scale(linear, linear.weight_scale)
+    assert staged is not None and staged[0] is captured and staged[1] is linear.weight_scale
+    assert not captured.any()
     updated = _mod.mxfp8_linear_scale(linear, refresh=True)
     assert captured is not None and updated is not None
     assert captured.data_ptr() == updated.data_ptr()
@@ -1359,7 +1364,7 @@ def test_mxfp8_refit_preserves_captured_scales(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_shared_scale_boundaries():
+def test_shared_scale_boundaries() -> None:
     from tensorrt_llm._torch.modules.shared_expert_scales import (
         decode_scales,
         prepare_shared_tiles,
@@ -1391,7 +1396,7 @@ def test_shared_scale_boundaries():
 
 
 @pytest.mark.cpu_only
-def test_shared_dummy_scale_initialization():
+def test_shared_dummy_scale_initialization() -> None:
     from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4MoE
     from tensorrt_llm._torch.pyexecutor.model_loader import initialize_dummy_weights
 
@@ -1402,7 +1407,13 @@ def test_shared_dummy_scale_initialization():
         proj = torch.nn.Module()
         proj.weight_scale = torch.nn.Parameter(torch.empty(2, 2), requires_grad=False)
         setattr(moe.shared_experts, key, proj)
-    moe.shared_experts.gate_up_proj.pack_shared_ue8m0_tiles = True
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import _configure_shared_expert_scales
+    from tensorrt_llm._torch.modules.linear import FP8BlockScalesLinearMethod
+
+    moe.shared_experts.gate_up_proj.quant_method = FP8BlockScalesLinearMethod()
+    _configure_shared_expert_scales(moe)
+    assert moe.shared_experts.gate_up_proj.shared_expert_refit is not None
+    assert not hasattr(moe.shared_experts.down_proj, "shared_expert_refit")
     initialize_dummy_weights(moe, low=-1.0, high=-0.5)
     assert (moe.shared_experts.gate_up_proj.weight_scale == 1).all()
     assert (moe.shared_experts.down_proj.weight_scale < 0).all()
@@ -1410,7 +1421,7 @@ def test_shared_dummy_scale_initialization():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("code", [0, 127, 255])
-def test_shared_v2_checkpoint_scales(code):
+def test_shared_v2_checkpoint_scales(code) -> None:
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.shared_expert import (
         SharedExpertFp8,
         load_shared_expert_fp8,
@@ -1465,14 +1476,14 @@ def test_shared_v2_checkpoint_scales(code):
 
 @_skip_no_cuda
 @pytest.mark.parametrize("scale_first", [False, True])
-def test_shared_r128c4_split_refit(monkeypatch, scale_first):
+def test_shared_r128c4_split_refit(monkeypatch, scale_first) -> None:
     """Exercise the SM107 layout on a CUDA device with the real R128c4 packer."""
     from tensorrt_llm._torch.modules import linear
 
     monkeypatch.setattr(linear, "_fp8_block_scales_uses_cute_dsl_sm107", lambda _: True)
     monkeypatch.setattr(linear, "_uses_fp8_small_m_gemm", lambda _: True)
     module = torch.nn.Module()
-    module.pack_shared_ue8m0_tiles = True
+    module.shared_expert_refit = True
     module.has_weight_only_quant = False
     module.bias = None
     module.load_shard = lambda obj, key=None, **kw: obj.get(key) if key else obj
@@ -1502,7 +1513,7 @@ def test_shared_r128c4_split_refit(monkeypatch, scale_first):
 
 
 @pytest.mark.cpu_only
-def test_shared_inference_refit():
+def test_shared_inference_refit() -> None:
     from tensorrt_llm._torch.modules.linear import _set_weight_scale_block128
     from tensorrt_llm._torch.modules.shared_expert_scales import prepare_shared_tiles
 
@@ -1528,7 +1539,7 @@ def _shared_checkpoint(dim, inter):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("target", ["default.attention_dp", "dep"])
-def test_shared_megamoe_floor(target):
+def test_shared_megamoe_floor(target) -> None:
     from importlib import import_module
     from types import SimpleNamespace
 
@@ -1541,21 +1552,47 @@ def test_shared_megamoe_floor(target):
     for name in ("fc1", "fc2"):
         assert (packed[0][name + "_weight"].float() == 2).all()
         assert not packed[0][name + "_weight_sf"].any()
-    ck["shared_experts.w2.scale"].fill_(255)
+    for carrier in (torch.uint8, torch.float8_e4m3fn, torch.float8_e8m0fnu, torch.float32):
+        for name in ("w1", "w3", "w2"):
+            key = f"shared_experts.{name}.scale"
+            codes = torch.full_like(ck[key], 120, dtype=torch.uint8)
+            codes[0, 0] = 127
+            ck[key] = (
+                codes.view(carrier)
+                if carrier != torch.float32
+                else codes.view(torch.float8_e8m0fnu).float()
+            )
+        loader.load_megamoe_shared(moe, ck, "", "cpu")
+        for name in ("fc1_weight", "fc2_weight", "fc1_weight_sf", "fc2_weight_sf"):
+            assert torch.equal(
+                packed[-1][name].view(torch.uint8), packed[1][name].view(torch.uint8)
+            )
+    ck["shared_experts.w2.scale"] = torch.full_like(
+        ck["shared_experts.w2.scale"], 255, dtype=torch.uint8
+    )
     with pytest.raises(ValueError, match="finite"):
         loader.load_megamoe_shared(moe, ck, "", "cpu")
-    assert len(packed) == 1
+    assert len(packed) == 5
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("target", ["default.attention_tp", "tep8_moe_tp4_ep2"])
-def test_shared_tp_invalid_refit(target):
+def test_shared_tp_invalid_refit(target) -> None:
     from importlib import import_module
 
     root = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__"
     loader = import_module(root + target + ".weights")
     model = import_module(root + target + (".core" if target.endswith("tp") else ".modeling"))
     se = model._SharedExpert(512, 1024, 7.0, 8)
+    # The 96-column cut crosses a K128 tile. The larger peak on the other side must
+    # determine this rank's multiplier too.
+    split = model._SharedExpert(128, 768, 7.0, 8)
+    cut = _shared_checkpoint(128, 768)
+    cut["w2.scale"][:, 3] = 9
+    cut["w1.scale"][3] = 9
+    loader.load_shared_expert(split, cut, "", "cpu", 8, 0)
+    assert split.w2_s[0, 2] == split.w13_s[95, 0] == 2
+    assert split.w2[0, 95].float() == split.w13[95, 0].float() == 0.5
     ck = _shared_checkpoint(512, 1024)
     loader.load_shared_expert(se, ck, "", "cpu", 8, 0)
     before = [p.detach().view(torch.uint8).clone() for p in se.parameters()]
@@ -1568,7 +1605,7 @@ def test_shared_tp_invalid_refit(target):
 
 
 @pytest.mark.cpu_only
-def test_shared_sm120_row_scales():
+def test_shared_sm120_row_scales() -> None:
     """Check the SM120 row conversion without loading a target-specific CUDA library."""
     from tensorrt_llm._torch.modules.shared_expert_scales import (
         dequant_shared_block32,
@@ -1591,7 +1628,7 @@ def test_shared_sm120_row_scales():
 
 @_skip_no_cuda
 @torch.inference_mode()
-def test_sm103_fc2_scale_floor():
+def test_sm103_fc2_scale_floor() -> None:
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
 
     if not sm103_lowm_moe_supported():
@@ -1610,3 +1647,238 @@ def test_sm103_fc2_scale_floor():
     x.neg_()
     graph.replay()
     assert (out.view(torch.int16) == -32704).all()
+
+
+@_skip_no_cuda
+@torch.inference_mode()
+def test_megamoe_shared_fc12_ue8m0_floor() -> None:
+    """Both scale layouts must retain a small FC1 activation through the fused FC2."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import build_shared_expert_weights
+    from tensorrt_llm._torch.moe.kernels.megamoe_shared_fc12 import run_shared_fc12
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires GB300")
+    h = 512
+    x = torch.zeros((1, h), dtype=torch.bfloat16, device="cuda")
+    x[:, 0] = 1
+    gate_up = torch.zeros(2 * h, h, device="cuda")
+    gate_up[0, 0], gate_up[h, 0] = 1, 128
+    down = torch.zeros(h, h, device="cuda")
+    down[:, 0] = 1
+    s13 = torch.ones(2 * h // 128, h // 128, dtype=torch.float32, device="cuda")
+    s13[h // 128, 0] = 2.0**-127
+    s2 = torch.full((h // 128, h // 128), 2.0**120, dtype=torch.float32, device="cuda")
+    for packed in (False, True):
+
+        def projection(w, scale):
+            if packed:
+                scale = (
+                    (scale.view(torch.int32) >> 23)
+                    .byte()
+                    .repeat_interleave(128, 0)
+                    .view(torch.int32)
+                )
+            return SimpleNamespace(weight=w.to(torch.float8_e4m3fn), weight_scale=scale)
+
+        shared = SimpleNamespace(
+            gate_up_proj=projection(gate_up, s13),
+            down_proj=projection(down, s2),
+            activation=torch.nn.functional.silu,
+        )
+        params = build_shared_expert_weights(shared, h)
+        assert params is not None
+        keys = ("fc1_weight", "fc1_weight_sf", "fc2_weight", "fc2_weight_sf")
+        out = run_shared_fc12(
+            x,
+            *(params[k].unsqueeze(0) for k in keys),
+            swiglu_limit=None,
+            sm_count=16,
+            max_tokens=256,
+        )
+        # silu(1) * 128 rounds to E4M3 96. The two scale factors give 96 / 128.
+        assert torch.equal(out, torch.full_like(x, 0.75))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("scale_first", [False, True])
+def test_shared_projection_refit(scale_first: bool) -> None:
+    """Feed split buckets through Linear. A warm dummy cache is not a loaded checkpoint."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import _configure_shared_expert_scales
+    from tensorrt_llm._torch.modules.linear import FP8BlockScalesLinearMethod, Linear, WeightMode
+    from tensorrt_llm._torch.modules.shared_expert_scales import finish_shared_refit
+
+    def projection(fused: bool) -> Linear:
+        proj = Linear.__new__(Linear)
+        torch.nn.Module.__init__(proj)
+        proj.tp_mode = None
+        proj._weights_created = proj._weights_transformed = True
+        proj.quant_method = FP8BlockScalesLinearMethod()
+        mode = WeightMode.FUSED_GATE_UP_LINEAR if fused else WeightMode.VANILLA
+        proj.weights_loading_config = SimpleNamespace(weight_mode=mode)
+        rows = 256 if fused else 128
+        proj.weight = torch.zeros((rows, 128), dtype=torch.float8_e4m3fn)
+        proj.weight_scale = torch.ones((rows // 128, 1), dtype=torch.float32)
+        if fused:
+            proj.fused_weight_shard_indices_mapping = {"gate": (0, 128), "up": (128, 128)}
+            with torch.inference_mode():
+                proj.weight_scale_block128 = proj.weight_scale.clone()
+        return proj
+
+    mlp = torch.nn.Module()
+    mlp.shared_experts = torch.nn.Module()
+    gu = mlp.shared_experts.gate_up_proj = projection(True)
+    down = mlp.shared_experts.down_proj = projection(False)
+    _configure_shared_expert_scales(mlp)
+    cache = gu.weight_scale_block128
+    ptrs = [t.data_ptr() for p in (gu, down) for t in (p.weight, p.weight_scale)]
+
+    def stage(gate: float | None, up: float | None, down_value: float | None) -> None:
+        for proj, values in ((gu, (gate, up)), (down, (down_value,))):
+            proj.pre_reload_weights()
+            batches = [
+                [
+                    {} if v is None else {"weight": torch.ones(128, 128).to(proj.weight.dtype)}
+                    for v in values
+                ],
+                [
+                    {}
+                    if v is None
+                    else {"weight_scale_inv": torch.tensor([[v]], dtype=torch.float32)}
+                    for v in values
+                ],
+            ]
+            for batch in reversed(batches) if scale_first else batches:
+                proj.load_weights(batch, allow_partial_loading=True)
+
+    stage(1.0, None, None)
+    with pytest.raises(ValueError, match="first shared expert refit"):
+        finish_shared_refit(mlp)
+    assert not gu.weight.view(torch.uint8).any()
+    stage(1.5, 2.0, 4.0)
+    finish_shared_refit(mlp)
+    before = gu.weight[128:].view(torch.uint8).clone()
+    stage(3.0, None, None)
+    finish_shared_refit(mlp)
+    assert torch.equal(before, gu.weight[128:].view(torch.uint8))
+    assert gu.weight_scale[1].item() == 2.0
+    stage(None, 1.5, None)
+    finish_shared_refit(mlp)
+    assert gu.weight_scale_block128 is cache
+    assert torch.equal(cache, gu.weight_scale)
+    assert gu.weight[0, 0].float() * cache[0, 0] == 3.0
+    assert gu.weight[128, 0].float() * cache[1, 0] == 1.5
+    assert down.weight[0, 0].float() * down.weight_scale[0, 0] == 4.0
+    assert getattr(down, "weight_scale_block128", None) is None
+    assert [t.data_ptr() for p in (gu, down) for t in (p.weight, p.weight_scale)] == ptrs
+    stage(4.0, None, 3.0)
+    down.load_weights([{"weight_scale": torch.ones(2, 1)}], allow_partial_loading=True)
+    with pytest.raises(ValueError, match="one shared expert scale"):
+        finish_shared_refit(mlp)
+    assert gu.weight[0, 0].float() * cache[0, 0] == 3.0
+    stage(5.0, None, None)
+    finish_shared_refit(mlp, abort=True)
+    gu.load_weights([{"weight_scale": torch.ones(1, 1)}, {}], allow_partial_loading=True)
+    with pytest.raises(ValueError, match="Incomplete"):
+        finish_shared_refit(mlp)
+
+
+@pytest.mark.cpu_only
+def test_shared_tile_layout_validation() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.shared_expert_fp8 import (
+        deep_gemm_weight_scale,
+    )
+    from tensorrt_llm._torch.modules.linear import _shared_tile_scale
+
+    module = SimpleNamespace(shared_expert_refit=True, weight_scale=torch.empty(2, 2))
+    with pytest.raises(ValueError, match="grid"):
+        _shared_tile_scale(module, torch.ones(1, 1), 2)
+    scales = torch.ones(2, 8, dtype=torch.float32)
+    out = torch.zeros(256, 2, dtype=torch.int32)
+    with pytest.raises(ValueError, match="layout"):
+        deep_gemm_weight_scale(scales, 256, 1024, out=out)
+    assert not out.any()
+
+
+@pytest.mark.cpu_only
+def test_shared_projection_packed_full_reload() -> None:
+    _check_packed_reload("cpu")
+
+
+@_skip_no_cuda
+def test_shared_r128c4_full_reload() -> None:
+    _check_packed_reload("cuda")
+
+
+def _check_packed_reload(device: str) -> None:
+    """A full reload resets transform guards before handing already packed projections to the loader."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.models.checkpoints.model_hooks import reset_weights_transformed
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import _configure_shared_expert_scales
+    from tensorrt_llm._torch.modules.linear import FP8BlockScalesLinearMethod, Linear, WeightMode
+    from tensorrt_llm._torch.modules.shared_expert_scales import finish_shared_refit
+
+    mlp = torch.nn.Module()
+    mlp.shared_experts = torch.nn.Module()
+    gu = mlp.shared_experts.gate_up_proj = Linear.__new__(Linear)
+    torch.nn.Module.__init__(gu)
+    gu.tp_mode = None
+    gu._weights_created = gu._weights_transformed = True
+    gu.quant_method = FP8BlockScalesLinearMethod()
+    gu.weights_loading_config = SimpleNamespace(weight_mode=WeightMode.FUSED_GATE_UP_LINEAR)
+    gu.fused_weight_shard_indices_mapping = {"gate": (0, 128), "up": (128, 128)}
+    _configure_shared_expert_scales(mlp)
+    with torch.inference_mode():
+        gu.weight = torch.zeros(256, 1024, dtype=torch.float8_e4m3fn, device=device)
+        gu.weight_scale = (
+            torch.zeros(2, 256, dtype=torch.int32).T
+            if device == "cpu"
+            else torch.zeros(256 * 32, dtype=torch.uint8, device=device)
+        )
+        gu.weight_scale_block128 = torch.ones(2, 8, dtype=torch.float32, device=device)
+    packed = gu.weight_scale
+    reset_weights_transformed(mlp)
+    gate = {"weight": torch.ones(128, 1024).to(gu.weight.dtype), "weight_scale": torch.ones(1, 8)}
+    up = {**gate, "weight_scale": torch.full((1, 8), 0.5)}
+    gu.load_weights([gate, up])
+    finish_shared_refit(mlp)
+    gu.transform_weights()
+    assert gu.weight_scale is packed
+    gate_bytes, up_bytes = packed.chunk(2)
+    if device == "cpu":
+        assert packed.stride() == (1, 256)
+        assert (up_bytes == 0x7E7E7E7E).all()
+        unit = 0x7F7F7F7F
+    else:
+        assert (up_bytes == 126).all()
+        unit = 127
+    assert (gate_bytes == unit).all()
+    gu.pre_reload_weights()
+    gu.load_weights(
+        [{}, {**gate, "weight_scale": torch.zeros(1, 8, dtype=torch.uint8)}],
+        allow_partial_loading=True,
+    )
+    finish_shared_refit(mlp)
+    assert (gate_bytes == unit).all() and not up_bytes.any()
+    assert (gu.weight_scale_block128[1] == 2.0**-127).all()
+
+
+@_skip_no_cuda
+def test_shared_fp16_default_dequant() -> None:
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import _requantize_dense_stem
+
+    saved = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float16)
+        q = torch.full((128, 128), 2.0).to(torch.float8_e4m3fn)
+        scales = torch.zeros(4, 4, dtype=torch.uint8)
+        w, s = _requantize_dense_stem(q, scales, shared_expert=True)
+        assert (w.float() == 2).all() and s.item() == 2.0**-127
+    finally:
+        torch.set_default_dtype(saved)

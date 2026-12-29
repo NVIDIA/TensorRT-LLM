@@ -43,8 +43,10 @@ def mxfp8_row_scales(scale: torch.Tensor, shape: Tuple[int, int]) -> torch.Tenso
         enc = scale.view(torch.uint8)
     else:
         v = scale.float()
-        enc = ((v.contiguous().view(torch.int32) >> 23) & 255).byte()
-        if not torch.equal(enc.view(torch.float8_e8m0fnu).float(), v):
+        from tensorrt_llm._torch.modules.shared_expert_scales import ue8m0_codes
+
+        enc, exact = ue8m0_codes(v)
+        if not exact.all():
             raise ValueError("MXFP8 scales must be exact UE8M0 values")
     if bool((enc == 255).any()):
         raise ValueError("UE8M0 checkpoint scales must be finite")

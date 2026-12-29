@@ -27,8 +27,10 @@ def expand_mxfp8_scales(scales: torch.Tensor, shape: tuple[int, int], block: int
     )
     if not bool((torch.isfinite(values) & (values > 0)).all()):
         raise ValueError("CSA2 MXFP8 scales must be finite positive powers of two")
-    encoded = ((values.contiguous().view(torch.int32) >> 23) & 255).byte()
-    if not torch.equal(encoded.view(torch.float8_e8m0fnu).float(), values):
+    from tensorrt_llm._torch.modules.shared_expert_scales import ue8m0_codes
+
+    encoded, exact = ue8m0_codes(values)
+    if not exact.all():
         raise ValueError("CSA2 MXFP8 cannot exactly represent non-UE8M0 checkpoint scales")
     return (
         encoded.repeat_interleave(block, 0)[: shape[0]]
@@ -71,6 +73,7 @@ def load_attention_weights(
     native = getattr(module, "projection_quantization", "bf16") == "mxfp8"
     prepared = {}
     native_scales = {}
+    warm = []
     grouped_scales = None
     grouped_block128 = False
     for name, parameter in module.named_parameters():
@@ -175,9 +178,13 @@ def load_attention_weights(
                 raise RuntimeError(
                     "CSA2 native projections cannot use the dequantized MXFP8 fallback"
                 )
-            value = torch.ops.trtllm.block_scale_interleave(
-                row_scales.to(parameter.device).contiguous()
-            )
+            from tensorrt_llm._torch.modules.low_m_gemm import stage_mxfp8_linear_scale
+
+            local = row_scales.to(parameter.device).contiguous()
+            update = stage_mxfp8_linear_scale(linear, local)
+            if update is not None:
+                warm.append(update)
+            value = torch.ops.trtllm.block_scale_interleave(local)
             if value.numel() != linear.weight_scale.numel():
                 raise ValueError(
                     "CSA2 native weight-scale allocation does not match checkpoint geometry"
@@ -219,31 +226,14 @@ def load_attention_weights(
                         "CSA2 reload cannot replace MXFP8-eligible o_a_proj_scale with "
                         "non-power-of-two block-128 scales"
                     )
-    # Check every live graph buffer before changing the first parameter.
-    warm = {}
-    for name, scales in native_scales.items():
-        linear = module.get_submodule(name)
-        cached = getattr(linear, "_lowm_scale_lin", None)
-        if cached is not None:
-            rows, cols = linear.weight.shape
-            if (
-                cached.shape != (rows, cols // 32)
-                or not cached.is_contiguous()
-                or cached.device != linear.weight_scale.device
-                or cached.dtype != linear.weight_scale.dtype
-            ):
-                raise ValueError("CSA2 reload changed the cached linear scale layout")
-            warm[name] = linear
     with torch.inference_mode():
         for name, parameter in module.named_parameters():
             if name in prepared:
                 parameter.copy_(prepared[name])
         for name, scales in native_scales.items():
             module.get_submodule(name).weight_scale.copy_(scales)
-            if name in warm:
-                from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_linear_scale
-
-                mxfp8_linear_scale(warm[name], refresh=True)
+        for cached, local in warm:
+            cached.copy_(local)
         if native:
             if grouped_block128 and get_sm_version() == 120:
                 # The SM120 FP8 block-scaling BMM reads packed UE8M0 scales.

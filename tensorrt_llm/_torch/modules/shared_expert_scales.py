@@ -5,9 +5,18 @@
 import torch
 
 
+def ue8m0_codes(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return exponent bytes and the exact representation mask for FP32 multipliers."""
+    bits = values.contiguous().view(torch.int32)
+    codes = ((bits >> 23) & 255).byte()
+    # Integer comparisons distinguish the smallest scale from zero even with FTZ.
+    exact = ((bits == (codes.int() << 23)) & (codes > 0) & (codes < 255)) | (bits == 0x00400000)
+    return codes, exact
+
+
 def decode_scales(scale: torch.Tensor) -> torch.Tensor:
     """Raw UE8M0 byte zero is 2**-127. A numeric zero multiplier means a zero tile."""
-    if scale.dtype in (torch.uint8, torch.int8):
+    if scale.element_size() == 1:
         scale = scale.view(torch.float8_e8m0fnu)
     values = scale.float()
     if not values.is_meta and not (torch.isfinite(values) & (values >= 0)).all():
@@ -16,6 +25,10 @@ def decode_scales(scale: torch.Tensor) -> torch.Tensor:
 
 
 def dequant_shared_block32(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Decode an E4M3 [rows, cols] matrix to BF16 with one scale per 32-by-32 block.
+
+    One-byte carriers store UE8M0 bits. Wider tensors store numeric multipliers.
+    """
     rows, cols = weight.shape
     if scale.shape != ((rows + 31) // 32, (cols + 31) // 32):
         raise ValueError("Expected one shared expert scale per 32x32 block")
@@ -32,7 +45,9 @@ def _tile_scale(peaks: torch.Tensor) -> torch.Tensor:
     return torch.where(peaks == 0, 1.0, target).float()
 
 
-def _round_tiles(tiles: torch.Tensor, scales: torch.Tensor, rows: int, cols: int):
+def _round_tiles(
+    tiles: torch.Tensor, scales: torch.Tensor, rows: int, cols: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     rounded = tiles.to(torch.float8_e4m3fn)
     if not tiles.is_meta:
         peaks = rounded.float().abs().amax((1, 3)).double() * scales.double()
@@ -49,7 +64,7 @@ def requantize_shared_rows128(weight: torch.Tensor) -> tuple[torch.Tensor, torch
     return _round_tiles(blocks / scales[:, None, :, None], scales, rows, cols)
 
 
-def _tiles(weight: torch.Tensor):
+def _tiles(weight: torch.Tensor) -> torch.Tensor:
     rows, cols = weight.shape
     padded = torch.nn.functional.pad(weight.float(), (0, -cols % 128, 0, -rows % 128))
     return padded.reshape((rows + 127) // 128, 128, (cols + 127) // 128, 128)
@@ -77,10 +92,108 @@ def prepare_shared_tiles(
     peaks = tiles.abs().amax((1, 3)).double() * scale.double()
     target = _tile_scale(peaks)
     # Rounded log2 alone would accept the FP32 neighbors of exact powers.
-    codes = ((scale.contiguous().view(torch.int32) >> 23) & 255).byte()
-    exact = codes.view(torch.float8_e8m0fnu).float() == scale
+    _, exact = ue8m0_codes(scale)
     if exact.all():
         return weight, scale
     target = torch.where(exact, scale, target)
     ratio = scale.double() / target.double()
     return _round_tiles((tiles.double() * ratio[:, None, :, None]).float(), target, *weight.shape)
+
+
+class SharedExpertRefit:
+    """Keep a projection's live tensors in place while checkpoint buckets arrive."""
+
+    def __init__(self, fused: bool) -> None:
+        self.names = ("gate", "up") if fused else ("down",)
+        self.loaded = False
+        self.pending: dict[str, dict[str, torch.Tensor]] = {}
+
+    def stage(self, module, groups: list[dict]) -> None:
+        """Keep only supplied TP shards. Detach them from the sender's storage."""
+        for name, group in zip(self.names, groups, strict=True):
+            shard = name if len(self.names) > 1 else None
+            for key in ("weight", "weight_scale", "weight_scale_inv"):
+                if key not in group:
+                    continue
+                tensor = group[key]
+                scale = key != "weight"
+                if scale and tensor.dim() == 4:
+                    tensor = tensor.squeeze(1).squeeze(-1)
+                part = module.load_shard(tensor, scale_span=128 if scale else None, name=shard)
+                self.pending.setdefault(name, {})["scale" if scale else "weight"] = (
+                    part.detach().to(device="cpu", copy=True)
+                )
+
+    def prepare(self, module) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Validate the supplied pairs and prepare copies into the existing physical layout."""
+        from tensorrt_llm.quantization.utils.fp8_utils import (
+            transform_k128_scales_to_cutedsl_mxfp8_layout,
+            transform_sf_into_required_layout,
+        )
+
+        updates = []
+        if not self.loaded and self.pending.keys() != set(self.names):
+            raise ValueError("The first shared expert refit requires all gate, up and down weights")
+        for name, pair in self.pending.items():
+            if pair.keys() != {"weight", "scale"}:
+                raise ValueError(f"Incomplete shared expert {name} weight and scale pair")
+            start, rows = (
+                module.fused_weight_shard_indices_mapping[name]
+                if len(self.names) > 1
+                else (0, module.weight.shape[0])
+            )
+            cols = module.weight.shape[1]
+            if pair["weight"].shape != (rows, cols) or pair["weight"].dtype != module.weight.dtype:
+                raise ValueError(f"Invalid shared expert {name} weight layout")
+            weight, scale = prepare_shared_tiles(pair["weight"], decode_scales(pair["scale"]))
+            updates.append((module.weight[start : start + rows], weight))
+            blocks = slice(start // 128, (start + rows + 127) // 128)
+            cache = getattr(module, "weight_scale_block128", None)
+            if cache is not None:
+                updates.append((cache[blocks], scale))
+            live = module.weight_scale
+            if live.dtype == torch.float32:
+                updates.append((live[blocks], scale))
+            elif live.dtype == torch.int32:
+                packed = transform_sf_into_required_layout(
+                    scale.to(live.device), mn=rows, k=cols, recipe=(1, 128, 128), is_sfa=False
+                )
+                updates.append((live[start : start + rows], packed))
+            elif live.dtype == torch.uint8:
+                packed = transform_k128_scales_to_cutedsl_mxfp8_layout(
+                    scale.to(live.device), mn=rows, k=cols
+                )
+                updates.append(
+                    (live.view(-1, cols // 32)[start : start + rows].view(-1), packed.view(-1))
+                )
+            else:
+                raise ValueError("Unsupported shared expert refit scale layout")
+        for dst, src in updates:
+            if dst.shape != src.shape or dst.dtype != src.dtype:
+                raise ValueError("Refit changed the shared expert projection layout")
+        return updates
+
+
+def finish_shared_refit(model: torch.nn.Module, *, abort: bool = False) -> None:
+    """Validate all changed projections before the first write to a captured buffer."""
+    projections = [
+        (module, state)
+        for module in model.modules()
+        if isinstance((state := getattr(module, "shared_expert_refit", None)), SharedExpertRefit)
+    ]
+    try:
+        if abort or not any(state.pending for _, state in projections):
+            return
+        updates = [update for module, state in projections for update in state.prepare(module)]
+        with torch.inference_mode():
+            for dst, src in updates:
+                dst.copy_(src)
+        for module, state in projections:
+            if state.pending:
+                state.loaded = True
+                if module.weight_scale.dtype != torch.float32:
+                    module._weights_transformed = True
+                module._output_slice_cache = None
+    finally:
+        for _, state in projections:
+            state.pending.clear()

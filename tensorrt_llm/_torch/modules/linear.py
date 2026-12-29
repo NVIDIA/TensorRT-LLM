@@ -67,6 +67,7 @@ from .low_m_gemm import (_should_apply_low_m_gemm, apply_low_m_gemm,
                          low_m_gemm_dispatcher, low_m_gemm_takes_rows,
                          lowm_fp8_supported)
 from .multi_stream_utils import no_eager_forks
+from .shared_expert_scales import SharedExpertRefit
 
 
 class WeightMode(str, enum.Enum):
@@ -1694,9 +1695,14 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
                                   shard_offset, shard_size)
 
 
-def _shared_tile_scale(module: Linear, scale: torch.Tensor) -> torch.Tensor:
-    if getattr(module, "pack_shared_ue8m0_tiles", False):
+def _shared_tile_scale(module: Linear,
+                       scale: torch.Tensor,
+                       rows: Optional[int] = None) -> torch.Tensor:
+    if getattr(module, "shared_expert_refit", None) is not None:
         from .shared_expert_scales import decode_scales
+        if rows is not None and scale.shape != (rows,
+                                                module.weight_scale.shape[1]):
+            raise ValueError("Invalid shared expert checkpoint scale grid")
         return decode_scales(scale)
     return scale
 
@@ -1953,8 +1959,10 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
                 full_weight_scale = full_weight_scale.squeeze(1).squeeze(-1)
 
             weight_scale = module.load_shard(full_weight_scale, scale_span=128)
-            copy_weight(module.weight_scale,
-                        _shared_tile_scale(module, weight_scale))
+            copy_weight(
+                module.weight_scale,
+                _shared_tile_scale(module, weight_scale,
+                                   module.weight_scale.shape[0]))
         if "input_scale" in weights[0]:
             copy_weight(module.input_scale, weights[0]["input_scale"])
             module.inv_input_scale.data = 1.0 / module.input_scale
@@ -2037,21 +2045,21 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
             if scale is not None:
                 shard_offset, shard_size = processed_mapping[shard_key]
                 copy_weight_shard(module.weight_scale,
-                                  _shared_tile_scale(module, scale),
+                                  _shared_tile_scale(module, scale, shard_size),
                                   shard_offset, shard_size)
 
     def transform_weights(self, module: Linear) -> None:
         super().transform_weights(module)
 
-        def normalized_tiles():
-            if getattr(module, "pack_shared_ue8m0_tiles", False):
+        def normalized_tiles() -> tuple[torch.Tensor, torch.Tensor]:
+            if getattr(module, "shared_expert_refit", None) is not None:
                 from .shared_expert_scales import prepare_shared_tiles
                 return prepare_shared_tiles(module.weight, module.weight_scale)
             return resmooth_to_fp8_e8m0(module.weight, module.weight_scale)
 
         if _fp8_block_scales_uses_cute_dsl_sm107(module):
             weight, weight_scale = normalized_tiles()
-            if (getattr(module, "pack_shared_ue8m0_tiles", False)
+            if (getattr(module, "shared_expert_refit", None) is not None
                     and not weight.is_meta and not weight.is_cuda):
                 # The interleave op consumes CUDA scales even on a host-staged load.
                 weight, weight_scale = weight.cuda(), weight_scale.cuda()
@@ -4853,6 +4861,8 @@ _FP8_ROWWISE_GEMM_ALLREDUCE_MIN_ROWS = 128
 
 class Linear(nn.Module):
 
+    shared_expert_refit: Optional[SharedExpertRefit] = None
+
     # Rows from which an E4M3 input runs the resident-weight FP8 GEMM (0: never); the model sets it on projections
     # fed by an all-reduce that releases its dependents early.
     resident_fp8_min_rows: int = 0
@@ -5589,6 +5599,14 @@ class Linear(nn.Module):
             assert allow_partial_loading is False, (
                 f"{type(self.quant_method).__name__} does not support "
                 "allow_partial_loading")
+        refit = self.shared_expert_refit
+        if refit is not None and (allow_partial_loading
+                                  or self._weights_transformed or refit.loaded
+                                  or self.weight_scale.dtype != torch.float32):
+            # Full reload resets the transform flag, but a captured projection
+            # still owns its packed storage. Do not load raw FP32 into it.
+            refit.stage(self, weights)
+            return
         self._weights_transformed = False
         self._output_slice_cache = None
         self.quant_method.load_weights(
@@ -5596,6 +5614,11 @@ class Linear(nn.Module):
             weights,
             weight_mode,
             allow_partial_loading=allow_partial_loading)
+        if refit is not None:
+            refit.loaded = len(weights) == len(refit.names) and all(
+                "weight" in w and
+                ("weight_scale" in w or "weight_scale_inv" in w)
+                for w in weights)
 
     def process_weights_after_loading(self):
         self.quant_method.process_weights_after_loading(self)
@@ -5674,6 +5697,10 @@ class Linear(nn.Module):
                 torch.ops.trtllm.gemm_allreduce_workspace_size())
 
     def pre_reload_weights(self):
+        if self.shared_expert_refit is not None:
+            # Stage changed pairs separately. Unsupplied shards stay live.
+            self.shared_expert_refit.pending.clear()
+            return
         self._output_slice_cache = None
         assert hasattr(
             self.quant_method, "pre_reload_weights"

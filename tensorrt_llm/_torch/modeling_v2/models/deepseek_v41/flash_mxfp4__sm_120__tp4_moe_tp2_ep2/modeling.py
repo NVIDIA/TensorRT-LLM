@@ -348,11 +348,11 @@ class _Engram(nn.Module):
 
 
 class _SharedExpert(nn.Module):
-    """One SwiGLU FFN every token goes through, split over the tensor-parallel group: this rank holds rows
-    `[rank * part, (rank + 1) * part)` of the intermediate width (`part = inter / tp`: 576 at tp 4), w1 (gate) rows then
-    w3 (up) rows in `w13` and the same piece of w2 as columns, each zero-padded to `part_p` (a multiple of the GEMM's
-    128-column scale block: 640; a padded gate and up give `silu(0) * 0 = 0`, which the zero `w2` columns ignore). The
-    checkpoint's block-32 E4M3 is requantized at load to one power-of-two scale per row per 128 columns
+    """This rank owns `part` intermediate columns and stores the complete 128-column blocks they touch.
+
+    At TP4, 576 columns need 640 slots. Neighboring ranks compute identical gate and up values in the overlap.
+    Only the owner stores nonzero down weights for a column.
+    The checkpoint's block-32 E4M3 is requantized at load to one power-of-two scale per row per 128 columns
     (`moe_weights.load_shared_expert`), the granularity of the SM120 FP8 block-scale GEMM (`shared_expert_fp8_1x128`).
     Its output is this rank's share of the layer all-reduce's sum (no replicas, no output scale).
 

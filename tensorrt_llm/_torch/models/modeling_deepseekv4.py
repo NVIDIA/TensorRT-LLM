@@ -148,7 +148,13 @@ def weight_dequant_kernel(x_ptr, s_ptr, y_ptr, M, N, BLOCK_SIZE: tl.constexpr):
     tl.store(y_ptr + offs, y, mask=mask)
 
 
-def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> torch.Tensor:
+def weight_dequant(
+    x: torch.Tensor,
+    s: torch.Tensor,
+    block_size: int = 128,
+    *,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
     """
     Dequantizes the given weight tensor using the provided scale tensor.
 
@@ -156,6 +162,7 @@ def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> t
         x (torch.Tensor): The quantized weight tensor of shape (M, N).
         s (torch.Tensor): The scale tensor of shape (M, N).
         block_size (int, optional): The block size to use for dequantization. Defaults to 128.
+        output_dtype: Output precision. Defaults to the current PyTorch dtype.
 
     Returns:
         torch.Tensor: The dequantized weight tensor of the same shape as `x`.
@@ -168,7 +175,7 @@ def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> t
     if s.dtype != torch.float32:
         s = s.float()
     M, N = x.size()
-    y = torch.empty_like(x, dtype=torch.get_default_dtype())
+    y = torch.empty_like(x, dtype=output_dtype or torch.get_default_dtype())
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_SIZE"]), triton.cdiv(N, meta["BLOCK_SIZE"]))  # noqa: E731
     weight_dequant_kernel[grid](x, s, y, M, N, BLOCK_SIZE=block_size)
     return y
@@ -2402,16 +2409,6 @@ class DeepseekV4MoE(nn.Module):
             **shared_mlp_kwargs,
         )
 
-        # A mixed-precision pair can miss the full-TP tactic. Each FP8 projection
-        # still needs exactly the same tiles in its standalone GEMM.
-        if getattr(config, "model_type", None) in ("deepseek_v41", "deepseek_v41_text"):
-            for projection, quant in (
-                (self.shared_experts.gate_up_proj, gate_up_quant_config),
-                (self.shared_experts.down_proj, down_quant_config),
-            ):
-                if quant is not None and quant.layer_quant_mode.has_fp8_block_scales():
-                    projection.pack_shared_ue8m0_tiles = True
-
         self.allreduce = None
         if not self.use_dp and self.mapping.tp_size > 1:
             # The dtype lets AUTO route a multi-node TP group to MNNVL AllReduce;
@@ -2570,8 +2567,9 @@ class DeepseekV4MoE(nn.Module):
         """Random signed multipliers are invalid for the packed shared projections."""
         if self.shared_experts is None:
             return
-        for projection in (self.shared_experts.gate_up_proj, self.shared_experts.down_proj):
-            if getattr(projection, "pack_shared_ue8m0_tiles", False):
+        for projection in self.shared_experts.children():
+            if getattr(projection, "shared_expert_refit", None) is not None:
+                projection.shared_expert_refit.loaded = False
                 scale = getattr(projection, "weight_scale", None)
                 if scale is not None and scale.dtype == torch.float32 and not scale.is_meta:
                     scale.fill_(1.0)

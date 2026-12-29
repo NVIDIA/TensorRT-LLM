@@ -108,6 +108,8 @@ CTA_K = 128
 MMA_M = 128
 #: MXFP8 scale vector length.
 SF_VEC = 32
+#: Bytes in a 128-row, four-column UE8M0 atom.
+_SCALE_ATOM_BYTES = 128 * 4
 #: Granularity of N. The last 128-row weight tile may be partial: TMA zero-fills its missing
 #: rows and the epilogue does not store them. A multiple of 16 keeps every BF16 output row
 #: 16-byte aligned and the DeepGEMM-packed scale exactly N rows wide (TMA-aligned to 4).
@@ -179,8 +181,8 @@ def smem_bytes(n: int, k: int, tactic: LowMTactic, gated: bool = False) -> int:
     total = _align_up(total, 1024) + b_st * tactic.mma_n * CTA_K
     # The reduction mailbox aliases the activation ring (dead once quantization is done).
     total = _align_up(total, 128) + max(x_st * tactic.mma_n * CTA_K * 2, mbox)
-    total = _align_up(total, 128) + b_st * 512
-    total = _align_up(total, 128) + b_st * 512
+    total = _align_up(total, 128) + b_st * _SCALE_ATOM_BYTES
+    total = _align_up(total, 128) + b_st * _SCALE_ATOM_BYTES
     if gated:
         total = _align_up(total, 128) + x_st * tactic.mma_n * CTA_K * 2
     return total + 1024  # allocator slack
@@ -918,7 +920,7 @@ class Fp8BlockScaleLowMGemmKernel(_Nvfp4OutputMixin):
         self.a_stage_bytes = MMA_M * CTA_K
         self.b_stage_bytes = self.mma_n * CTA_K
         self.x_stage_bytes = self.mma_n * CTA_K * 2
-        self.sf_stage_bytes = 512
+        self.sf_stage_bytes = _SCALE_ATOM_BYTES
         self.quant_warps = tactic.quant_warps
         self.quant_groups = tactic.quant_groups
         self.warps_per_group = tactic.quant_warps // tactic.quant_groups
@@ -1484,7 +1486,7 @@ class Fp8BlockScaleLowMGemmKernel(_Nvfp4OutputMixin):
             # One warp in the group fills all 128 x 4 bytes before b_full.
             if gq < 32:
                 word = w_exp[kt] * Int32(0x01010101)
-                addr = storage.sSFA.data_ptr().toint() + b_stage * 512 + gq * 16
+                addr = storage.sSFA.data_ptr().toint() + b_stage * _SCALE_ATOM_BYTES + gq * 16
                 _sts_v4_b32(addr, word, word, word, word)
             xs = x_base + x_stage * self.x_stage_bytes
             bs = b_base + b_stage * self.b_stage_bytes
@@ -1717,12 +1719,12 @@ def _mid_mailbox_bytes(tactic: MidMTactic) -> int:
     return (tactic.split_k - 1) * _ceil_div(tactic.mma_n // 4, tactic.split_k) * MMA_M * 16
 
 
-def _mid_smem_capacity(fold_weight_scale: bool) -> int:
+def _mid_smem_capacity(prequantized_input: bool) -> int:
     # The prequantized kernel follows the activation's producer, not a quantization kernel.
-    return _SMEM_CAPACITY if fold_weight_scale else _MID_SMEM_CAPACITY
+    return _SMEM_CAPACITY if prequantized_input else _MID_SMEM_CAPACITY
 
 
-def mid_smem_bytes(n: int, k: int, tactic: MidMTactic, fold_weight_scale: bool = False) -> int:
+def mid_smem_bytes(n: int, k: int, tactic: MidMTactic, prequantized_input: bool = False) -> int:
     """Conservative host-side mirror of the TMA-fed kernel's shared-memory footprint."""
     kt_max = _ceil_div(k // CTA_K, tactic.split_k)
     a_st = min(tactic.a_stages, kt_max)
@@ -1732,15 +1734,15 @@ def mid_smem_bytes(n: int, k: int, tactic: MidMTactic, fold_weight_scale: bool =
     total = _align_up(total, 1024) + max(a_st * MMA_M * CTA_K, _mid_mailbox_bytes(tactic))
     # The activation ring also stages the BF16 output tile.
     total = _align_up(total, 1024) + max(b_st * tactic.mma_n * CTA_K, tactic.mma_n * MMA_M * 2)
-    total = _align_up(total, 128) + (b_st if fold_weight_scale else kt_max) * 512
-    total = _align_up(total, 128) + b_st * _sf_blocks(tactic.mma_n) * 512
+    total = _align_up(total, 128) + (b_st if prequantized_input else kt_max) * _SCALE_ATOM_BYTES
+    total = _align_up(total, 128) + b_st * _sf_blocks(tactic.mma_n) * _SCALE_ATOM_BYTES
     return total + 1024  # allocator slack
 
 
 def validate_mid_tactic(
-    n: int, k: int, tactic: MidMTactic, fold_weight_scale: bool = False
+    n: int, k: int, tactic: MidMTactic, prequantized_input: bool = False
 ) -> None:
-    supported = SUPPORTED_MMA_N if fold_weight_scale else SUPPORTED_MID_MMA_N
+    supported = SUPPORTED_MMA_N if prequantized_input else SUPPORTED_MID_MMA_N
     if tactic.mma_n not in supported:
         raise ValueError(f"mma_n must be one of {supported}, got {tactic.mma_n}")
     if n % N_ALIGN or k % CTA_K:
@@ -1749,18 +1751,18 @@ def validate_mid_tactic(
         raise ValueError(f"split_k={tactic.split_k} invalid for K={k}")
     if tactic.a_stages < 1 or tactic.b_stages < 1:
         raise ValueError("a_stages and b_stages must be >= 1")
-    need = mid_smem_bytes(n, k, tactic, fold_weight_scale)
-    capacity = _mid_smem_capacity(fold_weight_scale)
+    need = mid_smem_bytes(n, k, tactic, prequantized_input)
+    capacity = _mid_smem_capacity(prequantized_input)
     if need > capacity:
         raise ValueError(f"tactic {tactic} needs {need} B of SMEM > {capacity} B")
 
 
-def max_mid_a_stages(n: int, k: int, tactic: MidMTactic, fold_weight_scale: bool = False) -> int:
+def max_mid_a_stages(n: int, k: int, tactic: MidMTactic, prequantized_input: bool = False) -> int:
     kt_max = _ceil_div(k // CTA_K, tactic.split_k)
-    capacity = _mid_smem_capacity(fold_weight_scale)
+    capacity = _mid_smem_capacity(prequantized_input)
     best = 1
     for a in range(1, kt_max + 1):
-        if mid_smem_bytes(n, k, dataclasses.replace(tactic, a_stages=a), fold_weight_scale) <= (
+        if mid_smem_bytes(n, k, dataclasses.replace(tactic, a_stages=a), prequantized_input) <= (
             capacity
         ):
             best = a
@@ -1985,7 +1987,7 @@ class MxFp8QuantKernel:
                 r = item // self.groups
                 g = item - r * self.groups
                 rr = r & (MMA_M - 1)
-                sf_off = ((g >> 2) * self.sf_blocks + (r >> 7)) * 512
+                sf_off = ((g >> 2) * self.sf_blocks + (r >> 7)) * _SCALE_ATOM_BYTES
                 sf_off = sf_off + (rr & 31) * 16 + (rr >> 5) * 4 + (g & 3)
                 sf_addr = xs_ptr.toint() + Int64(sf_off)
                 if r < m:
@@ -2021,7 +2023,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
       :class:`MxFp8QuantKernel`): it goes into SFA (one UE8M0 per K tile, replicated over the
       128 rows), written once to SMEM before the mainloop, and warp 2 bulk-copies the
       activation scale block next to each E4M3 tile.
-    * ``fold_weight_scale`` (prequantized low-M path, ``mma_n`` in :data:`SUPPORTED_MMA_N`,
+    * ``prequantized_input`` (prequantized low-M path, ``mma_n`` in :data:`SUPPORTED_MMA_N`,
       activation scales in the R128c4 layout of an upstream producer): warp 3 stages
       the SFA and SFB atoms together under the same barrier as the activation tile.
     """
@@ -2038,15 +2040,15 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
         tactic: MidMTactic,
         use_pdl: bool,
         nvfp4_out: bool = False,
-        fold_weight_scale: bool = False,
+        prequantized_input: bool = False,
     ):
-        validate_mid_tactic(n, k, tactic, fold_weight_scale)
+        validate_mid_tactic(n, k, tactic, prequantized_input)
         if nvfp4_out and n % MMA_M:
             raise ValueError(f"the NVFP4 output needs N={n} to be a multiple of {MMA_M}")
-        if nvfp4_out and fold_weight_scale:
-            raise ValueError("the NVFP4 output is not combined with fold_weight_scale")
+        if nvfp4_out and prequantized_input:
+            raise ValueError("the NVFP4 output is not combined with prequantized_input")
         self.nvfp4_out = nvfp4_out
-        self.fold_weight_scale = fold_weight_scale
+        self.prequantized_input = prequantized_input
         self.n = n
         self.k = k
         self.mma_n = tactic.mma_n
@@ -2061,7 +2063,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
         self.a_stage_bytes = MMA_M * CTA_K
         self.b_stage_bytes = self.mma_n * CTA_K
         self.sf_blocks = _sf_blocks(self.mma_n)
-        self.sfb_stage_bytes = self.sf_blocks * 512
+        self.sfb_stage_bytes = self.sf_blocks * _SCALE_ATOM_BYTES
         self.chunks = self.mma_n // 4
         self.chunks_cap = _ceil_div(self.chunks, self.split_k)
         self.a_region_bytes = max(self.a_stages * self.a_stage_bytes, _mid_mailbox_bytes(tactic))
@@ -2070,7 +2072,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
         cols = self.mma_n + 2 * _SF_TMEM_COLS
         self.tmem_cols = 1 << (cols - 1).bit_length()
         self.blk = min(32, self.mma_n)
-        self.sfa_stages = self.b_stages if fold_weight_scale else self.kt_max
+        self.sfa_stages = self.b_stages if prequantized_input else self.kt_max
 
     @cute.jit
     def __call__(
@@ -2291,7 +2293,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
                     cute.arch.mbarrier_init(a_empty + i, 1)
                 for i in cutlass.range_constexpr(self.b_stages):
                     # The E4M3 tile (TMA, expect_tx) and, for prequantized inputs, both scales (warp 3).
-                    cute.arch.mbarrier_init(b_full + i, 2 if self.fold_weight_scale else 1)
+                    cute.arch.mbarrier_init(b_full + i, 2 if self.prequantized_input else 1)
                     cute.arch.mbarrier_init(b_empty + i, 1)
                 cute.arch.mbarrier_init(storage.acc_full, 1)
                 cute.arch.mbarrier_init(storage.tmem_ready, 1)
@@ -2354,7 +2356,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
                 if kt >= self.b_stages:
                     cute.arch.mbarrier_wait(b_empty + stage, ((kt // self.b_stages) & 1) ^ 1)
                 with cute.arch.elect_one():
-                    if cutlass.const_expr(self.fold_weight_scale):
+                    if cutlass.const_expr(self.prequantized_input):
                         cute.arch.mbarrier_arrive_and_expect_tx(b_full + stage, self.b_stage_bytes)
                     else:
                         cute.arch.mbarrier_arrive_and_expect_tx(
@@ -2373,7 +2375,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
                     tma_bar_ptr=b_full + stage,
                 )
         elif warp_idx == self._SF_WARP:
-            if cutlass.const_expr(self.fold_weight_scale):
+            if cutlass.const_expr(self.prequantized_input):
                 self.scale_warp(storage, xs_ptr, mWS, m, n_tile, kt_start, kt_count)
         elif warp_idx == _MMA_WARP:
             self.mma_warp(
@@ -2438,7 +2440,8 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
                 v = Int32(0x7F7F7F7F)
                 if (r < m) & (kt < kt_count) & (r < self.mma_n):
                     v = _ldg_b32(
-                        xs_ptr.toint() + Int64((kt_start + kt) * 512 + (r & 31) * 16 + (r >> 5) * 4)
+                        xs_ptr.toint()
+                        + Int64((kt_start + kt) * _SCALE_ATOM_BYTES + (r & 31) * 16 + (r >> 5) * 4)
                     )
                 row_words.append(v)
             acts.append(row_words)
@@ -2447,13 +2450,13 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
             for kt in cutlass.range_constexpr(self.kt_max):
                 if kt < kt_count:
                     word = cute.arch.shuffle_sync(w_exps[kt // 32], kt % 32) * Int32(0x01010101)
-                    addr = storage.sSFA.data_ptr().toint() + kt * 512 + lane * 16
+                    addr = storage.sSFA.data_ptr().toint() + kt * _SCALE_ATOM_BYTES + lane * 16
                     _sts_v4_b32(addr, word, word, word, word)
                     for i in cutlass.range_constexpr(rows_per_lane):
                         r = lane + 32 * i
                         if r < self.mma_n:
                             _sts_b32(
-                                sf_base + kt * 512 + (r & 31) * 16 + (r >> 5) * 4,
+                                sf_base + kt * _SCALE_ATOM_BYTES + (r & 31) * 16 + (r >> 5) * 4,
                                 acts[i][kt],
                             )
             cute.arch.fence_proxy("async.shared", space="cta")
@@ -2468,13 +2471,13 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
                     if cutlass.const_expr(kt >= self.b_stages):
                         cute.arch.mbarrier_wait(b_empty + stage, ((kt // self.b_stages) & 1) ^ 1)
                     word = cute.arch.shuffle_sync(w_exps[kt // 32], kt % 32) * Int32(0x01010101)
-                    addr = storage.sSFA.data_ptr().toint() + stage * 512 + lane * 16
+                    addr = storage.sSFA.data_ptr().toint() + stage * _SCALE_ATOM_BYTES + lane * 16
                     _sts_v4_b32(addr, word, word, word, word)
                     for i in cutlass.range_constexpr(rows_per_lane):
                         r = lane + 32 * i
                         if r < self.mma_n:
                             _sts_b32(
-                                sf_base + stage * 512 + (r & 31) * 16 + (r >> 5) * 4,
+                                sf_base + stage * _SCALE_ATOM_BYTES + (r & 31) * 16 + (r >> 5) * 4,
                                 acts[i][kt],
                             )
                     cute.arch.fence_proxy("async.shared", space="cta")
@@ -2505,7 +2508,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
         # The mid-M path preloads static weight scales. For prequantized
         # inputs the scale warp owns both rings.
         sfa_base = storage.sSFA.data_ptr().toint()
-        if cutlass.const_expr(not self.fold_weight_scale):
+        if cutlass.const_expr(not self.prequantized_input):
             exps = []
             for j in cutlass.range_constexpr(_ceil_div(self.kt_max, 32)):
                 e = Int32(127)
@@ -2519,9 +2522,9 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
                     if (kt >> 5) == j:
                         e = ej
                 word = e * Int32(0x01010101)
-                _sts_v4_b32(sfa_base + kt * 512 + lane * 16, word, word, word, word)
-        cute.arch.fence_proxy("async.shared", space="cta")
-        cute.arch.sync_warp()
+                _sts_v4_b32(sfa_base + kt * _SCALE_ATOM_BYTES + lane * 16, word, word, word, word)
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.sync_warp()
 
         cute.arch.alloc_tmem(self.tmem_cols, storage.tmem_holding_buf)
         cute.arch.relinquish_tmem_alloc_permit()
@@ -2557,7 +2560,7 @@ class Fp8BlockScaleMidMGemmKernel(_Nvfp4OutputMixin):
         num_kphases = cute.size(tCrA, mode=[2])
 
         tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-        if cutlass.const_expr(self.fold_weight_scale):
+        if cutlass.const_expr(self.prequantized_input):
             # Fully unrolled over the largest K-tile count; the MMA descriptor fields are set
             # outside the per-tile predicate (a rank with one K tile fewer skips the last tile's
             # work), and only stages that are refilled are released.
@@ -3496,10 +3499,10 @@ def _compiled_mid_kernel(
     tactic: MidMTactic,
     use_pdl: bool,
     nvfp4_out: bool,
-    fold_weight_scale: bool = False,
+    prequantized_input: bool = False,
 ):
     kernel = Fp8BlockScaleMidMGemmKernel(
-        n, k, tactic, use_pdl, nvfp4_out=nvfp4_out, fold_weight_scale=fold_weight_scale
+        n, k, tactic, use_pdl, nvfp4_out=nvfp4_out, prequantized_input=prequantized_input
     )
     head = (
         _dummy_ptr(cutlass.Float8E4M3FN),
@@ -3535,7 +3538,9 @@ def _run_mid(x, w, w_scale, out, tactic: MidMTactic, use_pdl: bool, nvfp4=None) 
     n = w.shape[0]
     sf_blocks = _sf_blocks(tactic.mma_n)
     xq = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
-    xs = torch.empty((k // CTA_K) * sf_blocks * 512, dtype=torch.uint8, device=x.device)
+    xs = torch.empty(
+        (k // CTA_K) * sf_blocks * _SCALE_ATOM_BYTES, dtype=torch.uint8, device=x.device
+    )
     stream = _current_stream(x.device)
     quant, gemm = _mid_kernels(n, k, tactic, use_pdl, nvfp4 is not None)
     quant(
@@ -3583,12 +3588,22 @@ def _default_prequantized_tactic_for_device(
     ring holds every K tile of the CTA unless that leaves fewer than ``_PQ_MIN_A_STAGES`` weight
     stages; then it is the deepest ring that does."""
     base = default_tactic(m, n, k)
+    # On GB300 the extra activation-scale tile costs weight stages. Balance the rings for
+    # this projection without changing its MMA or reduction order.
+    if (
+        (m, n, k) == (32, 3584, 7168)
+        and (base.mma_n, base.split_k) == (32, 4)
+        and torch.cuda.get_device_capability(device_index) == (10, 3)
+    ):
+        balanced = MidMTactic(mma_n=32, split_k=4, a_stages=10, b_stages=9)
+        validate_mid_tactic(n, k, balanced, prequantized_input=True)
+        return balanced
     kt_max = _ceil_div(k // CTA_K, base.split_k)
     best = None
     for b_stages in range(kt_max, 0, -1):
         t = MidMTactic(mma_n=base.mma_n, split_k=base.split_k, a_stages=1, b_stages=b_stages)
-        t = dataclasses.replace(t, a_stages=max_mid_a_stages(n, k, t, fold_weight_scale=True))
-        if mid_smem_bytes(n, k, t, fold_weight_scale=True) > _SMEM_CAPACITY:
+        t = dataclasses.replace(t, a_stages=max_mid_a_stages(n, k, t, prequantized_input=True))
+        if mid_smem_bytes(n, k, t, prequantized_input=True) > _SMEM_CAPACITY:
             continue
         best = best or t
         if t.a_stages >= min(_PQ_MIN_A_STAGES, kt_max):
@@ -3652,7 +3667,7 @@ def run_low_m_gemm_prequantized(
 ) -> torch.Tensor:
     """Launch ``out = dequant(xq, xs) @ dequant(w, w_scale)^T`` on the current stream: bitwise
     :func:`run_low_m_gemm` on the BF16 activation that ``(xq, xs)`` quantizes (the TMA-fed
-    kernel with ``fold_weight_scale``).
+    kernel with ``prequantized_input``).
 
     Args:
         xq: ``[M, K]`` contiguous E4M3 activation, ``1 <= M <= low_m_max_for(N, K)``.
@@ -3846,7 +3861,7 @@ def pack_block_scale_from_mxfp8_layout(sf: torch.Tensor, n: int, k: int) -> torc
         raise ValueError(f"K={k} must be a multiple of {CTA_K}")
     nb, kb = _ceil_div(n, MMA_M), k // CTA_K
     flat = sf.reshape(-1)
-    if sf.dtype != torch.uint8 or flat.numel() != nb * kb * 512:
+    if sf.dtype != torch.uint8 or flat.numel() != nb * kb * _SCALE_ATOM_BYTES:
         raise ValueError(f"sf must be the uint8 R128c4 scale of an [{n}, {k}] weight")
     exponents = flat.view(nb, kb, 512)[:, :, 0]
     rows = exponents.repeat_interleave(MMA_M, dim=0)[:n]

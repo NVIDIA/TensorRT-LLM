@@ -68,7 +68,7 @@ def _checkpoint(gen):
 def _stock(ck, w):
     """Stock's load of one projection: the 128x128 E4M3 weight and FP32 tile multipliers."""
     q, s = _requantize_dense_stem(
-        ck[PREFIX + f"{w}.weight"], ck[PREFIX + f"{w}.scale"], byte_scales=True
+        ck[PREFIX + f"{w}.weight"], ck[PREFIX + f"{w}.scale"], shared_expert=True
     )
     return q.to(DEV), s.to(DEV)
 
@@ -106,7 +106,7 @@ def experts():
 
 
 @pytest.mark.parametrize("raw", [False, True])
-def test_byte_floor_before_split(raw):
+def test_byte_floor_before_split(raw) -> None:
     ck = _checkpoint(torch.Generator(device=DEV).manual_seed(13))
     for key, value in ck.items():
         if key.endswith(".weight"):

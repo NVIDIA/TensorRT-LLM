@@ -433,9 +433,13 @@ l0_cpu:
   - unittest/_torch/modules/test_low_m_gemm.py::test_mxfp8_refit_preserves_captured_scales
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_scale_boundaries
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_inference_refit
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_projection_refit
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_projection_packed_full_reload
+  - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tile_layout_validation
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_megamoe_floor
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tp_invalid_refit
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_sm120_row_scales
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_modeling_v2_shared_scale.py::test_loaded_pieces_decode_to_the_checkpoint_slices
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_dummy_scale_initialization
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_v2_checkpoint_scales
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_mxfp8_linear.py::test_ue8m0_reserved_scale

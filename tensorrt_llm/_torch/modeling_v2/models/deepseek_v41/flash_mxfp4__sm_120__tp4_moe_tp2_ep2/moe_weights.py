@@ -75,12 +75,17 @@ def requantize_rows_128(w: torch.Tensor):
 
 
 def load_shared_expert(se, weights: dict, prefix: str, device, tp: int, rank: int) -> None:
-    """Fill `se.w13` / `se.w13_s` (this rank's w1 rows then its w3 rows, each half zero-padded to `se.part_p`) and
-    `se.w2` / `se.w2_s` (the same piece of w2 as columns, zero-padded to `se.part_p`) from
-    `<prefix>{w1,w2,w3}.{weight,scale}`. The piece is rows `[rank * part, (rank + 1) * part)` of the intermediate
-    width, `part = inter / tp`; the four pieces sum to the whole shared expert under the layer's all-reduce."""
+    """Quantize the complete K128 blocks that intersect this rank's intermediate columns.
+
+    Adjacent ranks share gate/up rows to produce identical activation scales.
+    Only the rank that owns a column keeps its down weights.
+    """
     part, pp = se.part, se.part_p
     lo, hi = rank * part, (rank + 1) * part
+    start = lo // 128 * 128
+    end = -(-hi // 128) * 128
+    if not 0 <= rank < tp or end - start > pp:
+        raise ValueError("Shared expert buffer cannot hold the rank's K128 blocks")
     piece = {}
     for w in ("w1", "w3", "w2"):
         t = weights[prefix + f"{w}.weight"].to(device)
@@ -97,11 +102,13 @@ def load_shared_expert(se, weights: dict, prefix: str, device, tp: int, rank: in
         dense = dequant_shared_block32(
             t, weights[prefix + f"{w}.scale"].to(device)
         )  # exact: E4M3 times a power of two
-        piece[w] = dense[:, lo:hi] if w == "w2" else dense[lo:hi]
+        piece[w] = dense[:, start:end] if w == "w2" else dense[start:end]
     q13, s13 = requantize_rows_128(
         torch.cat([pad_rows(piece["w1"], pp), pad_rows(piece["w3"], pp)])
     )
     q2, s2 = requantize_rows_128(pad_cols(piece["w2"], pp))
+    q2.view(torch.uint8)[:, : lo - start].zero_()
+    q2.view(torch.uint8)[:, hi - start :].zero_()
     se.w13.data.copy_(q13)
     se.w13_s.data.copy_(s13)
     se.w2.data.copy_(q2)
