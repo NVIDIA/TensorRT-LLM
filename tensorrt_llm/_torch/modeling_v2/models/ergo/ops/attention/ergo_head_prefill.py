@@ -18,6 +18,10 @@ CLUSTER_ROWS = 512
 MAX_SPLITS = 31
 # Each split streams at least 64 KV blocks, which keeps its fixed per-CTA cost small.
 MIN_SPLIT_KEYS = 8192  # 8K
+# A head of at most this many query rows, alone in its call, fills too few cuDNN tiles.
+SHORT_QUERY_ROWS = 3072
+# FP32 split partials of one head: rows x splits, the causal diagonal included.
+SPLIT_ROWS = 32768
 
 
 def rectangle_splits(rows: int, heads: int, keys: int, clusters: int, capacity: int) -> int:
@@ -140,34 +144,41 @@ class SplitWorkspace:
         self._combine(o, lse.transpose(-1, -2), out.unsqueeze(0), None, None, None)
 
 
+def _fa4_splits(cu_q: torch.Tensor, split: SplitWorkspace, max_q: int, max_kv: int) -> int:
+    """KV splits for one short head over at least as many earlier keys as query rows, else 0."""
+    if cu_q.numel() == 2 and max_q <= SHORT_QUERY_ROWS and max_kv >= 2 * max_q:
+        return split.splits(max_q, max_kv)
+    return 0
+
+
 class ErgoHeadPrefill(OpWrapper):
     """Shared KV heads, each with eight query heads that are the last rows of its history.
 
-    With `splits`, one head runs on FA4: its earlier keys as a 2-CTA non-causal rectangle in
-    `splits` KV splits, its own keys as one causal split, merged in FP32. Otherwise one cuDNN call.
+    One short head (`_fa4_splits`) runs on FA4: its earlier keys as a 2-CTA non-causal rectangle in
+    KV splits, its own keys as one causal split, merged in FP32. Otherwise one cuDNN call.
     """
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS = (
         Cell(
             why="the heads of two requests in one cuDNN call",
-            spec=dict(q=(17, 260), kv=(300, 1000), splits=0),
+            spec=dict(q=(17, 260), kv=(300, 1000)),
         ),
         Cell(
             why="one head of a query above 3,072 rows, alone in its cuDNN call",
-            spec=dict(q=(3100,), kv=(3300,), splits=0),
+            spec=dict(q=(3100,), kv=(3300,)),
         ),
         Cell(
             why="short query over a long history in several 2-CTA rectangle splits",
-            spec=dict(q=(1353,), kv=(48000,), splits=4),
+            spec=dict(q=(1353,), kv=(48000,)),
         ),
         Cell(
             why="query rows that leave the last packed block and KV block partial",
-            spec=dict(q=(37,), kv=(2111,), splits=1),
+            spec=dict(q=(37,), kv=(2111,)),
         ),
         Cell(
             why="whole packed blocks over more than 256K keys in the most splits one combine takes",
-            spec=dict(q=(128,), kv=(524421,), splits=31),
+            spec=dict(q=(128,), kv=(524421,)),
         ),
     )
 
@@ -180,12 +191,12 @@ class ErgoHeadPrefill(OpWrapper):
         cu_kv: torch.Tensor,
         out: torch.Tensor,
         workspace: torch.Tensor,
-        split: SplitWorkspace | None,
+        split: SplitWorkspace,
         *,
         max_q: int,
         max_kv: int,
-        splits: int,
     ) -> torch.Tensor:
+        splits = _fa4_splits(cu_q, split, max_q, max_kv)
         if splits:
             split.run(q, k, v, out, splits)
         else:
@@ -201,19 +212,19 @@ class ErgoHeadPrefill(OpWrapper):
         cu_kv: torch.Tensor,
         out: torch.Tensor,
         workspace: torch.Tensor,
-        split: SplitWorkspace | None,
+        split: SplitWorkspace,
         *,
         max_q: int,
         max_kv: int,
-        splits: int,
     ) -> None:
         assert q.shape[1:] == (8, HEAD_DIM) and k.shape[1:] == (1, HEAD_DIM)
         ergo_cudnn_prefill.is_valid(
             q, k, v, cu_q, cu_kv, out, workspace, max_q=max_q, max_kv=max_kv
         )
+        splits = _fa4_splits(cu_q, split, max_q, max_kv)
         if splits:
             # FA4 attends one head: all of the query rows and keys.
-            assert split is not None and split.heads == 8 and split.partial.device == q.device
+            assert split.heads == 8 and split.partial.device == q.device
             assert q.is_contiguous() and cu_q.tolist() == [0, q.size(0)]
             assert cu_kv.tolist() == [0, k.size(0)]
             # The rectangle must hold at least one key per split.
@@ -229,11 +240,10 @@ class ErgoHeadPrefill(OpWrapper):
         cu_kv: torch.Tensor,
         out: torch.Tensor,
         workspace: torch.Tensor,
-        split: SplitWorkspace | None,
+        split: SplitWorkspace,
         *,
         max_q: int,
         max_kv: int,
-        splits: int,
     ) -> torch.Tensor:
         """FP64 attention per head; the other arguments do not change the value."""
         result = out.clone()

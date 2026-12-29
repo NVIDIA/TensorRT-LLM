@@ -42,7 +42,12 @@ from .context_plan import (
 from .kernels.paged_verify import PagedVerifyPlan
 from .kernels.paged_verify_launch import MAX_UNITS, QUERY_ROWS
 from .ops.attention.ergo_cudnn_prefill import ergo_cudnn_prefill
-from .ops.attention.ergo_head_prefill import SplitWorkspace, ergo_head_prefill
+from .ops.attention.ergo_head_prefill import (
+    SHORT_QUERY_ROWS,
+    SPLIT_ROWS,
+    SplitWorkspace,
+    ergo_head_prefill,
+)
 from .ops.attention.ergo_paged_kv import ergo_append_kv, ergo_stage_kv
 from .ops.attention.ergo_paged_prefill import ergo_paged_prefill
 from .ops.attention.ergo_paged_verify import ergo_paged_verify
@@ -275,12 +280,9 @@ def _attend_tokens(
         )
 
 
-# A head of a short query over a long history fills too few cuDNN tiles to share a call. It runs
-# alone on FA4 split-KV, as does a short head that is the only one of its batch.
-SHORT_QUERY_ROWS = 3072
+# A head of a short query over a long history fills too few cuDNN tiles to share a call; alone in
+# its batch, it runs on FA4 split-KV.
 LONG_HISTORY_KEYS = 1 << 18
-# FP32 split partials of one head: rows x splits, the causal diagonal included.
-SPLIT_ROWS = 32768
 
 
 class _HeadWork(NamedTuple):
@@ -321,8 +323,6 @@ class _HeadBatch(NamedTuple):
     units: tuple[tuple[_HeadWork, int, int], ...]
     stages: tuple[_HeadStage, ...]
     run: TokenRun
-    # KV splits of a short head's FA4 rectangle; 0 runs the batch as one cuDNN call.
-    splits: int
 
 
 class _Peer(NamedTuple):
@@ -495,11 +495,6 @@ class _HeadExchange:
 
         specs = []
         for group in alone + groups:
-            item = group[0][0]
-            # FA4 split-KV takes a short head alone in its batch with at least as many earlier keys
-            # as query rows; 0 splits is one cuDNN call.
-            short = len(group) == 1 and item.rows <= SHORT_QUERY_ROWS and item.keys >= 2 * item.rows
-            splits = self.split.splits(item.rows, item.keys) if short else 0
             spans = []
             q_offsets, kv_offsets = [0], [0]
             for item, _ in group:
@@ -508,14 +503,14 @@ class _HeadExchange:
                 q_offsets.append(q_offsets[-1] + item.rows)
                 kv_offsets.append(kv_offsets[-1] + item.keys)
             specs.append(
-                (group, splits, spans, vector(q_offsets), vector(kv_offsets), q_offsets, kv_offsets)
+                (group, spans, vector(q_offsets), vector(kv_offsets), q_offsets, kv_offsets)
             )
         gpu = torch.empty(len(words), dtype=torch.int32, device=self.key.device)
         if words:
             host = torch.tensor(words, dtype=torch.int32, pin_memory=prefer_pinned())
             device_copy.copy(_CopySite.CONTEXT_PLAN, gpu, host)
         batches = []
-        for group, splits, spans, q_vec, kv_vec, q_offsets, kv_offsets in specs:
+        for group, spans, q_vec, kv_vec, q_offsets, kv_offsets in specs:
             # A kept head is widened from this rank's own pool, per layer, in `share`.
             stages = tuple(
                 _HeadStage(
@@ -542,7 +537,7 @@ class _HeadExchange:
                 max(b - a for a, b in zip(kv_offsets, kv_offsets[1:])),
             )
             units = tuple((item, head, q) for (item, head), q in zip(group, q_offsets))
-            batches.append(_HeadBatch(units, stages, run, splits))
+            batches.append(_HeadBatch(units, stages, run))
         return tuple(batches)
 
     def staging(self, work: tuple[_HeadWork, ...]) -> tuple[int, torch.Tensor, torch.Tensor]:
@@ -647,7 +642,6 @@ class _HeadExchange:
                 self.split,
                 max_q=run.max_q,
                 max_kv=run.max_kv,
-                splits=batch.splits,
             )
             side.wait_stream(main)
             with torch.cuda.stream(side):

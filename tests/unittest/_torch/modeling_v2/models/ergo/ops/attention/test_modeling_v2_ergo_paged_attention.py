@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM103 reference cells for Ergo's packed queries, paged KV and causal attention."""
 
+import functools
 from collections.abc import Callable
 from itertools import accumulate
 
@@ -15,6 +16,7 @@ from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_cudnn_prefil
     ergo_cudnn_prefill,
 )
 from tensorrt_llm._torch.modeling_v2.models.ergo.ops.attention.ergo_head_prefill import (
+    SPLIT_ROWS,
     SplitWorkspace,
     ergo_head_prefill,
 )
@@ -493,8 +495,13 @@ def _split(cell: Cell, rng: torch.Generator) -> None:
     )
 
 
+@functools.cache
+def _split_workspace(device: torch.device) -> SplitWorkspace:
+    return SplitWorkspace(device, SPLIT_ROWS)
+
+
 def _head_prefill(cell: Cell, rng: torch.Generator) -> None:
-    qs, kvs, splits = cell.spec["q"], cell.spec["kv"], cell.spec["splits"]
+    qs, kvs = cell.spec["q"], cell.spec["kv"]
     # Staged histories hold E4M3 values widened to BF16.
     k, v = torch.randn(2, sum(kvs), 1, 128, device="cuda", generator=rng).to(E4M3).bfloat16()
     q = torch.randn(sum(qs), 8, 128, device="cuda", dtype=BF16, generator=rng)
@@ -506,9 +513,9 @@ def _head_prefill(cell: Cell, rng: torch.Generator) -> None:
         _i32(tuple(accumulate(kvs, initial=0))),
         torch.full_like(q, torch.nan),
         torch.zeros(64 << 20, dtype=torch.uint8, device="cuda"),
-        SplitWorkspace(q.device, (splits + 1) * sum(qs)) if splits else None,
+        _split_workspace(q.device),
     )
-    kw = dict(max_q=max(qs), max_kv=max(kvs), splits=splits)
+    kw = dict(max_q=max(qs), max_kv=max(kvs))
     expected = ergo_head_prefill.reference(*args, **kw)
     # An average over many keys is small, so the gate scales errors by each row. BF16 P and the
     # BF16 rounding of both results stay within 4 ulp of a row's scale and 2 ulp RMS.
