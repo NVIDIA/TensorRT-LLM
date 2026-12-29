@@ -1,3 +1,14 @@
+diff --git a/mooncake-store/include/client_service.h b/mooncake-store/include/client_service.h
+index 76d9248d..c7794159 100644
+--- a/mooncake-store/include/client_service.h
++++ b/mooncake-store/include/client_service.h
+@@ -348,3 +348,5 @@ class Client {
+         TransferIntent intent = TransferIntent::kUnspecified,
+-        std::span<const QueryResult* const> query_results = {});
++        std::span<const QueryResult* const> query_results = {},
++        std::chrono::milliseconds timeout = {},  // only with parked
++        std::shared_ptr<void>* parked = nullptr);
+ 
 diff --git a/mooncake-store/include/file_storage.h b/mooncake-store/include/file_storage.h
 index ca9feed8..6eb7a1a7 100644
 --- a/mooncake-store/include/file_storage.h
@@ -33,6 +44,61 @@ index ca9feed8..6eb7a1a7 100644
  
      mutable Mutex offloading_mutex_;
      bool GUARDED_BY(offloading_mutex_) enable_offloading_;
+diff --git a/mooncake-store/src/client_service.cpp b/mooncake-store/src/client_service.cpp
+index 0fc7dc12..c8cdd23b 100644
+--- a/mooncake-store/src/client_service.cpp
++++ b/mooncake-store/src/client_service.cpp
+@@ -249,3 +249,6 @@ void CompleteScatterRanges(
+     const std::vector<std::optional<ErrorCode>>& entry_errors,
+-    const char* submit_fail_msg, const char* entry_fail_prefix) {
++    const char* submit_fail_msg, const char* entry_fail_prefix,
++    std::chrono::milliseconds timeout = {},
++    std::optional<TransferEngine::ScatterTransferOperation>* timed_out =
++        nullptr) {
+     if (builder.empty()) {
+@@ -263,3 +266,11 @@ void CompleteScatterRanges(
+     }
+-    (void)operation->wait();
++    if (timed_out == nullptr || timeout.count() <= 0) {
++        (void)operation->wait();
++    } else if (operation->waitFor(timeout).IsClock()) {
++        LOG(ERROR) << entry_fail_prefix << ": timed out (not cancelled)";
++        for (auto& result : results)
++            if (result) result = tl::unexpected(ErrorCode::TRANSFER_FAIL);
++        timed_out->emplace(std::move(*operation));  // the caller keeps it
++        return;
++    }
+     for (size_t i = 0; i < results.size(); ++i) {
+@@ -4897,3 +4908,4 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
+     const std::vector<std::vector<uint64_t>>& src_offsets,
+-    TransferIntent intent, std::span<const QueryResult* const> query_results) {
++    TransferIntent intent, std::span<const QueryResult* const> query_results,
++    std::chrono::milliseconds timeout, std::shared_ptr<void>* parked) {
+     std::vector<tl::expected<int64_t, ErrorCode>> results(
+@@ -4917,4 +4929,14 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
+     // transport sees the whole layer at once instead of one transfer per key.
+-    ScatterRangeBuilder builder(fragment_count);
+-    std::vector<std::optional<ErrorCode>> entry_errors(replicas.size());
++    // With `parked`, a wait past `timeout` hands the operation over with the
++    // storage its ranges and callbacks use (submitted entries fail).
++    struct ReadState {
++        ReadState(size_t fragments, size_t entries)
++            : builder(fragments), entry_errors(entries) {}
++        ScatterRangeBuilder builder;
++        std::vector<std::optional<ErrorCode>> entry_errors;
++        std::optional<TransferEngine::ScatterTransferOperation> operation;
++    };
++    auto state = std::make_shared<ReadState>(fragment_count, replicas.size());
++    auto& builder = state->builder;
++    auto& entry_errors = state->entry_errors;
+     for (size_t i = 0; i < replicas.size(); ++i) {
+@@ -4959,3 +4981,5 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferReadRanges(
+                           "Failed to submit batch range read",
+-                          "Range read failed");
++                          "Range read failed", timeout,
++                          parked != nullptr ? &state->operation : nullptr);
++    if (state->operation) *parked = std::move(state);
+     return results;
 diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
 index de86d84b..a050ba93 100644
 --- a/mooncake-store/src/file_storage.cpp
@@ -236,7 +302,7 @@ index de86d84b..a050ba93 100644
      auto batched_query_results = client_->BatchQuery(keys, tenant_id);
      if (batched_query_results.empty()) {
          return {};
-@@ -1690,31 +1786,149 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1690,31 +1786,155 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
      if (remote_keys.empty()) {
          return {};
      }
@@ -323,6 +389,7 @@ index de86d84b..a050ba93 100644
 +            remote_slices[key] = {allocated.value()->slices.at(key)};
          }
 +        std::vector<tl::expected<void, ErrorCode>> results;
++        std::shared_ptr<void> parked;  // read past 60 s (as BatchGet): kept
 +        if (client_->IsHotCacheEnabled()) {
 +            // The hot cache is keyed by the bare user key, which tenants
 +            // share: read the replica itself, within the query's lease as
@@ -340,7 +407,9 @@ index de86d84b..a050ba93 100644
 +                    return std::chrono::steady_clock::now() < q.lease_timeout;
 +                });
 +            auto reads = leased_before ? client_->BatchTransferReadRanges(
-+                                             replicas, read_slices, offsets)
++                                             replicas, read_slices, offsets,
++                                             TransferIntent::kUnspecified, {},
++                                             std::chrono::seconds(60), &parked)
 +                                       : decltype(client_->BatchTransferReadRanges(
 +                                             replicas, read_slices, offsets)){};
 +            // A transport error outranks a lease expiry (staging unsettled).
@@ -393,7 +462,10 @@ index de86d84b..a050ba93 100644
 +            remote_batches->push_back(std::move(allocated.value()));
 +        } else {
 +            // Possibly still written: never released (landed keys are used).
-+            unsettled_remote_batches_.push_back(allocated.value());
++            auto kept = std::make_shared<std::pair<
++                std::shared_ptr<AllocatedBatch>, std::shared_ptr<void>>>(
++                allocated.value(), std::move(parked));
++            unsettled_remote_batches_.emplace_back(kept, kept->first.get());
 +            unsettled_remote_charge_ += need;
 +            room -= need;
 +            LOG(WARNING) << "[ColdTier] remote offload fetch failed for part "
@@ -408,7 +480,7 @@ index de86d84b..a050ba93 100644
      const int64_t now_s =
          std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::steady_clock::now().time_since_epoch())
-@@ -1725,7 +1939,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
+@@ -1725,7 +1945,10 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
          LOG(WARNING) << "[ColdTier] remote offload fetch ok="
                       << g_remote_fetch_ok.load()
                       << " fail=" << g_remote_fetch_fail.load()

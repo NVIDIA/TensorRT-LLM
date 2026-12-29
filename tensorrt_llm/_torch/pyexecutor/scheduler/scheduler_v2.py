@@ -4823,12 +4823,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             reason = "guard"
         if reason is not None:
             return None
-        if (
-            kind_rec == "alloc" or (kind_rec == "prepare" and self._prepare_failure_preempts(req))
-        ) and preempt_for_pages(req):
+        replays_prepare = (
+            kind_rec == "prepare"
+            and self._prepare_failure_preempts(req)
+            and not self.kv_cache_manager.completion_admission_blocked(req)
+        )
+        if (kind_rec == "alloc" or replays_prepare) and preempt_for_pages(req):
             # An attempt reaches the out-of-pages branch (or, on a context worker, the failed
-            # prepare) and preempts the same victim; it ends the pass and the next pass
-            # attempts for real.
+            # prepare unless completion admission holds it back) and preempts the same victim;
+            # it ends the pass and the next pass attempts for real.
             self._oop_gate_sig_cache = None
             del self._oop_gate_fail[rid]
             return ScheduleAction.STOP

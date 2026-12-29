@@ -171,6 +171,8 @@ def donor_on(
         # A zero buffer lends while the usage holds still.
         ({"node_buffer": 0, "usage": 950 * GIB}, (25 * GIB, "room")),
         ({"usage": 899 * GIB}, (0, "no_room")),
+        # A donor registered after a lend and raised the buffer past the room.
+        ({"usage": 950 * GIB, "lent_node": 300 * GIB}, (0, "buffer_short")),
     ],
 )
 def test_measured_lend_rule(overrides, expected):
@@ -396,14 +398,15 @@ def test_a_registry_entry_outlives_its_owners_late_delay(tmp_path, logs):
     quiet = delay + shd.MeasuredAuto().traffic_timeout_seconds
     assert unit["quiet_s"] == quiet
     # Seen from another PID namespace, of another job or the same one, 2 days
-    # later and past the lifetime.
-    for age, kept in ((2 * 24 * 3600.0, True), (quiet + shd.NodeRegistry.STALE_SECONDS + 1, False)):
+    # later and past the lifetime: kept while the owner holds its liveness lock.
+    for age, kept in ((2 * 24 * 3600.0, True), (quiet + shd.NodeRegistry.STALE_SECONDS + 1, True)):
         unit_at = dict(unit, ns="another-namespace", ts=unit["ts"] - age)
         with open(path, "w") as handle:
             json.dump({"units": {"owner": unit_at}}, handle)
         for job in ("other-job", node.job):
             assert ("owner" in shd.NodeRegistry(path, job)._all_live()) is kept
-    donor.close()
+    donor.close()  # releases the lock: the stale entry is abandoned
+    assert "owner" not in shd.NodeRegistry(path, node.job)._all_live()
 
 
 def test_an_uncharged_egm_segment_of_another_server_stops_measured_lending(tmp_path, logs):
@@ -521,3 +524,36 @@ def test_late_sizing_from_config():
     }
     with pytest.raises(ValueError, match="exactly one"):
         shd._late_sizing(SimpleNamespace(**{**config.__dict__, "late_auto": object()}), {})
+
+
+def test_a_late_donor_that_breaks_the_buffer_holds_and_logs_the_shortfall_once(tmp_path, logs):
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=1200 * GIB)
+    # A donor of this job lent 528 GiB before this one registered and doubled the buffer.
+    cgroup = shd.cgroup_identity(node.job_memory()["path"])
+    registry = shd.NodeRegistry(str(tmp_path / "registry.json"), node.job)
+    registry.put("early", {"weight": 2, "lent": 528 * GIB, "cgroup": cgroup})
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    first, second = donor._auto_pass(), donor._auto_pass()
+    assert first["reason"] == second["reason"] == "buffer_short" and donor._auto_lent == 0
+    assert first["node_room"] == CGROUP - 4 * 36 * GIB - node.usage < 0
+    assert sum("AUTO_BUFFER_SHORT" in line for line in logs) == 1
+    donor.close()
+
+
+def test_a_registry_membership_change_restarts_the_slope(tmp_path, logs):
+    # A charged donor leaves while its memory stays: the same usage minus fewer
+    # lends would read as growth, so its samples start over.
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    cgroup = shd.cgroup_identity(node.job_memory()["path"])
+    registry = shd.NodeRegistry(str(tmp_path / "registry.json"), node.job)
+    registry.put("charged", {"weight": 2, "lent": 16 * GIB, "cgroup": cgroup})
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    for _ in range(2):
+        donor._auto_sample()
+        clock.now += 30
+    registry.remove("charged")
+    donor._auto_sample()
+    assert [usage for _, usage in donor._auto_samples] == [node.usage]
+    donor.close()

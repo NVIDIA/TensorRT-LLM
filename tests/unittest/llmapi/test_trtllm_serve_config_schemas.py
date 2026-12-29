@@ -2113,6 +2113,8 @@ _GIB = 1 << 30
             {"waiting_queue_policy": "fcfs", "waiting_queue_max_wait_s": 60},
             False,
         ),
+        ("scheduler_config", {"context_srpt_max_wait_s": 30}, True),
+        ("scheduler_config", {"context_srpt_max_wait_s": 0}, False),
         ("scheduler_config", {"context_chunk_cap": None}, True),
         (
             "scheduler_config",
@@ -2215,6 +2217,22 @@ def test_mooncake_chain_options_need_the_chain(
         assert validator.is_valid(config) == valid, filename
         if filename == generator.DISAGG_SCHEMA:
             assert validator.is_valid({"generation_servers": config}) == valid
+
+
+@pytest.mark.parametrize(
+    "config, valid",
+    [
+        ({"iter_perf_stats_gpu_mem_refresh_iters": -1}, True),
+        ({"iter_perf_stats_gpu_mem_refresh_iters": 8}, True),
+        ({"iter_perf_stats_gpu_mem_refresh_iters": -2}, False),
+        ({"wait_device_before_request_release": True}, True),
+        ({"wait_device_before_request_release": "yes"}, False),
+    ],
+)
+def test_executor_fields(schemas: dict[str, dict], config: dict, valid: bool) -> None:
+    serve = Draft202012Validator(schemas[generator.SERVE_SCHEMA])
+    disagg = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    assert serve.is_valid(config) == disagg.is_valid({"generation_servers": config}) == valid
 
 
 _DONOR_SSD_TIER = {"root": "/ssd", "node_capacity": "6400GiB", "dram_per_node": "896GiB"}

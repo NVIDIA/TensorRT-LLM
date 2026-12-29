@@ -54,6 +54,7 @@ def _admission_executor(
         num_fetch_requests_cur_rank=0,
         is_benchmark_disagg=False,
         is_warmup=False,
+        disagg_gen_prefetch_requests=0,
         _enable_non_overlap_adp_forward_intent=True,
         _fetch_hint_enabled=False,
         _kv_load_tracker=KvLoadTracker(None, rank=rank, enabled=False),
@@ -75,6 +76,8 @@ def _admission_executor(
     for name in (
         "_get_request_admission_capacity",
         "_pop_from_waiting_queue",
+        "_adp_prefetch_slots",
+        "_route_adp_requests",
         "_cancel_queued_requests",
         "_stage_postlaunch_items",
     ):
