@@ -175,7 +175,7 @@ def _mnnvl16_rank_body(world, n, moe, tp=None, ob_k=0, six_rows=False):
     lib_bitwise = replays(args[0], 16) and lib_bitwise
     if six_rows and moe and mhc_lowm._ENABLE_PDL:
         # The low-latency decode's form behind a captured CuTe FC2 (BF16 routing weights): the residual and routes
-        # load before the wait, the same bits
+        # load before the wait, and 16 ranks read their peers before the clear; the same bits
         from tensorrt_llm._torch.kernels.blackwell.mhc import rsar
         from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
 
@@ -187,6 +187,7 @@ def _mnnvl16_rank_body(world, n, moe, tp=None, ob_k=0, six_rows=False):
             with _recorded(rsar, "rsar_forward", launches):
                 lib_bitwise = replays(x, 8) and lib_bitwise
         assert launches and all(a["early_routes"] for a in launches)
+        assert all(a["early_poll"] == (tp == 16) for a in launches)
     if rank == 0:
         print(
             f"mnnvl16 n {n} moe {moe} ob_k {ob_k}: library MNNVL sum == rank-order sum bit for bit: "

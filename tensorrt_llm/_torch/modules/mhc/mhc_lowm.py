@@ -484,10 +484,11 @@ class MnnvlLamportAllReduce:
 
     mnnvl = True
     # Whether the SM103 six-row boundary kernels (rsar, and obar on eight ranks) serve this group, and whether its rsar
-    # behind a captured CuTe FC2 loads the residual and routes before its wait: set once at load by
-    # `enable_sm103_six_rows`
+    # behind a captured CuTe FC2 loads the residual and routes before its wait (on 16 ranks also polling the peers
+    # before its clear): set once at load by `enable_sm103_six_rows`
     sm103_six_rows = False
     sm103_early_routes = False
+    sm103_early_poll = False
 
     def __init__(self, mapping):
         self.mapping = mapping
@@ -503,7 +504,7 @@ class MnnvlLamportAllReduce:
     def enable_sm103_six_rows(self, early_routes: bool = False) -> None:
         """Let this SM103 group of 8 or 16 ranks take the six-row MoE-finalize boundary (rsar), and a group of 8 also
         the deferred-O-B one (obar): compiled now on every rank, collectively, before any capture. `early_routes` (with
-        PDL): also the rsar form behind a captured CuTe FC2 (`_rsar_boundary`)."""
+        PDL): also the rsar form behind a captured CuTe FC2 (`_rsar_boundary`), on 16 ranks its early-poll schedule."""
         from ...distributed.ops import _mnnvl_workspace_all_succeeded
         from ...kernels.blackwell.mhc import rsar
 
@@ -512,18 +513,20 @@ class MnnvlLamportAllReduce:
         ring = _obar_ring(self.mapping) if self.nranks == 8 else None
         comm = ring["comm"] if ring is not None else self._workspace["comm"]
         early_routes = early_routes and _ENABLE_PDL
+        early_poll = early_routes and self.nranks == 16
         error = None
         try:
             for bf16 in (True, False):
                 rsar.prime(self.nranks, 6, bf16, _ENABLE_PDL)
             if early_routes:
-                rsar.prime(self.nranks, 6, True, True, early_routes=True)
+                rsar.prime(self.nranks, 6, True, True, early_routes=True, early_poll=early_poll)
         except RuntimeError as exc:
             error = exc
         if not _mnnvl_workspace_all_succeeded(comm, error is None):
             raise RuntimeError("a rank failed to compile the six-row MoE boundary") from error
         self.obar_ring = ring
         self.sm103_early_routes = early_routes
+        self.sm103_early_poll = early_poll
         self.sm103_six_rows = True
 
     def prepare(self, nbytes: int) -> torch.Tensor:
@@ -1060,13 +1063,14 @@ def _rsar_boundary(
 
         # A captured CuTe FC2 releases this launch after its own wait: the residual and routes are final.
         early_routes, _ = decode_moe.precedes(fc2)
+    early_poll = early_routes and allreduce.sm103_early_poll
     if torch.cuda.is_current_stream_capturing() and not rsar.is_compiled(
-        dev, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes
+        dev, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes, early_poll
     ):
         return False
     rsar.rsar_forward(
         fc2, scales, perm, shared, res_flat, post, comb, pre, weight, res_out, out, table, float(norm_eps), m,
-        allreduce.rank, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes,
+        allreduce.rank, allreduce.nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes, early_poll,
     )  # fmt: skip
     if allreduce.sm103_six_rows and torch.cuda.is_current_stream_capturing():
         from tensorrt_llm.logger import logger
@@ -1079,6 +1083,11 @@ def _rsar_boundary(
             logger.info_once(
                 f"SM103 mHC captured the six-row TP{allreduce.nranks} MoE boundary's route loads behind CuTe FC2",
                 key=f"sm103_tp{allreduce.nranks}_rsar_early_routes",
+            )
+        if early_poll:
+            logger.info_once(
+                "SM103 mHC captured the six-row TP16 MoE boundary's peer reads before its clear",
+                key="sm103_tp16_rsar_early_poll",
             )
     return True
 

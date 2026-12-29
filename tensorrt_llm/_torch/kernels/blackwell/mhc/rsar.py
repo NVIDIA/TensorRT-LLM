@@ -4,7 +4,9 @@
 """SM107 5-CTA NVRTC MoE-finalize MNNVL one-shot Lamport all-reduce + mHC boundary of the TP16 decode; it
 reads earlier grids' outputs before its PDL wait, so its primary must release dependents only after its own wait.
 SM103 runs it on the six-row workspaces (``MnnvlLamportAllReduce.enable_sm103_six_rows``) and waits before it reads
-any input, except in its `early_routes` form behind a captured CuTe FC2, which releases it after its own wait."""
+any input, except in its `early_routes` form behind a captured CuTe FC2, which releases it after its own wait. The
+16-rank form of that schedule (`early_poll`) also issues its first peer reads before it clears the previous epoch,
+re-reads each incomplete vector within the scan, and keeps at most 176 registers per thread."""
 
 from __future__ import annotations
 
@@ -452,7 +454,12 @@ __device__ __forceinline__ void do_clear_dirty(
 }
 
 //@sm103
-extern "C" __global__ __launch_bounds__(K_BLK, K_LB_MIN)
+#ifdef RSAR_MAX_REGS
+#define RSAR_BOUNDS __maxnreg__(RSAR_MAX_REGS)
+#else
+#define RSAR_BOUNDS __launch_bounds__(K_BLK, K_LB_MIN)
+#endif
+extern "C" __global__ RSAR_BOUNDS
 //@else
 extern "C" __global__ __launch_bounds__(K_THREADS, K_LB_MIN)
 //@end
@@ -717,7 +724,13 @@ void rsar_sm107_kernel(
     const float4 c2    = ldg_f4_ca_post(Comb + (int64_t)tok * 16LL + 8);
     const float4 c3    = ldg_f4_ca_post(Comb + (int64_t)tok * 16LL + 12);
 
+//@sm103
+#if !EARLY_POLL
     do_clear_dirty(own, f0, f1, idx16, tot16);
+#endif
+//@else
+    do_clear_dirty(own, f0, f1, idx16, tot16);
+//@end
 
     // Poll all NRANKS slots, the own rank's too (multicast loopback safety).
     const uint64_t cur_base = own + data_off + (uint64_t)tok_hb + (uint64_t)col_b;
@@ -730,6 +743,24 @@ void rsar_sm107_kernel(
         for (int q = 0; q < 16; ++q) {
             g[q] = ld_vol_v4_u32(cur_base + (uint64_t)((int64_t)q * rank_stride));
         }
+//@sm103
+#if EARLY_POLL
+        // The clear targets the previous epoch's buffer, so it can overlap the first reads of the current one.
+        do_clear_dirty(own, f0, f1, idx16, tot16);
+        // Re-read an incomplete vector as the scan finds it; the next pass checks the replacement.
+        while (true) {
+            uint32_t pending = 0u;
+#pragma unroll
+            for (int q = 0; q < 16; ++q) {
+                if ((g[q].x == K_NEG_ZERO) | (g[q].y == K_NEG_ZERO) | (g[q].z == K_NEG_ZERO) | (g[q].w == K_NEG_ZERO)) {
+                    pending = 1u;
+                    g[q] = ld_vol_v4_u32(cur_base + (uint64_t)((int64_t)q * rank_stride));
+                }
+            }
+            if (!pending) break;
+        }
+#else
+//@end
         while (true) {
             uint32_t pm = 0u;
 #pragma unroll
@@ -746,6 +777,9 @@ void rsar_sm107_kernel(
                 }
             }
         }
+//@sm103
+#endif
+//@end
         float acc_lo[4], acc_hi[4];
 #pragma unroll
         for (int q = 0; q < 16; ++q) {
@@ -930,6 +964,7 @@ def _key(
     use_pdl: bool,
     fc2_lamport: bool,
     early_routes: bool = False,
+    early_poll: bool = False,
 ) -> tuple:
     return (
         int(dev_idx),
@@ -939,6 +974,7 @@ def _key(
         int(use_pdl),
         int(fc2_lamport),
         int(early_routes),
+        int(early_poll),
     )
 
 
@@ -950,10 +986,21 @@ def _compile(
     use_pdl: bool,
     fc2_lamport: bool,
     early_routes: bool = False,
+    early_poll: bool = False,
 ):
     if fc2_lamport and not scale_bf16:
         raise ValueError("rsar: Lamport FC2 rows take BF16 routing weights")
-    key = _key(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes)
+    if early_poll and not (
+        early_routes
+        and int(nranks) == 16
+        and int(topk) == 6
+        and scale_bf16
+        and use_pdl
+        and not fc2_lamport
+        and get_sm_version() == 103
+    ):
+        raise ValueError("rsar: early polling is the SM103 16-rank top-6 early_routes form")
+    key = _key(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes, early_poll)
     hit = _CACHE.get(key)
     if hit is not None:
         return hit
@@ -991,8 +1038,12 @@ def _compile(
         ]
         if sm == 103:  # the SM103 lines' forms; SM107 compiles its options unchanged
             opts.append(f"-DEARLY_ROUTES={int(early_routes)}".encode())
+            opts.append(f"-DEARLY_POLL={int(early_poll)}".encode())
         if int(nranks) == 16:  # the batched pending-only poll of the 16 slices
             opts += [b"-DR16_PEND=1"]
+        if early_poll:
+            # Up to 176 registers instead of the launch bounds' three CTAs per SM: six rows launch only 30 CTAs.
+            opts += [b"-DRSAR_MAX_REGS=176"]
         if fc2_lamport:
             opts += [b"-DFC2_LAMPORT=1", b"-DLAMPORT_WAIT_FIRST=0"]
         rc = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)[0]
@@ -1032,8 +1083,10 @@ def is_compiled(
     use_pdl: bool,
     fc2_lamport: bool = False,
     early_routes: bool = False,
+    early_poll: bool = False,
 ) -> bool:
-    return _key(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes) in _CACHE
+    key = _key(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes, early_poll)
+    return key in _CACHE
 
 
 def prime(
@@ -1043,12 +1096,20 @@ def prime(
     use_pdl: bool,
     fc2_lamport: bool = False,
     early_routes: bool = False,
+    early_poll: bool = False,
 ) -> None:
     """Compile now (load time: a CUDA-graph capture cannot)."""
     if torch.cuda.is_current_stream_capturing():
         return
     _compile(
-        torch.cuda.current_device(), nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes
+        torch.cuda.current_device(),
+        nranks,
+        topk,
+        scale_bf16,
+        use_pdl,
+        fc2_lamport,
+        early_routes,
+        early_poll,
     )
 
 
@@ -1074,16 +1135,22 @@ def rsar_forward(
     use_pdl: bool,
     fc2_lamport: bool = False,
     early_routes: bool = False,
+    early_poll: bool = False,
 ) -> None:
     """One launch over `m` token rows (16-byte aligned; `table` is the ring's [local, multicast, flags]); `fc2_lamport`
     polls and resets the Lamport FC2 rows and reads the shared row pre-wait, so fence the shared stream; `early_routes`:
-    on SM103, read the norm weight, residual and routes before the PDL wait (SM107 always does)."""
+    on SM103, read the norm weight, residual and routes before the PDL wait (SM107 always does); `early_poll`: its
+    six-row 16-rank form that reads the peers before it clears the previous epoch."""
     from cuda.bindings import driver as cu
 
+    if early_poll and m != 6:
+        raise ValueError("rsar: early polling takes six rows")
     dev_idx = (
         res_flat.device.index if res_flat.device.index is not None else torch.cuda.current_device()
     )
-    _, fn = _compile(dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes)
+    _, fn = _compile(
+        dev_idx, nranks, topk, scale_bf16, use_pdl, fc2_lamport, early_routes, early_poll
+    )
     args = [
         ctypes.c_uint64(fc2.data_ptr()),
         ctypes.c_uint64(scales.data_ptr()),
