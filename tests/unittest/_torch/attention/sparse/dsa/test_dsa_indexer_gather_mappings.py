@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for Indexer.recompute_context_kv_gather_mappings GPU and CPU paths."""
+"""Unit tests for Indexer.recompute_context_kv_gather_mappings."""
 
 from types import SimpleNamespace
 
@@ -35,7 +35,7 @@ def _make_metadata_and_params(
     quant_block_size: int = 128,
     data_bytes_per_token: int | None = None,
     compress_ratio: int = 1,
-    block_offsets_device: str | None = "cpu",
+    block_offsets_device: str = "cpu",
     skip_indexer_for_ctx_reqs: bool = False,
     enable_context_mla_with_cached_kv: bool = True,
 ) -> tuple[SimpleNamespace, IndexerParams, torch.Tensor]:
@@ -47,17 +47,17 @@ def _make_metadata_and_params(
     # Permute block IDs so slot lookup exercises non-identity mappings.
     host_offsets = (host_offsets * 7 + 3) % 1024
 
-    if block_offsets_device is None:
-        block_offsets = None
-    else:
-        block_offsets = host_offsets.to(block_offsets_device)
+    block_offsets = host_offsets.to(block_offsets_device)
+    # Poison the host table so tests fail if the implementation reads it instead
+    # of indexer_k_cache_block_offsets.
+    poisoned_host_offsets = torch.full_like(host_offsets, -1)
 
     sentinel_fp8 = torch.tensor([11, 22], dtype=torch.int64)
     sentinel_scale = torch.tensor([33, 44], dtype=torch.int64)
     metadata = SimpleNamespace(
         enable_context_mla_with_cached_kv=enable_context_mla_with_cached_kv,
         skip_indexer_for_ctx_reqs=skip_indexer_for_ctx_reqs,
-        host_indexer_k_cache_block_offsets=host_offsets,
+        host_indexer_k_cache_block_offsets=poisoned_host_offsets,
         indexer_k_cache_block_offsets=block_offsets,
         slot_mapping_fp8=sentinel_fp8,
         slot_mapping_scale=sentinel_scale,
@@ -107,9 +107,19 @@ def _reference_cpu_mappings(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("kv_lens", [[64], [32, 0, 96], [17, 65, 33]])
+@pytest.mark.parametrize(
+    "kv_lens",
+    [
+        [64],
+        [0, 0, 64],
+        [32, 0, 96],
+        [64, 0, 0],
+        [17, 65, 33],
+        [16 if i % 4 else 0 for i in range(64)],
+    ],
+)
 @pytest.mark.parametrize("data_bytes_per_token", [None, 64])
-def test_recompute_context_kv_gather_mappings_cpu_fallback(
+def test_recompute_context_kv_gather_mappings_cpu(
     kv_lens: list[int], data_bytes_per_token: int | None
 ) -> None:
     cached = [min(k, 16) for k in kv_lens]
@@ -123,6 +133,8 @@ def test_recompute_context_kv_gather_mappings_cpu_fallback(
     ref_fp8, ref_scale = _reference_cpu_mappings(host_offsets, params)
     assert metadata.slot_mapping_fp8_fullkv.device.type == "cpu"
     assert metadata.slot_mapping_scale_fullkv.device.type == "cpu"
+    assert metadata.slot_mapping_fp8_fullkv.dtype == torch.int64
+    assert metadata.slot_mapping_scale_fullkv.dtype == torch.int64
     assert torch.equal(metadata.slot_mapping_fp8_fullkv, ref_fp8)
     assert torch.equal(metadata.slot_mapping_scale_fullkv, ref_scale)
 
@@ -167,7 +179,14 @@ def test_recompute_context_kv_gather_mappings_edge_early_returns() -> None:
     assert meta_skip.slot_mapping_scale_fullkv is meta_skip.slot_mapping_scale
 
 
-@pytest.mark.parametrize("kv_lens", [[128], [64, 0, 192, 33]])
+@pytest.mark.parametrize(
+    "kv_lens",
+    [
+        [128],
+        [64, 0, 192, 33],
+        [32 if i % 3 else 0 for i in range(64)],
+    ],
+)
 @pytest.mark.parametrize("data_bytes_per_token", [None, 64])
 def test_recompute_context_kv_gather_mappings_gpu_matches_cpu(
     kv_lens: list[int], data_bytes_per_token: int | None
