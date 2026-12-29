@@ -34,8 +34,8 @@ Layout of the work:
   columns and their up partners ``N/2`` further on, and ``C[M, N/2]`` is their clamped SwiGLU.
 * With ``packed_n16_k64`` (two tiles) B's bytes are stored ``[N/16, K/64, 16, 64]``, so the vectors a warp loads
   for one chunk are adjacent; scale addresses and MMA fragments keep the logical rows.
-* ``prefix_chunks`` > 0 (``early_qkv``): the weights of the warp's first chunks convert to BF16 before the
-  dependency wait, the same conversions the main loop would make.
+* ``prefix_chunks`` > 0 (``early_qkv``, ``early_oa``): the weights of the warp's first chunks convert to BF16 before
+  the dependency wait, the same conversions the main loop would make.
 """
 
 from __future__ import annotations
@@ -320,6 +320,8 @@ class LowMFp8MmaGemmKernel:
         release_at_exit: bool = False,
         packed_n16_k64: bool = False,
         early_qkv: bool = False,
+        early_oa: bool = False,
+        oa_default_occupancy: bool = False,
     ) -> None:
         """``scale_block128``: S is FP32 ``[N/128, K/128]`` power-of-two multipliers instead of
         UE8M0 ``[N, K/32]``. ``group_n``: B stacks groups of ``group_n`` rows, and group ``g``
@@ -351,7 +353,9 @@ class LowMFp8MmaGemmKernel:
         reads them there; the same FP32 values and the same arithmetic, so the same bits.
         ``packed_n16_k64`` (two tiles of FP8 weights): B's bytes in ``[N/16, K/64, 16, 64]`` order.
         ``early_qkv`` (the six-row packed q_a | kv launch, with PDL): the weights of the first six K chunks convert to
-        BF16 before the dependency wait."""
+        BF16 before the dependency wait. ``early_oa`` (the six-row grouped O-A of one group over an input already
+        rotated back, with PDL): the first four. ``oa_default_occupancy`` (with ``early_oa``): no minimum of resident
+        CTAs per SM in the launch bounds, so the compiler picks the register allocation."""
         if k_extent % (CHUNK * k_warps):
             raise ValueError(f"K={k_extent} must be a multiple of {CHUNK * k_warps}")
         if not 1 <= num_rows <= 64:
@@ -446,8 +450,21 @@ class LowMFp8MmaGemmKernel:
         ):
             raise ValueError("the early weight conversion needs the six-row packed q_a | kv launch")
         self.early_qkv = early_qkv
+        if early_oa and not (
+            use_pdl
+            and (num_rows, group_n, k_extent, k_warps, n_tiles) == (6, 1024, 4096, 8, 2)
+            and self.swap_ab
+            and self.bf16_dequant
+            and not (split_n or packed_n16_k64 or scale_swizzled or a_rms_norm)
+            and not (a_rope_head_dim or rope_head_dim or release_after_wait or release_at_exit)
+        ):
+            raise ValueError("the early weight conversion needs the six-row grouped O-A launch")
+        if oa_default_occupancy and not early_oa:
+            raise ValueError("the default occupancy is the early six-row O-A launch's")
+        self.early_oa = early_oa
+        self.oa_default_occupancy = oa_default_occupancy
         # K chunks whose weights convert before the dependency wait
-        self.prefix_chunks = 6 if early_qkv else 0
+        self.prefix_chunks = 6 if early_qkv else 4 if early_oa else 0
 
     @cute.jit
     def __call__(
@@ -484,7 +501,7 @@ class LowMFp8MmaGemmKernel:
             + (32 * self.k_warps * 4 if self.early_qkv else 0),
             stream=stream,
             use_pdl=self.use_pdl,
-            min_blocks_per_mp=1,
+            min_blocks_per_mp=0 if self.oa_default_occupancy else 1,
         )
 
     @cute.kernel
@@ -635,7 +652,13 @@ class LowMFp8MmaGemmKernel:
             # The dependent grid is released once the weight loads are issued; it still waits for
             # this grid's completion before reading the output.
             griddepcontrol_launch_dependents()
-            if const_expr(self.early_qkv):
+            if const_expr(self.early_oa):
+                # Only the immutable O-A weights and scales are read before the wait; the conversion is the main loop's.
+                if cute.arch.vote_all_sync(s2_exact == 1):
+                    self._convert_prefix(prefix, b_regs, s_regs, s2, True)
+                else:
+                    self._convert_prefix(prefix, b_regs, s_regs, s2, False)
+            elif const_expr(self.early_qkv):
                 # Only the immutable weights and scales are read before the wait; UE8M0 scales are exact in BF16.
                 self._convert_prefix(prefix, b_regs, s_regs, s2, True)
                 # A volatile shared store of the converted words keeps the conversions ahead of the wait.

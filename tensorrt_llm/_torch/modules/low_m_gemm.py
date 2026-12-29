@@ -1135,6 +1135,8 @@ def _compiled_mma(
     release_at_exit: bool = False,
     packed_n16_k64: bool = False,
     early_qkv: bool = False,
+    early_oa: bool = False,
+    oa_default_occupancy: bool = False,
 ):
     import cuda.bindings.driver as cuda
     import cutlass.cute as cute
@@ -1165,6 +1167,8 @@ def _compiled_mma(
         release_at_exit=release_at_exit,
         packed_n16_k64=packed_n16_k64,
         early_qkv=early_qkv,
+        early_oa=early_oa,
+        oa_default_occupancy=oa_default_occupancy,
     )
     dev = torch.device("cuda")
     groups = n // group_n if group_n else 1
@@ -1823,6 +1827,9 @@ def fp8_grouped_lowm(
     release_after_wait: bool = False,
     mma_options: tuple[bool, bool] | None = None,
     rope_smem: bool = False,
+    *,
+    early_oa: bool = False,
+    oa_default_occupancy: bool = False,
 ) -> torch.Tensor:
     """Grouped small-M GEMM over FP8 weights.
 
@@ -1835,7 +1842,10 @@ def fp8_grouped_lowm(
     ``n_tiles``: 8-column tiles per CTA (``group_n`` a multiple of ``8 * n_tiles``), same result.
     ``release_after_wait``: dependents are released after this launch's dependency wait.
     ``mma_options``: as :func:`mxfp8_lowm_linear`'s. ``rope_smem`` (with ``inverse_rope``): each CTA stages
-    its rows' cos/sin table rows in shared memory once (the same result).
+    its rows' cos/sin table rows in shared memory once (the same result). ``early_oa`` (the SM103 six-row O-A of one
+    group over an input already rotated back, with PDL): the weights of its first four K chunks convert before the
+    dependency wait; ``oa_default_occupancy`` (with it): the compiler picks the register allocation. Both give the
+    plain launch's bits.
     """
     m = x.shape[0]
     n, k = weight.shape
@@ -1843,11 +1853,28 @@ def fp8_grouped_lowm(
         raise ValueError(f"N={group_n or n} is not a multiple of {8 * n_tiles}")
     block128 = scale.dtype == torch.float32
     bf16_dequant, swap_ab = lowm_mma_options() if mma_options is None else mma_options
+    pdl = get_env_enable_pdl()
+    if early_oa and not (
+        pdl
+        and (m, n, k, group_n, n_tiles) == (6, 1024, 4096, 1024, 2)
+        and inverse_rope is None
+        and not release_after_wait
+        and bf16_dequant
+        and swap_ab
+        and scale.shape == ((8, 32) if block128 else (n, k // 32))
+        and scale.is_contiguous()
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.is_contiguous()
+        and _current_sm(weight.device) == 103
+    ):
+        raise ValueError("the early weight conversion is the SM103 six-row O-A launch's, with PDL")
+    if oa_default_occupancy and not early_oa:
+        raise ValueError("the default occupancy is the early six-row O-A launch's")
     fn, rows = _mma_kernel(
         m,
         n,
         k,
-        get_env_enable_pdl(),
+        pdl,
         0,
         group_n,
         scale_block128=block128,
@@ -1858,7 +1885,15 @@ def fp8_grouped_lowm(
         swap_ab=swap_ab,
         release_after_wait=release_after_wait,
         **({"a_rope_smem": True} if rope_smem and inverse_rope is not None else {}),
+        **({"early_oa": True} if early_oa else {}),
+        **({"oa_default_occupancy": True} if oa_default_occupancy else {}),
     )
+    if early_oa and torch.cuda.is_current_stream_capturing():
+        logger.info_once(
+            f"SM103 captured the six-row O-A with early weight conversion (default occupancy "
+            f"{oa_default_occupancy})",
+            key=f"sm103_early_oa_{oa_default_occupancy}",
+        )
     x, x_view = _a_operand(x, rows)
     out = torch.empty((rows, n), dtype=torch.bfloat16, device=x.device)
     if inverse_rope is None:

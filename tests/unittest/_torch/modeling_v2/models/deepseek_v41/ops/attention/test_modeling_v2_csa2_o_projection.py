@@ -6,7 +6,7 @@ import contextlib
 
 import pytest
 import torch
-from _v41_util import DEV, gen_for
+from _v41_util import DEV, gen_for, skip_off_arch
 
 __extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
@@ -224,11 +224,15 @@ def test_sm103_o_projection_tuning(monkeypatch):
 def test_o_a_lowm_cells(cell, certifying):  # noqa: F811
     if cell.spec.get("k32") and torch.cuda.get_device_capability() not in ((10, 3), (10, 7)):
         pytest.skip("SM103 / SM107 K32 projection")
+    skip_off_arch(cell)
     certifying(csa2_o_a_lowm)
     s = dict(cell.spec, n=5120)
     args, wo_b_scale = _inputs(s, gen_for(cell))
     att, pos, cos_sin, wo_a, wo_a_scale, _, wo_b, _, _ = args
     rotated_back = s.get("rotated_back", False)
+    forms = dict(
+        early_oa=s.get("early_oa", False), oa_default_occupancy=s.get("oa_default_occupancy", False)
+    )
     with flashinfer_mxfp8_decode_graph_capture():
         assert csa2_o_lowm_pair(s["m"], wo_a, wo_b, wo_b_scale)
         latent = csa2_o_a_lowm(
@@ -239,7 +243,12 @@ def test_o_a_lowm_cells(cell, certifying):  # noqa: F811
             wo_a_scale,
             rotated_back=rotated_back,
             sm107_ll=s.get("ll", False),
+            **forms,
         )
+        if forms["early_oa"]:
+            # the early conversion and the occupancy are timing only: the plain launch's bits
+            plain = csa2_o_a_lowm(att, pos, cos_sin, wo_a, wo_a_scale, rotated_back=True)
+            assert torch.equal(latent.view(torch.int16), plain.view(torch.int16))
         pair = None if rotated_back else csa2_o_projection(*args, wo_b_scale=wo_b_scale)
     ref = csa2_o_a_lowm.reference(att, pos, cos_sin, wo_a, wo_a_scale, rotated_back=rotated_back)
     assert latent.shape == ref.shape == (s["m"], s["g"] * s["r"]) and latent.dtype == torch.bfloat16

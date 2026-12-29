@@ -690,6 +690,26 @@ class _Attention(nn.Module):
             and self.ratio in (1, 2)
             and get_env_enable_pdl()
         )
+        # SM103's six-row O-A of one group: the direct decode rotates the output's RoPE channels back, so the O-A reads
+        # its input as is and, under PDL, converts its first weight chunks before its dependency wait; in the TP16
+        # low-latency decode a layer that owns no index keys leaves that launch's registers to the compiler; fixed at
+        # load
+        self._sm103_rotate_oa = bool(
+            sm103_decode
+            and sm103_h8
+            and self.tp == 8
+            and (not self.deterministic_select or tp16_ll_decode)
+            and not self.is_index_source
+            and self.ratio in (1, 2)
+            and self.index_topk == 512
+            and self.rd == 64
+            and tuple(self.o_a_w.shape) == (1, 1024, 4096)
+            and self.o_a_sf.dtype == torch.uint8
+        )
+        self._sm103_early_oa = self._sm103_rotate_oa and get_env_enable_pdl()
+        self._oa_default_occupancy = bool(
+            self._sm103_early_oa and tp16_ll_decode and not self.is_owner
+        )
         # SM103: an owner's index weights join this stream at its indexer, their one reader, not at its cache store
         self._weights_at_indexer = sm103
         # an index source's store may release the full-logits indexer early (`_store_releases_logits`), under PDL
@@ -1456,8 +1476,19 @@ class _Attention(nn.Module):
             and csa2_o_lowm_pair(n, self.o_a_w, self.wo_b, self.wo_b_s)
         )
         # on SM107 (`_direct_decode_forms`) the decode that rotates the query also rotates its output's RoPE channels
-        # back for it
-        o_rope = ob_deferred and rope_in_decode and self._direct_decode_forms
+        # back for it; on SM103 a one-request six-row step does where its O-A reads that output as is
+        # (`_sm103_rotate_oa`)
+        rotate_oa = bool(
+            self._sm103_rotate_oa
+            and ob_deferred
+            and rope_in_decode
+            and n == _SM103_FORM_ROWS
+            and ctx.nreq == 1
+            and ctx.uniform
+            and ctx.rows is None
+            and image_in is not None
+        )
+        o_rope = ob_deferred and rope_in_decode and (self._direct_decode_forms or rotate_oa)
         if not ctx.paged:
             main_logical = main_mapping = None
             if self.ratio:
@@ -1531,6 +1562,7 @@ class _Attention(nn.Module):
         forms = (
             ("+image-out", rows_out is not None),
             ("+image-in", image_in is not None),
+            ("+inverse-rope", rotate_oa),
             ("+ready-rows", ready_rows),
             ("+ready-swa", ready_swa_only),
             ("+o-rope", o_rope),
@@ -1543,7 +1575,8 @@ class _Attention(nn.Module):
         if ob_deferred:
             latent = csa2_o_a_lowm(
                 att.view(n, -1), pos, rope_q, self.o_a_w, self.o_a_sf, rotated_back=o_rope,
-                sm107_ll=self._sm107_ll,
+                sm107_ll=self._sm107_ll, early_oa=rotate_oa and self._sm103_early_oa,
+                oa_default_occupancy=rotate_oa and self._oa_default_occupancy,
             )  # fmt: skip
             return hc_ob_unprojected(latent, self.wo_b, self.wo_b_s)
         # inverse RoPE + grouped o_a + o_b: the low-M pair over a bf16 latent at decode sizes, else over an MXFP8 latent
