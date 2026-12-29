@@ -1455,8 +1455,14 @@ def test_shared_v2_checkpoint_scales(code) -> None:
     expected_code = 120 if code == 0 else 0
     assert (gate == expected_code).all()
     assert (down == expected_code).all()
+
+    def snapshot(tensor: torch.Tensor) -> torch.Tensor:
+        # A singleton K axis can be contiguous with non-unit stride. Copy into canonical
+        # storage before the byte view, without changing the live DeepGEMM layout.
+        return tensor.detach().clone(memory_format=torch.contiguous_format).view(torch.uint8)
+
     live = [*shared.parameters(), gate, down]
-    before = [p.detach().clone() for p in live]
+    before = [snapshot(p) for p in live]
 
     def assert_unchanged() -> None:
         assert shared.sf13 is gate and shared.sf2 is down
@@ -1464,7 +1470,7 @@ def test_shared_v2_checkpoint_scales(code) -> None:
             [*shared.parameters(), gate, down], live, before, strict=True
         ):
             assert current is original
-            assert torch.equal(current.view(torch.uint8), previous.view(torch.uint8))
+            assert torch.equal(snapshot(current), previous)
 
     weights["shared_experts.w1.scale"].fill_(126)
     bad = dict(weights)
