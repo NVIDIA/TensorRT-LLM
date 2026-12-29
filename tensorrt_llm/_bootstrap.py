@@ -130,6 +130,18 @@ def _expire_old_flashinfer_builds() -> None:
     kernel_cache.expire_old_builds(os.environ)
 
 
+def _mark_flashinfer_inputs() -> None:
+    """Let ninja rebuild a FlashInfer build of the kernel cache that other inputs made.
+
+    The inputs are the installed files and the NVCC variables, which the compile commands of
+    FlashInfer then name. Runs after the cache setups. See
+    :func:`tensorrt_llm.kernel_cache.mark_flashinfer_inputs`.
+    """
+    from . import kernel_cache
+
+    kernel_cache.mark_flashinfer_inputs(os.environ)
+
+
 def _setup_unified_cache() -> None:
     """Configure compiled-artifact cache defaults before framework imports."""
     if os.environ.get(_LOCAL_CACHE_ROOT_ENV):
@@ -423,6 +435,7 @@ def _prepare_environment() -> None:
     _setup_jit_share()
     _setup_unified_cache()
     _expire_old_flashinfer_builds()
+    _mark_flashinfer_inputs()
     _setup_flashinfer_ccache()
     _add_trt_llm_dll_directory()
     _preload_python_lib()

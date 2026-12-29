@@ -21,9 +21,10 @@ in ``<dir>`` and reuses the ones that earlier processes built there. :func:`conf
 ``<dir>``, except those whose variables are already set. A value that it gave a variable in a
 parent process does not count (:func:`managed`). Each of these caches keys a kernel by what
 the kernel was built from, or keeps it under a directory named after the rest
-(:attr:`Cache.source_tree`). Another TensorRT-LLM version can therefore reuse ``<dir>`` at the same
-path (some caches record absolute paths), given the same GPU architecture, CUDA version, Python ABI
-and JIT library versions.
+(:attr:`Cache.source_tree`). The compile commands of the FlashInfer builds name the rest
+(:func:`mark_flashinfer_inputs`). Another TensorRT-LLM version can therefore reuse ``<dir>`` at the
+same path (some caches record absolute paths), given the same GPU architecture, CUDA version,
+Python ABI and JIT library versions.
 
 Run as a script, the module shares such directories between jobs through a store, which keeps one
 pool of kernel units that jobs load and add to, whatever they run and on whichever node:
@@ -89,6 +90,7 @@ import importlib.metadata
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import stat
@@ -139,6 +141,13 @@ MARKER_SOURCES = "ninja_sources"
 #: Lists, by type, the digest of each unit that ``load`` copied (:func:`_unit_digest`), in the
 #: kernel cache directory beside :data:`MARKER`.
 COPIED_UNITS = ".trtllm_kernel_cache_copied.json"
+#: Variables that NVCC reads besides its command line: options before and after it, and the host
+#: compiler. ``"nvcc"`` in :attr:`Cache.pool_key` names them (:func:`nvcc_digest`).
+NVCC_ENV = ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "NVCC_CCBIN")
+#: Macro that :func:`mark_flashinfer_inputs` defines in the compile commands of FlashInfer.
+FLASHINFER_INPUTS_MACRO = "TRTLLM_FLASHINFER_INPUTS"
+#: Variables whose flags FlashInfer adds to its C++ and CUDA compile commands.
+FLASHINFER_FLAGS_ENV = ("FLASHINFER_EXTRA_CFLAGS", "FLASHINFER_EXTRA_CUDAFLAGS")
 #: Python distributions whose versions a type key can name (:attr:`Cache.pool_key`).
 VERSIONED_DISTRIBUTIONS = (
     "torch",
@@ -167,7 +176,9 @@ class Cache:
         subdir: Directory of the cache in the kernel cache directory.
         source_tree: Directory of the ``tensorrt_llm`` package whose files the cache's key does not
             fully cover. The cache then lives under a directory named after a digest of those files
-            (:func:`source_digests`), and the store keeps only that directory.
+            (:func:`source_digests`), and the store keeps only that directory. With ``"nvcc"`` in
+            ``pool_key``, the name also gives the :func:`nvcc_digest` of the process when it is not
+            ``"none"``, so processes with other NVCC variables use other directories.
         exclude: Paths under ``subdir`` that the store does not keep.
         ninja_sources: Distributions whose installed files the cache's ninja builds compile. pip
             gives the files it installs the install time as mtime, which makes ninja rebuild every
@@ -178,8 +189,9 @@ class Cache:
             when two builds of a distribution have the same version.
         pool_key: What the type key of the cache's units names besides the GPU architecture, the
             Python ABI, the digest of ``source_tree`` and the files of ``ninja_sources``:
-            ``"cuda"`` (the CUDA version), ``"driver"`` (the GPU driver version) or distributions
-            of :data:`VERSIONED_DISTRIBUTIONS`.
+            ``"cuda"`` (the CUDA version), ``"driver"`` (the GPU driver version), ``"nvcc"`` (the
+            NVCC variables of the process, :func:`nvcc_digest`, for a cache that NVCC compiles)
+            or distributions of :data:`VERSIONED_DISTRIBUTIONS`.
         node_files: Names of files, at any depth, that describe the cache of one node rather than
             a kernel, which the store leaves out.
     """
@@ -212,12 +224,13 @@ CACHES = (
     # CuTe DSL kernels keyed by their sources; downloaded cubins checked by sha256. The ranks of
     # trtllm-llmapi-launch and the workers of an MPI pool each lock a workspace of their own,
     # rank-<n>, in this directory, as they do in the one of TRTLLM_CACHE_DIR. flashinfer_jit.log
-    # logs the builds of one node.
+    # logs the builds of one node. The compile commands name the installed files and the NVCC
+    # variables (mark_flashinfer_inputs), so ninja rebuilds a build that other ones made.
     Cache(
         "FLASHINFER_WORKSPACE_BASE",
         "flashinfer",
         ninja_sources=("flashinfer-python", "apache-tvm-ffi"),
-        pool_key=("cuda", "torch", "flashinfer-python", "apache-tvm-ffi"),
+        pool_key=("cuda", "torch", "flashinfer-python", "apache-tvm-ffi", "nvcc"),
         node_files=("flashinfer_jit.log",),
     ),
     # The CUDA driver's PTX cache, keyed by PTX, driver and GPU. .metadata holds the size of the
@@ -225,8 +238,11 @@ CACHES = (
     Cache("CUDA_CACHE_PATH", "cuda", pool_key=("driver",), node_files=(".metadata", ".gclock")),
     # Edits to the headers can keep a kernel's key.
     Cache("TRTLLM_GEN_JIT_CACHE_DIR", "trtllm_gen", source_tree="include/trtllm_gen_kernels"),
-    # The key covers the deep_gemm headers, but the CUTLASS headers only by their version.
-    Cache("DG_JIT_CACHE_DIR", "deep_gemm", source_tree="deep_gemm/include"),
+    # The key covers the deep_gemm headers, but the CUTLASS headers only by their version, and
+    # the NVCC variables not at all.
+    Cache(
+        "DG_JIT_CACHE_DIR", "deep_gemm", source_tree="deep_gemm/include", pool_key=("cuda", "nvcc")
+    ),
 )
 _CACHE_BY_ENV = {cache.env: cache for cache in CACHES}
 #: The distributions of :attr:`Cache.ninja_sources`.
@@ -263,6 +279,55 @@ def flashinfer_workspace_root(environ: Mapping[str, str]) -> str | None:
     if not root:
         return None
     return str(Path(os.path.expanduser(root)) / _CACHE_BY_ENV["FLASHINFER_WORKSPACE_BASE"].subdir)
+
+
+def nvcc_digest(environ: Mapping[str, str]) -> str:
+    """A digest of the :data:`NVCC_ENV` variables that ``environ`` sets, or ``"none"``."""
+    values = {name: environ[name] for name in NVCC_ENV if environ.get(name)}
+    if not values:
+        return "none"
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _replace_flag(value: str, prefix: str, flag: str) -> str:
+    """The flags of ``value`` without those that start with ``prefix``, and then ``flag``.
+
+    The flags are split as FlashInfer splits them: by :func:`shlex.split`, or at whitespace when
+    that fails.
+    """
+    try:
+        flags = shlex.split(value)
+    except ValueError:
+        return " ".join([f for f in value.split() if not f.startswith(prefix)] + [flag])
+    return shlex.join([f for f in flags if not f.startswith(prefix)] + [flag])
+
+
+def mark_flashinfer_inputs(environ: MutableMapping[str, str] | None = None) -> str | None:
+    """Name, in the compile commands of FlashInfer, the inputs that these commands leave out.
+
+    Ninja rebuilds an output when its command changes or when an input is newer. The commands of
+    the FlashInfer builds do not name the contents of the installed files that they compile, which
+    another install of the same version can change without a newer file, or the :data:`NVCC_ENV`
+    variables. With ``$TRTLLM_KERNEL_CACHE_DIR``, or with a definition from a parent process, this
+    function defines :data:`FLASHINFER_INPUTS_MACRO` in :data:`FLASHINFER_FLAGS_ENV` as a digest of
+    both. It replaces an earlier definition. A process then keeps a build of a workspace, loaded or
+    not, only when the same installed files and NVCC variables made it.
+
+    Returns:
+        The digest, or None when the function defines nothing.
+    """
+    environ = os.environ if environ is None else environ
+    prefix = f"-D{FLASHINFER_INPUTS_MACRO}="
+    if not environ.get(KERNEL_CACHE_DIR_ENV) and not any(
+        prefix in environ.get(name, "") for name in FLASHINFER_FLAGS_ENV
+    ):
+        return None
+    inputs = {f"{name}-files": _distribution_files(name) for name in _NINJA_SOURCES}
+    inputs["nvcc"] = nvcc_digest(environ)
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:16]
+    for name in FLASHINFER_FLAGS_ENV:
+        environ[name] = _replace_flag(environ.get(name, ""), prefix, prefix + digest)
+    return digest
 
 
 def _record_rows(name: str, package_dir: Path | None = None) -> list[tuple[Path, str, str]]:
@@ -380,17 +445,16 @@ def configure(
         del environ[name]
     root = Path(os.path.expanduser(root))
     digests = None
+    nvcc = nvcc_digest(environ)
     changed = {}
     for cache in CACHES:
         if cache.env in environ or cache.env in exclude:
             continue
-        path = root / cache.subdir
-        if cache.source_tree:
-            if digests is None:
-                digests = source_digests(package_dir)
-            if cache.source_tree not in digests:
-                continue
-            path = path / digests[cache.source_tree]
+        if cache.source_tree and digests is None:
+            digests = source_digests(package_dir)
+        path = _cache_dir(root, cache, digests or {}, nvcc)
+        if path is None:
+            continue
         environ[cache.env] = changed[cache.env] = str(path)
     if changed:
         environ[MANAGED_ENV] = json.dumps(changed, sort_keys=True)
@@ -399,19 +463,34 @@ def configure(
     return changed
 
 
-def cache_dirs(root: Path, digests: Mapping[str, str]) -> dict[str, Path]:
+def _cache_dir(root: Path, cache: Cache, digests: Mapping[str, str], nvcc: str) -> Path | None:
+    """Directory of ``cache`` under ``root``, or None when its source tree has no digest.
+
+    ``nvcc`` is the :func:`nvcc_digest` of the processes that use the directory
+    (:attr:`Cache.source_tree`).
+    """
+    path = root / cache.subdir
+    if not cache.source_tree:
+        return path
+    if cache.source_tree not in digests:
+        return None
+    name = digests[cache.source_tree]
+    if "nvcc" in cache.pool_key and nvcc != "none":
+        name = f"{name}-nvcc-{nvcc}"
+    return path / name
+
+
+def cache_dirs(root: Path, digests: Mapping[str, str], nvcc: str) -> dict[str, Path]:
     """Directory of each cache of :data:`CACHES` under ``root``, by variable name.
 
-    A cache whose source tree has no digest in ``digests`` is left out.
+    A cache whose source tree has no digest in ``digests`` is left out. ``nvcc`` is the
+    :func:`nvcc_digest` of the processes that use the directories.
     """
     dirs = {}
     for cache in CACHES:
-        path = root / cache.subdir
-        if cache.source_tree:
-            if cache.source_tree not in digests:
-                continue
-            path = path / digests[cache.source_tree]
-        dirs[cache.env] = path
+        path = _cache_dir(root, cache, digests, nvcc)
+        if path is not None:
+            dirs[cache.env] = path
     return dirs
 
 
@@ -496,8 +575,14 @@ def _distribution_files(name: str) -> str:
 
     The digest is ``"none"`` when the distribution is not installed or has no RECORD.
     """
+    try:
+        text = importlib.metadata.distribution(name).read_text("RECORD") or ""
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        return "none"
     return _files_digest(
-        (recorded_name, recorded) for _, recorded_name, recorded in _record_rows(name)
+        (row[0], row[1])
+        for row in csv.reader(text.splitlines())
+        if len(row) >= 2 and row[1].startswith("sha256=")
     )
 
 
@@ -954,8 +1039,9 @@ def node_versions() -> dict[str, str] | None:
     """What the type keys of this node name, or None when it cannot tell.
 
     The GPU architecture and driver, the CUDA version, the Python ABI, the versions of
-    :data:`VERSIONED_DISTRIBUTIONS`, and the files of each :attr:`Cache.ninja_sources` as
-    ``<distribution>-files``.
+    :data:`VERSIONED_DISTRIBUTIONS`, the files of each :attr:`Cache.ninja_sources` as
+    ``<distribution>-files``, and the NVCC variables of this process (:func:`nvcc_digest`) as
+    ``nvcc``.
     """
     gpu = _query_gpu("compute_cap", "driver_version")
     architecture = _gpu_architecture(gpu[0]) if gpu else None
@@ -971,6 +1057,7 @@ def node_versions() -> dict[str, str] | None:
         "abi": abi,
         **_distribution_versions(),
         **{f"{name}-files": _distribution_files(name) for name in sources},
+        "nvcc": nvcc_digest(os.environ),
     }
 
 
@@ -1244,7 +1331,7 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
         if versions is None:
             raise StoreError("cannot tell which units this node can use")
         digests = source_digests()
-        dirs = cache_dirs(partial, digests)
+        dirs = cache_dirs(partial, digests, versions["nvcc"])
         # Per unit: the type's objects directory, the cache directory, the unit's files, the
         # type's name in the store and the unit.
         plan: list[tuple[str, Path, dict[str, list], str, str]] = []
@@ -1843,7 +1930,7 @@ def publish_units(
     publisher = safe_name(
         "-".join(part for part in (name, scope, f"node{node}") if part), shorten=True
     )
-    directories = cache_dirs(source, digests)
+    directories = cache_dirs(source, digests, versions["nvcc"])
     if loaded_at is not None and _atime_moves(source) is False:
         log(
             f"reads do not move atime on in {source}, so the store lists no unit as read: a "
@@ -2372,7 +2459,7 @@ def usage(source: Path) -> dict:
     """
     loaded_at = _loaded_at(source)
     caches = {}
-    for variable, path in cache_dirs(source, source_digests()).items():
+    for variable, path in cache_dirs(source, source_digests(), nvcc_digest(os.environ)).items():
         try:
             units = _cache_units(path, _CACHE_BY_ENV[variable])
         except OSError as error:

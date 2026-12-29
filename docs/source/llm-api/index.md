@@ -421,12 +421,19 @@ the caches whose keys cover what a kernel was built from:
 | `FLASHINFER_WORKSPACE_BASE` | `flashinfer`, and `flashinfer/rank-N` in `trtllm-llmapi-launch` ranks and MPI workers |
 | `CUDA_CACHE_PATH` | `cuda` |
 | `TRTLLM_GEN_JIT_CACHE_DIR` | `trtllm_gen/<digest>` |
-| `DG_JIT_CACHE_DIR` | `deep_gemm/<digest>` |
+| `DG_JIT_CACHE_DIR` | `deep_gemm/<digest>`, and `deep_gemm/<digest>-nvcc-<NVCC digest>` with NVCC variables |
 
 The keys of the TRTLLM-Gen and DeepGEMM caches do not cover all of their
 headers, so `<digest>` names the headers of the installed wheel, from the
 SHA-256 values in its `RECORD`. Without a `RECORD`, as after a source or
-editable install, these two caches are left out. A variable that a process
+editable install, these two caches are left out. FlashInfer and DeepGEMM
+compile with NVCC, which also reads `NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS`
+and `NVCC_CCBIN`. With one of these NVCC variables set, the DeepGEMM directory
+also names a digest of them (`<NVCC digest>`). TensorRT-LLM also defines
+`TRTLLM_FLASHINFER_INPUTS` in `FLASHINFER_EXTRA_CFLAGS` and
+`FLASHINFER_EXTRA_CUDAFLAGS`, as a digest of the NVCC variables and of the
+installed FlashInfer and TVM FFI files. Ninja then rebuilds a FlashInfer build
+that other NVCC variables or other installed files made. A variable that a process
 inherits with the value that TensorRT-LLM set, as `TRTLLM_KERNEL_CACHE_MANAGED`
 lists, follows the `TRTLLM_KERNEL_CACHE_DIR` of the process. An individually configured
 variable takes precedence, and `TRTLLM_CACHE_DIR` still supplies the other
