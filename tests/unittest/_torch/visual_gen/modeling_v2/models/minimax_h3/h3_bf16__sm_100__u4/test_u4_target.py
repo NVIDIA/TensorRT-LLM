@@ -495,7 +495,7 @@ def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
         ).view(1, vae.VAE_QKV_SEQ_LEN, vae.VAE_QKV_ROTARY_DIM)
         vcos, vsin = torch.cos(vang), torch.sin(vang)
         assert vae.h3_vae_qkv_qk_rope.can_use(
-            enabled=True, weight_device=dev, hidden_states=vqx, rotary_emb=(vcos, vsin)
+            enabled=True, weight_device=vqw.device, hidden_states=vqx, rotary_emb=(vcos, vsin)
         )
         u4_vae_qkv_k._compiled.clear()
         vae.h3_vae_qkv_qk_rope.is_valid(vqx, vqw, vqb, vcos, vsin)
