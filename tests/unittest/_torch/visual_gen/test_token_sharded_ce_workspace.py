@@ -1116,11 +1116,11 @@ def test_state_uses_collective_transport_factory(monkeypatch, case):
     monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(ws.torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(ws.CeTransport, "create", create)
-    monkeypatch.setattr(ws.torch.cuda, "get_device_capability", lambda device: (10, 0))
+    message = "protocol device requirement not met"
 
-    def agree_capability(results, local_supported, *, group):
-        assert local_supported
-        results[:] = [local_supported, case != "unsupported_peer"]
+    def agree_capability(results, local_error, *, group):
+        assert case == "unsupported_peer" and local_error is None
+        results[:] = [None, message]
 
     group = SimpleNamespace(group_name="test")
     state = State(group, "test")
@@ -1135,12 +1135,15 @@ def test_state_uses_collective_transport_factory(monkeypatch, case):
             assert ce.pool.released and state.transport is state.ce is state.pool is None
             assert len(calls) == 1
             return
-        assert state.probe_once(min_channels=3, what="gather") is supported
+        device_error = None if supported else lambda device: None
+        assert (
+            state.probe_once(min_channels=3, what="gather", device_error=device_error) is supported
+        )
         assert state.probe_once(min_channels=3, what="gather") is supported
     assert calls == [(group, torch.device("cpu"), 3)]
     assert state.may_have_live_transport is supported
     if not supported:
-        assert "SM100-family GPUs" in state.reason
+        assert state.reason == message
         assert ce.pool.released and state.transport is state.ce is state.pool is None
         return
     assert state.transport.ce is ce and state.pool is ce.pool

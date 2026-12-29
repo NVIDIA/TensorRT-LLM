@@ -57,6 +57,11 @@ from tensorrt_llm._torch.visual_gen.parallel.token_sharded_tp import (
     regroup_swizzled_sf,
     swizzled_sf_numel,
 )
+from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
+from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+    TransformerQuantDispatcher,
+    TransformerQuantSchedule,
+)
 from tensorrt_llm.math_utils import pad_up
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -828,38 +833,99 @@ def test_explicit_copy_engine_rejects_unavailable_transport(monkeypatch, protoco
         helper.begin(2, 8)
 
 
+def _ce_startup_pipeline(*helpers):
+    pipeline = BasePipeline.__new__(BasePipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = SimpleNamespace(parallel=SimpleNamespace(token_sharded_tp=True))
+    if len(helpers) == 1:
+        pipeline.transformer = nn.Module()
+        pipeline.transformer.sharder = TokenShardedSequenceSharder(helpers[0])
+        return pipeline
+
+    dispatcher = TransformerQuantDispatcher(TransformerQuantSchedule(frozenset({1}), frozenset()))
+    for index, helper in enumerate(helpers):
+        model = nn.Module()
+        model.sharder = TokenShardedSequenceSharder(helper)
+        dispatcher.add(linear_quant_ignored=index == 0, model=model)
+    # Start with BF16 selected, so the startup check must visit the inactive FP8 variant.
+    pipeline.transformer = dispatcher.select(1)
+    pipeline._transformer_quant_dispatchers = {"transformer": dispatcher}
+    return pipeline
+
+
+@pytest.mark.parametrize("mode", ["auto", "copy_engine"])
+@pytest.mark.parametrize(
+    "protocol,projection", [("gather", "column"), ("reduce_scatter", "biased row")]
+)
+@pytest.mark.parametrize("quant_algo", [None, QuantAlgo.NVFP4])
+def test_pipeline_ce_startup_requires_eligible_projection(
+    monkeypatch, mode, protocol, projection, quant_algo
+):
+    helper = _fake_group_tp(monkeypatch, **{f"{protocol}_mode": mode})
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    gather, _, _ = _fake_ce_module(monkeypatch, probe_ok=True)
+    scatter, _, _ = _fake_rs_module(monkeypatch, probe_ok=True)
+    messages = []
+    monkeypatch.setattr(token_sharded_tp.logger, "info", messages.append)
+    consumer = Linear(
+        256,
+        128,
+        bias=True,
+        dtype=torch.bfloat16,
+        quant_config=QuantConfig(quant_algo=quant_algo),
+    )
+    if protocol == "gather":
+        helper.note_consumer(_as_tp(consumer, TensorParallelMode.COLUMN))
+    else:
+        helper.note_row_consumer(_as_tp(consumer, TensorParallelMode.ROW))
+    pipeline = _ce_startup_pipeline(helper)
+
+    reason = f"no eligible FP8 block-scale {projection} projection"
+    config_name = f"tp_{protocol}_mode"
+    if mode == "copy_engine":
+        with pytest.raises(RuntimeError, match=f"{config_name}='copy_engine'.*{reason}"):
+            pipeline.prepare_token_sharded_copy_engines()
+    else:
+        pipeline.prepare_token_sharded_copy_engines()
+        assert len(messages) == 1
+        assert all(part in messages[0] for part in (config_name, reason, "NCCL"))
+        assert not pipeline.transformer.sharder.needs_eager_warmup
+    assert not gather.registry and not scatter.registry
+
+
 @pytest.mark.parametrize("probe_ok", [True, False])
-def test_wan_explicit_reduce_scatter_probes_before_first_forward(
+def test_mixed_ce_schedule_probes_explicit_reduce_scatter_before_first_forward(
     monkeypatch: pytest.MonkeyPatch, probe_ok: bool
 ) -> None:
-    from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTransformer3DModel
-
     monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 8192)
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
-    mod, _, _ = _fake_rs_module(monkeypatch, probe_ok=probe_ok)
-    helper = _fake_group_tp(monkeypatch, reduce_scatter_mode="copy_engine")
+    rs, _, _ = _fake_rs_module(monkeypatch, probe_ok=probe_ok)
+    gather, _, _ = _fake_ce_module(monkeypatch, probe_ok=probe_ok)
+    modes = dict(gather_mode="copy_engine", reduce_scatter_mode="copy_engine")
+    bf16 = _fake_group_tp(monkeypatch, **modes)
+    helper = _fake_group_tp(monkeypatch, **modes)
     monkeypatch.setattr(helper, "_check_rank_agreement", lambda batch, seq: None)
-    model = WanTransformer3DModel.__new__(WanTransformer3DModel)
-    nn.Module.__init__(model)
-    model.condition_embedder = nn.Identity()
-    model.blocks = nn.ModuleList()
-    model.model_config = SimpleNamespace(torch_dtype=torch.bfloat16, extra_attrs={})
-    model.sharder = TokenShardedSequenceSharder(helper)
+    column = _as_tp(_fp8_block_linear(), TensorParallelMode.COLUMN)
     consumer = _fp8_row_linear()
+    helper.note_consumer(column)
     helper.note_row_consumer(consumer)
+    pipeline = _ce_startup_pipeline(bf16, helper)
 
     if not probe_ok:
         with pytest.raises(RuntimeError, match="tp_reduce_scatter_mode.*no symmetric memory"):
-            model.post_load_weights()
+            pipeline.prepare_token_sharded_copy_engines()
     else:
-        model.post_load_weights()
-    state = mod.registry[helper.group_name]
+        pipeline.prepare_token_sharded_copy_engines()
+    state = rs.registry[helper.group_name]
     assert state.calls == [("probe",)]
+    assert not gather.registry and bf16._rs_state is None
     if probe_ok:
         plan = helper.begin(1, 16)
+        activation = torch.zeros(16, 256, dtype=torch.bfloat16)
         assert plan.local_rows < 8192
         assert state.calls[-1] == ("prepare", 1, 16)
-        assert helper.uses_ce_reduce_scatter(consumer, torch.zeros(16, 256, dtype=torch.bfloat16))
+        assert helper.uses_ce_reduce_scatter(consumer, activation)
+        assert helper.uses_ce_gather(column, activation[: plan.local_rows])
     helper.close()
 
 

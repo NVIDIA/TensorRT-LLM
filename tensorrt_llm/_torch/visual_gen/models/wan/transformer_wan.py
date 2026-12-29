@@ -1230,7 +1230,7 @@ class WanTransformer3DModel(BaseDiffusionModel):
                         )
 
     def post_load_weights(self) -> None:
-        """Finalize loaded weights and check required communication backends."""
+        """Finalize loaded weights."""
         # Convert condition_embedder components to target dtype
         target_dtype = self.model_config.torch_dtype
         if hasattr(self.condition_embedder, "time_embedder"):
@@ -1272,6 +1272,3 @@ class WanTransformer3DModel(BaseDiffusionModel):
                     f"enable_fp8_block_fusions is set, but {len(planned) - sum(planned)} of "
                     f"{len(planned)} Wan blocks run unfused: {details or 'not planned'}."
                 )
-
-        if isinstance(self.sharder, TokenShardedSequenceSharder):
-            self.sharder.prepare_required_reduce_scatter()

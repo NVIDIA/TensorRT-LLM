@@ -22,7 +22,6 @@ from typing import Literal, NamedTuple, NoReturn, TypeVar, cast
 import torch
 import torch.distributed as dist
 
-from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 
 from .ce_transport import CeTransport, CeTransportUnrecoverableError
@@ -489,11 +488,18 @@ class CeState:
         """
         return self.transport is not None or self._probe_status != "complete"
 
-    def probe_once(self, *, min_channels: int, what: str) -> bool:
+    def probe_once(
+        self,
+        *,
+        min_channels: int,
+        what: str,
+        device_error: Callable[[torch.device], str | None] | None = None,
+    ) -> bool:
         """Probe availability once; shape-specific fallback does not change this verdict.
 
         The shared transport factory collectively checks pool support and peer atomics,
-        and prepares optional fused waits. Every rank must call eagerly in matching order.
+        and prepares optional fused waits. Protocols can supply an additional device check.
+        Every rank must call eagerly in matching order.
         """
         self.require_open()
         if self._probe_status != "pending":
@@ -511,18 +517,18 @@ class CeState:
             self._warned = True  # The shared factory already logged its detailed verdict.
         else:
             try:
-                major, minor = torch.cuda.get_device_capability(self._device)
-                supported = [False] * self.world_size
-                dist.all_gather_object(supported, is_sm_100f(major * 10 + minor), group=self.group)
-                if all(supported):
-                    self.pool = self.ce.pool
-                    self.pool.timeout_ms = self.timeout_ms
-                    self._make_transport()
-                else:
-                    self.reason = "FP8 block-scale copy engines require SM100-family GPUs"
+                if device_error is not None:
+                    errors: list[str | None] = [None] * self.world_size
+                    dist.all_gather_object(errors, device_error(self._device), group=self.group)
+                    self.reason = next((error for error in errors if error), "")
+                if self.reason:
                     self.ce.close()
                     self.ce = None
                     self._warn(f"{what} unavailable for group {self.group_name!r}: {self.reason}.")
+                else:
+                    self.pool = self.ce.pool
+                    self.pool.timeout_ms = self.timeout_ms
+                    self._make_transport()
             except Exception as exc:
                 self._probe_status = "failed"
                 self.reason = f"{what} setup failed: {type(exc).__name__}: {exc}"

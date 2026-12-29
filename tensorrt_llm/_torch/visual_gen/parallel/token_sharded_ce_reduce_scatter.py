@@ -45,7 +45,7 @@ from .token_sharded_ce_gather import (
     validate_fp8_block_consumer,
 )
 from .token_sharded_ce_workspace import CeState, CeUnavailableError, CeWorkspace, _is_capturing
-from .token_sharded_tp import FP8_BLOCK_SIZE, fp8_scale_cols
+from .token_sharded_tp import FP8_BLOCK_SIZE, fp8_ce_device_error, fp8_scale_cols
 
 if TYPE_CHECKING:
     from triton import JITFunction
@@ -655,7 +655,7 @@ class CeReduceScatterState(CeState):
     def probe(self) -> bool:
         """Check backend availability without reserving a payload for a shape."""
         what = f"Token-sharded TP ({self.group_name}): copy-engine reduce-scatter"
-        return self.probe_once(min_channels=SLOTS + 1, what=what)
+        return self.probe_once(min_channels=SLOTS + 1, what=what, device_error=fp8_ce_device_error)
 
     def prepare(self, plan: "TokenShardPlan") -> None:
         """Probe once, start the forward's slot sequence and size the pool for ``plan``.

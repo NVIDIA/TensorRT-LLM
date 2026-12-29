@@ -41,7 +41,7 @@ from ...modules.linear import FP8BlockScalesLinearMethod, Linear
 from .ce_transport import CeTransport
 from .symm_mem_pool import DEFAULT_ALIGN, DEFAULT_TIMEOUT_MS
 from .token_sharded_ce_workspace import CeState, CeUnavailableError, CeWorkspace, _is_capturing
-from .token_sharded_tp import FP8_BLOCK_SIZE, drop_padding, fp8_scale_cols
+from .token_sharded_tp import FP8_BLOCK_SIZE, drop_padding, fp8_ce_device_error, fp8_scale_cols
 
 if TYPE_CHECKING:
     from .token_sharded_tp import TokenShardPlan
@@ -533,7 +533,9 @@ class CeGatherState(CeState):
         A shape exceeding a captured allocation selects NCCL without growing that allocation.
         """
         what = f"Token-sharded TP ({self.group_name}): copy-engine all-gather"
-        self.effective = self.probe_once(min_channels=SLOTS + 1, what=what)
+        self.effective = self.probe_once(
+            min_channels=SLOTS + 1, what=what, device_error=fp8_ce_device_error
+        )
         if not self.effective:
             return
         self.reason = ""

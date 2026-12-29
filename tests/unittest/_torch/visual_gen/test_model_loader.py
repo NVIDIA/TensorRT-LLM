@@ -275,6 +275,9 @@ def test_pipeline_loader_orders_runtime_lora_before_component_setup(monkeypatch,
         def post_load_weights(self):
             events.append("post_load_weights")
 
+        def prepare_token_sharded_copy_engines(self):
+            events.append("prepare_token_sharded_copy_engines")
+
         def _setup_runtime_lora(self):
             if not self._lora_ready:
                 events.append("runtime_lora")
@@ -319,9 +322,13 @@ def test_pipeline_loader_orders_runtime_lora_before_component_setup(monkeypatch,
 
     PipelineLoader(args, device="cpu").load(skip_warmup=True)
 
+    assert events.count("prepare_token_sharded_copy_engines") == 1
+    ce_preparation = events.index("prepare_token_sharded_copy_engines")
     assert events.count("prepare_gemm_allreduce") == 1
     preparation = events.index("prepare_gemm_allreduce")
-    assert events.index("post_load_weights") < preparation < events.index("offload")
+    assert (
+        events.index("post_load_weights") < ce_preparation < preparation < events.index("offload")
+    )
     assert events.index("runtime_lora") < preparation
     if "compile" in events:
         assert preparation < events.index("compile")

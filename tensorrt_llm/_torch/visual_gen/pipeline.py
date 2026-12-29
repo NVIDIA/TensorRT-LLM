@@ -1346,6 +1346,22 @@ class BasePipeline(nn.Module):
         if context is not None:
             context.prepare()
 
+    def prepare_token_sharded_copy_engines(self) -> None:
+        """Check copy-engine eligibility after loading all transformer quantization variants."""
+        if not self.pipeline_config.parallel.token_sharded_tp:
+            return
+        from .parallel.token_sharded_tp import TokenShardedSequenceSharder
+
+        TokenShardedSequenceSharder.prepare_copy_engines(
+            [
+                sharder
+                for _, model in self.transformer_quant_models()
+                if isinstance(
+                    sharder := getattr(model, "sharder", None), TokenShardedSequenceSharder
+                )
+            ]
+        )
+
     def prepare_fused_gemm_allreduce(self, device: torch.device) -> None:
         """Prepare native Linear bindings in the same model order on all ranks."""
         visited: set[int] = set()

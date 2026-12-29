@@ -369,15 +369,28 @@ def fp8_block_scale_prequant_ok(linear: nn.Module | None) -> bool:
     or not adapters are loaded, and only an active ``lora_params`` at call time needs the dense
     input, which the adapters handle with ``gather_input(..., prequantize=False)``.
     """
-    if not isinstance(linear, Linear) or not getattr(linear, "_weights_created", False):
-        return False
+    return _fp8_block_scale_projection_ok(linear) and is_sm_100f()
+
+
+def _fp8_block_scale_projection_ok(linear: nn.Module | None) -> bool:
+    """Check loaded projection metadata independently of the local GPU."""
     return (
-        type(linear.quant_method) is FP8BlockScalesLinearMethod
-        and is_sm_100f()
+        isinstance(linear, Linear)
+        and getattr(linear, "_weights_created", False)
+        and type(linear.quant_method) is FP8BlockScalesLinearMethod
         and not linear.use_cute_dsl_blockscaling_mm
         and not linear.disable_deep_gemm
+        and linear.in_features > 0
         and linear.in_features % FP8_BLOCK_SIZE == 0
     )
+
+
+def fp8_ce_device_error(device: torch.device) -> str | None:
+    """Return the device requirement of the fused FP8 copy-engine collectives."""
+    major, minor = torch.cuda.get_device_capability(device)
+    if not is_sm_100f(major * 10 + minor):
+        return "FP8 block-scale copy engines require SM100-family GPUs"
+    return None
 
 
 def fp8_scale_cols(k: int) -> int:
@@ -486,9 +499,13 @@ def _ce_consumer_k(consumer: nn.Module) -> int | None:
     return k if k > 0 and k % FP8_BLOCK_SIZE == 0 else None
 
 
+def _fp8_block_scale_row_projection_ok(consumer: nn.Module | None) -> bool:
+    return getattr(consumer, "bias", None) is not None and _fp8_block_scale_projection_ok(consumer)
+
+
 def _ce_reduce_scatter_consumer_ok(consumer: nn.Module | None) -> bool:
     """Check whether a row projection can use the fused FP8 reduce-scatter."""
-    return getattr(consumer, "bias", None) is not None and fp8_block_scale_prequant_ok(consumer)
+    return _fp8_block_scale_row_projection_ok(consumer) and is_sm_100f()
 
 
 def _note_row_consumer(state: "CeReduceScatterState", consumer: nn.Module) -> None:
@@ -1362,11 +1379,6 @@ class TokenShardedTP:
             self._rs_state = state
         return self._rs_state
 
-    def prepare_required_reduce_scatter(self) -> None:
-        """Check an explicitly requested backend before the first forward."""
-        if self.reduce_scatter_mode == "copy_engine":
-            self._require_rs_backend(self._ensure_rs_state())
-
     def _require_rs_backend(self, state: "CeReduceScatterState") -> None:
         if not state.probe():
             raise RuntimeError(
@@ -1470,9 +1482,53 @@ class TokenShardedSequenceSharder(SequenceSharder):
         """Release the TP helper's copy-engine states (:meth:`TokenShardedTP.close`)."""
         self._tp.close()
 
-    def prepare_required_reduce_scatter(self) -> None:
-        """Check the explicitly requested backend after weights load."""
-        self._tp.prepare_required_reduce_scatter()
+    @staticmethod
+    def prepare_copy_engines(sharders: list["TokenShardedSequenceSharder"]) -> None:
+        """Resolve CE modes across the pipeline's loaded transformer variants."""
+        if not sharders:
+            return
+        helpers = [sharder._tp for sharder in sharders]
+        # The pipeline builds all variants with the same TP group and configured modes.
+        first = helpers[0]
+        fallbacks = []
+        for mode_attr, consumers_attr, eligible, projection in (
+            ("gather_mode", "_ce_consumers", _fp8_block_scale_projection_ok, "column"),
+            (
+                "reduce_scatter_mode",
+                "_rs_consumers",
+                _fp8_block_scale_row_projection_ok,
+                "biased row",
+            ),
+        ):
+            mode = getattr(first, mode_attr)
+            if mode == "nccl":
+                continue
+            if any(
+                eligible(consumer) for tp in helpers for consumer in getattr(tp, consumers_attr)
+            ):
+                continue
+
+            reason = (
+                f"no eligible FP8 block-scale {projection} projection "
+                "in any transformer quantization variant"
+            )
+            if mode == "copy_engine":
+                raise RuntimeError(
+                    f"tp_{mode_attr}='copy_engine' cannot run: {reason}. "
+                    f"Use tp_{mode_attr}='auto' to allow NCCL fallback."
+                )
+            fallbacks.append(f"tp_{mode_attr}='auto' has {reason}")
+            for tp in helpers:
+                setattr(tp, mode_attr, "nccl")
+        if fallbacks and dist.get_rank() == 0:
+            logger.info(f"Token-sharded TP will use NCCL: {', '.join(fallbacks)}.")
+        if first.reduce_scatter_mode == "copy_engine":
+            tp = next(
+                tp
+                for tp in helpers
+                if any(_fp8_block_scale_row_projection_ok(c) for c in tp._rs_consumers)
+            )
+            tp._require_rs_backend(tp._ensure_rs_state())
 
     def graph_capture(self, *_args: object, **_kwargs: object) -> AbstractContextManager[None]:
         """Guard capture when the input shard plan is unknown."""
