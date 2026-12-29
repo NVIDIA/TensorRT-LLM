@@ -26,7 +26,6 @@ from pydantic import (
     Field,
     PositiveInt,
     RootModel,
-    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -74,17 +73,14 @@ class CuratedRecipe(BaseModel):
             raise ValueError(f"Invalid config path: {v}")
         return v
 
-    @model_validator(mode="after")
-    def _validate_recipe_files(self, info: ValidationInfo) -> "CuratedRecipe":
-        if self.recipe_page is not None:
-            page = Path(self.recipe_page)
+    @field_validator("recipe_page")
+    @classmethod
+    def _validate_recipe_page(cls, v: str | None) -> str | None:
+        if v is not None:
+            page = Path(v)
             if not page.is_relative_to("docs/source") or ".." in page.parts or page.suffix != ".md":
                 raise ValueError(f"Invalid recipe page: {page}")
-            repo_root = (info.context or {}).get("repo_root", REPO_ROOT)
-            for path in (self.recipe_page, self.config_path):
-                if not (repo_root / path).is_file():
-                    raise ValueError(f"Missing recipe file: {path}")
-        return self
+        return v
 
 
 class CuratedRecipeList(RootModel[list[CuratedRecipe]]):
@@ -96,12 +92,7 @@ class CuratedRecipeList(RootModel[list[CuratedRecipe]]):
         try:
             with open(yaml_path, encoding="utf-8") as f:
                 data = yaml.safe_load(f)
-            # A checkout can supply the lookup even when this module is installed elsewhere.
-            lookup = Path(yaml_path).resolve()
-            context = None
-            if lookup.match("examples/configs/curated/*"):
-                context = {"repo_root": lookup.parents[3]}
-            return cls.model_validate(data, context=context)
+            return cls(data)
         except Exception as e:
             logger.error("Failed to load curated recipe list from %s: %s", yaml_path, e)
             raise

@@ -136,6 +136,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/mistral_large4 --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm --ignore=unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_topk_op_matrix.py
   - unittest/_torch/models/test_minimax_m3.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_cache_contract.py
+  - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_routed_experts.py
   - unittest/_torch/modeling_v2/models/beam/full_model_nvfp4__sm_103__tp4/test_serving_cli.py
   - unittest/_torch/modeling_v2/models/beam/test_routing.py
   # MiniMax-M3.1-Flash sm_107 tp8 target: its device-free (cpu_only) tests; the stage's -m cpu_only collects
@@ -496,6 +497,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/ergo/test_modeling_v2_ergo_config.py
   - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/test_modeling_v2_ergo_weight_table.py
   - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/test_modeling_v2_ergo_steps.py
+  - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__dep16/test_modeling_v2_ergo_admission.py
   - unittest/_torch/modeling_v2/models/ergo/ops/comm/test_modeling_v2_ergo_mnnvl_sum.py
   # The Kimi K3 SM107 targets' cpu_only cases: CuTe DSL hint tables, the FP4 MLA
   # decode plan geometry, each target's constants and model defaults, the routing

@@ -82,6 +82,7 @@ class SessionArgsBase:
     prompt_len: int
 
 
+# TODO: Audit remaining request ID lookups and use the appropriate local or wire ID helper.
 def get_unique_rid(request: LlmRequest) -> Optional[int]:
     """This rank's own handle on a request, which has to equal ``py_request_id``.
 
@@ -89,14 +90,26 @@ def get_unique_rid(request: LlmRequest) -> Optional[int]:
     answers a different question: this one keys local tables, so it has to agree with
     ``py_request_id``; a session's has to be the name the peer can resolve. A request carrying a
     context id but no disaggregated one therefore has two ids, both correct.
-
-    TODO: Six expressions in this tree derive a request id, and only two of them are these.
     """
     if request.py_disaggregated_params:
         rid = request.py_disaggregated_params.disagg_request_id
         if rid is not None:
             return rid
     return request.request_id
+
+
+def get_wire_request_id(params: DisaggregatedParams | None, request_id: int) -> int:
+    """Prefer the explicit disaggregated ID, then the context ID, then the local ID.
+
+    Without a disaggregated ID, the generation worker's RxSession needs the
+    context ID to find the TxSession registered by the context worker.
+    """
+    if params is not None:
+        if params.disagg_request_id is not None:
+            return params.disagg_request_id
+        if params.ctx_request_id is not None:
+            return params.ctx_request_id
+    return request_id
 
 
 class SenderBase(ABC):

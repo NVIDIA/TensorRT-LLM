@@ -493,8 +493,9 @@ void ep2P2pRelease(
 
 void ep2P2pExchangeV256(int64_t remoteSrcPtr, int64_t remoteBytes, int64_t localSrcPtr, int64_t localDstPtr,
     int64_t localBytes, int64_t recvDstPtr, int64_t recvBytes, int64_t localBasePtr, int64_t peerBasePtr,
-    int64_t slotBytes, at::Tensor& state, int64_t pushCtas, int64_t spinNs, bool usePdl)
+    int64_t slotBytes, at::Tensor& state, int64_t pushCtas, int64_t spinNs, bool usePdl, int64_t timeoutNs)
 {
+    TORCH_CHECK(timeoutNs >= 0, "ep2_p2p_exchange_v256: timeout_ns must be non-negative");
     TORCH_CHECK(state.is_cuda() && state.scalar_type() == at::kInt && state.is_contiguous() && state.numel() >= 2,
         "ep2_p2p_exchange_v256: state must be contiguous CUDA int32 [>=2]");
     TORCH_CHECK(localBasePtr != 0 && peerBasePtr != 0 && slotBytes > 0 && (slotBytes & 255) == 0,
@@ -519,6 +520,7 @@ void ep2P2pExchangeV256(int64_t remoteSrcPtr, int64_t remoteBytes, int64_t local
     params.pushCtas = static_cast<int32_t>(pushCtas);
     params.spinNs = static_cast<int32_t>(spinNs);
     params.usePdl = usePdl;
+    params.timeoutNs = static_cast<uint64_t>(timeoutNs);
 
     ek::runEp2P2pExchangeV256(params, at::cuda::getCurrentCUDAStream(state.get_device()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -583,7 +585,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "ep2_p2p_exchange_v256("
         "int remote_src_ptr, int remote_bytes, int local_src_ptr, int local_dst_ptr, int local_bytes, "
         "int recv_dst_ptr, int recv_bytes, int local_base_ptr, int peer_base_ptr, int slot_bytes, "
-        "Tensor(a!) state, int push_ctas=128, int spin_ns=16, bool use_pdl=True) -> ()");
+        "Tensor(a!) state, int push_ctas=128, int spin_ns=16, bool use_pdl=True, int timeout_ns=0) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
