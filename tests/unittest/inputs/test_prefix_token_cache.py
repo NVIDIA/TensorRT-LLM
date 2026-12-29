@@ -545,6 +545,28 @@ def test_processor_bypasses_cache_when_disabled(monkeypatch: pytest.MonkeyPatch)
     assert ids == _MergeTokenizer().encode(prompt)
 
 
+def test_musespark_reuses_text_prefix_with_special_tokens_requested(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.configs.musespark_open import MuseSparkOpenConfig
+    from tensorrt_llm._torch.models.modeling_musespark_open_omni import MuseSparkInputProcessor
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", str(_MIN_CHARS))
+    tokenizer = _MergeTokenizer()
+    processor = MuseSparkInputProcessor(
+        "unused", MuseSparkOpenConfig(), tokenizer, enable_tokenization_cache=True
+    )
+    assert processor.supports_tokenization_cache
+    cache = processor._prefix_token_cache
+    assert cache is not None
+    params = SamplingParams(add_special_tokens=True)
+    for prompt in _turns(2):
+        ids, extra = processor.call_with_text_prompt({"prompt": prompt}, params)
+        assert ids == tokenizer.encode(prompt, add_special_tokens=False)
+        assert extra is None
+    assert cache.hits == 1
+
+
 # --- Qwen2-VL family (Qwen3-VL, Qwen3.5) text-only path ----------------------
 
 

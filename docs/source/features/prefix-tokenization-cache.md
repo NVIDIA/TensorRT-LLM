@@ -78,8 +78,10 @@ fails loudly rather than silently disabling a feature you turned on.
 - The cache is used only when the tokenizer would be called exactly as the
   cache calls it: `add_special_tokens=False` and no prompt truncation. Chat
   completions apply the chat template and tokenize with
-  `add_special_tokens=False`, so they benefit. `/v1/completions` defaults to
-  `add_special_tokens=True` and is not accelerated.
+  `add_special_tokens=False`, so they benefit. The default input processor
+  skips the cache for `/v1/completions` requests with `add_special_tokens=True`.
+  Muse Spark Open always encodes text without adding special tokens, so it can
+  reuse prefixes for text-only requests with either setting.
 - A prompt that reuses a cached entry replaces that entry, so a conversation
   costs one entry regardless of how many turns it has. A prompt that diverges
   from a cached entry before its seam is added next to it instead: the
