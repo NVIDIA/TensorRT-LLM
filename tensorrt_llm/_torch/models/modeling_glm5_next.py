@@ -49,7 +49,7 @@ from ..attention.backends.sparse.glm_kpool import (
     glm_kpool_cache_row_dim,
 )
 from ..attention.backends.utils import create_attention
-from ..configs.glm5_next import get_glm5_next_state_dtype
+from ..configs.glm5_next import get_glm5_next_state_dtype, glm5_next_runtime_layer_types
 from ..distributed import AllReduceStrategy
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
@@ -130,7 +130,7 @@ def resolve_glm5_next_schedule(config: PretrainedConfig) -> Glm5NextSchedule:
     text = unwrap_glm5_next_text_config(config)
     num_layers = int(text.num_hidden_layers)
 
-    attention = tuple(text.layer_types)
+    attention = glm5_next_runtime_layer_types(text.layer_types)
     mlp = tuple(text.mlp_layer_types)
 
     for name, values, allowed in (

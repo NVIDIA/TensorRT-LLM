@@ -102,21 +102,10 @@ class ReasoningParserKwargs(BaseModel):
 
 
 class RenderedRequest(BaseModel):
-    """What a render route returns: the prompt token ids plus what a consumer needs to use them.
+    """Use the rendered token IDs for placement and send ``request`` unchanged to the worker.
 
-    ``token_ids`` are the tokens the worker's own chat route would render for the original
-    request, valid when the renderer's ``render_fingerprint`` equals the worker's (both on
-    ``GET /server_info``; compare them once when a worker is admitted, not per response). A
-    routing consumer (the Dynamo EPP) reads ``token_ids`` and forwards the original request
-    unchanged.
-
-    To have a worker execute the ids without rendering, use its existing token-in routes
-    rather than a dedicated endpoint: ``POST /v1/completions`` with ``token_ids`` as the
-    prompt, or ``POST /v1/chat/completions`` with the original body plus ``prompt_token_ids``
-    (the mechanism the router's write-back already uses), and only for a worker whose
-    ``render_fingerprint`` matches. A request with a named ``tool_choice`` is the exception: the
-    worker appends a forced tool-call prefix to the prompt it renders and rejects it together
-    with ``prompt_token_ids``, so send ``request`` as it is and let the worker render it.
+    Send one request for each completion prompt. Equal digests alone do not verify
+    the encoding or preserve text echo and named tool selection.
     """
 
     model_config = ConfigDict(extra="forbid")

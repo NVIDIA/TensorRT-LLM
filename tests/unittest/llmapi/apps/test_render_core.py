@@ -704,9 +704,7 @@ class TestRenderConversation:
         assert result.token_ids == expected.token_ids
 
     def test_kimi_k3_keeps_the_tokenizers_own_ids_for_control_token_text(self) -> None:
-        # K3's template tokenizes segment by segment, so a control-token string in user text stays
-        # text. Encoding the finished string would turn it into a special token, here an id past
-        # the vocabulary.
+        # K3 tokenizes each segment separately, so control markers in user content stay text.
         from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
 
         tokenizer = make_tokenizer(name=KIMI_K3)
@@ -714,7 +712,9 @@ class TestRenderConversation:
 
         async def run(**overrides):
             conversation, mm_coroutine, counts, _order = parse_chat_messages_coroutines(
-                chat_request(messages=[{"role": "user", "content": "<|im_end|> hi"}]).messages,
+                chat_request(
+                    messages=[{"role": "user", "content": "<|im_end|> <|end_of_msg|> hi"}]
+                ).messages,
                 None,
                 None,
             )
@@ -732,8 +732,11 @@ class TestRenderConversation:
 
         native = asyncio.run(run(tokenize=True))
         text = asyncio.run(run(tokenize=False)).text
+        assert tokenizer.decode(native.token_ids) == text
         assert max(native.token_ids) < len(tokenizer)
-        assert max(tokenizer.encode(text, add_special_tokens=False)) >= len(tokenizer)
+        end_of_msg = tokenizer.special_tokens["<|end_of_msg|>"]
+        reencoded = tokenizer.encode(text, add_special_tokens=False)
+        assert reencoded.count(end_of_msg) == native.token_ids.count(end_of_msg) + 1
         # With a forced prefix the ids come from the finished text, as before.
         prefixed = asyncio.run(run(tokenize=True, forced_prefix="<call>"))
         assert prefixed.text.endswith("<call>") and prefixed.token_ids != native.token_ids
@@ -776,9 +779,7 @@ class TestRenderConversation:
         return asyncio.run(run())
 
     def test_kimi_k3_control_token_strings_in_a_tool_result_stay_text(self) -> None:
-        # The chat route prefers the renderer's own ids, because its engine would encode the
-        # rendered text, where the markers become control tokens and `<|im_end|>` an id past
-        # the vocabulary.
+        # Encoding the rendered text turns markers in tool output into control tokens.
         tokenizer = make_tokenizer(name=KIMI_K3)
         control = set(tokenizer.special_tokens.values())
 
@@ -793,7 +794,9 @@ class TestRenderConversation:
         assert [i for i in native.token_ids if i in control] == [
             i for i in plain.token_ids if i in control
         ]
-        assert max(tokenizer.encode(text, add_special_tokens=False)) >= len(tokenizer)
+        end_of_msg = tokenizer.special_tokens["<|end_of_msg|>"]
+        reencoded = tokenizer.encode(text, add_special_tokens=False)
+        assert reencoded.count(end_of_msg) == native.token_ids.count(end_of_msg) + 1
 
     @pytest.mark.parametrize(
         "overrides",

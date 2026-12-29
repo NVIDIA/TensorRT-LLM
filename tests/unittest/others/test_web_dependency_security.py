@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import sys
 from pathlib import Path
 
@@ -148,3 +149,32 @@ def test_mcp_server_web_security_floors() -> None:
                 and Version("0.50.0") not in req.specifier
                 for req in matched_starlette
             ), f"Starlette floor too low for Python {py_ver} in {manifest}"
+
+
+def _minimum_or_pinned_version(requirement: Requirement) -> Version:
+    bounds = [
+        Version(specifier.version)
+        for specifier in requirement.specifier
+        if specifier.operator in {"==", ">=", ">"}
+    ]
+    assert bounds, f"Missing minimum or pinned version for {requirement.name}"
+    return max(bounds)
+
+
+def test_transformers_version_floor() -> None:
+    minimum = Version("5.25.0")
+    for manifest in ("requirements.txt", "triton_backend/requirements.txt"):
+        transformers_req = _requirement("transformers", manifest)
+        assert transformers_req.marker is None
+        assert _minimum_or_pinned_version(transformers_req) >= minimum
+
+        lockfile = REPO_ROOT / "security_scanning" / Path(manifest).parent / "poetry.lock"
+        packages = tomllib.loads(lockfile.read_text())["package"]
+        versions = [Version(pkg["version"]) for pkg in packages if pkg["name"] == "transformers"]
+        assert versions and min(versions) >= minimum, f"Check the Transformers pin in {lockfile}"
+
+
+def test_abseil_cpp_fetch_content_floor() -> None:
+    manifest = json.loads((REPO_ROOT / "3rdparty/fetch_content.json").read_text())
+    abseil = next(dep for dep in manifest["dependencies"] if dep.get("name") == "abseil-cpp")
+    assert Version(abseil["git_tag"]) >= Version("20260526.0")

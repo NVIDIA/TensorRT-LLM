@@ -23,6 +23,7 @@ import xgrammar
 from pydantic import (BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt,
                       PrivateAttr, field_validator, model_serializer,
                       model_validator)
+from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypeAlias
 
 from tensorrt_llm.kv_hints import KvHintsEnvelope
@@ -172,6 +173,8 @@ class ResponseFormat(OpenAIBaseModel):
 
 
 class DisaggregatedParams(OpenAIBaseModel):
+    # Only the two frontend placements share this estimate. Workers render the messages.
+    _chat_estimate: Any = PrivateAttr(default=None)
     request_type: str
     first_gen_tokens: Optional[List[int]] = None
     first_gen_log_probs: Optional[List] = None
@@ -206,6 +209,26 @@ class DisaggregatedParams(OpenAIBaseModel):
     resolved_thinking: Optional[bool] = None
     # Orchestrator -> generation worker: seconds since arrival at the orchestrator.
     orig_elapsed_s: Optional[float] = None
+    # Bind message-only generation-first requests to the selected worker's rendering and transfer configuration.
+    registration_id: SkipJsonSchema[Optional[str]] = Field(default=None,
+                                                           repr=False)
+    # The generation worker echoes this text and uses the context worker's IDs for inference.
+    echo_prompt: SkipJsonSchema[Optional[str]] = Field(default=None, repr=False)
+    # Context workers re-encode the original text if the router's tokenizer digest differs.
+    prompt_fallback: SkipJsonSchema[Optional[tuple[str,
+                                                   str]]] = Field(default=None,
+                                                                  repr=False)
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_routing_fields(self, handler: Any):
+        data = handler(self)
+        if self.registration_id is None:
+            data.pop("registration_id", None)
+        if self.echo_prompt is None:
+            data.pop("echo_prompt", None)
+        if self.prompt_fallback is None:
+            data.pop("prompt_fallback", None)
+        return data
 
     @field_validator("request_type")
     @classmethod

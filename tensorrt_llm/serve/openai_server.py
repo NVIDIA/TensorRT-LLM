@@ -8,6 +8,7 @@ import base64
 import copy
 import dataclasses
 import functools
+import hashlib
 import json
 import os
 import re
@@ -38,6 +39,7 @@ from starlette.routing import Mount
 from transformers import AutoProcessor
 
 from tensorrt_llm._startup import _StartupTimer
+from tensorrt_llm._tokenizer_metadata import tokenizer_metadata_source
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.checkpoint_format import CheckpointFormat
@@ -172,6 +174,7 @@ from tensorrt_llm.serve.render import (RenderResources, mount_render_endpoints,
                                        resource_continuation,
                                        resource_tokenizer,
                                        splice_chat_prompt_embeds)
+from tensorrt_llm.serve.render.fingerprint import verified_text_digest
 from tensorrt_llm.serve.reranker import (Qwen3RerankInputBuilder,
                                          rerank_probability)
 from tensorrt_llm.serve.responses_utils import (ClosingStreamingResponse,
@@ -232,6 +235,30 @@ def _prompt_token_count(promise: Any) -> int:
         if isinstance(num, int):
             return num
     return len(promise.prompt_token_ids)
+
+
+def _registration_id(fingerprint: dict | None, transfer: dict | None) -> str | None:
+    """Identify the renderer and transfer endpoint shared by a worker's HTTP frontends."""
+    if not fingerprint or not fingerprint.get("digest"):
+        return None
+    identity = json.dumps((fingerprint["digest"], transfer), sort_keys=True)
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _restore_context_prompt(request: CompletionRequest,
+                            fingerprint: Optional[dict]) -> None:
+    """Use the original text when this worker cannot verify the router's tokenization."""
+    params = request.disaggregated_params
+    if (params is None or params.request_type != "context_only"
+            or params.prompt_fallback is None):
+        return
+    text, digest = params.prompt_fallback
+    if (isinstance(request.prompt, list) and request.prompt
+            and isinstance(request.prompt[0], int)
+            and (request.echo or not request.add_special_tokens
+                 or request.truncate_prompt_tokens is not None
+                 or digest != verified_text_digest(fingerprint))):
+        request.prompt = text
 
 
 def _relays_prompt_token_ids_b64(
@@ -1472,12 +1499,15 @@ class OpenAIServer:
                 and spec_config.spec_dec_mode.use_one_engine())
 
     def _logit_bias_vocab_size(self) -> int:
-        for config in (self.model_config,
-                       getattr(self.model_config, "text_config", None)):
-            vocab_size = getattr(config, "vocab_size", None)
-            if vocab_size is not None:
-                return int(vocab_size)
-        return int(self.tokenizer.tokenizer.vocab_size)
+        from tensorrt_llm._torch.pyexecutor.config_utils import \
+            resolve_vocab_size
+
+        for config in (getattr(self.generator, "_hf_model_config",
+                               None), self.model_config):
+            vocab_size = resolve_vocab_size(config)
+            if isinstance(vocab_size, int) and vocab_size > 0:
+                return vocab_size
+        return int(tokenizer_metadata_source(self.tokenizer).vocab_size)
 
     def _validate_internal_disagg_request(
             self, request, raw_request: Optional[Request]) -> None:
@@ -1503,6 +1533,15 @@ class OpenAIServer:
             headers,
             require_key=require_key,
         )
+        if (isinstance(request, ChatCompletionRequest)
+                and disaggregated_params is not None
+                and disaggregated_params.registration_id is not None):
+            current = _registration_id(
+                getattr(self, "_render_fingerprint", None),
+                self.generator.disaggregated_params)
+            if current != disaggregated_params.registration_id:
+                raise ValueError(
+                    "The selected worker registration changed before dispatch.")
 
     def _get_scheduling_params(
             self, request: Union[ChatCompletionRequest, CompletionRequest],
@@ -2735,6 +2774,12 @@ class OpenAIServer:
             # Extension preprocessing, the required-tool check and tool dumping
             # are the first stage of the shared prompt-preparation pipeline.
             render_resources = RenderResources.from_server(self)
+            # Another HTTP frontend of the same engine can serve the registration lookup.
+            if (request.disaggregated_params is not None
+                    and request.disaggregated_params.registration_id is not None
+                    and getattr(self, "_render_fingerprint", None) is None):
+                self._render_fingerprint = await asyncio.to_thread(
+                    render_resources.fingerprint)
             extension = render_resources.extension
             tool_dicts = prepare_chat_request(request,
                                               render_resources).tool_dicts
@@ -2761,11 +2806,6 @@ class OpenAIServer:
                                  and not any(tool.function.strict
                                              for tool in all_tools))
             conversation: List[ConversationMessage] = []
-            # Pass the model vocabulary size so ``logit_bias`` can be
-            # expanded into an embedding bias tensor in the sampler.
-            vocab_size = getattr(self.tokenizer.tokenizer,
-                                 "vocab_size", None) or getattr(
-                                     self.tokenizer, "vocab_size", None)
             reasoning_parser = render_resources.reasoning_parser
             validate_tools_for(reasoning_parser, request.tools)
             structured_output_format = resolve_structured_output_format(
@@ -3051,6 +3091,7 @@ class OpenAIServer:
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    tokenizer=self.tokenizer,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
                     resolve_media=resolve_media,
@@ -3066,6 +3107,7 @@ class OpenAIServer:
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    tokenizer=self.tokenizer,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
                     resolve_media=resolve_media,
@@ -3120,7 +3162,8 @@ class OpenAIServer:
                         injected_chat_template_kwargs=request.
                         injected_chat_template_kwargs,
                         forced_prefix=forced_tool_begin_prefix,
-                        prefer_native_ids=prefer_native_ids_for_chat(
+                        prefer_native_ids=not prompt_embeds_parts
+                        and prefer_native_ids_for_chat(
                             conversation,
                             render_resources.input_processor,
                             disaggregated_params=disaggregated_params,
@@ -3436,6 +3479,7 @@ class OpenAIServer:
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    tokenizer=self.tokenizer,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
                 )
@@ -3448,6 +3492,7 @@ class OpenAIServer:
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    tokenizer=self.tokenizer,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
                 )
@@ -3620,6 +3665,8 @@ class OpenAIServer:
         http_response: Response | None = None
         input_started = _start_input_processing()
         try:
+            _restore_context_prompt(request,
+                                    getattr(self, "_render_fingerprint", None))
             if isinstance(request.prompt, list) and not request.prompt:
                 return self.create_error_response("'prompt' must not be empty.")
             if request.prompt is None or (request.prompt == "" and
@@ -3683,7 +3730,14 @@ class OpenAIServer:
                 postproc_args.stream_response_id = stream_response_id
                 postproc_args.stream_created = stream_created
                 if request.echo:
-                    postproc_args.prompt = prompt
+                    params = request.disaggregated_params
+                    if (params is not None
+                            and params.request_type == "generation_only"
+                            and params.echo_prompt is not None
+                            and not isinstance(prompt, str)):
+                        postproc_args.prompt = params.echo_prompt
+                    else:
+                        postproc_args.prompt = prompt
                 postproc_params = PostprocParams(
                     post_processor=completion_stream_post_processor
                     if request.stream else completion_response_post_processor,
@@ -4601,10 +4655,10 @@ class OpenAIServer:
             return None
         return capacity.get("tokensPerBlock") or None
 
-    async def get_server_info(self) -> JSONResponse:
-        # Note: calling self.generator.disaggregated_params and startup_metrics below
-        # may trigger an RPC sync call, blocking the server event loop. Since this server_info
-        # is usually called only once before accepting requests, it's not a big concern.
+    async def get_server_info(self,
+                              raw_request: Request = None) -> JSONResponse:
+        routing_only = (raw_request is not None and
+                        raw_request.headers.get("X-TRTLLM-Routing-Only") == "1")
         try:
             disaggregated_params = getattr(self.generator,
                                            "disaggregated_params", {})
@@ -4627,17 +4681,18 @@ class OpenAIServer:
                                f"{traceback.format_exc()}")
         if render_fingerprint is not None:
             content["render_fingerprint"] = render_fingerprint
+            content["supports_prompt_fallback"] = True
+            content["registration_id"] = _registration_id(
+                render_fingerprint, disaggregated_params)
         args = getattr(self.generator, "args", None)
-        if args is not None:
+        # A pooled generation router distinguishes a null timeout from an absent one.
+        transceiver = getattr(args, "cache_transceiver_config", None)
+        if transceiver is not None:
+            content[
+                "kv_transfer_timeout_ms"] = transceiver.kv_transfer_timeout_ms
+        if not routing_only and args is not None:
             if args.max_batch_size is not None:
                 content["max_batch_size"] = args.max_batch_size
-            # A pooled generation router bounds the seat wait by it; null (no
-            # timeout) is reported too, so the router can tell it from unset.
-            cache_transceiver_config = getattr(args, "cache_transceiver_config",
-                                               None)
-            if cache_transceiver_config is not None:
-                content[
-                    "kv_transfer_timeout_ms"] = cache_transceiver_config.kv_transfer_timeout_ms
             kv_cache_config = args.kv_cache_config
             if kv_cache_config is not None:
                 content[
@@ -4655,18 +4710,24 @@ class OpenAIServer:
             live_tokens_per_block = await self._live_tokens_per_block()
             if live_tokens_per_block is not None:
                 content["tokens_per_block"] = live_tokens_per_block
-        try:
-            content["startup_metrics"] = getattr(self.generator,
-                                                 "startup_metrics", {})
-        except NotImplementedError:
-            content["startup_metrics"] = {}
+        if not routing_only:
+            try:
+                content["startup_metrics"] = getattr(self.generator,
+                                                     "startup_metrics", {})
+            except NotImplementedError:
+                content["startup_metrics"] = {}
         if self._is_external_grpc_engine():
             executor = getattr(self.generator, "_executor", None)
             engine_server_info = getattr(executor, "engine_server_info", None)
             engine_block = getattr(executor, "engine_block", None)
             if callable(engine_server_info) and callable(engine_block):
-                content.update(engine_server_info())
-                content["engine"] = engine_block()
+                fields = engine_server_info()
+                if not routing_only:
+                    content.update(fields)
+                    content["engine"] = engine_block()
+                elif "kv_transfer_timeout_ms" in fields:
+                    content["kv_transfer_timeout_ms"] = fields[
+                        "kv_transfer_timeout_ms"]
         return JSONResponse(content=content)
 
     async def _wait_for_frontend_affinity_ports(self) -> None:

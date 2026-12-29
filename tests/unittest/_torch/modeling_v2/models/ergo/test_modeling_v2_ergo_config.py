@@ -92,9 +92,50 @@ def test_runtime_reads_the_window_of_local_layers_only():
 def test_explicit_layer_types_are_kept():
     """A config that already carries `layer_types` is not overwritten."""
     layer_types = ["sliding_attention", "full_attention"] * 32
-    config = ErgoConfig(**_fields(layer_types=layer_types, sliding_window=256))
-    assert config.layer_types == layer_types
-    assert config.sliding_window == 256
+    for local, cache in [(512, 256), (256, 512)]:
+        fields = _fields(
+            layer_types=layer_types, local_attention_window=local, sliding_window=cache
+        )
+        for source in (fields, dict(reversed(fields.items()))):
+            config = ErgoConfig.from_dict(ErgoConfig(**source).to_dict())
+            assert config.layer_types == layer_types
+            assert config.local_attention_window == local
+            assert config.sliding_window == cache
+
+
+def test_ergo_rope_overrides_preserve_the_sliding_layer_base(tmp_path):
+    from transformers.models.ergo.configuration_ergo import ErgoConfig as HFErgoConfig
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    fields = _fields()
+    fields.pop("quantization_config")
+    HFErgoConfig(**fields).save_pretrained(tmp_path)
+
+    def load(overrides):
+        return ModelConfig.from_pretrained(
+            str(tmp_path), model_kwargs=overrides, moe_backend="CUTLASS"
+        ).pretrained_config
+
+    for overrides in (
+        {"rope_theta": 500000},
+        {"rope_parameters": {"sliding_attention": {"rope_theta": 500000}}},
+        {"rope_scaling": {"rope_theta": 500000}},
+    ):
+        config = load(overrides)
+        assert (
+            config.rope_theta == config.rope_parameters["sliding_attention"]["rope_theta"] == 500000
+        )
+
+    aliases = {
+        "rope_parameters": {"sliding_attention": {"rope_theta": 500000}},
+        "rope_scaling": {"rope_theta": 750000},
+    }
+    for source in (aliases, dict(reversed(aliases.items()))):
+        with pytest.raises(ValueError, match="Conflicting Ergo rope_theta"):
+            load(source)
+    aliases["rope_scaling"]["rope_theta"] = 500000
+    assert load(aliases).rope_theta == 500000
 
 
 @pytest.mark.parametrize(

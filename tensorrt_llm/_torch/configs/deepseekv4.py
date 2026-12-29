@@ -12,8 +12,8 @@ logger = logging.get_logger(__name__)
 _DEFAULT_ENGRAM_VOCAB_SIZE = 129280 * 5
 
 
-# This is a temporary workaround for DeepSeek-V4 model as HF does not support it yet
-# TODO: Remove this once HF supports DeepSeek-V4
+# Keep: native transformers DeepseekV4Config folds compress_ratios and num_hash_layers
+# into layer_types/mlp_layer_types and lacks kv_lora_rank.
 class DeepseekV4Config(PretrainedConfig):
     model_type = "deepseek_v4"
     keys_to_ignore_at_inference = ["past_key_values"]

@@ -32,8 +32,11 @@ import transformers
 from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
+from tensorrt_llm._torch.configs.glm5_next import glm5_next_config_layer_types
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+from tensorrt_llm._torch.pyexecutor.config_utils import (is_glm5_next,
+                                                         is_qwen4_exp,
+                                                         load_pretrained_config)
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
 from tensorrt_llm.bindings import LayerType as LayerTypeCpp
@@ -2454,12 +2457,24 @@ class ModelConfig(Generic[TConfig]):
                             f"Applied model_kwargs: {key}={dtype} (previous value: {target_value})"
                         )
                     else:
-                        # Direct update for simple values
+                        if (key == "layer_types" and value_new is not None
+                                and is_glm5_next(config)):
+                            value_new = glm5_next_config_layer_types(value_new)
                         setattr(config, key, value_new)
                         logger.info(
                             f"Applied model_kwargs: {key}={value_new} (previous value: {target_value})"
                         )
 
+            if is_qwen4_exp(pretrained_config):
+                from tensorrt_llm._torch.configs.qwen4_exp import \
+                    split_qwen4_exp_overrides
+                _, model_kwargs = split_qwen4_exp_overrides(
+                    model_kwargs,
+                    composite=hasattr(pretrained_config, "text_config"))
+            elif getattr(pretrained_config, "model_type", None) == "ergo":
+                from tensorrt_llm._torch.configs.ergo import normalize_ergo_rope
+                model_kwargs = normalize_ergo_rope(model_kwargs,
+                                                   pretrained_config)
             _recursive_update_config(pretrained_config, model_kwargs)
 
         quant_config = QuantConfig()
@@ -2566,6 +2581,18 @@ class ModelConfig(Generic[TConfig]):
                 parse_request,
                 checkpoint_dir,
                 architecture=architecture)
+            if (is_qwen4_exp(pretrained_config)
+                    and quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+                    and hf_quant_config.get("quant_method") == "fp8"
+                    and hf_quant_config.get("weight_block_size")):
+                from tensorrt_llm._torch.models.modeling_qwen3_5 import \
+                    Qwen35ConfigCompat
+
+                # Derive the packed projections from the active schedule only.
+                modules = Qwen35ConfigCompat._add_qkvz_bf16_workaround(
+                    vars(pretrained_config.get_text_config()),
+                    list(quant_config.exclude_modules or []))
+                quant_config.exclude_modules = sorted(set(modules))
         elif quant_config_file := cached_file(checkpoint_dir, 'dtypes.json'):
             quant_config, layer_quant_config = cls._load_quant_config_from_dtypes_json(
                 quant_config_file, parse_request)

@@ -385,16 +385,28 @@ class _RecordingClient:
 
 
 def _gen_first_service(ctx_response, gen_response):
+    fingerprint = {"digest": "shared", "compared": {"tokenizer": {"complete": True}}}
+
     async def disagg_request_id():
         return 11
 
     async def ctx_server(request, req_id=None):
         return "ctx0", None
 
+    async def gen_server(request, req_id=None):
+        return "gen0", {}
+
     service = _service(
         _schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
         _coordinator=SimpleNamespace(get_disagg_request_id=disagg_request_id),
-        _ctx_router=SimpleNamespace(get_next_server=ctx_server),
+        _ctx_router=SimpleNamespace(
+            get_next_server=ctx_server, render_fingerprint=lambda server: fingerprint
+        ),
+        _gen_router=SimpleNamespace(
+            get_next_server=gen_server,
+            render_fingerprint=lambda server: fingerprint,
+            handoff_fingerprints=lambda: [fingerprint],
+        ),
         _ctx_client=_RecordingClient(ctx_response),
         _gen_client=_RecordingClient(gen_response),
         _tokids_ctxbytes=False,

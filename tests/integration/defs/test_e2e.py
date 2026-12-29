@@ -386,39 +386,24 @@ def temp_extra_llm_api_options_file(request):
         yield None
 
 
-def test_trtllm_serve_example(llm_root, llm_venv):
-    example_root = Path(os.path.join(llm_root, "examples", "serve"))
+def test_trtllm_serve_example(llm_venv):
     test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pip", "install", "-r",
-        os.path.join(example_root, "requirements.txt")
-    ])
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
         str(test_root / "_test_trtllm_serve_example.py")
     ])
 
 
-def test_trtllm_serve_multimodal_example(llm_root, llm_venv):
-    example_root = Path(os.path.join(llm_root, "examples", "serve"))
+def test_trtllm_serve_multimodal_example(llm_venv):
     test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pip", "install", "-r",
-        os.path.join(example_root, "requirements.txt")
-    ])
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
         str(test_root / "_test_trtllm_serve_multimodal_example.py")
     ])
 
 
-def test_trtllm_serve_lora_example(llm_root, llm_venv):
-    example_root = Path(os.path.join(llm_root, "examples", "serve"))
+def test_trtllm_serve_lora_example(llm_venv):
     test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pip", "install", "-r",
-        os.path.join(example_root, "requirements.txt")
-    ])
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
         str(test_root / "_test_trtllm_serve_lora.py")
@@ -426,13 +411,8 @@ def test_trtllm_serve_lora_example(llm_root, llm_venv):
 
 
 @pytest.mark.parametrize("backend", ["pytorch"])
-def test_trtllm_serve_top_logprobs(llm_root, llm_venv, backend: str):
-    example_root = Path(os.path.join(llm_root, "examples", "serve"))
+def test_trtllm_serve_top_logprobs(llm_venv, backend: str):
     test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pip", "install", "-r",
-        os.path.join(example_root, "requirements.txt")
-    ])
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
         str(test_root / "_test_trtllm_serve_top_logprobs.py"), "-k", backend

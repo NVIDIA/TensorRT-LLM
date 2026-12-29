@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Inkling 2 configuration for Transformers versions without native `inkling2` support.
+"""Inkling 2 configuration for the TensorRT-LLM runtime.
 
 `thinkingmachines/Inkling-2-Small` ships a composite `config.json` (`model_type: inkling2`) with
-`text_config`, `vision_config` and `mtp_config` blocks and no `auto_map`. Native
-Transformers config classes take precedence when available.
+`text_config`, `vision_config` and `mtp_config` blocks and no `auto_map`.
 
 The text config also publishes the attributes the engine reads to size the KV cache:
 `layer_types` (`sliding_attention` for the layers in `local_layer_ids`, `full_attention`
@@ -69,7 +68,7 @@ class Inkling2TextConfig(PretrainedConfig):
             mlp_up_softcap=25.0,
             route_scale=8.0,
             use_gate_bias=True,
-            model_max_length=1048576,
+            model_max_length=kwargs.get("max_position_embeddings", 1048576),
             tie_word_embeddings=False,
         )
         fields = {**defaults, **kwargs}

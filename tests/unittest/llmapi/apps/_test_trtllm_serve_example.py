@@ -16,9 +16,11 @@
 import json
 import os
 import tempfile
+from pathlib import Path
 
 import pytest
 import yaml
+from test_common.aiperf_cli import check_aiperf_example
 
 from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer, run_command_with_output
@@ -69,14 +71,14 @@ def example_root():
                     ("bash", "aiperf_client.sh"),
                     ("bash", "curl_responses_client.sh")])
 def test_trtllm_serve_examples(exe: str, script: str, model_name: str,
-                               server: RemoteOpenAIServer, example_root: str):
+                               server: RemoteOpenAIServer, example_root: str,
+                               tmp_path: Path):
     client_script = os.path.join(example_root, script)
-    custom_env = os.environ.copy()
+    command = [exe, client_script]
     if script.startswith("aiperf"):
-        custom_env[""] = get_model_path(model_name)
-    result = run_command_with_output([exe, client_script],
-                                     env=custom_env,
-                                     timeout=600)
+        check_aiperf_example(command, get_model_path(model_name), tmp_path)
+        return
+    result = run_command_with_output(command, timeout=600)
     if script.startswith("curl"):
         # For curl scripts, we expect a JSON response
         result_stdout = result.stdout.strip()

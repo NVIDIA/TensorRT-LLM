@@ -6,12 +6,9 @@ The checkpoint's ``text_config`` describes a hybrid decoder with Gated-DeltaNet
 linear-attention layers, QSA full-attention layers, routed and shared experts,
 Hyper-Connection residual streams, and a PLE n-gram side path.
 
-These classes are in-tree because ``transformers`` ships no ``Qwen4Exp``
-configuration at all, and adding one upstream would not remove the need for
-them: the checkpoint nests its rope metadata under ``rope_parameters``, labels
-QSA layers ``deepseek_sparse_attention``, and omits the dense
-``intermediate_size``, none of which the shared Qwen3Next runtime accepts. The
-subclasses below normalize those three things at construction time.
+The shared Qwen3Next runtime needs flat RoPE fields, ``full_attention`` for QSA
+layers and a dense ``intermediate_size``. The local configurations supply these
+fields for both released checkpoints and configurations saved by Transformers.
 
 ``Qwen4ExpTextConfig`` subclasses ``transformers.Qwen3NextConfig``: the qwen4_exp
 text core shares Qwen3Next's hybrid layer schema (``layer_types`` /
@@ -71,14 +68,32 @@ def _flatten_qwen4_exp_rope(fields: dict[str, object]) -> None:
             fields["rope_scaling"] = rope_scaling
 
 
-def _normalize_qwen4_exp_layer_types(fields: dict[str, object]) -> None:
-    """Map the HF QSA layer alias to TRT-LLM's hybrid-layer label."""
+def split_qwen4_exp_overrides(model_kwargs: dict, *, composite: bool) -> tuple[dict, dict]:
+    """Apply the complete layer schedule before Transformers validates its length."""
+    remaining = dict(model_kwargs)
+    text = dict(remaining.pop("text_config", None) or {})
+    schedule = {}
+    for name in ("num_hidden_layers", "layer_types", "full_attention_interval"):
+        if name in remaining:
+            schedule[name] = remaining.pop(name)
+        if name in text:
+            schedule[name] = text.pop(name)
+    if text:
+        if composite:
+            remaining["text_config"] = text
+        else:
+            remaining.update(text)
+    return schedule, remaining
+
+
+def normalize_qwen4_exp_layer_types(fields: dict[str, object]) -> None:
+    """Map QSA layer names to the label the Qwen3Next runtime uses."""
     layer_types = fields.get("layer_types")
     if layer_types is None:
         return
+    qsa_types = ("indexed_attention", "qwen_sparse_attention", "deepseek_sparse_attention")
     fields["layer_types"] = [
-        "full_attention" if layer_type == "deepseek_sparse_attention" else layer_type
-        for layer_type in layer_types
+        "full_attention" if layer_type in qsa_types else layer_type for layer_type in layer_types
     ]
 
 
@@ -105,7 +120,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
 
     def __init__(self, **kwargs: object) -> None:
         _flatten_qwen4_exp_rope(kwargs)
-        _normalize_qwen4_exp_layer_types(kwargs)
+        normalize_qwen4_exp_layer_types(kwargs)
         # qwen4_exp is MoE-only and ships no dense ``intermediate_size``;
         # synthesize the Qwen3Next alias (top-k routed experts + shared expert)
         # so any ``intermediate_size`` read during construction is well-defined.
@@ -117,6 +132,9 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
                 kwargs["intermediate_size"] = top_k * moe_inter + shared
         kwargs.pop("model_type", None)
         super().__init__(**kwargs)
+        self.partial_rotary_factor = (self.rope_parameters or {}).get(
+            "partial_rotary_factor", getattr(self, "partial_rotary_factor", None)
+        )
 
 
 class Qwen4ExpVisionConfig(PretrainedConfig):

@@ -39,8 +39,13 @@ def text_config(
 
 
 def assert_schedule_resolves(resolve: Callable, num_layers: int) -> None:
-    schedule = resolve(text_config(num_layers))
+    config = text_config(num_layers)
+    schedule = resolve(config)
     assert len(schedule.attention) == num_layers
+    config.layer_types = [
+        "indexed_attention" if i in _SPARSE else "linear_attention" for i in range(num_layers)
+    ]
+    assert resolve(config).attention == schedule.attention
 
 
 def assert_disagreeing_prefix_raises(resolve: Callable) -> None:

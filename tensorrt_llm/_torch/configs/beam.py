@@ -73,7 +73,7 @@ def _normalize_rope_parameters(raw: Optional[dict]) -> dict:
 
 
 @strict
-class BeamConfig(PretrainedConfig):
+class TrtllmBeamConfig(PretrainedConfig):
     """Architecture configuration of a Beam checkpoint (``config.json`` fields)."""
 
     model_type = "beam"
@@ -156,13 +156,13 @@ class BeamConfig(PretrainedConfig):
                 # A read-only torch_dtype property derives from ``dtype``.
                 self.dtype = dtype
         if self.torch_dtype != dtype:
-            raise ValueError(f"BeamConfig dtype {self.torch_dtype!r} != requested {dtype!r}")
+            raise ValueError(f"TrtllmBeamConfig dtype {self.torch_dtype!r} != requested {dtype!r}")
         self._validate()
 
     @classmethod
     def from_pretrained(
         cls, pretrained_model_name_or_path: Union[str, PathLike], **kwargs: Any
-    ) -> Union["BeamConfig", tuple["BeamConfig", dict[str, Any]]]:
+    ) -> Union["TrtllmBeamConfig", tuple["TrtllmBeamConfig", dict[str, Any]]]:
         # Direct config-class loading must retain the checkpoint location, just
         # as AutoConfig does, so the model loader can find the weight shards.
         kwargs.setdefault("name_or_path", str(pretrained_model_name_or_path))
@@ -223,3 +223,6 @@ class BeamConfig(PretrainedConfig):
                     f"available experts (topk_group={self.topk_group}, "
                     f"num_experts={self.num_experts}, n_group={self.n_group})"
                 )
+
+
+BeamConfig = TrtllmBeamConfig

@@ -14,6 +14,7 @@ from typing import Any, Callable, Sequence
 
 import torch
 
+from tensorrt_llm._tokenizer_metadata import tokenizer_backend
 from tensorrt_llm.serve.prompt_embeds import PLACEHOLDER_TOKEN_ID, ChatPromptEmbedsPart
 
 from .chat import tokenize_rendered
@@ -48,7 +49,7 @@ def resource_continuation(res: RenderResources) -> Continue:
     ``continuation`` raises :class:`UnsupportedRenderError` when every probe
     merges into the first token of ``text``.
     """
-    hf_tokenizer = getattr(res.tokenizer, "tokenizer", res.tokenizer)
+    hf_tokenizer = tokenizer_backend(res.tokenizer)
     if not getattr(hf_tokenizer, "is_fast", False):
 
         def id_continuation(text: str) -> list[int]:

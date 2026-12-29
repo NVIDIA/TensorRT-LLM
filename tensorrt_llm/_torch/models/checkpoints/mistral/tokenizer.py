@@ -131,6 +131,51 @@ def _check_generation_prompt(
         )
 
 
+_MISTRAL_BACKEND_SETTINGS = (
+    "model_max_length",
+    "padding_side",
+    "truncation_side",
+    "model_input_names",
+    "clean_up_tokenization_spaces",
+    "split_special_tokens",
+)
+
+
+def _reconstruct_mistral_hub_tokenizer(
+    hub_reload_spec: tuple[str, str, str, str],
+    settings: dict[str, Any],
+) -> "MistralTokenizer":
+    repo_id, commit_sha, rel_path, driver_tekken_path = hub_reload_spec
+    tekken_path = driver_tekken_path if Path(driver_tekken_path).is_file() else None
+    if tekken_path is None:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(
+            repo_id=repo_id,
+            filename=rel_path,
+            revision=commit_sha,
+        )
+        if isinstance(cached, str) and Path(cached).is_file():
+            tekken_path = cached
+    if tekken_path is None:
+        raise FileNotFoundError(
+            f"Cached Tekken tokenizer '{rel_path}' for {repo_id}@{commit_sha} not found locally."
+        )
+    init_kwargs: dict[str, Any] = {}
+    if "mode" in settings:
+        init_kwargs["mode"] = settings["mode"]
+    backend = TransformersMistralTokenizer(tokenizer_path=tekken_path, **init_kwargs)
+    for attr, value in settings.items():
+        if attr != "mode":
+            setattr(backend, attr, value)
+    backend.name_or_path = repo_id
+    if isinstance(getattr(backend, "init_kwargs", None), dict):
+        backend.init_kwargs["name_or_path"] = repo_id
+    tok = MistralTokenizer(backend)
+    tok._hub_reload_spec = (repo_id, commit_sha, rel_path, tekken_path)
+    return tok
+
+
 # Adapted from:
 # https://github.com/vllm-project/vllm/blob/8e67b2557aae7204c697d7a5c61e00754da465be/vllm/transformers_utils/tokenizers/mistral.py#L166
 class MistralTokenizer(TransformersTokenizer):
@@ -153,15 +198,6 @@ class MistralTokenizer(TransformersTokenizer):
         if not isinstance(self.tokenizer, (Tekkenizer, SentencePieceTokenizer)):
             raise TypeError(f"Unsupported tokenizer: {type(self.tokenizer)}")
 
-        # Reverse order to ensure that the lowest token id is kept. The vocab keys each id
-        # by its piece as written (convert_ids_to_tokens may return bytes for streaming).
-        self._vocab_dict = {
-            self.tokenizer.id_to_piece(i): i
-            for i in range(self.transformers_tokenizer.vocab_size - 1, -1, -1)
-        }
-        # Sort the dict for convenience
-        self._vocab_dict = dict(sorted(self._vocab_dict.items(), key=lambda x: x[1]))
-
         # Cache special tokens for faster access.
         self._special_token_ids = self._get_special_token_ids()
         self._special_token_ids_set = set(self._special_token_ids)
@@ -177,12 +213,33 @@ class MistralTokenizer(TransformersTokenizer):
         self._encoding_identity: Optional[dict] = None
         self._grid_only_mistral: Optional["MistralCommonTokenizer"] = None
         self._grammar_factory_and_template: Optional[tuple["GrammarFactory", str]] = None
+        self._hub_reload_spec: Optional[tuple[str, str, str, str]] = None
+
+    @property
+    def is_hub_tokenizer(self) -> bool:
+        """Whether the adapter uses the Hugging Face tokenizer API for a cached snapshot."""
+        return self._hub_reload_spec is not None
+
+    @property
+    def hub_tokenizer_dir(self) -> Path | None:
+        """Return the local snapshot directory, including the selected tokenizer subfolder."""
+        if self._hub_reload_spec is None:
+            return None
+        return Path(self._hub_reload_spec[3]).parent
 
     def __reduce__(self):
         # TransformersTokenizer.__reduce__ would rebuild a TransformersTokenizer
         # around ``self.tokenizer``, which here is the raw mistral-common
         # tokenizer. Rebuild this class from the transformers wrapper instead;
         # mistral-common pickles the tokenizer by the path of its file.
+        if self._hub_reload_spec is not None:
+            backend = self.transformers_tokenizer
+            settings: dict[str, Any] = {"mode": backend.mode.value}
+            for attr in _MISTRAL_BACKEND_SETTINGS:
+                if hasattr(backend, attr):
+                    value = getattr(backend, attr)
+                    settings[attr] = list(value) if isinstance(value, list) else value
+            return (_reconstruct_mistral_hub_tokenizer, (self._hub_reload_spec, settings))
         return (self.__class__, (self.transformers_tokenizer,))
 
     @property
@@ -416,15 +473,24 @@ class MistralTokenizer(TransformersTokenizer):
     def pad_token_id(self) -> int:
         return self.transformers_tokenizer.pad_token_id
 
-    def __call__(self, text: str, *args, **kwargs) -> any:
-        return self.transformers_tokenizer(text=text, *args, **kwargs)
+    def __call__(self, text: str, *args, **kwargs) -> Any:
+        return self.transformers_tokenizer(text, *args, **kwargs)
 
     @property
     def name_or_path(self) -> str:
         return self.transformers_tokenizer.name_or_path
 
+    def num_special_tokens_to_add(self, pair: bool = False) -> int:
+        return self.transformers_tokenizer.num_special_tokens_to_add(pair)
+
+    def convert_tokens_to_ids(self, tokens: Union[str, list[str]]) -> Union[int, list[int]]:
+        return self.transformers_tokenizer.convert_tokens_to_ids(tokens)
+
+    def save_pretrained(self, pretrained_model_dir: str, **kwargs):
+        self.transformers_tokenizer.save_pretrained(pretrained_model_dir, **kwargs)
+
     def batch_encode_plus(self, texts: list[str], *args, **kwargs) -> dict:
-        raise NotImplementedError
+        return self.transformers_tokenizer(texts, *args, **kwargs)
 
     def get_chat_template(
         self, chat_template: str | None = None, tools: list[dict] | None = None
@@ -432,6 +498,8 @@ class MistralTokenizer(TransformersTokenizer):
         raise NotImplementedError
 
     def clean_up_tokenization(self, out_string: str) -> str:
+        if self.is_hub_tokenizer:
+            return self.transformers_tokenizer.clean_up_tokenization(out_string)
         raise NotImplementedError
 
     @property
@@ -513,7 +581,7 @@ class MistralTokenizer(TransformersTokenizer):
 
         return decoded
 
-    def encode(
+    def _encode_local(
         self,
         text: str,
         truncation: bool | None = None,
@@ -535,18 +603,38 @@ class MistralTokenizer(TransformersTokenizer):
             else:
                 return encoded
 
-    def decode(
+    def encode(self, text: Any, *args, **kwargs) -> list[int]:
+        if not self.is_hub_tokenizer:
+            return self._encode_local(text, *args, **kwargs)
+        return self.transformers_tokenizer.encode(text, *args, **kwargs)
+
+    def _decode_local(
         self, token_ids: list[int] | int, skip_special_tokens: bool = True, *args, **kwargs
     ) -> str:
         return self.transformers_tokenizer.decode(
             token_ids, skip_special_tokens=skip_special_tokens
         )
 
+    def decode(self, token_ids: list[int] | int, *args, **kwargs) -> str:
+        if not self.is_hub_tokenizer:
+            return self._decode_local(token_ids, *args, **kwargs)
+        # The result processor also passes a spacing option for added tokens. Tekken has none.
+        kwargs.pop("spaces_between_special_tokens", None)
+        return self.transformers_tokenizer.decode(token_ids, *args, **kwargs)
+
     def convert_ids_to_tokens(
-        self,
-        ids: list[int],
-        skip_special_tokens: bool = True,
-    ) -> list[str]:
+        self, ids: int | list[int], skip_special_tokens: bool | None = None
+    ) -> str | list[str]:
+        if self.is_hub_tokenizer or isinstance(ids, int):
+            return self.transformers_tokenizer.convert_ids_to_tokens(
+                ids, skip_special_tokens=bool(skip_special_tokens)
+            )
+        return self._streaming_tokens(
+            ids, True if skip_special_tokens is None else skip_special_tokens
+        )
+
+    def _streaming_tokens(self, ids: list[int], skip_special_tokens: bool) -> list[str]:
+        """Preserve incomplete UTF-8 byte pieces across streaming calls."""
         from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy, SpecialTokens
         from mistral_common.tokens.tokenizers.instruct import InstructTokenizerV13
 
@@ -589,11 +677,67 @@ class MistralTokenizer(TransformersTokenizer):
 
     @property
     def vocab_size(self) -> int:
-        return len(self._vocab_dict)
+        return self.transformers_tokenizer.vocab_size
 
     @property
-    def clean_up_tokenization_spaces(self):
-        return False
+    def clean_up_tokenization_spaces(self) -> bool:
+        return self.is_hub_tokenizer and self.transformers_tokenizer.clean_up_tokenization_spaces
+
+    def trtllm_decode_incrementally(
+        self,
+        token_ids: list[int],
+        prev_text: str | None = None,
+        states: dict | None = None,
+        *,
+        flush: bool = False,
+        skip_special_tokens: bool = False,
+        clean_up_tokenization_spaces: bool | None = None,
+        spaces_between_special_tokens: bool = True,
+        hold_trailing_whitespace: bool = False,
+    ) -> tuple[str, dict]:
+        if not self.is_hub_tokenizer:
+            return super().trtllm_decode_incrementally(
+                token_ids,
+                prev_text,
+                states,
+                flush=flush,
+                skip_special_tokens=skip_special_tokens,
+                clean_up_tokenization_spaces=clean_up_tokenization_spaces,
+                spaces_between_special_tokens=spaces_between_special_tokens,
+                hold_trailing_whitespace=hold_trailing_whitespace,
+            )
+
+        # A skipped control token still separates two UTF-8 byte runs in Tekken.
+        pending = (states or {}).get("pending_ids", [])
+        pending.extend(token_ids)
+        if skip_special_tokens and not prev_text:
+            # Only the start of the full response can have a Voxtral language prefix.
+            text = self.decode(
+                pending, skip_special_tokens=True, clean_up_tokenization_spaces=False
+            )
+            if not flush and (
+                "lang:".startswith(text) or (text.startswith("lang:") and len(text) < 7)
+            ):
+                return "", {"pending_ids": pending}
+        else:
+            policy = SpecialTokenPolicy.IGNORE if skip_special_tokens else SpecialTokenPolicy.KEEP
+            text = self.mistral.decode(pending, special_token_policy=policy)
+        cleanup = clean_up_tokenization_spaces
+        if cleanup is None:
+            cleanup = self.clean_up_tokenization_spaces
+        # HF cleanup can remove the space before punctuation or a contraction.
+        if not flush and (
+            text.endswith("�")
+            or (hold_trailing_whitespace and text and text[-1].isspace())
+            or (cleanup and text.endswith(" "))
+        ):
+            return prev_text or "", {"pending_ids": pending}
+        if cleanup:
+            text = self.clean_up_tokenization(text)
+            # Cleanup can turn a spaced apostrophe into the start of a contraction.
+            if not flush and text.endswith((" '", " 'r", " 'v", " n", " n'")):
+                return prev_text or "", {"pending_ids": pending}
+        return (prev_text or "") + text, {}
 
     def hf_decode_incrementally(
         self,

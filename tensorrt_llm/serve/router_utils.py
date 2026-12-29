@@ -21,15 +21,19 @@ import base64
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Optional, Union
 
 import numpy as np
+from tokenizers.models import BPE
+from transformers import PreTrainedTokenizerFast, Qwen2Tokenizer
 
 from tensorrt_llm.bindings.internal.batch_manager import BlockKey as _NativeBlockKey
 from tensorrt_llm.bindings.internal.batch_manager import BlockKeyHasher as _NativeBlockKeyHasher
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.prefix_token_cache import PrefixTokenCache, create_prefix_token_cache
+from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.inputs.utils import ChatRejectedError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime import kv_cache_hash
@@ -46,6 +50,7 @@ from tensorrt_llm.serve.chat_tokenization import (
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     CompletionRequest,
+    DisaggScheduleStyle,
     ResponsesRequest,
 )
 from tensorrt_llm.serve.render import (
@@ -59,6 +64,8 @@ from tensorrt_llm.serve.render import (
     render_chat_for_length,
     worker_resolves_thinking,
 )
+from tensorrt_llm.serve.render.fingerprint import verified_text_digest
+from tensorrt_llm.serve.serving_extensions import ServingExtension
 
 KV_CACHE_HASH_ALGO_DEFAULT = kv_cache_hash.KV_CACHE_HASH_ALGO_DEFAULT
 KV_CACHE_HASH_ALGO_V1 = kv_cache_hash.KV_CACHE_HASH_ALGO_V1
@@ -174,11 +181,55 @@ class WriteBackDecision:
     needs_prompt_text: list[str] = field(default_factory=list)  # reasoning parser reads the prompt
 
 
+def _generation_first(request: OpenAIRequest) -> bool:
+    params = request.disaggregated_params
+    return params is not None and params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+
+
+@dataclass(frozen=True, slots=True)
+class _ChatEstimate:
+    key: tuple
+    token_ids: tuple[int, ...]
+
+
+@lru_cache(maxsize=128)
+def _deterministic_chat_template(template: str) -> bool:
+    """Accept only simple message loops and conditions with no calls, filters or globals."""
+    import jinja2
+    from jinja2 import nodes
+
+    try:
+        tree = jinja2.Environment(autoescape=True).parse(template)
+    except jinja2.TemplateSyntaxError:
+        return False
+    for node in tree.find_all(nodes.Node):
+        match node:
+            case nodes.Name(name="messages" | "message" | "m" | "loop" | "add_generation_prompt"):
+                continue
+            case nodes.Getattr(attr="role" | "content" | "first"):
+                continue
+            case nodes.Getitem(arg=nodes.Const(value="role" | "content" | 0)):
+                continue
+            case nodes.For() | nodes.If() | nodes.And() | nodes.Compare() | nodes.Operand():
+                continue
+            case nodes.Const() | nodes.Add() | nodes.Output() | nodes.TemplateData():
+                continue
+            case _:
+                return False
+    return True
+
+
 class BlockHashMixin:
     """Shared tokenization and block-hash computation.
 
     Used by routers that need KV-cache-aware prefix matching.
     """
+
+    _prompt_write_back_enabled = True
+
+    def disable_prompt_write_back(self) -> None:
+        """Keep the original prompt if the coordinator can select a worker unknown to this router."""
+        self._prompt_write_back_enabled = False
 
     def _init_block_hashing(
         self,
@@ -443,8 +494,20 @@ class BlockHashMixin:
             cache[key] = resources
         return resources
 
+    def _local_render_fingerprint(self, model: str) -> dict:
+        cache = self.__dict__.setdefault("_render_fingerprint_cache", {})
+        key = self._render_key(model)
+        local = cache.get(key)
+        if local is None:
+            local = cache[key] = self._render_resources(model).fingerprint()
+        return local
+
     def _write_back_decision(
-        self, model: str, resolved_thinking: Optional[dict[str, bool]] = None
+        self,
+        model: str,
+        resolved_thinking: Optional[dict[str, bool]] = None,
+        *,
+        completion: bool = False,
     ) -> "WriteBackDecision":
         """Whether prompt ids rendered here may replace the worker's own rendering.
 
@@ -461,27 +524,16 @@ class BlockHashMixin:
         ``asyncio.to_thread``), so the decision and the reasons for it are built from local
         values and returned, never kept on the instance.
         """
-        published = self.__dict__.get("_published_render_fingerprints")
-        servers = list(getattr(self, "_servers", None) or [])
-        if published is not None:
-            # A coordinator frontend: it never fetches /server_info, so it judges the
-            # servers it was told about by the fingerprints the coordinator published.
-            # A server the coordinator has not reported yet counts as a mismatch.
-            remote = [published.get(server) for server in servers]
-        else:
-            # Every active worker, not only those whose /server_info was fetched: a failed
-            # fetch leaves a worker active with no entry, and it must not be skipped.
-            info = getattr(self, "_server_info", None) or {}
-            remote = [(info.get(server) or {}).get("render_fingerprint") for server in servers]
-        if not remote:
+        fingerprints = getattr(self, "render_fingerprints", None)
+        remote = fingerprints() if fingerprints is not None else {}
+        if not remote or (completion and not all(remote.values())):
             return WriteBackDecision(allowed=False)
-        cache = self.__dict__.setdefault("_render_fingerprint_cache", {})
-        key = self._render_key(model)
-        local = cache.get(key)
-        if local is None:
-            local = cache[key] = self._render_resources(model).fingerprint()
+        local = self._local_render_fingerprint(model)
+        if completion and (local.get("compared") or {}).get("use_harmony"):
+            # Harmony identifies the chat renderer but does not identify the text tokenizer.
+            return WriteBackDecision(allowed=False)
         mismatched: dict[str, str] = {}
-        for server, fingerprint in zip(servers, remote):
+        for server, fingerprint in remote.items():
             reason = fingerprint_mismatch(local, fingerprint)
             if reason is not None:
                 mismatched[server] = reason
@@ -489,19 +541,66 @@ class BlockHashMixin:
             return WriteBackDecision(allowed=False, mismatched=mismatched)
         needs_prompt_text = [
             server
-            for server, fingerprint in zip(servers, remote)
+            for server, fingerprint in remote.items()
             if worker_resolves_thinking(fingerprint, resolved_thinking or {})
         ]
         return WriteBackDecision(allowed=not needs_prompt_text, needs_prompt_text=needs_prompt_text)
+
+    def cached_text_digest(self, model: str) -> Optional[str]:
+        """Return the identity that authorized the router's text-to-ID conversion."""
+        cache = getattr(self, "_render_fingerprint_cache", {})
+        return verified_text_digest(cache.get(self._render_key(model)))
 
     def _may_write_back_token_ids(
         self, model: str, resolved_thinking: Optional[dict[str, bool]] = None
     ) -> bool:
         return self._write_back_decision(model, resolved_thinking).allowed
 
-    def set_published_render_fingerprints(self, fingerprints: dict[str, Optional[dict]]) -> None:
-        """Worker fingerprints (summaries) a disagg coordinator published, by server."""
-        self._published_render_fingerprints = dict(fingerprints)
+    def _chat_estimate_key(
+        self, request: ChatCompletionRequest, res: RenderResources
+    ) -> tuple | None:
+        """Identify a deterministic frontend render of an ordinary text chat."""
+        if type(res) is not RenderResources:
+            return None
+        tokenizer = res.tokenizer
+        if (
+            res.use_harmony
+            or res.custom_tokenizer is not None
+            or type(res.extension) is not ServingExtension
+            or res.processor is not None
+            or res.input_processor is not None
+            or res.default_chat_template is not None
+            or type(tokenizer) not in (PreTrainedTokenizerFast, Qwen2Tokenizer)
+            or not isinstance(tokenizer.chat_template, str)
+            or not _deterministic_chat_template(tokenizer.chat_template)
+            or request.chat_template is not None
+            or request.chat_template_kwargs is not None
+            or request.injected_chat_template_kwargs is not None
+            or request.tools is not None
+            or request.tool_choice != "none"
+            or request.documents is not None
+            or request.add_special_tokens
+            or request.truncate_prompt_tokens is not None
+            or not request.add_generation_prompt
+        ):
+            return None
+        model = tokenizer.backend_tokenizer.model
+        if not isinstance(model, BPE) or model.dropout is not None:
+            return None
+        messages = []
+        for message in request.messages:
+            if (
+                type(message) is not dict
+                or len(message) != 2
+                or message.get("role") not in ("system", "user", "assistant")
+                or type(message.get("content")) is not str
+            ):
+                return None
+            messages.append((message["role"], message["content"]))
+        local = self._local_render_fingerprint(request.model)
+        if verified_text_digest(local) is None:
+            return None
+        return request.model, local["digest"], tokenizer.chat_template, tuple(messages)
 
     def _tokenize_chat(self, request: ChatCompletionRequest) -> list[int]:
         """Render a chat request with the shared core and decide on write-back."""
@@ -517,6 +616,13 @@ class BlockHashMixin:
         # Outside the fallbacks below: resources that cannot be loaded are a configuration
         # error, not a request the router cannot render.
         resources = self._render_resources(request.model)
+        params = request.disaggregated_params if _generation_first(request) else None
+        if params is not None and params.request_type == "generation_only":
+            estimate = getattr(params, "_chat_estimate", None)
+            if isinstance(estimate, _ChatEstimate) and estimate.key == self._chat_estimate_key(
+                request, resources
+            ):
+                return list(estimate.token_ids)
         try:
             rendered = render_chat(
                 request,
@@ -536,6 +642,12 @@ class BlockHashMixin:
             # The router has no tokenizer for Harmony to fall back to; the worker answers it.
             logger.debug(f"Router could not convert the messages ({error}); routing on no ids.")
             return []
+        if params is not None and params.request_type == "context_only":
+            key = self._chat_estimate_key(request, resources)
+            if key is not None:
+                params._chat_estimate = _ChatEstimate(key, tuple(rendered.token_ids))
+        if not self._prompt_write_back_enabled or params is not None:
+            return rendered.token_ids
         # A forwarded request is an ordinary chat request carrying prompt_token_ids, so the
         # worker cannot see the rendered text and decides nothing from it: usage adjustments
         # (kimi_k3) and reasoning modes read off the prompt are lost. Ids whose serving
@@ -604,10 +716,25 @@ class BlockHashMixin:
             assert isinstance(prompts, list) and isinstance(prompts[0], str)
 
         tokenizer = self._get_tokenizer(request.model)
-        token_lists = [tokenizer(prompt)["input_ids"] for prompt in prompts]
-        # Replace string prompts with token IDs so the worker server
-        # skips re-tokenization
-        request.prompt = token_lists if len(token_lists) > 1 else token_lists[0]
+        token_lists = [
+            tokenize_prompt(
+                tokenizer,
+                prompt,
+                add_special_tokens=request.add_special_tokens,
+                truncate_prompt_tokens=request.truncate_prompt_tokens,
+            )
+            for prompt in prompts
+        ]
+        # Worker-side text options and echo cannot be reconstructed from placement IDs.
+        if (
+            self._prompt_write_back_enabled
+            and not _generation_first(request)
+            and not request.echo
+            and request.add_special_tokens
+            and request.truncate_prompt_tokens is None
+            and self._write_back_decision(request.model, completion=True).allowed
+        ):
+            request.prompt = token_lists if len(token_lists) > 1 else token_lists[0]
         return token_lists
 
     def _tokenize_responses_request(self, request: ResponsesRequest) -> list[int]:
@@ -716,9 +843,16 @@ class BlockHashMixin:
         request: OpenAIRequest,
         hash_algos: Iterable[str],
         cache_salt: Optional[str] = None,
+        *,
+        snapshot_ids: bool = False,
     ) -> tuple[list[list[int]], dict[str, list[list[BlockHash]]]]:
         """Synchronous tokenize + per-algorithm block hashes for thread offload."""
         token_lists = self._tokenize(request)
+        if snapshot_ids and isinstance(request, CompletionRequest):
+            # Hash the snapshot itself. IDs for text that stays text belong only to the router.
+            prompt = request.prompt
+            if isinstance(prompt, list) and (not prompt or not isinstance(prompt[0], str)):
+                token_lists = [ids.copy() for ids in token_lists]
         return token_lists, {
             hash_algo: self._compute_block_hashes(token_lists, hash_algo, cache_salt=cache_salt)
             for hash_algo in set(hash_algos)

@@ -1,8 +1,7 @@
 # Render endpoints
 
-The render endpoints turn an OpenAI-style request into the prompt token ids a worker would use, without running
-the model. A router or gateway can use the ids to choose a worker, and a client can send them to a worker to skip
-its tokenization and chat templating.
+The render endpoints estimate prompt token IDs without running the model.
+Use the IDs to select a worker. Send each returned `request` unchanged to that worker.
 
 - `POST /v1/chat/completions/render`
 - `POST /v1/completions/render`
@@ -23,9 +22,10 @@ trtllm-render --model <checkpoint> --port 8100
 In a container with no GPU driver, `trtllm-render` loads the CUDA toolkit's `libcuda.so` stub from `$CUDA_HOME` or
 `/usr/local/cuda*` so that `tensorrt_llm` can be imported. `python -m tensorrt_llm.serve.render` does not do this.
 
-Give it the same model, tokenizer, chat template and parser options as the workers it fronts. Both processes publish
-a rendering fingerprint on `GET /server_info`. Equal `render_fingerprint.digest` values mean the ids are valid for
-that worker, so compare them once when a worker is added.
+Use the same model, tokenizer, chat template and parser options as the workers.
+Both processes publish a rendering fingerprint on `GET /server_info`.
+Matching digests alone cannot verify the encoding. A tokenizer can have an incomplete fingerprint.
+A Harmony chat fingerprint does not identify the tokenizer for plain text.
 
 ## The response
 
@@ -74,7 +74,7 @@ set to that item's own prompt:
 |---|---|
 | `kind` | `"chat"` or `"completion"`: which route `request` belongs to. |
 | `request_id` | Identifies this rendered request. |
-| `token_ids` | The rendered prompt. |
+| `token_ids` | Use these IDs for placement. |
 | `model`, `cache_salt` | Copied from the request. |
 | `reasoning_ended` | Whether reasoning had already ended before the first generated token, read off the prompt for the reasoning parser the renderer is started with. `null` when there is no such parser or the prompt does not say. |
 | `reasoning_parser_kwargs` | The `chat_template_kwargs` the prompt was rendered with. Set for chat when the renderer has a reasoning parser, otherwise `null`. |
@@ -82,15 +82,15 @@ set to that item's own prompt:
 
 ## Send the result to the inference endpoints
 
-The original request is always valid to send to a worker. The ids only let the worker skip rendering.
+Send the returned `request` unchanged. Text echo needs the original text. A named tool choice requires the worker to render the prompt.
 
 ### Completions
 
-Add the ids as the `prompt` of each item's `request`:
+Send one request for each prompt.
 
 ```bash
 curl -s $RENDERER/v1/completions/render -H 'Content-Type: application/json' -d @request.json \
-  | jq -c '.[] | .request + {prompt: .token_ids}' \
+  | jq -c '.[] | .request' \
   | while read -r body; do
       curl -s $WORKER/v1/completions -H 'Content-Type: application/json' -d "$body"
     done
@@ -98,11 +98,11 @@ curl -s $RENDERER/v1/completions/render -H 'Content-Type: application/json' -d @
 
 ### Chat
 
-Add the ids as `prompt_token_ids`:
+Send the original messages and options.
 
 ```bash
 curl -s $RENDERER/v1/chat/completions/render -H 'Content-Type: application/json' -d @request.json \
-  | jq '.request + {prompt_token_ids: .token_ids}' \
+  | jq '.request' \
   | curl -s $WORKER/v1/chat/completions -H 'Content-Type: application/json' -d @-
 ```
 
@@ -110,13 +110,8 @@ curl -s $RENDERER/v1/chat/completions/render -H 'Content-Type: application/json'
 import requests
 
 rendered = requests.post(f"{RENDERER}/v1/chat/completions/render", json=body).json()
-send = {**rendered["request"], "prompt_token_ids": rendered["token_ids"]}
-reply = requests.post(f"{WORKER}/v1/chat/completions", json=send).json()
+reply = requests.post(f"{WORKER}/v1/chat/completions", json=rendered["request"]).json()
 ```
-
-A request with a named `tool_choice` (the model must call one specific function) is the exception. The worker
-appends a forced tool-call prefix when it renders, and rejects the request together with `prompt_token_ids`. Send
-`rendered["request"]` as it is for those.
 
 ## Limits
 

@@ -11,7 +11,7 @@ import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -415,14 +415,24 @@ async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error()
         },
         "http://ctx1:8000": {"disaggregated_params": {"encoded_opaque_state": "ticket-old"}},
     }
+    old = {"digest": "a", "compared": {"tokenizer": {"complete": True}}}
+    new = dict(old, digest="b")
+    for info in router._server_info.values():
+        info["render_fingerprint"] = old
     seen_timeouts: list[float | None] = []
 
-    async def _fake_fetch(server: str, timeout: float | None) -> object:
+    async def _fake_fetch(server: str, timeout: float | None, *, routing_only: bool) -> object:
+        assert routing_only
         # Refresh must not hold router._lock while awaiting HTTP I/O.
         assert not router._lock.locked()
         seen_timeouts.append(timeout)
         if server == "http://ctx0:8000":
-            return {"disaggregated_params": {"encoded_opaque_state": "ticket-v2"}}
+            return {
+                "disaggregated_params": {"encoded_opaque_state": "ticket-v2"},
+                "render_fingerprint": new,
+                "registration_id": "current",
+                "supports_prompt_fallback": True,
+            }
         raise RuntimeError("transient error")
 
     router._fetch_server_info = AsyncMock(side_effect=_fake_fetch)
@@ -431,6 +441,14 @@ async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error()
     assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {
         "encoded_opaque_state": "ticket-v2"
     }
+    assert router.render_fingerprints() == {"http://ctx0:8000": new, "http://ctx1:8000": old}
+    assert router.server_infos()["http://ctx0:8000"]["supports_prompt_fallback"] is True
+    assert router.server_infos()["http://ctx0:8000"]["registration_id"] == "current"
+    router._fetch_server_info = AsyncMock(return_value={"render_fingerprint": "malformed"})
+    await router.refresh_server_infos()
+    assert "supports_prompt_fallback" not in router.server_infos()["http://ctx0:8000"]
+    assert "registration_id" not in router.server_infos()["http://ctx0:8000"]
+    assert router.render_fingerprints() == {"http://ctx0:8000": new, "http://ctx1:8000": old}
     # Missing kv_transfer_timeout_ms preserves the cached timeout.
     assert router.server_infos()["http://ctx0:8000"]["kv_transfer_timeout_ms"] == 30000
     # Failed refresh preserves the last known snapshot.
@@ -449,6 +467,8 @@ async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error()
     }
     assert router.server_infos()["http://ctx0:8000"]["kv_transfer_timeout_ms"] == 15000
 
+    assert router.render_fingerprints() == {"http://ctx0:8000": None, "http://ctx1:8000": None}
+
     # Non-dict JSON payloads are ignored rather than corrupting _server_info.
     router._fetch_server_info = AsyncMock(return_value=["not-a-dict"])
     await router.refresh_server_infos()
@@ -458,28 +478,33 @@ async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error()
 
 
 @pytest.mark.asyncio
-async def test_router_monitor_refreshes_context_server_prepared_with_empty_disagg_params() -> None:
+@pytest.mark.parametrize("role", [ServerRole.CONTEXT, ServerRole.GENERATION])
+async def test_router_monitor_refreshes_only_routing_metadata(role: ServerRole) -> None:
     import asyncio
 
     class _FakeMetadataServer:
         def get(self, key: str) -> dict[str, str]:
             del key
-            return {"server_type": "context"}
+            return {"server_type": role.name.lower()}
 
     router = RoundRobinRouter(
-        ServerRole.CONTEXT,
+        role,
         ["http://ctx0:8000"],
         metadata_server=_FakeMetadataServer(),  # type: ignore[arg-type]
     )
     router.fetch_live_servers = AsyncMock(return_value={"k0": "http://ctx0:8000"})  # type: ignore[method-assign]
     router.check_servers_health = AsyncMock(return_value=["http://ctx0:8000"])  # type: ignore[method-assign]
     router._health_check_timeout = 1.0
-    router._fetch_server_info = AsyncMock(
+    get = MagicMock()
+    response = MagicMock()
+    response.json = AsyncMock(
         side_effect=[
-            {"disaggregated_params": {}},
+            {"disaggregated_params": {}, "tokens_per_block": 64},
             {"disaggregated_params": {"encoded_opaque_state": "ticket-after-reconnect"}},
         ]
     )
+    get.return_value.__aenter__.return_value = response
+    router._session = MagicMock(get=get)
     await router.prepare_servers()
     assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {}
 
@@ -500,6 +525,10 @@ async def test_router_monitor_refreshes_context_server_prepared_with_empty_disag
         finally:
             router_mod.asyncio.sleep = saved_sleep
 
+    registration, refresh = get.call_args_list
+    assert not registration.kwargs.get("headers")
+    assert refresh.kwargs["headers"] == {"X-TRTLLM-Routing-Only": "1"}
+    assert router.server_infos()["http://ctx0:8000"]["tokens_per_block"] == 64
     assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {
         "encoded_opaque_state": "ticket-after-reconnect"
     }
@@ -514,10 +543,13 @@ async def test_router_refresh_ignores_stale_response_after_server_readded() -> N
     release = asyncio.Event()
     calls = 0
 
-    async def _fetch(server: str, timeout: float | None) -> dict[str, object]:
+    async def _fetch(
+        server: str, timeout: float | None, *, routing_only: bool = False
+    ) -> dict[str, object]:
         nonlocal calls
         del server, timeout
         calls += 1
+        assert routing_only == (calls == 2)
         if calls == 1:
             return {"disaggregated_params": {"encoded_opaque_state": "ticket-reg1"}}
         if calls == 2:

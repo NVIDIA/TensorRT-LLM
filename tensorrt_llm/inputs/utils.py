@@ -6,7 +6,7 @@ import base64
 import threading
 import weakref
 from collections import OrderedDict, defaultdict
-from functools import partial
+from functools import lru_cache, partial
 from io import BytesIO
 from pathlib import Path
 from typing import (Any, Callable, Collection, Coroutine, Dict, Iterable, List,
@@ -23,6 +23,7 @@ from transformers import AutoProcessor, PreTrainedTokenizerBase, ProcessorMixin
 from transformers.utils import logging
 from transformers.utils.chat_template_utils import render_jinja_template
 
+from tensorrt_llm._tokenizer_metadata import tokenizer_backend
 from tensorrt_llm.inputs.chat_template_guard import \
     validate_chat_template_kwargs
 from tensorrt_llm.inputs.content_format import (ContentFormat,
@@ -742,6 +743,13 @@ def interleave_mm_placeholders(
     return separator.join(parts)
 
 
+def is_hf_mistral_tokenizer(tokenizer: object) -> bool:
+    """Identify the HF renderer, including bare router tokenizers."""
+    if isinstance(tokenizer, TransformersTokenizer):
+        tokenizer = tokenizer_backend(tokenizer)
+    return getattr(tokenizer, "backend", None) == "mistral_common"
+
+
 def _has_python_chat_template(tokenizer: PreTrainedTokenizerBase) -> bool:
     """Return whether a tokenizer overrides Hugging Face's Jinja renderer."""
     apply_chat_template_method = getattr(type(tokenizer), "apply_chat_template",
@@ -762,7 +770,7 @@ def uses_tokenizer_native_renderer(tokenizer: Union[TransformersTokenizer,
     `apply_chat_template` in Python, as the kimi_k3 checkpoint tokenizer does.
     """
     if isinstance(tokenizer, TransformersTokenizer):
-        tokenizer = tokenizer.tokenizer
+        tokenizer = tokenizer_backend(tokenizer)
     return (chat_template is None
             and getattr(processor, "chat_template", None) is None
             and getattr(tokenizer, "chat_template", None) is None
@@ -855,7 +863,8 @@ def _resolve_render_dispatch(
     tools: Optional[list[dict[str, Any]]],
 ) -> _RenderDispatch:
     """Pick the renderer, in the order `apply_chat_template` checks them."""
-    if model_type in NATIVE_MISTRAL_MODEL_TYPES:
+    if (model_type in NATIVE_MISTRAL_MODEL_TYPES
+            and not is_hf_mistral_tokenizer(tokenizer)):
         return _RenderDispatch("mistral_native", tokenizer)
     if isinstance(tokenizer, DeepseekV41Tokenizer):
         return _RenderDispatch("deepseek_v41", tokenizer)
@@ -868,7 +877,7 @@ def _resolve_render_dispatch(
         return _RenderDispatch("passthrough", tokenizer)
     if isinstance(tokenizer, TransformersTokenizer):
         # The TokenizerBase renders the template.
-        tokenizer = tokenizer.tokenizer
+        tokenizer = tokenizer_backend(tokenizer)
     if uses_tokenizer_native_renderer(tokenizer, processor, chat_template):
         return _RenderDispatch("native", tokenizer)
     return _RenderDispatch(
@@ -1498,6 +1507,7 @@ def _template_role_needs_blocks(
     template: str,
     role: str,
     *,
+    has_tool_calls: bool = False,
     tools: Optional[list[dict[str, Any]]] = None,
     documents: Optional[list[dict[str, str]]] = None,
     add_generation_prompt: bool = True,
@@ -1506,7 +1516,8 @@ def _template_role_needs_blocks(
     """Whether ``role`` in ``template`` renders block-list content but not plain strings."""
     opt_key = _probe_options_cache_key(tools, documents, add_generation_prompt,
                                        chat_template_kwargs)
-    cache_key = None if opt_key is None else (template, role, opt_key)
+    cache_key = None if opt_key is None else (template, role, has_tool_calls,
+                                              opt_key)
 
     def _compute() -> bool:
         probe_prefix = _pick_probe_prefix(tools, documents,
@@ -1533,11 +1544,23 @@ def _template_role_needs_blocks(
                 add_generation_prompt=add_generation_prompt,
                 chat_template_kwargs=chat_template_kwargs,
             )
-            make = lambda as_blocks: [  # noqa: E731
-                _probe_msg("user", "hi", as_blocks=user_blocks),
-                _probe_msg("assistant", marker, as_blocks=as_blocks),
-                _probe_msg("user", "next", as_blocks=user_blocks),
-            ]
+
+            def make(as_blocks: bool) -> list[dict[str, Any]]:
+                assistant = _probe_msg("assistant", marker, as_blocks=as_blocks)
+                if has_tool_calls:
+                    assistant["tool_calls"] = [{
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {
+                            "name": "probe",
+                            "arguments": {}
+                        },
+                    }]
+                return [
+                    _probe_msg("user", "hi", as_blocks=user_blocks),
+                    assistant,
+                    _probe_msg("user", "next", as_blocks=user_blocks),
+                ]
         else:
             user_blocks = _template_role_needs_blocks(
                 template,
@@ -2164,6 +2187,33 @@ def _strip_internal_message_keys(
     } for message in conversation]
 
 
+@lru_cache(maxsize=128)
+def _check_mistral_template(template: str, names: tuple[str, ...],
+                            controls: tuple[str, ...]) -> None:
+    """Text encoding cannot distinguish template controls from literal user text."""
+    from jinja2 import Environment, nodes
+
+    from tensorrt_llm.inputs.chat_template_guard import _GenerationTagExtension
+
+    try:
+        tree = Environment(
+            autoescape=True,
+            extensions=["jinja2.ext.loopcontrols", _GenerationTagExtension],
+        ).parse(template)
+    except TemplateError as error:
+        raise ChatRejectedError(str(error)) from error
+    for output in tree.find_all(nodes.Output):
+        values = [node.data for node in output.find_all(nodes.TemplateData)]
+        values.extend(node.value for node in output.find_all(nodes.Const)
+                      if isinstance(node.value, str))
+        if (any(node.name in names for node in output.find_all(nodes.Name))
+                or any(token in value for token in controls if token
+                       for value in values)):
+            raise ChatRejectedError(
+                "This Mistral template emits control tokens. Use the native chat renderer instead."
+            )
+
+
 def apply_chat_template(
     *,
     model_type: str,
@@ -2196,6 +2246,10 @@ def apply_chat_template(
     A Jinja template or tokenizer-native renderer that drops developer messages
     gets them as system messages (see `_developer_as_system`).
     """
+    if (chat_template_kwargs and "chat_template" in chat_template_kwargs
+            and is_hf_mistral_tokenizer(tokenizer)):
+        raise ChatRejectedError(
+            "Specify chat_template outside chat_template_kwargs.")
 
     dispatch = _resolve_render_dispatch(model_type=model_type,
                                         tokenizer=tokenizer,
@@ -2248,8 +2302,27 @@ def apply_chat_template(
         return "".join([conv["content"] for conv in conversation])
 
     tokenizer = dispatch.tokenizer
+    hf_mistral = is_hf_mistral_tokenizer(tokenizer)
     if dispatch.kind == "native":
         native_kwargs = dict(chat_template_kwargs or {})
+        if hf_mistral:
+            from mistral_common.exceptions import MistralCommonException
+
+            messages = _openai_chat_messages(conversation,
+                                             mm_placeholder_counts)
+            native_kwargs.update(return_dict=False,
+                                 return_tensors=None,
+                                 tokenize=enable_tokenize,
+                                 add_generation_prompt=add_generation_prompt)
+            try:
+                return tokenizer.apply_chat_template(
+                    messages,
+                    tools=tools,
+                    **native_kwargs,
+                )
+            except (MistralCommonException, KeyError, TypeError,
+                    ValueError) as error:
+                raise ChatRejectedError(str(error)) from error
         if is_qwen4_tokenizer(tokenizer):
             # Map API thinking controls onto the three kwargs Qwen4Tokenizer reads.
             native_kwargs = normalize_qwen4_chat_template_kwargs(native_kwargs)
@@ -2335,6 +2408,16 @@ def apply_chat_template(
         raise ValueError(
             "No chat template found for the given tokenizer and tools.")
 
+    if hf_mistral:
+        special_tokens = tokenizer.special_tokens_map
+        chat_template_kwargs = {
+            **special_tokens,
+            **(chat_template_kwargs or {})
+        }
+        controls = tuple(tokenizer.all_special_tokens)
+        names = tuple(name for name in special_tokens
+                      if chat_template_kwargs[name] in controls)
+        _check_mistral_template(hf_chat_template, names, controls)
     validate_chat_template_kwargs(hf_chat_template,
                                   chat_template_kwargs,
                                   injected_keys=injected_chat_template_kwargs)
@@ -2343,8 +2426,10 @@ def apply_chat_template(
     # Determine content format before probing so OpenAI-format block templates
     # receive list-of-blocks content during the role probe.
     content_format = _resolve_content_format(model_type, hf_chat_template)
-    per_role_blocks = (content_format == ContentFormat.OPENAI or any(
-        isinstance(m.get("content"), list) for m in conversation))
+    per_role_blocks = (hf_mistral or content_format == ContentFormat.OPENAI
+                       or any(
+                           isinstance(m.get("content"), list)
+                           for m in conversation))
     conversation, mm_placeholder_counts = _developer_as_system(
         conversation,
         lambda tmpl: _template_developer_policy(
@@ -2369,21 +2454,20 @@ def apply_chat_template(
     )
 
     render_conversation = conversation
-    if content_format == ContentFormat.OPENAI:
-        # Path OPENAI: reconstruct content on shallow copies so callers (such as
-        # echo=True reading last_message_content) keep their string content.
-        # On the developer-role compatibility path, roles that only iterate over
-        # block dicts (no string-content branch) also need plain-text messages
-        # wrapped on a per-role basis, without mutating the caller's dicts.
+    if hf_mistral or content_format == ContentFormat.OPENAI:
+        # Reconstruct blocks only for roles and tool branches that need them.
+        # Keep the original text for callers such as echo=True.
         converted: list[ConversationMessage] = []
         for conv, mm_placeholder_count in zip(conversation,
                                               mm_placeholder_counts):
             role = conv.get("role")
             needs_wrap = bool(mm_placeholder_count) or (
-                has_developer and isinstance(conv.get("content"), str)
+                (hf_mistral or has_developer)
+                and isinstance(conv.get("content"), str)
                 and isinstance(role, str) and _template_role_needs_blocks(
                     hf_chat_template,
                     role,
+                    has_tool_calls=hf_mistral and bool(conv.get("tool_calls")),
                     tools=tools,
                     documents=documents,
                     add_generation_prompt=add_generation_prompt,
@@ -2399,6 +2483,20 @@ def apply_chat_template(
                 converted.append(conv)
         render_conversation = converted
     # STRING path: placeholders already inserted in content by caller
+
+    if hf_mistral:
+        # The Mistral backend does not implement Jinja template lookup.
+        prompts, _ = render_jinja_template(
+            conversations=[_strip_internal_message_keys(render_conversation)],
+            tools=tools,
+            documents=documents,
+            chat_template=hf_chat_template,
+            add_generation_prompt=add_generation_prompt,
+            **(chat_template_kwargs or {}),
+        )
+        if enable_tokenize:
+            return tokenizer.encode(prompts[0], add_special_tokens=False)
+        return prompts[0]
 
     template_renderer = tokenizer.apply_chat_template
     if (model_type in ("kimi_k3", "kimi_linear")

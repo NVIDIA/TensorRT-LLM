@@ -38,6 +38,27 @@ def test_get_tokenizer_routes_through_transformers_tokenizer():
     assert out is inner
 
 
+def test_benchmarks_use_cached_tekken_backend():
+    from test_common.mistral_tekken import load_tekken
+
+    from tensorrt_llm.bench.utils.data import initialize_tokenizer
+
+    adapter = load_tekken("bundled")
+    wrapper = mock.Mock(
+        is_hub_tokenizer=True,
+        tokenizer=adapter.tokenizer,
+        transformers_tokenizer=adapter.transformers_tokenizer,
+    )
+    with mock.patch(
+        "tensorrt_llm.tokenizer.TransformersTokenizer.from_pretrained", return_value=wrapper
+    ):
+        for load in (get_tokenizer, initialize_tokenizer):
+            tokenizer = load("dummy/model")
+            assert tokenizer.pad_token_id == 11
+            assert tokenizer.vocab_size == 131072
+            assert tokenizer.encode("hi", add_special_tokens=False) == [8101]
+
+
 def _write_tokenizer(path):
     tokenizer = Tokenizer(models.WordLevel({"hello": 0, "world": 1, "[UNK]": 2}, unk_token="[UNK]"))
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()

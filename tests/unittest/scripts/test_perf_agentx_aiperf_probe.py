@@ -79,12 +79,10 @@ def _probe(client: ModuleType, monkeypatch, site: Path) -> tuple[bool, str]:
     logged = []
     monkeypatch.setattr(client.subprocess, "run", run)
     monkeypatch.setattr(client, "_log", logged.append)
-    return client.aiperf_is_usable(), "\n".join(logged)
+    return client.aiperf_is_usable("/client/bin/python"), "\n".join(logged)
 
 
 def test_upstream_aiperf_is_not_usable(client: ModuleType, monkeypatch, tmp_path: Path):
-    # requirements-dev.txt installs the PyPI aiperf, which has no AgentX scenario
-    # and rejects --scenario; it must trigger the fork install, not skip it.
     _write_stub_site(tmp_path, fork=False)
     usable, log = _probe(client, monkeypatch, tmp_path)
     assert not usable
@@ -121,33 +119,44 @@ def test_probe_timeout_attempts_one_recovery(
     capfd: pytest.CaptureFixture[str],
     recovered_after_install: bool,
 ) -> None:
-    """A timed-out probe allows one install and still rejects an unusable stack."""
+    """Retry a timed-out import once in the same isolated client environment."""
     timeout = subprocess.TimeoutExpired([sys.executable, "-c", "probe"], timeout=120)
     after_install = subprocess.CompletedProcess([], 0) if recovered_after_install else timeout
     run = Mock(side_effect=[timeout, after_install])
     install = Mock()
     heartbeat = Mock(return_value=nullcontext())
-    monkeypatch.delenv("AGENTX_FORCE_REINSTALL", raising=False)
-    monkeypatch.delenv("AGENTX_AIPERF_REF", raising=False)
+    monkeypatch.setenv("PYTHONPATH", "/server")
+    monkeypatch.setenv("BASH_ENV", "/server/setup.sh")
+    monkeypatch.setenv("PIP_INDEX_URL", "https://mirror.test/simple")
+    monkeypatch.setenv("UV_INDEX_URL", "https://uv.test/simple")
+    monkeypatch.delenv("UV_DEFAULT_INDEX", raising=False)
+    monkeypatch.setenv("AGENTX_FORCE_REINSTALL", "1")
+    monkeypatch.setenv("AGENTX_AIPERF_REF", "file:///tmp/aiperf.whl")
     monkeypatch.setattr(client.subprocess, "run", run)
-    monkeypatch.setattr(client, "_pip", install)
+    monkeypatch.setattr(client.subprocess, "check_call", install)
     monkeypatch.setattr(client, "_Heartbeat", heartbeat)
 
     if recovered_after_install:
-        client.ensure_aiperf("http://h:1", "test-model")
+        client.ensure_aiperf("http://h:1", "test-model", "/client")
     else:
         with pytest.raises(RuntimeError, match="still not importable after install"):
-            client.ensure_aiperf("http://h:1", "test-model")
+            client.ensure_aiperf("http://h:1", "test-model", "/client")
 
     assert run.call_count == 2
     assert all(call.kwargs["timeout"] == 120 for call in run.call_args_list)
     heartbeat.assert_called_once_with("http://h:1", "test-model")
-    aiperf_installs = [
-        call
-        for call in install.call_args_list
-        if f"aiperf @ {client.DEFAULT_AIPERF_REF}" in call.args
-    ]
-    assert len(aiperf_installs) == 1
+    assert all(call.args[0][0] == "/client/bin/python" for call in run.call_args_list)
+    assert install.call_count == 2
+    create, dependencies = (call.args[0] for call in install.call_args_list)
+    assert create == ["uv", "venv", "--python", "3.12", "/client"]
+    assert dependencies[:5] == ["uv", "pip", "install", "--python", "/client/bin/python"]
+    assert "aiperf @ file:///tmp/aiperf.whl" in dependencies
+    assert "--no-deps" not in dependencies
+    for call in install.call_args_list + run.call_args_list:
+        env = call.kwargs["env"]
+        assert "PYTHONPATH" not in env and "BASH_ENV" not in env
+        assert env["UV_INDEX_URL"] == "https://uv.test/simple"
+        assert "UV_DEFAULT_INDEX" not in env
     expected_timeouts = 1 if recovered_after_install else 2
     assert capfd.readouterr().out.count("import probe timed out after 120s") == expected_timeouts
 
@@ -157,7 +166,7 @@ def _default_cmd(client: ModuleType, monkeypatch) -> list[str]:
     args = client.parse_args(
         ["--model", "/m", "--concurrency", "8", "--dataset", "d", "--host", "h", "--port", "1"]
     )
-    return client.build_aiperf_cmd(args, "http://h:1", "/tmp/a")
+    return client.build_aiperf_cmd(args, "http://h:1", "/tmp/a", "/client/bin/python")
 
 
 def test_command_runs_the_scenario_the_probe_checks(client: ModuleType, monkeypatch):
@@ -174,7 +183,5 @@ def test_command_keeps_special_tokens_in_the_text(client: ModuleType, monkeypatc
 
 
 def test_command_runs_aiperf_from_the_checked_interpreter(client: ModuleType, monkeypatch):
-    # The probe and the install use sys.executable; a bare "aiperf" on PATH could be
-    # another installation, e.g. the upstream build without the AgentX scenario.
     cmd = _default_cmd(client, monkeypatch)
-    assert cmd[:4] == [sys.executable, "-m", "aiperf", "profile"]
+    assert cmd[:4] == ["/client/bin/python", "-m", "aiperf", "profile"]

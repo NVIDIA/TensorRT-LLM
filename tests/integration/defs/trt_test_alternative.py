@@ -34,7 +34,8 @@ import psutil
 # Patterns matched as case-insensitive substrings of the key/flag name.
 _SENSITIVE_NAME_RE = re.compile(
     r"(?i)(secret|token|password|passwd|psw|credential"
-    r"|api[_-]?key|private[_-]?key|access[_-]?key)")
+    r"|api[_-]?key|private[_-]?key|access[_-]?key"
+    r"|pip_(?:extra_)?index_url|uv_(?:default_)?index)")
 _REDACTED = "***"
 
 

@@ -30,7 +30,8 @@ from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.inputs.tensor_payload import async_load_base64_tensor_sized
 from tensorrt_llm.inputs.utils import (NATIVE_MISTRAL_MODEL_TYPES,
                                        apply_mm_placeholders,
-                                       close_pending_loads)
+                                       close_pending_loads,
+                                       is_hf_mistral_tokenizer)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.prompt_embeds import (PROMPT_EMBEDS_PART_TYPE,
                                               ChatPromptEmbedsPart,
@@ -371,7 +372,7 @@ def parse_chat_message_content_parts(
                 content_parts.append(embeds_part.marker)
                 continue
             parse_res = parse_chat_message_content_part(part, mm_data_tracker)
-            if parse_res:
+            if parse_res or (keep_content_parts and parse_res == ""):
                 if isinstance(parse_res, str):
                     text_parts.append(parse_res)
                     content_parts.append(parse_res)
@@ -625,6 +626,7 @@ def parse_chat_messages_coroutines(
     prompt_embeds_parts: Optional[list[ChatPromptEmbedsPart]] = None,
     processor: Any = None,
     mm_processor_kwargs: Optional[dict[str, Any]] = None,
+    tokenizer: Any = None,
 ) -> Tuple[List[ConversationMessage], Coroutine[Any, Any, tuple[Optional[Dict[
         str, List[Any]]], Optional[Dict[str, List[Any]]]]], list[dict[str,
                                                                       int]]]:
@@ -651,6 +653,7 @@ def parse_chat_messages_coroutines(
         prompt_embeds_parts: List that receives the `prompt_embeds` parts,
             in order, each rendered as its marker; None refuses such parts.
             Parts beside multimodal content are refused.
+        tokenizer: The active tokenizer, which can require ordered text parts.
 
     Returns:
         `(conversation, mm_coroutine, mm_placeholder_counts)` where
@@ -694,7 +697,10 @@ def parse_chat_messages_coroutines(
     # verbatim, message-level tool declarations) is stated by its serving
     # extension; the default extension keeps the strict parsing.
     serving_extension = get_serving_extension(model_type)
-    native_mistral = model_type in NATIVE_MISTRAL_MODEL_TYPES
+    mistral = (model_type in NATIVE_MISTRAL_MODEL_TYPES
+               or is_hf_mistral_tokenizer(tokenizer))
+    keep_text_parts = mistral or (tokenizer is None
+                                  and model_type in ("mistral", "mixtral"))
     current_media = []
     try:
         for msg in messages:
@@ -704,8 +710,8 @@ def parse_chat_messages_coroutines(
                 lenient_tool_call_arguments=serving_extension.
                 lenient_tool_call_arguments,
                 keep_message_tools=serving_extension.keeps_message_tools,
-                keep_text_parts=native_mistral,
-                raw_tool_call_arguments=native_mistral,
+                keep_text_parts=keep_text_parts,
+                raw_tool_call_arguments=mistral,
                 prompt_embeds_parts=prompt_embeds_parts)
             conversation.append(parsed_msg)
             current_media = parsed_msg["media"]

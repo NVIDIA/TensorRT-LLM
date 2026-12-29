@@ -481,9 +481,15 @@ class DisaggCoordinatorService(DisaggCoordinator):
             for key in ("match_length", "num_tokens", ROUTING_CONTENT_REQUIRED)
             if key in info
         }
-        disaggregated_params = info.get("server_info", {}).get("disaggregated_params")
+        server_info = info.get("server_info", {})
+        disaggregated_params = server_info.get("disaggregated_params")
         if disaggregated_params is not None:
             compact["server_info"] = {"disaggregated_params": disaggregated_params}
+        fingerprint = fingerprint_summary(server_info.get("render_fingerprint"))
+        if fingerprint is not None:
+            compact.setdefault("server_info", {})["render_fingerprint"] = fingerprint
+            if registration := server_info.get("registration_id"):
+                compact["server_info"]["registration_id"] = registration
         return compact
 
     async def get_disagg_request_id(self) -> int:
@@ -1329,7 +1335,7 @@ class CoordinatorClient(DisaggCoordinator):
         if published is None:
             return
         for role, router in (("context", self._ctx_router), ("generation", self._gen_router)):
-            local = getattr(router, "_local", None)
+            local = getattr(router, "_local", router)
             setter = getattr(local, "set_published_render_fingerprints", None)
             if setter is not None:
                 setter(published.get(role, {}))

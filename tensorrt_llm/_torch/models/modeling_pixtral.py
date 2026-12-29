@@ -37,8 +37,7 @@ class PixtralAttention(trtllm_attention.Attention):
             layer_idx=layer_idx,
             dtype=getattr(config, "torch_dtype", torch.float32),
             config=model_config,
-            # Pixtral first needs to compute positional embeddings using its own
-            # `PixtralRotaryEmbedding`.
+            # Pixtral computes axial position embeddings once for all layers.
             rope_fusion=False,
         )
 
@@ -196,14 +195,18 @@ class PixtralVisionModel(torch.nn.Module, MultimodalEncoderMixin):
             dtype=self.config.torch_dtype,
         )
         self.transformer = PixtralTransformer(model_config)
-        if getattr(self.config, "rope_parameters", None) is None:
-            rope_theta = getattr(self.config, "rope_theta", 10000.0)
+        # Mistral checkpoints can supply a generic config with the legacy RoPE type.
+        rope_parameters = getattr(self.config, "rope_parameters", None) or {}
+        if rope_parameters.get("rope_type", "default") == "default":
             self.config.rope_parameters = {
-                "rope_type": "default",
-                "rope_theta": rope_theta,
+                **rope_parameters,
+                "rope_type": "axial",
+                "rope_theta": rope_parameters.get(
+                    "rope_theta", getattr(self.config, "rope_theta", 10000.0)
+                ),
             }
         self._patch_positional_embedding = (
-            transformers.models.pixtral.modeling_pixtral.PixtralRotaryEmbedding(self.config)
+            transformers.models.pixtral.modeling_pixtral.PixtralVisionRotaryEmbedding(self.config)
         )
 
         self.metadata_cls = attention_utils.get_attention_backend(
@@ -236,13 +239,16 @@ class PixtralVisionModel(torch.nn.Module, MultimodalEncoderMixin):
         patch_embeds = torch.cat(flattened_embeds, dim=0)
         patch_embeds = self.ln_pre(patch_embeds)
 
-        # The `position_ids_in_meshgrid` code does not look at the inputs' device to create the
-        # `position_ids`, so it ends up defaulting to CPU, which will incur an H2D copy later down
-        # the line. We therefore use this `torch.device` context manager here.
-        with torch.device(device=pixel_values.device):
-            position_ids = transformers.models.pixtral.modeling_pixtral.position_ids_in_meshgrid(
-                patch_embeds_list, max_width=self.config.image_size // self.config.patch_size
-            )
+        # Match the row-major patch order and restart both axes for each image.
+        position_ids = torch.cat(
+            [
+                torch.cartesian_prod(
+                    torch.arange(patch.shape[-2], device=patch.device),
+                    torch.arange(patch.shape[-1], device=patch.device),
+                )
+                for patch in patch_embeds_list
+            ]
+        )
         position_embeddings = self._patch_positional_embedding(patch_embeds, position_ids)
 
         attn_metadata = self._prepare_attn_metadata(

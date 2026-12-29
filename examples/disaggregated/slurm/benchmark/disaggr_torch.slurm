@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 # Parse named arguments
@@ -71,7 +73,8 @@ replace_placeholder() {
     done
 }
 
-env > ${full_logdir}/environment.txt
+# Package index URLs and credentials can contain secrets.
+env -0 | grep -zEv '^(AIPERF_)?(UV_|PIP_)' | tr '\0' '\n' > "${full_logdir}/environment.txt"
 
 # Start container
 echo "Starting container..."

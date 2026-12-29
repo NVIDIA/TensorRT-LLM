@@ -80,7 +80,13 @@ from tensorrt_llm.serve.responses_utils import (
     UCompletionResponseOrGenerator,
     get_steady_clock_now_in_seconds,
 )
-from tensorrt_llm.serve.router import ReservationNotFoundError, Router, UnreservedGenerationServer
+from tensorrt_llm.serve.router import (
+    CoordinatorDelegatingRouter,
+    KvCacheAwareRouter,
+    ReservationNotFoundError,
+    Router,
+    UnreservedGenerationServer,
+)
 
 # yapf: enable
 
@@ -104,7 +110,7 @@ _COMPLETED_RESPONSES_STATUSES = frozenset(("completed", "incomplete"))
 
 
 class _TurnEndScan:
-    """How a stream's turn ended, for a router that sizes turns.
+    """Track a stream's terminal status for turn sizing and KV cache updates.
 
     `status` is "error" once an in-band error event starts, which a chat or completions worker sends
     before [DONE]. For a Responses stream it is the status in the terminal event's payload, once the
@@ -187,15 +193,20 @@ class _SerializableRequest(Protocol):
     ) -> dict: ...
 
 
-def _encode_request_body(request: _SerializableRequest) -> bytes:
+def _encode_request_body(
+    request: _SerializableRequest, router: Router | None = None, req_id: int | None = None
+) -> bytes:
     """Encode a request forwarded to a worker.
 
     Fields go out under their wire names, e.g. ``schema``, which the model
     holds as ``schema_``.
     """
-    return _msgpack_encoder.encode(
-        request.model_dump(mode="json", exclude_unset=True, by_alias=True)
-    )
+    payload = request.model_dump(mode="json", exclude_unset=True, by_alias=True)
+    if isinstance(request, CompletionRequest) and isinstance(
+        router, (KvCacheAwareRouter, CoordinatorDelegatingRouter)
+    ):
+        router.record_completion_submission(request, req_id, payload)
+    return _msgpack_encoder.encode(payload)
 
 
 _ResponseT = TypeVar("_ResponseT", bound=BaseModel)
@@ -909,8 +920,12 @@ class OpenAIHttpClient(OpenAIClient):
         # start counts as a line start.
         tail = b"\n"
         keep = len(_SSE_DONE_TAIL) - 1
-        # Only a router that sizes turns reads how the turn ended.
-        turn_scan = _TurnEndScan() if self._sizes_turns() else None
+        track_blocks = (
+            self._role == ServerRole.GENERATION
+            and isinstance(request, CompletionRequest)
+            and getattr(self._router, "tracks_routed_blocks", False) is True
+        )
+        turn_scan = _TurnEndScan() if self._sizes_turns() or track_blocks else None
         reserved = not isinstance(server, UnreservedGenerationServer)
         try:
             if reserved:
@@ -942,9 +957,11 @@ class OpenAIHttpClient(OpenAIClient):
                 # and cancellation. Individual HTTP attempts must not release it.
                 if not success:
                     self._metrics_collector.error_requests.inc()
+                # An in-band error can precede [DONE] on a successful HTTP stream.
+                cache_error = track_blocks and turn_scan is not None and turn_scan.status == "error"
                 await self._finish_request(
                     request,
-                    success=success,
+                    success=success and not cache_error,
                     req_id=req_id,
                     turn_completed=turn_completed,
                     reserved=reserved,
@@ -1023,7 +1040,7 @@ class OpenAIHttpClient(OpenAIClient):
             # Serialize once on the orchestrator's single event-loop thread.
             # Content-Type stays application/json so FastAPI still routes the
             # body through Request.json(); the header picks the decoder.
-            body = _encode_request_body(request)
+            body = _encode_request_body(request, self._router, req_id)
             headers = dict(MSGPACK_HEADERS)
             if self._request_perf_metrics:
                 headers[RETURN_METRICS_HEADER] = "1"

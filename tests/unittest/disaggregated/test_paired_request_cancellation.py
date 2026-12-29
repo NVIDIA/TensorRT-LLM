@@ -112,7 +112,7 @@ async def test_ctx_failure_releases_pending_gen_placement(
         session = mock.Mock(spec=aiohttp.ClientSession)
         service._gen_client = OpenAIHttpClient(router, ServerRole.GENERATION, session=session)
         pending = asyncio.create_task(
-            service._send_disagg_request(CompletionRequest(model="m", prompt="hello"))
+            service._send_disagg_request(CompletionRequest(model="m", prompt=[1, 2]))
         )
         try:
             await asyncio.wait_for(selection_paused.wait(), timeout=3)
@@ -293,7 +293,7 @@ async def test_http_failure_reaches_paired_worker_abort(
         try:
             request_task = asyncio.create_task(
                 service._send_disagg_request(
-                    CompletionRequest(model="test-model", prompt="hello", stream=stream)
+                    CompletionRequest(model="test-model", prompt=[1, 2], stream=stream)
                 )
             )
             if sse_error:

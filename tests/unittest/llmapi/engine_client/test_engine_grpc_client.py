@@ -10,6 +10,7 @@ import collections
 import contextlib
 import json
 import math
+import shutil
 import struct
 import threading
 import time
@@ -29,6 +30,7 @@ from test_common.engine_client import make_stub_proxy as _make_stub_proxy
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 from tensorrt_llm.conversation_params import ConversationParams
+from tensorrt_llm.executor.worker_capabilities import populate_worker_model_metadata
 from tensorrt_llm.llmapi.engine_client.grpc import frame_decoder as frame_decoder_mod
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import (
     CapabilityCache,
@@ -298,6 +300,65 @@ def test_package_lazy_exports_and_error_mappings() -> None:
         pb.common_pb2.ERROR_CODE_INTERNAL
     )
     assert "127.0.0.1" not in str(internal_err)
+
+
+def test_tekken_worker_capabilities(tmp_path: Path, monkeypatch) -> None:
+    from test_common.mistral_tekken import bundled_tekken_file, write_hf_tokenizer
+
+    from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import MistralTokenizer
+
+    root = tmp_path / "nested"
+    root.mkdir()
+    path = root / "tekken.json"
+    shutil.copyfile(bundled_tekken_file(), path)
+    (root / "chat_template.jinja").write_text("template")
+    (root / "generation_config.json").write_text('{"eos_token_id":7}')
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id":9}')
+    local = MistralTokenizer.from_pretrained(str(path))
+    worker = SimpleNamespace(llm_args=SimpleNamespace(tokenizer=local))
+    direct = _make_caps()
+    direct.model.Clear()
+    populate_worker_model_metadata(worker, None, direct, preserve_existing=True)
+    assert direct.model.bos_token_id == 1
+    assert not direct.HasField("tokenizer")
+    req = RequestMapper(CapabilityCache(direct)).prepare_request(handle=1, prompt_token_ids=[42])
+    assert (req.request.stop.end_id, req.request.stop.pad_id) == (2, 11)
+
+    worker._hf_model_dir = tmp_path
+    worker.llm_args.tokenizer = SimpleNamespace(
+        is_hub_tokenizer=True,
+        hub_tokenizer_dir=root,
+        transformers_tokenizer=local.transformers_tokenizer,
+    )
+    caps = _make_caps()
+    populate_worker_model_metadata(worker, None, caps)
+    assert caps.tokenizer.vocab_size == 131072
+    assert list(caps.tokenizer.eos_token_ids) == [2, 7]
+    cache = CapabilityCache(caps)
+    assert cache.check_tokenizer_fingerprint(local, tmp_path) == []
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "is_file", lambda _: pytest.fail("Unexpected file lookup"))
+        assert (
+            cache.check_tokenizer_fingerprint(
+                local, tmp_path, verify_files=False, generation_eos_token_ids=(7,)
+            )
+            == []
+        )
+
+    worker._hf_model_dir = root
+    worker.llm_args.tokenizer = None
+    native = pb.capabilities_pb2.Capabilities()
+    populate_worker_model_metadata(worker, None, native)
+    assert native.tokenizer == caps.tokenizer
+    assert list(native.model.eos_token_ids) == [7]
+    with path.open("a") as file:
+        file.write(" ")
+    with pytest.raises(EngineStartupError, match="files_sha256"):
+        cache.check_tokenizer_fingerprint(local, tmp_path)
+    write_hf_tokenizer(root)
+    dual = pb.capabilities_pb2.Capabilities()
+    populate_worker_model_metadata(worker, None, dual)
+    assert dual.tokenizer.vocab_size == 6
 
 
 def test_tokenizer_fingerprint_and_param_domains(tmp_path: Path) -> None:
@@ -687,7 +748,11 @@ def test_request_mapper_missing_tokenizer_and_unknown_vocab() -> None:
     """A missing tokenizer or vocabulary limit must still produce field-specific errors."""
     caps = _make_caps()
     caps.model.vocab_size = 0
+    worker = SimpleNamespace(llm_args=SimpleNamespace(tokenizer=SimpleNamespace(vocab_size=2)))
+    populate_worker_model_metadata(worker, None, caps, preserve_existing=True)
+    assert caps.model.vocab_size == 0
     mapper = RequestMapper(CapabilityCache(caps))
+    mapper.prepare_request(handle=1, prompt_token_ids=[2])
     with pytest.raises(EngineValidationError) as exc:
         mapper.prepare_request(handle=1, prompt_token_ids=[-1])
     assert exc.value.field == "prompt_tokens"
@@ -696,6 +761,10 @@ def test_request_mapper_missing_tokenizer_and_unknown_vocab() -> None:
             handle=1, prompt_token_ids=[1], sampling_params=SimpleNamespace(bad="x")
         )
     assert exc.value.field == "stop.bad_sequences"
+    caps.model.vocab_size = 3
+    with pytest.raises(EngineValidationError) as exc:
+        RequestMapper(CapabilityCache(caps)).prepare_request(handle=1, prompt_token_ids=[3])
+    assert exc.value.field == "prompt_tokens"
 
 
 @pytest.mark.parametrize("supported", [False, True])

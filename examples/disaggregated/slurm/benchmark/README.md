@@ -114,6 +114,11 @@ Before running benchmarks, ensure you have:
 4. **Required device mappings** configured (e.g., `/dev/gdrdrv` for GDRCopy)
 5. **Python 3** with PyYAML installed
 
+For `benchmark.use_aiperf: true`, install `uv` and Python 3.12 in the benchmark container.
+The profiling process uses a separate environment for the pinned AIPerf fork and its tokenizer dependencies.
+Configure the package index and credentials for `uv` in the container before submitting a job.
+Keep credentials out of benchmark YAML files.
+
 ### Step 1: Configure the Benchmark
 
 Create or edit a configuration YAML file based on `config.yaml`. Update the following required fields:

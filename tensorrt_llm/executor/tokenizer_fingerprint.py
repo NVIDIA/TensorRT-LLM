@@ -11,6 +11,11 @@ import os
 from collections.abc import Mapping, Sized
 from pathlib import Path
 
+from tensorrt_llm._tokenizer_metadata import (
+    native_tokenizer_dir,
+    tekken_file,
+    tokenizer_metadata_source,
+)
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 
 __all__ = [
@@ -83,9 +88,9 @@ def compute_local_tokenizer_fingerprint(
     generation_eos_token_ids: tuple[int, ...] = (),
 ) -> LocalTokenizerFingerprint:
     """Compute canonical CAP-02 tokenizer fingerprint from tokenizer, tokenizer_dir, and model_dir."""
-    hf_tokenizer = getattr(tokenizer, "tokenizer", None)
-    if hf_tokenizer is None:
-        hf_tokenizer = tokenizer
+    hf_tokenizer = tokenizer_metadata_source(tokenizer)
+    if tokenizer_dir is not None or model_dir is not None:
+        tokenizer_dir = native_tokenizer_dir(tokenizer) or tokenizer_dir
     vocab_size: int | None = None
     if isinstance(hf_tokenizer, Sized):
         try:
@@ -124,6 +129,9 @@ def compute_local_tokenizer_fingerprint(
         # The frontend may already have loaded the generation config before connecting.
         eos_ids.update(_token_ids(generation_eos_token_ids))
     if tok_root is not None:
+        tekken = tekken_file(tokenizer)
+        if tekken is not None:
+            files["tekken.json"] = _file_sha256_hex(tekken)
         for name in FINGERPRINT_FILES:
             path = tok_root / name
             if path.is_file():

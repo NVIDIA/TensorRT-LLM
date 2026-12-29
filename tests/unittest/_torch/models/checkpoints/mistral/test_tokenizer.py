@@ -16,9 +16,10 @@
 vocabulary it describes for guided decoding."""
 
 import pickle
+from unittest.mock import patch
 
 import pytest
-from test_common.mistral_tekken import load_tekken
+from test_common.mistral_tekken import bundled_tekken_file, load_tekken
 
 from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import MistralTokenizer
 
@@ -48,7 +49,82 @@ def test_pickle_round_trip_keeps_the_class(tokenizer, serializer):
     assert restored.encode(PROMPT) == restored.encode(PROMPT, add_special_tokens=True) == ids
     assert restored.decode(ids, skip_special_tokens=True) == PROMPT
     assert restored.vocab_size == tokenizer.vocab_size
-    assert all(isinstance(piece, str) for piece in restored._vocab_dict)
+
+
+def test_cached_tekken_backend_after_worker_restore(tokenizer, tmp_path, monkeypatch):
+    from tensorrt_llm.serve.render.fingerprint import _tokenizer_digest, fingerprints_match
+
+    path = bundled_tekken_file()
+    spec = ("org/repo", "a" * 40, "sub/tekken.json", str(tmp_path / "missing.json"))
+    monkeypatch.setattr(tokenizer, "_hub_reload_spec", spec)
+    monkeypatch.setattr("huggingface_hub.try_to_load_from_cache", lambda **kwargs: str(path))
+    restored = pickle.loads(pickle.dumps(tokenizer))
+    backend = restored.transformers_tokenizer
+    assert restored.hub_tokenizer_dir == path.parent
+    with patch("pathlib.Path.read_bytes", side_effect=FileNotFoundError):
+        missing = _tokenizer_digest(restored)
+        assert "encoding" not in missing and not missing["complete"]
+    identity = _tokenizer_digest(restored)
+    assert restored.encoding_identity is not None
+    assert identity["encoding"]["file_sha256"] == restored.encoding_identity["file_sha256"]
+    assert identity["truncation_side"] == backend.truncation_side
+    fingerprint = {"digest": "same", "compared": {"tokenizer": identity}}
+    assert not fingerprints_match(fingerprint, fingerprint)
+    assert restored.vocab_size == backend.vocab_size == restored.tokenizer.n_words
+    assert restored.bos_token_id == backend.bos_token_id
+    assert restored.eos_token_id == backend.eos_token_id
+    assert restored.pad_token_id == backend.pad_token_id
+    assert restored("hi", None).input_ids == backend("hi", None).input_ids
+    bos = restored.bos_token_id
+    assert restored.convert_ids_to_tokens(bos) == backend.convert_ids_to_tokens(bos)
+    assert restored.convert_ids_to_tokens([bos]) == backend.convert_ids_to_tokens([bos])
+    assert restored.clean_up_tokenization("hello .") == "hello."
+
+    ids = restored.encode("🙂🙂")
+    assert restored.decode(ids) == backend.decode(ids)
+    for spacing in (False, True):
+        assert restored.decode(ids, True, spaces_between_special_tokens=spacing) == "🙂🙂"
+    with pytest.raises(ValueError, match="unexpected_option"):
+        restored.decode(ids, unexpected_option=True)
+    text, states = "", None
+    for token_id in ids:
+        text, states = restored.decode_incrementally(
+            [token_id], text, states, skip_special_tokens=True
+        )
+    text, _ = restored.decode_incrementally([], text, states, flush=True, skip_special_tokens=True)
+    assert text == "🙂🙂"
+
+    # A control between UTF-8 bytes terminates the first incomplete character.
+    control = restored.tokenizer.get_special_token("[TOOL_CALLS]")
+    lead, tail = (restored.tokenizer.num_special_tokens + byte for byte in "é".encode())
+    for skip in (False, True):
+        for ids in ([control], [lead, control, tail], _text(restored, "lang:enhello")):
+            text, states = "", None
+            for token in ids:
+                text, states = restored.decode_incrementally(
+                    [token], text, states, skip_special_tokens=skip
+                )
+            text, _ = restored.decode_incrementally(
+                [], text, states, flush=True, skip_special_tokens=skip
+            )
+            assert text == restored.decode(ids, skip_special_tokens=skip)
+
+    backend.clean_up_tokenization_spaces = True
+    for cleanup in (None, False):
+        ids = []
+        text, states = "", None
+        for chunk in ("hello", " ", ".", " '", "r", "e", " .", *"  ' re", *" ' ."):
+            tokens = _text(restored, chunk)
+            ids.extend(tokens)
+            updated, states = restored.decode_incrementally(
+                tokens, text, states, clean_up_tokenization_spaces=cleanup
+            )
+            assert updated.startswith(text)
+            text = updated
+        text, _ = restored.decode_incrementally(
+            [], text, states, flush=True, clean_up_tokenization_spaces=cleanup
+        )
+        assert text == backend.decode(ids, clean_up_tokenization_spaces=cleanup)
 
 
 @pytest.mark.parametrize("skip_special_tokens", [False, True])

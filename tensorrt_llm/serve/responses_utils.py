@@ -1584,6 +1584,7 @@ async def _render_input_tokens(
         messages,
         model_config,
         multimodal_server_config,
+        tokenizer=tokenizer,
         processor=media_processor)
     reject_mixed_media(conversation, mm_coroutines)
     has_media = any(message.get("media") for message in conversation)

@@ -17,17 +17,20 @@
 Two processes produce the same prompt token ids for the same request only if
 they render with the same chat template, tokenizer, model type, model-specific
 extension and input processor. The fingerprint is a digest over exactly those
-inputs, so a router or a worker can check that it may trust ids rendered
-elsewhere. The chat template is the one the renderer resolves, not every place
-one could come from. Settings that do not change the ids (the tool parser, for
-example) are listed for information but excluded from the digest.
+inputs. Matching digests permit forwarding only when both sides identify the
+complete encoding for the requested operation. The fingerprint uses the chat
+template that the renderer resolves. It excludes settings that do not change
+the ids, such as the tool parser.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, Dict, Optional
+
+from tensorrt_llm._tokenizer_metadata import tokenizer_backend
 
 if TYPE_CHECKING:
     from .resources import RenderResources
@@ -99,11 +102,22 @@ def _tokenizer_digest(tokenizer: Any) -> Dict[str, Any]:
     Ids rendered under an incomplete identity are never trusted by
     :func:`fingerprints_match`, even when both sides report the same digest.
     """
-    inner = getattr(tokenizer, "tokenizer", tokenizer)
+    inner = tokenizer_backend(tokenizer)
     info: Dict[str, Any] = {"class": f"{type(inner).__module__}.{type(inner).__qualname__}"}
     # Which end of the prompt ``truncate_prompt_tokens`` keeps; it is tokenizer state, not part
     # of the serialized encoding.
     info["truncation_side"] = getattr(inner, "truncation_side", None)
+    if getattr(tokenizer, "is_hub_tokenizer", False) is True:
+        # Tekken file identity excludes the HF wrapper's encoding and truncation settings.
+        try:
+            identity = getattr(tokenizer, "encoding_identity", None)
+            if identity is not None:
+                info["encoding"] = identity
+        except OSError:
+            # A pinned snapshot can disappear after the worker loads it.
+            pass
+        info["complete"] = False
+        return info
     get_vocab = getattr(inner, "get_vocab", None)
     if callable(get_vocab):
         try:
@@ -169,7 +183,7 @@ def _resolved_templates(res: "RenderResources") -> Dict[str, Optional[str]]:
     """
     from tensorrt_llm.inputs.utils import resolve_hf_chat_template
 
-    inner = getattr(res.tokenizer, "tokenizer", res.tokenizer)
+    inner = tokenizer_backend(res.tokenizer)
     # A request can select a named template (``chat_template="alternate"``) from a dict-valued
     # tokenizer template, so every variant is part of the identity, not only the defaults.
     named = getattr(inner, "chat_template", None)
@@ -225,8 +239,13 @@ def compute_fingerprint(res: "RenderResources") -> Dict[str, Any]:
                 "tokenizer": _tokenizer_digest(res.tokenizer),
             }
         )
+    # A plain completion uses the tokenizer without applying a chat template.
+    text_digest = None
+    if not res.use_harmony:
+        text_digest = _sha256({k: v for k, v in compared.items() if k != "templates"})
     return {
         "digest": _sha256(compared),
+        "text_digest": text_digest,
         "compared": compared,
         # Informational only: does not change the prompt token ids.
         "info": {"tool_parser": res.tool_parser, "reasoning_parser": res.reasoning_parser},
@@ -261,6 +280,56 @@ def fingerprints_match(local: Optional[Dict[str, Any]], remote: Optional[Dict[st
     return fingerprint_mismatch(local, remote) is None
 
 
+def verified_text_digest(fingerprint: dict | None) -> str | None:
+    """Identify a complete plain-text tokenizer that uses the default processor."""
+    if not isinstance(fingerprint, dict) or not fingerprint.get("digest"):
+        return None
+    compared = fingerprint.get("compared")
+    if (
+        not isinstance(compared, dict)
+        or compared.get("use_harmony")
+        or compared.get("input_processor") != "default"
+    ):
+        return None
+    tokenizer = compared.get("tokenizer")
+    if not isinstance(tokenizer, dict) or tokenizer.get("complete") is not True:
+        return None
+    digest = fingerprint.get("text_digest")
+    return digest if isinstance(digest, str) and digest else None
+
+
+def handoff_fingerprints_match(
+    context: dict | None, workers: Collection[dict | None], *, completion: bool
+) -> bool:
+    """Verify every worker that can encode a generation-first request."""
+    if not workers or not context or not _identity_complete(context):
+        return False
+    digest = context.get("digest")
+    if not digest or (completion and context["compared"].get("use_harmony")):
+        return False
+    text_digest = context.get("text_digest") if completion else None
+    for worker in workers:
+        if not worker:
+            return False
+        try:
+            compared = worker["compared"] or {}
+            if compared.get("use_harmony"):
+                if completion:
+                    return False
+            elif compared["tokenizer"]["complete"] is not True:
+                return False
+            worker_digest = worker["digest"]
+        except (KeyError, TypeError):
+            return False
+        # Older workers publish only the full digest. Require an exact match in that case.
+        if not worker_digest or (
+            worker_digest != digest
+            and (not text_digest or worker.get("text_digest") != text_digest)
+        ):
+            return False
+    return True
+
+
 def fingerprint_summary(fingerprint: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """The part of a fingerprint :func:`fingerprints_match` reads, small enough to publish.
 
@@ -272,6 +341,7 @@ def fingerprint_summary(fingerprint: Optional[Dict[str, Any]]) -> Optional[Dict[
     compared = fingerprint.get("compared") or {}
     return {
         "digest": fingerprint.get("digest"),
+        **({"text_digest": fingerprint["text_digest"]} if fingerprint.get("text_digest") else {}),
         "compared": {
             "use_harmony": bool(compared.get("use_harmony")),
             "tokenizer": {"complete": bool((compared.get("tokenizer") or {}).get("complete"))},

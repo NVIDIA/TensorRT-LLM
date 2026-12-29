@@ -166,7 +166,7 @@ def test_router_loads_and_fingerprints_what_the_servers_load(router, same_server
     assert tokenizer["encoding"]["kind"] == "mistral_common" and tokenizer["complete"]
 
 
-def test_completion_ids_are_the_servers(router):
+def test_completion_ids_are_the_servers(router, same_server, monkeypatch):
     resources = router._render_resources("m")
     expected, _ = resources.input_processor(prompt_inputs(_PROMPT), SamplingParams())
     tekken = resources.tokenizer.tokenizer
@@ -178,6 +178,11 @@ def test_completion_ids_are_the_servers(router):
     assert router._routing_key_sync(request)["num_tokens"] == len(expected)
     # Completion ids replace the prompt, so the server does not tokenize it again.
     assert request.prompt == expected
+
+    monkeypatch.setattr(router, "_server_info", {})
+    unverified = CompletionRequest(model="m", prompt=_PROMPT)
+    assert router._tokenize(unverified) == [expected]
+    assert unverified.prompt == _PROMPT
 
 
 def test_chat_ids_are_the_servers_and_are_forwarded(router, same_server):

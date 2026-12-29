@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import base64
 import json
 import re
 import time
@@ -36,6 +37,7 @@ from tensorrt_llm.serve.api.anthropic.protocol import (
 from tensorrt_llm.serve.disagg_coordinator import CoordinatorClient, DisaggCoordinator
 from tensorrt_llm.serve.openai_client import OpenAIClient
 from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
     ChatCompletionResponse,
     CompletionRequest,
@@ -52,13 +54,19 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.openai_service import OpenAIService
 from tensorrt_llm.serve.output_length_predictor import RECORD_FLUSH_S, OutputLengthPriority
+from tensorrt_llm.serve.render.fingerprint import handoff_fingerprints_match, verified_text_digest
 from tensorrt_llm.serve.responses_utils import (
     ResponseHooks,
     UCompletionResponseOrGenerator,
     done_generator,
     responses_done_generator,
 )
-from tensorrt_llm.serve.router import CoordinatorDelegatingRouter, KvCacheAwareRouter, Router
+from tensorrt_llm.serve.router import (
+    CoordinatorDelegatingRouter,
+    KvCacheAwareRouter,
+    RoundRobinRouter,
+    Router,
+)
 
 # Finish reasons for which a GEN handoff is still pending; any other reason means
 # the CTX request already completed and the disagg KV-cache handoff was never set up.
@@ -248,15 +256,24 @@ class OpenAIDisaggregatedService(OpenAIService):
             # index prompt[0] on an empty list.
             if isinstance(request.prompt, list) and len(request.prompt) == 0:
                 raise ValueError("Disaggregated server does not support empty prompt list")
-            # Check if it's a list and contains integers
-            if type(request.prompt) is list and len(request.prompt) == 1:
+            # Unwrap a batch of one prompt. A single token must stay in its list.
+            if (
+                isinstance(request.prompt, list)
+                and len(request.prompt) == 1
+                and not isinstance(request.prompt[0], int)
+            ):
                 request.prompt = request.prompt[0]
-            elif not isinstance(request.prompt, list) or not all(
-                isinstance(x, int) for x in request.prompt
+            if not isinstance(request.prompt, str) and (
+                not isinstance(request.prompt, list)
+                or not request.prompt
+                or not all(isinstance(x, int) for x in request.prompt)
             ):
                 raise ValueError(
                     "Disaggregated server currently only supports single string prompt or list of integers in request"
                 )
+
+        if request.echo and not isinstance(request.prompt, str):
+            raise HTTPException(status_code=400, detail="echo requires a text prompt.")
 
         return await self._send_disagg_request(request, hooks)
 
@@ -350,7 +367,9 @@ class OpenAIDisaggregatedService(OpenAIService):
             hooks.on_disagg_request_id(disagg_request_id)
         # reserve a gen_server if conditional disagg is needed
         gen_placement_started_at = time.monotonic()
-        gen_server, need_ctx = await self._check_conditional_disagg(request, disagg_request_id)
+        gen_server, need_ctx, routed_ids = await self._check_conditional_disagg(
+            request, disagg_request_id
+        )
         # Context retries may replace disagg_request_id for the KV-transfer
         # handshake. Keep the ID used to reserve the generation server separate
         # so its coordinator-side load is released under the original key.
@@ -378,9 +397,11 @@ class OpenAIDisaggregatedService(OpenAIService):
                         hooks.on_ctx_dispatch(request)
                     ctx_req = self._get_ctx_request(request, disagg_request_id)
                     # ctx generator is empty
-                    ctx_server, _ = await self._ctx_router.get_next_server(
+                    ctx_server, ctx_info = await self._ctx_router.get_next_server(
                         ctx_req, exclude_server=gen_server, req_id=disagg_request_id
                     )
+                    if routed_ids and isinstance(ctx_req, CompletionRequest):
+                        self._reuse_context_ids(ctx_req, routed_ids, ctx_info)
                     ctx_response = await self._ctx_client.send_request(
                         ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
                     )
@@ -484,7 +505,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                         )
                     finally:
                         await self._gen_router.finish_request(
-                            gen_reservation_req, req_id=gen_reservation_id
+                            gen_reservation_req, success=False, req_id=gen_reservation_id
                         )
                     gen_renew_task = None
                 if hooks:
@@ -575,8 +596,10 @@ class OpenAIDisaggregatedService(OpenAIService):
             request.disaggregated_params.request_type = "generation_only"
             request.disaggregated_params.schedule_style = self._schedule_style
             request.disaggregated_params.ctx_usage = _ctx_usage_info(ctx_response)
-            # Replace the string prompt with prompt_tokens_ids
             if isinstance(request, CompletionRequest):
+                request.disaggregated_params.prompt_fallback = None
+                if request.echo and isinstance(request.prompt, str):
+                    request.disaggregated_params.echo_prompt = request.prompt
                 request.prompt = ctx_response.prompt_token_ids
             elif isinstance(request, (ChatCompletionRequest, ResponsesRequest)):
                 # Relay the base64 token-id string verbatim (no int-list
@@ -632,7 +655,32 @@ class OpenAIDisaggregatedService(OpenAIService):
         request.disaggregated_params.disagg_request_id = disagg_request_id
         return request
 
-    async def _check_conditional_disagg(self, request: UCompletionRequest, req_id: int) -> bool:
+    def _reuse_context_ids(
+        self, request: CompletionRequest, ids: list[int], ctx_info: dict
+    ) -> None:
+        # Weighted routers can recompute the charge from the prompt at release.
+        if (
+            type(self._ctx_router) is not RoundRobinRouter
+            or type(self._gen_router) is not KvCacheAwareRouter
+        ):
+            return
+        worker = ctx_info.get("server_info") or {}
+        if worker.get("supports_prompt_fallback") is not True:
+            return
+        digest = self._gen_router.cached_text_digest(request.model)
+        if (
+            digest
+            and digest == verified_text_digest(worker.get("render_fingerprint"))
+            and isinstance(request.prompt, str)
+            and request.disaggregated_params is not None
+        ):
+            # The worker can change at the same address, including during a retry.
+            request.disaggregated_params.prompt_fallback = (request.prompt, digest)
+            request.prompt = ids
+
+    async def _check_conditional_disagg(
+        self, request: UCompletionRequest, req_id: int
+    ) -> tuple[Optional[str], bool, Optional[list[int]]]:
         if self.conditional_disagg_config:
             local_gen_router = (
                 self._gen_router._local
@@ -643,8 +691,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                 raise TypeError(
                     "conditional disaggregation requires a KV-cache-aware generation router"
                 )
-            # Query kv cache status and select a best gen_server.
-            # The server is reserved for generation request
+            # The router reserves the server by request identity and may replace text with IDs.
+            prompt = request.prompt if isinstance(request, CompletionRequest) else None
             gen_server, info = await self._gen_router.get_next_server(request, req_id=req_id)
             match_length = info["match_length"]
             total_length = info["num_tokens"]
@@ -659,6 +707,19 @@ class OpenAIDisaggregatedService(OpenAIService):
                 or total_length - match_length
                 > self.conditional_disagg_config.max_local_prefill_length
             )
+            routed_ids = None
+            if (
+                need_ctx_decision
+                and isinstance(request, CompletionRequest)
+                and isinstance(prompt, str)
+            ):
+                if (
+                    isinstance(request.prompt, list)
+                    and request.prompt
+                    and isinstance(request.prompt[0], int)
+                ):
+                    routed_ids = request.prompt
+                request.prompt = prompt
             # Visibility hook for verifying bypass triggers in disagg deployments.
             logger.debug(
                 f"[conditional_disagg] gen={gen_server} match={match_length} "
@@ -667,8 +728,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                 f"{self.conditional_disagg_config.max_local_prefill_length} "
                 f"→ need_ctx={need_ctx_decision}"
             )
-            return gen_server, need_ctx_decision
-        return None, True
+            return gen_server, need_ctx_decision, routed_ids
+        return None, True, None
 
     async def _check_gen_only_disagg(self, request: UCompletionRequest) -> bool:
         if envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:
@@ -740,6 +801,134 @@ class OpenAIDisaggregatedService(OpenAIService):
                         )
             return ctx_response
 
+    async def _bind_chat_workers(
+        self,
+        ctx_req: ChatCompletionRequest,
+        gen_req: ChatCompletionRequest,
+        ctx_server: str,
+        gen_server: str,
+        ctx_metadata: dict,
+        gen_metadata: dict,
+    ) -> None:
+        """Check both live registrations before either worker starts the transfer."""
+
+        async def live_info(router: Router, server: str) -> dict:
+            # A delegate's own HTTP session can point to the coordinator's Unix socket.
+            local = router._local if isinstance(router, CoordinatorDelegatingRouter) else router
+            return await local._fetch_server_info(server, timeout=5.0, routing_only=True)
+
+        live_ctx, live_gen = await asyncio.gather(
+            live_info(self._ctx_router, ctx_server),
+            live_info(self._gen_router, gen_server),
+            return_exceptions=True,
+        )
+        for current in (live_ctx, live_gen):
+            if isinstance(current, asyncio.CancelledError):
+                raise current
+        if (
+            not isinstance(live_ctx, dict)
+            or not isinstance(live_gen, dict)
+            or live_ctx.get("registration_id") != ctx_metadata["registration_id"]
+            or live_gen.get("registration_id") != gen_metadata["registration_id"]
+            or live_ctx.get("disaggregated_params") != ctx_metadata.get("disaggregated_params")
+            or not handoff_fingerprints_match(
+                ctx_metadata["render_fingerprint"],
+                [live_ctx.get("render_fingerprint"), live_gen.get("render_fingerprint")],
+                completion=False,
+            )
+        ):
+            raise HTTPException(status_code=400, detail="Cannot confirm the selected chat workers.")
+        assert ctx_req.disaggregated_params is not None and gen_req.disaggregated_params is not None
+        ctx_req.disaggregated_params.registration_id = ctx_metadata["registration_id"]
+        gen_req.disaggregated_params.registration_id = gen_metadata["registration_id"]
+
+    async def _reserve_matching_generation(
+        self,
+        request: CompletionRequest | ChatCompletionRequest | ResponsesRequest,
+        req_id: int,
+        ctx_server: str,
+        ctx_info: dict,
+        ctx_req: Optional[UCompletionRequest] = None,
+    ) -> str:
+        """Verify the workers that will independently encode the same prompt."""
+        completion = isinstance(request, CompletionRequest)
+        rejection = HTTPException(
+            status_code=400,
+            detail="Cannot verify text tokenization across context and generation workers. "
+            "Use context-first scheduling.",
+        )
+        context = self._ctx_router.render_fingerprint(ctx_server)
+        ctx_metadata = ctx_info.get("server_info") or {}
+        if "render_fingerprint" in ctx_metadata or isinstance(
+            self._ctx_router, CoordinatorDelegatingRouter
+        ):
+            if not handoff_fingerprints_match(
+                context, [ctx_metadata.get("render_fingerprint")], completion=completion
+            ):
+                raise rejection
+        if isinstance(request, ChatCompletionRequest):
+            if (
+                not isinstance(ctx_req, ChatCompletionRequest)
+                or ctx_req.disaggregated_params is None
+                or not ctx_metadata.get("registration_id")
+                or not ctx_metadata.get("render_fingerprint")
+                or ctx_metadata["render_fingerprint"]["compared"].get("use_harmony")
+                or request.disaggregated_params is None
+                or not isinstance(request.disaggregated_params.ctx_info_endpoint, str)
+                or not request.disaggregated_params.ctx_info_endpoint
+            ):
+                raise rejection
+            request.disaggregated_params._chat_estimate = (
+                ctx_req.disaggregated_params._chat_estimate
+            )
+            ctx_req.disaggregated_params._chat_estimate = None
+        elif not handoff_fingerprints_match(
+            context, self._gen_router.handoff_fingerprints(), completion=completion
+        ):
+            raise rejection
+
+        # A delegate can select a new worker between two frontend membership updates.
+        started = time.monotonic()
+        try:
+            server, info = await self._gen_router.get_next_server(request, req_id=req_id)
+        finally:
+            if isinstance(request, ChatCompletionRequest) and request.disaggregated_params:
+                request.disaggregated_params._chat_estimate = None
+        renewal = None
+        try:
+            metadata = info.get("server_info") or {}
+            if "render_fingerprint" in metadata or isinstance(
+                self._gen_router, CoordinatorDelegatingRouter
+            ):
+                selected = metadata.get("render_fingerprint")
+            else:
+                selected = self._gen_router.render_fingerprint(server)
+            if not handoff_fingerprints_match(
+                context,
+                [selected, self._ctx_router.render_fingerprint(ctx_server)],
+                completion=completion,
+            ):
+                raise rejection
+            if isinstance(request, ChatCompletionRequest):
+                assert isinstance(ctx_req, ChatCompletionRequest)
+                if not metadata.get("registration_id") or not metadata.get("render_fingerprint"):
+                    raise rejection
+                if isinstance(self._gen_router, CoordinatorDelegatingRouter):
+                    renewal = self._gen_client.start_reservation_renewal(
+                        request, req_id, started_at=started
+                    )
+                await self._bind_chat_workers(
+                    ctx_req, request, ctx_server, server, ctx_metadata, metadata
+                )
+        except (Exception, asyncio.CancelledError):
+            try:
+                if renewal is not None:
+                    await self._gen_client.stop_reservation_renewal(req_id, renewal)
+            finally:
+                await self._gen_router.finish_request(request, success=False, req_id=req_id)
+            raise
+        return server
+
     async def _send_disagg_request_gen_first(
         self, request: UCompletionRequest, hooks: Optional[ResponseHooks] = None
     ) -> UCompletionResponseOrGenerator:
@@ -755,15 +944,46 @@ class OpenAIDisaggregatedService(OpenAIService):
         disagg_request_id = await self._coordinator.get_disagg_request_id()
         if hooks:
             hooks.on_disagg_request_id(disagg_request_id)
+        ctx_placement_started_at = None
+        ctx_renew_task = None
         if need_ctx:
             # arrival->here = pre-ctx wait in the orchestrator/fleet.
             if hooks:
                 hooks.on_ctx_dispatch(request)
+            if (
+                isinstance(request, ChatCompletionRequest)
+                and request.prompt_token_ids is None
+                and request.prompt_token_ids_b64 is not None
+            ):
+                try:
+                    size = len(base64.b64decode(request.prompt_token_ids_b64, validate=True))
+                    if not size or size % 4:
+                        raise ValueError("Expected one or more int32 token IDs.")
+                except ValueError as error:
+                    raise HTTPException(
+                        status_code=400, detail="Invalid prompt_token_ids_b64."
+                    ) from error
+            if (
+                isinstance(request, ChatCompletionRequest)
+                and request.prompt_token_ids is None
+                and not request.prompt_token_ids_b64
+                and isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Use context-first scheduling for a named tool choice.",
+                )
             ctx_req = self._get_ctx_request(request, disagg_request_id)
+            ctx_placement_started_at = time.monotonic()
             ctx_server, ctx_server_info = await self._ctx_router.get_next_server(
                 ctx_req, req_id=disagg_request_id
             )
         try:
+            if ctx_req is not None and isinstance(self._ctx_router, CoordinatorDelegatingRouter):
+                # GEN placement can outlast the CTX lease. The CTX client adopts this task on send.
+                ctx_renew_task = self._ctx_client.start_reservation_renewal(
+                    ctx_req, disagg_request_id, started_at=ctx_placement_started_at
+                )
             # Routing can tokenize the prompt. Forward only the prompt fields,
             # keeping GEN streaming, affinity and disaggregation settings separate.
             if isinstance(ctx_req, CompletionRequest):
@@ -780,18 +1000,38 @@ class OpenAIDisaggregatedService(OpenAIService):
                 ctx_server_info=ctx_server_info,
             )
             self._strip_gen_subagent_affinity(gen_req)
+            if need_ctx and (
+                (isinstance(gen_req, CompletionRequest) and isinstance(gen_req.prompt, str))
+                or (
+                    isinstance(gen_req, (ChatCompletionRequest, ResponsesRequest))
+                    and gen_req.prompt_token_ids is None
+                    and not gen_req.prompt_token_ids_b64
+                )
+            ):
+                if not ctx_server:
+                    raise HTTPException(status_code=400, detail="Missing context worker.")
+                gen_server = await self._reserve_matching_generation(
+                    gen_req, disagg_request_id, ctx_server, ctx_server_info or {}, ctx_req
+                )
+            # No orig_elapsed_s before the context phase: GEN admission keeps it FCFS.
+            if not need_ctx or request.stream:
+                gen_response = await self._gen_client.send_request(
+                    gen_req, server=gen_server, hooks=hooks, req_id=disagg_request_id
+                )
+                if not need_ctx:
+                    return gen_response
         except (Exception, asyncio.CancelledError):
             if ctx_req is not None:
-                await self._ctx_router.finish_request(
-                    ctx_req, success=False, req_id=disagg_request_id
-                )
+                try:
+                    if ctx_renew_task is not None:
+                        await self._ctx_client.stop_reservation_renewal(
+                            disagg_request_id, ctx_renew_task
+                        )
+                finally:
+                    await self._ctx_router.finish_request(
+                        ctx_req, success=False, req_id=disagg_request_id
+                    )
             raise
-        # No orig_elapsed_s before the context phase: GEN admission keeps it FCFS.
-
-        if not need_ctx:
-            return await self._gen_client.send_request(
-                gen_req, server=gen_server, hooks=hooks, req_id=disagg_request_id
-            )
 
         if request.stream:
             # For streaming gen_first requests, the gen client returns a lazy
@@ -803,18 +1043,6 @@ class OpenAIDisaggregatedService(OpenAIService):
             #
             # Fix: eagerly start consuming the gen generator in a background
             # task so the HTTP POST fires, then pipe chunks through a queue.
-            try:
-                gen_response = await self._gen_client.send_request(
-                    gen_req, server=gen_server, hooks=hooks, req_id=disagg_request_id
-                )
-            except (Exception, asyncio.CancelledError):
-                # No context task owns the context reservation yet (e.g. a pooled
-                # generation router found no seat): release it here.
-                await self._ctx_router.finish_request(
-                    ctx_req, success=False, req_id=disagg_request_id
-                )
-                raise
-
             queue: asyncio.Queue = asyncio.Queue()
             gen_error: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             error_observer = _SseErrorObserver(responses_api=isinstance(request, ResponsesRequest))

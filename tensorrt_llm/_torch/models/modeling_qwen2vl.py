@@ -39,7 +39,7 @@ from tensorrt_llm.inputs.multimodal import (
 from tensorrt_llm.inputs.tokenization import MediaTokenizer
 from tensorrt_llm.inputs.video import VideoFrameSampler, prepare_video_inputs
 
-from ..._utils import async_tensor_h2d, nvtx_range
+from ..._utils import async_tensor_h2d, get_hf_rope_theta, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        BaseMultimodalInputProcessor, ContentFormat,
                        ExtraProcessedInputs, MultimodalPlaceholderMetadata,
@@ -415,17 +415,21 @@ class _QwenMediaTokenizer(MediaTokenizer):
                     kwargs: dict[str, Any]) -> "BatchEncoding | None":
         # Padding to the longest sequence adds nothing to one prompt.
         side = kwargs.get("padding_side", "right")
+        tensor_type = kwargs.get("return_tensors")
         if (kwargs.get("padding") is True and isinstance(side, str)
                 and side in ("left", "right")
                 and kwargs.get("return_token_type_ids", False) is False
-                and kwargs.get("return_tensors") is None and kwargs.keys() <= {
+                and (tensor_type is None or
+                     (isinstance(tensor_type, str) and tensor_type == "pt"))
+                and kwargs.keys() <= {
                     "padding", "padding_side", "return_token_type_ids",
                     "return_tensors"
                 }):
             if self._has_cacheable_prefix(prompt):
                 from transformers import BatchEncoding
 
-                return BatchEncoding(self._encode(prompt))
+                return BatchEncoding(self._encode(prompt),
+                                     tensor_type=tensor_type)
         return None
 
 
@@ -433,6 +437,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
+    hf_processor_class: ClassVar[Optional[type]] = None
     media_tokenizer = _QwenMediaTokenizer
 
     # The checkpoint's HF sampler. Qwen2-VL and Qwen2.5-VL checkpoints leave
@@ -547,7 +552,8 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             and self._tokenizer.num_special_tokens_to_add() == 0,
             self._tokenizer)
         self._model_path = model_path
-        self._processor = AutoProcessor.from_pretrained(
+        processor_cls = self.hf_processor_class or AutoProcessor
+        self._processor = processor_cls.from_pretrained(
             model_path,
             use_fast=self.use_fast,
             trust_remote_code=trust_remote_code)
@@ -2362,6 +2368,16 @@ class Qwen2_5_VLPatchMerger(torch.nn.Module):
         return hidden_states
 
 
+def _qwen_vision_rope_params(config: PretrainedConfig) -> RopeParams:
+    """Height and width each use the same unscaled half-head RoPE table."""
+    vision = config.vision_config
+    text = getattr(config, "text_config", config)
+    head_dim = vision.hidden_size // vision.num_heads
+    return RopeParams(dim=head_dim // 2,
+                      theta=get_hf_rope_theta(vision),
+                      max_positions=text.max_position_embeddings)
+
+
 class Qwen2_5_VisionModel(torch.nn.Module, MultimodalEncoderMixin):
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
@@ -2382,14 +2398,10 @@ class Qwen2_5_VisionModel(torch.nn.Module, MultimodalEncoderMixin):
             embed_dim=self.config.hidden_size,
         )
 
-        text_config = getattr(model_config.pretrained_config, "text_config",
-                              model_config.pretrained_config)
-        self.config.max_position_embeddings = text_config.max_position_embeddings
-        self.config.partial_rotary_factor = 0.5
         self.head_dim = self.config.hidden_size // self.config.num_heads
         self.pos_embd_params = PositionalEmbeddingParams(
             type=PositionEmbeddingType.rope_gpt_neox,
-            rope=RopeParams.from_config(self.config),
+            rope=_qwen_vision_rope_params(model_config.pretrained_config),
         )
         self.rotary_pos_emb = RotaryEmbedding(
             self.pos_embd_params.rope,

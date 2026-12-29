@@ -160,14 +160,12 @@ def _tower_attention(x, wq, wk, wv, wo, grids) -> torch.Tensor:
 
 
 def _hf_attention(x, wq, wk, wv, wo, grids, dtype) -> torch.Tensor:
-    """transformers' Pixtral vision attention, its rotary embedding, its flat
-    position ids and its block mask, on the HF-layout weights, in `dtype`."""
+    """Run Pixtral attention with axial RoPE and HF-layout weights in `dtype`."""
     from transformers.models.pixtral.configuration_pixtral import PixtralVisionConfig
     from transformers.models.pixtral.modeling_pixtral import (
         PixtralAttention,
-        PixtralRotaryEmbedding,
+        PixtralVisionRotaryEmbedding,
         generate_block_attention_mask,
-        position_ids_in_meshgrid,
     )
 
     cfg = PixtralVisionConfig(
@@ -177,7 +175,7 @@ def _hf_attention(x, wq, wk, wv, wo, grids, dtype) -> torch.Tensor:
         num_attention_heads=HEADS,
         image_size=IMAGE_SIZE,
         patch_size=PATCH,
-        rope_parameters={"rope_type": "default", "rope_theta": THETA},
+        rope_parameters={"rope_type": "axial", "rope_theta": THETA},
     )
     attn = PixtralAttention(cfg).to(device=x.device, dtype=dtype).eval()
     with torch.no_grad():
@@ -185,9 +183,13 @@ def _hf_attention(x, wq, wk, wv, wo, grids, dtype) -> torch.Tensor:
         attn.k_proj.weight.copy_(_to_hf_layout(wk))
         attn.v_proj.weight.copy_(wv)
         attn.o_proj.weight.copy_(wo)
-    rope = PixtralRotaryEmbedding(cfg).to(x.device)
-    patch_list = [torch.empty(1, h, w) for h, w in grids]
-    position_ids = position_ids_in_meshgrid(patch_list, max_width=IMAGE_SIZE // PATCH).to(x.device)
+    rope = PixtralVisionRotaryEmbedding(cfg).to(x.device)
+    position_ids = torch.cat(
+        [
+            torch.cartesian_prod(torch.arange(h, device=x.device), torch.arange(w, device=x.device))
+            for h, w in grids
+        ]
+    )
     hidden = x.to(dtype)[None]
     cos, sin = rope(hidden, position_ids)
     mask = None

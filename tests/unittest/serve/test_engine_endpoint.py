@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import httpx
+import httpx2
 import pytest
 from click.testing import CliRunner
 from fastapi import Request
@@ -1961,11 +1962,11 @@ def test_llm_accepts_matching_engine_overrides(
         validate_engine_env_overrides({name: override_value}, process_endpoint=None, environ={})
 
 
-@pytest.mark.parametrize("simulate_missing_httpx", [True, False])
+@pytest.mark.parametrize("transport", ["hub", "httpx", "httpx2"])
 def test_llm_does_not_retry_failed_tokenizer_metadata(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    simulate_missing_httpx: bool,
+    transport: str,
 ) -> None:
     """The executor must use the in-memory fingerprint after a failed metadata lookup."""
     from huggingface_hub.errors import HfHubHTTPError
@@ -1974,9 +1975,11 @@ def test_llm_does_not_retry_failed_tokenizer_metadata(
         def __init__(self) -> None:
             Exception.__init__(self, "hub unavailable")
 
-    if simulate_missing_httpx:
+    if transport == "hub":
         monkeypatch.setitem(sys.modules, "httpx", None)
         download_exc: Exception = _FakeHubHTTPError()
+    elif transport == "httpx2":
+        download_exc = httpx2.ProxyError("proxy offline")
     else:
         download_exc = httpx.ConnectError("transport offline")
     download = Mock(side_effect=download_exc)
@@ -2326,7 +2329,7 @@ def test_remote_tokenizer_revision_resolved_before_llm_args(
         del allow_patterns
         download_calls.append((repo_id, revision))
         if revision == "bad-rev":
-            raise RuntimeError("revision not found")
+            raise httpx2.ProxyError("proxy offline")
         return tok_snap_dir
 
     captured_tok_dir: list[tuple[Path | None, object]] = []
@@ -2452,12 +2455,13 @@ def test_remote_tokenizer_revision_resolved_before_llm_args(
 
     # 7. Failed explicit tokenizer_revision fails fast with ValueError instead of silent fallback.
     download_calls.clear()
-    with pytest.raises(ValueError, match="Failed to resolve tokenizer snapshot"):
+    with pytest.raises(ValueError, match="Failed to resolve tokenizer snapshot") as exc:
         LLM(
             model=str(model_dir),
             tokenizer="org/custom-tokenizer",
             tokenizer_revision="bad-rev",
         )
+    assert isinstance(exc.value.__cause__, httpx2.ProxyError)
 
 
 def test_external_engine_frontend_prometheus_metrics_without_engine_perf(

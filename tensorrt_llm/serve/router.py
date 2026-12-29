@@ -42,6 +42,8 @@ from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
 from tensorrt_llm.serve.coordinator_auth import CoordinatorSession
 from tensorrt_llm.serve.metadata_server import JsonDictionary
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
+                                                CompletionRequest,
+                                                DisaggScheduleStyle,
                                                 ResponsesRequest)
 from tensorrt_llm.serve.output_length_predictor import (OUTPUT_LENGTH_KEY,
                                                         has_request_priority,
@@ -244,12 +246,6 @@ class KvCacheAwareServerState(ServerState):
                         break
         return match_count
 
-    async def decrement_load(self, request: OpenAIRequest):
-        num_tokens = get_request_num_tokens(request) if self._use_tokens else 0
-        async with self._lock:
-            self._num_active_requests -= 1
-            self._num_active_tokens -= num_tokens
-
     async def poll_and_update(self, session=None):
         """Poll KV cache events and update block table. Called outside the critical path."""
         try:
@@ -409,6 +405,8 @@ class Router(ABC):
         self._servers = servers or []
         self._metadata_server = metadata_server
         self._server_info: dict[str, dict] = {}
+        self._published_render_fingerprints: Optional[dict[
+            str, Optional[dict]]] = None
         self._server_role = server_role
         self._lock = asyncio.Lock()
         self._monitor_task = None
@@ -499,6 +497,44 @@ class Router(ABC):
     def server_role(self) -> ServerRole:
         return self._server_role
 
+    def set_published_render_fingerprints(
+            self, fingerprints: dict[str, Optional[dict]]) -> None:
+        """Store the worker fingerprints published by the coordinator."""
+        self._published_render_fingerprints = dict(fingerprints)
+
+    def render_fingerprint(self, server: str) -> Optional[dict]:
+        """Look up one active worker without copying the entire pool."""
+        if server not in self.servers:
+            return None
+        if self._published_render_fingerprints is not None:
+            return self._published_render_fingerprints.get(server)
+        return self._server_info.get(server, {}).get("render_fingerprint")
+
+    def handoff_fingerprints(self) -> list[dict | None]:
+        """Read all active worker fingerprints without copying the server map."""
+        published = self._published_render_fingerprints
+        if published is not None:
+            return list(map(published.get, self.servers))
+        info = self._server_info
+        try:
+            return [
+                info[server]["render_fingerprint"] for server in self.servers
+            ]
+        except (KeyError, TypeError):
+            # An active worker lacks metadata. Reject the entire pool.
+            return []
+
+    def render_fingerprints(self) -> dict[str, Optional[dict]]:
+        """Include every active worker, even when its server info is missing."""
+        published = getattr(self, "_published_render_fingerprints", None)
+        if published is not None:
+            return {server: published.get(server) for server in self.servers}
+        info = getattr(self, "_server_info", None) or {}
+        return {
+            server: (info.get(server) or {}).get("render_fingerprint")
+            for server in self.servers
+        }
+
     def server_infos(self) -> dict[str, dict]:
         """The ``/server_info`` of every prepared server, by server."""
         return self._server_info
@@ -507,11 +543,18 @@ class Router(ABC):
     def _ensure_url(server: str) -> str:
         return server if server.startswith("http") else f"http://{server}"
 
-    async def _fetch_server_info(self, server: str, timeout: float) -> dict:
+    async def _fetch_server_info(self,
+                                 server: str,
+                                 timeout: float | None,
+                                 *,
+                                 routing_only: bool = False) -> dict:
         try:
             url = self._ensure_url(server)
+            headers = {"X-TRTLLM-Routing-Only": "1"} if routing_only else None
             async with self.session.get(f"{url}/server_info",
-                                        timeout=timeout) as response:
+                                        timeout=timeout,
+                                        headers=headers) as response:
+                response.raise_for_status()
                 return await response.json()
         except Exception as e:
             logger.warning(
@@ -569,14 +612,14 @@ class Router(ABC):
     async def refresh_server_infos(self) -> None:
         """Refresh cached ``/server_info`` snapshots for already-prepared servers.
 
-        Merges only non-empty ``disaggregated_params`` dicts and present
+        A successful response replaces the rendering fingerprint, including its absence.
+        Merge only non-empty ``disaggregated_params`` dicts and present
         ``kv_transfer_timeout_ms`` values into the cached snapshot (retaining
         prior cached values when the refreshed payload omits a key or returns an
         empty ``disaggregated_params`` dict during engine reconnect), without
         removing healthy servers from the routing pool. Stale refreshes from a
         removed and re-added server registration are ignored. Failed refreshes
-        retain the prior snapshot. Runs only in a ``ServerRole.CONTEXT`` router
-        that runs the metadata monitor.
+        retain the prior snapshot.
         """
         async with self._lock:
             targets = [(s, self._server_reg_tokens.get(s))
@@ -590,7 +633,9 @@ class Router(ABC):
                 server: str, token: Optional[int]
         ) -> tuple[str, Optional[int], Optional[dict]]:
             try:
-                refreshed = await self._fetch_server_info(server, timeout)
+                refreshed = await self._fetch_server_info(server,
+                                                          timeout,
+                                                          routing_only=True)
             except RuntimeError as e:
                 logger.debug(
                     f"Skipping /server_info refresh for server {server}: {e}")
@@ -599,6 +644,8 @@ class Router(ABC):
                 logger.warning(
                     f"Ignoring non-dict /server_info response for server "
                     f"{server}: {type(refreshed).__name__}")
+                return server, token, None
+            if "error" in refreshed:
                 return server, token, None
             return server, token, refreshed
 
@@ -612,6 +659,24 @@ class Router(ABC):
                     continue
                 prior = self._server_info.get(server)
                 merged = dict(prior) if isinstance(prior, dict) else {}
+                merged.pop("supports_prompt_fallback", None)
+                merged.pop("registration_id", None)
+                fingerprint = refreshed.get("render_fingerprint")
+                if fingerprint is None:
+                    merged.pop("render_fingerprint", None)
+                elif (isinstance(fingerprint, dict)
+                      and isinstance(fingerprint.get("digest"), str)
+                      and fingerprint["digest"]
+                      and isinstance(fingerprint.get("compared"), dict) and
+                      (fingerprint["compared"].get("use_harmony") is True
+                       or isinstance(fingerprint["compared"].get("tokenizer"),
+                                     dict))):
+                    merged["render_fingerprint"] = fingerprint
+                    registration_id = refreshed.get("registration_id")
+                    if isinstance(registration_id, str) and registration_id:
+                        merged["registration_id"] = registration_id
+                    if refreshed.get("supports_prompt_fallback") is True:
+                        merged["supports_prompt_fallback"] = True
                 new_disagg = refreshed.get("disaggregated_params")
                 if isinstance(new_disagg, dict) and new_disagg:
                     merged["disaggregated_params"] = new_disagg
@@ -842,10 +907,8 @@ class Router(ABC):
                         logger.debug(
                             f"No change in {self._server_role} server list: {len(self._servers)} servers"
                         )
-                if self._server_role == ServerRole.CONTEXT:
-                    # Refresh prepared context servers outside self._lock so
-                    # routing is never stalled on HTTP I/O.
-                    await self.refresh_server_infos()
+                # A worker at the same address can reload a different tokenizer.
+                await self.refresh_server_infos()
                 self._last_successful_poll = time.monotonic()
             except asyncio.CancelledError:
                 raise
@@ -1617,6 +1680,38 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 and time.monotonic() - finished_at < POOLED_FINISHED_TTL_S)
 
 
+@dataclass(slots=True)
+class _CompletionCredit:
+    ids: list[list[int]]
+    submitted: bool | None = None
+
+    def matches(self, prompt, limit: int | None) -> bool:
+        # An external engine truncates ID prompts after the HTTP handoff.
+        if limit is not None and any(len(ids) > limit for ids in self.ids):
+            return False
+        return prompt == self.ids or (len(self.ids) == 1
+                                      and prompt == self.ids[0])
+
+    def record_submission(self, payload: dict) -> None:
+        """Each retry replaces the previous attempt's verdict."""
+        self.submitted = self.matches(payload.get("prompt"),
+                                      payload.get("truncate_prompt_tokens"))
+
+    def confirmed(self, request: OpenAIRequest) -> bool:
+        if self.submitted is not None:
+            return self.submitted
+        # Direct router callers have no HTTP serialization step.
+        return isinstance(request, CompletionRequest) and self.matches(
+            request.prompt, request.truncate_prompt_tokens)
+
+
+@dataclass(frozen=True, slots=True)
+class _KvReservation:
+    state: KvCacheAwareServerState
+    charge: int
+    completion: _CompletionCredit | None
+
+
 class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
 
     _server_state_class = KvCacheAwareServerState
@@ -1658,6 +1753,7 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._load_weight = load_weight
         self._load_cap = load_cap
         self._track_routed_blocks = track_routed_blocks
+        self._kv_reservations: dict[int, _KvReservation] = {}
         self._pending_routed_blocks: dict[int, tuple[list[BlockHash], str]] = {}
         # A coordinator client has no local server pool. The coordinator injects
         # the role's effective hash algorithm so this router can act solely as a
@@ -1790,18 +1886,43 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         del req_id
         # Standalone (in-process) entry point = routing_key(tokenize+hash) then
         # the shared _route core -- the SAME core the coordinator path uses.
-        key = await asyncio.to_thread(self._routing_key_sync, request)
+        key, completion_ids = await asyncio.to_thread(self.routing_key_with_ids,
+                                                      request)
         server, info, _handle = await self._route(key,
                                                   exclude_server=exclude_server,
-                                                  request=request)
+                                                  request=request,
+                                                  completion_ids=completion_ids)
         return server, info
 
-    def _routing_key_sync(self, request: OpenAIRequest) -> dict:
-        """Build the coordinator routing key.
+    @property
+    def tracks_routed_blocks(self) -> bool:
+        """Whether a successful request can publish its estimated KV blocks."""
+        return self._track_routed_blocks
 
-        Tokenization and per-algorithm block hashing are CPU-bound and run in a
-        thread. The returned plain dict can be sent over HTTP unchanged.
-        """
+    def can_credit_routed_blocks(self, request: OpenAIRequest) -> bool:
+        """Generation-first chat needs supplied IDs and a complete response."""
+        if (isinstance(request, ChatCompletionRequest)
+                and self._server_role == ServerRole.GENERATION
+                and request.disaggregated_params is not None
+                and request.disaggregated_params.schedule_style
+                == DisaggScheduleStyle.GENERATION_FIRST):
+            return self._track_routed_blocks and not request.stream and bool(
+                request.prompt_token_ids or request.prompt_token_ids_b64)
+        return self._track_routed_blocks
+
+    def record_completion_submission(self, request: CompletionRequest,
+                                     req_id: int | None, payload: dict) -> None:
+        reservation = self._kv_reservations.get(id(request))
+        if reservation is not None and reservation.completion is not None:
+            reservation.completion.record_submission(payload)
+
+    def _routing_key_sync(self, request: OpenAIRequest) -> dict:
+        return self.routing_key_with_ids(request)[0]
+
+    def routing_key_with_ids(
+            self,
+            request: OpenAIRequest) -> tuple[dict, list[list[int]] | None]:
+        """Keep estimated completion IDs on the frontend, outside the coordinator payload."""
         cache_salt = self._get_request_cache_salt(request)
         # Hash for every algo any server might use (usually one).
         algos = ({self._routing_hash_algo}
@@ -1815,7 +1936,10 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 "synchronize it with the coordinator before routing")
         token_lists, block_hashes_by_algo = \
             self._tokenize_and_compute_block_hashes_by_algo(
-                request, algos, cache_salt)
+                request, algos, cache_salt, snapshot_ids=self._track_routed_blocks)
+        completion_ids = None
+        if self._track_routed_blocks and isinstance(request, CompletionRequest):
+            completion_ids = token_lists
         return {
             "block_hashes_by_algo":
             block_hashes_by_algo,
@@ -1824,9 +1948,14 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 request, token_lists[0] if len(token_lists) == 1 else None),
             "num_tokens":
             sum(len(token_list) for token_list in token_lists),
-        }
+        }, completion_ids
 
-    async def _route(self, key, exclude_server=None, request=None, req_id=None):
+    async def _route(self,
+                     key,
+                     exclude_server=None,
+                     request=None,
+                     req_id=None,
+                     completion_ids=None):
         """Route through the core shared by standalone and coordinator paths.
 
         Servers are scored by cache match and load before applying the load cap,
@@ -1888,6 +2017,9 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             while len(affinity) > ROUTE_AFFINITY_CACHE_SIZE:
                 affinity.popitem(last=False)
         hash_algo, block_hashes = _hashes(server)
+        # A coordinator only sees hashes. Require explicit evidence from the frontend.
+        credit = (self.can_credit_routed_blocks(request) if request is not None
+                  else (key or {}).get("credit_routed_blocks") is True)
 
         # Same load/routing maps as the standalone path; only the key differs:
         # id(request) standalone, disagg req_id under the coordinator (the id that
@@ -1897,13 +2029,22 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
             if self._server_state.get(server) is not server_states[server]:
                 raise ValueError(
                     f"Selected server {server} is no longer available")
-            await server_states[server].increment_load(request)
-            self._req_routing_table[key] = server
+            # The handoff may replace the prompt, and the URL may acquire a new worker.
+            state = server_states[server]
+            charge = get_request_num_tokens(request) if self._use_tokens else 0
+            completion = (_CompletionCredit(completion_ids)
+                          if completion_ids is not None else None)
+            reservation = _KvReservation(state, charge, completion)
+            await state.increment_load_by(charge)
             try:
-                self._stash_routed_blocks(key, block_hashes, hash_algo)
+                if credit:
+                    self._stash_routed_blocks(key, block_hashes, hash_algo)
+                self._req_routing_table[key] = server
+                self._kv_reservations[key] = reservation
             except Exception:
+                self._pending_routed_blocks.pop(key, None)
                 self._req_routing_table.pop(key, None)
-                await server_states[server].decrement_load(request)
+                await state.decrement_load_by(charge)
                 raise
         return server, {
             "block_hashes": block_hashes,
@@ -1920,8 +2061,6 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
                              success: bool = True,
                              req_id: Optional[int] = None):
         del req_id
-        # Standalone entry point: key by id(request); pass request so token-load
-        # accounting matches the increment_load(request) done at route time.
         await self._finish(id(request),
                            success,
                            request=request,
@@ -1936,13 +2075,18 @@ class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
         async with self._lock:
             server = self._req_routing_table.pop(key, None)
             pending = self._pending_routed_blocks.pop(key, None)
-            if server is not None and server in self._server_state:
-                await self._server_state[server].decrement_load(request)
-        if (success and pending is not None and server is not None
-                and server in self._server_state):
+            reservation = self._kv_reservations.pop(key, None)
+            if reservation is None:
+                return
+            state = reservation.state
+            await state.decrement_load_by(reservation.charge)
+            if self._server_state.get(server) is not state:
+                return
+        if (success and pending is not None
+                and (reservation.completion is None
+                     or reservation.completion.confirmed(request))):
             block_hashes, hash_algo = pending
-            self._server_state[server].add_blocks(block_hashes,
-                                                  hash_algo=hash_algo)
+            state.add_blocks(block_hashes, hash_algo=hash_algo)
         self._poll_server_on_finish(server, session)
 
     def _poll_server_on_finish(self, server, session=None):
@@ -3368,7 +3512,10 @@ class CoordinatorDelegatingRouter(Router):
         self._coordinator_url_raw = coordinator_url
         self._coordinator_url = coordinator_base_url(coordinator_url)
         self._local = local_router
+        if isinstance(local_router, BlockHashMixin):
+            local_router.disable_prompt_write_back()
         self._role = role  # "context" | "generation"
+        self._completion_ids: dict[int, _CompletionCredit | None] = {}
         self._request_timeout_s = request_timeout_s
         # A pooled router's /select waits in the coordinator for a free seat.
         self.pooled = local_router.pooled
@@ -3521,10 +3668,30 @@ class CoordinatorDelegatingRouter(Router):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         # Offload routing_key() to a worker thread only for routers that perform
         # CPU-bound work (such as tokenization or block hashing).
-        if self._local.routing_key_needs_thread(request):
-            key = await asyncio.to_thread(self._local.routing_key, request)
+        local = self._local
+        make_key = local.routing_key
+        stock_kv = (isinstance(local, KvCacheAwareRouter) and getattr(
+            make_key, "__func__", None) is KvCacheAwareRouter.routing_key)
+        if stock_kv:
+            make_key = local.routing_key_with_ids
+        if local.routing_key_needs_thread(request):
+            key = await asyncio.to_thread(make_key, request)
         else:
-            key = self._local.routing_key(request)
+            key = make_key(request)
+        completion_ids = None
+        credit = True
+        if isinstance(local, KvCacheAwareRouter):
+            if stock_kv:
+                key, completion_ids = key
+            # Custom keys describe placement only. A plugin may change the hashes.
+            credit = stock_kv and local.can_credit_routed_blocks(request) and (
+                not isinstance(request, CompletionRequest)
+                or completion_ids is not None)
+            if credit:
+                key["credit_routed_blocks"] = True
+            elif isinstance(key, dict) and "credit_routed_blocks" in key:
+                key = key.copy()
+                del key["credit_routed_blocks"]
         prediction_inputs = self._output_length_inputs(request)
         if prediction_inputs is not None and isinstance(key, dict):
             key[OUTPUT_LENGTH_KEY] = prediction_inputs
@@ -3604,7 +3771,20 @@ class CoordinatorDelegatingRouter(Router):
                     priority, float
             ) and 0.0 <= priority <= 1.0 and has_request_priority(request):
                 request.priority = priority
+        if completion_ids is not None:
+            self._completion_ids[payload["req_id"]] = _CompletionCredit(
+                completion_ids)
+        elif not credit:
+            # Older coordinators ignore the credit flag and rely on finish success.
+            self._completion_ids[payload["req_id"]] = None
         return body["server"], info
+
+    def record_completion_submission(self, request: CompletionRequest,
+                                     req_id: int | None, payload: dict) -> None:
+        if self._completion_ids:
+            credit = self._completion_ids.get(self._request_id(request, req_id))
+            if credit is not None:
+                credit.record_submission(payload)
 
     async def _post_select(self, payload: dict) -> dict:
         """POST /select, retrying connection-level failures.
@@ -3654,6 +3834,11 @@ class CoordinatorDelegatingRouter(Router):
         # coordinator outage; overflow relies on coordinator-side expiration.
         del session
         req_id = self._request_id(request, req_id)
+        # The coordinator sees hashes only. The frontend knows the IDs sent to generation.
+        if req_id in self._completion_ids:
+            credit = self._completion_ids.pop(req_id)
+            success = success and credit is not None and credit.confirmed(
+                request)
         self._ensure_finish_workers()
         try:
             self._finish_queue.put_nowait((req_id, success, turn_completed))

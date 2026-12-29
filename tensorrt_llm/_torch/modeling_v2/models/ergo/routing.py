@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 
-from tensorrt_llm._utils import get_hf_rope_theta, normalize_disagg_role
+from tensorrt_llm._torch.configs.ergo import get_ergo_rope_theta
+from tensorrt_llm._utils import normalize_disagg_role
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes, tp_reaches_across_nodes
@@ -56,8 +57,7 @@ if TYPE_CHECKING:
 def _rope_is_unscaled(rope: object, theta: float) -> bool:
     """Whether a `rope_scaling` or `rope_parameters` value rotates as `theta` alone does.
 
-    It does with the default type, a factor of 1 and no other base. The settings it holds for
-    a layer type are checked the same way: the ModelCore rotates every layer by one base.
+    The ModelCore rotates the full head on sliding layers and skips rotation on full layers.
     """
     if not isinstance(rope, dict):
         return False
@@ -65,7 +65,11 @@ def _rope_is_unscaled(rope: object, theta: float) -> bool:
     factor = rope.get("factor")
     if kind not in (None, "default") or not (factor is None or factor == 1):
         return False
-    if rope.get("rope_theta", theta) != theta:
+    if rope.get("rope_theta", theta) != theta or rope.get("partial_rotary_factor", 1) != 1:
+        return False
+    if rope.get("full_attention") is not None:
+        return False
+    if "sliding_attention" in rope and not isinstance(rope["sliding_attention"], dict):
         return False
     return all(
         _rope_is_unscaled(value, theta) for value in rope.values() if isinstance(value, dict)
@@ -358,7 +362,6 @@ def route(
     of modeling code.
     """
     pretrained_config = model_config.pretrained_config
-    checkpoint = pretrained_config.to_dict()
     mapping = model_config.mapping
     spec_config = model_config.spec_config
     worker_storage = _global_kv_dtype(llm_args)
@@ -390,9 +393,12 @@ def route(
     head_dim_served = isinstance(head_dim, int) and head_dim in (64, 128, 256)
     shape_served = all(isinstance(size, int) for size in shape) and shape == (64, 8192, 256)
     experts_per_token_served = isinstance(experts_per_token, int) and experts_per_token == 8
-    # The base the ModelCore rotates the positions by, read as it reads it: Transformers 5
-    # keeps it in `rope_parameters` once the config holds a rope dict. 0 stands for unset.
-    rope_theta = get_hf_rope_theta(pretrained_config, default=0.0)
+    every = getattr(pretrained_config, "global_attention_every_n_layers", None)
+    window = getattr(pretrained_config, "local_attention_window", None)
+    layer_types = getattr(pretrained_config, "layer_types", None)
+    dense = getattr(pretrained_config, "num_dense_blocks", None)
+    mlp_types = getattr(pretrained_config, "mlp_layer_types", None)
+    rope_theta = get_ergo_rope_theta(pretrained_config)
     # It rotates by that base alone, so a scaling in either field would run unscaled.
     ropes = {
         name: rope
@@ -400,6 +406,10 @@ def route(
         if (rope := getattr(pretrained_config, name, None)) is not None
     }
     rope_unscaled = all(_rope_is_unscaled(rope, rope_theta) for rope in ropes.values())
+    partial = getattr(pretrained_config, "partial_rotary_factor", None)
+    if partial is not None and partial != 1:
+        ropes["partial_rotary_factor"] = partial
+        rope_unscaled = False
     expert_quant = _expert_quant_method(pretrained_config)
     # The architecture options the ModelCore implements, at the values the checkpoint leaves
     # unset: no scale on the global-attention layers, experts routed the DeepSeek way, each
@@ -495,8 +505,6 @@ def route(
         and dspark
         and (layout == _TEP8 or (mixed_global and layout == _TEP4) or tep16)
     )
-    every = checkpoint.get("global_attention_every_n_layers")
-    window = checkpoint.get("local_attention_window")
     if mixed_global or paged:
         # The initial defaults pass supplies neither serving limit.
         if model_config.max_batch_size is not None and model_config.max_seq_len is None:
@@ -515,11 +523,10 @@ def route(
             )
     if mixed_global:
         cache = llm_args.kv_cache_config
-        schedule = checkpoint.get("layer_types")
         if every == 1:
             raise NoTarget("global FP8 KV needs a sliding/global attention schedule")
         full = [(i + 1) % every == 0 for i in range(pretrained_config.num_hidden_layers)]
-        if schedule != ["full_attention" if f else "sliding_attention" for f in full]:
+        if layer_types != ["full_attention" if f else "sliding_attention" for f in full]:
             raise NoTarget("global FP8 KV needs a checkpoint schedule matching its global layers")
         windows = cache.max_attention_window
         if windows is not None and not (
@@ -587,14 +594,35 @@ def route(
             (f"num_experts_per_tok {experts_per_token}", "8 only", experts_per_token_served),
             (f"head_dim {head_dim}", "64, 128 or 256", head_dim_served),
             (
+                f"local_attention_window {window}",
+                "a positive integer",
+                isinstance(window, int) and not isinstance(window, bool) and window > 0,
+            ),
+            (
+                f"global_attention_every_n_layers {every} and layer_types",
+                "three sliding layers followed by one full layer in each group of four",
+                isinstance(every, int)
+                and every == 4
+                and layer_types == (["sliding_attention"] * 3 + ["full_attention"]) * 16,
+            ),
+            (
+                f"num_dense_blocks {dense} and mlp_layer_types",
+                "a dense prefix of 0 to 64 layers followed by sparse layers",
+                isinstance(dense, int)
+                and not isinstance(dense, bool)
+                and 0 <= dense <= 64
+                and (
+                    mlp_types is None or mlp_types == ["dense"] * dense + ["sparse"] * (64 - dense)
+                ),
+            ),
+            (
                 f"rope_theta {rope_theta or None}",
                 "a positive rope_theta, in the config or in rope_parameters",
                 rope_theta > 0,
             ),
             (
                 f"rope {ropes}",
-                "no scaling: the default rope type, a factor of 1 and the base of rope_theta, "
-                "for every layer type",
+                "no scaling on sliding layers and no RoPE on full layers",
                 rope_unscaled,
             ),
             (

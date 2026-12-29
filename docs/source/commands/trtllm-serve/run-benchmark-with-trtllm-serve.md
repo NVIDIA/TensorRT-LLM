@@ -461,7 +461,20 @@ AIPerf integrates directly with the OpenAI-compatible endpoints exposed by
 
 ### Installation
 
-AIPerf is installed with TensorRT-LLM by default.  
+Install `uv` and Python 3.12 on the client machine.
+The example scripts use `uv run` to install AIPerf in a separate environment.
+Keep these client dependencies out of the TensorRT-LLM server environment.
+The scripts use the index configured for `uv`.
+To use your pip mirror, set `UV_DEFAULT_INDEX` to the value of `PIP_INDEX_URL` in the client environment.
+
+To run the individual `aiperf profile` commands below, create a separate client environment from the repository root.
+
+```bash
+uv venv --python 3.12 .venv-aiperf
+source .venv-aiperf/bin/activate
+unset PYTHONPATH BASH_ENV
+uv pip install -r examples/serve/requirements.txt
+```
 
 
 ### Running AIPerf with trtllm-serve
@@ -472,13 +485,17 @@ TensorRT-LLM provides example scripts under:
 
 These scripts demonstrate how to benchmark a running trtllm-serve instance using
 the profile command in AIPerf.
+Both scripts use `http://localhost:8000` by default.
+Pass `--url http://host:port` to select another server.
+Repeat `--url` to distribute requests among the specified servers.
+Pass `--input-file` to use your dataset and omit the synthetic input and output options.
 
 ### Example: Benchmark a text model
 
 Once trtllm-serve is running on localhost:8000, run:
 
 ```bash
-bash examples/serve/aiperf_client.sh
+env -u PYTHONPATH -u BASH_ENV bash examples/serve/aiperf_client.sh
 ```
 
 The script issues a profiling run:
@@ -496,7 +513,6 @@ aiperf profile \
     --request-count 100 \
     --request-rate 10 \
     --profile-export-file my_profile_export.json \
-    --url localhost:8000 \
     --streaming
 ```
 
@@ -505,7 +521,7 @@ aiperf profile \
 Benchmark multimodal inference using:
 
 ```bash
-bash examples/serve/aiperf_client_for_multimodal.sh
+env -u PYTHONPATH -u BASH_ENV bash examples/serve/aiperf_client_for_multimodal.sh
 ```
 
 This runs:
@@ -526,6 +542,5 @@ aiperf profile \
     --request-count 5 \
     --request-rate 1 \
     --profile-export-file my_profile_export.json \
-    --url localhost:8000 \
     --streaming
 ```

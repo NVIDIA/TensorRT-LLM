@@ -83,15 +83,19 @@ def _text_config_dict() -> dict:
     }
 
 
+@pytest.mark.cpu_only
 def test_config_types_are_registered_with_transformers() -> None:
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+    from transformers.models.qwen4_exp import configuration_qwen4_exp as native
 
-    import tensorrt_llm._torch.configs  # noqa: F401
     from tensorrt_llm._torch.configs import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
 
-    assert CONFIG_MAPPING["qwen4_exp"] is Qwen4ExpConfig
-    assert CONFIG_MAPPING["qwen4_exp_text"] is Qwen4ExpTextConfig
-    assert CONFIG_MAPPING["qwen4_exp_vision"] is Qwen4ExpVisionConfig
+    assert CONFIG_MAPPING["qwen4_exp"] is native.Qwen4ExpConfig
+    assert CONFIG_MAPPING["qwen4_exp_text"] is native.Qwen4ExpTextConfig
+    assert CONFIG_MAPPING["qwen4_exp_vision"] is native.Qwen4ExpVisionConfig
+    assert CONFIG_MAPPING["qwen4_moe"] is Qwen4ExpConfig
+    assert CONFIG_MAPPING["qwen4_moe_text"] is Qwen4ExpTextConfig
+    assert CONFIG_MAPPING["qwen4_moe_vision"] is Qwen4ExpVisionConfig
 
 
 def test_vision_config_default_matches_text_projection_width() -> None:
@@ -100,16 +104,73 @@ def test_vision_config_default_matches_text_projection_width() -> None:
     assert Qwen4ExpVisionConfig().out_hidden_size == 2560
 
 
+@pytest.mark.cpu_only
 def test_config_normalizes_hf_qsa_layer_alias() -> None:
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import (
+        Qwen4ExpTextConfig as HFQwen4ExpTextConfig,
+    )
+
     from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.pyexecutor.config_utils import get_qwen3_hybrid_layer_types
+
+    layers = (["linear_attention"] * 3 + ["full_attention"]) * 12
+    native = HFQwen4ExpTextConfig(num_hidden_layers=len(layers), layer_types=layers)
+    config = Qwen4ExpTextConfig.from_dict(native.to_dict())
+    assert get_qwen3_hybrid_layer_types(config) == layers
 
     fields = _text_config_dict()
-    fields["layer_types"][-1] = "deepseek_sparse_attention"
+    fields["layer_types"][-2:] = ["qwen_sparse_attention", "deepseek_sparse_attention"]
     config = Qwen4ExpTextConfig.from_dict(fields)
+    assert config.layer_types[-2:] == ["full_attention", "full_attention"]
 
-    assert config.layer_types[-1] == "full_attention"
+
+@pytest.mark.cpu_only
+def test_native_qwen4_exp_schedule_overrides(tmp_path) -> None:
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import (
+        Qwen4ExpConfig as HFQwen4ExpConfig,
+    )
+
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.bindings import DataType
+
+    native = HFQwen4ExpConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        text_config={"num_hidden_layers": 48, "num_attention_heads": 24},
+        dtype="float16",
+    )
+    native.save_pretrained(tmp_path)
+
+    def load(**overrides):
+        return ModelConfig.from_pretrained(
+            str(tmp_path), model_kwargs=overrides, moe_backend="CUTLASS"
+        )
+
+    schedule = native.to_dict()["text_config"]["layer_types"]
+    model = load(layer_types=schedule)
+    assert isinstance(model.pretrained_config, Qwen4ExpTextConfig)
+    assert model.pretrained_config.layer_types.count("full_attention") == 12
+    assert schedule.count("indexed_attention") == 12
+    binding = model.get_bindings_model_config(tokens_per_block=32)
+    assert binding.num_heads == 24
+    assert binding.data_type == DataType.HALF
+
+    short = load(num_hidden_layers=4, layer_types=schedule[:4], dtype="bfloat16")
+    assert short.pretrained_config.layer_types == ["linear_attention"] * 3 + ["full_attention"]
+    assert short.pretrained_config.dtype == torch.bfloat16
+    short = load(text_config={"num_hidden_layers": 4, "full_attention_interval": 2})
+    assert short.pretrained_config.layer_types == ["linear_attention", "full_attention"] * 2
+
+    flat = HFQwen4ExpConfig.from_dict(
+        {"language_model_only": True, "num_hidden_layers": 48, "num_attention_heads": 24}
+    )
+    flat.save_pretrained(tmp_path)
+    config = load().pretrained_config
+    assert isinstance(config, Qwen4ExpTextConfig)
+    assert (config.num_hidden_layers, config.num_attention_heads) == (48, 24)
 
 
+@pytest.mark.cpu_only
 def test_language_only_config_flattens_to_text_without_remote_code(tmp_path) -> None:
     from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
@@ -135,9 +196,11 @@ def test_language_only_config_flattens_to_text_without_remote_code(tmp_path) -> 
     assert config.architectures == ["Qwen4ExpForCausalLM"]
 
 
+@pytest.mark.cpu_only
 def test_composite_config_preserves_vision_without_remote_code(tmp_path) -> None:
     from tensorrt_llm._torch.configs import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
-    from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.bindings import DataType
 
     config_dict = {
         "model_type": "qwen4_exp",
@@ -158,9 +221,11 @@ def test_composite_config_preserves_vision_without_remote_code(tmp_path) -> None
             "deepstack_visual_indexes": [],
         },
     }
+    config_dict["text_config"].pop("torch_dtype")
     (tmp_path / "config.json").write_text(json.dumps(config_dict))
 
-    config = load_pretrained_config(str(tmp_path))
+    model = ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+    config = model.pretrained_config
 
     assert isinstance(config, Qwen4ExpConfig)
     assert isinstance(config.text_config, Qwen4ExpTextConfig)
@@ -169,6 +234,9 @@ def test_composite_config_preserves_vision_without_remote_code(tmp_path) -> None
     assert config.text_config.architectures == ["Qwen4ExpForCausalLM"]
     assert config.vision_config.model_type == "qwen4_exp_vision"
     assert config.vision_config.out_hidden_size == config.text_config.hidden_size
+    binding = model.get_bindings_model_config(tokens_per_block=32)
+    assert binding.num_heads == config.text_config.num_attention_heads
+    assert binding.data_type == DataType.BF16
 
 
 @pytest.mark.cpu_only
@@ -391,6 +459,8 @@ def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only
     from tensorrt_llm.quantization.mode import QuantAlgo
 
     text_config = _text_config_dict()
+    if language_model_only:
+        text_config["layer_types"][-1] = "indexed_attention"
     config_dict = {
         "model_type": "qwen4_exp",
         "architectures": ["Qwen4ExpForConditionalGeneration"],
@@ -410,6 +480,7 @@ def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only
             "weight_block_size": [128, 128],
             "modules_to_not_convert": [
                 "model.language_model.layers.0.mlp.shared_expert.down_proj",
+                "model.language_model.layers.1.ple.ngram_embedding",
                 "model.visual.blocks.0.attn.qkv",
                 "mtp.layers.0.mlp.shared_expert.down_proj",
                 "mtp.layers.0.self_attn.q_proj",
@@ -426,6 +497,9 @@ def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only
     _normalize_qwen35_exclude_modules(model_config)
 
     quant_config = model_config.quant_config
+    assert quant_config.is_module_excluded_from_quantization(
+        "model.layers.0.linear_attn.in_proj_qkvz"
+    )
     mtp_layer = text_config["num_hidden_layers"]
     assert quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
     assert quant_config.is_module_excluded_from_quantization(
@@ -451,6 +525,25 @@ def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only
         assert quant_config.is_module_excluded_from_quantization(
             f"model.layers.{mtp_layer}.{module_name}"
         )
+
+    model_config.pretrained_config.save_pretrained(tmp_path)
+    swap = {"layer_types": ["indexed_attention"] + ["linear_attention"] * 3}
+    reloaded = ModelConfig.from_pretrained(str(tmp_path), model_kwargs=swap, moe_backend="CUTLASS")
+    assert reloaded.pretrained_config.layer_types == ["full_attention"] + ["linear_attention"] * 3
+    excluded = reloaded.quant_config.is_module_excluded_from_quantization
+    assert excluded("model.layers.1.ple.ngram_embedding")
+    assert not excluded("model.layers.0.linear_attn.in_proj_qkvz")
+    projection = "model.layers.3.linear_attn.in_proj_qkvz"
+    assert excluded(projection)
+
+    sidecar = {
+        "quant_algo": "MIXED_PRECISION",
+        "quantized_layers": {projection: {"quant_algo": "FP8"}},
+    }
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": sidecar}))
+    model = ModelConfig.from_pretrained(str(tmp_path), model_kwargs=swap, moe_backend="CUTLASS")
+    assert model.get_quant_config(projection).quant_algo == QuantAlgo.FP8
+    assert not model.quant_config.is_module_excluded_from_quantization(projection)
 
 
 def test_vision_attention_does_not_inherit_text_sparse_config(monkeypatch) -> None:

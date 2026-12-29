@@ -14,13 +14,14 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, PropertyMock
 
 import pytest
+from fastapi import Request
 
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, KvCacheConfig
 from tensorrt_llm.runtime.kv_cache_hash import KV_CACHE_HASH_ALGO_V1, KV_CACHE_HASH_ALGO_V2
-from tensorrt_llm.serve.openai_server import OpenAIServer
+from tensorrt_llm.serve.openai_server import OpenAIServer, _restore_context_prompt
 
 pytestmark = pytest.mark.cpu_only
 
@@ -36,6 +37,69 @@ def _make_server(*, max_batch_size=None, kv_cache_config=None, cache_transceiver
         ),
     )
     return server
+
+
+@pytest.mark.asyncio
+async def test_context_worker_verifies_routed_ids_on_each_attempt():
+    import msgspec
+
+    from tensorrt_llm.serve.openai_client import _encode_request_body
+    from tensorrt_llm.serve.openai_protocol import CompletionRequest, DisaggregatedParams
+
+    server = _make_server()
+    fingerprint = {
+        "digest": "full",
+        "text_digest": "text",
+        "compared": {"tokenizer": {"complete": True}, "input_processor": "default"},
+    }
+    server._render_fingerprint = fingerprint
+    info = json.loads((await server.get_server_info()).body)
+    assert info["supports_prompt_fallback"] is True
+    params = DisaggregatedParams(request_type="context_only", prompt_fallback=("hello", "text"))
+    request = CompletionRequest(model="m", prompt=[11, 12], disaggregated_params=params)
+    body = _encode_request_body(request)
+    for local, expected in [
+        (fingerprint, [11, 12]),
+        (dict(fingerprint, text_digest="changed"), "hello"),
+        (dict(fingerprint, compared={"tokenizer": {"complete": False}}), "hello"),
+        (None, "hello"),
+    ]:
+        attempt = CompletionRequest.model_validate(msgspec.msgpack.decode(body))
+        _restore_context_prompt(attempt, local)
+        assert attempt.prompt == expected
+
+    params.request_type = "generation_only"
+    _restore_context_prompt(request, None)
+    assert request.prompt == [11, 12]
+    assert "prompt_fallback" not in DisaggregatedParams(request_type="context_only").model_dump()
+
+
+@pytest.mark.asyncio
+async def test_chat_registration_rejects_a_worker_change_after_selection():
+    from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, DisaggregatedParams
+
+    server = _make_server(
+        cache_transceiver_config=CacheTransceiverConfig(
+            backend="NIXL", transceiver_runtime="PYTHON"
+        )
+    )
+    server._render_fingerprint = {"digest": "selected"}
+    server.generator.disaggregated_params = {"ctx_info_endpoint": ["tcp://a"]}
+    info = json.loads((await server.get_server_info()).body)
+    params = DisaggregatedParams(
+        request_type="context_only", registration_id=info["registration_id"]
+    )
+    request = ChatCompletionRequest(
+        model="m", messages=[{"role": "user", "content": "hi"}], disaggregated_params=params
+    )
+    server._validate_internal_disagg_request(request, None)
+    server.generator.disaggregated_params = {"ctx_info_endpoint": ["tcp://b"]}
+    with pytest.raises(ValueError, match="registration changed"):
+        server._validate_internal_disagg_request(request, None)
+    server.generator.disaggregated_params = info["disaggregated_params"]
+    server._render_fingerprint = {"digest": "replacement"}
+    with pytest.raises(ValueError, match="registration changed"):
+        server._validate_internal_disagg_request(request, None)
 
 
 @pytest.mark.asyncio
@@ -95,6 +159,43 @@ async def test_server_info_prefers_live_tokens_per_block():
 
     content = json.loads(response.body)
     assert content["tokens_per_block"] == 64
+
+
+@pytest.mark.asyncio
+async def test_routing_refresh_skips_capacity_and_startup_metrics() -> None:
+    server = _make_server(max_batch_size=16, cache_transceiver_config=CacheTransceiverConfig())
+    server._render_fingerprint = {"digest": "identity"}
+    executor = Mock(is_external_grpc_engine=True)
+    executor.engine_server_info.return_value = {"tokens_per_block": 64, "kv_transfer_timeout_ms": 0}
+    executor.engine_block.return_value = {"connected": True}
+    generator = Mock(
+        args=server.generator.args, disaggregated_params={"ticket": "current"}, _executor=executor
+    )
+    generator.get_kv_cache_capacity.return_value = {"tokensPerBlock": 32}
+    metrics = PropertyMock(return_value={"startup": 1})
+    type(generator).startup_metrics = metrics
+    server.generator = generator
+
+    request = Request({"type": "http", "headers": [(b"x-trtllm-routing-only", b"1")]})
+    refresh = json.loads((await server.get_server_info(request)).body)
+    assert refresh["disaggregated_params"] == {"ticket": "current"}
+    assert refresh["render_fingerprint"] == server._render_fingerprint
+    assert refresh["supports_prompt_fallback"] is True
+    assert refresh["kv_transfer_timeout_ms"] == 0
+    assert refresh.keys().isdisjoint(
+        {"tokens_per_block", "startup_metrics", "max_batch_size", "engine"}
+    )
+    generator.get_kv_cache_capacity.assert_not_called()
+    metrics.assert_not_called()
+    executor.engine_block.assert_not_called()
+
+    full = json.loads((await server.get_server_info()).body)
+    assert full["tokens_per_block"] == 64
+    assert full["startup_metrics"] == {"startup": 1}
+    assert full["kv_transfer_timeout_ms"] == refresh["kv_transfer_timeout_ms"]
+    assert full["registration_id"] == refresh["registration_id"]
+    generator.get_kv_cache_capacity.assert_called_once_with()
+    metrics.assert_called_once_with()
 
 
 @pytest.mark.asyncio

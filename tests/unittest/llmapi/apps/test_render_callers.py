@@ -30,6 +30,7 @@ from .render_helpers import (
     KIMI_K3,
     SERVER_TEMPLATE,
     WEATHER_TOOL,
+    byte_level_tokenizer,
     chat_request,
     fallback_processor,
     make_tokenizer,
@@ -189,6 +190,64 @@ class TestRouterWriteBack:
     def _trust(self, router, tokenizer, servers=("server1", "server2")):
         fingerprint = _Router.worker_fingerprint(tokenizer)
         router._server_info = {name: {"render_fingerprint": fingerprint} for name in servers}
+
+    @pytest.mark.parametrize(
+        "case", ["same", "template", "tokenizer", "messages", "time", "dropout", "override"]
+    )
+    def test_generation_first_chat_estimate(self, case):
+        from tensorrt_llm.serve.openai_protocol.common import (
+            DisaggregatedParams,
+            DisaggScheduleStyle,
+        )
+
+        template = (
+            "{% for message in messages %}"
+            "{% if loop.first and messages[0]['role'] != 'system' %}Chat{% endif %}"
+            "{{ message['role'] + ':' + message['content'] }}{% endfor %}"
+            "{% if add_generation_prompt %}assistant:{% endif %}"
+        )
+        if case == "time":
+            template += "{{ strftime_now('%Y') }}"
+        ctx_tokenizer = byte_level_tokenizer(template)
+        gen_tokenizer = byte_level_tokenizer(template + ("!" if case == "template" else ""))
+        if case == "tokenizer":
+            gen_tokenizer.add_tokens(["hello world"])
+        if case == "dropout":
+            ctx_tokenizer.backend_tokenizer.model.dropout = 0.1
+            gen_tokenizer.backend_tokenizer.model.dropout = 0.1
+
+        def request(role):
+            return chat_request(
+                chat_template=template if case == "override" else None,
+                disaggregated_params=DisaggregatedParams(
+                    request_type=role,
+                    schedule_style=DisaggScheduleStyle.GENERATION_FIRST,
+                ),
+            )
+
+        ctx, ctx_patch = _Router.build(ctx_tokenizer, ["ctx"])
+        gen, gen_patch = _Router.build(gen_tokenizer, ["gen"])
+        try:
+            first, second = request("context_only"), request("generation_only")
+            if case == "messages":
+                second.messages[-1]["content"] += "!"
+            with mock.patch(
+                "tensorrt_llm.serve.router_utils.render_chat", wraps=render_chat
+            ) as render:
+                ctx_ids = ctx._tokenize(first)[0]
+                second.disaggregated_params._chat_estimate = (
+                    first.disaggregated_params._chat_estimate
+                )
+                gen_ids = gen._tokenize(second)[0]
+            assert render.call_count == (1 if case == "same" else 2)
+            assert first.prompt_token_ids is None and second.prompt_token_ids is None
+            assert "_chat_estimate" not in second.model_dump_json()
+            assert gen_ids == self._expected_ids(gen_tokenizer, second)
+            if case == "same":
+                assert gen_ids == ctx_ids and gen_ids is not ctx_ids
+        finally:
+            ctx_patch.stop()
+            gen_patch.stop()
 
     def test_ids_are_forwarded_when_every_worker_reports_a_matching_fingerprint(
         self, router, tokenizer

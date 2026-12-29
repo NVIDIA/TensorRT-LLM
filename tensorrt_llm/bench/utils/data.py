@@ -18,6 +18,7 @@ from typing import List, TextIO, Tuple
 
 from transformers import PreTrainedTokenizer
 
+from tensorrt_llm._tokenizer_metadata import tokenizer_backend
 from tensorrt_llm.bench.dataclasses.general import (DatasetMetadata,
                                                     InferenceRequest)
 from tensorrt_llm.bench.dataclasses.statistics import PercentileStats
@@ -73,8 +74,10 @@ def initialize_tokenizer(model_name: str,
         # ("hello world" -> "helloworld") on transformers >= 5.x. Peel off
         # the wrapper to return the raw HF tokenizer the rest of bench code
         # expects.
-        tokenizer = TransformersTokenizer.from_pretrained(
-            model_name, padding_side="left", trust_remote_code=True).tokenizer
+        wrapper = TransformersTokenizer.from_pretrained(model_name,
+                                                        padding_side="left",
+                                                        trust_remote_code=True)
+        tokenizer = tokenizer_backend(wrapper)
 
     if tokenizer.pad_token_id is None:
         tokenizer.add_special_tokens({"pad_token": "[PAD]"})
