@@ -198,7 +198,8 @@ def test_phi3_trtllm_fused_rope_unaffected(hf_phi3: transformers.Phi3ForCausalLM
 def test_phi3_unfused_sliding_window(monkeypatch: pytest.MonkeyPatch) -> None:
     """MMHA must read the same positions that unfused prefill wrote past the window."""
     monkeypatch.setenv("TLLM_FMHA_LIBS", "unfused,mmha")
-    reference = _make_hf_phi3(dict(PHI3_TINY_CONFIG, sliding_window=5))
+    window = 5
+    reference = _make_hf_phi3(dict(PHI3_TINY_CONFIG, sliding_window=window))
     # The final prefill row and all three decode windows span both KV pages.
     prompt = list(range(100, 100 + TOKENS_PER_BLOCK + 1))
     decode_tokens = [DECODE_TOKEN, 700, 800]
@@ -213,24 +214,78 @@ def test_phi3_unfused_sliding_window(monkeypatch: pytest.MonkeyPatch) -> None:
         hf_logits.append(output.logits[:, -1].float())
         past = output.past_key_values
 
-    def run(backend: str) -> list[torch.Tensor]:
+    def visible_keys(
+        cache: KVCacheManagerV2, metadata: AttentionMetadata, end: int
+    ) -> torch.Tensor:
+        # Copy the last query's keys before the next step can overwrite a slot.
+        layers = []
+        for layer in range(reference.config.num_hidden_layers):
+            blocks = cache.get_batch_cache_indices([REQUEST_ID], layer_idx=layer)[0]
+            kv = cache.get_buffers(layer, kv_layout=metadata.kv_layout)
+            assert kv is not None
+            keys = kv[:, 0]
+            if metadata.kv_layout == "HND":
+                keys = keys.transpose(1, 2)
+            rows = []
+            for position in range(end - window, end):
+                page, slot = divmod(position, TOKENS_PER_BLOCK)
+                rows.append(keys[blocks[page], slot])
+            layers.append(torch.stack(rows))
+        return torch.stack(layers)
+
+    def run(backend: str) -> list[tuple[torch.Tensor, torch.Tensor]]:
         model = _build_phi3(reference, backend)
         with contextlib.ExitStack() as stack:
             cache = _create_kv_cache_manager(
                 stack, reference.config, decode_steps=len(decode_tokens), prompt_len=len(prompt)
             )
-            logits = []
+            results = []
             cached = 0
             for tokens in steps:
                 metadata = _attn_metadata(
                     backend, cache, len(tokens), cached, prompt_len=len(prompt)
                 )
-                logits.append(_forward(model, metadata, tokens, cached).clone())
+                logits = _forward(model, metadata, tokens, cached).clone()
                 cached += len(tokens)
-            return logits
+                results.append((logits, visible_keys(cache, metadata, cached)))
+            return results
 
     vanilla = run("VANILLA")
     actual = run("TRTLLM")
-    for result, baseline, hf in zip(actual, vanilla, hf_logits, strict=True):
-        torch.testing.assert_close(result, baseline, atol=0.1, rtol=0.1)
-        torch.testing.assert_close(result, hf, atol=0.1, rtol=0.1)
+    atol = rtol = 0.1
+    for step, ((result, keys), (baseline, vanilla_keys), hf) in enumerate(
+        zip(actual, vanilla, hf_logits, strict=True)
+    ):
+        phase = f"{len(prompt)}-token prefill" if step == 0 else f"decode {step}"
+        for name, expected in (("VANILLA", baseline), ("cached HF", hf)):
+            try:
+                torch.testing.assert_close(result, expected, atol=atol, rtol=rtol)
+            except AssertionError as error:
+                if (
+                    result.shape != expected.shape
+                    or result.dtype != expected.dtype
+                    or result.device != expected.device
+                ):
+                    raise AssertionError(f"{phase}, TRTLLM vs {name}: {error}") from error
+
+                prefix = prompt + decode_tokens[:step]
+                recomputed = reference.forward(
+                    input_ids=torch.tensor([prefix], device="cuda"), use_cache=False
+                )
+                full = recomputed.logits[:, -1].float()
+                close = torch.isclose(result, expected, atol=atol, rtol=rtol)
+                diff = (result - expected).abs().masked_fill(close, -1)
+                index = int(diff.argmax().item())
+                key_errors = (keys.float() - vanilla_keys.float()).abs().amax(dim=(-2, -1))
+                vanilla_diff = (baseline[0, index] - hf[0, index]).abs().item()
+                hf_close = torch.allclose(hf, full, atol=atol, rtol=rtol)
+                raise AssertionError(
+                    f"{phase}, TRTLLM vs {name} at (0, {index}): "
+                    f"TRTLLM={result[0, index].item()}, VANILLA={baseline[0, index].item()}, "
+                    f"cached HF={hf[0, index].item()}, full HF={full[0, index].item()}. "
+                    f"VANILLA vs cached HF abs diff={vanilla_diff}. "
+                    f"Cached vs full HF allclose={hf_close}, "
+                    f"max abs diff={(hf - full).abs().max().item()}. "
+                    f"TRTLLM vs VANILLA key max abs diff per layer at positions "
+                    f"{len(prefix) - window}-{len(prefix) - 1}: {key_errors.tolist()}.\n{error}"
+                ) from error
