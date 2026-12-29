@@ -10,6 +10,7 @@ and zero-sC direct 256-bit streaming store schedule (``w5_256_c4_gn11_direct``).
 """
 
 import logging
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -46,19 +47,21 @@ L2_HINTS = {
 }
 
 # Certified SM100 schedule (w5_256_c4_gn11_direct).
-_ACTIVE_W5_CONFIG: dict[str, Any] = dict(
-    cluster_shape_mn=(2, 1),
-    preferred_cluster_mn=(4, 1),
-    group_n=11,
-    snake=False,
-    a_hint="first",
-    b_hint="last",
-    c_hint="first",
-    clc_stages=3,
-    fast_c_ring=False,
-    pipe_res_loads=True,
-    direct_store=True,
-    packed_epi_store=False,
+_ACTIVE_W5_CONFIG = MappingProxyType(
+    {
+        "cluster_shape_mn": (2, 1),
+        "preferred_cluster_mn": (4, 1),
+        "group_n": 11,
+        "snake": False,
+        "a_hint": "first",
+        "b_hint": "last",
+        "c_hint": "first",
+        "clc_stages": 3,
+        "fast_c_ring": False,
+        "pipe_res_loads": True,
+        "direct_store": True,
+        "packed_epi_store": False,
+    }
 )
 
 

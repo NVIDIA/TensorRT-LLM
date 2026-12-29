@@ -137,19 +137,15 @@ def build_1d_stitch_lut(
     return total_len, tile0, local0, tile1, local1, weight
 
 
-# GPU LUT cache keyed by (device_index, tuple(lengths), tuple(overlaps), blend_mode)
-_GPU_LUT_CACHE: dict[
-    tuple[int, tuple[int, ...], tuple[int, ...], str],
-    tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-] = {}
-
-
 def get_gpu_1d_stitch_lut(
     device: torch.device,
     tile_lengths: Sequence[int],
     overlaps: Sequence[int],
     blend_mode: str = "arange_div",
 ) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    from ..runtime_state import get_u1_runtime_state
+
+    state = get_u1_runtime_state()
     dev_idx = (
         device.index
         if device.index is not None
@@ -161,7 +157,7 @@ def get_gpu_1d_stitch_lut(
         tuple(int(x) for x in overlaps),
         blend_mode,
     )
-    entry = _GPU_LUT_CACHE.get(key)
+    entry = state.gpu_lut_cache.get(key) if state is not None else None
     if entry is None:
         total_len, t0, l0, t1, l1, w = build_1d_stitch_lut(
             tile_lengths, overlaps, blend_mode=blend_mode
@@ -174,9 +170,10 @@ def get_gpu_1d_stitch_lut(
             torch.tensor(l1, dtype=torch.int32, device=device),
             torch.tensor(w, dtype=torch.float32, device=device),
         )
-        if len(_GPU_LUT_CACHE) >= 64:
-            _GPU_LUT_CACHE.clear()
-        _GPU_LUT_CACHE[key] = entry
+        if state is not None:
+            if len(state.gpu_lut_cache) >= 64:
+                state.gpu_lut_cache.clear()
+            state.gpu_lut_cache[key] = entry
     return entry
 
 
@@ -1252,12 +1249,6 @@ def h3_vae_stitch_temporal_triton(
     return out
 
 
-_TEMPORAL_CLIPS_LUT_CACHE: dict[
-    tuple,
-    tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-] = {}
-
-
 def h3_vae_stitch_temporal_clips_triton(
     clips: Sequence[torch.Tensor],
     chunk_num_frames: int,
@@ -1334,7 +1325,10 @@ def h3_vae_stitch_temporal_clips_triton(
         int(pad_frames),
         str(blend_mode),
     )
-    cached = _TEMPORAL_CLIPS_LUT_CACHE.get(key)
+    from ..runtime_state import get_u1_runtime_state
+
+    _u1_state = get_u1_runtime_state()
+    cached = _u1_state.temporal_clips_lut_cache.get(key) if _u1_state is not None else None
     if cached is None:
         ramp = _compute_blend_ramp(ov, blend_mode=blend_mode)
         tc0_l: list[int] = []
@@ -1386,9 +1380,10 @@ def h3_vae_stitch_temporal_clips_triton(
             torch.tensor(tl1_l, dtype=torch.int32, device=ref.device),
             torch.tensor(tw_l, dtype=torch.float32, device=ref.device),
         )
-        if len(_TEMPORAL_CLIPS_LUT_CACHE) >= 32:
-            _TEMPORAL_CLIPS_LUT_CACHE.clear()
-        _TEMPORAL_CLIPS_LUT_CACHE[key] = cached
+        if _u1_state is not None:
+            if len(_u1_state.temporal_clips_lut_cache) >= 32:
+                _u1_state.temporal_clips_lut_cache.clear()
+            _u1_state.temporal_clips_lut_cache[key] = cached
 
     t_out, tc0, tl0, tc1, tl1, tw = cached
     chunk_ptrs = torch.tensor(

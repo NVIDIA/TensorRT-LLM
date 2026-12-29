@@ -133,6 +133,55 @@ def test_u2_video_vae_defaults_to_fp16_deg3_prescaled() -> None:
     assert "bfloat16" not in src
 
 
+@pytest.mark.cpu_only
+def test_u2_runtime_state_isolation_lifecycle_and_cleanup() -> None:
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u2.runtime_state import (
+        U2RuntimeState,
+        get_u2_runtime_state,
+        u2_runtime_state_context,
+    )
+
+    assert get_u2_runtime_state() is None
+    st_a, st_b = U2RuntimeState(), U2RuntimeState()
+    st_a.tail_attn_layer_policies[0] = {"mode": "hybrid"}
+    with u2_runtime_state_context(st_a):
+        assert get_u2_runtime_state() is st_a
+        with u2_runtime_state_context(st_b):
+            assert get_u2_runtime_state() is st_b
+        assert get_u2_runtime_state() is st_a
+    assert get_u2_runtime_state() is None
+    st_a.cleanup()
+    assert not st_a.tail_attn_layer_policies
+
+    seen: list[object] = []
+    pipe = MiniMaxH3Bf16Sm100U2Pipeline.__new__(MiniMaxH3Bf16Sm100U2Pipeline)
+    pipe._runtime_state = st_b
+    with patch.object(
+        MiniMaxH3Bf16Sm100U2Pipeline,
+        "_forward_impl",
+        lambda _self, **_kw: seen.append(get_u2_runtime_state()),
+    ):
+        pipe._forward(
+            prompt="p",
+            seed=0,
+            height=64,
+            width=64,
+            num_frames=1,
+            frame_rate=24.0,
+            num_inference_steps=1,
+        )
+    with patch.object(
+        MiniMaxH3Bf16Sm100U2Pipeline,
+        "_decode_latents_impl",
+        lambda _self, *_a, **_kw: seen.append(get_u2_runtime_state()),
+    ):
+        pipe.decode_latents(torch.zeros(1), lambda x: x)
+    assert seen == [st_b, st_b]
+    assert get_u2_runtime_state() is None
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u2_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(1)

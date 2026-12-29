@@ -19,11 +19,11 @@
 
 import json
 import math
-import os
 from bisect import bisect_right
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -52,6 +52,7 @@ from ..kernels.fmha_delegation import (
 from ..kernels.ulysses_p2p_scatter import set_hot_timing_recorder
 from ..ops.dit_attn_cute import pr24441_2cta_attn_enabled
 from ..ops.target_policy import get_target_policy
+from ..runtime_state import ensure_u8_runtime_state
 from .dense_attention import PADDED_ATTENTION
 
 if TYPE_CHECKING:
@@ -235,95 +236,8 @@ _ASYM_HOT_DEFAULT_EMA_ALPHA = 1.0  # One-shot replacement after Request 0 steady
 # Type alias for LUT entries: legacy 5-tuple or v8 direct (compute_us, hbm_us) 2-tuple.
 _Seg1LutEntry = tuple[float, float] | tuple[float, float, float, float, float]
 
-_CALIBRATED_RATES: dict[str, tuple[float, ...]] = {}
-_WARMUP_CALIBRATED_GROUPS: set[str] = set()
-_HOT_CALIBRATED_GROUPS: set[str] = set()
-_CLOSED_LOOP_LOCKED_GROUPS: set[str] = set()
-_CLOSED_LOOP_ITERS_DONE: dict[str, int] = {}
-_CLOSED_LOOP_FMHA_LOCKED_GROUPS: set[str] = set()
-_CLOSED_LOOP_FMHA_ITERS_DONE: dict[str, int] = {}
 _CANONICAL_PINNED_M_PREWARM: tuple[int, ...] = tuple(range(4480, 5072, 16))
-_LOGGED_PARTITIONS: set[tuple[str, int, tuple[int, ...]]] = set()
-_SHARD_ROW_CACHE: dict[tuple[object, ...], tuple[int, tuple[int, ...]]] = {}
-_EXTERNAL_SEG1_LUT_CACHE: dict[str, dict[int, _Seg1LutEntry]] = {}
-_EXTERNAL_SEG1_LUT_UNMEASURED_GAPS: dict[str, frozenset[int]] = {}
-_PINNED_CUBLASLT_MIN_M_CACHE: dict[str | None, int | None] = {}
-_PREWARMED_SWIGLU_BANDED_DEVICES: set[int] = set()
-_PREWARMED_ASYM_GEMM_SHAPES: set[tuple[int, int]] = set()
-# Round-4 joint Seg2 co-design hooks (populated optionally by attention head reallocation / env).
-_JOINT_SEG2_SKEW_US: dict[str, tuple[float, ...]] = {}
-_SEG2_DUTY_SCALE: dict[str, tuple[float, ...]] = {}
-_SEG2_HEAD_COUNTS: dict[str, tuple[int, ...]] = {}
 _DEFAULT_SEG2_DUTY_COUPLING = 0.0
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return int(raw.strip())
-
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return float(raw.strip())
-
-
-def _parse_env_int_set(name: str) -> frozenset[int] | None:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return None
-    out: set[int] = set()
-    for tok in raw.split(","):
-        tok = tok.strip()
-        if not tok:
-            continue
-        if "-" in tok:
-            lo_s, hi_s = tok.split("-", 1)
-            lo_v, hi_v = int(lo_s.strip()), int(hi_s.strip())
-            out.update(range(min(lo_v, hi_v), max(lo_v, hi_v) + 1))
-        else:
-            out.add(int(tok))
-    return frozenset(out)
-
-
-def _parse_env_float_tuple(name: str, world_size: int) -> tuple[float, ...] | None:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return None
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
-    if len(parts) != world_size:
-        raise ValueError(
-            f"{name}={raw!r} must provide exactly {world_size} comma-separated floats."
-        )
-    vals = tuple(float(p) for p in parts)
-    if any(not math.isfinite(v) for v in vals):
-        raise ValueError(f"{name}={raw!r} values must all be finite.")
-    return vals
-
-
-def _parse_env_shard_override(world_size: int) -> tuple[int, ...] | None:
-    raw = os.environ.get("H3_ASYM_SHARD_M", "").strip()
-    if not raw:
-        return None
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
-    if len(parts) != world_size:
-        raise ValueError(
-            f"H3_ASYM_SHARD_M={raw!r} must provide exactly {world_size} comma-separated integers."
-        )
-    values = tuple(int(p) for p in parts)
-    if any(v <= 0 for v in values):
-        raise ValueError(f"H3_ASYM_SHARD_M={raw!r} values must all be positive.")
-    return values
 
 
 def format_shard_rows_spec(shard_rows: Sequence[int]) -> str:
@@ -344,18 +258,7 @@ def shard_offsets_from_rows(shard_rows: Sequence[int]) -> tuple[int, ...]:
 
 
 def warmup_cal_enabled() -> bool:
-    """Return True when zero-feedback uniform-work Request-0 WARMUP calibration is enabled.
-
-    Enabled by default (``True``). Opt out via ``H3_UNIFORM_WARMUP_CAL=0`` or
-    ``H3_WARMUP_CAL_ENABLE=0``.
-    """
-    alias = os.environ.get("H3_UNIFORM_WARMUP_CAL")
-    if alias is not None and alias.strip():
-        return alias.strip().lower() not in ("0", "false", "no", "off")
-    return _env_bool(
-        "H3_WARMUP_CAL_ENABLE",
-        _WARMUP_CAL_DEFAULT_ENABLE and get_target_policy().default_asym_shard,
-    )
+    return bool(_WARMUP_CAL_DEFAULT_ENABLE and get_target_policy().default_asym_shard)
 
 
 def compute_warmup_cal_window(
@@ -379,17 +282,11 @@ def compute_warmup_cal_window(
     if n <= 1:
         return 0, max(1, n)
     s_cfg = (
-        max(0, _env_int("H3_WARMUP_CAL_START_STEP", _WARMUP_CAL_DEFAULT_START_STEP))
-        if start_step is None
-        else max(0, int(start_step))
+        max(0, _WARMUP_CAL_DEFAULT_START_STEP) if start_step is None else max(0, int(start_step))
     )
-    e_cfg = (
-        max(1, _env_int("H3_WARMUP_CAL_END_STEP", _WARMUP_CAL_DEFAULT_END_STEP))
-        if end_step is None
-        else max(1, int(end_step))
-    )
+    e_cfg = max(1, _WARMUP_CAL_DEFAULT_END_STEP) if end_step is None else max(1, int(end_step))
     p_cfg = (
-        max(0, _env_int("H3_WARMUP_CAL_PRECOMPILE_STEPS", _WARMUP_CAL_DEFAULT_PRECOMPILE_STEPS))
+        max(0, _WARMUP_CAL_DEFAULT_PRECOMPILE_STEPS)
         if precompile_steps is None
         else max(0, int(precompile_steps))
     )
@@ -406,12 +303,12 @@ def compute_warmup_cal_window(
 
 
 def _invalidate_group_partition_cache(group_name: str) -> None:
-    stale_parts = [k for k in _SHARD_ROW_CACHE if k[0] == group_name]
+    stale_parts = [k for k in ensure_u8_runtime_state().shard_row_cache if k[0] == group_name]
     for k in stale_parts:
-        _SHARD_ROW_CACHE.pop(k, None)
-    stale_logs = [k for k in _LOGGED_PARTITIONS if k[0] == group_name]
+        ensure_u8_runtime_state().shard_row_cache.pop(k, None)
+    stale_logs = [k for k in ensure_u8_runtime_state().logged_partitions if k[0] == group_name]
     for k in stale_logs:
-        _LOGGED_PARTITIONS.discard(k)
+        ensure_u8_runtime_state().logged_partitions.discard(k)
 
 
 def set_joint_seg2_skew_us(
@@ -426,22 +323,22 @@ def set_joint_seg2_skew_us(
     """
     key = group_name or "default"
     if offsets_us is None:
-        _JOINT_SEG2_SKEW_US.pop(key, None)
+        ensure_u8_runtime_state().joint_seg2_skew_us.pop(key, None)
     else:
         vals = tuple(float(v) for v in offsets_us)
         if not vals or any(not math.isfinite(v) for v in vals):
             raise ValueError(f"offsets_us must be non-empty finite floats, got {vals!r}.")
-        _JOINT_SEG2_SKEW_US[key] = vals
+        ensure_u8_runtime_state().joint_seg2_skew_us[key] = vals
     _invalidate_group_partition_cache(key)
 
 
 def get_joint_seg2_skew_us(group_name: str, world_size: int) -> tuple[float, ...] | None:
     """Return active per-rank Segment-2 skew offsets (us) from runtime hook or env var."""
     key = group_name or "default"
-    reg = _JOINT_SEG2_SKEW_US.get(key)
+    reg = ensure_u8_runtime_state().joint_seg2_skew_us.get(key)
     if reg is not None and len(reg) == world_size:
         return reg
-    return _parse_env_float_tuple("H3_ASYM_JOINT_SEG2_SKEW_US", world_size)
+    return None
 
 
 def compute_seg2_duty_scale_from_heads(
@@ -490,19 +387,17 @@ def set_seg2_head_counts(
     """
     key = group_name or "default"
     if heads_per_rank is None:
-        _SEG2_HEAD_COUNTS.pop(key, None)
-        _SEG2_DUTY_SCALE.pop(key, None)
+        ensure_u8_runtime_state().seg2_head_counts.pop(key, None)
+        ensure_u8_runtime_state().seg2_duty_scale.pop(key, None)
         _invalidate_group_partition_cache(key)
         return None
     eff_coupling = (
-        _env_float("H3_ASYM_SEG2_DUTY_COUPLING", _DEFAULT_SEG2_DUTY_COUPLING)
-        if powercap_coupling is None
-        else float(powercap_coupling)
+        _DEFAULT_SEG2_DUTY_COUPLING if powercap_coupling is None else float(powercap_coupling)
     )
     h_tuple = tuple(int(h) for h in heads_per_rank)
     scales = compute_seg2_duty_scale_from_heads(h_tuple, powercap_coupling=eff_coupling)
-    _SEG2_HEAD_COUNTS[key] = h_tuple
-    _SEG2_DUTY_SCALE[key] = scales
+    ensure_u8_runtime_state().seg2_head_counts[key] = h_tuple
+    ensure_u8_runtime_state().seg2_duty_scale[key] = scales
     _invalidate_group_partition_cache(key)
     return scales
 
@@ -510,29 +405,28 @@ def set_seg2_head_counts(
 def get_seg2_duty_scale(group_name: str, world_size: int) -> tuple[float, ...] | None:
     """Return active per-rank Seg2 duty-cycle rate scale multipliers from hook or env var."""
     key = group_name or "default"
-    reg = _SEG2_DUTY_SCALE.get(key)
+    reg = ensure_u8_runtime_state().seg2_duty_scale.get(key)
     if reg is not None and len(reg) == world_size:
         return reg
-    return _parse_env_float_tuple("H3_ASYM_SEG2_DUTY_SCALE", world_size)
+    return None
 
 
 def clear_calibration_cache() -> None:
     """Clear cached steady-state power-cap calibration rates, joint hooks, and solved partitions."""
-    _CALIBRATED_RATES.clear()
-    _WARMUP_CALIBRATED_GROUPS.clear()
-    _HOT_CALIBRATED_GROUPS.clear()
-    _LOGGED_PARTITIONS.clear()
-    _SHARD_ROW_CACHE.clear()
-    _EXTERNAL_SEG1_LUT_CACHE.clear()
-    _EXTERNAL_SEG1_LUT_UNMEASURED_GAPS.clear()
-    _PINNED_CUBLASLT_MIN_M_CACHE.clear()
-    _JOINT_SEG2_SKEW_US.clear()
-    _SEG2_DUTY_SCALE.clear()
-    _SEG2_HEAD_COUNTS.clear()
-    _CLOSED_LOOP_LOCKED_GROUPS.clear()
-    _CLOSED_LOOP_ITERS_DONE.clear()
-    _CLOSED_LOOP_FMHA_LOCKED_GROUPS.clear()
-    _CLOSED_LOOP_FMHA_ITERS_DONE.clear()
+    ensure_u8_runtime_state().calibrated_rates.clear()
+    ensure_u8_runtime_state().warmup_calibrated_groups.clear()
+    ensure_u8_runtime_state().hot_calibrated_groups.clear()
+    ensure_u8_runtime_state().logged_partitions.clear()
+    ensure_u8_runtime_state().shard_row_cache.clear()
+    _load_external_seg1_lut_and_gaps.cache_clear()
+    ensure_u8_runtime_state().pinned_cublaslt_min_m_cache.clear()
+    ensure_u8_runtime_state().joint_seg2_skew_us.clear()
+    ensure_u8_runtime_state().seg2_duty_scale.clear()
+    ensure_u8_runtime_state().seg2_head_counts.clear()
+    ensure_u8_runtime_state().closed_loop_locked_groups.clear()
+    ensure_u8_runtime_state().closed_loop_iters_done.clear()
+    ensure_u8_runtime_state().closed_loop_fmha_locked_groups.clear()
+    ensure_u8_runtime_state().closed_loop_fmha_iters_done.clear()
 
 
 def _parse_lut_row(row: Mapping[str, object]) -> _Seg1LutEntry:
@@ -562,19 +456,13 @@ def _parse_lut_row(row: Mapping[str, object]) -> _Seg1LutEntry:
     )
 
 
-def _load_external_seg1_lut(
-    json_path: str,
-) -> dict[int, _Seg1LutEntry] | None:
-    """Load an external ``seg1_lut_v9.json`` (`h3.seg1_lut/2`) or ``micro_m_sweep.json`` LUT."""
-    key = json_path.strip()
-    if not key:
-        return None
-    cached = _EXTERNAL_SEG1_LUT_CACHE.get(key)
-    if cached is not None:
-        return cached
+@lru_cache(maxsize=4)
+def _load_external_seg1_lut_and_gaps(
+    key: str,
+) -> tuple[dict[int, _Seg1LutEntry] | None, frozenset[int]]:
     p = Path(key)
     if not p.is_file():
-        return None
+        return None, frozenset()
     payload = json.loads(p.read_text(encoding="utf-8"))
     rows = payload.get("rows", []) if isinstance(payload, dict) else payload
     parsed: dict[int, _Seg1LutEntry] = {}
@@ -587,41 +475,46 @@ def _load_external_seg1_lut(
         if row.get("measured") is False and row.get("source") == "piecewise_linear":
             unmeasured_gaps.add(m)
     if parsed:
-        _EXTERNAL_SEG1_LUT_CACHE[key] = parsed
-        _EXTERNAL_SEG1_LUT_UNMEASURED_GAPS[key] = frozenset(unmeasured_gaps)
-        return parsed
-    return None
+        return parsed, frozenset(unmeasured_gaps)
+    return None, frozenset()
+
+
+def _load_external_seg1_lut(
+    json_path: str,
+) -> dict[int, _Seg1LutEntry] | None:
+    key = json_path.strip()
+    if not key:
+        return None
+    lut, _ = _load_external_seg1_lut_and_gaps(key)
+    return lut
 
 
 def _resolve_seg1_lut_path(explicit: str | None = None) -> str:
     if explicit is not None and explicit.strip():
         return explicit.strip()
-    for env_name in ("H3_R5_SEG1_LUT_PATH", "H3_ASYM_SEG1_LUT_PATH"):
-        raw = os.environ.get(env_name, "").strip()
-        if raw:
-            return raw
     return ""
 
 
 def _active_unmeasured_lut_gaps(
     json_path: str | None = None,
 ) -> frozenset[int]:
-    """Return piecewise-linear unmeasured M gaps from the active sustained LUT (e.g. 4640, 4752)."""
+    """Return piecewise-linear unmeasured M gaps from the active sustained LUT."""
     path = _resolve_seg1_lut_path(json_path)
     if path:
-        if _load_external_seg1_lut(path) is not None:
-            return _EXTERNAL_SEG1_LUT_UNMEASURED_GAPS.get(path.strip(), frozenset())
+        lut, gaps = _load_external_seg1_lut_and_gaps(path)
+        if lut is not None:
+            return gaps
     policy = get_target_policy()
     v9_path = policy.seg1_lut_v9_path
     if (
         json_path is None
         and v9_path is not None
-        and _env_bool("H3_ASYM_SEG1_LUT_V9", policy.default_seg1_lut_v9)
+        and policy.default_seg1_lut_v9
         and v9_path.is_file()
     ):
-        v9_key = str(v9_path)
-        if _load_external_seg1_lut(v9_key) is not None:
-            return _EXTERNAL_SEG1_LUT_UNMEASURED_GAPS.get(v9_key.strip(), frozenset())
+        lut, gaps = _load_external_seg1_lut_and_gaps(str(v9_path))
+        if lut is not None:
+            return gaps
     return frozenset()
 
 
@@ -629,8 +522,8 @@ def _pinned_cublaslt_min_m() -> int | None:
     """Return the minimum exact_m row count in the active target pinned cuBLASLt config."""
     cfg_path = get_target_policy().cublaslt_pin_config_path
     cache_key = str(cfg_path) if cfg_path is not None else None
-    if cache_key in _PINNED_CUBLASLT_MIN_M_CACHE:
-        return _PINNED_CUBLASLT_MIN_M_CACHE[cache_key]
+    if cache_key in ensure_u8_runtime_state().pinned_cublaslt_min_m_cache:
+        return ensure_u8_runtime_state().pinned_cublaslt_min_m_cache[cache_key]
     min_m: int | None = None
     if cfg_path is not None and cfg_path.is_file():
         try:
@@ -647,7 +540,7 @@ def _pinned_cublaslt_min_m() -> int | None:
                 min_m = max(exact_mins)
         except Exception:  # noqa: BLE001
             min_m = None
-    _PINNED_CUBLASLT_MIN_M_CACHE[cache_key] = min_m
+    ensure_u8_runtime_state().pinned_cublaslt_min_m_cache[cache_key] = min_m
     return min_m
 
 
@@ -664,7 +557,7 @@ def _active_measured_seg1_lut(
     if (
         json_path is None
         and v9_path is not None
-        and _env_bool("H3_ASYM_SEG1_LUT_V9", policy.default_seg1_lut_v9)
+        and policy.default_seg1_lut_v9
         and v9_path.is_file()
     ):
         v9_lut = _load_external_seg1_lut(str(v9_path))
@@ -750,7 +643,7 @@ def _resolve_ffn_down_cliff_config(
     ffn_down_cliff_m: Sequence[int] | set[int] | frozenset[int] | None = None,
 ) -> tuple[float, int, int, frozenset[int] | None]:
     penalty = (
-        _env_float("H3_ASYM_FFN_DOWN_CLIFF_PENALTY", _SEG1_FFN_DOWN_DEFAULT_CLIFF_PENALTY)
+        _SEG1_FFN_DOWN_DEFAULT_CLIFF_PENALTY
         if ffn_down_cliff_penalty is None
         else float(ffn_down_cliff_penalty)
     )
@@ -759,14 +652,14 @@ def _resolve_ffn_down_cliff_config(
     if ffn_down_cliff_m is not None:
         cliff_exact = frozenset(int(v) for v in ffn_down_cliff_m)
     else:
-        cliff_exact = _parse_env_int_set("H3_ASYM_FFN_DOWN_CLIFF_M")
+        cliff_exact = None
     min_m = (
-        _env_int("H3_ASYM_FFN_DOWN_CLIFF_MIN_M", _SEG1_FFN_DOWN_DEFAULT_CLIFF_MIN_M)
+        _SEG1_FFN_DOWN_DEFAULT_CLIFF_MIN_M
         if ffn_down_cliff_min_m is None
         else int(ffn_down_cliff_min_m)
     )
     max_m = (
-        _env_int("H3_ASYM_FFN_DOWN_CLIFF_MAX_M", _SEG1_FFN_DOWN_DEFAULT_CLIFF_MAX_M)
+        _SEG1_FFN_DOWN_DEFAULT_CLIFF_MAX_M
         if ffn_down_cliff_max_m is None
         else int(ffn_down_cliff_max_m)
     )
@@ -786,8 +679,8 @@ def _resolve_to_out_tile511_bounds(
 
         default_lo, default_hi = get_h3_to_out_tunable_row_bounds()
     except Exception:  # noqa: BLE001
-        default_lo = _env_int("H3_TO_OUT_TUNABLE_MIN_M", _SEG1_TO_OUT_DEFAULT_TILE511_MIN_M)
-        default_hi = _env_int("H3_TO_OUT_TUNABLE_MAX_M", _SEG1_TO_OUT_DEFAULT_TILE511_MAX_M)
+        default_lo = _SEG1_TO_OUT_DEFAULT_TILE511_MIN_M
+        default_hi = _SEG1_TO_OUT_DEFAULT_TILE511_MAX_M
     lo = default_lo if to_out_tile511_min_m is None else int(to_out_tile511_min_m)
     hi = default_hi if to_out_tile511_max_m is None else int(to_out_tile511_max_m)
     return lo, hi
@@ -827,11 +720,7 @@ def segment1_work_components_us(
         hbm_us = _SEG1_ADALN_REF_US * (rows / _SEG1_REF_M)
         return max(1e-6, float(val) - hbm_us), hbm_us
 
-    eff_use_lut = (
-        _env_bool("H3_ASYM_MEASURED_LUT", True)
-        if use_measured_lut is None
-        else bool(use_measured_lut)
-    )
+    eff_use_lut = True if use_measured_lut is None else bool(use_measured_lut)
     if eff_use_lut:
         lut = _active_measured_seg1_lut()
         lut_min, lut_max = _lut_bounds(lut)
@@ -898,7 +787,7 @@ def segment1_work_components_us(
         ffn_down_us = _SEG1_FFN_DOWN_REF_US * (
             0.75 * (tiles_160 / 30.0) + 0.25 * (rows / _SEG1_REF_M)
         )
-        cliff_mod = _env_int("H3_ASYM_FFN_DOWN_CLIFF_MOD", _SEG1_FFN_DOWN_DEFAULT_CLIFF_MOD)
+        cliff_mod = _SEG1_FFN_DOWN_DEFAULT_CLIFF_MOD
         in_cliff = (
             (rows in cliff_exact)
             if cliff_exact is not None
@@ -1016,11 +905,7 @@ def infer_hot_rank_rates_from_timings(
         mean_s1 = sum(raw_s1) / float(world_size)
         rel_s1 = [r / mean_s1 for r in raw_s1]
 
-    eff_blend = (
-        _env_float("H3_ASYM_HOT_FMHA_BLEND", _ASYM_HOT_DEFAULT_FMHA_BLEND)
-        if fmha_blend is None
-        else float(fmha_blend)
-    )
+    eff_blend = _ASYM_HOT_DEFAULT_FMHA_BLEND if fmha_blend is None else float(fmha_blend)
     eff_blend = max(0.0, min(1.0, eff_blend))
     if (
         eff_blend > 0.0
@@ -1038,16 +923,8 @@ def infer_hot_rank_rates_from_timings(
     else:
         blended = rel_s1
 
-    lo_clamp = (
-        _env_float("H3_ASYM_HOT_MIN_REL_RATE", _ASYM_HOT_DEFAULT_MIN_REL_RATE)
-        if min_rel_rate is None
-        else float(min_rel_rate)
-    )
-    hi_clamp = (
-        _env_float("H3_ASYM_HOT_MAX_REL_RATE", _ASYM_HOT_DEFAULT_MAX_REL_RATE)
-        if max_rel_rate is None
-        else float(max_rel_rate)
-    )
+    lo_clamp = _ASYM_HOT_DEFAULT_MIN_REL_RATE if min_rel_rate is None else float(min_rel_rate)
+    hi_clamp = _ASYM_HOT_DEFAULT_MAX_REL_RATE if max_rel_rate is None else float(max_rel_rate)
     clamped = [max(lo_clamp, min(hi_clamp, r)) for r in blended]
     mean_c = sum(clamped) / float(world_size)
     return tuple(r / mean_c for r in clamped)
@@ -1139,9 +1016,7 @@ def _solve_tile_aware_minimax_units(
         return [u_min] * world_size
 
     eff_scatter = (
-        _env_float("H3_ASYM_SCATTER_GRID_US_PER_ROW", _SEG1_SCATTER_GRID_US_PER_ROW)
-        if scatter_us_per_row is None
-        else float(scatter_us_per_row)
+        _SEG1_SCATTER_GRID_US_PER_ROW if scatter_us_per_row is None else float(scatter_us_per_row)
     )
     eff_scatter = max(0.0, eff_scatter)
 
@@ -1158,15 +1033,15 @@ def _solve_tile_aware_minimax_units(
         eff_forbidden: frozenset[int] | None = frozenset(int(v) for v in forbidden_m)
         fallback_forbidden: frozenset[int] | None = None
     else:
-        env_forb = _parse_env_int_set("H3_ASYM_FORBIDDEN_M")
+        env_forb = None
         if env_forb is not None:
             eff_forbidden = env_forb
             fallback_forbidden = None
         elif (
-            _env_bool("H3_ASYM_MEASURED_LUT", True)
+            True
             and (use_measured_lut is None or bool(use_measured_lut))
             and seg1_cost_table is None
-            and _env_bool("H3_ASYM_FORBID_UNMEASURED_LUT_GAPS", True)
+            and True
         ):
             gaps = _active_unmeasured_lut_gaps()
             fallback_forbidden = gaps if gaps else None
@@ -1194,11 +1069,7 @@ def _solve_tile_aware_minimax_units(
         to_out_tile511_min_m=to_out_tile511_min_m,
         to_out_tile511_max_m=to_out_tile511_max_m,
     )
-    eff_use_lut = (
-        _env_bool("H3_ASYM_MEASURED_LUT", True)
-        if use_measured_lut is None
-        else bool(use_measured_lut)
-    )
+    eff_use_lut = True if use_measured_lut is None else bool(use_measured_lut)
     base_comps: list[tuple[float, float]] = []
     lut = _active_measured_seg1_lut() if (eff_use_lut and seg1_cost_table is None) else None
     for du in range(span + 1):
@@ -1429,17 +1300,9 @@ def solve_discrete_tile_shards(
     if world_size == 1:
         return (int(S_pad),)
 
-    eff_damping = (
-        _env_float("H3_ASYM_SHARD_DAMPING", _ASYM_DEFAULT_DAMPING)
-        if damping is None
-        else float(damping)
-    )
+    eff_damping = _ASYM_DEFAULT_DAMPING if damping is None else float(damping)
     eff_damping = max(0.0, min(1.0, eff_damping))
-    eff_duty = (
-        seg2_duty_scale
-        if seg2_duty_scale is not None
-        else _parse_env_float_tuple("H3_ASYM_SEG2_DUTY_SCALE", world_size)
-    )
+    eff_duty = seg2_duty_scale if seg2_duty_scale is not None else None
     scaled_rates = [
         float(r) * (float(eff_duty[idx]) if eff_duty is not None else 1.0)
         for idx, r in enumerate(rank_rates)
@@ -1447,11 +1310,7 @@ def solve_discrete_tile_shards(
     mean_rate = sum(scaled_rates) / float(world_size)
     weights = [max(0.1, 1.0 + eff_damping * ((r / mean_rate) - 1.0)) for r in scaled_rates]
 
-    eff_offsets = (
-        rank_offset_us
-        if rank_offset_us is not None
-        else _parse_env_float_tuple("H3_ASYM_JOINT_SEG2_SKEW_US", world_size)
-    )
+    eff_offsets = rank_offset_us if rank_offset_us is not None else None
 
     total_units = int(S_pad) // eff_align
     u_min = max(1, (int(min_m) + eff_align - 1) // eff_align)
@@ -1522,23 +1381,11 @@ def compute_asymmetric_shard_rows(
     if any(r <= 0.0 for r in rates):
         raise ValueError(f"All throughput rates must be positive, got {tuple(rates)}.")
 
-    eff_damping = (
-        _env_float("H3_ASYM_SHARD_DAMPING", _ASYM_DEFAULT_DAMPING)
-        if damping is None
-        else float(damping)
-    )
+    eff_damping = _ASYM_DEFAULT_DAMPING if damping is None else float(damping)
     eff_damping = max(0.0, min(1.0, eff_damping))
-    eff_min_spread = (
-        _env_float("H3_ASYM_SHARD_MIN_SPREAD", _ASYM_DEFAULT_MIN_SPREAD)
-        if min_spread is None
-        else float(min_spread)
-    )
+    eff_min_spread = _ASYM_DEFAULT_MIN_SPREAD if min_spread is None else float(min_spread)
 
-    eff_duty = (
-        seg2_duty_scale
-        if seg2_duty_scale is not None
-        else _parse_env_float_tuple("H3_ASYM_SEG2_DUTY_SCALE", world_size)
-    )
+    eff_duty = seg2_duty_scale if seg2_duty_scale is not None else None
     scaled_rates = [
         float(r) * (float(eff_duty[idx]) if eff_duty is not None else 1.0)
         for idx, r in enumerate(rates)
@@ -1546,11 +1393,7 @@ def compute_asymmetric_shard_rows(
     mean_rate = sum(scaled_rates) / float(world_size)
     weights = [max(0.1, 1.0 + eff_damping * ((r / mean_rate) - 1.0)) for r in scaled_rates]
 
-    eff_offsets = (
-        rank_offset_us
-        if rank_offset_us is not None
-        else _parse_env_float_tuple("H3_ASYM_JOINT_SEG2_SKEW_US", world_size)
-    )
+    eff_offsets = rank_offset_us if rank_offset_us is not None else None
     has_joint_offset = eff_offsets is not None and (max(eff_offsets) - min(eff_offsets)) > 1e-9
     if (
         allow_uniform_fallback
@@ -1563,13 +1406,11 @@ def compute_asymmetric_shard_rows(
 
     eff_align = max(
         1,
-        _env_int("H3_ASYM_SHARD_ALIGN", _ASYM_ALIGN_ROWS) if align is None else int(align),
+        _ASYM_ALIGN_ROWS if align is None else int(align),
     )
     raw_seq_pad_align = max(
         1,
-        _env_int("H3_ASYM_SHARD_SEQ_PAD_ALIGN", _ASYM_SEQ_PAD_ALIGN)
-        if seq_pad_align is None
-        else int(seq_pad_align),
+        _ASYM_SEQ_PAD_ALIGN if seq_pad_align is None else int(seq_pad_align),
     )
     eff_seq_pad_align = math.lcm(raw_seq_pad_align, eff_align)
     padded_seq = sequence_length + _padding_to_multiple(sequence_length, eff_seq_pad_align)
@@ -1581,41 +1422,29 @@ def compute_asymmetric_shard_rows(
 
     mean_rows = padded_seq / float(world_size)
     if min_m is None:
-        env_min = os.environ.get("H3_ASYM_SHARD_MIN_M", "").strip()
-        if env_min:
-            eff_min_m = int(env_min)
-        else:
-            frac_min = int(mean_rows * _ASYM_DEFAULT_MIN_FRAC)
-            aligned_min = ((frac_min + eff_align - 1) // eff_align) * eff_align
-            eff_min_m = max(_ASYM_HARD_MIN_M, aligned_min)
-            # Keep default lower bound inside the calibrated LUT window when mean_rows is in
-            # the H3 VGX regime (~4600..4900) so no rank drops below measured LUT support.
-            if (
-                _SEG1_MEASURED_LUT_MIN_M < mean_rows < _ASYM_SWIGLU_BANDED_THRESHOLD
-                and eff_min_m < _SEG1_MEASURED_LUT_MIN_M
-                and world_size * (_SEG1_MEASURED_LUT_MIN_M // eff_align) <= total_units
-            ):
-                eff_min_m = _SEG1_MEASURED_LUT_MIN_M
+        frac_min = int(mean_rows * _ASYM_DEFAULT_MIN_FRAC)
+        aligned_min = ((frac_min + eff_align - 1) // eff_align) * eff_align
+        eff_min_m = max(_ASYM_HARD_MIN_M, aligned_min)
+        if (
+            _SEG1_MEASURED_LUT_MIN_M < mean_rows < _ASYM_SWIGLU_BANDED_THRESHOLD
+            and eff_min_m < _SEG1_MEASURED_LUT_MIN_M
+            and world_size * (_SEG1_MEASURED_LUT_MIN_M // eff_align) <= total_units
+        ):
+            eff_min_m = _SEG1_MEASURED_LUT_MIN_M
     else:
         eff_min_m = int(min_m)
 
     if max_m is None:
-        env_max = os.environ.get("H3_ASYM_SHARD_MAX_M", "").strip()
-        if env_max:
-            eff_max_m = int(env_max)
-        else:
-            frac_max = int(mean_rows * _ASYM_DEFAULT_MAX_FRAC)
-            aligned_max = (frac_max // eff_align) * eff_align
-            eff_max_m = min(_ASYM_HARD_MAX_M, aligned_max)
-            # Keep every rank within the default 96 MiB ulysses_p2p_out slot (M <= 7021)
-            # whenever feasible so asymmetric sharding never forces NCCL fallback.
-            if mean_rows <= _ASYM_OUT_SLOT_MAX_M:
-                out_slot_max = (_ASYM_OUT_SLOT_MAX_M // eff_align) * eff_align
-                if (
-                    out_slot_max >= eff_min_m
-                    and world_size * (out_slot_max // eff_align) >= total_units
-                ):
-                    eff_max_m = min(eff_max_m, out_slot_max)
+        frac_max = int(mean_rows * _ASYM_DEFAULT_MAX_FRAC)
+        aligned_max = (frac_max // eff_align) * eff_align
+        eff_max_m = min(_ASYM_HARD_MAX_M, aligned_max)
+        if mean_rows <= _ASYM_OUT_SLOT_MAX_M:
+            out_slot_max = (_ASYM_OUT_SLOT_MAX_M // eff_align) * eff_align
+            if (
+                out_slot_max >= eff_min_m
+                and world_size * (out_slot_max // eff_align) >= total_units
+            ):
+                eff_max_m = min(eff_max_m, out_slot_max)
             # Default cap of 5056 (strictly < _ASYM_SWIGLU_BANDED_THRESHOLD = 5120) when
             # mean_rows < 5120: unlocks M=4880..5056 for fast ranks while eliminating any
             # banded=True CuTe-DSL JIT transition. Set H3_ASYM_SHARD_MAX_M=5120 (or 5248) to
@@ -1644,9 +1473,7 @@ def compute_asymmetric_shard_rows(
     if world_size * u_max < total_units:
         u_max = (total_units + world_size - 1) // world_size
 
-    use_tile_aware = (
-        _env_bool("H3_ASYM_TILE_SOLVER", True) if tile_aware is None else bool(tile_aware)
-    )
+    use_tile_aware = True if tile_aware is None else bool(tile_aware)
     span = u_max - u_min
     if use_tile_aware and mean_rows >= _ASYM_HARD_MIN_M and world_size * max(1, span) <= 4096:
         units = _solve_tile_aware_minimax_units(
@@ -1885,7 +1712,7 @@ def _maybe_prewarm_asymmetric_gemms(
     ``M_r``.
     """
     if (
-        not _env_bool("H3_ASYM_SHARD_PREWARM_GEMMS", True)
+        not True
         or not m_values
         or device is None
         or device.type != "cuda"
@@ -1900,7 +1727,7 @@ def _maybe_prewarm_asymmetric_gemms(
             int(m)
             for m in m_values
             if _ASYM_HARD_MIN_M <= int(m) <= _ASYM_HARD_MAX_M
-            and (dev_idx, int(m)) not in _PREWARMED_ASYM_GEMM_SHAPES
+            and (dev_idx, int(m)) not in ensure_u8_runtime_state().prewarmed_asym_gemm_shapes
         }
     )
     if not to_warm:
@@ -1949,7 +1776,7 @@ def _maybe_prewarm_asymmetric_gemms(
             del x_fp32, w_out_fp32, b_out_fp32, x_in_fp32, w_in_fp32, b_in_fp32
 
         for m in to_warm:
-            _PREWARMED_ASYM_GEMM_SHAPES.add((dev_idx, m))
+            ensure_u8_runtime_state().prewarmed_asym_gemm_shapes.add((dev_idx, m))
             warmed.append(m)
         if rank == 0:
             logger.info(
@@ -1975,7 +1802,7 @@ def calibrate_powercap_gemm_rates(
         return (1.0,)
     cache_key = group_name or f"pg_{id(group)}"
     if not force:
-        cached = _CALIBRATED_RATES.get(cache_key)
+        cached = ensure_u8_runtime_state().calibrated_rates.get(cache_key)
         if cached is not None and len(cached) == world_size:
             return cached
 
@@ -1986,22 +1813,16 @@ def calibrate_powercap_gemm_rates(
     ):
         return (1.0,) * world_size
 
-    m = _env_int("H3_ASYM_SHARD_CAL_M", _ASYM_CAL_M)
-    n = _env_int("H3_ASYM_SHARD_CAL_N", _ASYM_CAL_N)
-    k = _env_int("H3_ASYM_SHARD_CAL_K", _ASYM_CAL_K)
-    workload = (
-        os.environ.get("H3_ASYM_SHARD_CAL_WORKLOAD", _ASYM_CAL_WORKLOAD).strip().lower()
-        or _ASYM_CAL_WORKLOAD
-    )
-    if workload not in ("seg1_chain", "qkv"):
-        workload = _ASYM_CAL_WORKLOAD
-
-    warm_s = max(0.05, _env_float("H3_ASYM_SHARD_CAL_WARM_S", _ASYM_CAL_WARM_S))
-    meas_s = max(0.05, _env_float("H3_ASYM_SHARD_CAL_MEAS_S", _ASYM_CAL_MEAS_S))
-    tail_s = max(0.0, _env_float("H3_ASYM_SHARD_CAL_TAIL_S", _ASYM_CAL_TAIL_S))
-    raw_warm_iters = os.environ.get("H3_ASYM_SHARD_CAL_WARM_ITERS", "").strip()
-    raw_meas_iters = os.environ.get("H3_ASYM_SHARD_CAL_MEAS_ITERS", "").strip()
-    raw_tail_iters = os.environ.get("H3_ASYM_SHARD_CAL_TAIL_ITERS", "").strip()
+    m = _ASYM_CAL_M
+    n = _ASYM_CAL_N
+    k = _ASYM_CAL_K
+    workload = _ASYM_CAL_WORKLOAD
+    warm_s = max(0.05, float(_ASYM_CAL_WARM_S))
+    meas_s = max(0.05, float(_ASYM_CAL_MEAS_S))
+    tail_s = max(0.0, float(_ASYM_CAL_TAIL_S))
+    raw_warm_iters = ""
+    raw_meas_iters = ""
+    raw_tail_iters = ""
 
     rank = dist.get_rank(group)
     with torch.cuda.device(device), torch.inference_mode():
@@ -2118,7 +1939,7 @@ def calibrate_powercap_gemm_rates(
     dist.all_gather(all_ms, local_ms, group=group)
     times_ms = tuple(float(t.item()) for t in all_ms)
     rates = tuple(1.0 / t for t in times_ms)
-    _CALIBRATED_RATES[cache_key] = rates
+    ensure_u8_runtime_state().calibrated_rates[cache_key] = rates
     if rank == 0:
         mean_r = sum(rates) / float(world_size)
         rel = [round(r / mean_r, 4) for r in rates]
@@ -2189,11 +2010,11 @@ class H3SequenceSharder:
 
     def is_warmup_calibrated(self) -> bool:
         """Return True if zero-feedback uniform-work WARMUP calibration has locked for this group."""
-        return self._cache_key() in _WARMUP_CALIBRATED_GROUPS
+        return self._cache_key() in ensure_u8_runtime_state().warmup_calibrated_groups
 
     def is_hot_calibrated(self) -> bool:
         """Return True if hot steady-state Segment-1 calibration has completed for this group."""
-        return self._cache_key() in _HOT_CALIBRATED_GROUPS
+        return self._cache_key() in ensure_u8_runtime_state().hot_calibrated_groups
 
     def begin_warmup_calibration_request(
         self,
@@ -2222,7 +2043,7 @@ class H3SequenceSharder:
             or torch.cuda.is_current_stream_capturing()
         ):
             return False
-        min_steps = max(1, _env_int("H3_WARMUP_CAL_MIN_STEPS", _WARMUP_CAL_DEFAULT_MIN_STEPS))
+        min_steps = max(1, _WARMUP_CAL_DEFAULT_MIN_STEPS)
         if not force and int(num_steps) < min_steps:
             return False
         if int(num_steps) <= 0:
@@ -2231,8 +2052,8 @@ class H3SequenceSharder:
         cache_key = self._cache_key()
         need_shard = (
             self.allow_asymmetric
-            and _env_bool("H3_ASYM_SHARD_ENABLE", get_target_policy().default_asym_shard)
-            and _parse_env_shard_override(self.size) is None
+            and get_target_policy().default_asym_shard
+            and None is None
             and (force or not self.is_warmup_calibrated())
         )
         need_fmha = (
@@ -2294,9 +2115,9 @@ class H3SequenceSharder:
             self.size <= 1
             or not self.allow_asymmetric
             or self.group is None
-            or not _env_bool("H3_ASYM_SHARD_ENABLE", get_target_policy().default_asym_shard)
-            or not _env_bool("H3_ASYM_HOT_CAL", False)
-            or _parse_env_shard_override(self.size) is not None
+            or not get_target_policy().default_asym_shard
+            or not False
+            or None is not None
         ):
             return False
         if not force and (self._in_startup_warmup or self.is_hot_calibrated()):
@@ -2313,13 +2134,13 @@ class H3SequenceSharder:
             or torch.cuda.is_current_stream_capturing()
         ):
             return False
-        min_steps = max(1, _env_int("H3_ASYM_HOT_MIN_STEPS", _ASYM_HOT_DEFAULT_MIN_STEPS))
+        min_steps = max(1, _ASYM_HOT_DEFAULT_MIN_STEPS)
         if not force and int(num_steps) < min_steps:
             return False
         if int(num_steps) <= 0:
             return False
 
-        window_cfg = max(1, _env_int("H3_ASYM_HOT_WINDOW_STEPS", _ASYM_HOT_DEFAULT_WINDOW_STEPS))
+        window_cfg = max(1, _ASYM_HOT_DEFAULT_WINDOW_STEPS)
         if int(num_steps) == 1:
             start_step = 0
         else:
@@ -2405,7 +2226,7 @@ class H3SequenceSharder:
         """Apply all-gathered uniform-work WARMUP statistics to lock sharder & FMHA caches."""
         cache_key = self._cache_key()
         eff_min_samples = (
-            max(1, _env_int("H3_WARMUP_CAL_MIN_SAMPLES", _WARMUP_CAL_DEFAULT_MIN_SAMPLES))
+            max(1, _WARMUP_CAL_DEFAULT_MIN_SAMPLES)
             if min_samples is None
             else max(1, int(min_samples))
         )
@@ -2472,10 +2293,10 @@ class H3SequenceSharder:
                     pass
 
         if not need_shard:
-            return _CALIBRATED_RATES.get(cache_key)
+            return ensure_u8_runtime_state().calibrated_rates.get(cache_key)
 
-        _WARMUP_CALIBRATED_GROUPS.add(cache_key)
-        _HOT_CALIBRATED_GROUPS.add(cache_key)
+        ensure_u8_runtime_state().warmup_calibrated_groups.add(cache_key)
+        ensure_u8_runtime_state().hot_calibrated_groups.add(cache_key)
 
         valid_s1 = (
             shard_rows is not None
@@ -2485,26 +2306,24 @@ class H3SequenceSharder:
             and (max(seg1_all) / min(seg1_all)) <= 2.0
         )
         if not valid_s1:
-            _CALIBRATED_RATES.setdefault(cache_key, tuple(1.0 for _ in range(self.size)))
+            ensure_u8_runtime_state().calibrated_rates.setdefault(
+                cache_key, tuple(1.0 for _ in range(self.size))
+            )
             if self.rank == 0:
                 logger.info(
                     f"H3AsymShard[{cache_key}]: warmup uniform-work calibration skipped "
                     f"(samples={n1_all}, min_samples={eff_min_samples}); locking uniform fallback."
                 )
-            return _CALIBRATED_RATES.get(cache_key)
+            return ensure_u8_runtime_state().calibrated_rates.get(cache_key)
 
         assert shard_rows is not None
-        eff_blend = (
-            _env_float("H3_WARMUP_CAL_FMHA_BLEND", _WARMUP_CAL_DEFAULT_FMHA_BLEND)
-            if fmha_blend is None
-            else float(fmha_blend)
-        )
+        eff_blend = _WARMUP_CAL_DEFAULT_FMHA_BLEND if fmha_blend is None else float(fmha_blend)
         if powercap_alpha is not None:
             seg1_alpha = eff_alpha
         else:
             seg1_alpha = max(
                 0.0,
-                min(0.75, _env_float("H3_SEG1_WARMUP_CAL_POWERCAP_ALPHA", 0.60)),
+                min(0.75, 0.60),
             )
         seg1_eq = deamplify_powercap_uniform_times(seg1_all, alpha=seg1_alpha)
         # Deamplify FMHA/Seg2 at seg1_alpha for the Seg1 rate blend so eff_blend stabilizes
@@ -2523,7 +2342,7 @@ class H3SequenceSharder:
             fmha_for_seg1,
             fmha_blend=eff_blend,
         )
-        _CALIBRATED_RATES[cache_key] = final_rates
+        ensure_u8_runtime_state().calibrated_rates[cache_key] = final_rates
         _invalidate_group_partition_cache(cache_key)
 
         if device is not None and device.type == "cuda" and sequence_length is not None:
@@ -2553,10 +2372,7 @@ class H3SequenceSharder:
                         for neighbor_m in (local_row - 16, local_row, local_row + 16):
                             if _ASYM_HARD_MIN_M <= neighbor_m <= _ASYM_HARD_MAX_M:
                                 local_m_vals.append(neighbor_m)
-                if _env_bool(
-                    "H3_R5_CLOSED_LOOP_STEP44_PREWARM_ALL",
-                    get_target_policy().default_step44_prewarm_all,
-                ):
+                if get_target_policy().default_step44_prewarm_all:
                     local_m_vals.extend(_CANONICAL_PINNED_M_PREWARM)
                 _maybe_prewarm_swiglu_banded(device, all_future_rows)
                 _maybe_prewarm_asymmetric_gemms(device, local_m_vals, rank=self.rank)
@@ -2601,7 +2417,7 @@ class H3SequenceSharder:
                 return None
             rec.end_step()
             torch.cuda.current_stream(device).synchronize()
-            trim_frac = _env_float("H3_WARMUP_CAL_TRIM_FRAC", _WARMUP_CAL_DEFAULT_TRIM_FRAC)
+            trim_frac = _WARMUP_CAL_DEFAULT_TRIM_FRAC
             seg1_ms, seg2_ms, n_seg1, n_seg2 = rec.summarize_ms(trim_frac)
             fmha_ms, n_fmha = summarize_warmup_fmha_ms(trim_frac) if need_fmha else (0.0, 0)
 
@@ -2648,7 +2464,7 @@ class H3SequenceSharder:
 
             cache_key = self._cache_key()
             torch.cuda.current_stream(device).synchronize()
-            trim_frac = _env_float("H3_ASYM_HOT_TRIM_FRAC", _ASYM_HOT_DEFAULT_TRIM_FRAC)
+            trim_frac = _ASYM_HOT_DEFAULT_TRIM_FRAC
             seg1_ms, seg2_ms, n_seg1, n_seg2 = rec.summarize_ms(trim_frac)
 
             local_stats = torch.tensor(
@@ -2661,10 +2477,10 @@ class H3SequenceSharder:
             all_gather_single(gathered.reshape(-1), local_stats, group=self.group)
             stats_cpu = gathered.cpu().tolist()
 
-            _HOT_CALIBRATED_GROUPS.add(cache_key)
+            ensure_u8_runtime_state().hot_calibrated_groups.add(cache_key)
 
             eff_min_samples = (
-                max(1, _env_int("H3_ASYM_HOT_MIN_SAMPLES", _ASYM_HOT_DEFAULT_MIN_SAMPLES))
+                max(1, _ASYM_HOT_DEFAULT_MIN_SAMPLES)
                 if min_samples is None
                 else max(1, int(min_samples))
             )
@@ -2703,7 +2519,7 @@ class H3SequenceSharder:
                         f"H3AsymShard[{cache_key}]: hot steady-state calibration skipped "
                         f"(samples={n1_all}, min_samples={eff_min_samples}); retaining startup rates."
                     )
-                return _CALIBRATED_RATES.get(cache_key)
+                return ensure_u8_runtime_state().calibrated_rates.get(cache_key)
 
             assert rec.shard_rows is not None
             hot_rates = infer_hot_rank_rates_from_timings(
@@ -2714,9 +2530,9 @@ class H3SequenceSharder:
 
             ema_alpha = max(
                 0.05,
-                min(1.0, _env_float("H3_ASYM_HOT_EMA_ALPHA", _ASYM_HOT_DEFAULT_EMA_ALPHA)),
+                min(1.0, _ASYM_HOT_DEFAULT_EMA_ALPHA),
             )
-            prior = _CALIBRATED_RATES.get(cache_key)
+            prior = ensure_u8_runtime_state().calibrated_rates.get(cache_key)
             if ema_alpha < 1.0 and prior is not None and len(prior) == self.size:
                 mean_p = sum(prior) / float(self.size)
                 rel_p = [r / mean_p for r in prior]
@@ -2729,7 +2545,7 @@ class H3SequenceSharder:
             else:
                 final_rates = hot_rates
 
-            _CALIBRATED_RATES[cache_key] = final_rates
+            ensure_u8_runtime_state().calibrated_rates[cache_key] = final_rates
             _invalidate_group_partition_cache(cache_key)
 
             if self.rank == 0:
@@ -2763,15 +2579,13 @@ class H3SequenceSharder:
             self._last_shard_rows[sequence_length] = rows
             return sequence_length, rows, (0,)
 
-        if not self.allow_asymmetric or not _env_bool(
-            "H3_ASYM_SHARD_ENABLE", get_target_policy().default_asym_shard
-        ):
+        if not self.allow_asymmetric or not get_target_policy().default_asym_shard:
             padded = sequence_length + _padding_to_multiple(sequence_length, self.size)
             uniform = (padded // self.size,) * self.size
             self._last_shard_rows[sequence_length] = uniform
             return padded, uniform, shard_offsets_from_rows(uniform)
 
-        override = _parse_env_shard_override(self.size)
+        override = None
         if override is not None:
             override_sum = sum(override)
             if (
@@ -2810,19 +2624,9 @@ class H3SequenceSharder:
                 rates,
                 joint_offsets,
                 duty_scale,
-                os.environ.get("H3_ASYM_SHARD_MIN_M", ""),
-                os.environ.get("H3_ASYM_SHARD_MAX_M", ""),
-                os.environ.get("H3_ASYM_SHARD_DAMPING", ""),
-                os.environ.get("H3_ASYM_MEASURED_LUT", ""),
-                os.environ.get("H3_R5_SEG1_LUT_PATH", ""),
-                os.environ.get("H3_ASYM_SEG1_LUT_PATH", ""),
-                os.environ.get("H3_ASYM_SEG1_LUT_V9", ""),
-                os.environ.get("H3_ASYM_SEG1_LUT_V8", ""),
-                os.environ.get("H3_ASYM_FORBIDDEN_M", ""),
-                os.environ.get("H3_ASYM_SCATTER_GRID_US_PER_ROW", ""),
                 get_target_policy(),
             )
-            cached_part = _SHARD_ROW_CACHE.get(part_key)
+            cached_part = ensure_u8_runtime_state().shard_row_cache.get(part_key)
             if cached_part is not None:
                 padded, shard_rows = cached_part
             else:
@@ -2832,7 +2636,7 @@ class H3SequenceSharder:
                     rank_offset_us=joint_offsets,
                     seg2_duty_scale=duty_scale,
                 )
-                _SHARD_ROW_CACHE[part_key] = (padded, shard_rows)
+                ensure_u8_runtime_state().shard_row_cache[part_key] = (padded, shard_rows)
 
         if device is not None:
             _maybe_prewarm_swiglu_banded(device, shard_rows)
@@ -2840,8 +2644,8 @@ class H3SequenceSharder:
         self._last_shard_rows[sequence_length] = shard_rows
         if self.rank == 0:
             log_key = (self.group_name or "default", sequence_length, shard_rows)
-            if log_key not in _LOGGED_PARTITIONS:
-                _LOGGED_PARTITIONS.add(log_key)
+            if log_key not in ensure_u8_runtime_state().logged_partitions:
+                ensure_u8_runtime_state().logged_partitions.add(log_key)
                 mode = "uniform" if len(set(shard_rows)) <= 1 else "asymmetric"
                 if self.is_warmup_calibrated():
                     src = "warmup_unif"

@@ -26,7 +26,9 @@ Triton scatter for their delegated output slices before the single Barrier 2.
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -36,6 +38,8 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
+
+from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
 
 if TYPE_CHECKING:
     from .fmha_delegation import H3FmhaDelegationPlan
@@ -95,42 +99,52 @@ _CUTE_OUT_THREADS = 224  # 7 warps (1 warp/head load; 4 rows x 56 v8 store)
 _CUTE_OUT_SMEM_U32S = _CUTE_OUT_BLOCK_M * _CUTE_OUT_ROW_HEADS_BYTES // 4  # 1,792 uint32 = 7,168 B
 
 _UNAVAILABLE = object()
-_GROUPS: dict[str, dist.ProcessGroup] = {}
-_WORKSPACES: dict[str, object] = {}
 _OUT_CUTE_CACHE: dict[tuple[int, int, int], object] = {}
 _OUT_DELEG_NATIVE_CUTE_CACHE: dict[tuple[int, int, int], object] = {}
-_PARSED_SHARD_SPECS: dict[str, tuple[int, ...]] = {}
-_ACTIVE_SHARD_ROWS: dict[str, tuple[int, ...]] = {}
-_HOT_TIMING_RECORDER: object | None = None
+_PRE_COLLECTIVE_ERRORS = (
+    RuntimeError,
+    OSError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    ImportError,
+    KeyError,
+    AssertionError,
+    ctypes.ArgumentError,
+)
 
 
 def set_hot_timing_recorder(recorder: object | None) -> object | None:
-    global _HOT_TIMING_RECORDER
-    prev = _HOT_TIMING_RECORDER
-    _HOT_TIMING_RECORDER = recorder
+    state = ensure_u8_runtime_state()
+    prev = state.hot_timing_recorder
+    state.hot_timing_recorder = recorder
     return prev
 
 
 def _hot_timing_qkv_pre_barrier(device: torch.device) -> None:
-    rec = _HOT_TIMING_RECORDER
+    state = get_u8_runtime_state()
+    rec = state.hot_timing_recorder if state is not None else None
     if rec is not None:
         rec.on_qkv_pre_barrier(device)  # type: ignore[attr-defined]
 
 
 def _hot_timing_qkv_post_barrier(device: torch.device) -> None:
-    rec = _HOT_TIMING_RECORDER
+    state = get_u8_runtime_state()
+    rec = state.hot_timing_recorder if state is not None else None
     if rec is not None:
         rec.on_qkv_post_barrier(device)  # type: ignore[attr-defined]
 
 
 def _hot_timing_out_pre_barrier(device: torch.device) -> None:
-    rec = _HOT_TIMING_RECORDER
+    state = get_u8_runtime_state()
+    rec = state.hot_timing_recorder if state is not None else None
     if rec is not None:
         rec.on_out_pre_barrier(device)  # type: ignore[attr-defined]
 
 
 def _hot_timing_out_post_barrier(device: torch.device) -> None:
-    rec = _HOT_TIMING_RECORDER
+    state = get_u8_runtime_state()
+    rec = state.hot_timing_recorder if state is not None else None
     if rec is not None:
         rec.on_out_post_barrier(device)  # type: ignore[attr-defined]
 
@@ -139,19 +153,15 @@ def set_active_ulysses_shard_rows(
     group_name: str | None,
     shard_rows: tuple[int, ...] | None,
 ) -> tuple[int, ...] | None:
-    """Set the active variable-row partition for ``group_name`` outside ``torch.compile`` guards.
-
-    Returns the previous active partition so callers can restore it in a ``finally`` block.
-    Keeping the full per-rank tuple out of compiled block kwargs guarantees zero Dynamo string
-    or tuple guard specializations across variable-length prompts.
-    """
+    """Set the active variable-row partition for ``group_name`` outside ``torch.compile`` guards."""
     if not group_name:
         return None
-    prev = _ACTIVE_SHARD_ROWS.get(group_name)
+    state = ensure_u8_runtime_state()
+    prev = state.active_shard_rows.get(group_name)
     if shard_rows is None:
-        _ACTIVE_SHARD_ROWS.pop(group_name, None)
+        state.active_shard_rows.pop(group_name, None)
     else:
-        _ACTIVE_SHARD_ROWS[group_name] = tuple(int(r) for r in shard_rows)
+        state.active_shard_rows[group_name] = tuple(int(r) for r in shard_rows)
     return prev
 
 
@@ -159,7 +169,8 @@ def get_active_ulysses_shard_rows(group_name: str | None) -> tuple[int, ...] | N
     """Return the active variable-row partition for ``group_name``, if any."""
     if not group_name:
         return None
-    return _ACTIVE_SHARD_ROWS.get(group_name)
+    state = get_u8_runtime_state()
+    return state.active_shard_rows.get(group_name) if state is not None else None
 
 
 def ulysses_p2p_out_cute_available() -> bool:
@@ -171,6 +182,11 @@ def _align_up(n: int, align: int = _ALIGN_BYTES) -> int:
     return ((n + align - 1) // align) * align
 
 
+@lru_cache(maxsize=128)
+def _parse_shard_spec_cached(shard_rows_spec: str) -> tuple[int, ...]:
+    return tuple(int(tok) for tok in shard_rows_spec.split(","))
+
+
 def _parse_shard_rows_spec(
     shard_rows_spec: str,
     local_rows: int,
@@ -180,14 +196,12 @@ def _parse_shard_rows_spec(
     """Resolve per-rank row counts from ``shard_rows_spec``, active partition state, or uniform."""
     if not shard_rows_spec:
         if group_name:
-            active = _ACTIVE_SHARD_ROWS.get(group_name)
+            state = get_u8_runtime_state()
+            active = state.active_shard_rows.get(group_name) if state is not None else None
             if active is not None and len(active) == world_size:
                 return active
         return (local_rows,) * world_size
-    parsed = _PARSED_SHARD_SPECS.get(shard_rows_spec)
-    if parsed is None:
-        parsed = tuple(int(tok) for tok in shard_rows_spec.split(","))
-        _PARSED_SHARD_SPECS[shard_rows_spec] = parsed
+    parsed = _parse_shard_spec_cached(shard_rows_spec)
     if len(parsed) != world_size:
         raise ValueError(
             f"shard_rows_spec={shard_rows_spec!r} has {len(parsed)} entries, "
@@ -197,43 +211,41 @@ def _parse_shard_rows_spec(
 
 
 def register_ulysses_group(group_name: str, group: dist.ProcessGroup) -> None:
-    """Register a Ulysses ProcessGroup by name (pure host dict; MetaInitMode-safe)."""
-    _GROUPS[group_name] = group
+    """Register a Ulysses ProcessGroup by name on the active ``U8RuntimeState``."""
+    ensure_u8_runtime_state().groups[group_name] = group
+
+
+def get_registered_group(group_name: str) -> dist.ProcessGroup | None:
+    """Return the registered Ulysses ProcessGroup for ``group_name``, or None."""
+    state = get_u8_runtime_state()
+    return state.groups.get(group_name) if state is not None else None
 
 
 def cleanup_ulysses_workspaces(group_name: str | None = None) -> None:
-    """Release cached symmetric-memory P2P workspaces and group registrations.
-
-    When ``group_name`` is ``None``, releases every cached workspace; otherwise
-    releases only the workspace registered for ``group_name``.
-    """
-    names = list(_WORKSPACES.keys()) if group_name is None else [group_name]
+    """Release cached symmetric-memory P2P workspaces and group registrations."""
+    state = get_u8_runtime_state()
+    if state is None:
+        return
+    names = list(state.workspaces.keys()) if group_name is None else [group_name]
     if torch.cuda.is_available() and torch.cuda.is_initialized():
         synced_devices: set[torch.device] = set()
         for name in names:
-            ws = _WORKSPACES.get(name)
+            ws = state.workspaces.get(name)
             if isinstance(ws, _UlyssesP2PWorkspace) and ws.device not in synced_devices:
                 torch.cuda.current_stream(ws.device).synchronize()
                 synced_devices.add(ws.device)
     if group_name is None:
-        _WORKSPACES.clear()
-        _GROUPS.clear()
-        _ACTIVE_SHARD_ROWS.clear()
-        _OUT_CUTE_CACHE.clear()
-        _OUT_DELEG_NATIVE_CUTE_CACHE.clear()
+        state.workspaces.clear()
+        state.groups.clear()
+        state.active_shard_rows.clear()
+        state.r4_ws_preflight_cache.clear()
         from .fmha_delegation import clear_fmha_delegation_cache
 
         clear_fmha_delegation_cache()
-        try:
-            from .dit_attn_ce_scatter import _R4_WS_PREFLIGHT_CACHE
-
-            _R4_WS_PREFLIGHT_CACHE.clear()
-        except Exception:
-            pass
     else:
-        _WORKSPACES.pop(group_name, None)
-        _GROUPS.pop(group_name, None)
-        _ACTIVE_SHARD_ROWS.pop(group_name, None)
+        state.workspaces.pop(group_name, None)
+        state.groups.pop(group_name, None)
+        state.active_shard_rows.pop(group_name, None)
 
 
 def _agree_group(
@@ -364,7 +376,7 @@ def _try_create_workspace(
                     backend = symm_mem.get_backend(device)
                     if backend != "CUDA":
                         detail = f"symm_mem backend is {backend!r}, expected 'CUDA'"
-                except Exception as exc:  # noqa: BLE001
+                except _PRE_COLLECTIVE_ERRORS as exc:
                     detail = f"symm_mem unavailable: {type(exc).__name__}: {exc}"
             if not detail:
                 pg_nccl = getattr(dist, "ProcessGroupNCCL", None)
@@ -374,7 +386,7 @@ def _try_create_workspace(
                         detail = (
                             f"group backend {type(pg_backend).__name__} is not ProcessGroupNCCL"
                         )
-                except Exception as exc:  # noqa: BLE001
+                except _PRE_COLLECTIVE_ERRORS as exc:
                     detail = f"group backend check failed: {type(exc).__name__}: {exc}"
 
         ok, reason, extras = _agree_group(group, not detail, detail, (qkv_req, out_req))
@@ -395,7 +407,7 @@ def _try_create_workspace(
             if hasattr(symm_mem, "enable_symm_mem_for_group"):
                 symm_mem.enable_symm_mem_for_group(group_name)
             buf = symm_mem.empty(total_bytes, dtype=torch.uint8, device=device)
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"symm_mem.empty({total_bytes}) failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -428,7 +440,7 @@ def _try_create_workspace(
             else:
                 handle.get_signal_pad(rank, (pad_nbytes,), torch.uint8).zero_()
                 torch.cuda.synchronize(device)
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"rendezvous failed: {type(exc).__name__}: {exc}"
 
         ok, reason, pad_sizes = _agree_group(group, not detail, detail, pad_nbytes)
@@ -452,7 +464,7 @@ def _try_create_workspace(
                     peer_bufs.append(handle.get_buffer(p, (total_bytes,), torch.uint8, base_offset))
             if any(t.data_ptr() % 32 != 0 for t in peer_bufs):
                 detail = "peer buffer data_ptr is not 32-byte aligned"
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"get_buffer failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -473,7 +485,7 @@ def _try_create_workspace(
                     torch.int64
                 ).fill_(marker)
             torch.cuda.synchronize(device)
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"marker push failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -492,7 +504,7 @@ def _try_create_workspace(
                 detail = f"marker mismatch: seen {seen}, expected {expected}"
             buf[: world_size * _MARKER_BYTES].zero_()
             torch.cuda.synchronize(device)
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"marker check failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -529,7 +541,7 @@ def _try_create_workspace(
                     device=device,
                 ),
             )
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"barrier/ptr setup failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -567,21 +579,22 @@ def _get_workspace(
     req_qkv_bytes: int = 0,
     req_out_bytes: int = 0,
 ) -> _UlyssesP2PWorkspace | None:
-    ws = _WORKSPACES.get(group_name)
+    state = ensure_u8_runtime_state()
+    ws = state.workspaces.get(group_name)
     if ws is _UNAVAILABLE:
         return None
     if isinstance(ws, _UlyssesP2PWorkspace):
         return ws
     if torch.cuda.is_current_stream_capturing():
         return None
-    group = _GROUPS.get(group_name)
+    group = state.groups.get(group_name)
     if group is None:
         return None
     created = _try_create_workspace(group, device, req_qkv_bytes, req_out_bytes)
     if created is None:
-        _WORKSPACES[group_name] = _UNAVAILABLE
+        state.workspaces[group_name] = _UNAVAILABLE
         return None
-    _WORKSPACES[group_name] = created
+    state.workspaces[group_name] = created
     return created
 
 
@@ -1497,7 +1510,7 @@ def prewarm_out_scatter_cute_variant(
         else:
             _get_compiled_out_cute(device, h_start=eff_start, h_count=eff_count)
         return True
-    except Exception:  # noqa: BLE001
+    except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
         return False
 
 
@@ -1580,7 +1593,7 @@ def _fallback_qkv(
     heads_first: bool,
     shard_rows: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    group = _GROUPS[group_name]
+    group = ensure_u8_runtime_state().groups[group_name]
     is_asym = shard_rows is not None and len(set(shard_rows)) > 1
 
     def _exchange(x: torch.Tensor) -> torch.Tensor:
@@ -1602,7 +1615,7 @@ def _fallback_out(
     world_size: int,
     shard_rows: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    group = _GROUPS[group_name]
+    group = ensure_u8_runtime_state().groups[group_name]
     is_asym = shard_rows is not None and len(set(shard_rows)) > 1
     seq = sum(shard_rows) if shard_rows is not None else local_rows * world_size
     if heads_first:
@@ -2040,7 +2053,7 @@ def launch_ce_w0_scatter(
             ce_done_event=ce_state.ce_done_event,
             fallback_sm=False,
         )
-    except Exception as exc:  # noqa: BLE001
+    except (RuntimeError, OSError, ctypes.ArgumentError) as exc:
         logger.warning(
             f"H3FmhaDelegCE cudaMemcpy2DAsync failed ({exc}); "
             f"draining prior CE copies before SM scatter for Wave-0 heads 0..{k_r - 1}."
@@ -2048,7 +2061,7 @@ def launch_ce_w0_scatter(
         try:
             ce_state.ce_done_event.record(ce_stream)
             compute_stream.wait_event(ce_state.ce_done_event)
-        except Exception as drain_exc:
+        except (RuntimeError, OSError) as drain_exc:
             raise RuntimeError(
                 f"H3FmhaDelegCE failed ({exc}) and could not drain ce_stream ({drain_exc}); "
                 "failing coherently instead of publishing slot with outstanding peer writes."

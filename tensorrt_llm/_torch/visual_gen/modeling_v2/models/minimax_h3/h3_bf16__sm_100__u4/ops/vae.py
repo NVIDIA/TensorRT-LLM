@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -756,9 +755,6 @@ def vae_rmsnorm_mode_name() -> str:
     override = _normalize_rmsnorm_mode(_VAE_RMSNORM_MODE.get())
     if override is not None:
         return override
-    env_override = _normalize_rmsnorm_mode(os.environ.get("TRTLLM_H3_VAE_RMSNORM_MODE"))
-    if env_override is not None:
-        return env_override
     if vae_rmsnorm_cute_available():
         return "cute_v8_2warp"
     return _triton_vae_rmsnorm_mode_name()
@@ -766,14 +762,12 @@ def vae_rmsnorm_mode_name() -> str:
 
 def vae_decoder_fusion_enabled() -> bool:
     """Return whether R3 decoder prologue/epilogue/unpatchify CuTe-DSL fusions are enabled."""
-    raw = os.environ.get("TRTLLM_H3_VAE_DECODER_FUSION", "1").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    return True
 
 
 def vae_bf16_residual_enabled() -> bool:
     """Return whether opt-in BF16 residual stream inside Video VAE ViT blocks is enabled (default off)."""
-    raw = os.environ.get("TRTLLM_H3_VAE_BF16_RESIDUAL", "0").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    return False
 
 
 @contextmanager
@@ -788,11 +782,7 @@ def vae_rmsnorm_mode_context(mode: str | None) -> Iterator[None]:
 
 
 def _env_vae_attention_backend() -> str | None:
-    raw = os.environ.get("TRTLLM_H3_VAE_ATTN_BACKEND")
-    if raw is None:
-        return None
-    normalized = raw.strip().lower()
-    return normalized or None
+    return None
 
 
 def vae_attention_backend_name() -> str:

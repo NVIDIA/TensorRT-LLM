@@ -5,12 +5,9 @@
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 import torch.nn.functional as F
-
-from tensorrt_llm._utils import get_sm_version
 
 from ...components.attention_adapters import PADDED_ATTENTION, key_padding
 from ...ops.sdpa import h3_flashinfer_cute_dsl_sdpa
@@ -98,14 +95,7 @@ def _small_dense_sdpa(
     del qf, kf, vf, scores, probs
     if heads_first:
         return out_fp32.to(dtype=q.dtype)
-    if os.environ.get("H3_SMALL_SDPA_FUSED_CAST_TRANSPOSE", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    ):
-        return out_fp32.transpose(1, 2).to(dtype=q.dtype, memory_format=torch.contiguous_format)
-    return out_fp32.to(dtype=q.dtype).transpose(1, 2).contiguous()
+    return out_fp32.transpose(1, 2).to(dtype=q.dtype, memory_format=torch.contiguous_format)
 
 
 _SMALL_DENSE_SDPA_WARMUP_SEQLENS: tuple[int, ...] = (
@@ -141,10 +131,7 @@ def warm_small_dense_sdpa(
     if dev.type != "cuda":
         return
     if seq_lens is None:
-        raw = os.environ.get("H3_PREWARM_PRE_DENOISE_GEMMS", "1").strip().lower()
-        lengths = (
-            _SMALL_DENSE_SDPA_WARMUP_SEQLENS if raw not in ("0", "false", "no", "off") else (4,)
-        )
+        lengths = _SMALL_DENSE_SDPA_WARMUP_SEQLENS
     else:
         lengths = tuple(
             s for s in (int(x) for x in seq_lens) if 0 < s <= _SMALL_DENSE_SDPA_MAX_SEQ_LEN
@@ -199,19 +186,8 @@ class H3DenseAttention:
         self.supports_return_unpadded = backend == "VANILLA" or (
             backend == "FLASHINFER" and self.recipe is None
         )
-        self.runner = None
-        if backend == "FLASHINFER" and (
-            self.recipe is not None or not (torch.cuda.is_available() and get_sm_version() >= 100)
-        ):
-            from .....catalog.attention.flashinfer_prefill import FlashInferPrefillRunner
-
-            if config.attention_metadata_state is None:
-                raise ValueError("FLASHINFER requires shared attention metadata state.")
-            self.runner = FlashInferPrefillRunner(
-                num_heads=num_heads,
-                head_dim=head_dim,
-                plan_cache=config.attention_metadata_state,
-            )
+        if backend == "FLASHINFER" and self.recipe is not None:
+            raise ValueError("H3 SM100/u4 BF16 target does not accept quantized attention recipes.")
 
     @staticmethod
     def support_fused_qkv() -> bool:
@@ -316,19 +292,6 @@ class H3DenseAttention:
                         key_padding_mask=key_padding_mask,
                         heads_first=False,
                     )
-                if self.runner is not None:
-                    from .....catalog.attention.flashinfer_prefill import flashinfer_prefill
-
-                    output, _ = flashinfer_prefill(
-                        q,
-                        k,
-                        v,
-                        runner=self.runner,
-                        qk_dtype=None,
-                        v_dtype=None,
-                        key_padding_mask=key_padding_mask,
-                    )
-                    return output
                 mask = key_padding_mask[:, None, None, :]
                 return F.scaled_dot_product_attention(
                     q.transpose(1, 2),
@@ -366,18 +329,6 @@ class H3DenseAttention:
                         )
                     elif h3_flashinfer_cute_dsl_sdpa.can_use(qt, kt, vt):
                         out = h3_flashinfer_cute_dsl_sdpa(qt, kt, vt, self.scale)
-                    elif self.runner is not None:
-                        from .....catalog.attention.flashinfer_prefill import flashinfer_prefill
-
-                        out, _ = flashinfer_prefill(
-                            qt,
-                            kt,
-                            vt,
-                            runner=self.runner,
-                            qk_dtype=None,
-                            v_dtype=None,
-                            key_padding_mask=None,
-                        )
                     else:
                         out = F.scaled_dot_product_attention(
                             qt.transpose(1, 2),
@@ -402,19 +353,6 @@ class H3DenseAttention:
                 )
             if h3_flashinfer_cute_dsl_sdpa.can_use(q, k, v):
                 return h3_flashinfer_cute_dsl_sdpa(q, k, v, self.scale)
-            if self.runner is not None:
-                from .....catalog.attention.flashinfer_prefill import flashinfer_prefill
-
-                output, _ = flashinfer_prefill(
-                    q,
-                    k,
-                    v,
-                    runner=self.runner,
-                    qk_dtype=None,
-                    v_dtype=None,
-                    key_padding_mask=None,
-                )
-                return output
             return F.scaled_dot_product_attention(
                 q.transpose(1, 2),
                 k.transpose(1, 2),

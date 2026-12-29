@@ -57,13 +57,14 @@ data-driven, zero-layer-hardcoding, zero-recompile improvements:
 from __future__ import annotations
 
 import math
-import os
 import time
 from typing import Any, Optional, Sequence
 
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
 
 _upstream_target_matches = None
 
@@ -141,7 +142,7 @@ def cute_dsl_target_matches(capability: tuple[int, int]) -> bool:
         if any(arch_name.startswith(p) for p in prefixes):
             return True
         return capability == (10, 0) and "100" in arch_name
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError):
         return capability in _SUPPORTED_CAPABILITIES
 
 
@@ -4403,771 +4404,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
 
     @cute.jit
-    def pass1_persistent_uniform_body(
-        qk: cute.TiledMma,
-        pv: cute.TiledMma,
-        cluster_layout: cute.Layout,
-        tq,
-        tk,
-        tv,
-        to,
-        mPeerPtrs,
-        mPeerOffsets,
-        flags,
-        certified,
-        head_shifts,
-        work_ctrl,
-        me_rank: Int32,
-        global_head_offset: Int32,
-        pad_end: Int32,
-        heads: Int32,
-        group_tiles: Int32,
-        total_clusters: Int32,
-        do_early_exit: Int32,
-        cluster_id: Int32,
-        peer: Int32,
-        use_polynomial: cutlass.Constexpr,
-        use_p2p: cutlass.Constexpr,
-    ):
-        """Persistent 76-cluster 2-CTA Pass-1 with LPT dynamic work-stealing & double-buffered mailbox.
-
-        Allocates SMEM & TMEM once per persistent cluster, steals tiles dynamically via
-        ``work_ctrl[0]`` with LPT ordering (all full 512-row tiles before partial tail half-tiles,
-        ring-swizzled across ranks), and skips uncertified heads in O(1) without touching MMA.
-        """
-        tid, _, _ = cute.arch.thread_idx()
-        warp = cute.arch.make_warp_uniform(tid // 32)
-        leader = peer == 0
-        s_q = tq.tma_tensor.shape[0]
-        s_k = tk.tma_tensor.shape[0]
-        n_tiles = cute.ceil_div(s_k, N)
-        any_retry_addr = flags.iterator.toint() + Int64(flags.shape[0] - 2) * 4
-        work_ctrl_addr = work_ctrl.iterator.toint()
-        mbox0_addr = work_ctrl_addr + Int64(1 + cluster_id * 2) * 4
-        mbox1_addr = work_ctrl_addr + Int64(2 + cluster_id * 2) * 4
-
-        full_p = group_tiles - Int32(1)
-        n_full = heads * full_p
-        p_off = (me_rank * full_p) // Int32(P2P_WORLD_SIZE)
-
-        arena = SmemAllocator()
-        base = arena.allocate_array(Int32, 1)
-        free_bar = arena.allocate_array(Int64, 1)
-        q_ready = arena.allocate_array(Int64, 2)
-        k_ready = arena.allocate_array(Int64, KV_STAGES)
-        k_empty = arena.allocate_array(Int64, KV_STAGES)
-        v_ready = arena.allocate_array(Int64, KV_STAGES)
-        v_empty = arena.allocate_array(Int64, KV_STAGES)
-        score_ready = arena.allocate_array(Int64, 2)
-        score_free = arena.allocate_array(Int64, 2)
-        prob_ready = arena.allocate_array(Int64, 2)
-        out_ready = arena.allocate_array(Int64, 2)
-        warp_flags = cute.make_tensor(arena.allocate_array(Int32, 8), cute.make_layout(8))
-
-        allocator = TmemAllocator(
-            base,
-            barrier_for_retrieve=NamedBarrier(2, BLOCK_THREADS),
-            allocator_warp_id=8,
-            is_two_cta=True,
-            two_cta_tmem_dealloc_mbar_ptr=free_bar,
-        )
-        pipeline.pipeline_init_arrive(cluster_shape_mn=cluster_layout, is_relaxed=True)
-
-        sq_raw = arena.allocate_array(
-            BFloat16, cute.cosize(tq.smem_layout.outer), byte_alignment=1024
-        )
-        sq = cute.make_tensor(
-            cute.recast_ptr(sq_raw, tq.smem_layout.inner, BFloat16),
-            tq.smem_layout.outer,
-        )
-        sc0_base = Int32(sq_raw.toint())
-        sc1_base = sc0_base + Int32(M * D * 2)
-        sk = smem_tensor(arena, tk.smem_layout)
-        sv = smem_tensor(arena, tv.smem_layout)
-        if cutlass.const_expr(not use_p2p):
-            so0 = cute.make_tensor(
-                cute.recast_ptr(sq.iterator, to.smem_layout.inner, BFloat16),
-                to.smem_layout.outer,
-            )
-            so1 = cute.make_tensor(
-                cute.recast_ptr(sq[None, None, None, 1].iterator, to.smem_layout.inner, BFloat16),
-                to.smem_layout.outer,
-            )
-        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-        allocator.allocate(512)
-        allocator.wait_for_alloc()
-        tmem = allocator.retrieve_ptr(Float32)
-
-        qk_thr = qk.get_slice(peer)
-        pv_thr = pv.get_slice(peer)
-        c_layout = qk.make_fragment_C(qk.partition_shape_C((PAIR_M, N))).layout
-        p_layout = pv.make_fragment_A(pv.partition_shape_A((PAIR_M, N))).layout
-        o_layout = pv.make_fragment_C(pv.partition_shape_C((PAIR_M, D))).layout
-        score = cute.make_tensor(tmem, c_layout)
-        prob0 = cute.make_tensor(cute.recast_ptr(tmem + N, dtype=BFloat16), p_layout)
-        prob1 = cute.make_tensor(cute.recast_ptr(tmem + N + N // 2, dtype=BFloat16), p_layout)
-        out0 = cute.make_tensor(tmem + 2 * N, o_layout)
-        out1 = cute.make_tensor(tmem + 2 * N + D, o_layout)
-
-        if warp >= 8:
-            cute.arch.setmaxregister_decrease(40)
-            parity = Int32(0)
-            keep_going = cutlass.Boolean(True)
-            while keep_going:
-                mbox_addr = mbox0_addr
-                if parity != Int32(0):
-                    mbox_addr = mbox1_addr
-                if leader and warp == 8:
-                    with cute.arch.elect_one():
-                        nxt = atomic_add_global_i32(work_ctrl_addr, Int32(1))
-                        st_global_release_i32(mbox_addr, nxt)
-                pipeline.pipeline_init_arrive(cluster_shape_mn=cluster_layout, is_relaxed=False)
-                pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-                c_idx = cute.arch.make_warp_uniform(ld_global_acquire_i32(mbox_addr))
-                parity = parity ^ Int32(1)
-                if c_idx >= total_clusters:
-                    keep_going = cutlass.Boolean(False)
-                else:
-                    h = Int32(0)
-                    pair_idx = Int32(0)
-                    if c_idx < n_full:
-                        h = c_idx // full_p
-                        raw_p = c_idx - h * full_p
-                        pair_idx = (raw_p + p_off) % full_p
-                    else:
-                        h = c_idx - n_full
-                        pair_idx = full_p
-                    is_cert = Int32(1)
-                    if do_early_exit != Int32(0):
-                        is_cert = cute.arch.make_warp_uniform(certified[h])
-                    if is_cert != Int32(0):
-                        cta_slot = (h * group_tiles + pair_idx) * 2 + peer
-                        if warp == 8:
-                            with cute.arch.elect_one():
-                                for i in cutlass.range_constexpr(2):
-                                    cute.arch.mbarrier_init(q_ready + i, 1)
-                                    cute.arch.mbarrier_init(score_ready + i, 1)
-                                    cute.arch.mbarrier_init(score_free + i, 8)
-                                    cute.arch.mbarrier_init(prob_ready + i, 8)
-                                    cute.arch.mbarrier_init(out_ready + i, 1)
-                                for i in cutlass.range_constexpr(KV_STAGES):
-                                    cute.arch.mbarrier_init(k_ready + i, 1)
-                                    cute.arch.mbarrier_init(k_empty + i, 1)
-                                    cute.arch.mbarrier_init(v_ready + i, 1)
-                                    cute.arch.mbarrier_init(v_empty + i, 1)
-                        pipeline.pipeline_init_arrive(
-                            cluster_shape_mn=cluster_layout, is_relaxed=True
-                        )
-                        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-
-                        if cutlass.const_expr(use_p2p):
-                            _producer_tile_work_p2p(
-                                qk,
-                                pv,
-                                qk_thr,
-                                pv_thr,
-                                tq,
-                                tk,
-                                tv,
-                                sq,
-                                sk,
-                                sv,
-                                score,
-                                prob0,
-                                prob1,
-                                out0,
-                                out1,
-                                q_ready,
-                                k_ready,
-                                k_empty,
-                                v_ready,
-                                v_empty,
-                                score_ready,
-                                score_free,
-                                prob_ready,
-                                out_ready,
-                                warp_flags,
-                                flags,
-                                any_retry_addr,
-                                warp,
-                                peer,
-                                leader,
-                                s_q,
-                                n_tiles,
-                                pair_idx,
-                                Int32(0),
-                                h,
-                                h,
-                                cta_slot,
-                                True,
-                            )
-                        else:
-                            _producer_tile_work_ex(
-                                qk,
-                                pv,
-                                qk_thr,
-                                pv_thr,
-                                tq,
-                                tk,
-                                tv,
-                                to,
-                                sq,
-                                sk,
-                                sv,
-                                so0,
-                                so1,
-                                score,
-                                prob0,
-                                prob1,
-                                out0,
-                                out1,
-                                q_ready,
-                                k_ready,
-                                k_empty,
-                                v_ready,
-                                v_empty,
-                                score_ready,
-                                score_free,
-                                prob_ready,
-                                out_ready,
-                                warp_flags,
-                                flags,
-                                any_retry_addr,
-                                warp,
-                                peer,
-                                leader,
-                                s_q,
-                                n_tiles,
-                                pair_idx,
-                                Int32(0),
-                                h,
-                                h,
-                                cta_slot,
-                                True,
-                            )
-                        pipeline.pipeline_init_arrive(
-                            cluster_shape_mn=cluster_layout, is_relaxed=False
-                        )
-                        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-                        if warp == 8:
-                            with cute.arch.elect_one():
-                                for i in cutlass.range_constexpr(2):
-                                    mbarrier_inval(q_ready + i)
-                                    mbarrier_inval(score_ready + i)
-                                    mbarrier_inval(score_free + i)
-                                    mbarrier_inval(prob_ready + i)
-                                    mbarrier_inval(out_ready + i)
-                                for i in cutlass.range_constexpr(KV_STAGES):
-                                    mbarrier_inval(k_ready + i)
-                                    mbarrier_inval(k_empty + i)
-                                    mbarrier_inval(v_ready + i)
-                                    mbarrier_inval(v_empty + i)
-        else:
-            cute.arch.setmaxregister_increase(232)
-            load_score = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(N)), Float32)
-            store_prob = cute.make_copy_atom(
-                tcgen05.St32x32bOp(tcgen05.Repetition(N // 2)), BFloat16
-            )
-            load_out = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(D)), Float32)
-            store_out = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition(D)), Float32)
-            last_cols = s_k - (n_tiles - 1) * N
-            parity = Int32(0)
-            keep_going = cutlass.Boolean(True)
-            while keep_going:
-                mbox_addr = mbox0_addr
-                if parity != Int32(0):
-                    mbox_addr = mbox1_addr
-                pipeline.pipeline_init_arrive(cluster_shape_mn=cluster_layout, is_relaxed=False)
-                pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-                c_idx = cute.arch.make_warp_uniform(ld_global_acquire_i32(mbox_addr))
-                parity = parity ^ Int32(1)
-                if c_idx >= total_clusters:
-                    keep_going = cutlass.Boolean(False)
-                else:
-                    h = Int32(0)
-                    pair_idx = Int32(0)
-                    if c_idx < n_full:
-                        h = c_idx // full_p
-                        raw_p = c_idx - h * full_p
-                        pair_idx = (raw_p + p_off) % full_p
-                    else:
-                        h = c_idx - n_full
-                        pair_idx = full_p
-                    is_cert = Int32(1)
-                    if do_early_exit != Int32(0):
-                        is_cert = cute.arch.make_warp_uniform(certified[h])
-                    cta_slot = (h * group_tiles + pair_idx) * 2 + peer
-                    if is_cert == Int32(0):
-                        if tid == 0:
-                            flags[cta_slot] = Int32(1)
-                            if peer == 0:
-                                any_retry_idx = flags.shape[0] - 2
-                                if flags[any_retry_idx] == Int32(0):
-                                    atomic_or_global_i32(any_retry_addr, Int32(1))
-                    else:
-                        neg_weight_shift = head_shifts[h]
-                        pipeline.pipeline_init_arrive(
-                            cluster_shape_mn=cluster_layout, is_relaxed=True
-                        )
-                        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-
-                        if cutlass.const_expr(use_p2p):
-                            _consumer_tile_work_p2p(
-                                load_score,
-                                store_prob,
-                                load_out,
-                                store_out,
-                                score,
-                                prob0,
-                                prob1,
-                                out0,
-                                out1,
-                                sc0_base,
-                                sc1_base,
-                                score_ready,
-                                score_free,
-                                prob_ready,
-                                out_ready,
-                                warp_flags,
-                                certified,
-                                mPeerPtrs,
-                                mPeerOffsets,
-                                tid,
-                                warp,
-                                peer,
-                                s_q,
-                                pad_end,
-                                group_tiles,
-                                n_tiles,
-                                last_cols,
-                                pair_idx,
-                                h,
-                                global_head_offset + h,
-                                True,
-                                use_polynomial,
-                                neg_weight_shift,
-                            )
-                        else:
-                            _consumer_tile_work_ex(
-                                load_score,
-                                store_prob,
-                                load_out,
-                                store_out,
-                                score,
-                                prob0,
-                                prob1,
-                                out0,
-                                out1,
-                                so0,
-                                so1,
-                                score_ready,
-                                score_free,
-                                prob_ready,
-                                out_ready,
-                                warp_flags,
-                                certified,
-                                tid,
-                                warp,
-                                peer,
-                                s_q,
-                                n_tiles,
-                                last_cols,
-                                pair_idx,
-                                h,
-                                True,
-                                use_polynomial,
-                                neg_weight_shift,
-                            )
-                        pipeline.pipeline_init_arrive(
-                            cluster_shape_mn=cluster_layout, is_relaxed=False
-                        )
-                        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-
-        cute.arch.sync_threads()
-        allocator.relinquish_alloc_permit()
-        allocator.free(tmem)
-
-    @cute.kernel
-    def h3_dit_attn_cute_pass1_persistent_v8(
-        qk: cute.TiledMma,
-        pv: cute.TiledMma,
-        cluster_layout: cute.Layout,
-        tq,
-        tk,
-        tv,
-        to,
-        flags,
-        certified,
-        head_shifts,
-        work_ctrl,
-        heads: Int32,
-        group_tiles: Int32,
-        total_clusters: Int32,
-        do_early_exit: Int32,
-        use_polynomial: cutlass.Constexpr,
-    ):
-        """Persistent 76-cluster 2-CTA Pass-1 kernel (uniform TMA output, LPT work-stealing)."""
-        bx, _, _ = cute.arch.block_idx()
-        cluster_id = bx // 2
-        peer = bx % 2
-        pass1_persistent_uniform_body(
-            qk,
-            pv,
-            cluster_layout,
-            tq,
-            tk,
-            tv,
-            to,
-            flags,
-            flags,
-            flags,
-            certified,
-            head_shifts,
-            work_ctrl,
-            Int32(0),
-            Int32(0),
-            Int32(0),
-            heads,
-            group_tiles,
-            total_clusters,
-            do_early_exit,
-            cluster_id,
-            peer,
-            use_polynomial,
-            False,
-        )
-
-    @cute.kernel
-    def h3_dit_attn_cute_pass1_persistent_p2p_v8(
-        qk: cute.TiledMma,
-        pv: cute.TiledMma,
-        cluster_layout: cute.Layout,
-        tq,
-        tk,
-        tv,
-        mPeerPtrs: cute.Tensor,
-        mPeerOffsets: cute.Tensor,
-        flags,
-        certified,
-        head_shifts,
-        work_ctrl,
-        me_rank: Int32,
-        global_head_offset: Int32,
-        pad_end: Int32,
-        heads: Int32,
-        group_tiles: Int32,
-        total_clusters: Int32,
-        do_early_exit: Int32,
-        use_polynomial: cutlass.Constexpr,
-    ):
-        """Persistent 76-cluster 2-CTA Pass-1 kernel with direct MNNVL P2P epilogue + LPT stealing."""
-        bx, _, _ = cute.arch.block_idx()
-        cluster_id = bx // 2
-        peer = bx % 2
-        pass1_persistent_uniform_body(
-            qk,
-            pv,
-            cluster_layout,
-            tq,
-            tk,
-            tv,
-            tq,
-            mPeerPtrs,
-            mPeerOffsets,
-            flags,
-            certified,
-            head_shifts,
-            work_ctrl,
-            me_rank,
-            global_head_offset,
-            pad_end,
-            heads,
-            group_tiles,
-            total_clusters,
-            do_early_exit,
-            cluster_id,
-            peer,
-            use_polynomial,
-            True,
-        )
-
-    @cute.kernel
-    def h3_dit_attn_cute_ragged_pass1_persistent_v8(
-        qk: cute.TiledMma,
-        pv: cute.TiledMma,
-        cluster_layout: cute.Layout,
-        tq,
-        tk,
-        tv,
-        to,
-        task_table,
-        flags,
-        certified,
-        head_shifts,
-        work_ctrl,
-        total_clusters: Int32,
-        do_early_exit: Int32,
-        use_polynomial: cutlass.Constexpr,
-    ):
-        """Persistent 76-cluster 2-CTA ragged Pass-1 kernel with dynamic LPT work-stealing.
-
-        Eliminates the non-persistent 7->8 wave cliff for delegated asymmetric Q-row plans by
-        packing full 512-row clusters ahead of partial half-tiles onto persistent SM clusters.
-        """
-        bx, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        cluster_id = bx // 2
-        peer = bx % 2
-        warp = cute.arch.make_warp_uniform(tid // 32)
-        leader = peer == 0
-        s_k = tk.tma_tensor.shape[0]
-        n_tiles = cute.ceil_div(s_k, N)
-        any_retry_addr = flags.iterator.toint() + Int64(flags.shape[0] - 2) * 4
-        work_ctrl_addr = work_ctrl.iterator.toint()
-        mbox0_addr = work_ctrl_addr + Int64(1 + cluster_id * 2) * 4
-        mbox1_addr = work_ctrl_addr + Int64(2 + cluster_id * 2) * 4
-
-        arena = SmemAllocator()
-        base = arena.allocate_array(Int32, 1)
-        free_bar = arena.allocate_array(Int64, 1)
-        q_ready = arena.allocate_array(Int64, 2)
-        k_ready = arena.allocate_array(Int64, KV_STAGES)
-        k_empty = arena.allocate_array(Int64, KV_STAGES)
-        v_ready = arena.allocate_array(Int64, KV_STAGES)
-        v_empty = arena.allocate_array(Int64, KV_STAGES)
-        score_ready = arena.allocate_array(Int64, 2)
-        score_free = arena.allocate_array(Int64, 2)
-        prob_ready = arena.allocate_array(Int64, 2)
-        out_ready = arena.allocate_array(Int64, 2)
-        warp_flags = cute.make_tensor(arena.allocate_array(Int32, 8), cute.make_layout(8))
-
-        allocator = TmemAllocator(
-            base,
-            barrier_for_retrieve=NamedBarrier(2, BLOCK_THREADS),
-            allocator_warp_id=8,
-            is_two_cta=True,
-            two_cta_tmem_dealloc_mbar_ptr=free_bar,
-        )
-        pipeline.pipeline_init_arrive(cluster_shape_mn=cluster_layout, is_relaxed=True)
-
-        sq = smem_tensor(arena, tq.smem_layout)
-        sk = smem_tensor(arena, tk.smem_layout)
-        sv = smem_tensor(arena, tv.smem_layout)
-        so0 = cute.make_tensor(
-            cute.recast_ptr(sq.iterator, to.smem_layout.inner, BFloat16),
-            to.smem_layout.outer,
-        )
-        so1 = cute.make_tensor(
-            cute.recast_ptr(sq[None, None, None, 1].iterator, to.smem_layout.inner, BFloat16),
-            to.smem_layout.outer,
-        )
-        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-        allocator.allocate(512)
-        allocator.wait_for_alloc()
-        tmem = allocator.retrieve_ptr(Float32)
-
-        qk_thr = qk.get_slice(peer)
-        pv_thr = pv.get_slice(peer)
-        c_layout = qk.make_fragment_C(qk.partition_shape_C((PAIR_M, N))).layout
-        p_layout = pv.make_fragment_A(pv.partition_shape_A((PAIR_M, N))).layout
-        o_layout = pv.make_fragment_C(pv.partition_shape_C((PAIR_M, D))).layout
-        score = cute.make_tensor(tmem, c_layout)
-        prob0 = cute.make_tensor(cute.recast_ptr(tmem + N, dtype=BFloat16), p_layout)
-        prob1 = cute.make_tensor(cute.recast_ptr(tmem + N + N // 2, dtype=BFloat16), p_layout)
-        out0 = cute.make_tensor(tmem + 2 * N, o_layout)
-        out1 = cute.make_tensor(tmem + 2 * N + D, o_layout)
-
-        if warp >= 8:
-            cute.arch.setmaxregister_decrease(40)
-            parity = Int32(0)
-            keep_going = cutlass.Boolean(True)
-            while keep_going:
-                mbox_addr = mbox0_addr
-                if parity != Int32(0):
-                    mbox_addr = mbox1_addr
-                if leader and warp == 8:
-                    with cute.arch.elect_one():
-                        nxt = atomic_add_global_i32(work_ctrl_addr, Int32(1))
-                        st_global_release_i32(mbox_addr, nxt)
-                pipeline.pipeline_init_arrive(cluster_shape_mn=cluster_layout, is_relaxed=False)
-                pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-                c_idx = cute.arch.make_warp_uniform(ld_global_acquire_i32(mbox_addr))
-                parity = parity ^ Int32(1)
-                if c_idx >= total_clusters:
-                    keep_going = cutlass.Boolean(False)
-                else:
-                    tb = c_idx * 4
-                    task_id = cute.arch.make_warp_uniform(task_table[tb])
-                    pair_idx = cute.arch.make_warp_uniform(task_table[tb + 1])
-                    q_base_pair = cute.arch.make_warp_uniform(task_table[tb + 2])
-                    m_q = cute.arch.make_warp_uniform(task_table[tb + 3])
-                    is_cert = Int32(1)
-                    if do_early_exit != Int32(0):
-                        is_cert = cute.arch.make_warp_uniform(certified[task_id])
-                    if is_cert != Int32(0):
-                        cta_slot = c_idx * 2 + peer
-                        if warp == 8:
-                            with cute.arch.elect_one():
-                                for i in cutlass.range_constexpr(2):
-                                    cute.arch.mbarrier_init(q_ready + i, 1)
-                                    cute.arch.mbarrier_init(score_ready + i, 1)
-                                    cute.arch.mbarrier_init(score_free + i, 8)
-                                    cute.arch.mbarrier_init(prob_ready + i, 8)
-                                    cute.arch.mbarrier_init(out_ready + i, 1)
-                                for i in cutlass.range_constexpr(KV_STAGES):
-                                    cute.arch.mbarrier_init(k_ready + i, 1)
-                                    cute.arch.mbarrier_init(k_empty + i, 1)
-                                    cute.arch.mbarrier_init(v_ready + i, 1)
-                                    cute.arch.mbarrier_init(v_empty + i, 1)
-                        pipeline.pipeline_init_arrive(
-                            cluster_shape_mn=cluster_layout, is_relaxed=True
-                        )
-                        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-
-                        _producer_tile_work_ex(
-                            qk,
-                            pv,
-                            qk_thr,
-                            pv_thr,
-                            tq,
-                            tk,
-                            tv,
-                            to,
-                            sq,
-                            sk,
-                            sv,
-                            so0,
-                            so1,
-                            score,
-                            prob0,
-                            prob1,
-                            out0,
-                            out1,
-                            q_ready,
-                            k_ready,
-                            k_empty,
-                            v_ready,
-                            v_empty,
-                            score_ready,
-                            score_free,
-                            prob_ready,
-                            out_ready,
-                            warp_flags,
-                            flags,
-                            any_retry_addr,
-                            warp,
-                            peer,
-                            leader,
-                            m_q,
-                            n_tiles,
-                            pair_idx,
-                            q_base_pair,
-                            Int32(0),
-                            task_id,
-                            cta_slot,
-                            True,
-                        )
-                        pipeline.pipeline_init_arrive(
-                            cluster_shape_mn=cluster_layout, is_relaxed=False
-                        )
-                        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-                        if warp == 8:
-                            with cute.arch.elect_one():
-                                for i in cutlass.range_constexpr(2):
-                                    mbarrier_inval(q_ready + i)
-                                    mbarrier_inval(score_ready + i)
-                                    mbarrier_inval(score_free + i)
-                                    mbarrier_inval(prob_ready + i)
-                                    mbarrier_inval(out_ready + i)
-                                for i in cutlass.range_constexpr(KV_STAGES):
-                                    mbarrier_inval(k_ready + i)
-                                    mbarrier_inval(k_empty + i)
-                                    mbarrier_inval(v_ready + i)
-                                    mbarrier_inval(v_empty + i)
-        else:
-            cute.arch.setmaxregister_increase(232)
-            load_score = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(N)), Float32)
-            store_prob = cute.make_copy_atom(
-                tcgen05.St32x32bOp(tcgen05.Repetition(N // 2)), BFloat16
-            )
-            load_out = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(D)), Float32)
-            store_out = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition(D)), Float32)
-            last_cols = s_k - (n_tiles - 1) * N
-            parity = Int32(0)
-            keep_going = cutlass.Boolean(True)
-            while keep_going:
-                mbox_addr = mbox0_addr
-                if parity != Int32(0):
-                    mbox_addr = mbox1_addr
-                pipeline.pipeline_init_arrive(cluster_shape_mn=cluster_layout, is_relaxed=False)
-                pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-                c_idx = cute.arch.make_warp_uniform(ld_global_acquire_i32(mbox_addr))
-                parity = parity ^ Int32(1)
-                if c_idx >= total_clusters:
-                    keep_going = cutlass.Boolean(False)
-                else:
-                    tb = c_idx * 4
-                    task_id = cute.arch.make_warp_uniform(task_table[tb])
-                    pair_idx = cute.arch.make_warp_uniform(task_table[tb + 1])
-                    m_q = cute.arch.make_warp_uniform(task_table[tb + 3])
-                    is_cert = Int32(1)
-                    if do_early_exit != Int32(0):
-                        is_cert = cute.arch.make_warp_uniform(certified[task_id])
-                    cta_slot = c_idx * 2 + peer
-                    if is_cert == Int32(0):
-                        if tid == 0:
-                            flags[cta_slot] = Int32(1)
-                            if peer == 0:
-                                any_retry_idx = flags.shape[0] - 2
-                                if flags[any_retry_idx] == Int32(0):
-                                    atomic_or_global_i32(any_retry_addr, Int32(1))
-                    else:
-                        neg_weight_shift = head_shifts[task_id]
-                        pipeline.pipeline_init_arrive(
-                            cluster_shape_mn=cluster_layout, is_relaxed=True
-                        )
-                        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-
-                        _consumer_tile_work_ex(
-                            load_score,
-                            store_prob,
-                            load_out,
-                            store_out,
-                            score,
-                            prob0,
-                            prob1,
-                            out0,
-                            out1,
-                            so0,
-                            so1,
-                            score_ready,
-                            score_free,
-                            prob_ready,
-                            out_ready,
-                            warp_flags,
-                            certified,
-                            tid,
-                            warp,
-                            peer,
-                            m_q,
-                            n_tiles,
-                            last_cols,
-                            pair_idx,
-                            task_id,
-                            True,
-                            use_polynomial,
-                            neg_weight_shift,
-                        )
-                        pipeline.pipeline_init_arrive(
-                            cluster_shape_mn=cluster_layout, is_relaxed=False
-                        )
-                        pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout)
-
-        cute.arch.sync_threads()
-        allocator.relinquish_alloc_permit()
-        allocator.free(tmem)
-
-    @cute.jit
     def _build_mma_and_tma(q: cute.Tensor, k: cute.Tensor, v: cute.Tensor, out: cute.Tensor):
         qk = bw.make_trivial_tiled_mma(
             BFloat16,
@@ -6125,276 +5361,36 @@ if IS_CUTLASS_DSL_AVAILABLE:
             min_blocks_per_mp=1,
         )
 
-    @cute.jit
-    def _launch_pass1_pass2_persistent(
-        q: cute.Tensor,
-        k: cute.Tensor,
-        v: cute.Tensor,
-        out: cute.Tensor,
-        flags: cute.Tensor,
-        certified: cute.Tensor,
-        head_shifts: cute.Tensor,
-        work_ctrl: cute.Tensor,
-        do_early_exit: Int32,
-        stream,
-        pass2_budget: cutlass.Constexpr,
-        use_polynomial: cutlass.Constexpr,
-    ):
-        """Launch 76-cluster persistent LPT Pass-1 + Pass-2 (uniform TMA output)."""
-        qk, pv, cluster_layout, tq, tk, tv, to = _build_mma_and_tma(q, k, v, out)
-        s_q, heads, _ = q.shape
-        group_tiles = cute.ceil_div(s_q, CLUSTER_M)
-        total_clusters = heads * group_tiles
-        p_clusters = total_clusters if total_clusters < pass2_budget else Int32(pass2_budget)
-        _reset_work_ctrl_kernel(work_ctrl).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
-        h3_dit_attn_cute_pass1_persistent_v8(
-            qk,
-            pv,
-            cluster_layout,
-            tq,
-            tk,
-            tv,
-            to,
-            flags,
-            certified,
-            head_shifts,
-            work_ctrl,
-            heads,
-            group_tiles,
-            total_clusters,
-            do_early_exit,
-            use_polynomial,
-        ).launch(
-            grid=(2 * p_clusters, 1, 1),
-            block=(BLOCK_THREADS, 1, 1),
-            cluster=CLUSTER,
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
-        h3_dit_attn_cute_pass2_kernel(
-            qk,
-            pv,
-            cluster_layout,
-            tq,
-            tk,
-            tv,
-            to,
-            flags,
-            certified,
-            group_tiles,
-            total_clusters,
-            p_clusters,
-        ).launch(
-            grid=(2 * p_clusters, 1, 1),
-            block=(BLOCK_THREADS, 1, 1),
-            cluster=CLUSTER,
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
-
-    @cute.jit
-    def _launch_pass1_pass2_persistent_p2p(
-        q: cute.Tensor,
-        k: cute.Tensor,
-        v: cute.Tensor,
-        mPeerPtrs: cute.Tensor,
-        mPeerOffsets: cute.Tensor,
-        flags: cute.Tensor,
-        certified: cute.Tensor,
-        head_shifts: cute.Tensor,
-        work_ctrl: cute.Tensor,
-        me_rank: Int32,
-        global_head_offset: Int32,
-        pad_end: Int32,
-        do_early_exit: Int32,
-        stream,
-        pass2_budget: cutlass.Constexpr,
-        use_polynomial: cutlass.Constexpr,
-    ):
-        """Launch 76-cluster persistent LPT Pass-1 + Pass-2 with direct MNNVL P2P output epilogue."""
-        qk, pv, cluster_layout, tq, tk, tv = _build_mma_and_tma_p2p(q, k, v)
-        s_q, heads, _ = q.shape
-        group_tiles = cute.ceil_div(s_q, CLUSTER_M)
-        total_clusters = heads * group_tiles
-        p_clusters = total_clusters if total_clusters < pass2_budget else Int32(pass2_budget)
-        _reset_work_ctrl_kernel(work_ctrl).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
-        h3_dit_attn_cute_pass1_persistent_p2p_v8(
-            qk,
-            pv,
-            cluster_layout,
-            tq,
-            tk,
-            tv,
-            mPeerPtrs,
-            mPeerOffsets,
-            flags,
-            certified,
-            head_shifts,
-            work_ctrl,
-            me_rank,
-            global_head_offset,
-            pad_end,
-            heads,
-            group_tiles,
-            total_clusters,
-            do_early_exit,
-            use_polynomial,
-        ).launch(
-            grid=(2 * p_clusters, 1, 1),
-            block=(BLOCK_THREADS, 1, 1),
-            cluster=CLUSTER,
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
-        h3_dit_attn_cute_pass2_p2p_v8(
-            qk,
-            pv,
-            cluster_layout,
-            tq,
-            tk,
-            tv,
-            mPeerPtrs,
-            mPeerOffsets,
-            flags,
-            certified,
-            global_head_offset,
-            pad_end,
-            group_tiles,
-            total_clusters,
-            p_clusters,
-        ).launch(
-            grid=(2 * p_clusters, 1, 1),
-            block=(BLOCK_THREADS, 1, 1),
-            cluster=CLUSTER,
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
-
-    @cute.jit
-    def _launch_ragged_pass1_pass2_persistent(
-        q_rag: cute.Tensor,
-        k_rag: cute.Tensor,
-        v_rag: cute.Tensor,
-        o_rag: cute.Tensor,
-        task_table: cute.Tensor,
-        flags: cute.Tensor,
-        certified: cute.Tensor,
-        head_shifts: cute.Tensor,
-        work_ctrl: cute.Tensor,
-        total_clusters: Int32,
-        do_early_exit: Int32,
-        stream,
-        pass2_budget: cutlass.Constexpr,
-        use_polynomial: cutlass.Constexpr,
-    ):
-        """Launch 76-cluster persistent LPT ragged Pass-1 + Pass-2."""
-        qk, pv, cluster_layout, tq, tk, tv, to = _build_mma_and_tma(q_rag, k_rag, v_rag, o_rag)
-        p_clusters = total_clusters if total_clusters < pass2_budget else Int32(pass2_budget)
-        _reset_work_ctrl_kernel(work_ctrl).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
-        h3_dit_attn_cute_ragged_pass1_persistent_v8(
-            qk,
-            pv,
-            cluster_layout,
-            tq,
-            tk,
-            tv,
-            to,
-            task_table,
-            flags,
-            certified,
-            head_shifts,
-            work_ctrl,
-            total_clusters,
-            do_early_exit,
-            use_polynomial,
-        ).launch(
-            grid=(2 * p_clusters, 1, 1),
-            block=(BLOCK_THREADS, 1, 1),
-            cluster=CLUSTER,
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
-        h3_dit_attn_cute_ragged_pass2_v7b(
-            qk,
-            pv,
-            cluster_layout,
-            tq,
-            tk,
-            tv,
-            to,
-            task_table,
-            flags,
-            certified,
-            total_clusters,
-            p_clusters,
-        ).launch(
-            grid=(2 * p_clusters, 1, 1),
-            block=(BLOCK_THREADS, 1, 1),
-            cluster=CLUSTER,
-            stream=stream,
-            min_blocks_per_mp=1,
-        )
-
 
 _compiled: dict[tuple[object, ...], object] = {}
-_compile_events: list[dict[str, object]] = []
 
 
 def get_compile_stats() -> dict[str, object]:
     """Return exact compilation telemetry for audit and zero-recompile checks."""
     return {
         "compiled_entries": len(_compiled),
-        "compile_count": len(_compile_events),
-        "total_compile_ms": round(sum(float(e["compile_ms"]) for e in _compile_events), 3),
-        "events": list(_compile_events),
     }
 
 
 def reset_compile_stats(*, clear_cache: bool = False) -> None:
-    """Reset compile event telemetry and optionally drop cached CuTe binaries."""
-    _compile_events.clear()
+    """Optionally drop cached CuTe binaries."""
     if clear_cache:
         _compiled.clear()
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
 def _env_runtime_weight_shift() -> bool:
-    return _env_bool("H3_PR24441_RUNTIME_WEIGHT_SHIFT", True)
+    return True
 
 
 def _env_early_exit_enabled() -> bool:
-    return _env_bool("H3_PR24441_EARLY_EXIT", True)
+    return True
 
 
 def _env_adaptive_shift_enabled() -> bool:
-    return _env_bool("H3_PR24441_ADAPTIVE_SHIFT", True)
+    return True
 
 
 def _env_cert_exp_bound_override() -> Optional[float]:
-    raw = os.environ.get("H3_PR24441_CERT_EXP_BOUND", "").strip()
-    if not raw:
-        return None
-    try:
-        v = float(raw)
-        return v if math.isfinite(v) and v > 0.0 else None
-    except ValueError:
-        return None
-
-
-def _env_use_polynomial_override() -> Optional[bool]:
-    raw = os.environ.get("H3_PR24441_USE_POLY", "auto").strip().lower()
-    if raw in ("", "auto"):
-        return None
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
     return None
 
 
@@ -6512,9 +5508,6 @@ def _use_polynomial_for_capability(
     """Return whether Pass-1 fixed-anchor softmax splits 2 of 8 chunks onto cubic FMA."""
     if override is not None:
         return bool(override)
-    env_override = _env_use_polynomial_override()
-    if env_override is not None:
-        return env_override
     return capability == (10, 0)
 
 
@@ -6691,241 +5684,21 @@ def build_ragged_p2p_cluster_table(
     return flat_table, total_clusters, tail_meta_rows
 
 
-def simulate_ragged_p2p_epilogue_cpu(
-    per_rank_task_outputs: list[list[torch.Tensor]],
-    per_rank_tables: list[list[int]],
-    shard_rows: tuple[int, ...],
-    *,
-    total_heads: int = 56,
-    pad_end: int | None = None,
-) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-    """Pure-CPU exact simulator of ``h3_dit_attn_cute_ragged_pass1_p2p_v9`` MNNVL scatter.
-
-    Returns ``(peer_buffers, write_counts)`` across all ``world_size`` ranks so CPU tests can
-    verify exact 1-write coverage (no overlap, no missing row) and exact ``[eff_q, pad_end)`` zeroing.
-    """
-    world_size = len(shard_rows)
-    peer_offsets: list[int] = []
-    acc = 0
-    for sr in shard_rows:
-        peer_offsets.append(acc)
-        acc += int(sr)
-    eff_pad_end = acc if pad_end is None else int(pad_end)
-
-    peer_buffers = [
-        torch.full((int(sr), total_heads, D), -999.0, dtype=torch.bfloat16) for sr in shard_rows
-    ]
-    write_counts = [torch.zeros((int(sr), total_heads), dtype=torch.int32) for sr in shard_rows]
-
-    def _route(g_row: int) -> tuple[int, int]:
-        p_idx = 0
-        p_off = peer_offsets[0]
-        for k in range(1, world_size):
-            if g_row >= peer_offsets[k]:
-                p_idx = k
-                p_off = peer_offsets[k]
-        return p_idx, g_row - p_off
-
-    for r in range(world_size):
-        tbl = per_rank_tables[r]
-        n_clusters = len(tbl) // 7
-        for c in range(n_clusters):
-            tb = c * 7
-            task_id = tbl[tb]
-            pair_idx = tbl[tb + 1]
-            m_q = tbl[tb + 3]
-            g_head = tbl[tb + 4]
-            g_row_base = tbl[tb + 5]
-            do_zero_pad_flag = tbl[tb + 6]
-            task_out = per_rank_task_outputs[r][task_id]  # [m_q, D]
-            has_q1 = (pair_idx * 2 + 1) * PAIR_M < m_q
-            g_row_end = g_row_base + m_q
-
-            for peer in (0, 1):
-                local_out0_row = (pair_idx * 4 + peer) * M
-                for row_off in range(M):
-                    local_r = local_out0_row + row_off
-                    g_row = g_row_base + local_r
-                    if g_row < g_row_end:
-                        p_idx, pr = _route(g_row)
-                        peer_buffers[p_idx][pr, g_head, :] = task_out[local_r]
-                        write_counts[p_idx][pr, g_head] += 1
-                if do_zero_pad_flag != 0 and peer == 1 and eff_pad_end > g_row_end:
-                    for g_row in range(g_row_end, eff_pad_end):
-                        p_idx, pr = _route(g_row)
-                        peer_buffers[p_idx][pr, g_head, :].zero_()
-                        write_counts[p_idx][pr, g_head] += 1
-                if has_q1:
-                    local_out1_row = (pair_idx * 4 + 2 + peer) * M
-                    for row_off in range(M):
-                        local_r = local_out1_row + row_off
-                        g_row = g_row_base + local_r
-                        if g_row < g_row_end:
-                            p_idx, pr = _route(g_row)
-                            peer_buffers[p_idx][pr, g_head, :] = task_out[local_r]
-                            write_counts[p_idx][pr, g_head] += 1
-
-    return peer_buffers, write_counts
-
-
 def r5_pass2_diag_enabled() -> bool:
-    """Return True when zero-sync GPU per-block/per-head Pass-2 telemetry is enabled."""
-    raw = os.environ.get("H3_R5_PASS2_DIAG", "").strip().lower()
-    return raw not in ("", "0", "false", "no", "off")
+    return False
 
-
-class Pass2OutlierTracker:
-    """Zero-host-sync per-block / per-head Pass-2 certification & fallback telemetry accumulator.
-
-    Tracks across up to ``num_blocks`` transformer blocks and ``max_heads`` local tasks:
-      - ``call_count[b]``: total attention calls for block ``b``
-      - ``pass2_trigger_count[b]``: calls where ``flags[any_retry_idx] != 0`` (Pass-2 executed)
-      - ``pass2_cluster_count[b]``: exact 2-CTA clusters flagged for Pass-2 retry
-      - ``uncert_head_count[b, h]``: calls where ``certified[h] == 0``
-      - ``head_shift_sum[b, h]``: sum of adaptive ``head_shifts[h]``
-    """
-
-    def __init__(
-        self,
-        device: torch.device,
-        *,
-        num_blocks: int = 64,
-        max_heads: int = NORM_TRAILER_MAX_TASKS,
-    ) -> None:
-        self.device = device
-        self.num_blocks = max(1, int(num_blocks))
-        self.max_heads = max(1, int(max_heads))
-        self.call_count = torch.zeros(self.num_blocks, dtype=torch.int64, device=device)
-        self.pass2_trigger_count = torch.zeros(self.num_blocks, dtype=torch.int64, device=device)
-        self.pass2_cluster_count = torch.zeros(self.num_blocks, dtype=torch.int64, device=device)
-        self.uncert_head_count = torch.zeros(
-            (self.num_blocks, self.max_heads), dtype=torch.int64, device=device
-        )
-        self.head_shift_sum = torch.zeros(
-            (self.num_blocks, self.max_heads), dtype=torch.float64, device=device
-        )
-
-    def reset(self) -> None:
-        self.call_count.zero_()
-        self.pass2_trigger_count.zero_()
-        self.pass2_cluster_count.zero_()
-        self.uncert_head_count.zero_()
-        self.head_shift_sum.zero_()
-
-    def record(
-        self,
-        *,
-        block_idx: int,
-        certified: torch.Tensor,
-        head_shifts: torch.Tensor,
-        flags: torch.Tensor,
-        total_clusters: int,
-    ) -> None:
-        """Record one attention invocation on GPU/CPU with ZERO host-device synchronization."""
-        b = int(block_idx)
-        if b < 0 or b >= self.num_blocks:
-            return
-        h_n = min(int(certified.numel()), self.max_heads)
-        self.call_count[b] += 1
-        if h_n > 0:
-            self.uncert_head_count[b, :h_n] += (certified[:h_n] == 0).to(torch.int64)
-            self.head_shift_sum[b, :h_n] += head_shifts[:h_n].to(torch.float64)
-        n_c = max(0, int(total_clusters))
-        any_idx = 2 * n_c
-        if any_idx < int(flags.numel()):
-            self.pass2_trigger_count[b] += (flags[any_idx] != 0).to(torch.int64)
-            if n_c > 0:
-                c_flags = flags[: 2 * n_c].view(n_c, 2)
-                retried = ((c_flags[:, 0] != 0) | (c_flags[:, 1] != 0)).sum(dtype=torch.int64)
-                self.pass2_cluster_count[b] += retried
-
-    def summary(self, *, heads_per_rank: int = 7, global_head_offset: int = 0) -> dict[str, Any]:
-        """Host readback summarizing per-block and per-head Pass-2 rates (call outside timed loop)."""
-        calls = self.call_count.detach().cpu().tolist()
-        triggers = self.pass2_trigger_count.detach().cpu().tolist()
-        clusters = self.pass2_cluster_count.detach().cpu().tolist()
-        uncert = self.uncert_head_count.detach().cpu().tolist()
-        shifts = self.head_shift_sum.detach().cpu().tolist()
-
-        blocks: dict[str, Any] = {}
-        clean_blocks: list[int] = []
-        outlier_blocks: list[int] = []
-        total_calls = 0
-        total_triggers = 0
-        total_retried_clusters = 0
-
-        for b in range(self.num_blocks):
-            c = int(calls[b])
-            if c <= 0:
-                continue
-            trig = int(triggers[b])
-            r_c = int(clusters[b])
-            total_calls += c
-            total_triggers += trig
-            total_retried_clusters += r_c
-            h_lim = min(int(heads_per_rank), self.max_heads)
-            per_head = {}
-            for h in range(h_lim):
-                u = int(uncert[b][h])
-                per_head[str(global_head_offset + h)] = {
-                    "uncert_calls": u,
-                    "uncert_rate": round(u / c, 6),
-                    "mean_neg_shift": round(float(shifts[b][h]) / c, 3),
-                }
-            if trig == 0 and sum(int(uncert[b][h]) for h in range(h_lim)) == 0:
-                clean_blocks.append(b)
-            else:
-                outlier_blocks.append(b)
-            blocks[str(b)] = {
-                "calls": c,
-                "pass2_triggers": trig,
-                "pass2_trigger_rate": round(trig / c, 6),
-                "retried_clusters": r_c,
-                "per_head": per_head,
-            }
-
-        return {
-            "total_calls": total_calls,
-            "total_pass2_triggers": total_triggers,
-            "pass2_trigger_rate": round(total_triggers / total_calls, 6)
-            if total_calls > 0
-            else 0.0,
-            "total_retried_clusters": total_retried_clusters,
-            "clean_blocks": clean_blocks,
-            "outlier_blocks": outlier_blocks,
-            "blocks": blocks,
-        }
-
-
-_PASS2_TRACKERS: dict[tuple[str, int], Pass2OutlierTracker] = {}
 
 _WARMUP_PASS2_MAX_BLOCKS = 64
-_WARMUP_PASS2_BLOCK_HITS: dict[int, torch.Tensor] = {}
-_WARMUP_PASS2_ACTIVE_BLOCKS: dict[tuple[str, int], frozenset[int]] = {}
 
 
 def r5_ragged_inline_exact_enabled() -> bool:
-    """Return True to execute uncertified tasks inline with exact online-max inside ragged Pass-1."""
-    raw = os.environ.get("H3_R5_RAGGED_INLINE_EXACT", "").strip().lower()
-    if not raw:
-        return True
-    return raw not in ("0", "false", "no", "off")
+    """Execute uncertified tasks inline with exact online-max inside ragged Pass-1."""
+    return True
 
 
 def r5_bypass_pass2_blocks_enabled() -> bool:
-    """Return True to bypass R5 ragged delegation on warmup-detected Pass-2-active blocks.
-
-    Default ON (opt-out via ``H3_R5_BYPASS_PASS2_BLOCKS=0``). On blocks that trigger Pass-2
-    online-max retries (e.g. outlier heads), splitting a head across multiple helper ranks forces
-    every helper to run 7 waves Pass-1 plus a low-occupancy Pass-2 wave (or spills Pass-1/Pass-2
-    by +1 wave). Bypassing ragged delegation on blocks detected during Request-0 uniform warmup
-    (collective MAX across all ranks) eliminates these wave spills with zero layer hardcoding and
-    zero host syncs on timed requests.
-    """
-    raw = os.environ.get("H3_R5_BYPASS_PASS2_BLOCKS", "").strip().lower()
-    if not raw:
-        return True
-    return raw not in ("0", "false", "no", "off")
+    """Bypass R5 ragged delegation on warmup-detected Pass-2-active blocks."""
+    return True
 
 
 def _canonical_warmup_pass2_device(device: torch.device) -> tuple[int, torch.device]:
@@ -6938,22 +5711,26 @@ def _canonical_warmup_pass2_device(device: torch.device) -> tuple[int, torch.dev
 
 
 def _get_warmup_pass2_hits_buf(device: torch.device) -> torch.Tensor:
+    state = ensure_u8_runtime_state()
     dev_idx, target_dev = _canonical_warmup_pass2_device(device)
-    buf = _WARMUP_PASS2_BLOCK_HITS.get(dev_idx)
+    buf = state.warmup_pass2_block_hits.get(dev_idx)
     if buf is None or buf.device != target_dev:
         buf = torch.zeros(_WARMUP_PASS2_MAX_BLOCKS, dtype=torch.int32, device=target_dev)
-        _WARMUP_PASS2_BLOCK_HITS[dev_idx] = buf
+        state.warmup_pass2_block_hits[dev_idx] = buf
     return buf
 
 
 def reset_warmup_pass2_block_hits(device: torch.device | None = None) -> None:
     """Zero the per-block Pass-2 warmup hit mask before Request-0 calibration."""
+    state = get_u8_runtime_state()
+    if state is None:
+        return
     if device is None:
-        for buf in _WARMUP_PASS2_BLOCK_HITS.values():
+        for buf in state.warmup_pass2_block_hits.values():
             buf.zero_()
         return
     dev_idx, _ = _canonical_warmup_pass2_device(device)
-    buf = _WARMUP_PASS2_BLOCK_HITS.get(dev_idx)
+    buf = state.warmup_pass2_block_hits.get(dev_idx)
     if buf is not None:
         buf.zero_()
 
@@ -6965,10 +5742,7 @@ def record_warmup_pass2_block_hit(
     flags: torch.Tensor,
     total_clusters: int,
 ) -> None:
-    """Zero-sync in-place GPU bitmask OR of ``flags[any_retry_idx]`` for ``block_idx``.
-
-    Invoked strictly during untimed Request-0 uniform calibration steps (0 ops on timed requests).
-    """
+    """Zero-sync in-place GPU bitmask OR of ``flags[any_retry_idx]`` for ``block_idx``."""
     b = int(block_idx)
     any_idx = 2 * max(0, int(total_clusters))
     if b < 0 or b >= _WARMUP_PASS2_MAX_BLOCKS or any_idx >= int(flags.numel()):
@@ -6986,13 +5760,14 @@ def lock_warmup_pass2_active_blocks(
     device: torch.device | None = None,
 ) -> frozenset[int]:
     """Collective-lock the set of blocks that triggered Pass-2 on ANY rank during Request-0 warmup."""
+    state = ensure_u8_runtime_state()
     key = (group_name or "default", int(world_size))
-    existing = _WARMUP_PASS2_ACTIVE_BLOCKS.get(key)
+    existing = state.warmup_pass2_active_blocks.get(key)
     if existing is not None:
         return existing
     if device is None or device.type != "cuda":
         locked: frozenset[int] = frozenset()
-        _WARMUP_PASS2_ACTIVE_BLOCKS[key] = locked
+        state.warmup_pass2_active_blocks[key] = locked
         return locked
     buf = _get_warmup_pass2_hits_buf(device).clone()
     if group is not None and int(world_size) > 1:
@@ -7001,207 +5776,41 @@ def lock_warmup_pass2_active_blocks(
         dist.all_reduce(buf, op=dist.ReduceOp.MAX, group=group)
     hits_cpu = buf.detach().cpu().tolist()
     active = frozenset(b for b, v in enumerate(hits_cpu) if int(v) != 0)
-    _WARMUP_PASS2_ACTIVE_BLOCKS[key] = active
+    state.warmup_pass2_active_blocks[key] = active
     if rank == 0:
         from tensorrt_llm.logger import logger
 
         logger.info(
             f"H3FmhaDelegation[{key[0]}]: warmup Pass-2 block detector locked "
-            f"active_pass2_blocks={sorted(active)} (bypass={r5_bypass_pass2_blocks_enabled()})."
+            f"active_pass2_blocks={sorted(active)} (bypass=True)."
         )
     return active
 
 
 def get_warmup_pass2_active_blocks(group_name: str, world_size: int) -> frozenset[int]:
-    """Return collective-locked Pass-2-active blocks for ``group_name`` (empty if not locked/off)."""
-    if not r5_bypass_pass2_blocks_enabled():
+    """Return collective-locked Pass-2-active blocks for ``group_name``."""
+    state = get_u8_runtime_state()
+    if state is None:
         return frozenset()
-    return _WARMUP_PASS2_ACTIVE_BLOCKS.get((group_name or "default", int(world_size)), frozenset())
+    return state.warmup_pass2_active_blocks.get(
+        (group_name or "default", int(world_size)), frozenset()
+    )
 
 
 def is_warmup_pass2_locked(group_name: str, world_size: int) -> bool:
-    return (group_name or "default", int(world_size)) in _WARMUP_PASS2_ACTIVE_BLOCKS
+    state = get_u8_runtime_state()
+    return (
+        state is not None
+        and (group_name or "default", int(world_size)) in state.warmup_pass2_active_blocks
+    )
 
 
 def clear_warmup_pass2_state() -> None:
-    _WARMUP_PASS2_ACTIVE_BLOCKS.clear()
-    _WARMUP_PASS2_BLOCK_HITS.clear()
-
-
-def get_pass2_outlier_tracker(device: torch.device) -> Pass2OutlierTracker:
-    idx = (
-        device.index
-        if device.index is not None
-        else (-1 if device.type == "cpu" else torch.cuda.current_device())
-    )
-    key = (device.type, int(idx))
-    tr = _PASS2_TRACKERS.get(key)
-    if tr is None:
-        tr = Pass2OutlierTracker(device)
-        _PASS2_TRACKERS[key] = tr
-    return tr
-
-
-def build_uniform_lpt_tile_order(
-    heads: int,
-    group_tiles: int,
-    me_rank: int = 0,
-    world_size: int = P2P_WORLD_SIZE,
-) -> list[tuple[int, int]]:
-    """Pure-CPU replica of the closed-form LPT + ring-swizzle tile bijection used in persistent Pass-1."""
-    total_clusters = heads * group_tiles
-    full_p = group_tiles - 1
-    n_full = heads * full_p
-    p_off = (me_rank * full_p) // world_size if full_p > 0 else 0
-    out: list[tuple[int, int]] = []
-    for c_idx in range(total_clusters):
-        if c_idx < n_full:
-            h = c_idx // full_p
-            raw_p = c_idx - h * full_p
-            pair_idx = (raw_p + p_off) % full_p
-        else:
-            h = c_idx - n_full
-            pair_idx = full_p
-        out.append((h, pair_idx))
-    return out
-
-
-def simulate_p2p_epilogue_cpu(
-    attn_out_shd: torch.Tensor,
-    shard_rows: tuple[int, ...],
-    global_head_offset: int,
-    *,
-    full_heads: int = P2P_FULL_HEADS,
-    me_rank: int = 0,
-    pad_to_rows: int | None = None,
-) -> list[torch.Tensor]:
-    """Bit-exact pure-CPU simulation of the direct MNNVL P2P epilogue + cyclic-swizzled SMEM drain.
-
-    Models:
-    - ring-swizzled ``pair_idx`` order across ranks,
-    - 128-row per-CTA cyclic-swizzled SMEM staging (``swiz_c = (c + row_tid % 8) % 16``),
-    - half-warp 256B coalesced drain + 7-compare branchless peer lookup,
-    - last-cluster ``peer == 1`` tail-pad zeroing for ``m_q <= g_row < pad_end``.
-
-    Args:
-        attn_out_shd: BF16 tensor of shape ``[S_valid, H_r, 128]``.
-        shard_rows: per-rank sequence lengths summing to ``S_pad >= S_valid``.
-        global_head_offset: first global head index owned by this rank.
-        full_heads: total global heads (56 for H3).
-        me_rank: rank index in ``0..len(shard_rows)-1``.
-        pad_to_rows: optional ``pad_end`` (defaults to ``sum(shard_rows)``).
-    Returns:
-        List of ``len(shard_rows)`` BF16 peer destination tensors of shape ``[shard_rows[p], full_heads, 128]``.
-    """
-    assert attn_out_shd.ndim == 3 and attn_out_shd.shape[2] == D
-    m_q, h_local, _ = attn_out_shd.shape
-    world = len(shard_rows)
-    peer_offsets: list[int] = []
-    acc = 0
-    for r in shard_rows:
-        peer_offsets.append(acc)
-        acc += int(r)
-    pad_end = acc if pad_to_rows is None else int(pad_to_rows)
-    assert pad_end <= acc and m_q <= pad_end
-
-    # Pre-fill with sentinel non-zero values to verify tail-pad zeroing and non-overlapping head slices.
-    peer_bufs = [torch.zeros((int(r), full_heads, D), dtype=torch.bfloat16) for r in shard_rows]
-    group_tiles = (m_q + CLUSTER_M - 1) // CLUSTER_M if m_q > 0 else 0
-    pair_off = (me_rank * group_tiles) // world if group_tiles > 0 else 0
-
-    def _resolve_peer(g_row: int) -> tuple[int, int]:
-        p = 0
-        p_off = peer_offsets[0]
-        for k in range(1, world):
-            if g_row >= peer_offsets[k]:
-                p = k
-                p_off = peer_offsets[k]
-        return p, g_row - p_off
-
-    for h in range(h_local):
-        gh = global_head_offset + h
-        for raw_pair in range(group_tiles):
-            pair_idx = (raw_pair + pair_off) % group_tiles
-            for peer in (0, 1):
-                for q_half in (0, 1):
-                    tile_row_start = (pair_idx * 4 + q_half * 2 + peer) * M
-                    if q_half == 1 and (pair_idx * 2 + 1) * PAIR_M >= m_q:
-                        continue
-                    # Stage into cyclic-swizzled SMEM [128 rows, 16 chunks of 8 BF16].
-                    smem = torch.zeros((M, 16, 8), dtype=torch.bfloat16)
-                    for row_tid in range(M):
-                        g_row = tile_row_start + row_tid
-                        if g_row < m_q:
-                            row_swiz = row_tid % 8
-                            row_vals = attn_out_shd[g_row, h].view(16, 8)
-                            for c in range(16):
-                                smem[row_tid, (c + row_swiz) % 16] = row_vals[c]
-                    # 128-thread drain (16 steps x 8 half-warps x 16 lanes).
-                    for step in range(16):
-                        for row_base in range(8):
-                            g_row = tile_row_start + row_base + step * 8
-                            if g_row < m_q:
-                                p_idx, local_r = _resolve_peer(g_row)
-                                for lane_c in range(16):
-                                    swiz_c = (lane_c + row_base) % 16
-                                    peer_bufs[p_idx][local_r, gh, lane_c * 8 : (lane_c + 1) * 8] = (
-                                        smem[row_base + step * 8, swiz_c]
-                                    )
-                    # Last-cluster peer 1 q_half 0 zeroes padded rows [m_q, pad_end).
-                    is_last_peer1 = q_half == 0 and pair_idx == group_tiles - 1 and peer == 1
-                    if is_last_peer1 and pad_end > m_q:
-                        for g_row in range(m_q, pad_end):
-                            p_idx, local_r = _resolve_peer(g_row)
-                            peer_bufs[p_idx][local_r, gh, :] = 0
-    return peer_bufs
-
-
-def simulate_persistent_pass1_lpt_cpu(
-    tile_costs: list[float],
-    num_clusters: int = 76,
-    *,
-    certified_mask: list[bool] | None = None,
-) -> dict[str, float]:
-    """Deterministic simulator of the 76-cluster persistent LPT work-stealing Pass-1 loop.
-
-    Each persistent cluster grabs the next index from ``work_ctrl[0]`` upon finishing its current
-    tile; uncertified tiles cost 0 (instant flag set) and skip MMA.
-    Returns makespan, wave_equivalent, efficiency, and per-cluster load statistics.
-    """
-    import heapq
-
-    n_slots = max(1, min(int(num_clusters), len(tile_costs))) if tile_costs else 1
-    heap: list[tuple[float, int]] = [(0.0, cid) for cid in range(n_slots)]
-    heapq.heapify(heap)
-    executed = 0
-    skipped = 0
-    for idx, cost in enumerate(tile_costs):
-        t_cur, cid = heapq.heappop(heap)
-        if certified_mask is not None and not certified_mask[idx]:
-            skipped += 1
-            # Instant O(1) skip (negligible 0.001 tile unit for flags write)
-            heapq.heappush(heap, (t_cur, cid))
-        else:
-            executed += 1
-            heapq.heappush(heap, (t_cur + float(cost), cid))
-    finish_times = [t for t, _ in heap]
-    makespan = max(finish_times) if finish_times else 0.0
-    min_finish = min(finish_times) if finish_times else 0.0
-    total_work = sum(
-        float(c) for i, c in enumerate(tile_costs) if certified_mask is None or certified_mask[i]
-    )
-    ideal = total_work / float(n_slots) if n_slots > 0 else 0.0
-    return {
-        "num_clusters": float(n_slots),
-        "executed_tiles": float(executed),
-        "skipped_tiles": float(skipped),
-        "total_work": total_work,
-        "ideal_makespan": ideal,
-        "makespan": makespan,
-        "min_cluster_finish": min_finish,
-        "tail_skew": makespan - min_finish,
-        "efficiency": (ideal / makespan) if makespan > 0 else 1.0,
-    }
+    state = get_u8_runtime_state()
+    if state is None:
+        return
+    state.warmup_pass2_active_blocks.clear()
+    state.warmup_pass2_block_hits.clear()
 
 
 def _normalize_shd_view(t: torch.Tensor, name: str) -> tuple[torch.Tensor, int]:
@@ -7341,7 +5950,6 @@ def _record_compile(key: tuple[object, ...], elapsed_ms: float, **meta: object) 
         "compile_ms": round(elapsed_ms, 3),
     }
     entry.update(meta)
-    _compile_events.append(entry)
 
 
 def _get_compiled_full(
@@ -7762,8 +6370,8 @@ def _get_compiled_ragged(
 
 
 def _env_inline_exact_retry_enabled() -> bool:
-    """Candidate-only default; zero preserves the incumbent serial uniform path."""
-    return _env_bool("H3_R5_INLINE_EXACT_RETRY", True)
+    """Enable inline exact retry for the deployed 7-head U8 path."""
+    return True
 
 
 def _get_compiled_precertified_p2p(
@@ -7945,259 +6553,6 @@ def _get_compiled_ragged_p2p(
     return compiled, use_poly
 
 
-def _get_compiled_precertified_persistent(
-    device: torch.device,
-    heads: int,
-    q_row_stride: int,
-    k_row_stride: int,
-    v_row_stride: int,
-    o_row_stride: int,
-    use_polynomial: bool | None = None,
-):
-    """Compile 76-cluster persistent LPT Pass-1 + Pass-2 (uniform TMA output, symbolic S_q, S_k)."""
-    device_idx = device.index if device.index is not None else torch.cuda.current_device()
-    capability = torch.cuda.get_device_capability(device)
-    pass2_budget = _device_pass2_clusters(device)
-    use_poly = _use_polynomial_for_capability(capability, override=use_polynomial)
-
-    key = make_compile_key(
-        device_idx=device_idx,
-        capability=capability,
-        pass2_budget=pass2_budget,
-        weight_shift=0,
-        heads=heads,
-        q_row_stride=q_row_stride,
-        k_row_stride=k_row_stride,
-        v_row_stride=v_row_stride,
-        o_row_stride=o_row_stride,
-        use_poly=use_poly,
-        runtime_weight_shift=True,
-        variant="precert_persist_v8",
-    )
-    compiled = _compiled.get(key)
-    if compiled is not None:
-        return compiled, use_poly
-
-    t0 = time.perf_counter()
-    s_q = cute.sym_int()
-    s_k = cute.sym_int()
-    flags_n = cute.sym_int()
-    wc_n = cute.sym_int()
-    q_fake = make_fake_tensor(
-        BFloat16, (s_q, heads, D), stride=(q_row_stride, D, 1), assumed_align=16
-    )
-    k_fake = make_fake_tensor(
-        BFloat16, (s_k, heads, D), stride=(k_row_stride, D, 1), assumed_align=16
-    )
-    v_fake = make_fake_tensor(
-        BFloat16, (s_k, heads, D), stride=(v_row_stride, D, 1), assumed_align=16
-    )
-    o_fake = make_fake_tensor(
-        BFloat16, (s_q, heads, D), stride=(o_row_stride, D, 1), assumed_align=16
-    )
-    f_fake = make_fake_compact_tensor(Int32, (flags_n,), stride_order=(0,), assumed_align=4)
-    c_fake = make_fake_compact_tensor(Int32, (heads,), stride_order=(0,), assumed_align=4)
-    hs_fake = make_fake_compact_tensor(Float32, (heads,), stride_order=(0,), assumed_align=4)
-    wc_fake = make_fake_compact_tensor(Int32, (wc_n,), stride_order=(0,), assumed_align=4)
-    stream_fake = make_fake_stream(use_tvm_ffi_env_stream=True)
-
-    with torch.cuda.device(device):
-        compiled = cute.compile(
-            _launch_pass1_pass2_persistent,
-            q_fake,
-            k_fake,
-            v_fake,
-            o_fake,
-            f_fake,
-            c_fake,
-            hs_fake,
-            wc_fake,
-            Int32(1),
-            stream_fake,
-            pass2_budget,
-            use_poly,
-            options="--enable-tvm-ffi",
-        )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    _compiled[key] = compiled
-    _record_compile(
-        key,
-        elapsed_ms,
-        variant="precert_persist_v8",
-        use_poly=use_poly,
-        heads=heads,
-        strides=(q_row_stride, k_row_stride, v_row_stride, o_row_stride),
-    )
-    return compiled, use_poly
-
-
-def _get_compiled_precertified_persistent_p2p(
-    device: torch.device,
-    heads: int,
-    q_row_stride: int,
-    k_row_stride: int,
-    v_row_stride: int,
-    use_polynomial: bool | None = None,
-):
-    """Compile 76-cluster persistent LPT Pass-1 + Pass-2 with direct MNNVL P2P output epilogue."""
-    device_idx = device.index if device.index is not None else torch.cuda.current_device()
-    capability = torch.cuda.get_device_capability(device)
-    pass2_budget = _device_pass2_clusters(device)
-    use_poly = _use_polynomial_for_capability(capability, override=use_polynomial)
-
-    key = make_compile_key(
-        device_idx=device_idx,
-        capability=capability,
-        pass2_budget=pass2_budget,
-        weight_shift=0,
-        heads=heads,
-        q_row_stride=q_row_stride,
-        k_row_stride=k_row_stride,
-        v_row_stride=v_row_stride,
-        o_row_stride=0,
-        use_poly=use_poly,
-        runtime_weight_shift=True,
-        variant="precert_persist_p2p_v8",
-    )
-    compiled = _compiled.get(key)
-    if compiled is not None:
-        return compiled, use_poly
-
-    t0 = time.perf_counter()
-    s_q = cute.sym_int()
-    s_k = cute.sym_int()
-    flags_n = cute.sym_int()
-    wc_n = cute.sym_int()
-    q_fake = make_fake_tensor(
-        BFloat16, (s_q, heads, D), stride=(q_row_stride, D, 1), assumed_align=16
-    )
-    k_fake = make_fake_tensor(
-        BFloat16, (s_k, heads, D), stride=(k_row_stride, D, 1), assumed_align=16
-    )
-    v_fake = make_fake_tensor(
-        BFloat16, (s_k, heads, D), stride=(v_row_stride, D, 1), assumed_align=16
-    )
-    ptrs_fake = make_fake_compact_tensor(
-        Int64, (P2P_WORLD_SIZE,), stride_order=(0,), assumed_align=8
-    )
-    offs_fake = make_fake_compact_tensor(
-        Int32, (P2P_WORLD_SIZE,), stride_order=(0,), assumed_align=4
-    )
-    f_fake = make_fake_compact_tensor(Int32, (flags_n,), stride_order=(0,), assumed_align=4)
-    c_fake = make_fake_compact_tensor(Int32, (heads,), stride_order=(0,), assumed_align=4)
-    hs_fake = make_fake_compact_tensor(Float32, (heads,), stride_order=(0,), assumed_align=4)
-    wc_fake = make_fake_compact_tensor(Int32, (wc_n,), stride_order=(0,), assumed_align=4)
-    stream_fake = make_fake_stream(use_tvm_ffi_env_stream=True)
-
-    with torch.cuda.device(device):
-        compiled = cute.compile(
-            _launch_pass1_pass2_persistent_p2p,
-            q_fake,
-            k_fake,
-            v_fake,
-            ptrs_fake,
-            offs_fake,
-            f_fake,
-            c_fake,
-            hs_fake,
-            wc_fake,
-            Int32(0),
-            Int32(0),
-            Int32(0),
-            Int32(1),
-            stream_fake,
-            pass2_budget,
-            use_poly,
-            options="--enable-tvm-ffi",
-        )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    _compiled[key] = compiled
-    _record_compile(
-        key,
-        elapsed_ms,
-        variant="precert_persist_p2p_v8",
-        use_poly=use_poly,
-        heads=heads,
-        strides=(q_row_stride, k_row_stride, v_row_stride, 0),
-    )
-    return compiled, use_poly
-
-
-def _get_compiled_ragged_persistent(
-    device: torch.device,
-    use_polynomial: bool | None = None,
-):
-    """Compile ONE symbolic 76-cluster persistent LPT ragged 2-CTA binary per device."""
-    device_idx = device.index if device.index is not None else torch.cuda.current_device()
-    capability = torch.cuda.get_device_capability(device)
-    pass2_budget = _device_pass2_clusters(device)
-    use_poly = _use_polynomial_for_capability(capability, override=use_polynomial)
-
-    key = make_compile_key(
-        device_idx=device_idx,
-        capability=capability,
-        pass2_budget=pass2_budget,
-        weight_shift=0,
-        heads=-1,
-        q_row_stride=D,
-        k_row_stride=D,
-        v_row_stride=D,
-        o_row_stride=D,
-        use_poly=use_poly,
-        runtime_weight_shift=True,
-        variant="ragged_persist_v8",
-    )
-    compiled = _compiled.get(key)
-    if compiled is not None:
-        return compiled, use_poly
-
-    t0 = time.perf_counter()
-    tq_pad = cute.sym_int()
-    s_k = cute.sym_int()
-    b_tasks = cute.sym_int()
-    tt_len = cute.sym_int()
-    flags_n = cute.sym_int()
-    wc_n = cute.sym_int()
-    q_fake = make_fake_tensor(BFloat16, (tq_pad, 1, D), stride=(D, D, 1), assumed_align=16)
-    k_fake = make_fake_compact_tensor(
-        BFloat16, (s_k, b_tasks, D), stride_order=(1, 2, 0), assumed_align=16
-    )
-    v_fake = make_fake_compact_tensor(
-        BFloat16, (s_k, b_tasks, D), stride_order=(1, 2, 0), assumed_align=16
-    )
-    o_fake = make_fake_tensor(BFloat16, (tq_pad, 1, D), stride=(D, D, 1), assumed_align=16)
-    tt_fake = make_fake_compact_tensor(Int32, (tt_len,), stride_order=(0,), assumed_align=4)
-    f_fake = make_fake_compact_tensor(Int32, (flags_n,), stride_order=(0,), assumed_align=4)
-    c_fake = make_fake_compact_tensor(Int32, (b_tasks,), stride_order=(0,), assumed_align=4)
-    hs_fake = make_fake_compact_tensor(Float32, (b_tasks,), stride_order=(0,), assumed_align=4)
-    wc_fake = make_fake_compact_tensor(Int32, (wc_n,), stride_order=(0,), assumed_align=4)
-    stream_fake = make_fake_stream(use_tvm_ffi_env_stream=True)
-
-    with torch.cuda.device(device):
-        compiled = cute.compile(
-            _launch_ragged_pass1_pass2_persistent,
-            q_fake,
-            k_fake,
-            v_fake,
-            o_fake,
-            tt_fake,
-            f_fake,
-            c_fake,
-            hs_fake,
-            wc_fake,
-            Int32(525),
-            Int32(1),
-            stream_fake,
-            pass2_budget,
-            use_poly,
-            options="--enable-tvm-ffi",
-        )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    _compiled[key] = compiled
-    _record_compile(key, elapsed_ms, variant="ragged_persist_v8", use_poly=use_poly)
-    return compiled, use_poly
-
-
 def certify_all_heads(
     *,
     q: torch.Tensor | None = None,
@@ -8325,24 +6680,7 @@ def run_precertified(
     o_v, o_rs = _normalize_shd_view(out, "out")
     heads = int(q_v.shape[1])
     eff_ee = _env_early_exit_enabled() if early_exit is None else bool(early_exit)
-    if persistent_pass1:
-        ws = workspace if workspace is not None else DitAttnWorkspace(q.device)
-        wc = ws.work_ctrl(_device_pass2_clusters(q.device))
-        compiled, _ = _get_compiled_precertified_persistent(
-            q.device, heads, q_rs, k_rs, v_rs, o_rs, use_polynomial=use_polynomial
-        )
-        compiled(
-            q_v,
-            k_v,
-            v_v,
-            o_v,
-            flags,
-            certified,
-            head_shifts,
-            wc,
-            int(1 if eff_ee else 0),
-        )
-        return out
+    del persistent_pass1, workspace
     compiled, _ = _get_compiled_precertified(
         q.device, heads, q_rs, k_rs, v_rs, o_rs, use_polynomial=use_polynomial
     )
@@ -8389,63 +6727,33 @@ def run_precertified_p2p(
     v_v, v_rs = _normalize_shd_view(v, "v")
     heads = int(q_v.shape[1])
     eff_ee = _env_early_exit_enabled() if early_exit is None else bool(early_exit)
-    if persistent_pass1:
-        ws = workspace if workspace is not None else DitAttnWorkspace(q.device)
-        wc = ws.work_ctrl(_device_pass2_clusters(q.device))
-        compiled, _ = _get_compiled_precertified_persistent_p2p(
-            q.device, heads, q_rs, k_rs, v_rs, use_polynomial=use_polynomial
-        )
-        compiled(
-            q_v,
-            k_v,
-            v_v,
-            peer_ptrs,
-            peer_offsets,
-            flags,
-            certified,
-            head_shifts,
-            wc,
-            int(me_rank),
-            int(global_head_offset),
-            int(pad_end),
-            int(1 if eff_ee else 0),
-        )
-    else:
-        compiled, _ = _get_compiled_precertified_p2p(
-            q.device, heads, q_rs, k_rs, v_rs, use_polynomial=use_polynomial
-        )
-        compiled(
-            q_v,
-            k_v,
-            v_v,
-            peer_ptrs,
-            peer_offsets,
-            flags,
-            certified,
-            head_shifts,
-            int(me_rank),
-            int(global_head_offset),
-            int(pad_end),
-            int(1 if eff_ee else 0),
-        )
-    if (record_warmup_pass2 or r5_pass2_diag_enabled()) and block_idx >= 0:
+    del persistent_pass1, workspace
+    compiled, _ = _get_compiled_precertified_p2p(
+        q.device, heads, q_rs, k_rs, v_rs, use_polynomial=use_polynomial
+    )
+    compiled(
+        q_v,
+        k_v,
+        v_v,
+        peer_ptrs,
+        peer_offsets,
+        flags,
+        certified,
+        head_shifts,
+        int(me_rank),
+        int(global_head_offset),
+        int(pad_end),
+        int(1 if eff_ee else 0),
+    )
+    if record_warmup_pass2 and block_idx >= 0:
         group_tiles = (int(q_v.shape[0]) + CLUSTER_M - 1) // CLUSTER_M
         total_clusters = group_tiles * heads
-        if record_warmup_pass2:
-            record_warmup_pass2_block_hit(
-                q.device,
-                block_idx=block_idx,
-                flags=flags,
-                total_clusters=total_clusters,
-            )
-        if r5_pass2_diag_enabled():
-            get_pass2_outlier_tracker(q.device).record(
-                block_idx=block_idx,
-                certified=certified,
-                head_shifts=head_shifts,
-                flags=flags,
-                total_clusters=total_clusters,
-            )
+        record_warmup_pass2_block_hit(
+            q.device,
+            block_idx=block_idx,
+            flags=flags,
+            total_clusters=total_clusters,
+        )
 
 
 def run_ragged_p2p(
@@ -8494,14 +6802,7 @@ def run_ragged_p2p(
         int(total_clusters),
         int(1 if eff_ee else 0),
     )
-    if r5_pass2_diag_enabled() and block_idx >= 0:
-        get_pass2_outlier_tracker(q_rag.device).record(
-            block_idx=block_idx,
-            certified=certified,
-            head_shifts=head_shifts,
-            flags=flags,
-            total_clusters=int(total_clusters),
-        )
+    del block_idx
 
 
 def run_ragged(
@@ -8531,24 +6832,7 @@ def run_ragged(
     if total_clusters <= 0:
         return o_rag
     eff_ee = _env_early_exit_enabled() if early_exit is None else bool(early_exit)
-    if persistent_pass1:
-        ws = workspace if workspace is not None else DitAttnWorkspace(q_rag.device)
-        wc = ws.work_ctrl(_device_pass2_clusters(q_rag.device))
-        compiled, _ = _get_compiled_ragged_persistent(q_rag.device, use_polynomial=use_polynomial)
-        compiled(
-            q_rag,
-            k_rag_sbd,
-            v_rag_sbd,
-            o_rag,
-            task_table,
-            flags,
-            certified,
-            head_shifts,
-            wc,
-            int(total_clusters),
-            int(1 if eff_ee else 0),
-        )
-        return o_rag
+    del persistent_pass1, workspace
     compiled, _ = _get_compiled_ragged(q_rag.device, use_polynomial=use_polynomial)
     compiled(
         q_rag,
@@ -8583,7 +6867,7 @@ def prewarm(
     runtime_weight_shift: bool | None = None,
 ) -> list[tuple[object, ...]]:
     """Compile all active CuTe-DSL binaries up front so measured prompts hit 0 compiles."""
-    del kv_len_hint, runtime_weight_shift
+    del kv_len_hint, runtime_weight_shift, include_persistent_pass1
     full_stride = heads * D
     keys: list[tuple[object, ...]] = []
 
@@ -8651,27 +6935,9 @@ def prewarm(
                 device, hc, hc_stride, hc_stride, hc_stride, use_polynomial=use_polynomial
             )
             keys.append(("precert_p2p_v8", hc, hc_stride, hc_stride, hc_stride, 0))
-            if include_persistent_pass1:
-                _get_compiled_precertified_persistent_p2p(
-                    device, hc, hc_stride, hc_stride, hc_stride, use_polynomial=use_polynomial
-                )
-                keys.append(("precert_persist_p2p_v8", hc, hc_stride, hc_stride, hc_stride, 0))
-        if include_persistent_pass1:
-            _get_compiled_precertified_persistent(
-                device,
-                hc,
-                hc_stride,
-                hc_stride,
-                hc_stride,
-                hc_stride,
-                use_polynomial=use_polynomial,
-            )
-            keys.append(("precert_persist_v8", hc, hc_stride, hc_stride, hc_stride, hc_stride))
+
         if include_last_head_apart and hc > 1:
             tail_cands = {min(max(1, int(apart_tail_heads)), hc - 1)}
-            raw_split = os.environ.get("H3_R4_CE_SPLIT_HEADS", "").strip()
-            if raw_split.isdigit() and int(raw_split) > 0:
-                tail_cands.add(max(1, hc - min(int(raw_split), hc - 1)))
             for hc_tail in sorted(tail_cands):
                 hc_first = hc - hc_tail
                 for h_sub, o_rs in ((hc_first, hc_first * D), (hc_tail, hc_tail * D)):
@@ -8685,19 +6951,6 @@ def prewarm(
                         use_polynomial=use_polynomial,
                     )
                     keys.append(("precert_v7b", h_sub, hc_stride, hc_stride, hc_stride, o_rs))
-                    if include_persistent_pass1:
-                        _get_compiled_precertified_persistent(
-                            device,
-                            h_sub,
-                            hc_stride,
-                            hc_stride,
-                            hc_stride,
-                            o_rs,
-                            use_polynomial=use_polynomial,
-                        )
-                        keys.append(
-                            ("precert_persist_v8", h_sub, hc_stride, hc_stride, hc_stride, o_rs)
-                        )
                     if include_legacy_full_apart:
                         _get_compiled_full(
                             device,
@@ -8713,9 +6966,6 @@ def prewarm(
     if include_ragged:
         _get_compiled_ragged(device, use_polynomial=use_polynomial)
         keys.append(("ragged_v7b",))
-        if include_persistent_pass1:
-            _get_compiled_ragged_persistent(device, use_polynomial=use_polynomial)
-            keys.append(("ragged_persist_v8",))
         _get_compiled_norm_cert_ragged(device)
         keys.append(("norm_cert_ragged_v7b",))
 

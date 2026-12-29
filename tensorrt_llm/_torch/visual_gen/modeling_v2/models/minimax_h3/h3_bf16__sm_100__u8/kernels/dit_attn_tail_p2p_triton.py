@@ -47,19 +47,19 @@ from __future__ import annotations
 
 import inspect
 import math
-import os
 import threading
-import time
 from typing import Any
 
 import torch
+
+from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
 
 try:
     import triton
     import triton.language as tl
 
     _HAS_TRITON = True
-except Exception:  # pragma: no cover
+except ImportError:
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
     _HAS_TRITON = False
@@ -77,56 +77,25 @@ MIN_KV_FOR_TAIL_SPLIT = 512
 _BLOCK_M = 32
 _BLOCK_N = 64
 
-_prewarmed_devices: set[int] = set()
-_compile_events: list[dict[str, Any]] = []
 _compile_lock = threading.Lock()
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
 def r5_tail_split_mode() -> str:
-    """Return tail-split mode: ``"0"``, ``"1"``, or ``"auto"`` (default)."""
-    raw = os.environ.get("H3_R5_TAIL_SPLIT", "auto").strip().lower()
-    if raw in ("0", "false", "no", "off"):
-        return "0"
-    if raw in ("1", "true", "yes", "on", "force"):
-        return "1"
     return "auto"
 
 
 def r5_tail_split_enabled() -> bool:
-    """Return True when ``H3_R5_TAIL_SPLIT`` is explicitly forced on."""
-    return r5_tail_split_mode() == "1"
+    return False
 
 
 def r5_tail_split_max_rows() -> int:
-    raw = os.environ.get("H3_R5_TAIL_SPLIT_MAX_ROWS", "").strip()
-    if not raw:
-        return DEFAULT_MAX_TAIL_ROWS
-    try:
-        return max(1, min(256, int(raw)))
-    except ValueError:
-        return DEFAULT_MAX_TAIL_ROWS
+    return DEFAULT_MAX_TAIL_ROWS
 
 
 def r5_tail_kv_splits(num_tasks: int, kv_len: int, *, num_sms: int = 152) -> int:
-    """Choose split-KV count targeting 1 full SM wave on GB200 (<= MAX_TAIL_SPLITS)."""
-    raw = os.environ.get("H3_R5_TAIL_KV_SPLITS", "").strip().lower()
-    if raw and raw != "auto":
-        try:
-            n = max(1, min(MAX_TAIL_SPLITS, int(raw)))
-            max_useful = max(1, (int(kv_len) + _BLOCK_N - 1) // _BLOCK_N)
-            return min(n, max_useful)
-        except ValueError:
-            pass
+    """Choose split-KV count targeting 1 full SM wave on SM100 (<= MAX_TAIL_SPLITS)."""
     tasks = max(1, int(num_tasks))
     sms = max(1, int(num_sms))
-    # Target 2 CTAs/SM for the 4-warp Stage-1 kernel, capped at MAX_TAIL_SPLITS (32).
     target = max(1, min(MAX_TAIL_SPLITS, (2 * sms) // tasks))
     max_useful = max(1, (int(kv_len) + _BLOCK_N - 1) // _BLOCK_N)
     return min(target, max_useful)
@@ -204,20 +173,19 @@ def get_tail_compile_stats() -> dict[str, Any]:
     s2 = _triton_jit_cache_size(
         globals().get("_dit_attn_tail_reduce_p2p_stage2_kernel") if _HAS_TRITON else None
     )
+    state = get_u8_runtime_state()
+    prewarmed = sorted(state.tail_prewarmed_devices) if state is not None else []
     with _compile_lock:
         return {
-            "prewarmed_devices": sorted(_prewarmed_devices),
-            "compile_count": (s1 + s2) if _HAS_TRITON else len(_compile_events),
+            "prewarmed_devices": prewarmed,
+            "compile_count": (s1 + s2) if _HAS_TRITON else 0,
             "triton_stage1_cache_entries": s1,
             "triton_stage2_cache_entries": s2,
-            "prewarm_events": len(_compile_events),
-            "events": list(_compile_events),
         }
 
 
 def reset_tail_compile_stats() -> None:
-    with _compile_lock:
-        _compile_events.clear()
+    pass
 
 
 if _HAS_TRITON:
@@ -228,7 +196,7 @@ if _HAS_TRITON:
             sig = inspect.signature(triton.jit)
             if "do_not_specialize" in sig.parameters:
                 return triton.jit(do_not_specialize=no_spec_names)
-        except Exception:  # pragma: no cover
+        except (TypeError, ValueError):
             pass
         return triton.jit
 
@@ -512,15 +480,13 @@ class TailP2PWorkspace:
         return self._part_o, self._part_m, self._part_l
 
 
-_TAIL_WORKSPACES: dict[int, TailP2PWorkspace] = {}
-
-
 def get_tail_p2p_workspace(device: torch.device) -> TailP2PWorkspace:
+    state = ensure_u8_runtime_state()
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    ws = _TAIL_WORKSPACES.get(idx)
+    ws = state.tail_workspaces.get(idx)
     if ws is None:
         ws = TailP2PWorkspace(device)
-        _TAIL_WORKSPACES[idx] = ws
+        state.tail_workspaces[idx] = ws
     return ws
 
 
@@ -671,11 +637,11 @@ def prewarm_tail_p2p(device: torch.device, *, heads: int = 7) -> bool:
     """Compile the single symbolic Stage-1 + Stage-2 Triton pair once per device."""
     if not tail_p2p_triton_available():
         return False
+    state = ensure_u8_runtime_state()
     idx = device.index if device.index is not None else torch.cuda.current_device()
     with _compile_lock:
-        if idx in _prewarmed_devices:
+        if idx in state.tail_prewarmed_devices:
             return False
-    t0 = time.perf_counter()
     with torch.cuda.device(device):
         # Minimal dummy buffers using non-16-multiple tail_rows/eff_k/pad_end/num_splits so
         # even Triton builds without do_not_specialize hit the exact runtime specialization.
@@ -707,16 +673,8 @@ def prewarm_tail_p2p(device: torch.device, *, heads: int = 7) -> bool:
             total_heads=56,
             num_splits=7,
         )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     with _compile_lock:
-        _prewarmed_devices.add(idx)
-        _compile_events.append(
-            {
-                "kernel": "dit_attn_tail_p2p_triton",
-                "device": idx,
-                "compile_ms": round(elapsed_ms, 3),
-            }
-        )
+        state.tail_prewarmed_devices.add(idx)
     return True
 
 

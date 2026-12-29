@@ -24,13 +24,14 @@ R3 upgrades over ``comb_v12`` (Wave-4 GB200 ``perfkit.power`` steady-state verif
 from __future__ import annotations
 
 import math
-import os
-import tempfile
 
 import torch
 
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
+
+from ...ops.linear_tactics import gemm_bf16_tn_params_signature, register_bf16_tn_tunable_tactic
+from ..runtime_state import ensure_u4_runtime_state
 
 H3_TO_OUT_N = 5376
 H3_TO_OUT_K = 7168
@@ -117,31 +118,6 @@ _FFN_DOWN_CANDIDATES: tuple[tuple[str, int, int, int, int, float], ...] = (
 
 _DEFAULT_SM100_NUM_SMS = 152
 _AUTO_TACTIC = "__auto__"
-_REGISTERED_TO_OUT_ROWS: set[int] = set()
-_REGISTERED_GEMM_SHAPES: dict[tuple[int, int, int], str] = {}
-
-
-def _env_enabled(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
-def _resolve_env_tactic_override(env_name: str) -> tuple[bool, str | None]:
-    """Return ``(is_overridden, resolved_mode_or_tactic)`` for an env tactic override."""
-    raw = os.environ.get(env_name)
-    if raw is None or not raw.strip():
-        return False, None
-    val = raw.strip()
-    low = val.lower()
-    if low in ("0", "off", "none", "unpinned", "false"):
-        return True, None
-    if low in ("m_aware", "stock", "wave4", "default", "r3_default"):
-        return True, low
-    if low in _TACTIC_ALIASES:
-        return True, _TACTIC_ALIASES[low]
-    return True, val
 
 
 def _detect_sm_count(default: int = _DEFAULT_SM100_NUM_SMS) -> int:
@@ -150,7 +126,7 @@ def _detect_sm_count(default: int = _DEFAULT_SM100_NUM_SMS) -> int:
             props = torch.cuda.get_device_properties(torch.cuda.current_device())
             if props.multi_processor_count > 0:
                 return int(props.multi_processor_count)
-        except Exception:  # noqa: BLE001
+        except (RuntimeError, AttributeError):
             pass
     return int(default)
 
@@ -295,32 +271,18 @@ def select_h3_ffn_down_tactic(
 
 
 def h3_to_out_default_tactic(m: int, *, num_sms: int | None = None) -> str | None:
-    """Return the default SM100 cuBLASLt tactic for ``to_out`` with ``m`` rows."""
-    overridden, override_val = _resolve_env_tactic_override("TRTLLM_H3_TO_OUT_TACTIC")
-    if overridden:
-        return select_h3_to_out_tactic(m, mode=override_val, num_sms=num_sms)
-    if _env_enabled("TRTLLM_H3_TO_OUT_M_AWARE_TACTIC", default=False):
-        return select_h3_to_out_tactic(m, mode="m_aware", num_sms=num_sms)
-    if _env_enabled("TRTLLM_H3_TO_OUT_PIN_STOCK", default=False):
-        return select_h3_to_out_tactic(m, mode="stock", num_sms=num_sms)
+    """Return the deployed SM100 cuBLASLt tactic for ``to_out`` with ``m`` rows."""
     return select_h3_to_out_tactic(m, mode="v10_verified", num_sms=num_sms)
 
 
 def h3_ffn_down_default_tactic(m: int, *, num_sms: int | None = None) -> str | None:
-    """Return the default SM100 cuBLASLt tactic for ``ffn_down`` with ``m`` rows."""
-    overridden, override_val = _resolve_env_tactic_override("TRTLLM_H3_FFN_DOWN_TACTIC")
-    if overridden:
-        return select_h3_ffn_down_tactic(m, mode=override_val, num_sms=num_sms)
-    mode = (
-        "v10_verified" if _env_enabled("TRTLLM_H3_LINEAR_M_AWARE_TACTIC", default=True) else "stock"
-    )
-    return select_h3_ffn_down_tactic(m, mode=mode, num_sms=num_sms)
+    """Return the deployed SM100 cuBLASLt tactic for ``ffn_down`` with ``m`` rows."""
+    return select_h3_ffn_down_tactic(m, mode="v10_verified", num_sms=num_sms)
 
 
 def h3_gemm_params_signature(n: int, m: int, k: int) -> str:
     """Return PyTorch ``GemmTunableOp_BFloat16_TN`` params signature for ``[m, k] @ [n, k]^T``."""
-    n_i, m_i, k_i = int(n), int(m), int(k)
-    return f"tn_{n_i}_{m_i}_{k_i}_ld_{k_i}_{k_i}_{n_i}"
+    return gemm_bf16_tn_params_signature(n, m, k)
 
 
 def h3_to_out_params_signature(m: int) -> str:
@@ -353,7 +315,8 @@ def register_h3_gemm_tunable_tactic(
     if not tactic_name or rows < int(min_rows) or rows > int(max_rows):
         return False
     key = (n_i, rows, k_i)
-    prev = _REGISTERED_GEMM_SHAPES.get(key)
+    state = ensure_u4_runtime_state()
+    prev = state.registered_gemm_shapes.get(key)
     if prev is not None:
         if prev == tactic_name:
             return True
@@ -364,48 +327,19 @@ def register_h3_gemm_tunable_tactic(
         return False
     if not torch.cuda.is_available() or get_sm_version() != 100:
         return False
-    tun = getattr(torch.cuda, "tunable", None)
-    if tun is None or not hasattr(tun, "read_file") or not hasattr(tun, "get_validators"):
-        return False
-    try:
-        tun.tuning_enable(False)
-        tun.enable(True)
-        validators = tun.get_validators()
-        val_items = validators.items() if isinstance(validators, dict) else validators
-        lines = [f"Validator,{vk},{vv}" for vk, vv in val_items]
-        lines.append(
-            f"GemmTunableOp_BFloat16_TN,{h3_gemm_params_signature(n_i, rows, k_i)},{tactic_name},0.1"
-        )
-        fd, tmp_path = tempfile.mkstemp(prefix="h3_gemm_tunable_", suffix=".csv")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
-            first_init = not _REGISTERED_GEMM_SHAPES
-            if first_init and hasattr(tun, "set_filename"):
-                tun.set_filename(tmp_path, False)
-            res = tun.read_file(tmp_path)
-            ok = res is not False
-            if first_init and hasattr(tun, "get_results"):
-                tun.get_results()
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        if ok:
-            _REGISTERED_GEMM_SHAPES[key] = tactic_name
-            if n_i == H3_TO_OUT_N and k_i == H3_TO_OUT_K:
-                _REGISTERED_TO_OUT_ROWS.add(rows)
-            logger.info(f"{label}: registered {tactic_name} for M={rows} (N={n_i}, K={k_i}).")
-            return True
-        logger.warning(
-            f"{label}: read_file rejected tactic {tactic_name} for M={rows} "
-            f"(N={n_i}, K={k_i}); using stock BLAS."
-        )
-        return False
-    except (OSError, RuntimeError, ValueError) as exc:
-        logger.warning(f"{label}: unavailable ({type(exc).__name__}: {exc}); using stock BLAS.")
-        return False
+    ok = register_bf16_tn_tunable_tactic(
+        n_i,
+        rows,
+        k_i,
+        tactic_name=tactic_name,
+        first_init=not state.registered_gemm_shapes,
+        label=label,
+    )
+    if ok:
+        state.registered_gemm_shapes[key] = tactic_name
+        if n_i == H3_TO_OUT_N and k_i == H3_TO_OUT_K:
+            state.registered_to_out_rows.add(rows)
+    return ok
 
 
 def register_h3_to_out_tunable_tactic(

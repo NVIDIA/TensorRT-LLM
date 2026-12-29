@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .pipeline import H3Bf16Sm100U8Pipeline, matches_target
-from .policy import TARGET_POLICY, activate_target_policy
+from .policy import TARGET_POLICY
 
 __all__ = [
     "H3Bf16Sm100U8Pipeline",
     "TARGET_POLICY",
-    "activate_target_policy",
     "matches_target",
 ]

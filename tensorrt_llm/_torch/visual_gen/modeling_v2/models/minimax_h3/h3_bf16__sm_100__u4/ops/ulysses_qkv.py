@@ -22,9 +22,6 @@ from ..kernels.ulysses_p2p_out_overlap import (
     h3_ulysses_fmha_p2p_out_overlap as _ulysses_fmha_p2p_out_overlap_kernel,
 )
 from ..kernels.ulysses_p2p_out_overlap import (
-    h3_ulysses_fmha_p2p_out_overlap_frac_slot as _ulysses_fmha_p2p_out_overlap_frac_slot_kernel,
-)
-from ..kernels.ulysses_p2p_out_overlap import (
     h3_ulysses_fmha_p2p_out_overlap_slot as _ulysses_fmha_p2p_out_overlap_slot_kernel,
 )
 from ..kernels.ulysses_p2p_out_overlap import (
@@ -47,6 +44,7 @@ from ..kernels.ulysses_p2p_scatter import (
 from ..kernels.ulysses_p2p_scatter import h3_ulysses_p2p_out as _ulysses_p2p_out_kernel
 from ..kernels.ulysses_p2p_scatter import h3_ulysses_p2p_qkv as _ulysses_p2p_qkv_kernel
 from ..kernels.ulysses_p2p_scatter import h3_ulysses_p2p_qkv_split as _ulysses_p2p_qkv_split_kernel
+from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
 
 
 @dataclass(frozen=True)
@@ -66,11 +64,6 @@ class H3UlyssesTokenShard:
     is_uneven: bool
 
 
-_ACTIVE_TOKEN_SHARDS: dict[str, H3UlyssesTokenShard] = {}
-_TOKEN_SHARD_CACHE: dict[tuple[str, int, int, int, tuple[int, ...]], H3UlyssesTokenShard] = {}
-_INELIGIBLE_TOKEN_BALANCE_GROUPS: dict[str, str] = {}
-
-
 def set_active_ulysses_token_shard(
     group_name: str,
     *,
@@ -88,9 +81,10 @@ def set_active_ulysses_token_shard(
     if any(r <= 0 for r in rows_tuple):
         raise ValueError(f"All rank row counts must be positive, got {rows_tuple}.")
 
+    state = ensure_u4_runtime_state()
     dev_idx = device.index if device.index is not None else -1
     cache_key = (group_name, dev_idx, int(rank), int(world_size), rows_tuple)
-    spec = _TOKEN_SHARD_CACHE.get(cache_key)
+    spec = state.token_shard_cache.get(cache_key)
     if spec is None:
         offs: list[int] = [0]
         acc = 0
@@ -112,24 +106,26 @@ def set_active_ulysses_token_shard(
             rank_offsets_dev=offs_dev,
             is_uneven=any(r != rows_tuple[0] for r in rows_tuple),
         )
-        _TOKEN_SHARD_CACHE[cache_key] = spec
-    _ACTIVE_TOKEN_SHARDS[group_name] = spec
+        state.token_shard_cache[cache_key] = spec
+    state.active_token_shards[group_name] = spec
     set_runtime_token_shard(group_name, spec)
     return spec
 
 
 def restore_active_ulysses_token_shard(spec: H3UlyssesTokenShard) -> None:
     """Re-install an already-cached ``H3UlyssesTokenShard`` as active for its group."""
-    _ACTIVE_TOKEN_SHARDS[spec.group_name] = spec
+    ensure_u4_runtime_state().active_token_shards[spec.group_name] = spec
     set_runtime_token_shard(spec.group_name, spec)
 
 
 def clear_active_ulysses_token_shard(group_name: str | None = None) -> None:
     """Clear active uneven token-shard state (all groups when ``group_name`` is None)."""
-    if group_name is None:
-        _ACTIVE_TOKEN_SHARDS.clear()
-    else:
-        _ACTIVE_TOKEN_SHARDS.pop(group_name, None)
+    state = get_u4_runtime_state()
+    if state is not None:
+        if group_name is None:
+            state.active_token_shards.clear()
+        else:
+            state.active_token_shards.pop(group_name, None)
     clear_runtime_token_shard(group_name)
     clear_runtime_valid_seq_len(group_name)
 
@@ -159,7 +155,8 @@ def get_active_ulysses_token_shard(
     """Return the active uneven shard spec when it matches ``(group, batch=1, local_rows, ws)``."""
     if not group_name or batch != 1 or world_size <= 1:
         return None
-    spec = _ACTIVE_TOKEN_SHARDS.get(group_name)
+    state = get_u4_runtime_state()
+    spec = state.active_token_shards.get(group_name) if state is not None else None
     if (
         spec is None
         or not spec.is_uneven
@@ -173,14 +170,19 @@ def get_active_ulysses_token_shard(
 def mark_ulysses_group_token_balance_ineligible(group_name: str | None, reason: str = "") -> None:
     """Opt a Ulysses group out of uneven token sharding (e.g., async Ulysses or fused-QKV inner)."""
     if group_name:
-        _INELIGIBLE_TOKEN_BALANCE_GROUPS[group_name] = reason or "ineligible"
+        ensure_u4_runtime_state().ineligible_token_balance_groups[group_name] = (
+            reason or "ineligible"
+        )
 
 
 def is_ulysses_group_token_balance_eligible(group_name: str | None) -> bool:
     """Return False if any attention module registered on ``group_name`` opted out."""
     if not group_name:
         return False
-    return group_name not in _INELIGIBLE_TOKEN_BALANCE_GROUPS
+    state = get_u4_runtime_state()
+    if state is None:
+        return True
+    return group_name not in state.ineligible_token_balance_groups
 
 
 def register_ulysses_p2p_group(group_name: str, group: dist.ProcessGroup) -> None:
@@ -192,11 +194,13 @@ def cleanup_ulysses_p2p_workspaces(group_name: str | None = None) -> None:
     """Release cached symmetric-memory P2P workspaces (all groups when ``group_name`` is None)."""
     cleanup_ulysses_workspaces(group_name)
     clear_active_ulysses_token_shard(group_name)
-    if group_name is None:
-        _TOKEN_SHARD_CACHE.clear()
-    else:
-        for key in [k for k in _TOKEN_SHARD_CACHE if k[0] == group_name]:
-            _TOKEN_SHARD_CACHE.pop(key, None)
+    state = get_u4_runtime_state()
+    if state is not None:
+        if group_name is None:
+            state.token_shard_cache.clear()
+        else:
+            for key in [k for k in state.token_shard_cache if k[0] == group_name]:
+                state.token_shard_cache.pop(key, None)
 
 
 def exchange_shards(
@@ -948,28 +952,6 @@ class H3UlyssesP2POutOverlap(OpWrapper):
             full_heads,
             valid_seq_len,
             layer_idx,
-        )
-
-    def forward_fmha_cute_frac_from_slot(
-        self,
-        qkv_token: torch.Tensor,
-        hidden_states: torch.Tensor,
-        group_name: str,
-        world_size: int,
-        scale: float,
-        layer_idx: int = -1,
-        full_heads: int = 0,
-        valid_seq_len: int = -1,
-    ) -> torch.Tensor:
-        return _ulysses_fmha_p2p_out_overlap_frac_slot_kernel(
-            qkv_token,
-            hidden_states,
-            group_name,
-            world_size,
-            scale,
-            layer_idx,
-            full_heads,
-            valid_seq_len,
         )
 
     def begin_scatter(

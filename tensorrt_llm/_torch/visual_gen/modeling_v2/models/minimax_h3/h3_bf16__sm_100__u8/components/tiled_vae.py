@@ -23,7 +23,6 @@ vectorized Triton spatial+temporal stitching.
 """
 
 import math
-import os
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -49,196 +48,29 @@ TILE_DECODE_MEMORY_FRACTION = 0.75
 _VAE_STITCH_LUT_CACHE_MAX = 16
 _VAE_CG_CACHE_MAX = 16
 
-_NVML_INITIALIZED: bool | None = None
-_NVML_HANDLES: dict[int, object] = {}
-
 
 def _env_vae_tile_rebalance_enabled() -> bool:
-    """Whether runtime silicon-aware distributed Video VAE tile rebalancing is enabled."""
-    raw = os.environ.get("TLLM_H3_VAE_TILE_REBALANCE")
-    if raw is None or not raw.strip():
-        return bool(get_target_policy().default_vae_tile_rebalance)
-    return raw.strip().lower() not in {"0", "false", "no", "off"}
+    return bool(get_target_policy().default_vae_tile_rebalance)
 
 
 def _env_vae_rank0_output_only() -> bool:
-    """Whether distributed Video VAE gathers and stitches on group rank 0 only.
-
-    Serving (``executor.py``) and Layer 2 evaluation discard outputs on non-zero ranks.
-    Set ``TLLM_H3_VAE_RANK0_OUTPUT_ONLY=0`` (or use ``rank0_output_only_context(False)``)
-    when a caller explicitly requires all-rank replicated video and audio tensors.
-    """
-    raw = os.environ.get("TLLM_H3_VAE_RANK0_OUTPUT_ONLY")
-    if raw is None or not raw.strip():
-        return get_target_policy().default_vae_rank0_output_only
-    return raw.strip().lower() not in {"0", "false", "no", "off"}
-
-
-def _env_vae_tile_counts(total_tiles: int, world_size: int) -> tuple[int, ...] | None:
-    """Optional explicit comma-separated per-rank tile counts via ``TLLM_H3_VAE_TILE_COUNTS``."""
-    raw = os.environ.get("TLLM_H3_VAE_TILE_COUNTS", "").strip()
-    if not raw:
-        return None
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
-    if len(parts) != world_size:
-        logger.warning(
-            f"Ignoring TLLM_H3_VAE_TILE_COUNTS={raw!r}: expected {world_size} entries, got {len(parts)}."
-        )
-        return None
-    try:
-        counts = tuple(int(p) for p in parts)
-    except ValueError:
-        logger.warning(f"Ignoring malformed TLLM_H3_VAE_TILE_COUNTS={raw!r}.")
-        return None
-    if any(c < 1 for c in counts) or sum(counts) != total_tiles:
-        logger.warning(
-            f"Ignoring invalid TLLM_H3_VAE_TILE_COUNTS={raw!r}: counts must be >= 1 and sum to {total_tiles}."
-        )
-        return None
-    return counts
+    return bool(get_target_policy().default_vae_rank0_output_only)
 
 
 def _env_vae_max_extra_slots() -> int | None:
-    """Maximum extra per-rank AllGather slots allowed above ``ceil(total_tiles / world_size)``.
-
-    Priority:
-      1. ``H3_R4_VAE_MAX_EXTRA``: non-negative integer (e.g. ``4`` -> up to 29 slots on 196 tiles /
-         8 ranks), or ``unconstrained`` / ``none`` / ``inf`` / ``all`` / negative integer (returns
-         ``None``, unlocking the full memory-bounded discrete minimax polytope).
-      2. ``TLLM_H3_VAE_TILE_MAX_EXTRA_SLOTS``: legacy fallback (default ``1``, preserving exact
-         ``baseline`` behavior when ``H3_R4_VAE_MAX_EXTRA`` is unset).
-    """
-    raw_r4 = os.environ.get("H3_R4_VAE_MAX_EXTRA", "").strip()
-    raw = (
-        raw_r4
-        if raw_r4
-        else os.environ.get("TLLM_H3_VAE_TILE_MAX_EXTRA_SLOTS", "unconstrained").strip()
-    )
-    low = raw.lower()
-    if low in {"unconstrained", "none", "inf", "all", "unlimited"}:
-        return None
-    try:
-        val = int(raw)
-        return None if val < 0 else val
-    except ValueError:
-        return 1
+    return None
 
 
 def _env_vae_fixed_overhead_ms() -> float:
-    """Constant per-wave fixed overhead (ms) subtracted before dividing wave time by tile count."""
-    raw = os.environ.get("TLLM_H3_VAE_FIXED_OVERHEAD_MS", "0.5").strip()
-    try:
-        val = float(raw)
-        if math.isfinite(val) and val >= 0.0:
-            return val
-    except ValueError:
-        pass
     return 0.5
 
 
 def _env_vae_min_gain_ms() -> float:
-    """Minimum predicted critical-path gain (ms) required to switch off baseline tile counts."""
-    raw = os.environ.get("TLLM_H3_VAE_TILE_MIN_GAIN_MS", "0.75").strip()
-    try:
-        val = float(raw)
-        if math.isfinite(val) and val >= 0.0:
-            return val
-    except ValueError:
-        pass
     return 0.75
 
 
-def _env_vae_tile_rate_source() -> str:
-    """Rate estimation source: ``measured`` (default), ``hybrid``, or ``clock``.
-
-    Defaulting to ``measured`` eliminates NVML post-denoise boost-clock poisoning (transient
-    48% clock spreads across GPUs between denoise and VAE decode) and uses exact in-context
-    post-DiT steady-state decoder wave timings.
-    """
-    raw = os.environ.get("TLLM_H3_VAE_TILE_RATE_SOURCE", "measured").strip().lower()
-    if raw in {"measured", "hybrid", "clock"}:
-        return raw
-    return "measured"
-
-
-def _env_vae_tile_clock_weight() -> float:
-    """Weight in ``[0, 1]`` placed on NVML hot SM-clock rates when ``rate_source == 'hybrid'``."""
-    raw = os.environ.get("TLLM_H3_VAE_TILE_CLOCK_WEIGHT", "0.5").strip()
-    try:
-        val = float(raw)
-        if math.isfinite(val):
-            return min(1.0, max(0.0, val))
-    except ValueError:
-        pass
-    return 0.5
-
-
-def _env_vae_tile_calib_reps() -> int:
-    """Total calibration wave count on ``w=0`` (1=in-context live wave [default], >=2 adds replay)."""
-    raw = os.environ.get("TLLM_H3_VAE_TILE_CALIB_REPS", "1").strip()
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 1
-
-
 def _env_vae_audio_margin_ms(audio_ms: float) -> float:
-    """Safety margin (ms) added to measured Audio VAE time so Audio never stalls Broadcast."""
-    raw = os.environ.get("TLLM_H3_VAE_AUDIO_MARGIN_MS", "").strip()
-    if raw:
-        try:
-            val = float(raw)
-            if math.isfinite(val) and val >= 0.0:
-                return val
-        except ValueError:
-            pass
     return max(2.0, 0.10 * max(0.0, audio_ms))
-
-
-def _sample_local_sm_clock_mhz(device: torch.device) -> float:
-    """Sample current NVML SM clock (MHz) for ``device``, respecting ``CUDA_VISIBLE_DEVICES``."""
-    global _NVML_INITIALIZED
-    if device.type != "cuda" or not torch.cuda.is_available():
-        return 0.0
-    if _NVML_INITIALIZED is False:
-        return 0.0
-    try:
-        import pynvml
-
-        if _NVML_INITIALIZED is None:
-            pynvml.nvmlInit()
-            _NVML_INITIALIZED = True
-
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-        handle = _NVML_HANDLES.get(dev_idx)
-        if handle is None:
-            props = torch.cuda.get_device_properties(dev_idx)
-            uuid_val = getattr(props, "uuid", None)
-            if uuid_val is not None:
-                try:
-                    handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{uuid_val}")
-                except Exception:  # noqa: BLE001
-                    handle = None
-            if handle is None:
-                cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-                if cvd:
-                    entries = [e.strip() for e in cvd.split(",") if e.strip()]
-                    if 0 <= dev_idx < len(entries):
-                        entry = entries[dev_idx]
-                        if entry.startswith("GPU-") or entry.startswith("MIG-"):
-                            handle = pynvml.nvmlDeviceGetHandleByUUID(entry)
-                        else:
-                            handle = pynvml.nvmlDeviceGetHandleByIndex(int(entry))
-            if handle is None:
-                handle = pynvml.nvmlDeviceGetHandleByIndex(dev_idx)
-            _NVML_HANDLES[dev_idx] = handle
-
-        mhz = float(pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM))
-        return mhz if math.isfinite(mhz) and mhz >= 100.0 else 0.0
-    except Exception:  # noqa: BLE001
-        if _NVML_INITIALIZED is None:
-            _NVML_INITIALIZED = False
-        return 0.0
 
 
 def _compute_effective_ms_per_tile(
@@ -248,45 +80,8 @@ def _compute_effective_ms_per_tile(
     rate_source: str | None = None,
     clock_weight: float | None = None,
 ) -> tuple[list[float], str]:
-    """Combine measured per-rank wave rates with hot NVML SM-clock rates.
-
-    Clock-implied rates use harmonic-mean normalization so the group mean ``ms/tile`` is
-    preserved exactly while anchoring single-wave calibration against steady-state ``SwPowerCap``
-    inter-rank clock skew:
-        ``t_clk[r] = mean(t_meas) * (harm_mean(clks) / clks[r])``
-        ``t_eff[r] = (1 - w) * t_meas[r] + w * t_clk[r]`` (for ``rate_source == "hybrid"``).
-    Degrades cleanly to ``measured`` whenever valid NVML clocks are unavailable.
-    """
-    t_meas = [float(t) for t in measured_ms_per_tile]
-    world_size = len(t_meas)
-    if world_size == 0 or any(not math.isfinite(t) or t <= 0.0 for t in t_meas):
-        return t_meas, "measured"
-
-    source = _env_vae_tile_rate_source() if rate_source is None else rate_source.strip().lower()
-    if source not in {"measured", "hybrid", "clock"}:
-        source = "measured"
-
-    clocks_ok = (
-        hot_sm_clocks_mhz is not None
-        and len(hot_sm_clocks_mhz) == world_size
-        and all(math.isfinite(float(c)) and float(c) >= 100.0 for c in hot_sm_clocks_mhz)
-    )
-    if source == "measured" or not clocks_ok:
-        return t_meas, "measured"
-
-    assert hot_sm_clocks_mhz is not None
-    clks = [float(c) for c in hot_sm_clocks_mhz]
-    mean_meas = sum(t_meas) / float(world_size)
-    harm_clk = float(world_size) / sum(1.0 / c for c in clks)
-    t_clk = [mean_meas * (harm_clk / c) for c in clks]
-
-    if source == "clock":
-        return t_clk, "clock"
-
-    alpha = _env_vae_tile_clock_weight() if clock_weight is None else float(clock_weight)
-    alpha = min(1.0, max(0.0, alpha)) if math.isfinite(alpha) else 0.5
-    t_eff = [(1.0 - alpha) * tm + alpha * tc for tm, tc in zip(t_meas, t_clk)]
-    return t_eff, f"hybrid(w={alpha:.2f})"
+    del hot_sm_clocks_mhz, rate_source, clock_weight
+    return [float(t) for t in measured_ms_per_tile], "measured"
 
 
 def available_device_bytes(device: torch.device) -> int:
@@ -1259,30 +1054,14 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         ag_ms = float(calib["ev_ag_start"].elapsed_time(calib["ev_ag_end"]))
         stitch_ms = float(calib["ev_ag_end"].elapsed_time(calib["ev_stitch_end"]))
 
-        rate_source_req = _env_vae_tile_rate_source()
-        use_nvml_clocks = rate_source_req != "measured"
-        clk_samples: list[float] = []
-        if use_nvml_clocks:
-            if (
-                hot_sm_clock_mhz is not None
-                and math.isfinite(hot_sm_clock_mhz)
-                and hot_sm_clock_mhz >= 100.0
-            ):
-                clk_samples.append(float(hot_sm_clock_mhz))
-            pre_clk = float(calib.get("pre_wave_clk_mhz", 0.0))
-            if math.isfinite(pre_clk) and pre_clk >= 100.0:
-                clk_samples.append(pre_clk)
-
-        # Default (calib_reps=1) uses the in-context post-DiT steady-state live w=0 decoder wave
-        # directly (zero extra warmup latency, zero post-idle thermal boost distortion).
+        del hot_sm_clock_mhz
+        rate_source_req = "measured"
+        use_nvml_clocks = False
         vid_ms = live_vid_ms
         sync_samples_ms: list[float] = []
-
         fixed_overhead_ms = _env_vae_fixed_overhead_ms()
         local_ms_per_tile = max(vid_ms - fixed_overhead_ms, 1e-3) / max(1, n_local)
-        local_hot_clk_mhz = (
-            float(sum(clk_samples) / len(clk_samples)) if (use_nvml_clocks and clk_samples) else 0.0
-        )
+        local_hot_clk_mhz = 0.0
 
         # Memory-safe per-rank tile upper bound when calibrate_tile_decode_memory has run
         # (packed into the existing single all_gather_into_tensor; 0 extra collectives).
@@ -1525,10 +1304,9 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         plan_key = (total_tiles, world_size, effective_audio_owner)
 
         rank_tile_counts_key: tuple[int, ...] | None = None
-        env_counts = _env_vae_tile_counts(total_tiles, world_size) if len(wave_plan) == 1 else None
         if len(wave_plan) == 1:
-            custom_counts = env_counts
-            if custom_counts is None and _env_vae_tile_rebalance_enabled():
+            custom_counts = None
+            if _env_vae_tile_rebalance_enabled():
                 plans = getattr(self, "_silicon_tile_plans", None)
                 if plans is not None:
                     custom_counts = plans.get(plan_key)
@@ -1544,7 +1322,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             len(wave_plan) == 1
             and world_size >= 2
             and _env_vae_tile_rebalance_enabled()
-            and env_counts is None
             and not self._in_startup_warmup
             and (self._silicon_tile_plans is None or plan_key not in self._silicon_tile_plans)
         )
@@ -1619,11 +1396,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         cur_stream = (
             torch.cuda.current_stream(z_work.device) if z_work.device.type == "cuda" else None
         )
-        pre_wave_clk_mhz = (
-            _sample_local_sm_clock_mhz(z_work.device)
-            if (do_calib and _env_vae_tile_rate_source() != "measured")
-            else 0.0
-        )
+        pre_wave_clk_mhz = 0.0
         ev_vid_start = torch.cuda.Event(enable_timing=True) if do_calib else None
         ev_vid_end = torch.cuda.Event(enable_timing=True) if do_calib else None
         ev_ag_start = torch.cuda.Event(enable_timing=True) if do_calib else None

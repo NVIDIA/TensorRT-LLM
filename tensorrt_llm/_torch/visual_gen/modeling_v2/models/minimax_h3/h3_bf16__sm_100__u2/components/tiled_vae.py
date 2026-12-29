@@ -48,7 +48,6 @@ Zero-SM Copy-Engine peer transfer and post-stage tiling:
 from __future__ import annotations
 
 import math
-import os
 import statistics
 from collections.abc import Callable
 
@@ -122,7 +121,7 @@ def resolve_vae_recv_mode(override: str | None = None) -> str:
       - ``"delayed_nccl"``: Post NCCL ``irecv`` on ``compute_stream`` after local decode finishes.
       - ``"incumbent_early_nccl"``: Legacy early NCCL ``irecv`` on ``stitch_stream``.
     """
-    raw = override if override is not None else os.environ.get("TRTLLM_H3_VAE_RECV_MODE", "ce_p2p")
+    raw = override if override is not None else "ce_p2p"
     key = raw.strip().lower()
     if not key:
         return "ce_p2p"
@@ -172,31 +171,12 @@ _VAE_POST_PROFILES: dict[str, tuple[str, str]] = {
 
 
 def resolve_vae_post_profile_defaults() -> tuple[str | None, str | None]:
-    """Return ``(tile_split_default, audio_rank_default)`` for ``TRTLLM_H3_VAE_POST_PROFILE``.
-
-    Defaults to ``DEFAULT_VAE_POST_PROFILE`` (``"b5_adapt"`` -> ``("adaptive", "auto_fast")``)
-    when ``TRTLLM_H3_VAE_POST_PROFILE`` is unset or empty. Set ``TRTLLM_H3_VAE_POST_PROFILE=off``
-    (or ``b0``) as a zero-edit kill-switch back to static defaults.
-    """
-    raw = os.environ.get("TRTLLM_H3_VAE_POST_PROFILE", "").strip().lower()
-    if not raw:
-        raw = DEFAULT_VAE_POST_PROFILE
-    if raw in ("off", "none", "w7", "legacy", "0", "false"):
-        return None, None
-    entry = _VAE_POST_PROFILES.get(raw)
-    if entry is None:
-        raise ValueError(
-            f"Unsupported TRTLLM_H3_VAE_POST_PROFILE={raw!r}; expected one of "
-            f"{sorted(_VAE_POST_PROFILES.keys())} or 'off'."
-        )
-    return entry
+    """Return deployed ``(tile_split_default, audio_rank_default)`` (``("adaptive", "0")``)."""
+    return _VAE_POST_PROFILES[DEFAULT_VAE_POST_PROFILE]
 
 
 def resolve_effective_tile_split_env() -> str:
-    """Resolve effective ``TRTLLM_H3_VAE_TILE_SPLIT`` honoring explicit env over profile."""
-    explicit = os.environ.get("TRTLLM_H3_VAE_TILE_SPLIT", "").strip()
-    if explicit:
-        return explicit
+    """Return deployed tile split policy (``"adaptive"``)."""
     prof_split, _ = resolve_vae_post_profile_defaults()
     return prof_split or ""
 
@@ -324,23 +304,8 @@ def compute_adaptive_2rank_clip_splits(
 
 
 def _parse_clip_tile_shifts(num_chunks: int) -> list[int]:
-    """Parse ``TRTLLM_H3_VAE_CLIP_SHIFT`` into per-clip Rank0->Rank1 tile shifts.
-
-    Positive ``s`` shifts ``s`` tiles from Rank 0 to Rank 1 (e.g. ``1`` -> ``13/15`` for 28 tiles);
-    negative ``s`` shifts from Rank 1 to Rank 0. Defaults to ``"0"`` (symmetric ``14/14``).
-    """
-    raw = os.environ.get("TRTLLM_H3_VAE_CLIP_SHIFT", "0").strip().lower()
-    if raw in ("", "0", "off", "false", "none", "sym", "symmetric"):
-        return [0] * num_chunks
-    shifts: list[int] = []
-    for tok in raw.split(","):
-        tok = tok.strip()
-        if not tok:
-            continue
-        shifts.append(int(tok))
-    if len(shifts) < num_chunks:
-        shifts.extend([0] * (num_chunks - len(shifts)))
-    return shifts[:num_chunks]
+    """Return zero per-clip tile shifts (adaptive tile solver handles balancing)."""
+    return [0] * num_chunks
 
 
 def _parse_tile_split_spec(
@@ -418,13 +383,11 @@ def _parse_tile_split_spec(
 
 
 def _async_stitch_enabled() -> bool:
-    raw = os.environ.get("TRTLLM_H3_VAE_ASYNC_STITCH", "1").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    return True
 
 
 def _fused_stitch_enabled() -> bool:
-    raw = os.environ.get("TRTLLM_H3_VAE_FUSED_STITCH", "1").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -602,6 +565,13 @@ class _VaeCeP2pPool:
 
         # Dedicated high-priority stream on Rank 1 for asynchronous hardware CE DMA pushes.
         self.ce_stream = torch.cuda.Stream(device=self.device, priority=-1)
+
+    def cleanup(self) -> None:
+        self._buf = None
+        self._handle = None
+        self._peer_buf = None
+        self._slot_bytes = 0
+        self._probed = False
 
     @property
     def slot_bytes(self) -> int:
@@ -866,17 +836,19 @@ class _VaeCeP2pPool:
         self._handle.wait_signal(self.peer, int(channel), self.timeout_ms)
 
 
-_VAE_CE_POOLS: dict[tuple[str, int], _VaeCeP2pPool] = {}
-
-
 def _get_vae_ce_pool(group: dist.ProcessGroup, device: torch.device) -> _VaeCeP2pPool:
+    from ..runtime_state import get_u2_runtime_state
+
     idx = device.index if device.index is not None else torch.cuda.current_device()
+    state = get_u2_runtime_state()
+    if state is None:
+        return _VaeCeP2pPool(group, torch.device("cuda", idx))
     group_key = getattr(group, "group_name", str(id(group)))
     key = (group_key, idx)
-    pool = _VAE_CE_POOLS.get(key)
+    pool = state.vae_ce_pools.get(key)
     if pool is None or pool.group is not group:
         pool = _VaeCeP2pPool(group, torch.device("cuda", idx))
-        _VAE_CE_POOLS[key] = pool
+        state.vae_ce_pools[key] = pool
     return pool
 
 
@@ -1415,10 +1387,8 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         ctx_rank = getattr(self, "_w8_active_audio_rank", None)
         if ctx_rank is not None:
             return int(ctx_rank)
-        raw = os.environ.get("TRTLLM_H3_AUDIO_VAE_RANK", "").strip().lower()
-        if not raw:
-            _, prof_audio = resolve_vae_post_profile_defaults()
-            raw = (prof_audio or "1").strip().lower()
+        _, prof_audio = resolve_vae_post_profile_defaults()
+        raw = (prof_audio or "0").strip().lower()
         if raw in ("none", "off", "skip", "-1"):
             return None
         if raw in ("0", "rank0"):
@@ -1427,9 +1397,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             return 1
         # auto_fast fallback when called directly without Pipeline context
         # Tie-break symmetric nodes (|s - 1| <= 0.5%) to Rank 0 to eliminate Audio P2P.
-        ratio_env = os.environ.get("TRTLLM_H3_VAE_ADAPTIVE_SPEED_RATIO", "").strip()
-        if ratio_env:
-            return 0 if float(ratio_env) >= 0.995 else 1
         ema_ratio = getattr(self, "_w8_vae_speed_ratio_ema", None)
         if ema_ratio is not None:
             return 0 if float(ema_ratio) >= 0.995 else 1
@@ -1470,16 +1437,9 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         effective_split_raw = resolve_effective_tile_split_env()
         if is_adaptive_tile_split_spec(effective_split_raw):
             audio_rank = self._resolve_effective_audio_rank()
-            env_ratio_raw = os.environ.get("TRTLLM_H3_VAE_ADAPTIVE_SPEED_RATIO", "").strip()
-            use_self_vae = os.environ.get(
-                "TRTLLM_H3_VAE_ADAPTIVE_SELF_TELEMETRY", "1"
-            ).strip().lower() not in ("0", "false", "off", "no")
-            vae_ema = getattr(self, "_w8_vae_speed_ratio_ema", None) if use_self_vae else None
+            vae_ema = getattr(self, "_w8_vae_speed_ratio_ema", None)
             denoise_ratio = getattr(self, "_w8_denoise_speed_ratio", None)
-            if env_ratio_raw:
-                speed_ratio = float(env_ratio_raw)
-                ratio_source = "env_override"
-            elif vae_ema is not None:
+            if vae_ema is not None:
                 speed_ratio = float(vae_ema)
                 ratio_source = "vae_self_ema"
             elif denoise_ratio is not None:
@@ -1489,15 +1449,9 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 speed_ratio = 1.0
                 ratio_source = "default_sym"
 
-            env_alpha_raw = os.environ.get("TRTLLM_H3_VAE_AUDIO_TILE_EQUIV", "").strip()
-            if env_alpha_raw:
-                audio_equiv = float(env_alpha_raw)
-            else:
-                a_ema = getattr(self, "_w8_audio_tile_equiv_ema", None) if use_self_vae else None
-                audio_equiv = float(a_ema) if a_ema is not None else DEFAULT_AUDIO_TILE_EQUIV
-
-            # Do not apply hysteresis when an explicit env speed-ratio override is active (probe/tests).
-            prev_k = None if env_ratio_raw else getattr(self, "_w8_prev_shift_k", None)
+            a_ema = getattr(self, "_w8_audio_tile_equiv_ema", None)
+            audio_equiv = float(a_ema) if a_ema is not None else DEFAULT_AUDIO_TILE_EQUIV
+            prev_k = getattr(self, "_w8_prev_shift_k", None)
             splits, chosen_k, k_star = compute_adaptive_2rank_clip_splits(
                 num_tiles,
                 num_chunks,
@@ -1507,8 +1461,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 audio_tile_equiv=audio_equiv,
                 prev_shift_k=prev_k,
             )
-            if not env_ratio_raw:
-                self._w8_prev_shift_k = chosen_k
+            self._w8_prev_shift_k = chosen_k
             self.last_adaptive_meta = {
                 "mode": "adaptive",
                 "speed_ratio_r0_over_r1": round(speed_ratio, 5),
@@ -1532,7 +1485,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         # Default when Rank 1 runs Audio VAE concurrently on Clip 0: shift 1 tile
         # from Rank 1 to Rank 0 on Clip 0 only (`15,13;14,14` -> 99/97 tiles across
         # 7 clips), equalizing Clip 0 without unbalancing Clips 1..end.
-        if "TRTLLM_H3_VAE_CLIP_SHIFT" not in os.environ:
+        if True:
             audio_rank = self._resolve_effective_audio_rank()
             if audio_rank == 1 and num_chunks >= 2 and num_tiles >= 4:
                 default_splits = _parse_tile_split_spec(
@@ -1668,12 +1621,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         use_fused = is_cuda and _fused_stitch_enabled()
         compute_stream = torch.cuda.current_stream(z.device) if is_cuda else None
         probe_record_events = bool(is_cuda and getattr(self, "_w6_record_clip_events", False))
-        adaptive_self_telem = bool(
-            is_cuda
-            and is_adaptive_tile_split_spec()
-            and os.environ.get("TRTLLM_H3_VAE_ADAPTIVE_SELF_TELEMETRY", "1").strip().lower()
-            not in ("0", "false", "off", "no")
-        )
+        adaptive_self_telem = bool(is_cuda and is_adaptive_tile_split_spec())
         record_events = probe_record_events or adaptive_self_telem
         clip_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
         r0_wait_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
@@ -2230,8 +2178,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             and self.rank0_only_output
             and z.device.type == "cuda"
             and is_adaptive_tile_split_spec()
-            and os.environ.get("TRTLLM_H3_VAE_ADAPTIVE_SELF_TELEMETRY", "1").strip().lower()
-            not in ("0", "false", "off", "no")
         ):
             count = self._group_tiles_and_exchange_telemetry_2rank(
                 sample_tile, max_requested, group, rank=rank, reserve_bytes=output_reserve

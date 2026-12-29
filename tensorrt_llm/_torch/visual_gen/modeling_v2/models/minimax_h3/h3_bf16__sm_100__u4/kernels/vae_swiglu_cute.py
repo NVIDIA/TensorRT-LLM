@@ -23,7 +23,6 @@ CUDA-graph captured in ``TiledAutoencoderKLMiniMaxH3._run_decoder_wave``):
 
 from __future__ import annotations
 
-import os
 from typing import Optional
 
 import torch
@@ -80,19 +79,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
         _CUTE_DSL_AVAILABLE = False
 
 _COMPILED_KERNELS: dict[tuple[int, bool, str], object] = {}
-_DUMMY_BIAS_BY_DEV: dict[int, torch.Tensor] = {}
 
 
 def _resolve_act_mode() -> str:
-    """Resolve active SwiGLU epilogue mode (default ``tanh``; override via ``TRTLLM_H3_VAE_SWIGLU_ACT=ex2``)."""
-    raw = os.environ.get("TRTLLM_H3_VAE_SWIGLU_ACT", "").strip().lower()
-    if raw in ("ex2", "ex2_rcp"):
-        return "ex2_rcp"
-    if raw in ("", "tanh"):
-        return _DEFAULT_ACT_MODE
-    raise ValueError(
-        f"Unsupported TRTLLM_H3_VAE_SWIGLU_ACT={raw!r}; expected 'tanh' or 'ex2'/'ex2_rcp'."
-    )
+    """Return deployed SwiGLU epilogue mode (``tanh``)."""
+    return _DEFAULT_ACT_MODE
 
 
 def vae_swiglu_cute_available() -> bool:
@@ -1397,10 +1388,14 @@ def _get_compiled(device: torch.device, *, has_bias: bool = True):
 
 def _get_dummy_bias(device: torch.device) -> torch.Tensor:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    buf = _DUMMY_BIAS_BY_DEV.get(dev_idx)
+    from ..runtime_state import get_u4_runtime_state
+
+    _rt_sw = get_u4_runtime_state()
+    buf = _rt_sw.dummy_bias_by_dev.get(dev_idx) if _rt_sw is not None else None
     if buf is None:
         buf = torch.zeros((VAE_SWIGLU_N_DIM,), dtype=torch.float16, device=device)
-        _DUMMY_BIAS_BY_DEV[dev_idx] = buf
+        if _rt_sw is not None:
+            _rt_sw.dummy_bias_by_dev[dev_idx] = buf
     return buf
 
 

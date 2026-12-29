@@ -17,7 +17,6 @@
 
 """MiniMax-H3 packed audio-video diffusion transformer."""
 
-import os
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -52,6 +51,7 @@ from ..ops.adaln import norm_mod as h3_norm_mod
 from ..ops.linear import register_h3_to_out_tunable_tactic
 from ..ops.target_policy import get_target_policy
 from ..ops.ulysses_qkv import set_active_ulysses_shard_rows
+from ..runtime_state import ensure_u8_runtime_state
 from .attention import MiniMaxH3Attention, _dense_attention_model_config
 from .dense_attention import key_padding, no_cudnn_sdpa_enabled, pre_refiner_opt_enabled
 from .linear import Linear
@@ -70,80 +70,11 @@ _DEFAULT_ADALN_CACHE_MAX_ENTRIES = 4
 
 
 def _pre_adaln_cache_enabled() -> bool:
-    """Exact schedule-keyed reuse cache for ``prepare_adaln_plan()``.
-
-    Bit-identical (0 ULP) to recomputing ``prepare_adaln_plan()`` because AdaLN
-    modulation tables depend solely on the deterministic timestep schedule and
-    frozen model weights (never on prompt embeddings or packed row indices).
-    Enabled by default when ``pre_refiner_opt_enabled()`` is True; opt out via
-    ``H3_ENABLE_PRE_ADALN_CACHE=0`` or ``H3_DISABLE_PRE_ADALN_CACHE=1``.
-    """
-    if not pre_refiner_opt_enabled():
-        return False
-    disable = os.environ.get("H3_DISABLE_PRE_ADALN_CACHE")
-    if disable is not None and disable.strip().lower() in ("1", "true", "yes", "on"):
-        return False
-    raw = os.environ.get("H3_ENABLE_PRE_ADALN_CACHE")
-    if raw is None or not raw.strip():
-        return True
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return pre_refiner_opt_enabled()
 
 
 def _pre_adaln_cache_max_entries() -> int:
-    raw = os.environ.get("H3_PRE_ADALN_CACHE_MAX_ENTRIES")
-    if raw is None or not raw.strip():
-        return _DEFAULT_ADALN_CACHE_MAX_ENTRIES
-    try:
-        return max(0, int(raw.strip()))
-    except ValueError:
-        return _DEFAULT_ADALN_CACHE_MAX_ENTRIES
-
-
-def _refiner_local_opt_enabled() -> bool:
-    """Opt-in local replicated TokenRefiner (disabled by default: changing Ulysses-8
-    M=S/8 GEMMs to replicated M=S GEMMs alters BF16 accumulation order on butterfly-sensitive
-    prompts; keeping Ulysses-8 with key_padding_mask=None -> FlashInfer CuTe-DSL SDPA
-    already eliminates the 45-290 ms SM100 cuDNN SDPA JIT while preserving bit-exact V11 parity)."""
-    if not pre_refiner_opt_enabled():
-        return False
-    raw = os.environ.get("H3_ENABLE_REFINER_LOCAL")
-    if raw is None or not raw.strip():
-        return False
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _refiner_local_max_seq() -> int:
-    raw = os.environ.get("H3_REFINER_LOCAL_MAX_SEQ")
-    if raw is None or not raw.strip():
-        return _DEFAULT_REFINER_LOCAL_MAX_SEQ
-    try:
-        return max(0, int(raw.strip()))
-    except ValueError:
-        return _DEFAULT_REFINER_LOCAL_MAX_SEQ
-
-
-def _pre_adaln_batch_enabled() -> bool:
-    """Opt-in cross-step batching of ``time_embedder`` (disabled by default: at 50 steps
-    batching M=3 -> M=140 alters cuBLAS BF16 accumulation order and drives butterfly LPIPS
-    regressions on V03/V11; keeping per-step execution is 100% bit-exact with baseline)."""
-    if not pre_refiner_opt_enabled():
-        return False
-    raw = os.environ.get("H3_ENABLE_PRE_ADALN_BATCH")
-    if raw is None or not raw.strip():
-        return False
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _pre_norm_out_batch_enabled() -> bool:
-    """Opt-in cross-step batching of ``norm_out.linear`` (disabled by default: batching
-    N=14336, K=3584 from M=3 to M=140 shifts norm_out_mod by 1 BF16 ULP, which doubles
-    trajectory divergence on butterfly-sensitive prompts; time_embedder batching is bit-exact)."""
-    if not _pre_adaln_batch_enabled():
-        return False
-    raw = os.environ.get("H3_ENABLE_PRE_NORM_OUT_BATCH")
-    if raw is None or not raw.strip():
-        return False
-    return raw.strip().lower() in ("1", "true", "yes", "on")
+    return _DEFAULT_ADALN_CACHE_MAX_ENTRIES
 
 
 def takes_key_padding_mask(attention_config: AttentionConfig) -> bool:
@@ -629,15 +560,6 @@ class MiniMaxH3TokenRefiner(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         seq_len = hidden_states.shape[1]
-        if (
-            self._can_run_local_replicated
-            and _refiner_local_opt_enabled()
-            and seq_len <= _refiner_local_max_seq()
-        ):
-            for block in self.refiner_blocks:
-                hidden_states = block(hidden_states, bypass_ulysses=True)
-            return _norm_2d(self.final_norm, hidden_states)
-
         hidden_states, key_padding_mask, valid_seq_len = shard_refiner_inputs(
             hidden_states, self.sharder, self._attn_backend, self._supports_key_padding_mask
         )
@@ -910,33 +832,24 @@ def _mark_dynamic_dim(tensor: Optional[torch.Tensor], dim: int) -> None:
         maybe_mark(tensor, norm_dim)
 
 
-_VALID_SEQ_ANCHORS: dict[tuple[torch.device, int, bool], torch.Tensor] = {}
 _VALID_SEQ_ANCHOR_MAX_ENTRIES = 16
-# Offset valid_seq_anchor's length strictly above s_pad (0 <= s_pad - valid_seq_len < 128
-# for all supported seq_pad_align <= 128) so shard_total_anchor.shape[0] and
-# valid_seq_anchor.shape[0] never collide when pad == 0 (e.g. S % 16 == 0).
 _VALID_SEQ_ANCHOR_OFFSET = 128
 
 
 def _get_valid_seq_anchor(device: torch.device, valid_seq_len: int) -> torch.Tensor:
-    """Return a tiny cached contiguous 1D anchor tensor of shape ``(valid_seq_len + 128,)``.
-
-    Passing ``valid_seq_len`` via ``valid_seq_anchor.shape[0] - _VALID_SEQ_ANCHOR_OFFSET``
-    makes it a Dynamo ``SymInt`` on Call #1 (even with ``torch.compile(..., dynamic=None)``
-    and a single disjoint warmup request) while preventing input-dimension aliasing with
-    ``shard_total_anchor`` when ``pad == 0``.
-    """
+    """Return a tiny cached contiguous 1D anchor tensor of shape ``(valid_seq_len + 128,)``."""
+    state = ensure_u8_runtime_state()
     key = (device, int(valid_seq_len), torch.is_inference_mode_enabled())
-    anchor = _VALID_SEQ_ANCHORS.get(key)
+    anchor = state.valid_seq_anchors.get(key)
     if anchor is None:
-        if len(_VALID_SEQ_ANCHORS) >= _VALID_SEQ_ANCHOR_MAX_ENTRIES:
-            _VALID_SEQ_ANCHORS.clear()
+        if len(state.valid_seq_anchors) >= _VALID_SEQ_ANCHOR_MAX_ENTRIES:
+            state.valid_seq_anchors.clear()
         anchor = torch.empty(
             (int(valid_seq_len) + _VALID_SEQ_ANCHOR_OFFSET,),
             dtype=torch.int8,
             device=device,
         )
-        _VALID_SEQ_ANCHORS[key] = anchor
+        state.valid_seq_anchors[key] = anchor
     _mark_dynamic_dim(anchor, 0)
     return anchor
 
@@ -1487,8 +1400,6 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         if total_t == 0:
             return None
 
-        batch_adaln = _pre_adaln_batch_enabled()
-        batch_norm_out = _pre_norm_out_batch_enabled()
         max_cache_entries = _pre_adaln_cache_max_entries()
         cache_key: Optional[tuple] = None
         if _pre_adaln_cache_enabled() and max_cache_entries > 0 and not torch.is_grad_enabled():
@@ -1530,8 +1441,6 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
                         resolved_schedule_key,
                         ts_dtype,
                         ts_device,
-                        bool(batch_adaln),
-                        bool(batch_norm_out),
                         int(self.config.hidden_size),
                         len(raw_blocks),
                         time_proj_sig,
@@ -1547,13 +1456,9 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
 
         all_ts = torch.cat(unique_timesteps_per_step, dim=0)
         all_tproj = self.time_proj(all_ts).to(self.time_embedder.linear_1.weight.dtype)
-        if batch_adaln:
-            all_temb = self.time_embedder(all_tproj)
-            per_step_temb = all_temb.split(counts, dim=0)
-        else:
-            per_step_tproj = all_tproj.split(counts, dim=0)
-            per_step_temb = [self.time_embedder(tp) for tp in per_step_tproj]
-            all_temb = torch.cat(per_step_temb, dim=0)
+        per_step_tproj = all_tproj.split(counts, dim=0)
+        per_step_temb = [self.time_embedder(tp) for tp in per_step_tproj]
+        all_temb = torch.cat(per_step_temb, dim=0)
         all_silu_fp32 = F.silu(all_temb)
         silu_by_dtype: dict[torch.dtype, torch.Tensor] = {}
 
@@ -1572,15 +1477,10 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
             .split(mod_counts, dim=0)
             for raw_block in raw_blocks
         ]
-        if batch_norm_out:
-            per_step_norm_out_mod = raw_norm_out.linear(_silu_for(raw_norm_out.linear.dtype)).split(
-                counts, dim=0
-            )
-        else:
-            per_step_norm_out_mod = [
-                raw_norm_out.linear(silu_step)
-                for silu_step in _silu_for(raw_norm_out.linear.dtype).split(counts, dim=0)
-            ]
+        per_step_norm_out_mod = [
+            raw_norm_out.linear(silu_step)
+            for silu_step in _silu_for(raw_norm_out.linear.dtype).split(counts, dim=0)
+        ]
 
         plan = [
             MiniMaxH3StepAdaLN(

@@ -38,7 +38,7 @@ from __future__ import annotations
 import ctypes
 import inspect
 import math
-import os
+from functools import lru_cache
 from typing import Any, Optional, Sequence
 
 import torch
@@ -55,6 +55,7 @@ from ...kernels.sdpa_flashinfer_cute import (
     flashinfer_cute_dsl_sdpa_available,
     run_flashinfer_cute_dsl_sdpa_qkv,
 )
+from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
 from .dit_attn_cute import (
     can_use_dit_attn_cute,
     can_use_dit_attn_direct_p2p_scatter,
@@ -75,14 +76,12 @@ from .ulysses_p2p_scatter import (
     _fallback_out,
     _get_workspace,
     _UlyssesP2PWorkspace,
-    frac_qkv_slot_layout,
     get_runtime_token_shard,
     get_runtime_valid_seq_len,
     h3_ulysses_p2p_out,
     pop_pending_split_qkv_slot,
     record_phase_a_start,
     record_phase_b_end,
-    unpack_frac_qkv_slot,
     unpack_split_qkv,
 )
 
@@ -114,15 +113,6 @@ OVERLAP_H_FULL = OVERLAP_WORLD_SIZE * OVERLAP_H_LOCAL  # 56
 OVERLAP_HEAD_DIM = 128
 OVERLAP_MIN_LOCAL_ROWS = 256  # S_padded >= 1024 so FMHA(H1) easily hides CE4 DMA
 
-_ENV_VAR = "H3_ULYSSES_OUT_OVERLAP"
-_ENV_VAR_ALIAS = "TRTLLM_H3_ULYSSES_OUT_OVERLAP"
-_ENV_TAIL_HEADS = "TRTLLM_H3_CE_TAIL_HEADS"
-_ENV_TAIL_MODE = "TRTLLM_H3_CE_TAIL_MODE"
-_ENV_LOCAL_COPY_MODE = "TRTLLM_H3_LOCAL_OUT_COPY_MODE"
-# Round-3 #1 verified shipping default on 4xGB200 (parity_r3_p2p_balance.json):
-# 12+2 split + async 4th-peer CE local-out copy (12_2_ce_async = -103.8 us/call, -1.159% lat,
-# -0.923% energy, +0.932% TF/W vs baseline 12_2_v8_stream7; beats 13_1_ce_async_pv8 by 30.8 us).
-# Overridable via TRTLLM_H3_CE_TAIL_HEADS=1 or H3_ULYSSES_OUT_OVERLAP=13_1.
 DEFAULT_OUT_OVERLAP_TAIL_HEADS = 2
 DEFAULT_OUT_OVERLAP_SPLIT_H0 = OVERLAP_H_LOCAL - DEFAULT_OUT_OVERLAP_TAIL_HEADS  # 12
 DEFAULT_OUT_OVERLAP_MODE = "ce4_tailv8"
@@ -130,58 +120,9 @@ _DEFAULT_TAIL_HEADS = DEFAULT_OUT_OVERLAP_TAIL_HEADS
 _DEFAULT_SPLIT_H0 = DEFAULT_OUT_OVERLAP_SPLIT_H0
 _DEFAULT_MODE = DEFAULT_OUT_OVERLAP_MODE
 
-# Maps env string -> (tail_heads, mode). Using tail_heads makes splits uniform across
-# heterogeneous per-rank head counts (e.g., tail_heads=1 -> 12+1 / 13+1 / 14+1;
-# tail_heads=2 -> 11+2 / 12+2 / 13+2) while preserving exact 13+1 / 12+2 / 7+7 on H_loc=14.
-_CONFIG_MAP: dict[str, tuple[int, str]] = {
-    "": (DEFAULT_OUT_OVERLAP_TAIL_HEADS, DEFAULT_OUT_OVERLAP_MODE),
-    "1": (DEFAULT_OUT_OVERLAP_TAIL_HEADS, DEFAULT_OUT_OVERLAP_MODE),
-    "on": (DEFAULT_OUT_OVERLAP_TAIL_HEADS, DEFAULT_OUT_OVERLAP_MODE),
-    "true": (DEFAULT_OUT_OVERLAP_TAIL_HEADS, DEFAULT_OUT_OVERLAP_MODE),
-    "13_1": (1, "ce4_tailv8"),
-    "13_1_ce4_tailv8": (1, "ce4_tailv8"),
-    "13_1_ce4": (1, "ce4"),
-    "tail1": (1, "ce4_tailv8"),
-    "tail1_ce4": (1, "ce4"),
-    "12_2": (2, "ce4_tailv8"),
-    "12_2_ce4_tailv8": (2, "ce4_tailv8"),
-    "12_2_ce4": (2, "ce4"),
-    "tail2": (2, "ce4_tailv8"),
-    "tail2_ce4": (2, "ce4"),
-    "11_3": (3, "ce4_tailv8"),
-    "11_3_ce4_tailv8": (3, "ce4_tailv8"),
-    "11_3_ce4": (3, "ce4"),
-    "tail3": (3, "ce4_tailv8"),
-    "tail3_ce4": (3, "ce4"),
-    "10_4": (4, "ce4_tailv8"),
-    "10_4_ce4_tailv8": (4, "ce4_tailv8"),
-    "10_4_ce4": (4, "ce4"),
-    "tail4": (4, "ce4_tailv8"),
-    "tail4_ce4": (4, "ce4"),
-    "7_7": (7, "ce4"),
-    "7_7_ce4": (7, "ce4"),
-    "7_7_ce4_tailv8": (7, "ce4_tailv8"),
-    "0": (0, "off"),
-    "off": (0, "off"),
-    "false": (0, "off"),
-    "none": (0, "off"),
-}
-_WARNED_INVALID_ENV = False
-
 
 def resolve_local_out_copy_mode() -> str:
-    """Resolve Chunk-0 local output copy path from ``TRTLLM_H3_LOCAL_OUT_COPY_MODE``.
-
-    Returns:
-      - ``"ce_async"`` (default): dispatch local self-peer 2D DMA on the 4th async CE stream
-        concurrently with Chunk-1 FMHA (eliminating serialized Stream-7 ``LocalOutCopyV8``).
-      - ``"v8_stream7"``: baseline Pillar-1 path (3-peer remote CE + Stream-7 ``LocalOutCopyV8``).
-    """
-    raw = os.environ.get(_ENV_LOCAL_COPY_MODE, "").strip().lower()
-    if raw in ("v8", "v8_stream7", "local_v8", "stream7", "comb_v12"):
-        return "v8_stream7"
-    if raw in ("", "ce", "ce_async", "async", "async_ce", "dma"):
-        return "ce_async"
+    """Return the deployed Chunk-0 local output copy mode (async 4th-peer CE DMA)."""
     return "ce_async"
 
 
@@ -191,64 +132,13 @@ def resolve_out_overlap_tail_config(
     min_peer_heads: int = OVERLAP_H_LOCAL,
     heads_first: bool = False,
 ) -> tuple[bool, int, str]:
-    """Return ``(enabled, tail_heads, mode)`` from Round-3 and legacy overlap env vars.
-
-    Precedence:
-      1. ``H3_ULYSSES_OUT_OVERLAP`` / ``TRTLLM_H3_ULYSSES_OUT_OVERLAP`` (``off`` disables).
-      2. ``TRTLLM_H3_CE_TAIL_HEADS`` overrides ``tail_heads`` (default ``1`` for ``13+1``;
-         ``0`` disables).
-      3. ``TRTLLM_H3_CE_TAIL_MODE`` overrides tail scatter implementation
-         (``ce4``/``ce`` for CE-DMA tail vs ``persistent_v8``/``ce4_tailv8`` for SM100 v8).
-
-    Validates ``0 < tail_heads < min_peer_heads`` so every rank in a homogeneous or
-    heterogeneous Ulysses-4 head partition has ``>= 1`` Chunk-0 head and ``tail_heads``
-    Chunk-1 heads, guaranteeing identical collective eligibility on all 4 ranks.
-    """
-    global _WARNED_INVALID_ENV
+    """Return deployed ``(enabled, tail_heads, mode)`` = ``(True, 2, 'ce4_tailv8')`` when eligible."""
     if world_size != OVERLAP_WORLD_SIZE or heads_first or min_peer_heads <= 1:
         return False, 0, "off"
-    raw_val = os.environ.get(_ENV_VAR)
-    if raw_val is None:
-        raw_val = os.environ.get(_ENV_VAR_ALIAS, "")
-    raw = raw_val.strip().lower()
-    cfg = _CONFIG_MAP.get(raw)
-    if cfg is None:
-        if not _WARNED_INVALID_ENV:
-            _WARNED_INVALID_ENV = True
-            logger.warning(
-                f"Invalid {_ENV_VAR}={raw!r}; expected one of "
-                "13_1_ce4_tailv8 (default), 13_1_ce4, 12_2_ce4_tailv8, 12_2_ce4, "
-                "11_3_ce4_tailv8, 10_4_ce4_tailv8, 7_7_ce4, 7_7_ce4_tailv8, off. "
-                "Falling back to 13_1_ce4_tailv8."
-            )
-        tail_heads, mode = DEFAULT_OUT_OVERLAP_TAIL_HEADS, DEFAULT_OUT_OVERLAP_MODE
-    else:
-        tail_heads, mode = cfg
-    if mode == "off":
-        return False, 0, "off"
-
-    raw_tail = os.environ.get(_ENV_TAIL_HEADS)
-    if raw_tail is not None and raw_tail.strip():
-        try:
-            tail_override = int(raw_tail.strip())
-        except ValueError:
-            logger.warning(
-                f"Invalid {_ENV_TAIL_HEADS}={raw_tail!r}; keeping tail_heads={tail_heads}."
-            )
-            tail_override = tail_heads
-        if tail_override <= 0:
-            return False, 0, "off"
-        tail_heads = tail_override
-
-    raw_tmode = os.environ.get(_ENV_TAIL_MODE, "").strip().lower()
-    if raw_tmode in ("ce", "ce4", "dma", "ce_tail"):
-        mode = "ce4"
-    elif raw_tmode in ("v8", "persistent_v8", "ce4_tailv8", "tailv8"):
-        mode = "ce4_tailv8"
-
+    tail_heads = DEFAULT_OUT_OVERLAP_TAIL_HEADS
     if not (0 < tail_heads < min_peer_heads):
         return False, 0, "off"
-    return True, tail_heads, mode
+    return True, tail_heads, DEFAULT_OUT_OVERLAP_MODE
 
 
 def resolve_out_overlap_config(
@@ -258,7 +148,7 @@ def resolve_out_overlap_config(
     heads_first: bool = False,
     min_peer_heads: int | None = None,
 ) -> tuple[bool, int, str]:
-    """Return ``(enabled, split_h0, mode)`` from ``H3_ULYSSES_OUT_OVERLAP``."""
+    """Return deployed ``(enabled, split_h0, mode)`` for 2-chunk overlap."""
     eff_min = local_heads if min_peer_heads is None else min(int(local_heads), int(min_peer_heads))
     enabled, tail_heads, mode = resolve_out_overlap_tail_config(
         world_size=world_size,
@@ -336,7 +226,7 @@ class _CudaRuntime2D:
             self._ok_code = cuda_rt.cudaError_t.cudaSuccess
             self.backend_name = "cuda.bindings.runtime"
             return
-        except Exception:  # noqa: BLE001
+        except (ImportError, AttributeError, OSError, RuntimeError):
             pass
 
         try:
@@ -345,7 +235,7 @@ class _CudaRuntime2D:
             self._drv = cuda_drv
             self.backend_name = "cuda.bindings.driver"
             return
-        except Exception:  # noqa: BLE001
+        except (ImportError, AttributeError, OSError, RuntimeError):
             pass
 
     @property
@@ -445,14 +335,9 @@ class _CudaRuntime2D:
         raise RuntimeError("No CUDA 2D memset backend available.")
 
 
-_CUDA_RT_2D: _CudaRuntime2D | None = None
-
-
+@lru_cache(maxsize=1)
 def _get_cuda_rt_2d() -> _CudaRuntime2D:
-    global _CUDA_RT_2D
-    if _CUDA_RT_2D is None:
-        _CUDA_RT_2D = _CudaRuntime2D()
-    return _CUDA_RT_2D
+    return _CudaRuntime2D()
 
 
 class _CopyEngineP2POutScatter:
@@ -1208,148 +1093,28 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         keep_mangled_name=False,
     )
 
-    class _SharedOutScatterV8Cute:
-        """SM100 256-bit scatter of shared-Q FMHA output ``[1, q_len, h_shared, 128]`` to Phase-A owners.
-
-        Maps each global query row ``g_row = q_start + r`` to its Phase-A sequence owner via
-        scalar cutoffs ``(r1, r2, r3)``. Under Option A (``q_offsets == rank_offsets``), 100% of
-        stores hit local HBM via ``st.global.wb.v8`` (~3 us). Under Option B, only the small
-        cross-boundary slice crosses NVLink5 via ``st.global.L1::no_allocate.L2::evict_first.v8``
-        (~5 us total). Never writes padding rows (``q_start + q_len <= s_valid``).
-        """
-
-        def __init__(
-            self,
-            *,
-            world_size: int = OVERLAP_WORLD_SIZE,
-            h_full: int = OVERLAP_H_FULL,
-            h_shared: int = 4,
-            num_ctas: int = 152,
-        ) -> None:
-            self.world_size = int(world_size)
-            self.h_full = int(h_full)
-            self.h_shared = int(h_shared)
-            self.num_ctas = int(num_ctas)
-            self.threads = 256
-            self.row_v8 = self.h_shared * 8
-            self.dst_row_bytes = self.h_full * OVERLAP_HEAD_DIM * 2
-
-        @cute.jit
-        def __call__(
-            self,
-            mOutSh: cute.Tensor,
-            mPeerPtrs: cute.Tensor,
-            r1: Int32,
-            r2: Int32,
-            r3: Int32,
-            q_start: Int32,
-            me_rank: Int32,
-            dst_head_offset: Int32,
-            stream: cuda.CUstream,
-        ) -> None:
-            self._kernel(mOutSh, mPeerPtrs, r1, r2, r3, q_start, me_rank, dst_head_offset).launch(
-                grid=[self.num_ctas, 1, 1],
-                block=[self.threads, 1, 1],
-                stream=stream,
-            )
-
-        @cute.kernel
-        def _kernel(
-            self,
-            mOutSh: cute.Tensor,
-            mPeerPtrs: cute.Tensor,
-            r1: Int32,
-            r2: Int32,
-            r3: Int32,
-            q_start: Int32,
-            me_rank: Int32,
-            dst_head_offset: Int32,
-        ) -> None:
-            tid, _, _ = cute.arch.thread_idx()
-            bid, _, _ = cute.arch.block_idx()
-            grid_x, _, _ = cute.arch.grid_dim()
-
-            q_len = Int32(mOutSh.shape[1])
-            if q_len > Int32(0):
-                out_base = mOutSh.iterator.toint()  # pyrefly: ignore[missing-attribute]
-                stride_os_bytes = Int64(mOutSh.stride[1]) * Int64(2)
-                dst_row_i64 = Int64(self.dst_row_bytes)
-                dst_head_off_i64 = Int64(dst_head_offset) * Int64(OVERLAP_HEAD_DIM * 2)
-
-                p0 = Int64(mPeerPtrs[0])
-                p1 = Int64(mPeerPtrs[1])
-                p2 = Int64(mPeerPtrs[2])
-                p3 = Int64(mPeerPtrs[3])
-
-                total_threads = grid_x * self.threads
-                global_tid = bid * self.threads + tid
-                total_v8 = q_len * self.row_v8
-
-                for idx in cutlass.range(global_tid, total_v8, total_threads, unroll=1):
-                    r = idx // self.row_v8
-                    vec = idx - r * self.row_v8
-                    g_row = q_start + r
-
-                    dst_peer = Int32(0)
-                    dst_base = p0
-                    peer_start = Int32(0)
-                    if g_row >= r1:
-                        dst_peer = Int32(1)
-                        dst_base = p1
-                        peer_start = r1
-                    if g_row >= r2:
-                        dst_peer = Int32(2)
-                        dst_base = p2
-                        peer_start = r2
-                    if g_row >= r3:
-                        dst_peer = Int32(3)
-                        dst_base = p3
-                        peer_start = r3
-
-                    dst_r = g_row - peer_start
-                    vec_off = Int64(vec) * Int64(32)
-                    src_ptr = out_base + Int64(r) * stride_os_bytes + vec_off
-                    dst_ptr = dst_base + Int64(dst_r) * dst_row_i64 + dst_head_off_i64 + vec_off
-                    v = _ld_global_v8_ef(src_ptr)
-                    if dst_peer == me_rank:
-                        _st_global_v8_wb(dst_ptr, v)
-                    else:
-                        _st_global_v8_l2ef(dst_ptr, v)
-
-    _SharedOutScatterV8Cute._kernel.set_name_prefix(
-        _SharedOutScatterV8Cute.__name__,
-        remove_cutlass_symbol=True,
-        keep_mangled_name=False,
-    )
-
-
 # =============================================================================
 # 3. Per-Device Caches, Helpers & Clean Teardown
 # =============================================================================
 
-_CE_CACHE: dict[tuple[int, int, int], _CopyEngineP2POutScatter] = {}
 _PERSISTENT_V8_CACHE: dict[tuple[int, int, int, int, int, bool], Any] = {}
 _LOCAL_COPY_V8_CACHE: dict[tuple[int, int, int, int], Any] = {}
-_SHARED_SCATTER_V8_CACHE: dict[tuple[int, int, int, int, int], Any] = {}
-_PENDING_OVERLAP: dict[str, tuple[Any, ...]] = {}
 
 
 def _p1_fix_enabled() -> bool:
-    """Pillar-1 P2P-out fix toggle: skip self CE D2D + zero memset + SM100 LocalOutCopyV8."""
-    raw = os.environ.get("H3_ULYSSES_OUT_P1_FIX", "1").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    return True
 
 
 def cleanup_ulysses_out_overlap_caches() -> None:
-    """Release cached CE streams/events and compiled scatter kernels."""
-    if torch.cuda.is_available() and torch.cuda.is_initialized():
-        for ce in list(_CE_CACHE.values()):
-            ce.synchronize()
-    _CE_CACHE.clear()
-    _PERSISTENT_V8_CACHE.clear()
-    _LOCAL_COPY_V8_CACHE.clear()
-    _SHARED_SCATTER_V8_CACHE.clear()
-    _PENDING_OVERLAP.clear()
+    """Release cached CE streams/events and pending overlap tokens."""
+    state = get_u4_runtime_state()
+    if state is not None:
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            for ce in list(state.ce_scatter_cache.values()):
+                ce.synchronize()
+        state.ce_scatter_cache.clear()
+        state.pending_overlap.clear()
+        state.splitkv_scratch_cache.clear()
 
 
 def _get_ce_scatter(
@@ -1357,12 +1122,13 @@ def _get_ce_scatter(
     world_size: int = OVERLAP_WORLD_SIZE,
     h_full: int = OVERLAP_H_FULL,
 ) -> _CopyEngineP2POutScatter:
+    state = ensure_u4_runtime_state()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (dev_idx, int(world_size), int(h_full))
-    ce = _CE_CACHE.get(key)
+    ce = state.ce_scatter_cache.get(key)
     if ce is None:
         ce = _CopyEngineP2POutScatter(device=device, world_size=world_size, h_full=h_full)
-        _CE_CACHE[key] = ce
+        state.ce_scatter_cache[key] = ce
     return ce
 
 
@@ -1494,65 +1260,11 @@ def _get_compiled_local_copy_v8(
     return fn
 
 
-def _get_compiled_shared_scatter_v8(
-    device: torch.device,
-    *,
-    h_shared: int,
-    world_size: int = OVERLAP_WORLD_SIZE,
-    h_full: int = OVERLAP_H_FULL,
-    num_ctas: int | None = None,
-) -> Any:
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    if num_ctas is None:
-        num_ctas = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
-    key = (dev_idx, int(world_size), int(h_full), int(h_shared), int(num_ctas))
-    fn = _SHARED_SCATTER_V8_CACHE.get(key)
-    if fn is None:
-        with torch.cuda.device(device):
-            op = _SharedOutScatterV8Cute(
-                world_size=world_size,
-                h_full=h_full,
-                h_shared=h_shared,
-                num_ctas=num_ctas,
-            )
-            q_sym = cute.sym_int()
-            sb_sym = cute.sym_int(divisibility=16)
-            ss_sym = cute.sym_int(divisibility=16)
-            out_sh_f = make_fake_tensor(
-                cutlass.BFloat16,
-                (1, q_sym, h_shared, OVERLAP_HEAD_DIM),
-                stride=(sb_sym, ss_sym, OVERLAP_HEAD_DIM, 1),
-                assumed_align=32,
-            )
-            ptrs_f = make_fake_compact_tensor(Int64, (world_size,), assumed_align=16)
-            stream_f = make_fake_stream(use_tvm_ffi_env_stream=True)
-            fn = cute.compile(
-                op,
-                out_sh_f,
-                ptrs_f,
-                Int32(0),
-                Int32(0),
-                Int32(0),
-                Int32(0),
-                Int32(0),
-                Int32(0),
-                stream_f,
-                options="--enable-tvm-ffi",
-            )
-            _SHARED_SCATTER_V8_CACHE[key] = fn
-            logger.info(
-                f"H3UlyssesP2POutOverlap[dev={dev_idx}]: compiled SharedOutScatterV8 "
-                f"(world={world_size}, h_full={h_full}, h_shared={h_shared}, num_ctas={num_ctas})."
-            )
-    return fn
-
-
 def get_compiled_cute_kernel_counts() -> dict[str, int]:
-    """Return number of compiled CuTe-DSL output-overlap kernels per cache (for stall-free checks)."""
+    """Return number of compiled CuTe-DSL output-overlap kernels per cache."""
     return {
         "persistent_v8": len(_PERSISTENT_V8_CACHE),
         "local_copy_v8": len(_LOCAL_COPY_V8_CACHE),
-        "shared_scatter_v8": len(_SHARED_SCATTER_V8_CACHE),
     }
 
 
@@ -1563,18 +1275,8 @@ def prewarm_p2p_output_overlap_kernels(
     h_full: int = OVERLAP_H_FULL,
     local_copy_h_chunks: Sequence[int] = (1, 2, 10, 11, 12, 13, 14, 15),
     tail_heads: int = DEFAULT_OUT_OVERLAP_TAIL_HEADS,
-    include_frac: bool = False,
-    shared_heads: Sequence[int] = (1, 4, 6),
 ) -> dict[str, int]:
-    """Eagerly compile all SM100 CuTe-DSL output-overlap kernels outside request timing.
-
-    Prevents mid-request CuTe-DSL JIT compilation stalls when:
-      - ``H3ClosedLoopController`` shifts per-rank heads across ``[12, 16]`` under either
-        ``13+1`` or ``12+2`` tail splits (``h_chunk in {1, 2, 10..15}``),
-      - ``TRTLLM_H3_PAIRED_Q_BALANCE=1`` dispatches ``1``-head shared scatter fallback, or
-      - ``H3HeteroTokenBalance`` transitions from uniform (``uneven=False``) to uneven
-        (``uneven=True``) sequence sharding.
-    """
+    """Eagerly compile all SM100 CuTe-DSL output-overlap kernels outside request timing."""
     if (
         not _CUTE_DSL_AVAILABLE
         or device.type != "cuda"
@@ -1599,14 +1301,6 @@ def prewarm_p2p_output_overlap_kernels(
                         h_full=int(h_full),
                         uneven=uneven_flag,
                     )
-        if include_frac and int(world_size) == OVERLAP_WORLD_SIZE:
-            for hs in sorted({int(h) for h in shared_heads if int(h) > 0}):
-                _get_compiled_shared_scatter_v8(
-                    device,
-                    h_shared=hs,
-                    world_size=int(world_size),
-                    h_full=int(h_full),
-                )
     return get_compiled_cute_kernel_counts()
 
 
@@ -1667,93 +1361,6 @@ def _launch_local_copy_v8_or_fallback(
         )
     if zero_all_pad_heads and valid_local_rows < local_rows:
         dst_local[:, valid_local_rows:local_rows, :, :].zero_()
-
-
-def _launch_shared_out_scatter_v8_or_fallback(
-    out_sh: torch.Tensor,
-    ws: _UlyssesP2PWorkspace,
-    slot: int,
-    ptrs_gpu: torch.Tensor,
-    rank_offsets_host: Sequence[int] | None,
-    local_rows: int,
-    q_start: int,
-    dst_head_offset: int,
-    h_full: int,
-) -> None:
-    """Scatter shared-Q FMHA output ``[B, q_len, h_shared, 128]`` to Phase-A sequence owners."""
-    batch, q_len, h_shared, head_dim = out_sh.shape
-    if batch == 0 or q_len == 0 or h_shared == 0:
-        return
-    if rank_offsets_host is not None and len(rank_offsets_host) == OVERLAP_WORLD_SIZE + 1:
-        r0, r1, r2, r3, r4 = (int(x) for x in rank_offsets_host)
-    else:
-        r0, r1, r2, r3, r4 = (
-            0,
-            local_rows,
-            2 * local_rows,
-            3 * local_rows,
-            4 * local_rows,
-        )
-
-    if (
-        batch == 1
-        and _CUTE_DSL_AVAILABLE
-        and ws.world_size == OVERLAP_WORLD_SIZE
-        and head_dim == OVERLAP_HEAD_DIM
-        and out_sh.is_cuda
-        and out_sh.dtype == torch.bfloat16
-        and get_sm_version() >= 100
-    ):
-        if (
-            out_sh.data_ptr() % 32 != 0
-            or out_sh.stride(3) != 1
-            or out_sh.stride(2) != OVERLAP_HEAD_DIM
-            or (out_sh.stride(0) % 16 != 0)
-            or (out_sh.stride(1) % 16 != 0)
-        ):
-            out_sh = out_sh.contiguous()
-        fn = _get_compiled_shared_scatter_v8(
-            out_sh.device,
-            h_shared=h_shared,
-            world_size=ws.world_size,
-            h_full=h_full,
-        )
-        with torch.cuda.device(out_sh.device):
-            fn(
-                out_sh,
-                ptrs_gpu,
-                r1,
-                r2,
-                r3,
-                int(q_start),
-                int(ws.rank),
-                int(dst_head_offset),
-            )
-        return
-
-    # Pure-PyTorch symmetric-memory fallback preserving exact global-row -> Phase-A owner routing.
-    offs = (r0, r1, r2, r3, r4)
-    out_base_elems = ws._out_slot_elem_offsets[slot]
-    h_dst0 = int(dst_head_offset)
-    h_dst1 = h_dst0 + h_shared
-    q_end = int(q_start) + q_len
-    for peer in range(ws.world_size):
-        p_start = offs[peer]
-        p_end = offs[peer + 1]
-        ov_start = max(int(q_start), p_start)
-        ov_end = min(q_end, p_end)
-        if ov_end <= ov_start:
-            continue
-        peer_rows = p_end - p_start
-        peer_n_elems = batch * peer_rows * h_full * head_dim
-        dst = (
-            ws.out_peer_bufs[peer]
-            .view(torch.bfloat16)[out_base_elems : out_base_elems + peer_n_elems]
-            .view(batch, peer_rows, h_full, head_dim)
-        )
-        dst[:, ov_start - p_start : ov_end - p_start, h_dst0:h_dst1, :].copy_(
-            out_sh[:, ov_start - int(q_start) : ov_end - int(q_start), :, :]
-        )
 
 
 def _resolve_rank_offsets_state(
@@ -1933,38 +1540,14 @@ def _launch_tail_v8_or_fallback(
     )
 
 
-_DIT_ATTN_Q_BOUNDS_SUPPORTED: bool | None = None
-
-
+@lru_cache(maxsize=1)
 def _dit_attn_supports_last_head_q_bounds() -> bool:
     """Return True if ``run_dit_attn_cute`` exposes ``last_head_q_tile_start/end`` runtime bounds."""
-    global _DIT_ATTN_Q_BOUNDS_SUPPORTED
-    if _DIT_ATTN_Q_BOUNDS_SUPPORTED is None:
-        try:
-            params = inspect.signature(run_dit_attn_cute).parameters
-            _DIT_ATTN_Q_BOUNDS_SUPPORTED = (
-                "last_head_q_tile_start" in params and "last_head_q_tile_end" in params
-            )
-        except (TypeError, ValueError):
-            _DIT_ATTN_Q_BOUNDS_SUPPORTED = False
-    return _DIT_ATTN_Q_BOUNDS_SUPPORTED
-
-
-_OVERLAP_R4_STATS: dict[str, int] = {}
-
-
-def _bump_r4_stat(name: str, delta: int = 1) -> None:
-    _OVERLAP_R4_STATS[name] = _OVERLAP_R4_STATS.get(name, 0) + int(delta)
-
-
-def get_overlap_r4_stats() -> dict[str, int]:
-    """Return R4 direct-P2P epilogue scatter and split-cert dispatch counts for audits."""
-    return dict(_OVERLAP_R4_STATS)
-
-
-def reset_overlap_r4_stats() -> None:
-    """Reset R4 overlap dispatch counters."""
-    _OVERLAP_R4_STATS.clear()
+    try:
+        params = inspect.signature(run_dit_attn_cute).parameters
+        return "last_head_q_tile_start" in params and "last_head_q_tile_end" in params
+    except (TypeError, ValueError):
+        return False
 
 
 def _resolve_four_peer_boundaries(
@@ -1984,43 +1567,28 @@ def _resolve_four_peer_boundaries(
 
 
 _SPLITKV_MAX_SLOTS = 512
-_SPLITKV_KERNELS_CACHE: tuple[Any, Any] | None = None
-_SPLITKV_DUAL_KERNELS_CACHE: tuple[Any, Any] | None = None
-_SPLITKV_SCRATCH_CACHE: dict[int, tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-_SPLITKV_SM_COUNT_CACHE: dict[int, int] = {}
 
 
 def _splitkv_tail_attn_enabled() -> bool:
-    return os.environ.get("TRTLLM_H3_SPLITKV_TAIL_ATTN", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return True
 
 
 def _splitkv_tail_dual_enabled() -> bool:
-    return os.environ.get("TRTLLM_H3_SPLITKV_TAIL_DUAL", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return True
+
+
+@lru_cache(maxsize=8)
+def _get_splitkv_sm_count_by_idx(dev_idx: int) -> int:
+    return int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
 
 
 def _get_splitkv_sm_count(device: torch.device) -> int:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    sm = _SPLITKV_SM_COUNT_CACHE.get(dev_idx)
-    if sm is None:
-        sm = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
-        _SPLITKV_SM_COUNT_CACHE[dev_idx] = sm
-    return sm
+    return _get_splitkv_sm_count_by_idx(int(dev_idx))
 
 
+@lru_cache(maxsize=1)
 def _get_split_kv_tail_kernels():
-    global _SPLITKV_KERNELS_CACHE
-    if _SPLITKV_KERNELS_CACHE is not None:
-        return _SPLITKV_KERNELS_CACHE
     import triton  # noqa: PLC0415
     import triton.language as tl  # noqa: PLC0415
 
@@ -2168,15 +1736,16 @@ def _get_split_kv_tail_scratch(
     device: torch.device,
     needed_slots: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    state = ensure_u4_runtime_state()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     cap = max(_SPLITKV_MAX_SLOTS, int(needed_slots))
-    cached = _SPLITKV_SCRATCH_CACHE.get(dev_idx)
+    cached = state.splitkv_scratch_cache.get(dev_idx)
     if cached is not None and cached[0] >= cap:
         return cached[1], cached[2], cached[3]
     part_acc = torch.empty((cap, 32, 128), dtype=torch.float32, device=device)
     part_m = torch.empty((cap, 32), dtype=torch.float32, device=device)
     part_l = torch.empty((cap, 32), dtype=torch.float32, device=device)
-    _SPLITKV_SCRATCH_CACHE[dev_idx] = (cap, part_acc, part_m, part_l)
+    state.splitkv_scratch_cache[dev_idx] = (cap, part_acc, part_m, part_l)
     return part_acc, part_m, part_l
 
 
@@ -2247,10 +1816,8 @@ def _launch_split_kv_tail_p2p(
     )
 
 
+@lru_cache(maxsize=1)
 def _get_split_kv_tail_dual_kernels():
-    global _SPLITKV_DUAL_KERNELS_CACHE
-    if _SPLITKV_DUAL_KERNELS_CACHE is not None:
-        return _SPLITKV_DUAL_KERNELS_CACHE
     import triton  # noqa: PLC0415
     import triton.language as tl  # noqa: PLC0415
 
@@ -2786,12 +2353,10 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                         )
                     )
                     used_prod_cert = True
-                    _bump_r4_stat("split_cert_14h_producer")
         if not used_prod_cert:
             pre_flags0, pre_cert0, pre_flags1, pre_cert1 = certify_dit_attn_split_chunks(
                 q0_sl, k0_sl, q1_sl, k1_sl
             )
-            _bump_r4_stat("split_cert_14h")
 
     # V10 B3_t2 Split-KV tail path: eliminates the 149th partial Q-tile wave across all local heads
     # when 1 <= s_run % 256 <= 32 (S in {37893, 37898, 37912}; S=37886 has remainder 254 -> passthrough).
@@ -2916,7 +2481,6 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                         full_heads=eff_full_heads,
                         scale=scale,
                     )
-                    _bump_r4_stat("splitkv_tail_dual_b3t2")
                 elif (
                     dst_head_off1 == eff_head_offset + h0
                     and _are_contiguous_head_views(q0_sl, q1_sl, h0)
@@ -2975,7 +2539,6 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                 ws.handle.barrier(channel=2 + slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
                 if layer_idx >= 0:
                     record_phase_a_start(group_name, layer_idx)
-                _bump_r4_stat("splitkv_tail_b3t2")
                 return dst_local
 
     # Chunk 0 FMHA on compute_stream.
@@ -3061,7 +2624,6 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
             layer_idx=layer_idx,
         )
         used_direct_p2p_c1 = True
-        _bump_r4_stat("direct_p2p_c1")
 
     if (
         not used_direct_p2p_c1
@@ -3103,7 +2665,6 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                 pre_flags=pre_flags1,
             )
             used_direct_p2p_c1 = True
-            _bump_r4_stat("runtime_direct_p2p_c1")
 
     if not used_direct_p2p_c1:
         # Chunk 1 FMHA on compute_stream (runs concurrently with CE DMA of Chunk 0!).
@@ -3146,7 +2707,6 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                 skip_pad_memset=skip_pad_memset_ce,
             )
             used_ce_c1 = True
-            _bump_r4_stat("ce4_c1")
             if skip_self_ce:
                 _launch_local_copy_v8_or_fallback(
                     out1,
@@ -3171,7 +2731,6 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                 rank_offsets_host=rank_offsets_host,
                 max_rows=eff_max_rows,
             )
-            _bump_r4_stat("tail_v8_c1")
 
     # Join all async CE streams onto compute_stream before the collective symm_mem barrier.
     if used_ce_c0:
@@ -3319,30 +2878,6 @@ def h3_ulysses_fmha_p2p_out_overlap_slot(
             "qkv_qk_rope_p2p_split_slot_cute must run immediately before "
             "h3_ulysses_fmha_p2p_out_overlap_slot."
         )
-    if isinstance(entry[0], str) and entry[0] == "frac":
-        return _run_ulysses_fmha_p2p_out_overlap_frac_entry(
-            entry=entry,
-            hidden_states=hidden_states,
-            group_name=group_name,
-            world_size=world_size,
-            scale=scale,
-            layer_idx=layer_idx,
-            full_heads=eff_full_heads,
-            valid_seq_len=valid_seq_len,
-        )
-    if isinstance(entry[0], str) and entry[0] == "paired":
-        return _run_ulysses_fmha_p2p_out_overlap_paired_entry(
-            entry=entry,
-            hidden_states=hidden_states,
-            group_name=group_name,
-            world_size=world_size,
-            scale=scale,
-            mode=mode,
-            layer_idx=layer_idx,
-            full_heads=eff_full_heads,
-            valid_seq_len=valid_seq_len,
-        )
-
     producer_norm_meta: Optional[tuple[int, int, int]] = None
     if len(entry) >= 7:
         _, elem_offset, eff_s_total, eff_local_heads, tail_heads, packed, head_off_override = entry[
@@ -3444,902 +2979,6 @@ def _(
     return hidden_states.new_empty((batch, local_rows, eff_full_heads, OVERLAP_HEAD_DIM))
 
 
-def _fallback_frac_out_gather(
-    out_own: Optional[torch.Tensor],
-    out_sh: Optional[torch.Tensor],
-    *,
-    group_name: str,
-    world_size: int,
-    batch: int,
-    local_rows: int,
-    s_run: int,
-    eff_full_heads: int,
-    own_head_offset: int,
-    h_own: int,
-    o4: int,
-    h_shared: int,
-    q_offsets: Sequence[int],
-    rank_offsets_host: Sequence[int] | None,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """Exact pure-PyTorch/NCCL fallback for fractional-Q output gathering."""
-    import torch.distributed as dist
-
-    from .ulysses_p2p_scatter import _resolve_process_group
-
-    pg = _resolve_process_group(group_name)
-    rank = dist.get_rank(pg)
-    if rank_offsets_host is not None and len(rank_offsets_host) == world_size + 1:
-        r_offs = tuple(int(v) for v in rank_offsets_host)
-    else:
-        r_offs = tuple(p * local_rows for p in range(world_size + 1))
-
-    out_local = torch.zeros(
-        (batch, local_rows, eff_full_heads, OVERLAP_HEAD_DIM), device=device, dtype=dtype
-    )
-    my_r0 = r_offs[rank]
-    my_valid = max(0, min(local_rows, s_run - my_r0))
-
-    # Exchange per-rank (own_head_offset, h_own) so fallback does not rely on plan lookup.
-    peer_meta: list[tuple[int, int]] = [(0, 0)] * world_size
-    dist.all_gather_object(peer_meta, (int(own_head_offset), int(h_own)), group=pg)
-
-    # 1. Gather owned-head slices for every peer's head range into local rows.
-    for src_r in range(world_size):
-        h0, h_cnt = peer_meta[src_r]
-        h1 = h0 + h_cnt
-        if h_cnt <= 0:
-            continue
-        buf = (
-            out_own.contiguous()
-            if (src_r == rank and out_own is not None)
-            else torch.empty((batch, s_run, h_cnt, OVERLAP_HEAD_DIM), device=device, dtype=dtype)
-        )
-        dist.broadcast(buf, src=dist.get_global_rank(pg, src_r), group=pg)
-        if my_valid > 0:
-            out_local[:, :my_valid, h0:h1, :].copy_(buf[:, my_r0 : my_r0 + my_valid, :, :])
-
-    # 2. Gather shared-Q head slices into matching local rows.
-    if h_shared > 0:
-        h_sh0 = int(o4)
-        h_sh1 = h_sh0 + h_shared
-        for src_r in range(world_size):
-            qs = int(q_offsets[src_r])
-            qe = int(q_offsets[src_r + 1])
-            ql = qe - qs
-            if ql <= 0:
-                continue
-            buf = (
-                out_sh.contiguous()
-                if (src_r == rank and out_sh is not None)
-                else torch.empty(
-                    (batch, ql, h_shared, OVERLAP_HEAD_DIM), device=device, dtype=dtype
-                )
-            )
-            dist.broadcast(buf, src=dist.get_global_rank(pg, src_r), group=pg)
-            ov0 = max(qs, my_r0)
-            ov1 = min(qe, my_r0 + my_valid)
-            if ov1 > ov0:
-                out_local[:, ov0 - my_r0 : ov1 - my_r0, h_sh0:h_sh1, :].copy_(
-                    buf[:, ov0 - qs : ov1 - qs, :, :]
-                )
-    return out_local
-
-
-def _run_ulysses_fmha_p2p_out_overlap_frac_entry(
-    *,
-    entry: tuple[Any, ...],
-    hidden_states: torch.Tensor,
-    group_name: str,
-    world_size: int,
-    scale: float,
-    layer_idx: int,
-    full_heads: int = 0,
-    valid_seq_len: int = -1,
-) -> torch.Tensor:
-    """Execute hybrid Fractional-Q FMHA + overlapped 3-peer remote CE DMA + SM100 v8 scatter.
-
-    Consumes the 11-tuple ``("frac", slot, elem_offset, eff_s_total, h_int_local, h_int_max,
-    h_shared, o4, q_offsets, local_head_offset, fallback_qkv)`` pushed by
-    ``_run_qkv_qk_rope_p2p_frac_impl``.
-    """
-    (
-        tag,
-        _qkv_slot,
-        elem_offset,
-        eff_s_total,
-        h_int_local,
-        h_int_max,
-        h_shared,
-        o4,
-        q_offsets_raw,
-        own_head_offset,
-        fallback_qkv,
-    ) = entry
-    if tag != "frac":
-        raise RuntimeError(f"Expected frac slot entry tag='frac', got {tag!r}.")
-
-    batch, local_rows = hidden_states.shape[:2]
-    eff_full_heads = int(full_heads) if full_heads > 0 else OVERLAP_H_FULL
-    if batch == 0 or local_rows == 0:
-        return hidden_states.new_empty((batch, local_rows, eff_full_heads, OVERLAP_HEAD_DIM))
-
-    q_offsets = tuple(int(v) for v in q_offsets_raw)
-    eff_s_total = int(eff_s_total)
-    h_own = int(h_int_local)
-    h_int_max = int(h_int_max)
-    h_shared = int(h_shared)
-    shared_head_offset = int(o4)
-    own_head_offset = int(own_head_offset)
-
-    token_shard = get_runtime_token_shard(
-        group_name, local_rows=local_rows, batch=batch, world_size=world_size
-    )
-    if token_shard is not None and len(token_shard.rank_offsets) == world_size + 1:
-        rank_offsets_dev = token_shard.rank_offsets_dev
-        rank_offsets_host: tuple[int, ...] | None = tuple(int(v) for v in token_shard.rank_offsets)
-        eff_max_rows = int(token_shard.max_rows)
-    else:
-        rank_offsets_dev = None
-        rank_offsets_host = None
-        eff_max_rows = local_rows
-
-    eff_valid_seq = (
-        int(valid_seq_len) if valid_seq_len >= 0 else get_runtime_valid_seq_len(group_name)
-    )
-    s_run = eff_s_total if eff_valid_seq < 0 else min(eff_valid_seq, eff_s_total)
-
-    req_out_bytes = (
-        batch * max(int(local_rows), eff_max_rows) * eff_full_heads * OVERLAP_HEAD_DIM * 2
-    )
-    ws = _get_workspace(group_name, hidden_states.device, req_out_bytes=req_out_bytes)
-    if ws is not None:
-        me_rank = ws.rank
-    else:
-        import torch.distributed as dist
-
-        from .ulysses_p2p_scatter import _resolve_process_group
-
-        me_rank = dist.get_rank(_resolve_process_group(group_name))
-
-    q_start = q_offsets[me_rank]
-    q_end = q_offsets[me_rank + 1]
-    q_len = max(0, q_end - q_start)
-
-    if fallback_qkv is not None:
-        qkv_own, q_sh, k_sh, v_sh = fallback_qkv
-    else:
-        if ws is None:
-            raise RuntimeError(f"Missing P2P workspace for group={group_name!r}.")
-        _, _, _, _, total_local_elems, _ = frac_qkv_slot_layout(
-            s_total=eff_s_total,
-            h_int_local=h_own,
-            h_int_max=h_int_max,
-            h_shared=h_shared,
-            q_len_local=q_len,
-            q_max=q_len,
-            head_dim=OVERLAP_HEAD_DIM,
-        )
-        packed = ws.local_bf16[elem_offset : elem_offset + total_local_elems]
-        qkv_own, q_sh, k_sh, v_sh = unpack_frac_qkv_slot(
-            packed,
-            s_total=eff_s_total,
-            h_int_local=h_own,
-            h_int_max=h_int_max,
-            h_shared=h_shared,
-            q_len_local=q_len,
-            head_dim=OVERLAP_HEAD_DIM,
-        )
-
-    if ws is None or ws.world_size != world_size or req_out_bytes > ws.out_slot_bytes:
-        out_own = (
-            _run_flashinfer_chunk(qkv_own, s_run, scale, layer_idx=layer_idx) if h_own > 0 else None
-        )
-        out_sh = None
-        if h_shared > 0 and q_len > 0:
-            k_sh_run = k_sh[:, :s_run, :, :] if s_run < eff_s_total else k_sh
-            v_sh_run = v_sh[:, :s_run, :, :] if s_run < eff_s_total else v_sh
-            out_sh = run_flashinfer_cute_dsl_sdpa_qkv(q_sh, k_sh_run, v_sh_run, scale)
-        return _fallback_frac_out_gather(
-            out_own,
-            out_sh,
-            group_name=group_name,
-            world_size=world_size,
-            batch=batch,
-            local_rows=local_rows,
-            s_run=s_run,
-            eff_full_heads=eff_full_heads,
-            own_head_offset=own_head_offset,
-            h_own=h_own,
-            o4=shared_head_offset,
-            h_shared=h_shared,
-            q_offsets=q_offsets,
-            rank_offsets_host=rank_offsets_host,
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
-        )
-
-    compute_stream = torch.cuda.current_stream(hidden_states.device)
-    slot_out, ptrs_gpu, out_elem_offset = ws.next_out_slot()
-    ptrs_host = ws.out_peer_ptrs_host[slot_out]
-    n_out_elems = batch * local_rows * eff_full_heads * OVERLAP_HEAD_DIM
-    dst_local = ws.out_local_bf16[out_elem_offset : out_elem_offset + n_out_elems].view(
-        batch, local_rows, eff_full_heads, OVERLAP_HEAD_DIM
-    )
-    local_tok_start = (
-        int(rank_offsets_host[me_rank]) if rank_offsets_host is not None else (me_rank * local_rows)
-    )
-    ce = _get_ce_scatter(hidden_states.device, world_size=world_size, h_full=eff_full_heads)
-    can_ce = ce.available and (rank_offsets_dev is None or rank_offsets_host is not None)
-
-    # 1. FMHA_own on compute_stream (full S_valid x S_valid on h_own heads).
-    out_own: Optional[torch.Tensor] = None
-    if h_own > 0:
-        out_own = _run_flashinfer_chunk(qkv_own, s_run, scale, layer_idx=layer_idx)
-
-    # 2. Async 3-peer remote CE DMA of out_own (skip_self=True, skip_pad_memset=True).
-    used_ce_own = False
-    if out_own is not None:
-        if can_ce:
-            ce.launch_async(
-                out_own,
-                ptrs_host,
-                me_rank,
-                local_rows,
-                own_head_offset,
-                compute_stream,
-                chunk_idx=0,
-                rank_offsets_host=rank_offsets_host,
-                skip_self=True,
-                skip_pad_memset=True,
-            )
-            used_ce_own = True
-        else:
-            _launch_tail_v8_or_fallback(
-                out_own,
-                ws,
-                slot_out,
-                ptrs_gpu,
-                ptrs_host,
-                local_rows,
-                own_head_offset,
-                eff_full_heads,
-                compute_stream,
-                rank_offsets=rank_offsets_dev,
-                rank_offsets_host=rank_offsets_host,
-                max_rows=eff_max_rows,
-            )
-
-    # 3. FMHA_shared_Q on compute_stream (runs CONCURRENTLY with 3-peer remote CE DMA!).
-    out_sh: Optional[torch.Tensor] = None
-    if h_shared > 0 and q_len > 0:
-        k_sh_run = k_sh[:, :s_run, :, :] if s_run < eff_s_total else k_sh
-        v_sh_run = v_sh[:, :s_run, :, :] if s_run < eff_s_total else v_sh
-        out_sh = run_flashinfer_cute_dsl_sdpa_qkv(q_sh, k_sh_run, v_sh_run, scale)
-
-    # 4. SM100 256-bit local copy of out_own + inline all-56-head local padding zeroing (<8 us).
-    if out_own is not None and used_ce_own:
-        _launch_local_copy_v8_or_fallback(
-            out_own,
-            dst_local,
-            local_tok_start,
-            own_head_offset,
-            zero_all_pad_heads=True,
-        )
-    else:
-        valid_local_rows = max(0, min(local_rows, s_run - local_tok_start))
-        if valid_local_rows < local_rows:
-            dst_local[:, valid_local_rows:local_rows, :, :].zero_()
-
-    # 5. SM100 256-bit scatter of out_sh to Phase-A sequence owners (~3-5 us).
-    if out_sh is not None:
-        _launch_shared_out_scatter_v8_or_fallback(
-            out_sh,
-            ws,
-            slot_out,
-            ptrs_gpu,
-            rank_offsets_host,
-            local_rows,
-            q_start,
-            shared_head_offset,
-            eff_full_heads,
-        )
-
-    # 6. Join 3 remote CE streams + Barrier-2 timing + collective symm_mem barrier.
-    if used_ce_own:
-        ce.join_stream(compute_stream, chunk_idx=0, skip_self=True)
-
-    if layer_idx >= 0:
-        record_phase_b_end(group_name, layer_idx)
-    ws.handle.barrier(channel=2 + slot_out, timeout_ms=_DEFAULT_TIMEOUT_MS)
-    if layer_idx >= 0:
-        record_phase_a_start(group_name, layer_idx)
-    return dst_local
-
-
-def _fallback_paired_out(
-    out0_excl: Optional[torch.Tensor],
-    out1: Optional[torch.Tensor],
-    out0_sh: Optional[torch.Tensor],
-    *,
-    group_name: str,
-    world_size: int,
-    batch: int,
-    local_rows: int,
-    s_run: int,
-    eff_full_heads: int,
-    own_head_offset: int,
-    h_excl: int,
-    shared_global_head: int,
-    q_row_start: int,
-    q_row_end: int,
-    rank_offsets_host: Sequence[int] | None,
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """Exact pure-PyTorch/NCCL fallback for Paired-Rank Single-Shared-Head Q-Tile output gather."""
-    import torch.distributed as dist
-
-    from .ulysses_p2p_scatter import _resolve_process_group
-
-    pg = _resolve_process_group(group_name)
-    rank = dist.get_rank(pg)
-    if rank_offsets_host is not None and len(rank_offsets_host) == world_size + 1:
-        r_offs = tuple(int(v) for v in rank_offsets_host)
-    else:
-        r_offs = tuple(p * local_rows for p in range(world_size + 1))
-
-    out_local = torch.zeros(
-        (batch, local_rows, eff_full_heads, OVERLAP_HEAD_DIM), device=device, dtype=dtype
-    )
-    my_r0 = r_offs[rank]
-    my_valid = max(0, min(local_rows, s_run - my_r0))
-
-    if out0_excl is not None and out1 is not None:
-        out_own = torch.cat((out0_excl, out1), dim=2).contiguous()
-    elif out0_excl is not None:
-        out_own = out0_excl.contiguous()
-    elif out1 is not None:
-        out_own = out1.contiguous()
-    else:
-        out_own = None
-
-    peer_meta: list[tuple[int, int, int, int, int]] = [(0, 0, -1, 0, 0)] * world_size
-    dist.all_gather_object(
-        peer_meta,
-        (
-            int(own_head_offset),
-            int(h_excl),
-            int(shared_global_head),
-            int(q_row_start),
-            int(q_row_end),
-        ),
-        group=pg,
-    )
-
-    for src_r in range(world_size):
-        h0, h_cnt, sh_h, qs, qe = peer_meta[src_r]
-        if h_cnt > 0:
-            buf = (
-                out_own
-                if (src_r == rank and out_own is not None)
-                else torch.empty(
-                    (batch, s_run, h_cnt, OVERLAP_HEAD_DIM), device=device, dtype=dtype
-                )
-            )
-            dist.broadcast(buf, src=dist.get_global_rank(pg, src_r), group=pg)
-            if my_valid > 0:
-                out_local[:, :my_valid, h0 : h0 + h_cnt, :].copy_(
-                    buf[:, my_r0 : my_r0 + my_valid, :, :]
-                )
-        q_len = max(0, min(s_run, qe) - max(0, qs))
-        if sh_h >= 0 and q_len > 0:
-            qs_c = max(0, qs)
-            qe_c = min(s_run, qe)
-            sh_buf = (
-                out0_sh[:, qs_c:qe_c, :, :].contiguous()
-                if (src_r == rank and out0_sh is not None)
-                else torch.empty((batch, q_len, 1, OVERLAP_HEAD_DIM), device=device, dtype=dtype)
-            )
-            dist.broadcast(sh_buf, src=dist.get_global_rank(pg, src_r), group=pg)
-            ov0 = max(qs_c, my_r0)
-            ov1 = min(qe_c, my_r0 + my_valid)
-            if ov1 > ov0:
-                out_local[:, ov0 - my_r0 : ov1 - my_r0, sh_h : sh_h + 1, :].copy_(
-                    sh_buf[:, ov0 - qs_c : ov1 - qs_c, :, :]
-                )
-    return out_local
-
-
-def _run_ulysses_fmha_p2p_out_overlap_paired_entry(
-    *,
-    entry: tuple,
-    hidden_states: torch.Tensor,
-    group_name: str,
-    world_size: int,
-    scale: float,
-    mode: str,
-    layer_idx: int,
-    full_heads: int,
-    valid_seq_len: int,
-) -> torch.Tensor:
-    """Execute Round-3 Opt 3: Paired-Rank Single-Shared-Head Q-Tile FMHA + Overlapped Output Scatter.
-
-    Replaces the 4-way 6-head fractional-Q extra FMHA launch with a 2-pair 1-shared-head design:
-      - Pair A (ranks 0, 1) shares 1 head ``h_A`` split into disjoint 256-row Q-tile ranges
-        ``[0, q_split_A)`` on rank 0 and ``[q_split_A, n_q_tiles)`` on rank 1.
-      - Pair B (ranks 2, 3) shares 1 head ``h_B`` split into ``[0, q_split_B)`` on rank 2 and
-        ``[q_split_B, n_q_tiles)`` on rank 3.
-      - Each rank's Chunk 0 packs ``(h0_excl)`` exclusive heads + ``1`` shared head as the LAST
-        head and launches ONE FMHA kernel with runtime ``(last_head_q_tile_start, end)`` bounds.
-      - Chunk 0's async CE DMA transfers BOTH the exclusive heads AND the disjoint owned rows of
-        the shared head on the same CE streams concurrently with Chunk 1 (1 tail exclusive head)!
-      - Zero extra FMHA launches, zero extra barriers, zero dynamic shapes, zero extra compile keys.
-    """
-    (
-        _tag,
-        elem_offset,
-        eff_s_total,
-        h_excl,
-        tail_heads,
-        own_head_offset,
-        shared_global_head,
-        q_tile_start,
-        q_tile_end,
-        q_row_start,
-        q_row_end,
-        packed,
-        qkv_fallback,
-    ) = entry[:13]
-
-    batch, local_rows = hidden_states.shape[:2]
-    eff_full_heads = int(full_heads) if full_heads > 0 else OVERLAP_H_FULL
-    if batch == 0 or local_rows == 0 or eff_s_total == 0:
-        return hidden_states.new_empty((batch, local_rows, eff_full_heads, OVERLAP_HEAD_DIM))
-
-    s_run = valid_seq_len if (0 < valid_seq_len < eff_s_total) else eff_s_total
-    h_excl_i = int(h_excl)
-    tail_i = min(int(tail_heads), h_excl_i) if h_excl_i > 0 else 0
-    h0_excl = h_excl_i - tail_i
-    sh_head_i = int(shared_global_head)
-    slot_has_shared = sh_head_i >= 0
-    qr0 = max(0, min(s_run, int(q_row_start))) if slot_has_shared else 0
-    qr1 = max(qr0, min(s_run, int(q_row_end))) if slot_has_shared else 0
-    has_shared = slot_has_shared and qr1 > qr0
-    h0_total = h0_excl + (1 if slot_has_shared else 0)
-
-    rank_offsets_dev = packed[0] if packed is not None else None
-    rank_offsets_host = packed[1] if packed is not None else None
-    eff_max_rows = int(packed[2]) if packed is not None else local_rows
-    if eff_max_rows <= 0:
-        eff_max_rows = local_rows
-
-    req_out_bytes = batch * max(local_rows, eff_max_rows) * eff_full_heads * OVERLAP_HEAD_DIM * 2
-    req_qkv_bytes = 3 * batch * eff_s_total * max(h0_total + tail_i, 1) * OVERLAP_HEAD_DIM * 2
-    ws = _get_workspace(
-        group_name,
-        hidden_states.device,
-        req_qkv_bytes=req_qkv_bytes,
-        req_out_bytes=req_out_bytes,
-    )
-
-    if qkv_fallback is not None:
-        qkv_c0, qkv_c1 = qkv_fallback
-    else:
-        if ws is None or ws.world_size != world_size:
-            raise RuntimeError(
-                f"SymmetricMemory workspace missing for paired-Q QKV slot on group={group_name!r}"
-            )
-        n_c0 = 3 * batch * eff_s_total * h0_total * OVERLAP_HEAD_DIM
-        n_c1 = 3 * batch * eff_s_total * tail_i * OVERLAP_HEAD_DIM
-        base = int(elem_offset)
-        qkv_c0 = (
-            ws.local_bf16[base : base + n_c0].view(
-                3, batch, eff_s_total, h0_total, OVERLAP_HEAD_DIM
-            )
-            if h0_total > 0
-            else None
-        )
-        qkv_c1 = (
-            ws.local_bf16[base + n_c0 : base + n_c0 + n_c1].view(
-                3, batch, eff_s_total, tail_i, OVERLAP_HEAD_DIM
-            )
-            if tail_i > 0
-            else None
-        )
-
-    # Pure NCCL fallback when symm_mem workspace is unavailable.
-    if ws is None or ws.world_size != world_size or req_out_bytes > ws.out_slot_bytes:
-        out0 = (
-            _run_flashinfer_chunk(
-                qkv_c0,
-                s_run,
-                scale,
-                layer_idx=layer_idx,
-                head_offset=-1 if has_shared else int(own_head_offset),
-                last_head_q_tile_start=int(q_tile_start) if has_shared else -1,
-                last_head_q_tile_end=int(q_tile_end) if has_shared else -1,
-                last_head_row_start=qr0 if has_shared else -1,
-                last_head_row_end=qr1 if has_shared else -1,
-            )
-            if qkv_c0 is not None
-            else None
-        )
-        out1 = (
-            _run_flashinfer_chunk(
-                qkv_c1,
-                s_run,
-                scale,
-                layer_idx=layer_idx,
-                head_offset=int(own_head_offset) + h0_excl,
-            )
-            if qkv_c1 is not None
-            else None
-        )
-        out0_excl = out0[:, :, :h0_excl, :] if (out0 is not None and h0_excl > 0) else None
-        out0_sh = (
-            out0[:, :, h0_excl : h0_excl + 1, :] if (out0 is not None and has_shared) else None
-        )
-        return _fallback_paired_out(
-            out0_excl,
-            out1,
-            out0_sh,
-            group_name=group_name,
-            world_size=world_size,
-            batch=batch,
-            local_rows=local_rows,
-            s_run=s_run,
-            eff_full_heads=eff_full_heads,
-            own_head_offset=int(own_head_offset),
-            h_excl=h_excl_i,
-            shared_global_head=sh_head_i,
-            q_row_start=qr0,
-            q_row_end=qr1,
-            rank_offsets_host=rank_offsets_host,
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
-        )
-
-    compute_stream = torch.cuda.current_stream(hidden_states.device)
-    slot_out, ptrs_gpu, out_elem_offset = ws.next_out_slot()
-    ptrs_host = ws.out_peer_ptrs_host[slot_out]
-    n_out_elems = batch * local_rows * eff_full_heads * OVERLAP_HEAD_DIM
-    dst_local = ws.out_local_bf16[out_elem_offset : out_elem_offset + n_out_elems].view(
-        batch, local_rows, eff_full_heads, OVERLAP_HEAD_DIM
-    )
-    local_tok_start = (
-        int(rank_offsets_host[ws.rank]) if rank_offsets_host is not None else (ws.rank * local_rows)
-    )
-    ce = _get_ce_scatter(hidden_states.device, world_size=world_size, h_full=eff_full_heads)
-    can_ce = ce.available and (rank_offsets_dev is None or rank_offsets_host is not None)
-    use_p1_fix = _p1_fix_enabled()
-    local_copy_mode = resolve_local_out_copy_mode()
-    use_async_local_ce = can_ce and (local_copy_mode == "ce_async")
-    skip_self_ce = (not use_async_local_ce) and use_p1_fix
-    skip_pad_memset_ce = use_p1_fix or use_async_local_ce
-
-    # 1. Chunk 0 FMHA on compute_stream (h0_excl full heads + 1 paired shared head with Q bounds).
-    out0: Optional[torch.Tensor] = None
-    out0_excl: Optional[torch.Tensor] = None
-    out0_sh: Optional[torch.Tensor] = None
-    if qkv_c0 is not None:
-        out0 = _run_flashinfer_chunk(
-            qkv_c0,
-            s_run,
-            scale,
-            layer_idx=layer_idx,
-            head_offset=-1 if has_shared else int(own_head_offset),
-            last_head_q_tile_start=int(q_tile_start) if has_shared else -1,
-            last_head_q_tile_end=int(q_tile_end) if has_shared else -1,
-            last_head_row_start=qr0 if has_shared else -1,
-            last_head_row_end=qr1 if has_shared else -1,
-        )
-        if h0_excl > 0:
-            out0_excl = out0[:, :, :h0_excl, :]
-        if has_shared:
-            out0_sh = out0[:, :, h0_excl : h0_excl + 1, :]
-
-    # 2. Async CE DMA of Chunk 0 (exclusive heads + disjoint shared-head rows on same CE streams!).
-    used_ce_c0 = False
-    if out0_excl is not None:
-        if can_ce:
-            ce.launch_async(
-                out0_excl,
-                ptrs_host,
-                ws.rank,
-                local_rows,
-                int(own_head_offset),
-                compute_stream,
-                chunk_idx=0,
-                rank_offsets_host=rank_offsets_host,
-                skip_self=skip_self_ce,
-                skip_pad_memset=skip_pad_memset_ce,
-                shared_out=out0_sh,
-                shared_dst_head=sh_head_i,
-                shared_q_row_start=qr0,
-                shared_q_row_end=qr1,
-            )
-            used_ce_c0 = True
-        else:
-            _launch_tail_v8_or_fallback(
-                out0_excl.contiguous(),
-                ws,
-                slot_out,
-                ptrs_gpu,
-                ptrs_host,
-                local_rows,
-                int(own_head_offset),
-                eff_full_heads,
-                compute_stream,
-                rank_offsets=rank_offsets_dev,
-                rank_offsets_host=rank_offsets_host,
-                max_rows=eff_max_rows,
-            )
-            if out0_sh is not None:
-                _launch_shared_out_scatter_v8_or_fallback(
-                    out0_sh[:, qr0:qr1, :, :].contiguous(),
-                    ws,
-                    slot_out,
-                    ptrs_gpu,
-                    rank_offsets_host,
-                    local_rows,
-                    qr0,
-                    sh_head_i,
-                    eff_full_heads,
-                )
-    elif out0_sh is not None:
-        _launch_shared_out_scatter_v8_or_fallback(
-            out0_sh[:, qr0:qr1, :, :].contiguous(),
-            ws,
-            slot_out,
-            ptrs_gpu,
-            rank_offsets_host,
-            local_rows,
-            qr0,
-            sh_head_i,
-            eff_full_heads,
-        )
-
-    # 3. Chunk 1 FMHA (tail exclusive head(s), default 1 head) concurrently with Chunk-0 CE DMA!
-    # Target A: use direct destination-aware P2P epilogue scatter when static-certified & mode != "ce4".
-    dst_head_off1 = int(own_head_offset) + h0_excl
-    out1: Optional[torch.Tensor] = None
-    used_direct_p2p_c1 = False
-    if qkv_c1 is not None:
-        s_pad_c1 = int(qkv_c1.shape[2])
-        q1_sl = qkv_c1[0, :, :s_run, :, :] if s_run < s_pad_c1 else qkv_c1[0]
-        k1_sl = qkv_c1[1, :, :s_run, :, :] if s_run < s_pad_c1 else qkv_c1[1]
-        v1_sl = qkv_c1[2, :, :s_run, :, :] if s_run < s_pad_c1 else qkv_c1[2]
-        if (
-            mode != "ce4"
-            and batch == 1
-            and world_size == 4
-            and s_run > 0
-            and can_use_dit_attn_direct_p2p_scatter(
-                q1_sl,
-                k1_sl,
-                v1_sl,
-                scale,
-                layer_idx=layer_idx,
-                head_offset=dst_head_off1,
-                world_size=world_size,
-            )
-        ):
-            r1_eff, r2_eff, r3_eff, r4_eff = _resolve_four_peer_boundaries(
-                rank_offsets_host, local_rows
-            )
-            run_dit_attn_cute_static_p2p_scatter(
-                q1_sl,
-                k1_sl,
-                v1_sl,
-                ptrs_gpu,
-                r1_eff,
-                r2_eff,
-                r3_eff,
-                r4_eff,
-                ws.rank,
-                dst_head_off1,
-                eff_full_heads,
-                scale,
-                layer_idx=layer_idx,
-            )
-            used_direct_p2p_c1 = True
-            _bump_r4_stat("direct_p2p_c1_paired")
-        if (
-            not used_direct_p2p_c1
-            and mode != "ce4"
-            and batch == 1
-            and world_size == 4
-            and s_run > 0
-            and can_use_dit_attn_runtime_direct_p2p_scatter(
-                q1_sl,
-                k1_sl,
-                v1_sl,
-                scale,
-                layer_idx=layer_idx,
-                head_offset=dst_head_off1,
-                world_size=world_size,
-            )
-        ):
-            r1_eff, r2_eff, r3_eff, r4_eff = _resolve_four_peer_boundaries(
-                rank_offsets_host, local_rows
-            )
-            covered_rows = ((s_run + 511) // 512) * 512
-            if r4_eff <= covered_rows:
-                run_dit_attn_cute_runtime_p2p_scatter(
-                    q1_sl,
-                    k1_sl,
-                    v1_sl,
-                    ptrs_gpu,
-                    r1_eff,
-                    r2_eff,
-                    r3_eff,
-                    r4_eff,
-                    ws.rank,
-                    dst_head_off1,
-                    eff_full_heads,
-                    scale,
-                    layer_idx=layer_idx,
-                    head_offset=dst_head_off1,
-                )
-                used_direct_p2p_c1 = True
-                _bump_r4_stat("runtime_direct_p2p_c1_paired")
-        if not used_direct_p2p_c1:
-            out1 = _run_flashinfer_chunk(
-                qkv_c1,
-                s_run,
-                scale,
-                layer_idx=layer_idx,
-                head_offset=dst_head_off1,
-            )
-
-    # 4. Stream-7 SM100 local copy for Chunk 0 ONLY when skip_self_ce=True (v8_stream7 fallback).
-    if used_ce_c0 and skip_self_ce:
-        if out0_excl is not None:
-            _launch_local_copy_v8_or_fallback(
-                out0_excl,
-                dst_local,
-                local_tok_start,
-                int(own_head_offset),
-                zero_all_pad_heads=False,
-            )
-        if out0_sh is not None:
-            valid_local_rows = max(0, min(local_rows, s_run - local_tok_start))
-            ov0 = max(qr0, local_tok_start)
-            ov1 = min(qr1, local_tok_start + valid_local_rows)
-            if ov1 > ov0:
-                dst_local[
-                    :,
-                    ov0 - local_tok_start : ov1 - local_tok_start,
-                    sh_head_i : sh_head_i + 1,
-                    :,
-                ].copy_(out0_sh[:, ov0:ov1, :, :])
-
-    # 5. Chunk 1 P2P tail: skipped when direct P2P epilogue scatter already populated all 4 peers.
-    used_ce_c1 = False
-    did_inline_pad_zero = False
-    if out1 is not None and not used_direct_p2p_c1:
-        if mode == "ce4" and can_ce:
-            ce.launch_async(
-                out1,
-                ptrs_host,
-                ws.rank,
-                local_rows,
-                dst_head_off1,
-                compute_stream,
-                chunk_idx=1,
-                rank_offsets_host=rank_offsets_host,
-                skip_self=skip_self_ce,
-                skip_pad_memset=skip_pad_memset_ce,
-            )
-            used_ce_c1 = True
-            _bump_r4_stat("ce4_c1_paired")
-            if skip_self_ce:
-                _launch_local_copy_v8_or_fallback(
-                    out1,
-                    dst_local,
-                    local_tok_start,
-                    dst_head_off1,
-                    zero_all_pad_heads=True,
-                )
-                did_inline_pad_zero = True
-        else:
-            _launch_tail_v8_or_fallback(
-                out1,
-                ws,
-                slot_out,
-                ptrs_gpu,
-                ptrs_host,
-                local_rows,
-                dst_head_off1,
-                eff_full_heads,
-                compute_stream,
-                rank_offsets=rank_offsets_dev,
-                rank_offsets_host=rank_offsets_host,
-                max_rows=eff_max_rows,
-            )
-            _bump_r4_stat("tail_v8_c1_paired")
-
-    # 6. Join all async CE streams onto compute_stream before Barrier 2.
-    if used_ce_c0:
-        ce.join_stream(compute_stream, chunk_idx=0, skip_self=skip_self_ce)
-    if used_ce_c1:
-        ce.join_stream(compute_stream, chunk_idx=1, skip_self=skip_self_ce)
-
-    if layer_idx >= 0:
-        record_phase_b_end(group_name, layer_idx)
-    ws.handle.barrier(channel=2 + slot_out, timeout_ms=_DEFAULT_TIMEOUT_MS)
-    if layer_idx >= 0:
-        record_phase_a_start(group_name, layer_idx)
-
-    # 7. Race-free post-Barrier-2 trailing pad zeroing on tail rank.
-    if (
-        skip_pad_memset_ce
-        and (used_ce_c0 or used_ce_c1 or used_direct_p2p_c1)
-        and not did_inline_pad_zero
-    ):
-        valid_local_rows = max(0, min(local_rows, s_run - local_tok_start))
-        if valid_local_rows < local_rows:
-            dst_local[:, valid_local_rows:local_rows, :, :].zero_()
-
-    return dst_local
-
-
-@torch.library.custom_op(
-    "trtllm::minimax_h3_v2_ulysses_fmha_p2p_out_overlap_frac_slot_u4",
-    mutates_args=(),
-    device_types="cuda",
-    tags=(torch.Tag.needs_fixed_stride_order,),
-)
-def h3_ulysses_fmha_p2p_out_overlap_frac_slot(
-    qkv_token: torch.Tensor,
-    hidden_states: torch.Tensor,
-    group_name: str,
-    world_size: int,
-    scale: float,
-    layer_idx: int = -1,
-    full_heads: int = 0,
-    valid_seq_len: int = -1,
-) -> torch.Tensor:
-    """Explicit Fractional-Q FMHA + overlapped 3-peer remote CE DMA + SM100 v8 scatter custom op."""
-    del qkv_token
-    entry = pop_pending_split_qkv_slot(group_name)
-    if entry is None:
-        raise RuntimeError(
-            f"Missing pending frac-QKV P2P slot for group={group_name!r}; "
-            "qkv_qk_rope_p2p_frac_slot_cute must run immediately before "
-            "h3_ulysses_fmha_p2p_out_overlap_frac_slot."
-        )
-    return _run_ulysses_fmha_p2p_out_overlap_frac_entry(
-        entry=entry,
-        hidden_states=hidden_states,
-        group_name=group_name,
-        world_size=world_size,
-        scale=scale,
-        layer_idx=layer_idx,
-        full_heads=full_heads,
-        valid_seq_len=valid_seq_len,
-    )
-
-
-@h3_ulysses_fmha_p2p_out_overlap_frac_slot.register_fake
-def _(
-    qkv_token: torch.Tensor,
-    hidden_states: torch.Tensor,
-    group_name: str,
-    world_size: int,
-    scale: float,
-    layer_idx: int = -1,
-    full_heads: int = 0,
-    valid_seq_len: int = -1,
-) -> torch.Tensor:
-    del qkv_token, group_name, world_size, scale, layer_idx, valid_seq_len
-    batch, local_rows = hidden_states.shape[:2]
-    eff_full_heads = full_heads if full_heads > 0 else OVERLAP_H_FULL
-    return hidden_states.new_empty((batch, local_rows, eff_full_heads, OVERLAP_HEAD_DIM))
-
-
 # =============================================================================
 # 5. Generic Backend-Agnostic Paired Custom Ops (FA4 / CUTEDSL NHD Backends)
 # =============================================================================
@@ -4373,7 +3012,7 @@ def h3_ulysses_p2p_out_overlap_begin(
     """
     batch, s_in, _, head_dim = out0.shape
     if batch == 0 or local_rows == 0:
-        _PENDING_OVERLAP[group_name] = ("empty",)
+        ensure_u4_runtime_state().pending_overlap[group_name] = ("empty",)
         return out0.new_empty((1,), dtype=torch.uint8)
 
     rank_offsets_i32, rank_offsets_host, eff_max_rows = _resolve_rank_offsets_state(
@@ -4403,7 +3042,7 @@ def h3_ulysses_p2p_out_overlap_begin(
         group_name, out0.device, req_qkv_bytes=req_qkv_bytes, req_out_bytes=req_out_bytes
     )
     if ws is None or ws.world_size != world_size or req_out_bytes > ws.out_slot_bytes:
-        _PENDING_OVERLAP[group_name] = (
+        ensure_u4_runtime_state().pending_overlap[group_name] = (
             "fallback_nccl",
             out0,
             dst_head_offset,
@@ -4430,7 +3069,7 @@ def h3_ulysses_p2p_out_overlap_begin(
             chunk_idx=0,
             rank_offsets_host=rank_offsets_host,
         )
-        _PENDING_OVERLAP[group_name] = (
+        ensure_u4_runtime_state().pending_overlap[group_name] = (
             "ce4",
             slot,
             elem_offset,
@@ -4457,7 +3096,7 @@ def h3_ulysses_p2p_out_overlap_begin(
             rank_offsets_host=rank_offsets_host,
             max_rows=eff_max_rows,
         )
-        _PENDING_OVERLAP[group_name] = (
+        ensure_u4_runtime_state().pending_overlap[group_name] = (
             "sync",
             slot,
             elem_offset,
@@ -4515,7 +3154,8 @@ def h3_ulysses_p2p_out_overlap_finish(
     """
     del token  # Explicit FX/Inductor data dependency edge from begin -> finish.
     batch, _, _, head_dim = out1.shape
-    pending = _PENDING_OVERLAP.pop(group_name, None)
+    state = get_u4_runtime_state()
+    pending = state.pending_overlap.pop(group_name, None) if state is not None else None
     if pending is None:
         raise RuntimeError(
             f"h3_ulysses_p2p_out_overlap_finish called without matching begin for {group_name!r}."
@@ -4627,9 +3267,5 @@ try:  # Enforce strict Inductor ordering for paired custom ops on PyTorch 2.6+.
         torch.ops.trtllm.minimax_h3_v2_ulysses_fmha_p2p_out_overlap_slot_u4.default,
         _EffectType.ORDERED,
     )
-    _register_effectful_op(
-        torch.ops.trtllm.minimax_h3_v2_ulysses_fmha_p2p_out_overlap_frac_slot_u4.default,
-        _EffectType.ORDERED,
-    )
-except Exception:  # noqa: BLE001
+except (ImportError, AttributeError, RuntimeError):
     pass

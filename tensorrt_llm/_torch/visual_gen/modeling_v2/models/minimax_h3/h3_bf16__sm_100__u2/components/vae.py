@@ -17,7 +17,6 @@
 
 """MiniMax-H3 Video & Audio VAE fused decoder wiring (FP16 & BF16; FA4/cuDNN/FlashInfer)."""
 
-import os
 import types
 
 import torch
@@ -49,7 +48,6 @@ from ..ops.vae import (
     h3_vae_attn_cute,
     h3_vae_cudnn_sdpa,
     h3_vae_fa4,
-    h3_vae_flashinfer,
     h3_vae_qk_norm_rope,
     h3_vae_qkv_qk_rope,
     h3_vae_rmsnorm,
@@ -60,16 +58,6 @@ from ..ops.vae import (
 from .tiled_vae import TiledAutoencoderKLMiniMaxH3
 
 _ROPE_CACHE_MAX_ENTRIES = 16
-
-_FLASHINFER_BACKEND_ALIASES: dict[str, str] = {
-    "flashinfer": "auto",
-    "flashinfer_auto": "auto",
-    "flashinfer_fa2": "fa2",
-    "flashinfer_fa3": "fa3",
-    "flashinfer_cudnn": "cudnn",
-    "flashinfer_trtllm": "trtllm-gen",
-    "flashinfer_trtllm_gen": "trtllm-gen",
-}
 
 # SM100 CuTe-DSL D=64 attention aliases ->
 #   (two_cta, bounded_qk, legacy_2cta, persistent, poly_mode, prescaled_q).
@@ -88,58 +76,32 @@ _CUTE_ATTN_BACKEND_ALIASES: dict[str, tuple[bool, bool, bool, bool, str, bool]] 
 
 
 def _resolve_vae_compute_dtype(default: torch.dtype = torch.float16) -> torch.dtype:
-    """Select Video VAE compute precision, preserving stock ``torch.float16`` by default."""
-    raw = os.environ.get("TRTLLM_H3_VAE_DTYPE", "").strip().lower()
-    if not raw:
-        return default
-    if raw in ("fp16", "float16", "half"):
-        return torch.float16
-    if raw in ("bf16", "bfloat16"):
-        return torch.bfloat16
-    raise ValueError(f"Unsupported TRTLLM_H3_VAE_DTYPE={raw!r}; expected 'fp16' or 'bf16'.")
+    """Return Video VAE compute precision (stock ``torch.float16``)."""
+    return default
 
 
 def _resolve_vae_cute_fma_pairs(*, default: int = 4) -> int:
-    """Resolve hybrid FMA-poly pair count (0..8) for CuTe-DSL D=64 attention."""
-    raw = os.environ.get("TRTLLM_H3_VAE_CUTE_FMA_PAIRS", "").strip()
-    if not raw:
-        return max(0, min(8, int(default)))
-    try:
-        val = int(raw)
-    except ValueError as exc:
-        raise ValueError(
-            f"Unsupported TRTLLM_H3_VAE_CUTE_FMA_PAIRS={raw!r}; expected integer in 0..8."
-        ) from exc
-    return max(0, min(8, val))
+    """Return hybrid FMA-poly pair count (0..8) for CuTe-DSL D=64 attention."""
+    return max(0, min(8, int(default)))
 
 
 def _resolve_vae_attn_backend(
     compute_dtype: torch.dtype,
     attn_backend: str | None = None,
 ) -> tuple[str, str | None]:
-    """Resolve ``(backend, subbackend)`` for Video VAE blocks (defaults to stock ``sdpa``)."""
-    raw = os.environ.get("TRTLLM_H3_VAE_ATTN_BACKEND", "").strip().lower()
-    if not raw and attn_backend is not None:
-        raw = str(attn_backend).strip().lower()
+    """Resolve ``(backend, subbackend)`` for Video VAE blocks."""
+    del compute_dtype
+    raw = str(attn_backend).strip().lower() if attn_backend is not None else ""
     if not raw:
         return "sdpa", None
     if raw in ("fa4", "cudnn", "sdpa"):
         return raw, None
     if raw in _CUTE_ATTN_BACKEND_ALIASES:
         return "cute", raw
-    if raw in _FLASHINFER_BACKEND_ALIASES:
-        return "flashinfer", _FLASHINFER_BACKEND_ALIASES[raw]
     valid = ", ".join(
-        f"'{name}'"
-        for name in (
-            "cudnn",
-            "fa4",
-            "sdpa",
-            *_FLASHINFER_BACKEND_ALIASES.keys(),
-            *_CUTE_ATTN_BACKEND_ALIASES.keys(),
-        )
+        f"'{name}'" for name in ("cudnn", "fa4", "sdpa", *_CUTE_ATTN_BACKEND_ALIASES.keys())
     )
-    raise ValueError(f"Unsupported TRTLLM_H3_VAE_ATTN_BACKEND={raw!r}; expected one of {valid}.")
+    raise ValueError(f"Unsupported Video VAE attention backend {raw!r}; expected one of {valid}.")
 
 
 def _attn_has_weightless_qk_rmsnorm(attn) -> bool:
@@ -157,8 +119,7 @@ def _attn_has_weightless_qk_rmsnorm(attn) -> bool:
 
 
 def _reuse_out_buffer_enabled() -> bool:
-    raw = os.environ.get("TRTLLM_H3_VAE_REUSE_OUT_BUF", "1").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    return True
 
 
 def _audio_vae_channels_last_enabled() -> bool:
@@ -166,8 +127,7 @@ def _audio_vae_channels_last_enabled() -> bool:
 
 
 def _audio_vae_fast_depthwise_enabled() -> bool:
-    raw = os.environ.get("TRTLLM_H3_AUDIO_VAE_FAST_DEPTHWISE", "0").strip().lower()
-    return raw not in ("0", "false", "off", "no")
+    return True
 
 
 class MiniMaxH3FusedVideoAttnProcessor:
@@ -181,7 +141,7 @@ class MiniMaxH3FusedVideoAttnProcessor:
         *,
         compute_dtype: torch.dtype = torch.float16,
         attn_mode: str | None = None,
-        flashinfer_backend: str | None = None,
+        attn_variant: str | None = None,
     ) -> None:
         self._attention_backend = attention_backend
         self._parallel_config = parallel_config
@@ -195,9 +155,8 @@ class MiniMaxH3FusedVideoAttnProcessor:
             resolved_mode, resolved_sub = _resolve_vae_attn_backend(compute_dtype)
         else:
             resolved_mode = attn_mode
-            resolved_sub = flashinfer_backend
+            resolved_sub = attn_variant
         self._attn_mode = resolved_mode
-        self._flashinfer_backend = resolved_sub if resolved_mode == "flashinfer" else None
         self._cute_variant = resolved_sub if resolved_mode == "cute" else None
         (
             cute_two_cta,
@@ -210,9 +169,7 @@ class MiniMaxH3FusedVideoAttnProcessor:
             self._cute_variant or "cute_1cta",
             (False, False, False, False, "v2_deg3", False),
         )
-        explicit_env_override = bool(
-            os.environ.get("TRTLLM_H3_VAE_ATTN_BACKEND", "").strip() or attn_mode is not None
-        )
+        explicit_env_override = attn_mode is not None
         weightless_qk_ok = attn is None or _attn_has_weightless_qk_rmsnorm(attn)
         if cute_bounded_qk and not weightless_qk_ok:
             logger.warning(
@@ -236,7 +193,6 @@ class MiniMaxH3FusedVideoAttnProcessor:
             default=3 if self._cute_persistent else 4
         )
         self._use_cute_attn = resolved_mode == "cute" and h3_vae_attn_cute.available()
-        self._use_flashinfer = resolved_mode == "flashinfer" and h3_vae_flashinfer.available()
         fallback_to_cudnn = (
             resolved_mode == "cute" and not self._use_cute_attn and compute_dtype == torch.bfloat16
         )
@@ -246,7 +202,6 @@ class MiniMaxH3FusedVideoAttnProcessor:
         self._use_fa4 = (
             resolved_mode == "fa4"
             and not self._use_cute_attn
-            and not self._use_flashinfer
             and not self._use_cudnn_sdpa
             and h3_vae_fa4.available()
         )
@@ -339,16 +294,6 @@ class MiniMaxH3FusedVideoAttnProcessor:
                 poly_mode=self._cute_poly_mode,
                 prescaled_q=q_is_prescaled,
             )
-        elif h3_vae_flashinfer.can_use(
-            query,
-            key,
-            value,
-            enabled=self._use_flashinfer,
-            attn_mask=None,
-            backend=self._attention_backend,
-            parallel_config=self._parallel_config,
-        ):
-            hidden_states = h3_vae_flashinfer(query, key, value, backend=self._flashinfer_backend)
         elif h3_vae_cudnn_sdpa.can_use(
             query,
             key,
@@ -633,7 +578,7 @@ def install_fused_vae_norms(
         compute_dtype = blocks[0].attn.to_q.weight.dtype
         if compute_dtype not in (torch.float16, torch.bfloat16):
             compute_dtype = torch.float16
-    attn_mode, fi_backend = _resolve_vae_attn_backend(compute_dtype, attn_backend=attn_backend)
+    attn_mode, attn_variant = _resolve_vae_attn_backend(compute_dtype, attn_backend=attn_backend)
     fused_blocks = []
 
     for idx, block in enumerate(blocks):
@@ -667,7 +612,7 @@ def install_fused_vae_norms(
             attn=attn,
             compute_dtype=compute_dtype,
             attn_mode=attn_mode,
-            flashinfer_backend=fi_backend,
+            attn_variant=attn_variant,
         )
 
         defer = cross_block_fusion and (idx < num_blocks - 1)
@@ -690,7 +635,7 @@ def install_fused_vae_norms(
     decoder._fused_vae_norms_installed = True
     logger.info(
         f"MiniMax-H3 Video VAE: installed packed QKV + Blackwell CuTe-DSL QKV+QK-Norm+RoPE "
-        f"(dtype={compute_dtype}, attn={attn_mode}, fi_backend={fi_backend}, "
+        f"(dtype={compute_dtype}, attn={attn_mode}, variant={attn_variant}, "
         f"qkv_cute_avail={h3_vae_qkv_qk_rope.available()}) + Triton R1_w4 Resid/RMSNorm "
         f"(cross_block_fusion={cross_block_fusion}) + cached 3D RoPE on {num_blocks} blocks."
     )
@@ -1139,11 +1084,7 @@ def _install_audio_vae_fast_path(
     fast_depthwise: bool = False,
 ) -> dict[str, int]:
     """Install opt-in Audio VAE fused NCL depthwise path (default OFF in shared code)."""
-    env_raw = os.environ.get("TRTLLM_H3_AUDIO_VAE_FAST_DEPTHWISE")
-    if env_raw is not None and env_raw.strip() != "":
-        use_fast_dw = env_raw.strip().lower() not in ("0", "false", "off", "no")
-    else:
-        use_fast_dw = bool(fast_depthwise)
+    use_fast_dw = bool(fast_depthwise)
     stats = install_audio_vae_optimizations(
         audio_vae,
         channels_last=False,
@@ -1182,17 +1123,13 @@ def _prepare_audio_vae_decoder(audio_vae, *, fast_depthwise: bool = False) -> in
     return removed
 
 
-_PIXEL_NORM_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
-_LATENT_NORM_CACHE: dict[
-    tuple[torch.device, tuple[int, ...], tuple[float, ...], tuple[float, ...]],
-    tuple[torch.Tensor, torch.Tensor],
-] = {}
-
-
 def _get_cached_pixel_norm(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     """Cache pixel denormalization constants on device to avoid pageable H2D stream syncs."""
+    from ..runtime_state import get_u2_runtime_state
+
     dev = torch.device(device)
-    entry = _PIXEL_NORM_CACHE.get(dev)
+    state = get_u2_runtime_state()
+    entry = state.pixel_norm_cache.get(dev) if state is not None else None
     if entry is None:
         with torch.inference_mode(False), torch.no_grad():
             pixel_mean = torch.tensor(MINIMAX_H3_PIXEL_MEAN, dtype=torch.float32, device=dev).view(
@@ -1202,7 +1139,8 @@ def _get_cached_pixel_norm(device: torch.device) -> tuple[torch.Tensor, torch.Te
                 1, -1, 1, 1, 1
             )
         entry = (pixel_mean, pixel_std)
-        _PIXEL_NORM_CACHE[dev] = entry
+        if state is not None:
+            state.pixel_norm_cache[dev] = entry
     return entry
 
 
@@ -1216,15 +1154,19 @@ def _get_cached_latent_norm(
     mean_vals = tuple(vae.config.latents_mean)
     std_vals = tuple(vae.config.latents_std)
     key = (dev, shape, mean_vals, std_vals)
-    entry = _LATENT_NORM_CACHE.get(key)
+    from ..runtime_state import get_u2_runtime_state
+
+    _u2_state = get_u2_runtime_state()
+    entry = _u2_state.latent_norm_cache.get(key) if _u2_state is not None else None
     if entry is None:
         with torch.inference_mode(False), torch.no_grad():
             mean_t = torch.tensor(mean_vals, dtype=torch.float32, device=dev).view(shape)
             std_t = torch.tensor(std_vals, dtype=torch.float32, device=dev).view(shape)
         entry = (mean_t, std_t)
-        if len(_LATENT_NORM_CACHE) >= 16:
-            _LATENT_NORM_CACHE.clear()
-        _LATENT_NORM_CACHE[key] = entry
+        if _u2_state is not None:
+            if len(_u2_state.latent_norm_cache) >= 16:
+                _u2_state.latent_norm_cache.clear()
+            _u2_state.latent_norm_cache[key] = entry
     return entry
 
 

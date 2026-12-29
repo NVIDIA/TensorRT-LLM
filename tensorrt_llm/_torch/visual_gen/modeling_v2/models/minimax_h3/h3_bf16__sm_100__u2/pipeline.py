@@ -5,9 +5,9 @@
 
 from __future__ import annotations
 
+import contextvars
 import gc
 import math
-import os
 import threading
 import time
 from collections.abc import Iterator
@@ -64,6 +64,7 @@ from .ops.graph_off_policy import (
     is_graph_off_config,
     require_graph_off_config,
 )
+from .runtime_state import U2RuntimeState, u2_runtime_state_context
 
 if TYPE_CHECKING:
     from .text_encoder_tp import MiniMaxH3TensorParallelTextEncoder
@@ -127,14 +128,9 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
             and torch.cuda.is_available()
             and get_sm_version() in (100, 103)
         )
-        fast_bcast_raw = os.environ.get("TRTLLM_H3_FAST_PROMPT_BCAST", "1").strip().lower()
-        local_fast_bcast = bool(
-            local_sm100 and (fast_bcast_raw == "" or fast_bcast_raw in ("1", "true", "yes"))
-        )
-        local_refiner_raw = os.environ.get("TRTLLM_H3_LOCAL_TOKEN_REFINER", "1").strip().lower()
-        local_replicate_refiner = bool(
-            local_sm100 and local_refiner_raw not in ("0", "false", "off", "no")
-        )
+        self._runtime_state = U2RuntimeState()
+        local_fast_bcast = local_sm100
+        local_replicate_refiner = local_sm100
         if world_size > 1 and dist.is_initialized():
             backend = str(dist.get_backend()).lower()
             agree_device = (
@@ -191,7 +187,8 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         self._text_encoder_is_fused = False
         self._text_encoder_checkpoint_dir: str | None = None
         self.workflow = pipeline_config.extra_attrs.get("workflow", "fl2va")
-        super().__init__(pipeline_config)
+        with u2_runtime_state_context(self._runtime_state):
+            super().__init__(pipeline_config)
 
     def _init_transformer(self) -> None:
         config = self.pipeline_config.primary_model_config
@@ -543,9 +540,6 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
 
     def _extract_denoise_speed_ratio(self) -> tuple[Optional[float], str]:
         """Extract bit-identical ``speed_R0 / speed_R1`` from denoise telemetry (zero collectives)."""
-        env_ratio = os.environ.get("TRTLLM_H3_VAE_ADAPTIVE_SPEED_RATIO", "").strip()
-        if env_ratio:
-            return float(env_ratio), "env_override"
         transformer = getattr(self, "transformer", None)
         if transformer is not None:
             rebal = getattr(transformer, "_online_rebal", None)
@@ -560,35 +554,10 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         return None, ""
 
     def _resolve_audio_vae_host_rank(self, denoise_ratio: Optional[float]) -> int:
-        """Resolve bit-identical Audio VAE host rank (``0`` or ``1``) across both ranks."""
-        raw = os.environ.get("TRTLLM_H3_AUDIO_VAE_RANK", "").strip().lower()
-        if not raw:
-            _, prof_audio = resolve_vae_post_profile_defaults()
-            raw = (prof_audio or "1").strip().lower()
-        if raw in ("0", "rank0"):
-            return 0
-        if raw in ("1", "rank1"):
-            return 1
-        if raw in ("auto_fast", "auto", "fast", "faster", "adaptive"):
-            env_ratio = os.environ.get("TRTLLM_H3_VAE_ADAPTIVE_SPEED_RATIO", "").strip()
-            if env_ratio:
-                eff_ratio = float(env_ratio)
-            else:
-                vae_ema = (
-                    getattr(self.vae, "_w8_vae_speed_ratio_ema", None)
-                    if self.vae is not None
-                    else None
-                )
-                if vae_ema is not None:
-                    eff_ratio = float(vae_ema)
-                elif denoise_ratio is not None:
-                    eff_ratio = float(denoise_ratio)
-                else:
-                    eff_ratio = 1.0
-            return 0 if eff_ratio >= 0.995 else 1
-        raise ValueError(
-            f"Unsupported TRTLLM_H3_AUDIO_VAE_RANK={raw!r}; expected '0', '1', or 'auto_fast'."
-        )
+        """Resolve bit-identical Audio VAE host rank (deployed profile ``b5_r0_adapt`` -> rank 0)."""
+        del denoise_ratio
+        _, prof_audio = resolve_vae_post_profile_defaults()
+        return 0 if (prof_audio or "0").strip().lower() in ("0", "rank0") else 1
 
     def _prewarm_audio_vae_decoder(self) -> list[tuple[tuple[int, ...], torch.dtype]]:
         """Pre-warm ``audio_vae.decoder`` on any parallel-VAE rank that did not host Audio in warmup."""
@@ -660,42 +629,47 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         return warmed_out
 
     def post_load_weights(self) -> None:
-        prepared_vae = None
-        if self._is_sm100_target and self.vae is not None and self.device.type == "cuda":
-            _prepare_vae_decoder(
-                self.vae,
-                compute_dtype=torch.float16,
-                attn_backend="cute_1cta_pers_v2_deg3_prescaled",
-                use_cute_norm=True,
-            )
-            prepared_vae = self.vae
-            self.vae = None
-        try:
-            super().post_load_weights()
-        finally:
-            if prepared_vae is not None:
-                self.vae = prepared_vae
-        if self.transformer is not None:
-            for module in self.transformer.modules():
-                if hasattr(module, "refresh_qk_norm_policy"):
-                    module.refresh_qk_norm_policy()
-            if self._is_sm100_target and hasattr(self.transformer, "configure_u2_asymmetry"):
-                self.transformer.configure_u2_asymmetry(device=self.device)
-        if self._is_sm100_target:
-            if (
-                getattr(self, "_parallel_vae_enabled", False)
-                and self.vae is not None
-                and getattr(self.vae, "tile_parallel_group", None) is not None
-                and not getattr(self.vae, "rank0_only_output", False)
-            ):
-                self.vae.configure_parallel(
-                    group=self.vae.tile_parallel_group,
-                    rank0_only_output=True,
+        with u2_runtime_state_context(self._runtime_state):
+            prepared_vae = None
+            if self._is_sm100_target and self.vae is not None and self.device.type == "cuda":
+                _prepare_vae_decoder(
+                    self.vae,
+                    compute_dtype=torch.float16,
+                    attn_backend="cute_1cta_pers_v2_deg3_prescaled",
+                    use_cute_norm=True,
                 )
-            if self.audio_vae is not None:
-                _install_audio_vae_fast_path(self.audio_vae, fast_depthwise=True)
+                prepared_vae = self.vae
+                self.vae = None
+            try:
+                super().post_load_weights()
+            finally:
+                if prepared_vae is not None:
+                    self.vae = prepared_vae
+            if self.transformer is not None:
+                for module in self.transformer.modules():
+                    if hasattr(module, "refresh_qk_norm_policy"):
+                        module.refresh_qk_norm_policy()
+                if self._is_sm100_target and hasattr(self.transformer, "configure_u2_asymmetry"):
+                    self.transformer.configure_u2_asymmetry(device=self.device)
+            if self._is_sm100_target:
+                if (
+                    getattr(self, "_parallel_vae_enabled", False)
+                    and self.vae is not None
+                    and getattr(self.vae, "tile_parallel_group", None) is not None
+                    and not getattr(self.vae, "rank0_only_output", False)
+                ):
+                    self.vae.configure_parallel(
+                        group=self.vae.tile_parallel_group,
+                        rank0_only_output=True,
+                    )
+                if self.audio_vae is not None:
+                    _install_audio_vae_fast_path(self.audio_vae, fast_depthwise=True)
 
     def torch_compile(self) -> None:
+        with u2_runtime_state_context(self._runtime_state):
+            self._torch_compile_impl()
+
+    def _torch_compile_impl(self) -> None:
         if not self._is_sm100_target or not is_graph_off_config(self.pipeline_config):
             super().torch_compile()
             return
@@ -710,21 +684,12 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
                 compile_graph_off(block, dynamic=None, fullgraph=tc_config.enable_fullgraph)
                 for block in blocks
             )
-        if (
-            self.audio_vae is not None
-            and self.device.type == "cuda"
-            and os.environ.get("TRTLLM_H3_AUDIO_VAE_COMPILE", "0").strip() != "0"
-        ):
-            if hasattr(self.audio_vae, "decoder") and isinstance(
-                self.audio_vae.decoder, torch.nn.Module
-            ):
-                logger.info("torch.compile: audio_vae.decoder (mode=default)")
-                self.audio_vae.decoder = compile_graph_off(self.audio_vae.decoder)
-            else:
-                logger.info("torch.compile: audio_vae.decode (mode=default)")
-                self.audio_vae.decode = compile_graph_off(self.audio_vae.decode)
 
     def warmup(self) -> None:
+        with u2_runtime_state_context(self._runtime_state):
+            self._warmup_impl()
+
+    def _warmup_impl(self) -> None:
         super().warmup()
         if not self._is_sm100_target:
             return
@@ -772,24 +737,55 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         latent_height: int,
         latent_width: int,
     ) -> torch.Tensor:
-        callback = getattr(self, "_pending_on_allreduce_done", None)
-        try:
-            return decode_video(
-                self.vae,
-                self.offloader,
-                self.device,
-                self.transformer.config.patch_size,
-                rows,
-                num_condition_rows,
-                num_latent_frames,
-                latent_height,
-                latent_width,
-                on_allreduce_done=callback,
-            )
-        finally:
-            self._pending_on_allreduce_done = None
+        with u2_runtime_state_context(self._runtime_state):
+            callback = getattr(self, "_pending_on_allreduce_done", None)
+            try:
+                return decode_video(
+                    self.vae,
+                    self.offloader,
+                    self.device,
+                    self.transformer.config.patch_size,
+                    rows,
+                    num_condition_rows,
+                    num_latent_frames,
+                    latent_height,
+                    latent_width,
+                    on_allreduce_done=callback,
+                )
+            finally:
+                self._pending_on_allreduce_done = None
 
     def _forward(
+        self,
+        *,
+        prompt: str,
+        seed: int,
+        height: int,
+        width: int,
+        num_frames: int,
+        frame_rate: float,
+        num_inference_steps: int,
+        keyframes: Optional[list[Image.Image]] = None,
+        keyframe_anchors: Optional[tuple[str, ...]] = None,
+        references: Optional[list] = None,
+        output_type: str = "pt",
+    ) -> PipelineOutput:
+        with u2_runtime_state_context(self._runtime_state):
+            return self._forward_impl(
+                prompt=prompt,
+                seed=seed,
+                height=height,
+                width=width,
+                num_frames=num_frames,
+                frame_rate=frame_rate,
+                num_inference_steps=num_inference_steps,
+                keyframes=keyframes,
+                keyframe_anchors=keyframe_anchors,
+                references=references,
+                output_type=output_type,
+            )
+
+    def _forward_impl(
         self,
         *,
         prompt: str,
@@ -886,7 +882,8 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
                         randn_exc.append(exc)
 
                 randn_thread = threading.Thread(
-                    target=_draw_cpu_latents,
+                    target=contextvars.copy_context().run,
+                    args=(_draw_cpu_latents,),
                     name="h3-pre-randn-overlap",
                     daemon=True,
                 )
@@ -1207,7 +1204,8 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
             audio_launched = True
             if allow_thread:
                 audio_thread = threading.Thread(
-                    target=_run_audio_body,
+                    target=contextvars.copy_context().run,
+                    args=(_run_audio_body,),
                     name=thread_name,
                     daemon=True,
                 )
@@ -1240,6 +1238,15 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         extra_latents=None,
     ):
         """Overlap Audio VAE decoding on Rank 0, Rank 1, or auto-selected faster rank."""
+        with u2_runtime_state_context(self._runtime_state):
+            return self._decode_latents_impl(latents, decode_fn, extra_latents=extra_latents)
+
+    def _decode_latents_impl(
+        self,
+        latents: torch.Tensor,
+        decode_fn,
+        extra_latents=None,
+    ):
         if not self._is_sm100_target:
             return super().decode_latents(latents, decode_fn, extra_latents)
 
@@ -1407,12 +1414,23 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
             self.transformer.reset_online_rebalancer()
         if getattr(self, "vae", None) is not None and hasattr(self.vae, "reset_w8_adaptive_state"):
             self.vae.reset_w8_adaptive_state()
+        if getattr(self, "_runtime_state", None) is not None:
+            self._runtime_state.cleanup()
 
     def sleep(self) -> None:
-        if getattr(self, "_sleep_manager", None) is not None:
-            self._clear_u2_runtime_caches()
-        super().sleep()
+        rt_state = getattr(self, "_runtime_state", None)
+        with u2_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            if getattr(self, "_sleep_manager", None) is not None:
+                self._clear_u2_runtime_caches()
+            super().sleep()
+
+    def wake_up(self) -> None:
+        rt_state = getattr(self, "_runtime_state", None)
+        with u2_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            super().wake_up()
 
     def cleanup(self) -> None:
-        self._clear_u2_runtime_caches()
-        super().cleanup()
+        rt_state = getattr(self, "_runtime_state", None)
+        with u2_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            self._clear_u2_runtime_caches()
+            super().cleanup()

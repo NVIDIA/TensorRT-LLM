@@ -20,10 +20,7 @@ from typing import Any
 
 import torch
 
-try:
-    from tensorrt_llm._utils import get_sm_version as _get_sm_version
-except Exception:  # pragma: no cover - standalone import fallback
-    _get_sm_version = None
+from tensorrt_llm._utils import get_sm_version as _get_sm_version
 
 _CUTE_DSL_AVAILABLE = False
 cute = None
@@ -39,23 +36,6 @@ try:
     _CUTE_DSL_AVAILABLE = True
 except ImportError:
     _CUTE_DSL_AVAILABLE = False
-
-
-_DISPATCH_COUNTS: dict[str, int] = {
-    "sm_p2p_copy_norm_512b": 0,
-    "put_slab_signal": 0,
-}
-
-
-def get_u2_comm_sync_dispatch_counts() -> dict[str, int]:
-    """Return a snapshot of dispatch counts for U2 comm-sync CuTe kernels."""
-    return dict(_DISPATCH_COUNTS)
-
-
-def reset_u2_comm_sync_dispatch_counts() -> None:
-    """Reset dispatch counts for U2 comm-sync CuTe kernels."""
-    for key in _DISPATCH_COUNTS:
-        _DISPATCH_COUNTS[key] = 0
 
 
 def wrap_s32(val: int) -> int:
@@ -359,7 +339,6 @@ def run_sm_p2p_copy_norm_512b(
     fn = _get_compiled_sm_p2p_copy_norm(src_u8.device)
     with torch.cuda.device(src_u8.device), torch.inference_mode(False), torch.no_grad():
         fn(src_i32, dst_i32, 1 if zero_src else 0)
-    _DISPATCH_COUNTS["sm_p2p_copy_norm_512b"] += 1
 
 
 def put_slab_signal_i32(
@@ -383,7 +362,6 @@ def put_slab_signal_i32(
     fn = _get_compiled_put_slab_signal(peer_sig_i32.device)
     with torch.cuda.device(peer_sig_i32.device), torch.inference_mode(False), torch.no_grad():
         fn(peer_sig_i32, int(elem_idx), int(seq_val))
-    _DISPATCH_COUNTS["put_slab_signal"] += 1
 
 
 def precompile_u2_comm_sync_kernels(

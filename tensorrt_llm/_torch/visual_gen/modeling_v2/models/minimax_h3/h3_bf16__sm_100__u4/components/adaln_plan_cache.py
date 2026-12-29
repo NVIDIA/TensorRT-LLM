@@ -12,7 +12,6 @@ preserving request-specific row-to-timestep indices and full dynamic fallback.
 from __future__ import annotations
 
 import math
-import os
 import struct
 from collections import OrderedDict
 from typing import Any, Callable, Hashable, Iterable, Optional, Sequence
@@ -24,23 +23,15 @@ _DEFAULT_MAX_ENTRIES = 2
 
 
 def _env_cache_enabled() -> bool:
-    raw = os.environ.get("H3_ADALN_PLAN_CACHE", "1").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    return True
 
 
 def _env_fast_snapshot_enabled() -> bool:
-    raw = os.environ.get("H3_ADALN_FAST_SNAPSHOT", "1").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    return True
 
 
 def _env_max_entries() -> int:
-    raw = os.environ.get("H3_ADALN_PLAN_CACHE_MAX_ENTRIES")
-    if raw is None:
-        return _DEFAULT_MAX_ENTRIES
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return _DEFAULT_MAX_ENTRIES
+    return _DEFAULT_MAX_ENTRIES
 
 
 def _to_f32_bits(value: float) -> tuple[float, bytes] | None:

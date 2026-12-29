@@ -28,32 +28,25 @@ Design highlights:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import glob
 import json
-import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._utils import get_sm_version as _trtllm_get_sm_version
+from tensorrt_llm.logger import logger as _trtllm_logger
+
 from ..ops.target_policy import get_target_policy
-
-try:
-    from tensorrt_llm._utils import get_sm_version as _trtllm_get_sm_version
-except Exception:  # noqa: BLE001
-    _trtllm_get_sm_version = None
-
-try:
-    from tensorrt_llm.logger import logger as _trtllm_logger
-except Exception:  # noqa: BLE001
-    import logging
-
-    _trtllm_logger = logging.getLogger(__name__)
+from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
 
 # ---------------------------------------------------------------------------
 # MiniMax-H3 projection geometry & dispatch constants
@@ -425,21 +418,13 @@ KNOWN_SM100_SEEDS: dict[tuple[int, int], tuple[AlgoSpec, ...]] = {
 
 
 # ---------------------------------------------------------------------------
-# Environment & hardware helpers
+# Hardware & policy helpers
 # ---------------------------------------------------------------------------
-def _env_flag(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
 def _get_sm_version() -> int:
-    if _trtllm_get_sm_version is not None:
-        try:
-            return int(_trtllm_get_sm_version())
-        except Exception:  # noqa: BLE001
-            pass
+    try:
+        return int(_trtllm_get_sm_version())
+    except (RuntimeError, ValueError, TypeError):
+        pass
     if not torch.cuda.is_available():
         return 0
     major, minor = torch.cuda.get_device_capability()
@@ -447,30 +432,22 @@ def _get_sm_version() -> int:
 
 
 def _get_workspace_bytes() -> int:
-    raw = os.environ.get("H3_CUBLASLT_WORKSPACE_MB", "").strip()
-    if raw:
-        try:
-            mb = max(0, int(raw))
-            return mb * 1024 * 1024
-        except ValueError:
-            pass
     return DEFAULT_WORKSPACE_BYTES
 
 
 def cublaslt_pin_env_enabled(in_features: int, out_features: int) -> bool:
-    """Return True when env switches enable direct cuBLASLt pinning for ``(in_features, out_features)``."""
+    """Return True when target policy enables direct cuBLASLt pinning for ``(in_features, out_features)``."""
     proj = SUPPORTED_PROJECTION_SHAPES.get((int(in_features), int(out_features)))
     policy = get_target_policy()
     if proj == "down_proj":
-        return _env_flag("H3_CUBLASLT_PIN_DOWN", policy.default_cublaslt_pin_down)
+        return bool(policy.default_cublaslt_pin_down)
     if proj == "out_proj":
-        return _env_flag("H3_CUBLASLT_PIN_OUT", policy.default_cublaslt_pin_out)
+        return bool(policy.default_cublaslt_pin_out)
     return False
 
 
 def cublaslt_autotune_enabled() -> bool:
-    """Opt-in runtime warmup autotuning for unseen ``M`` values (default off: zero cold-M stalls)."""
-    return _env_flag("H3_CUBLASLT_AUTOTUNE", False)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -503,7 +480,7 @@ class _CublasLtLib:
             c.cublasLtGetVersion.restype = c_size_t
             try:
                 self.version = int(c.cublasLtGetVersion())
-            except Exception:  # noqa: BLE001
+            except (OSError, RuntimeError, ValueError, ctypes.ArgumentError):
                 self.version = None
 
         c.cublasLtCreate.argtypes = [p_void_p]
@@ -778,26 +755,30 @@ class _CublasLtLib:
         }
 
 
-_LIB_SINGLETON: _CublasLtLib | None = None
-_LIB_LOAD_ATTEMPTED = False
-
-
 def _candidate_cublaslt_paths() -> list[str]:
-    paths: list[str] = ["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"]
-    search_dirs: list[Path] = []
+    paths: list[str] = []
+    seen: set[str] = set()
+    with contextlib.suppress(OSError):
+        with open("/proc/self/maps", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if "libcublasLt.so" in line:
+                    mapped = line.split()[-1]
+                    if mapped.startswith("/") and mapped not in seen:
+                        seen.add(mapped)
+                        paths.append(mapped)
+    for soname in ("libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"):
+        if soname not in seen:
+            seen.add(soname)
+            paths.append(soname)
     torch_root = Path(torch.__file__).resolve().parent
-    search_dirs.append(torch_root / "lib")
     site_root = torch_root.parent
-    search_dirs.append(site_root / "nvidia" / "cublas" / "lib")
-    search_dirs.append(Path("/usr/local/cuda/lib64"))
-    for env_var in ("CUDA_HOME", "CUDA_PATH"):
-        val = os.environ.get(env_var)
-        if val:
-            search_dirs.append(Path(val) / "lib64")
-    for raw_dir in os.environ.get("LD_LIBRARY_PATH", "").split(":"):
-        if raw_dir:
-            search_dirs.append(Path(raw_dir))
-    seen = set(paths)
+    search_dirs = (
+        torch_root / "lib",
+        site_root / "nvidia" / "cublas" / "lib",
+        Path("/usr/local/cuda/lib64"),
+        Path("/usr/lib/aarch64-linux-gnu"),
+        Path("/usr/lib/x86_64-linux-gnu"),
+    )
     for d in search_dirs:
         if not d.is_dir():
             continue
@@ -809,27 +790,22 @@ def _candidate_cublaslt_paths() -> list[str]:
     return paths
 
 
+@lru_cache(maxsize=1)
 def get_cublaslt_lib() -> _CublasLtLib | None:
     """Lazily load and cache ``libcublasLt.so`` with bound ctypes signatures."""
-    global _LIB_SINGLETON, _LIB_LOAD_ATTEMPTED
-    if _LIB_LOAD_ATTEMPTED:
-        return _LIB_SINGLETON
-    _LIB_LOAD_ATTEMPTED = True
     try:
         default_cdll = ctypes.CDLL(None)
         if hasattr(default_cdll, "cublasLtMatmul") and hasattr(
             default_cdll, "cublasLtMatmulAlgoGetHeuristic"
         ):
-            _LIB_SINGLETON = _CublasLtLib(default_cdll, "<RTLD_DEFAULT>")
-            return _LIB_SINGLETON
+            return _CublasLtLib(default_cdll, "<RTLD_DEFAULT>")
     except OSError:
         pass
     for candidate in _candidate_cublaslt_paths():
         try:
             cdll = ctypes.CDLL(candidate)
             if hasattr(cdll, "cublasLtMatmul") and hasattr(cdll, "cublasLtMatmulAlgoGetHeuristic"):
-                _LIB_SINGLETON = _CublasLtLib(cdll, candidate)
-                return _LIB_SINGLETON
+                return _CublasLtLib(cdll, candidate)
         except OSError:
             continue
     return None
@@ -842,15 +818,9 @@ def cublaslt_pinned_bf16_available() -> bool:
     )
 
 
-# ---------------------------------------------------------------------------
-# Per-device handles, shared workspaces, and cached execution plans
-# ---------------------------------------------------------------------------
-_DEVICE_HANDLES: dict[int, ctypes.c_void_p] = {}
-_DEVICE_WORKSPACES: dict[tuple[int, int], torch.Tensor] = {}
-
-
 def _get_device_handle(dev_idx: int) -> ctypes.c_void_p:
-    handle = _DEVICE_HANDLES.get(dev_idx)
+    state = ensure_u8_runtime_state()
+    handle = state.cublaslt_handles.get(dev_idx)
     if handle is not None:
         return handle
     lib = get_cublaslt_lib()
@@ -861,23 +831,23 @@ def _get_device_handle(dev_idx: int) -> ctypes.c_void_p:
         st = lib.cdll.cublasLtCreate(ctypes.byref(h))
     if st != CUBLAS_STATUS_SUCCESS or not h.value:
         raise RuntimeError(f"cublasLtCreate failed on cuda:{dev_idx} with status {st}")
-    _DEVICE_HANDLES[dev_idx] = h
+    state.cublaslt_handles[dev_idx] = h
     return h
 
 
 def _get_device_workspace(dev_idx: int, min_bytes: int) -> tuple[int, int]:
     if min_bytes <= 0:
         return 0, 0
+    state = ensure_u8_runtime_state()
     alloc_bytes = max(int(min_bytes), _get_workspace_bytes())
     key = (dev_idx, alloc_bytes)
-    buf = _DEVICE_WORKSPACES.get(key)
+    buf = state.cublaslt_workspaces.get(key)
     if buf is None:
-        # Reuse any larger already-allocated workspace for this device first.
-        for (d, sz), existing in _DEVICE_WORKSPACES.items():
+        for (d, sz), existing in state.cublaslt_workspaces.items():
             if d == dev_idx and sz >= min_bytes:
                 return int(existing.data_ptr()), int(sz)
         buf = torch.empty((alloc_bytes,), dtype=torch.uint8, device=torch.device("cuda", dev_idx))
-        _DEVICE_WORKSPACES[key] = buf
+        state.cublaslt_workspaces[key] = buf
     return int(buf.data_ptr()), int(buf.numel())
 
 
@@ -1746,7 +1716,14 @@ def probe_alpha_device_vector_beta1(
             "first_rel_l2_vs_fp32": first_rel_l2,
             "algos": valid_specs[:8],
         }
-    except Exception as exc:  # noqa: BLE001
+    except (
+        RuntimeError,
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        ctypes.ArgumentError,
+    ) as exc:
         return {"supported": False, "reason": f"{type(exc).__name__}: {exc}"}
     finally:
         if pref is not None and pref.value:
@@ -1758,17 +1735,7 @@ def probe_alpha_device_vector_beta1(
 # ---------------------------------------------------------------------------
 # Pinned tactic lookup table (JSON config + runtime overrides)
 # ---------------------------------------------------------------------------
-_CONFIG_LOADED = False
-_CONFIG_LOADED_PATH: Path | None = None
-_CONFIG_DATA: dict[str, Any] = {}
-_RUNTIME_ROUTE_OVERRIDES: dict[tuple[int, int, int | None], PinnedRoute] = {}
-_PLAN_CACHE: dict[tuple[int, int, int, int], CachedPlan] = {}
-
-
 def _resolve_config_path() -> Path | None:
-    override = os.environ.get("H3_CUBLASLT_PIN_CONFIG", "").strip()
-    if override:
-        return Path(override)
     return get_target_policy().cublaslt_pin_config_path
 
 
@@ -1776,36 +1743,54 @@ def _apply_r5_route_guard(route: PinnedRoute) -> PinnedRoute:
     return route
 
 
+@lru_cache(maxsize=4)
+def _load_pinned_config_cached(cfg_path_str: str) -> dict[str, Any]:
+    cfg_path = Path(cfg_path_str)
+    if not cfg_path.is_file():
+        return {}
+    try:
+        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        _trtllm_logger.warning(f"cublaslt_pinned_bf16: failed to parse config {cfg_path}: {exc}")
+        return {}
+
+
 def load_pinned_config(path: str | Path | None = None, *, force: bool = False) -> dict[str, Any]:
     """Load the JSON pinned-tactic table (cached per resolved path unless ``force=True``)."""
-    global _CONFIG_LOADED, _CONFIG_DATA, _CONFIG_LOADED_PATH
+    if force:
+        _load_pinned_config_cached.cache_clear()
     cfg_path = Path(path) if path is not None else _resolve_config_path()
-    if _CONFIG_LOADED and not force and path is None and _CONFIG_LOADED_PATH == cfg_path:
-        return _CONFIG_DATA
-    data: dict[str, Any] = {}
-    if cfg_path is not None and cfg_path.is_file():
-        try:
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except Exception as exc:  # noqa: BLE001
-            _trtllm_logger.warning(
-                f"cublaslt_pinned_bf16: failed to parse config {cfg_path}: {exc}"
-            )
-    _CONFIG_DATA = data
-    _CONFIG_LOADED = True
-    _CONFIG_LOADED_PATH = cfg_path
-    return _CONFIG_DATA
+    if cfg_path is None:
+        return {}
+    return _load_pinned_config_cached(str(cfg_path))
 
 
 def clear_plan_cache() -> None:
-    """Destroy cached descriptors and clear ``_PLAN_CACHE`` (call between benchmark runs)."""
-    for plan in _PLAN_CACHE.values():
-        try:
+    """Destroy cached descriptors and clear active cuBLASLt plan cache."""
+    state = get_u8_runtime_state()
+    if state is None:
+        return
+    for plan in list(state.cublaslt_plan_cache.values()):
+        with contextlib.suppress(RuntimeError, OSError, ctypes.ArgumentError):
             plan.destroy()
-        except Exception:  # noqa: BLE001
-            pass
-    _PLAN_CACHE.clear()
+    state.cublaslt_plan_cache.clear()
+
+
+def cleanup_cublaslt_runtime_state(state: Any) -> None:
+    """Destroy cached cuBLASLt plans and device handles owned by ``state``."""
+    for plan in list(state.cublaslt_plan_cache.values()):
+        with contextlib.suppress(RuntimeError, OSError, ctypes.ArgumentError):
+            plan.destroy()
+    state.cublaslt_plan_cache.clear()
+    lib = get_cublaslt_lib()
+    if lib is not None:
+        for hdl in list(state.cublaslt_handles.values()):
+            if hdl and getattr(hdl, "value", None):
+                with contextlib.suppress(RuntimeError, OSError, ctypes.ArgumentError):
+                    lib.cdll.cublasLtDestroy(hdl)
+    state.cublaslt_handles.clear()
+    state.cublaslt_workspaces.clear()
 
 
 def reload_pinned_config(path: str | Path | None = None) -> dict[str, Any]:
@@ -1826,14 +1811,16 @@ def set_runtime_pinned_spec(
     eff_pad = int(pad_to_m) if pad_to_m is not None else None
     if eff_pad is not None and m is not None and eff_pad <= int(m):
         eff_pad = None
-    _RUNTIME_ROUTE_OVERRIDES[
+    ensure_u8_runtime_state().cublaslt_runtime_route_overrides[
         (int(in_features), int(out_features), None if m is None else int(m))
     ] = PinnedRoute(spec=parsed_spec, pad_to_m=eff_pad)
     clear_plan_cache()
 
 
 def clear_runtime_pinned_specs() -> None:
-    _RUNTIME_ROUTE_OVERRIDES.clear()
+    state = get_u8_runtime_state()
+    if state is not None:
+        state.cublaslt_runtime_route_overrides.clear()
     clear_plan_cache()
 
 
@@ -1861,7 +1848,9 @@ def _entry_has_active_route(raw: Any) -> bool:
 def has_active_pin_config(in_features: int, out_features: int) -> bool:
     """Return True when ``(in_features, out_features)`` has calibrated specs or runtime overrides."""
     k, n = int(in_features), int(out_features)
-    for (rk, rn, _), route in _RUNTIME_ROUTE_OVERRIDES.items():
+    _st = get_u8_runtime_state()
+    _overrides = _st.cublaslt_runtime_route_overrides if _st is not None else {}
+    for (rk, rn, _), route in _overrides.items():
         if rk == k and rn == n and (route.spec is not None or route.pad_to_m is not None):
             return True
     entry = _projection_entry(k, n)
@@ -1896,12 +1885,14 @@ def resolve_pinned_route(m: int, n: int, k: int) -> PinnedRoute:
       6. Config JSON ``default_spec``.
     """
     mi, ni, ki = int(m), int(n), int(k)
-    if (ki, ni, mi) in _RUNTIME_ROUTE_OVERRIDES:
-        route = _RUNTIME_ROUTE_OVERRIDES[(ki, ni, mi)]
+    rt = get_u8_runtime_state()
+    overrides = rt.cublaslt_runtime_route_overrides if rt is not None else {}
+    if (ki, ni, mi) in overrides:
+        route = overrides[(ki, ni, mi)]
         pad = route.pad_to_m if (route.pad_to_m is not None and route.pad_to_m > mi) else None
         return PinnedRoute(spec=route.spec, pad_to_m=pad)
-    if (ki, ni, None) in _RUNTIME_ROUTE_OVERRIDES:
-        route = _RUNTIME_ROUTE_OVERRIDES[(ki, ni, None)]
+    if (ki, ni, None) in overrides:
+        route = overrides[(ki, ni, None)]
         pad = route.pad_to_m if (route.pad_to_m is not None and route.pad_to_m > mi) else None
         return PinnedRoute(spec=route.spec, pad_to_m=pad)
 
@@ -2105,7 +2096,7 @@ def validate_pinned_config(
             try:
                 mi = int(k_str)
                 _parse_route_entry(raw_val, mi)
-            except Exception as exc:  # noqa: BLE001
+            except (ValueError, TypeError, KeyError) as exc:
                 errors.append(f"{pname}: invalid exact_m[{k_str!r}]: {exc}")
         for idx, rng in enumerate(entry.get("ranges") or []):
             if not isinstance(rng, Mapping):
@@ -2117,7 +2108,7 @@ def validate_pinned_config(
                 if lo > hi:
                     errors.append(f"{pname}: ranges[{idx}] has min_m={lo} > max_m={hi}")
                 _parse_route_entry(rng, lo)
-            except Exception as exc:  # noqa: BLE001
+            except (ValueError, TypeError, KeyError) as exc:
                 errors.append(f"{pname}: invalid ranges[{idx}]: {exc}")
         for req_m in required_ms:
             if str(int(req_m)) not in exact_m:
@@ -2125,79 +2116,19 @@ def validate_pinned_config(
     return errors
 
 
-def _quick_autotune_best_plan(
-    x2d: torch.Tensor,
-    weight: torch.Tensor,
-    *,
-    max_heuristics: int = 32,
-    iters: int = 6,
-) -> CachedPlan:
-    """Fast warmup autotuner (only called if ``H3_CUBLASLT_AUTOTUNE=1`` for an unseen ``M``)."""
-    m, k = int(x2d.shape[0]), int(x2d.shape[1])
-    n = int(weight.shape[0])
-    dev_idx = x2d.device.index if x2d.device.index is not None else torch.cuda.current_device()
-    cands = enumerate_heuristic_algos(m=m, n=n, k=k, device=dev_idx, max_algos=max_heuristics)
-    if not cands:
-        return CachedPlan(lib=None, device_index=dev_idx, m=m, n=n, k=k, fallback_to_stock=True)
-
-    out_buf = torch.empty((m, n), dtype=torch.bfloat16, device=x2d.device)
-    for _ in range(2):
-        F.linear(x2d, weight)
-    torch.cuda.synchronize(x2d.device)
-    s_ev = torch.cuda.Event(enable_timing=True)
-    e_ev = torch.cuda.Event(enable_timing=True)
-    s_ev.record()
-    for _ in range(iters):
-        F.linear(x2d, weight)
-    e_ev.record()
-    torch.cuda.synchronize(x2d.device)
-    best_ms = s_ev.elapsed_time(e_ev) / max(iters, 1)
-    best_plan: CachedPlan | None = None
-
-    for cand in cands[:max_heuristics]:
-        plan = build_plan_for_spec(
-            m=m, n=n, k=k, spec=cand.spec, device=dev_idx, raw_algo=cand.raw_algo
-        )
-        if plan is None:
-            continue
-        try:
-            for _ in range(2):
-                plan.run_out(x2d, weight, out_buf)
-            torch.cuda.synchronize(x2d.device)
-            s_ev.record()
-            for _ in range(iters):
-                plan.run_out(x2d, weight, out_buf)
-            e_ev.record()
-            torch.cuda.synchronize(x2d.device)
-            ms = s_ev.elapsed_time(e_ev) / max(iters, 1)
-        except Exception:  # noqa: BLE001
-            plan.destroy()
-            continue
-        if ms < best_ms:
-            if best_plan is not None:
-                best_plan.destroy()
-            best_ms = ms
-            best_plan = plan
-        else:
-            plan.destroy()
-
-    if best_plan is not None:
-        return best_plan
-    return CachedPlan(lib=None, device_index=dev_idx, m=m, n=n, k=k, fallback_to_stock=True)
-
-
 def _get_or_create_plan(x2d: torch.Tensor, weight: torch.Tensor) -> CachedPlan:
     m, k = int(x2d.shape[0]), int(x2d.shape[1])
     n = int(weight.shape[0])
     dev_idx = x2d.device.index if x2d.device.index is not None else torch.cuda.current_device()
+    state = ensure_u8_runtime_state()
     key = (dev_idx, m, n, k)
-    plan = _PLAN_CACHE.get(key)
+    plan = state.cublaslt_plan_cache.get(key)
     if plan is not None:
         return plan
 
     if m < H3_CUBLASLT_PIN_MIN_ROWS or m > H3_CUBLASLT_PIN_MAX_ROWS:
         plan = CachedPlan(lib=None, device_index=dev_idx, m=m, n=n, k=k, fallback_to_stock=True)
-        _PLAN_CACHE[key] = plan
+        state.cublaslt_plan_cache[key] = plan
         return plan
 
     route = resolve_pinned_route(m, n, k)
@@ -2206,7 +2137,7 @@ def _get_or_create_plan(x2d: torch.Tensor, weight: torch.Tensor) -> CachedPlan:
             m=m, n=n, k=k, spec=route.spec, device=dev_idx, pad_to_m=route.pad_to_m
         )
         if built is not None:
-            _PLAN_CACHE[key] = built
+            state.cublaslt_plan_cache[key] = built
             return built
         _trtllm_logger.warning(
             f"cublaslt_pinned_bf16: pinned spec {route.spec.tactic_name} "
@@ -2227,16 +2158,11 @@ def _get_or_create_plan(x2d: torch.Tensor, weight: torch.Tensor) -> CachedPlan:
             pad_to_m=route.pad_to_m,
             x_pad_buf=x_pad,
         )
-        _PLAN_CACHE[key] = plan
-        return plan
-
-    if cublaslt_autotune_enabled():
-        plan = _quick_autotune_best_plan(x2d, weight)
-        _PLAN_CACHE[key] = plan
+        state.cublaslt_plan_cache[key] = plan
         return plan
 
     plan = CachedPlan(lib=None, device_index=dev_idx, m=m, n=n, k=k, fallback_to_stock=True)
-    _PLAN_CACHE[key] = plan
+    state.cublaslt_plan_cache[key] = plan
     return plan
 
 
@@ -2282,7 +2208,9 @@ def cublaslt_pinned_bf16_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.
 def get_cached_plan_summary() -> list[dict[str, Any]]:
     """Return diagnostic summary of active cached plans (for probes/tests)."""
     rows: list[dict[str, Any]] = []
-    for (dev_idx, m, n, k), plan in sorted(_PLAN_CACHE.items()):
+    state = get_u8_runtime_state()
+    cache = state.cublaslt_plan_cache if state is not None else {}
+    for (dev_idx, m, n, k), plan in sorted(cache.items()):
         rows.append(
             {
                 "device": dev_idx,

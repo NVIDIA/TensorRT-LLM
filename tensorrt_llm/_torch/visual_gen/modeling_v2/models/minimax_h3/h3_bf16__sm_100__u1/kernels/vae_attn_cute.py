@@ -12,29 +12,23 @@ self-attention on contiguous BSHD ``[B, S, H, D]`` FP16/BF16 tensors using
 """
 
 import math
-from typing import Any
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._utils import get_sm_version
 
-_FA4_FWD: Any = None
-_FA4_IMPORT_ATTEMPTED: bool = False
 
-
+@lru_cache(maxsize=1)
 def _get_fa4_fwd():
     """Lazily resolve third-party FlashAttention-4 CuTe-DSL forward."""
-    global _FA4_FWD, _FA4_IMPORT_ATTEMPTED
-    if not _FA4_IMPORT_ATTEMPTED:
-        _FA4_IMPORT_ATTEMPTED = True
-        try:
-            from flash_attn.cute.interface import _flash_attn_fwd
+    try:
+        from flash_attn.cute.interface import _flash_attn_fwd
 
-            _FA4_FWD = _flash_attn_fwd
-        except (AttributeError, ImportError, OSError):
-            _FA4_FWD = None
-    return _FA4_FWD
+        return _flash_attn_fwd
+    except (AttributeError, ImportError, OSError):
+        return None
 
 
 def _run_fa4(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:

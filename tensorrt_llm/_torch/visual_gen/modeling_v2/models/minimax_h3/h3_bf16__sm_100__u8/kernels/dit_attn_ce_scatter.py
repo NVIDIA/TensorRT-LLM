@@ -53,6 +53,7 @@ from ..ops.dit_attn_cute import (
     r4_fused_qk_norm_v2_enabled,
     resolve_ce_tail_heads,
 )
+from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
 from .dit_attn_cute import (
     get_warmup_pass2_active_blocks,
     is_warmup_pass2_locked,
@@ -85,13 +86,13 @@ from .qkv_qk_rope_p2p_cute import (
 )
 from .ulysses_p2p_scatter import (
     _DEFAULT_TIMEOUT_MS,
-    _GROUPS,
     _TRITON_AVAILABLE,
     _get_workspace,
     _hot_timing_out_post_barrier,
     _hot_timing_out_pre_barrier,
     _launch_out_scatter_kernel,
     _parse_shard_rows_spec,
+    get_registered_group,
     h3_ulysses_p2p_out,
     h3_ulysses_p2p_out_deleg,
     h3_ulysses_p2p_out_var_heads,
@@ -371,23 +372,18 @@ class _CeScatterState:
             self.ce_done_event = torch.cuda.Event(enable_timing=False)
 
 
-_CE_STATES: dict[int, _CeScatterState] = {}
-_DELEG_REM_META_CACHE: dict[tuple[object, ...], tuple[torch.Tensor, int]] = {}
-_R4_WS_PREFLIGHT_CACHE: dict[tuple[str, int], bool] = {}
-
-
 def _get_ce_state(device: torch.device) -> _CeScatterState:
+    rt = ensure_u8_runtime_state()
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    state = _CE_STATES.get(idx)
+    state = rt.ce_states.get(idx)
     if state is None:
         state = _CeScatterState(device)
-        _CE_STATES[idx] = state
+        rt.ce_states[idx] = state
     return state
 
 
 _CE_INT32_ARRAY_CODE = "i" if array.array("i").itemsize == 4 else "l"
 _CE_REM_PINNED_RING_SLOTS = 4
-_CE_REM_PINNED_RINGS: dict[int, tuple[list[torch.Tensor | None], int]] = {}
 
 
 def _stage_int32_vector(values: list[int], device: torch.device) -> torch.Tensor:
@@ -397,8 +393,9 @@ def _stage_int32_vector(values: list[int], device: torch.device) -> torch.Tensor
     packed_values = array.array(_CE_INT32_ARRAY_CODE, values)
     src_view = torch.frombuffer(packed_values, dtype=torch.int32)
     if device.type == "cuda" and torch.cuda.is_available():
+        rt = ensure_u8_runtime_state()
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-        ring_entry = _CE_REM_PINNED_RINGS.get(int(dev_idx))
+        ring_entry = rt.ce_rem_pinned_rings.get(int(dev_idx))
         if ring_entry is None:
             ring_slots: list[torch.Tensor | None] = [None] * _CE_REM_PINNED_RING_SLOTS
             ring_cursor = 0
@@ -411,7 +408,7 @@ def _stage_int32_vector(values: list[int], device: torch.device) -> torch.Tensor
                 max(512, total_len), dtype=torch.int32, pin_memory=prefer_pinned()
             )
             ring_slots[slot_idx] = host_slot
-        _CE_REM_PINNED_RINGS[int(dev_idx)] = (ring_slots, ring_cursor + 1)
+        rt.ce_rem_pinned_rings[int(dev_idx)] = (ring_slots, ring_cursor + 1)
         host_slice = host_slot.narrow(0, 0, total_len)
         host_slice.copy_(src_view)
         out_dev = torch.empty(total_len, dtype=torch.int32, device=device)
@@ -426,13 +423,14 @@ def _get_cached_deleg_rem_meta(
     eff_valid_seq: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, int]:
-    """Return cached ``(rem_meta_dev, max_rows)`` for Option-Z tail slice scatter (0 per-step H2D)."""
+    """Return cached ``(rem_meta_dev, max_rows)`` for tail slice scatter."""
+    rt = ensure_u8_runtime_state()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     sig = tuple(
         (int(t.global_head), int(t.q_lo), int(t.q_hi), int(t.q_base_tok)) for t in rem_tasks
     )
     key = (dev_idx, int(eff_valid_seq), sig)
-    cached = _DELEG_REM_META_CACHE.get(key)
+    cached = rt.deleg_rem_meta_cache.get(key)
     if cached is not None:
         return cached
     rem_meta: list[int] = []
@@ -446,28 +444,23 @@ def _get_cached_deleg_rem_meta(
     with torch.inference_mode(False):
         rem_meta_dev = _stage_int32_vector(rem_meta, device)
     entry = (rem_meta_dev, max_rows)
-    _DELEG_REM_META_CACHE[key] = entry
+    rt.deleg_rem_meta_cache[key] = entry
     return entry
 
 
-_WEIGHT_PTR_TO_BLOCK_IDX: dict[int, dict[int, int]] = {}
 _MAX_TRACKED_WEIGHT_BLOCKS = 64
 
 
 def _resolve_block_idx_from_weight(weight: torch.Tensor, eff_valid_seq: int) -> int:
-    """Deterministically map DiT block QKV weight pointers to 0..N-1 opaque to TorchDynamo.
-
-    All 8 ranks visit ``transformer_blocks[0..N-1]`` in identical sequential order on Step 0, so
-    each rank assigns identical block indices without passing ``layer_idx`` through ``torch.compile``
-    (which would otherwise specialize 50 separate Inductor graphs instead of sharing 1 graph).
-    """
+    """Deterministically map DiT block QKV weight pointers to 0..N-1 opaque to TorchDynamo."""
     if eff_valid_seq < MIN_DISPATCH_SEQ_LEN:
         return -1
+    rt = ensure_u8_runtime_state()
     dev_idx = weight.device.index if weight.device.index is not None else -1
-    tbl = _WEIGHT_PTR_TO_BLOCK_IDX.get(int(dev_idx))
+    tbl = rt.weight_ptr_to_block_idx.get(int(dev_idx))
     if tbl is None:
         tbl = {}
-        _WEIGHT_PTR_TO_BLOCK_IDX[int(dev_idx)] = tbl
+        rt.weight_ptr_to_block_idx[int(dev_idx)] = tbl
     ptr = int(weight.data_ptr())
     idx = tbl.get(ptr)
     if idx is not None:
@@ -480,10 +473,14 @@ def _resolve_block_idx_from_weight(weight: torch.Tensor, eff_valid_seq: int) -> 
 
 
 def cleanup_ce_scatter_states() -> None:
-    _CE_STATES.clear()
-    _DELEG_REM_META_CACHE.clear()
-    _R4_WS_PREFLIGHT_CACHE.clear()
-    _WEIGHT_PTR_TO_BLOCK_IDX.clear()
+    rt = get_u8_runtime_state()
+    if rt is None:
+        return
+    rt.ce_states.clear()
+    rt.deleg_rem_meta_cache.clear()
+    rt.r4_ws_preflight_cache.clear()
+    rt.ce_rem_pinned_rings.clear()
+    rt.weight_ptr_to_block_idx.clear()
 
 
 def _launch_head_slice_scatter(
@@ -806,7 +803,7 @@ def dit_attn_ce_scatter_forward(
                         p_plan.pad_rows,
                         ce_stream_ptr,
                     )
-        except Exception as exc:  # noqa: BLE001
+        except (RuntimeError, OSError, ctypes.ArgumentError) as exc:
             ce_error.append(exc)
         finally:
             ce_state.ce_done_event.record(ce_stream)
@@ -1068,7 +1065,7 @@ def _dit_attn_deleg_ce_scatter_forward(
                             p_plan.pad_rows,
                             ce_stream_ptr,
                         )
-        except Exception as exc:  # noqa: BLE001
+        except (RuntimeError, OSError, ctypes.ArgumentError) as exc:
             ce_error.append(exc)
         finally:
             ce_state.ce_done_event.record(ce_stream)
@@ -1192,7 +1189,7 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
         and scale_ok
         and dit_attn_cute_available(x.device)
     ):
-        group = _GROUPS.get(group_name)
+        group = get_registered_group(group_name)
         if group is not None:
             deleg_plan = resolve_dit_attn_2cta_delegation_plan(
                 group,
@@ -1384,26 +1381,24 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
             and ws_pre.world_size == WORLD_SIZE
             and req_qkv_r4 <= ws_pre.qkv_slot_bytes
         )
+        rt_state = ensure_u8_runtime_state()
         pre_cache_key = (group_name, req_qkv_r4)
-        cached_ws_ok = _R4_WS_PREFLIGHT_CACHE.get(pre_cache_key)
+        cached_ws_ok = rt_state.r4_ws_preflight_cache.get(pre_cache_key)
         if cached_ws_ok is not None:
             local_ws_ok = cached_ws_ok
         else:
-            if (
-                torch.distributed.is_available()
-                and torch.distributed.is_initialized()
-                and group_name in _GROUPS
-            ):
-                pg = _GROUPS[group_name]
-                if pg is not None and torch.distributed.get_world_size(pg) > 1:
-                    ok_flag = torch.tensor(
-                        [1 if local_ws_ok else 0], dtype=torch.int32, device=x.device
-                    )
-                    torch.distributed.all_reduce(
-                        ok_flag, op=torch.distributed.ReduceOp.MIN, group=pg
-                    )
-                    local_ws_ok = bool(int(ok_flag.item()) == 1)
-            _R4_WS_PREFLIGHT_CACHE[pre_cache_key] = local_ws_ok
+            pg = (
+                get_registered_group(group_name)
+                if (torch.distributed.is_available() and torch.distributed.is_initialized())
+                else None
+            )
+            if pg is not None and torch.distributed.get_world_size(pg) > 1:
+                ok_flag = torch.tensor(
+                    [1 if local_ws_ok else 0], dtype=torch.int32, device=x.device
+                )
+                torch.distributed.all_reduce(ok_flag, op=torch.distributed.ReduceOp.MIN, group=pg)
+                local_ws_ok = bool(int(ok_flag.item()) == 1)
+            rt_state.r4_ws_preflight_cache[pre_cache_key] = local_ws_ok
         if not local_ws_ok:
             r4_eligible = False
             whole_head_plan = None
@@ -1433,33 +1428,6 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
             logger.warning(
                 f"H3Round4 qkv_qk_rope_p2p_cute_r4 preflight unavailable before slot reservation ({exc}); "
                 "falling back cleanly to stock QKV+collective."
-            )
-            whole_head_plan = None
-            global_head_offset = None
-            fused_partials = None
-            rank_m_tiles = None
-            qkv = qkv_qk_rope_p2p_cute(
-                x,
-                weight,
-                weight_q,
-                weight_k,
-                cos,
-                sin,
-                group_name,
-                False,
-                row_offset,
-                total_seq,
-                shard_rows_spec,
-            )
-        except Exception as exc:  # noqa: BLE001
-            if WORLD_SIZE > 1 and (whole_head_plan is not None or use_fused_norm_v2):
-                logger.error(
-                    f"H3Round4 qkv_qk_rope_p2p_cute_r4 failed ({exc}); "
-                    "failing coherently instead of local fallback that changes collective layout."
-                )
-                raise RuntimeError(f"H3Round4 qkv_qk_rope_p2p_cute_r4 failed: {exc}") from exc
-            logger.warning(
-                f"H3Round4 qkv_qk_rope_p2p_cute_r4 failed ({exc}); falling back to stock uniform QKV+P2P."
             )
             whole_head_plan = None
             global_head_offset = None

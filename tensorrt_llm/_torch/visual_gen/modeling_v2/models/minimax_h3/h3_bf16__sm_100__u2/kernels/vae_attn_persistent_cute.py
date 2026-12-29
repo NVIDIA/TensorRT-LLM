@@ -31,24 +31,6 @@ _ATTN_WEIGHT_CHUNK = 16
 _ATTN_EVICT_FIRST = 0x12F0000000000000
 _ATTN_EVICT_LAST = 0x14F0000000000000
 
-_dispatch_counts: dict[str, int] = {
-    "persistent_v2_deg3_prescaled": 0,
-    "persistent_v2_deg3": 0,
-    "other_cute": 0,
-    "fallback_cudnn": 0,
-}
-
-
-def get_dispatch_counts() -> dict[str, int]:
-    """Return copy of persistent D=64 VAE attention dispatch telemetry counters."""
-    return dict(_dispatch_counts)
-
-
-def reset_dispatch_counts() -> None:
-    """Reset persistent D=64 VAE attention dispatch telemetry counters."""
-    for key in _dispatch_counts:
-        _dispatch_counts[key] = 0
-
 
 def _vae_fma_pair_mask(fma_pairs: int) -> tuple[bool, ...]:
     """Spread ``fma_pairs`` (0..8) evenly across the 8 pairs of a 16-elem chunk, SFU-first."""
@@ -1414,7 +1396,6 @@ def _vae_attn_persistent_cute_op(
         )
     _, seq_len, heads, _ = q.shape
     if seq_len <= 0 or not vae_attn_persistent_cute_available():
-        _dispatch_counts["fallback_cudnn"] += 1
         return _vae_cudnn_sdpa_fallback(q, k, v, softmax_scale, prescaled_q)
 
     q_c = _ensure_aligned_32(q)
@@ -1436,11 +1417,6 @@ def _vae_attn_persistent_cute_op(
     )
     scale_log2 = float(softmax_scale) * math.log2(math.e)
     fn(q_c, k_c, v_c, out, scale_log2)
-    if persistent and poly_mode == "v2_deg3":
-        key = "persistent_v2_deg3_prescaled" if prescaled_q else "persistent_v2_deg3"
-    else:
-        key = "other_cute"
-    _dispatch_counts[key] += 1
     return out
 
 
@@ -1495,7 +1471,5 @@ __all__ = [
     "VAE_SCALE",
     "VAE_SCALE_LOG2",
     "apply_vae_attn_persistent_cute",
-    "get_dispatch_counts",
-    "reset_dispatch_counts",
     "vae_attn_persistent_cute_available",
 ]

@@ -28,6 +28,8 @@ Weight layout contract:
     to ``GatedMLP.gate_up_proj.weight`` in ``components/mlp.py``.
 """
 
+from types import MappingProxyType
+
 import torch
 import torch.nn.functional as F
 
@@ -1099,20 +1101,22 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
     )
 
 
-CONFIG = dict(
-    cluster_shape_mn=(2, 1),
-    preferred_cluster_mn=(4, 1),
-    nsub=2,
-    epi_groups=4,
-    hold=0,
-    a_collector=True,
-    group_n=8,
-    a_hint="first",
-    b_hint=None,
-    c_hint="first",
-    epi_n=32,
-    mma_inst_tile_k=4,
-    clc_stages=3,
+CONFIG = MappingProxyType(
+    {
+        "cluster_shape_mn": (2, 1),
+        "preferred_cluster_mn": (4, 1),
+        "nsub": 2,
+        "epi_groups": 4,
+        "hold": 0,
+        "a_collector": True,
+        "group_n": 8,
+        "a_hint": "first",
+        "b_hint": None,
+        "c_hint": "first",
+        "epi_n": 32,
+        "mma_inst_tile_k": 4,
+        "clc_stages": 3,
+    }
 )
 
 _compiled = {}

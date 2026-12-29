@@ -18,7 +18,6 @@
 """H3 packed-row partitioning for the text refiner and audio-video DiT."""
 
 import math
-import os
 import statistics
 import time
 from collections.abc import Callable, Sequence
@@ -41,6 +40,7 @@ from ..ops.ulysses_qkv import (
     set_active_ulysses_token_shard,
     set_active_ulysses_valid_seq_len,
 )
+from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
 from .dense_attention import PADDED_ATTENTION
 
 if TYPE_CHECKING:
@@ -86,31 +86,9 @@ _H3_CALIB_OUT_K = 7168
 _H3_CALIB_FFN_N = 28672
 _H3_CALIB_FFN_K = 14336
 
-# Once-per-process calibration cache: (group_name, world_size, dev_idx) -> per_rank_ms | None
-_CALIBRATED_PHASE_A_MS_CACHE: dict[tuple[str, int, int], tuple[float, ...] | None] = {}
-# Planned schedule cache: (group_name, world_size, dev_idx, seq_len, align, damping, swiglu_tile_m, safe_mode) ->
-# rank_rows | None
-_PLANNED_TOKEN_ROWS_CACHE: dict[
-    tuple[str, int, int, int, int, int, float, int, str], tuple[int, ...] | None
-] = {}
-# Closed-loop steady-state Phase-A override updated from real in-situ 4-event step timings.
-_CLOSED_LOOP_PHASE_A_MS: dict[tuple[str, int, int], tuple[float, ...]] = {}
-# Phase-A rollback safe-mode lock: (group_name, world_size, dev_idx) -> "min_spread" | "uniform"
-_CLOSED_LOOP_PHASE_A_SAFE_MODE: dict[tuple[str, int, int], str] = {}
-# Most recently resolved token partition per group/device (used by closed-loop Phase-A verification).
-_LAST_RESOLVED_TOKEN_ROWS: dict[tuple[str, int, int], tuple[int, ...]] = {}
-_ENABLED_HETERO_TOKEN_GROUPS: set[tuple[str, int, int]] = set()
-
 
 def _is_sm100_cuda() -> bool:
     return torch.cuda.is_available() and get_sm_version() == 100
-
-
-def _env_enabled(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 def _prefix_offsets(rank_rows: Sequence[int]) -> tuple[int, ...]:
@@ -132,98 +110,22 @@ def _uniform_partition(
 
 
 def _resolve_hetero_tile_align(default: int = _DEFAULT_HETERO_TILE_ALIGN) -> int:
-    """Resolve configurable token-shard row alignment from ``TRTLLM_H3_HETERO_TOKEN_TILE``."""
-    raw = os.environ.get("TRTLLM_H3_HETERO_TOKEN_TILE")
-    if raw is None or not raw.strip():
-        return int(default)
-    try:
-        val = int(raw.strip())
-    except ValueError:
-        logger.warning(
-            f"H3HeteroTokenBalance: ignoring non-integer TRTLLM_H3_HETERO_TOKEN_TILE={raw!r}; "
-            f"using default align={default}."
-        )
-        return int(default)
-    if val <= 0:
-        logger.warning(
-            f"H3HeteroTokenBalance: ignoring non-positive TRTLLM_H3_HETERO_TOKEN_TILE={val}; "
-            f"using default align={default}."
-        )
-        return int(default)
-    return val
+    return int(default)
 
 
 def _resolve_hetero_token_damping() -> float:
-    """Resolve SwPowerCap coupled-feedback damping from ``TRTLLM_H3_HETERO_TOKEN_DAMPING``.
-
-    Defaults to ``0.65`` when ``TRTLLM_H3_HETERO_FMHA`` is enabled (accounting for steady-state
-    clock-spread compression once heterogeneous FMHA heads engage under ``SwPowerCap``), and
-    ``1.0`` (undamped) when ``TRTLLM_H3_HETERO_FMHA`` is disabled. Clamped to ``(0.0, 1.0]``.
-    """
-    default = (
-        _DEFAULT_SWPOWERCAP_COUPLE_DAMPING
-        if _env_enabled("TRTLLM_H3_HETERO_FMHA", default=True)
-        else 1.0
-    )
-    raw = os.environ.get("TRTLLM_H3_HETERO_TOKEN_DAMPING")
-    if raw is None or not raw.strip():
-        return float(default)
-    try:
-        val = float(raw.strip())
-    except ValueError:
-        logger.warning(
-            f"H3HeteroTokenBalance: ignoring non-numeric TRTLLM_H3_HETERO_TOKEN_DAMPING={raw!r}; "
-            f"using default damping={default}."
-        )
-        return float(default)
-    if not math.isfinite(val) or val <= 0.0:
-        logger.warning(
-            f"H3HeteroTokenBalance: ignoring invalid TRTLLM_H3_HETERO_TOKEN_DAMPING={val}; "
-            f"using default damping={default}."
-        )
-        return float(default)
-    return min(1.0, val)
+    return float(_DEFAULT_SWPOWERCAP_COUPLE_DAMPING)
 
 
 def _resolve_hetero_tail_align(align: int, default: int = _DEFAULT_HETERO_TAIL_ALIGN) -> int:
-    """Resolve trailing-rank row alignment from ``TRTLLM_H3_HETERO_TAIL_ALIGN`` (default 32)."""
-    raw = os.environ.get("TRTLLM_H3_HETERO_TAIL_ALIGN")
-    if raw is None or not raw.strip():
-        val = int(default)
-    else:
-        try:
-            val = int(raw.strip())
-        except ValueError:
-            logger.warning(
-                f"H3HeteroTokenBalance: ignoring non-integer TRTLLM_H3_HETERO_TAIL_ALIGN={raw!r}; "
-                f"using default tail_align={default}."
-            )
-            val = int(default)
+    val = int(default)
     if val <= 0 or val >= align or (align % val) != 0:
         return int(align)
-    return int(val)
+    return val
 
 
 def _resolve_hetero_swiglu_tile_m(default: int = _DEFAULT_SWIGLU_TILE_M) -> int:
-    """Resolve FFN SwiGLU M-tile size from ``TRTLLM_H3_HETERO_SWIGLU_TILE_M`` (default 256)."""
-    raw = os.environ.get("TRTLLM_H3_HETERO_SWIGLU_TILE_M")
-    if raw is None or not raw.strip():
-        return int(default)
-    try:
-        val = int(raw.strip())
-    except ValueError:
-        logger.warning(
-            f"H3HeteroTokenBalance: ignoring non-integer TRTLLM_H3_HETERO_SWIGLU_TILE_M={raw!r}; "
-            f"using default swiglu_tile_m={default}."
-        )
-        return int(default)
-    if val <= 0:
-        logger.warning(
-            f"H3HeteroTokenBalance: ignoring non-positive TRTLLM_H3_HETERO_SWIGLU_TILE_M={val}; "
-            f"using default swiglu_tile_m={default}."
-        )
-        return int(default)
-    return val
+    return int(default)
 
 
 def _phase_a_tile_effective_rows(
@@ -472,32 +374,6 @@ def plan_hetero_token_rows(
     }
 
 
-def _parse_explicit_rank_rows(
-    raw: str, *, sequence_length: int, world_size: int
-) -> tuple[int, ...] | None:
-    parts = [p.strip() for p in raw.split(",") if p.strip()]
-    if len(parts) != world_size:
-        logger.warning(
-            f"H3HeteroTokenBalance: ignoring TRTLLM_H3_HETERO_TOKEN_ROWS={raw!r} "
-            f"(expected {world_size} integers)."
-        )
-        return None
-    try:
-        rows = tuple(int(p) for p in parts)
-    except ValueError:
-        logger.warning(
-            f"H3HeteroTokenBalance: ignoring non-integer TRTLLM_H3_HETERO_TOKEN_ROWS={raw!r}."
-        )
-        return None
-    if any(r <= 0 for r in rows) or sum(rows) < sequence_length:
-        logger.warning(
-            f"H3HeteroTokenBalance: ignoring invalid TRTLLM_H3_HETERO_TOKEN_ROWS={rows} "
-            f"for sequence_length={sequence_length}."
-        )
-        return None
-    return rows
-
-
 def _calibrate_rank_phase_a_ms(
     sharder: "H3SequenceSharder", device: torch.device
 ) -> tuple[float, ...] | None:
@@ -519,21 +395,15 @@ def _calibrate_rank_phase_a_ms(
     ):
         return None
 
+    state = ensure_u4_runtime_state()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     cache_key = (group_name, sharder.size, dev_idx)
-    if cache_key in _CALIBRATED_PHASE_A_MS_CACHE:
-        return _CALIBRATED_PHASE_A_MS_CACHE[cache_key]
+    if cache_key in state.calibrated_phase_a_ms_cache:
+        return state.calibrated_phase_a_ms_cache[cache_key]
 
-    m_cal = int(os.environ.get("TRTLLM_H3_HETERO_TOKEN_CALIB_M", str(_DEFAULT_CALIB_M)))
-    warmup_s = float(
-        os.environ.get(
-            "TRTLLM_H3_HETERO_TOKEN_WARMUP_S",
-            os.environ.get("TRTLLM_H3_HETERO_THERMAL_PREWARM_S", str(_DEFAULT_CALIB_WARMUP_S)),
-        )
-    )
-    measure_s = float(
-        os.environ.get("TRTLLM_H3_HETERO_TOKEN_MEASURE_S", str(_DEFAULT_CALIB_MEASURE_S))
-    )
+    m_cal = int(_DEFAULT_CALIB_M)
+    warmup_s = float(_DEFAULT_CALIB_WARMUP_S)
+    measure_s = float(_DEFAULT_CALIB_MEASURE_S)
     batch_calls = 4
     batch_times_ms: list[float] = []
     local_err: str | None = None
@@ -629,11 +499,11 @@ def _calibrate_rank_phase_a_ms(
                 f"H3HeteroTokenBalance: calibration failed on >=1 rank "
                 f"(local_err={local_err!r}); falling back to uniform sharding."
             )
-        _CALIBRATED_PHASE_A_MS_CACHE[cache_key] = None
+        state.calibrated_phase_a_ms_cache[cache_key] = None
         return None
 
     result = tuple(float(t) for t in gathered_ms)
-    _CALIBRATED_PHASE_A_MS_CACHE[cache_key] = result
+    state.calibrated_phase_a_ms_cache[cache_key] = result
     if sharder.rank == 0:
         mean_ms = sum(result) / len(result)
         spread_pct = ((max(result) - min(result)) / mean_ms) * 100.0
@@ -660,9 +530,10 @@ def seed_calibrated_phase_a_ms(
     if any(t <= 0.0 or not math.isfinite(t) for t in vals):
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    state = ensure_u4_runtime_state()
     cache_key = (group_name, int(world_size), int(dev_idx))
-    _ENABLED_HETERO_TOKEN_GROUPS.add(cache_key)
-    _CALIBRATED_PHASE_A_MS_CACHE[cache_key] = vals
+    state.enabled_hetero_token_groups.add(cache_key)
+    state.calibrated_phase_a_ms_cache[cache_key] = vals
     if rank == 0:
         mean_ms = sum(vals) / len(vals)
         spread_pct = ((max(vals) - min(vals)) / mean_ms) * 100.0
@@ -676,12 +547,15 @@ def seed_calibrated_phase_a_ms(
 
 def reset_hetero_token_balance_cache() -> None:
     """Clear cached Phase-A calibration timings, closed-loop overrides, and planned schedules."""
-    _CALIBRATED_PHASE_A_MS_CACHE.clear()
-    _PLANNED_TOKEN_ROWS_CACHE.clear()
-    _CLOSED_LOOP_PHASE_A_MS.clear()
-    _CLOSED_LOOP_PHASE_A_SAFE_MODE.clear()
-    _LAST_RESOLVED_TOKEN_ROWS.clear()
-    _ENABLED_HETERO_TOKEN_GROUPS.clear()
+    state = get_u4_runtime_state()
+    if state is None:
+        return
+    state.calibrated_phase_a_ms_cache.clear()
+    state.planned_token_rows_cache.clear()
+    state.closed_loop_phase_a_ms.clear()
+    state.closed_loop_phase_a_safe_mode.clear()
+    state.last_resolved_token_rows.clear()
+    state.enabled_hetero_token_groups.clear()
 
 
 _V10_PREWARM_M_SHAPES: tuple[int, ...] = (
@@ -729,11 +603,6 @@ _V13_SM100_M_EFFICIENCY_FACTOR: dict[int, float] = {
 
 def _resolve_closed_loop_phase_a_damping(per_rank_ms: Sequence[float] | None) -> float:
     """Spread-adaptive closed-loop Phase-A damping: 0.70 for <=7% skew, ramping to 1.00 by 19%."""
-    raw_cl_damp = os.environ.get("TRTLLM_H3_CLOSED_LOOP_PHASE_A_DAMPING", "").strip()
-    if raw_cl_damp:
-        return float(raw_cl_damp)
-    if os.environ.get("TRTLLM_H3_HETERO_TOKEN_DAMPING"):
-        return _resolve_hetero_token_damping()
     if (
         per_rank_ms is None
         or len(per_rank_ms) == 0
@@ -772,26 +641,17 @@ def _resolve_closed_loop_phase_a_bounds(
         t_max = max(float(t) for t in per_rank_ms)
         spread_pct = ((t_max - t_min) / max(t_min, 1e-12)) * 100.0
 
-    raw_down = os.environ.get("TRTLLM_H3_CLOSED_LOOP_PHASE_A_MAX_DELTA_DOWN_ROWS", "").strip()
-    raw_up = os.environ.get("TRTLLM_H3_CLOSED_LOOP_PHASE_A_MAX_DELTA_UP_ROWS", "").strip()
-    raw_imbal = os.environ.get("TRTLLM_H3_HETERO_TOKEN_MAX_IMBALANCE_FRAC", "").strip()
-
     if spread_pct <= 7.0:
-        default_down = 256
-        default_up = 256
-        default_imbal = 0.12
+        max_delta_down = 256
+        max_delta_up = 256
+        max_imbalance_frac = 0.12
     else:
         steps = min(5, max(1, int(math.ceil((spread_pct - 5.0) / 4.0))))
-        default_down = min(1280, steps * 256)
-        default_up = min(768, max(256, (steps - 1) * 256))
-        default_imbal = 0.18
+        max_delta_down = min(1280, steps * 256)
+        max_delta_up = min(768, max(256, (steps - 1) * 256))
+        max_imbalance_frac = 0.18
 
-    max_delta_down = int(raw_down) if raw_down else default_down
-    max_delta_up = int(raw_up) if raw_up else default_up
-    max_imbalance_frac = float(raw_imbal) if raw_imbal else default_imbal
-
-    min_floor_guard = _DEFAULT_MIN_ROWS_FLOOR if raw_down else _V10_SPREAD_ADAPTIVE_MIN_FLOOR
-    eff_min_floor = max(min_floor_guard, m_center - max_delta_down)
+    eff_min_floor = max(_V10_SPREAD_ADAPTIVE_MIN_FLOOR, m_center - max_delta_down)
     eff_max_cap = m_center + max_delta_up
     return eff_min_floor, eff_max_cap, max_imbalance_frac
 
@@ -872,18 +732,8 @@ def preview_closed_loop_phase_a_rows(
         align,
         per_rank_ms,
     )
-    deadband_spread = float(
-        os.environ.get(
-            "TRTLLM_H3_HETERO_TOKEN_DEADBAND_PCT",
-            str(_DEFAULT_CLOSED_LOOP_PHASE_A_DEADBAND_SPREAD_PCT),
-        )
-    )
-    deadband_gain = float(
-        os.environ.get(
-            "TRTLLM_H3_HETERO_TOKEN_GAIN_MIN_PCT",
-            str(_DEFAULT_DEADBAND_GAIN_PCT),
-        )
-    )
+    deadband_spread = float(_DEFAULT_CLOSED_LOOP_PHASE_A_DEADBAND_SPREAD_PCT)
+    deadband_gain = float(_DEFAULT_DEADBAND_GAIN_PCT)
     return plan_hetero_token_rows(
         int(sequence_length),
         int(world_size),
@@ -921,12 +771,13 @@ def update_closed_loop_phase_a_ms(
     if any(t <= 0.0 or not math.isfinite(t) for t in vals):
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    state = ensure_u4_runtime_state()
     cache_key = (group_name, int(world_size), int(dev_idx))
-    _ENABLED_HETERO_TOKEN_GROUPS.add(cache_key)
-    _CLOSED_LOOP_PHASE_A_MS[cache_key] = vals
-    _CALIBRATED_PHASE_A_MS_CACHE[cache_key] = vals
-    for plan_key in [entry for entry in _PLANNED_TOKEN_ROWS_CACHE if entry[:3] == cache_key]:
-        _PLANNED_TOKEN_ROWS_CACHE.pop(plan_key, None)
+    state.enabled_hetero_token_groups.add(cache_key)
+    state.closed_loop_phase_a_ms[cache_key] = vals
+    state.calibrated_phase_a_ms_cache[cache_key] = vals
+    for plan_key in [entry for entry in state.planned_token_rows_cache if entry[:3] == cache_key]:
+        state.planned_token_rows_cache.pop(plan_key, None)
     if _is_sm100_cuda():
         for m_pre in _prewarm_m_shapes():
             try:
@@ -964,18 +815,19 @@ def rollback_closed_loop_phase_a_ms(
     if mode not in ("min_spread", "uniform"):
         mode = "min_spread"
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    state = ensure_u4_runtime_state()
     cache_key = (group_name, int(world_size), int(dev_idx))
-    _CLOSED_LOOP_PHASE_A_SAFE_MODE[cache_key] = mode
+    state.closed_loop_phase_a_safe_mode[cache_key] = mode
     if (
         fallback_per_rank_ms is not None
         and len(fallback_per_rank_ms) == world_size
         and all(math.isfinite(float(t)) and float(t) > 0.0 for t in fallback_per_rank_ms)
     ):
         vals = tuple(float(t) for t in fallback_per_rank_ms)
-        _CLOSED_LOOP_PHASE_A_MS[cache_key] = vals
-        _CALIBRATED_PHASE_A_MS_CACHE[cache_key] = vals
-    for pk in [k for k in _PLANNED_TOKEN_ROWS_CACHE if k[:3] == cache_key]:
-        _PLANNED_TOKEN_ROWS_CACHE.pop(pk, None)
+        state.closed_loop_phase_a_ms[cache_key] = vals
+        state.calibrated_phase_a_ms_cache[cache_key] = vals
+    for pk in [k for k in state.planned_token_rows_cache if k[:3] == cache_key]:
+        state.planned_token_rows_cache.pop(pk, None)
     if rank == 0:
         logger.info(
             f"H3HeteroTokenBalance[rollback]: locked Phase-A safe_mode={mode!r}"
@@ -991,8 +843,11 @@ def get_closed_loop_phase_a_ms(
     device: torch.device,
 ) -> tuple[float, ...] | None:
     """Return active closed-loop Phase-A timing override if installed."""
+    state = get_u4_runtime_state()
+    if state is None:
+        return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    return _CLOSED_LOOP_PHASE_A_MS.get((group_name, int(world_size), int(dev_idx)))
+    return state.closed_loop_phase_a_ms.get((group_name, int(world_size), int(dev_idx)))
 
 
 def get_closed_loop_phase_a_safe_mode(
@@ -1001,8 +856,11 @@ def get_closed_loop_phase_a_safe_mode(
     device: torch.device,
 ) -> str | None:
     """Return active Phase-A rollback safe mode (``'min_spread'`` or ``'uniform'``) if locked."""
+    state = get_u4_runtime_state()
+    if state is None:
+        return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    return _CLOSED_LOOP_PHASE_A_SAFE_MODE.get((group_name, int(world_size), int(dev_idx)))
+    return state.closed_loop_phase_a_safe_mode.get((group_name, int(world_size), int(dev_idx)))
 
 
 def get_last_resolved_token_rows(
@@ -1011,16 +869,15 @@ def get_last_resolved_token_rows(
     device: torch.device,
 ) -> tuple[int, ...] | None:
     """Return the most recently resolved token row partition for ``(group_name, world_size, dev)``."""
+    state = get_u4_runtime_state()
+    if state is None:
+        return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    return _LAST_RESOLVED_TOKEN_ROWS.get((group_name, int(world_size), int(dev_idx)))
+    return state.last_resolved_token_rows.get((group_name, int(world_size), int(dev_idx)))
 
 
 def prewarm_hetero_token_balance(transformer: Any) -> tuple[float, ...] | None:
     """Run one-time steady-state Phase-A calibration outside request timing (at load/compile)."""
-    if not _env_enabled("TRTLLM_H3_HETERO_TOKEN_BALANCE", default=True):
-        return None
-    if os.environ.get("TRTLLM_H3_HETERO_TOKEN_ROWS"):
-        return None
     sharder = getattr(transformer, "sharder", None)
     if not isinstance(sharder, H3SequenceSharder):
         model_cfg = getattr(transformer, "model_config", None)
@@ -1056,7 +913,9 @@ def prewarm_hetero_token_balance(transformer: Any) -> tuple[float, ...] | None:
     if device.type != "cuda":
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    _ENABLED_HETERO_TOKEN_GROUPS.add((sharder.group_name, int(sharder.size), int(dev_idx)))
+    ensure_u4_runtime_state().enabled_hetero_token_groups.add(
+        (sharder.group_name, int(sharder.size), int(dev_idx))
+    )
     for m_pre in _prewarm_m_shapes():
         try:
             register_h3_tunable_tactics(m_pre)
@@ -1085,8 +944,7 @@ def _resolve_dit_token_partition(
     """
     unif_rows, unif_offs = _uniform_partition(sequence_length, sharder.size)
     if (
-        not _env_enabled("TRTLLM_H3_HETERO_TOKEN_BALANCE", default=True)
-        or sharder.size != _HETERO_TOKEN_SUPPORTED_WORLD
+        sharder.size != _HETERO_TOKEN_SUPPORTED_WORLD
         or sharder.ulysses_size != _HETERO_TOKEN_SUPPORTED_WORLD
         or sharder.ring_size != 1
         or not sharder.group_name
@@ -1097,15 +955,6 @@ def _resolve_dit_token_partition(
     ):
         return unif_rows, unif_offs, False
 
-    raw_rows = os.environ.get("TRTLLM_H3_HETERO_TOKEN_ROWS")
-    if raw_rows:
-        explicit = _parse_explicit_rank_rows(
-            raw_rows, sequence_length=sequence_length, world_size=sharder.size
-        )
-        if explicit is not None and any(r != explicit[0] for r in explicit):
-            return explicit, _prefix_offsets(explicit), True
-        return unif_rows, unif_offs, False
-
     if device.type != "cuda" or not _is_sm100_cuda():
         return unif_rows, unif_offs, False
 
@@ -1113,25 +962,19 @@ def _resolve_dit_token_partition(
     if align <= 0 or sequence_length < sharder.size * align:
         return unif_rows, unif_offs, False
 
+    state = get_u4_runtime_state()
+    if state is None:
+        return unif_rows, unif_offs, False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     cache_key = (sharder.group_name, sharder.size, dev_idx)
-    if (
-        cache_key not in _ENABLED_HETERO_TOKEN_GROUPS
-        and os.environ.get("TRTLLM_H3_HETERO_TOKEN_BALANCE") is None
-    ):
+    if cache_key not in state.enabled_hetero_token_groups:
         return unif_rows, unif_offs, False
-    has_closed_loop_a = cache_key in _CLOSED_LOOP_PHASE_A_MS
-    safe_mode = _CLOSED_LOOP_PHASE_A_SAFE_MODE.get(cache_key)
-    # When closed-loop Phase-A override is active, apply calibrated damping=0.70 and strictly
-    # clamp M_local within +-256 of the uniform tile center ([9216, 9728] for S=37886..37912),
-    # blocking both empirically falsified M=8960 and the 39-tile M=9984 8th-wave SM100 cliff.
+    has_closed_loop_a = cache_key in state.closed_loop_phase_a_ms
+    safe_mode = state.closed_loop_phase_a_safe_mode.get(cache_key)
     if has_closed_loop_a:
-        damping = _resolve_closed_loop_phase_a_damping(_CLOSED_LOOP_PHASE_A_MS[cache_key])
+        damping = _resolve_closed_loop_phase_a_damping(state.closed_loop_phase_a_ms[cache_key])
     else:
         damping = _resolve_hetero_token_damping()
-    raw_down = os.environ.get("TRTLLM_H3_CLOSED_LOOP_PHASE_A_MAX_DELTA_DOWN_ROWS", "").strip()
-    raw_up = os.environ.get("TRTLLM_H3_CLOSED_LOOP_PHASE_A_MAX_DELTA_UP_ROWS", "").strip()
-    raw_imbal = os.environ.get("TRTLLM_H3_HETERO_TOKEN_MAX_IMBALANCE_FRAC", "").strip()
     tail_align = _resolve_hetero_tail_align(align, _DEFAULT_HETERO_TAIL_ALIGN)
     swiglu_tile_m = _resolve_hetero_swiglu_tile_m(_DEFAULT_SWIGLU_TILE_M)
     plan_key = (
@@ -1144,21 +987,18 @@ def _resolve_dit_token_partition(
         round(damping, 6),
         swiglu_tile_m,
         safe_mode or "",
-        raw_down,
-        raw_up,
-        raw_imbal,
     )
-    if plan_key in _PLANNED_TOKEN_ROWS_CACHE:
-        cached_rows = _PLANNED_TOKEN_ROWS_CACHE[plan_key]
+    if plan_key in state.planned_token_rows_cache:
+        cached_rows = state.planned_token_rows_cache[plan_key]
         if cached_rows is None:
-            _LAST_RESOLVED_TOKEN_ROWS[cache_key] = unif_rows
+            state.last_resolved_token_rows[cache_key] = unif_rows
             return unif_rows, unif_offs, False
-        _LAST_RESOLVED_TOKEN_ROWS[cache_key] = cached_rows
+        state.last_resolved_token_rows[cache_key] = cached_rows
         return cached_rows, _prefix_offsets(cached_rows), True
 
     if safe_mode == "uniform":
-        _PLANNED_TOKEN_ROWS_CACHE[plan_key] = None
-        _LAST_RESOLVED_TOKEN_ROWS[cache_key] = unif_rows
+        state.planned_token_rows_cache[plan_key] = None
+        state.last_resolved_token_rows[cache_key] = unif_rows
         if sharder.rank == 0:
             logger.info(
                 f"H3HeteroTokenBalance: keeping uniform sharding for S={sequence_length} "
@@ -1168,8 +1008,8 @@ def _resolve_dit_token_partition(
 
     per_rank_ms = _calibrate_rank_phase_a_ms(sharder, device)
     if per_rank_ms is None:
-        _PLANNED_TOKEN_ROWS_CACHE[plan_key] = None
-        _LAST_RESOLVED_TOKEN_ROWS[cache_key] = unif_rows
+        state.planned_token_rows_cache[plan_key] = None
+        state.last_resolved_token_rows[cache_key] = unif_rows
         return unif_rows, unif_offs, False
 
     if safe_mode == "min_spread":
@@ -1181,16 +1021,16 @@ def _resolve_dit_token_partition(
             tail_align=tail_align,
         )
         if len(set(safe_rows)) == 1:
-            _PLANNED_TOKEN_ROWS_CACHE[plan_key] = None
-            _LAST_RESOLVED_TOKEN_ROWS[cache_key] = unif_rows
+            state.planned_token_rows_cache[plan_key] = None
+            state.last_resolved_token_rows[cache_key] = unif_rows
             if sharder.rank == 0:
                 logger.info(
                     f"H3HeteroTokenBalance: keeping uniform sharding for S={sequence_length} "
                     f"(reason=phase_a_rollback_{safe_reason}, swiglu_tile_m={swiglu_tile_m})."
                 )
             return unif_rows, unif_offs, False
-        _PLANNED_TOKEN_ROWS_CACHE[plan_key] = safe_rows
-        _LAST_RESOLVED_TOKEN_ROWS[cache_key] = safe_rows
+        state.planned_token_rows_cache[plan_key] = safe_rows
+        state.last_resolved_token_rows[cache_key] = safe_rows
         if sharder.rank == 0:
             logger.info(
                 f"H3HeteroTokenBalance: enabled phase_a_rollback_{safe_reason} for S={sequence_length}: "
@@ -1198,73 +1038,56 @@ def _resolve_dit_token_partition(
             )
         return safe_rows, _prefix_offsets(safe_rows), True
 
-    default_db = (
+    deadband_spread = float(
         _DEFAULT_CLOSED_LOOP_PHASE_A_DEADBAND_SPREAD_PCT
         if has_closed_loop_a
         else _DEFAULT_DEADBAND_SPREAD_PCT
     )
-    deadband_spread = float(os.environ.get("TRTLLM_H3_HETERO_TOKEN_DEADBAND_PCT", str(default_db)))
-    deadband_gain = float(
-        os.environ.get("TRTLLM_H3_HETERO_TOKEN_GAIN_MIN_PCT", str(_DEFAULT_DEADBAND_GAIN_PCT))
-    )
+    deadband_gain = float(_DEFAULT_DEADBAND_GAIN_PCT)
 
-    # ``per_rank_ms`` was already synchronized via all_gather_object across ``sharder.group``,
-    # and ``plan_hetero_token_rows`` is pure-Python deterministic. Solving locally on every rank
-    # avoids a ~2.6-6.8 ms per-prompt Gloo/TCP ``broadcast_object_list`` barrier whenever a new
-    # prompt produces an unseen ``sequence_length``.
-    force_bcast = _env_enabled("TRTLLM_H3_HETERO_TOKEN_BCAST", default=False)
     eff_min_floor, eff_max_cap, eff_max_imbalance_frac = _resolve_closed_loop_phase_a_bounds(
         sequence_length,
         sharder.size,
         align,
         per_rank_ms,
     )
-    if not force_bcast or sharder.rank == 0:
-        solved_rows, meta = plan_hetero_token_rows(
-            sequence_length,
-            sharder.size,
-            per_rank_ms,
-            align=align,
-            tail_align=tail_align,
-            damping=damping,
-            min_rows_floor=eff_min_floor,
-            max_rows_cap=eff_max_cap,
-            max_imbalance_frac=eff_max_imbalance_frac,
-            deadband_spread_pct=deadband_spread,
-            deadband_gain_pct=deadband_gain,
-            swiglu_tile_m=swiglu_tile_m,
-        )
-        chosen: tuple[int, ...] | None = None if meta["used_uniform_fallback"] else solved_rows
-        if sharder.rank == 0:
-            if chosen is not None:
-                logger.info(
-                    f"H3HeteroTokenBalance: enabled calibrated_tile_a{align}_"
-                    f"t{meta.get('tail_align', align)} for S={sequence_length}: "
-                    f"rank_rows={chosen} (S_padded={meta['s_padded']}, "
-                    f"swiglu_tile_m={meta['swiglu_tile_m']}, "
-                    f"spread={meta['spread_pct']:.2f}%, damping={meta['damping']:.2f}, "
-                    f"pred_gain={meta['predicted_gain_pct']:.2f}%)."
-                )
-            else:
-                logger.info(
-                    f"H3HeteroTokenBalance: keeping uniform sharding for S={sequence_length} "
-                    f"(reason={meta['reason']}, swiglu_tile_m={meta['swiglu_tile_m']}, "
-                    f"spread={meta['spread_pct']:.2f}%, damping={meta['damping']:.2f})."
-                )
-    else:
-        chosen = None
+    solved_rows, meta = plan_hetero_token_rows(
+        sequence_length,
+        sharder.size,
+        per_rank_ms,
+        align=align,
+        tail_align=tail_align,
+        damping=damping,
+        min_rows_floor=eff_min_floor,
+        max_rows_cap=eff_max_cap,
+        max_imbalance_frac=eff_max_imbalance_frac,
+        deadband_spread_pct=deadband_spread,
+        deadband_gain_pct=deadband_gain,
+        swiglu_tile_m=swiglu_tile_m,
+    )
+    chosen: tuple[int, ...] | None = None if meta["used_uniform_fallback"] else solved_rows
+    if sharder.rank == 0:
+        if chosen is not None:
+            logger.info(
+                f"H3HeteroTokenBalance: enabled calibrated_tile_a{align}_"
+                f"t{meta.get('tail_align', align)} for S={sequence_length}: "
+                f"rank_rows={chosen} (S_padded={meta['s_padded']}, "
+                f"swiglu_tile_m={meta['swiglu_tile_m']}, "
+                f"spread={meta['spread_pct']:.2f}%, damping={meta['damping']:.2f}, "
+                f"pred_gain={meta['predicted_gain_pct']:.2f}%)."
+            )
+        else:
+            logger.info(
+                f"H3HeteroTokenBalance: keeping uniform sharding for S={sequence_length} "
+                f"(reason={meta['reason']}, swiglu_tile_m={meta['swiglu_tile_m']}, "
+                f"spread={meta['spread_pct']:.2f}%, damping={meta['damping']:.2f})."
+            )
 
-    if force_bcast and dist.is_available() and dist.is_initialized():
-        bcast = [chosen]
-        src_global = dist.get_global_rank(sharder.group, 0)
-        dist.broadcast_object_list(bcast, src=src_global, group=sharder.group)
-        chosen = bcast[0]
-
-    _PLANNED_TOKEN_ROWS_CACHE[plan_key] = chosen
+    state.planned_token_rows_cache[plan_key] = chosen
     if chosen is None:
-        _LAST_RESOLVED_TOKEN_ROWS[cache_key] = unif_rows
+        state.last_resolved_token_rows[cache_key] = unif_rows
         return unif_rows, unif_offs, False
-    _LAST_RESOLVED_TOKEN_ROWS[cache_key] = chosen
+    state.last_resolved_token_rows[cache_key] = chosen
     return chosen, _prefix_offsets(chosen), True
 
 

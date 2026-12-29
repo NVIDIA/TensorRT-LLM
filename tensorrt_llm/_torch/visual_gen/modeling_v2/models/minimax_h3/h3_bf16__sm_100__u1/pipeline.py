@@ -8,6 +8,7 @@ from __future__ import annotations
 import gc
 import threading
 import time
+from contextlib import nullcontext
 from typing import Any, Optional
 
 import numpy as np
@@ -53,8 +54,8 @@ from .kernels.step_boundary_triton import (
     h3_check_velocity_triton,
     h3_fill_ts_and_adaln_t2va_gpu,
 )
-from .ops.dit_attn_cute import h3_dit_attn_cute_cleanup
-from .transformer import H3Bf16Sm100U1Transformer3DModel, clear_u1_adaln_plan_cache
+from .runtime_state import U1RuntimeState, u1_runtime_state_context
+from .transformer import H3Bf16Sm100U1Transformer3DModel
 from .vae import H3Bf16Sm100U1TiledVAE, decode_u1_video, prepare_u1_vae_decoder
 
 
@@ -117,10 +118,6 @@ def _validate_step_check_tensors(
             )
 
 
-_T2VA_UNIQUE_TS_DEV_CACHE: dict[
-    tuple[tuple[tuple[float, ...], ...], str, Optional[int]],
-    tuple[torch.Tensor, tuple[torch.Tensor, ...]],
-] = {}
 _T2VA_UNIQUE_TS_DEV_CACHE_MAX = 8
 
 
@@ -172,6 +169,7 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
         self._text_encoder_tp_group = None
         self._text_encoder_checkpoint_dir: str | None = None
         self.workflow = pipeline_config.extra_attrs.get("workflow", "fl2va")
+        self._runtime_state = U1RuntimeState()
         self._pinned_latent_cache: dict[
             tuple[tuple[int, ...], tuple[int, ...], str, int | None],
             tuple[torch.Tensor, torch.Tensor, torch.cuda.Event],
@@ -180,7 +178,8 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
             tuple[int, int, torch.dtype, str, int | None],
             tuple[torch.Tensor, torch.cuda.Event],
         ] = {}
-        super().__init__(pipeline_config)
+        with u1_runtime_state_context(self._runtime_state):
+            super().__init__(pipeline_config)
 
     def _configure_scheduler_shifts(self) -> None:
         if self.scheduler is not None:
@@ -314,6 +313,10 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
             self.vae.eval()
 
     def post_load_weights(self) -> None:
+        with u1_runtime_state_context(self._runtime_state):
+            self._post_load_weights_impl()
+
+    def _post_load_weights_impl(self) -> None:
         super(H3PipelineBase, self).post_load_weights()
         self._configure_scheduler_shifts()
         if self.vae is not None and self.device.type == "cuda":
@@ -335,9 +338,9 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
         pinned_step = getattr(self, "_pinned_step_check_cache", None)
         if pinned_step is not None:
             pinned_step.clear()
-        _T2VA_UNIQUE_TS_DEV_CACHE.clear()
         clear_t2va_gpu_geometry_cache()
-        clear_u1_adaln_plan_cache()
+        if getattr(self, "_runtime_state", None) is not None:
+            self._runtime_state.cleanup()
         decoder = getattr(getattr(self, "vae", None), "decoder", None)
         if decoder is not None:
             rope_3d = getattr(decoder, "_cached_rope_tables", None)
@@ -346,19 +349,31 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
             rope_2d = getattr(decoder, "_cached_rope_tables_2d", None)
             if rope_2d is not None:
                 rope_2d.clear()
-        h3_dit_attn_cute_cleanup()
 
     def sleep(self) -> None:
-        if getattr(self, "_sleep_manager", None) is not None:
-            self._clear_runtime_caches()
-        super().sleep()
+        rt_state = getattr(self, "_runtime_state", None)
+        with u1_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            if getattr(self, "_sleep_manager", None) is not None:
+                self._clear_runtime_caches()
+            super().sleep()
+
+    def wake_up(self) -> None:
+        rt_state = getattr(self, "_runtime_state", None)
+        with u1_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            super().wake_up()
 
     def cleanup(self) -> None:
-        self._clear_runtime_caches()
-        super().cleanup()
+        rt_state = getattr(self, "_runtime_state", None)
+        with u1_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            self._clear_runtime_caches()
+            super().cleanup()
 
     def torch_compile(self) -> None:
         """Compile dynamic blocks without CUDA graph replay or graph benchmarking."""
+        with u1_runtime_state_context(self._runtime_state):
+            self._torch_compile_impl()
+
+    def _torch_compile_impl(self) -> None:
         self._remove_nccl_window_tensor_scope_hooks()
         tc_config = self.pipeline_config.torch_compile
         options = {
@@ -414,17 +429,18 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
         latent_height: int,
         latent_width: int,
     ) -> torch.Tensor:
-        return decode_u1_video(
-            self.vae,
-            self.offloader,
-            self.device,
-            self.transformer.config.patch_size,
-            rows,
-            num_condition_rows,
-            num_latent_frames,
-            latent_height,
-            latent_width,
-        )
+        with u1_runtime_state_context(self._runtime_state):
+            return decode_u1_video(
+                self.vae,
+                self.offloader,
+                self.device,
+                self.transformer.config.patch_size,
+                rows,
+                num_condition_rows,
+                num_latent_frames,
+                latent_height,
+                latent_width,
+            )
 
     def _get_pinned_latent_buffers(
         self,
@@ -563,8 +579,12 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
             tuple(float(np.float32(val)) for val in u_vals) for u_vals, _, _ in specs
         )
 
+        from .runtime_state import get_u1_runtime_state
+
         ts_cache_key = (schedule_key, device.type, device.index)
-        cached_dev_ts = _T2VA_UNIQUE_TS_DEV_CACHE.get(ts_cache_key)
+        rt_state = get_u1_runtime_state()
+        ts_cache = rt_state.t2va_unique_ts_dev_cache if rt_state is not None else None
+        cached_dev_ts = ts_cache.get(ts_cache_key) if ts_cache is not None else None
         if cached_dev_ts is not None:
             _, unique_ts_dev_list = cached_dev_ts
         else:
@@ -573,9 +593,10 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
             with torch.inference_mode(False), torch.no_grad():
                 all_unique_dev = torch.tensor(flat_unique, dtype=torch.float32, device=device)
                 unique_ts_dev_list = tuple(all_unique_dev.split(counts, dim=0))
-            if len(_T2VA_UNIQUE_TS_DEV_CACHE) >= _T2VA_UNIQUE_TS_DEV_CACHE_MAX:
-                _T2VA_UNIQUE_TS_DEV_CACHE.clear()
-            _T2VA_UNIQUE_TS_DEV_CACHE[ts_cache_key] = (all_unique_dev, unique_ts_dev_list)
+            if ts_cache is not None:
+                if len(ts_cache) >= _T2VA_UNIQUE_TS_DEV_CACHE_MAX:
+                    ts_cache.clear()
+                ts_cache[ts_cache_key] = (all_unique_dev, unique_ts_dev_list)
 
         pattern_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
         row_timestep_plan: list[tuple[torch.Tensor, torch.Tensor]] = []
@@ -617,6 +638,36 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
         )
 
     def _forward(
+        self,
+        *,
+        prompt: str,
+        seed: int,
+        height: int,
+        width: int,
+        num_frames: int,
+        frame_rate: float,
+        num_inference_steps: int,
+        keyframes: Optional[list[Image.Image]] = None,
+        keyframe_anchors: Optional[tuple[str, ...]] = None,
+        references: Optional[list] = None,
+        output_type: str = "pt",
+    ) -> PipelineOutput:
+        with u1_runtime_state_context(self._runtime_state):
+            return self._forward_impl(
+                prompt=prompt,
+                seed=seed,
+                height=height,
+                width=width,
+                num_frames=num_frames,
+                frame_rate=frame_rate,
+                num_inference_steps=num_inference_steps,
+                keyframes=keyframes,
+                keyframe_anchors=keyframe_anchors,
+                references=references,
+                output_type=output_type,
+            )
+
+    def _forward_impl(
         self,
         *,
         prompt: str,

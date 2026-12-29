@@ -1287,12 +1287,11 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
 
 
 _cache = {}
-_compile_count = 0
 
 
 def get_compile_count() -> int:
-    """Return total CuTe-DSL kernel compilations performed in this process."""
-    return _compile_count
+    """Return total compiled CuTe-DSL kernel entries in this process."""
+    return len(_cache)
 
 
 def qkv_qk_rope_cute_available() -> bool:
@@ -1314,7 +1313,6 @@ def _get_compiled(
     emit_head_norm_max: bool = False,
     round_pre_norm_bf16: bool = True,
 ):
-    global _compile_count
     emit_flag = bool(emit_head_norm_max)
     round_flag = bool(round_pre_norm_bf16)
     key = (device.index, emit_flag, round_flag)
@@ -1377,7 +1375,6 @@ def _get_compiled(
                     options="--enable-tvm-ffi",
                 )
             _cache[key] = fn
-            _compile_count += 1
     return fn
 
 

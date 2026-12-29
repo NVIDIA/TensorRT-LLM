@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 from typing import Any
 
@@ -51,24 +50,16 @@ _COMPACT_NORM_MAX_ELEMS = 2**31 - 1
 _OFFSETS_CACHE_MAX_ENTRIES = 64
 
 
-def _env_flag(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
 def _te_cpp_runner_mode() -> str:
-    raw = os.environ.get("H3_TE_CPP_RUNNER", "auto").strip().lower()
-    return raw if raw in _CPP_RUNNER_VALID_MODES else "auto"
+    return "auto"
 
 
 def _te_cpp_strided_qkv_enabled() -> bool:
-    return _env_flag("H3_TE_CPP_STRIDED_QKV", True)
+    return True
 
 
 def _te_attn_replicated_enabled() -> bool:
-    return _env_flag("H3_TE_ATTN_REPLICATED", get_target_policy().default_te_attn_replicated)
+    return bool(get_target_policy().default_te_attn_replicated)
 
 
 def _select_graph_bucket(seq_len: int) -> int | None:
@@ -491,8 +482,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
 
             if _use_cuda_norm(device):
                 return None
-            pdl_env = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
-            enable_pdl = device_support_pdl(device) if (pdl_env is None or pdl_env) else False
+            enable_pdl = device_support_pdl(device)
             dtype_str = _torch_dtype_to_str(torch.bfloat16)
             sm_version = get_sm_version(device)
             rmsnorm_fn = _get_compiled_rmsnorm_kernel(
@@ -772,7 +762,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             self._cpp_runner_error = f"{type(exc).__name__}: {exc}"
             if strict:
                 raise RuntimeError(
-                    f"H3_TE_CPP_RUNNER=cpp failed to initialize: {self._cpp_runner_error}"
+                    f"ConsolidatedTextEncoderRunner failed to initialize: {self._cpp_runner_error}"
                 ) from exc
             logger.warning(
                 "H3 TextEncoder C++ runner unavailable (%s); falling back to python_fast.",

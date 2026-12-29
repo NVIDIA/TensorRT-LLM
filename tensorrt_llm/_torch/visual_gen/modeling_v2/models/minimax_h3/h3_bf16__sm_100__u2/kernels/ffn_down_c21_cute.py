@@ -14,21 +14,14 @@ Provides symbolic-``M`` persistent 2-CTA ``tcgen05`` BF16 GEMM kernels for:
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
-try:
-    from tensorrt_llm._utils import get_sm_version as _get_sm_version
-    from tensorrt_llm.logger import logger
-except Exception:  # pragma: no cover - standalone import fallback
-    import logging
-
-    logger = logging.getLogger(__name__)
-    _get_sm_version = None
+from tensorrt_llm._utils import get_sm_version as _get_sm_version
+from tensorrt_llm.logger import logger
 
 # Verified MiniMax-H3 V2 dimensions.
 H3_HIDDEN_DIM = 5376
@@ -134,18 +127,13 @@ def cute_dsl_available() -> bool:
 
 
 def ffn_down_c21_enabled() -> bool:
-    """Return True when ``TRTLLM_H3_FFN_DOWN_C21`` is enabled (default ``"1"``)."""
-    return os.getenv("TRTLLM_H3_FFN_DOWN_C21", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    """Return True (deployed SM100 u2 ``ffn_down`` cluster=(2,1) kernel)."""
+    return True
 
 
 def to_out_c21_enabled() -> bool:
-    """Return True when ``TRTLLM_H3_TO_OUT_C21`` is enabled (default ``"1"``)."""
-    return os.getenv("TRTLLM_H3_TO_OUT_C21", "1").strip().lower() not in ("0", "false", "no", "off")
+    """Return True (deployed SM100 u2 ``to_out`` cluster=(2,1) kernel)."""
+    return True
 
 
 def ffn_down_c21_cute_available() -> bool:
@@ -159,13 +147,8 @@ def to_out_c21_cute_available() -> bool:
 
 
 def to_out_fullk_lf3_enabled() -> bool:
-    """Return True when ``TRTLLM_H3_TO_OUT_FULLK_LF3`` is enabled (default ``"1"``)."""
-    return os.getenv("TRTLLM_H3_TO_OUT_FULLK_LF3", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    """Return True (deployed SM100 u2 local-first 3-slab FullK kernel)."""
+    return True
 
 
 def to_out_fullk_lf3_cute_available() -> bool:
@@ -2142,16 +2125,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None:
 _compiled_mode0: dict[tuple[Any, ...], Any] = {}
 _compiled_ts_mode0: dict[tuple[Any, ...], Any] = {}
 _compiled_ts_local_first: dict[tuple[Any, ...], Any] = {}
-_ts_local_first_dispatch_count: int = 0
-
-
-def get_ts_local_first_dispatch_count() -> int:
-    return int(_ts_local_first_dispatch_count)
-
-
-def reset_ts_local_first_dispatch_count() -> None:
-    global _ts_local_first_dispatch_count
-    _ts_local_first_dispatch_count = 0
 
 
 def cache_sizes() -> dict[str, int]:
@@ -2272,7 +2245,7 @@ def precompile_w5_c21_kernels(
             from .u2_comm_sync_cute import precompile_u2_comm_sync_kernels
 
             precompile_u2_comm_sync_kernels(dev_idx)
-        except Exception as exc:
+        except (ImportError, RuntimeError, OSError) as exc:
             logger.debug("MiniMaxH3 u2_comm_sync precompile skipped: %s", exc)
     return cache_sizes()
 
@@ -2464,7 +2437,6 @@ def gemm_c21_two_source_local_first(
     cfg_name: str = "c21_192x2_g1_gn7_ac",
 ) -> torch.Tensor:
     """Unified single-launch local-first two-source FullK BF16 GEMM on SM100 ``cluster=(2, 1)``."""
-    global _ts_local_first_dispatch_count
     x0_c = _ensure_aligned_2d(x_local)
     x1_c = _ensure_aligned_2d(x_peer)
     w_c = _ensure_aligned_2d(weight)
@@ -2486,7 +2458,6 @@ def gemm_c21_two_source_local_first(
     fn = _get_compiled_ts_local_first(x0_c.device.index, k0_dim, k1_dim, n_dim, local_is_first, cfg)
     with torch.cuda.device(x0_c.device), torch.inference_mode(False), torch.no_grad():
         fn(x0_c, x1_c, w_c, out_c, slab_sig, int(target_seq), int(slab0_end), int(slab1_end))
-    _ts_local_first_dispatch_count += 1
     if out_c is not out:
         out.copy_(out_c)
     return out

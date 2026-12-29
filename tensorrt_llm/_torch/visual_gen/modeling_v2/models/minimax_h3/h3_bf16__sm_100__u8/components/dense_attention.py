@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import math
-import os
 from contextlib import nullcontext
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -34,35 +34,18 @@ __all__ = [
 ]
 
 _DEFAULT_NO_CUDNN_SDPA_MAX_SEQ = 1024
-_FLASH_ATTN_FUNC = None
-_FLASH_ATTN_CHECKED = False
-
-
-def _env_disabled(name: str) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return False
-    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def pre_refiner_opt_enabled() -> bool:
-    """Return True unless ``H3_DISABLE_PRE_REFINER_OPT=1`` is set."""
-    return not _env_disabled("H3_DISABLE_PRE_REFINER_OPT")
+    return True
 
 
 def no_cudnn_sdpa_enabled() -> bool:
-    """Return True when short or masked SDPA calls should avoid SM100 cuDNN JIT."""
-    return pre_refiner_opt_enabled() and not _env_disabled("H3_DISABLE_REFINER_NO_CUDNN_SDPA")
+    return True
 
 
 def _no_cudnn_sdpa_max_seq() -> int:
-    raw = os.environ.get("H3_NO_CUDNN_SDPA_MAX_SEQ")
-    if raw is None or not raw.strip():
-        return _DEFAULT_NO_CUDNN_SDPA_MAX_SEQ
-    try:
-        return max(0, int(raw.strip()))
-    except ValueError:
-        return _DEFAULT_NO_CUDNN_SDPA_MAX_SEQ
+    return _DEFAULT_NO_CUDNN_SDPA_MAX_SEQ
 
 
 def _should_use_r5_short_sdpa(seq_len: int, use_no_cudnn: bool) -> bool:
@@ -73,17 +56,14 @@ def _should_use_r5_short_sdpa(seq_len: int, use_no_cudnn: bool) -> bool:
     )
 
 
+@lru_cache(maxsize=1)
 def _get_flash_attn_func():
-    global _FLASH_ATTN_FUNC, _FLASH_ATTN_CHECKED
-    if not _FLASH_ATTN_CHECKED:
-        _FLASH_ATTN_CHECKED = True
-        try:
-            from flash_attn.flash_attn_interface import flash_attn_func
+    try:
+        from flash_attn.flash_attn_interface import flash_attn_func
 
-            _FLASH_ATTN_FUNC = flash_attn_func
-        except (ImportError, OSError, AttributeError):
-            _FLASH_ATTN_FUNC = None
-    return _FLASH_ATTN_FUNC
+        return flash_attn_func
+    except (ImportError, OSError, AttributeError):
+        return None
 
 
 def _sdpa_without_cudnn(

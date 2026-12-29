@@ -30,7 +30,6 @@ Epilogue and tile-scheduler design:
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -57,6 +56,7 @@ from ...kernels.qkv_qk_rope_cute import (
     qkv_qk_rope_cute,
 )
 from ...kernels.sdpa_flashinfer_cute import flashinfer_cute_dsl_sdpa, run_flashinfer_cute_dsl_sdpa
+from ..runtime_state import ensure_u8_runtime_state
 from .fmha_delegation import (
     fmha_delegation_ce_heads,
     fmha_delegation_enabled,
@@ -69,11 +69,11 @@ from .fmha_delegation import (
 )
 from .ulysses_p2p_scatter import (
     _DEFAULT_TIMEOUT_MS,
-    _GROUPS,
     _get_workspace,
     _hot_timing_qkv_post_barrier,
     _hot_timing_qkv_pre_barrier,
     _parse_shard_rows_spec,
+    get_registered_group,
     h3_ulysses_p2p_out,
     h3_ulysses_p2p_out_deleg,
     h3_ulysses_p2p_qkv,
@@ -104,57 +104,7 @@ _BF16_SQ_UPPER_BOUND = 1.00783
 
 
 def fused_qk_norm_v2_enabled() -> bool:
-    """Return True when Round-4 atomic-free fused QK-norm certification v2 is enabled."""
-    raw = os.environ.get("H3_R4_FUSED_QK_NORM_V2", "1").strip().lower()
-    return raw in ("1", "true", "yes", "on")
-
-
-def simulate_fused_qk_norm_v2_cpu(
-    q_f32_per_rank: list[torch.Tensor],
-    k_f32_per_rank: list[torch.Tensor],
-    head_counts: tuple[int, ...] = (7,) * WORLD_SIZE,
-) -> tuple[torch.Tensor, list[int], list[tuple[int, int, int, int]]]:
-    """Pure-CPU bit-exact simulation of atomic-free fused QK-norm v2 1-write-per-CTA partials buffer.
-
-    Verifies:
-    - Strictly 1 non-atomic scalar float32 write per CTA per head (every write target is unique!).
-    - Every entry satisfies ``partials_v2 >= max_row ||bf16(row)||_2^2`` (0 false certifications!).
-
-    Args:
-        q_f32_per_rank: list of W F32 tensors ``[M_r, 56, 128]`` (post-RMSNorm+RoPE before BF16 round).
-        k_f32_per_rank: list of W F32 tensors ``[M_r, 56, 128]``.
-        head_counts: per-rank whole-head counts summing to 56.
-    Returns:
-        ``(trailers_per_peer [W, 2, 12, 512], rank_m_tiles [W], all_write_coords)``
-    """
-    world = len(head_counts)
-    assert sum(head_counts) == NUM_HEADS
-    head_to_peer: list[tuple[int, int]] = []
-    for p, hc in enumerate(head_counts):
-        for hl in range(hc):
-            head_to_peer.append((p, hl))
-
-    trailers = torch.zeros(
-        (world, 2, NORM_TRAILER_MAX_TASKS, NORM_TRAILER_STRIDE), dtype=torch.float32
-    )
-    rank_m_tiles = [(int(q_f32_per_rank[r].shape[0]) + 127) // 128 for r in range(world)]
-    write_coords: list[tuple[int, int, int, int]] = []
-    for src_r in range(world):
-        m_r = int(q_f32_per_rank[src_r].shape[0])
-        n_tiles = rank_m_tiles[src_r]
-        for region, src_list in ((0, q_f32_per_rank), (1, k_f32_per_rank)):
-            t_r = src_list[src_r]
-            for tile in range(n_tiles):
-                r0 = tile * 128
-                r1 = min(m_r, r0 + 128)
-                for gh in range(NUM_HEADS):
-                    peer, hloc = head_to_peer[gh]
-                    sq = (t_r[r0:r1, gh, :] ** 2).sum(dim=-1)
-                    bmax = float(sq.max().item()) * _BF16_SQ_UPPER_BOUND if r1 > r0 else 0.0
-                    col = src_r * NORM_TRAILER_MAX_TILES_PER_RANK + tile
-                    trailers[peer, region, hloc, col] = bmax
-                    write_coords.append((peer, region, hloc, col))
-    return trailers, rank_m_tiles, write_coords
+    return True
 
 
 _CUTE_DSL_AVAILABLE = False
@@ -2065,14 +2015,14 @@ _cache = {}
 _r4_cache = {}
 _deleg_cache = {}
 _deleg_r5_cache = {}
-_HEAD_ROUTE_DEV_CACHE: dict[tuple[int, tuple[int, ...]], torch.Tensor] = {}
 
 
 def _get_head_route_dev(head_counts: tuple[int, ...], device: torch.device) -> torch.Tensor:
     """Return cached int32[56 * 3] routing table ``(peer, hloc, peer_h_cnt)`` on ``device``."""
+    state = ensure_u8_runtime_state()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (int(dev_idx), tuple(int(c) for c in head_counts))
-    cached = _HEAD_ROUTE_DEV_CACHE.get(key)
+    cached = state.head_route_dev_cache.get(key)
     if cached is not None:
         return cached
     flat: list[int] = []
@@ -2083,7 +2033,7 @@ def _get_head_route_dev(head_counts: tuple[int, ...], device: torch.device) -> t
         raise ValueError(f"head_counts={head_counts} must sum to {NUM_HEADS}")
     with torch.inference_mode(False):
         t = torch.tensor(flat, dtype=torch.int32, device=device)
-    _HEAD_ROUTE_DEV_CACHE[key] = t
+    state.head_route_dev_cache[key] = t
     return t
 
 
@@ -2102,7 +2052,7 @@ def _get_compiled_r4(
             mac = 148 // CLUSTER_M
             try:
                 mac = utils.HardwareInfo().get_max_active_clusters(CLUSTER_M)
-            except Exception:
+            except (RuntimeError, OSError, AttributeError, ValueError):
                 pass
             op = FusedQKVNormRopeP2P(
                 me_rank=me_rank,
@@ -2292,7 +2242,7 @@ def _get_compiled(device: torch.device, me_rank: int, heads_first: bool = True):
             mac = 148 // CLUSTER_M
             try:
                 mac = utils.HardwareInfo().get_max_active_clusters(CLUSTER_M)
-            except Exception:
+            except (RuntimeError, OSError, AttributeError, ValueError):
                 pass
             op = FusedQKVNormRopeP2P(
                 me_rank=me_rank,
@@ -2350,7 +2300,7 @@ def _get_compiled_deleg(device: torch.device, me_rank: int):
             mac = 148 // CLUSTER_M
             try:
                 mac = utils.HardwareInfo().get_max_active_clusters(CLUSTER_M)
-            except Exception:
+            except (RuntimeError, OSError, AttributeError, ValueError):
                 pass
             op = FusedQKVNormRopeP2PDeleg(
                 me_rank=me_rank,
@@ -2488,7 +2438,7 @@ def _get_compiled_deleg_r5(device: torch.device, me_rank: int):
             mac = 148 // CLUSTER_M
             try:
                 mac = utils.HardwareInfo().get_max_active_clusters(CLUSTER_M)
-            except Exception:
+            except (RuntimeError, OSError, AttributeError, ValueError):
                 pass
             op = FusedQKVNormRopeP2PDeleg(
                 me_rank=me_rank,
@@ -2840,7 +2790,7 @@ def h3_ulysses_qkv_fmha_out_p2p(
     eff_valid_seq = total_seq if valid_seq_len < 0 else min(valid_seq_len, total_seq)
     deleg_plan = get_active_fmha_delegation_plan(group_name)
     if deleg_plan is None and (fmha_delegation_enabled() or fmha_delegation_ce_heads() > 0):
-        group = _GROUPS.get(group_name)
+        group = get_registered_group(group_name)
         if group is not None:
             deleg_plan = resolve_fmha_delegation_plan(
                 group,
@@ -2886,26 +2836,8 @@ def h3_ulysses_qkv_fmha_out_p2p(
             and deleg_plan.max_slot_bytes <= ws.qkv_slot_bytes
             and max_out_bytes <= ws.out_slot_bytes
         ):
-            # Compile before touching workspace slots/barriers so any failure falls back
-            # collectively on all ranks without barrier desynchronization.
-            compiled_ok = True
-            try:
-                _get_compiled_deleg(x.device, ws.rank)
-            except Exception as exc:  # noqa: BLE001
-                compiled_ok = False
-                if ws.world_size > 1:
-                    logger.error(
-                        f"H3QkvP2PDelegCute compilation failed on rank {ws.rank}/{ws.world_size}; "
-                        f"failing coherently instead of local fallback that changes collective order: {exc}"
-                    )
-                    raise RuntimeError(
-                        f"H3QkvP2PDelegCute compilation failed on rank {ws.rank}/{ws.world_size}: {exc}"
-                    ) from exc
-                logger.warning(
-                    f"H3QkvP2PDelegCute compilation failed; falling back to uniform P2P: {exc}"
-                )
-
-            if compiled_ok:
+            _get_compiled_deleg(x.device, ws.rank)
+            if True:
                 eff_row_offset = sum(shard_rows[: ws.rank]) if row_offset < 0 else row_offset
                 exec_ctx = record_fmha_execution(
                     group_name=group_name,

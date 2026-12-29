@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -55,35 +54,21 @@ from ..kernels.vae_rmsnorm_cute import (
     VAE_RMSNORM_HIDDEN_DIM,
     VAE_UNPATCHIFY_PATCH_SIZE,
     apply_vae_proj_in_pad_rmsnorm_fp16_cute,
-    apply_vae_rmsnorm_fp16_cute,
     apply_vae_scale_resid_layernorm_slice_fp16_cute,
-    apply_vae_scale_resid_rmsnorm_fp16_cute,
     apply_vae_unpatchify_fp16_cute,
     vae_extra_fusions_enabled,
     vae_rmsnorm_cute_available,
-    vae_rmsnorm_cute_can_use,
-    vae_rmsnorm_cute_variant,
-    vae_scale_resid_rmsnorm_cute_can_use,
 )
 from .target_policy import get_target_policy
 
 
 def _env_vae_d64_fa4_clc_enabled() -> bool:
-    raw = os.environ.get("H3_VAE_D64_FA4_CLC")
-    if raw is None or not raw.strip():
-        return get_target_policy().default_vae_d64_fa4_clc
-    return raw.strip().lower() not in {"0", "false", "no", "off"}
+    return bool(get_target_policy().default_vae_d64_fa4_clc)
 
 
 def vae_rmsnorm_mode_name() -> str:
-    """Return active Video VAE scaled-residual RMSNorm mode (default ``nonpers_w8``)."""
-    default_mode = "nonpers_w8"
-    raw = os.environ.get("TLLM_H3_VAE_RMSNORM_MODE", default_mode).strip().lower()
-    if raw not in ("cute_sm100", "nonpers_w8", "stock"):
-        return default_mode
-    if raw == "cute_sm100" and not vae_rmsnorm_cute_available():
-        return "nonpers_w8"
-    return raw
+    """Return active Video VAE scaled-residual RMSNorm mode (``nonpers_w8``)."""
+    return "nonpers_w8"
 
 
 def _apply_vae_qk_norm_rope_ref(
@@ -356,8 +341,6 @@ class H3VaeRmsNorm(OpWrapper):
     )
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-        if vae_rmsnorm_mode_name() == "cute_sm100" and vae_rmsnorm_cute_can_use(x, weight):
-            return apply_vae_rmsnorm_fp16_cute(x, weight, eps)
         return apply_vae_rmsnorm_fp16(x, weight, eps)
 
     def reference(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -934,10 +917,6 @@ class H3VaeScaleResRmsNormFast(OpWrapper):
         weight: torch.Tensor,
         eps: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if vae_rmsnorm_mode_name() == "cute_sm100" and vae_scale_resid_rmsnorm_cute_can_use(
-            x, a, scale, weight
-        ):
-            return apply_vae_scale_resid_rmsnorm_fp16_cute(x, a, scale, weight, eps)
         return apply_vae_scale_resid_rmsnorm_fp16_fast(x, a, scale, weight, eps)
 
     def reference(
@@ -1498,6 +1477,5 @@ __all__ = [
     "vae_attention_backend_name",
     "vae_extra_fusions_enabled",
     "vae_fast_decode_context",
-    "vae_rmsnorm_cute_variant",
     "vae_rmsnorm_mode_name",
 ]

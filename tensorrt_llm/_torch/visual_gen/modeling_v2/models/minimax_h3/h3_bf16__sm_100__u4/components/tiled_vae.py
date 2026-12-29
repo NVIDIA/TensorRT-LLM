@@ -29,7 +29,6 @@ immediate env kill-switch (``H3_VAE_TILE_BALANCE=off``) that restores the stock 
 """
 
 import math
-import os
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -56,36 +55,15 @@ from ..ops.vae_linear import warmup_pinned_vae_projections
 TILE_DECODE_MEMORY_FRACTION = 0.75
 _VAE_STITCH_LUT_CACHE_MAX = 16
 
-_VAE_TILE_BALANCE_ENV = "H3_VAE_TILE_BALANCE"
-_VAE_TILE_COUNTS_ENV = "H3_VAE_TILE_COUNTS"
-_VAE_MAX_WAVE_HEADROOM_ENV = "H3_VAE_MAX_WAVE_HEADROOM"
-_VAE_AUDIO_MS_ENV = "H3_VAE_AUDIO_MS"
-_VAE_TILE_MS_ENV = "H3_VAE_TILE_MS"
-_VAE_AG_PER_SLOT_MS_ENV = "H3_VAE_AG_PER_SLOT_MS"
-_VAE_STITCH_OVERLAP_MS_ENV = "H3_VAE_STITCH_OVERLAP_MS"
-_VAE_QUACK_HIGH_ROW_SCALE_ENV = "H3_VAE_QUACK_HIGH_ROW_SCALE"
-_VAE_CALIBRATION_WARMUP_ENV = "H3_VAE_CALIBRATION_WARMUP"
-_VAE_CALIBRATION_ITERS_ENV = "H3_VAE_CALIBRATION_ITERS"
-_VAE_REUSE_DIT_CALIB_ENV = "H3_VAE_TILE_REUSE_DIT_CALIB"
-_VAE_AUDIO_OWNER_ENV = "H3_VAE_AUDIO_OWNER_RANK"
-_VAE_THERMAL_MEASURE_CALL_ENV = "H3_VAE_THERMAL_MEASURE_CALL"
-_VAE_THERMAL_PRECAPTURE_ENV = "H3_VAE_THERMAL_PRECAPTURE"  # Legacy name; native preparation only.
-_VAE_FIXED_OVERHEAD_MS_ENV = "H3_VAE_FIXED_OVERHEAD_MS"
-_VAE_RANK0_GATHER_MODE_ENV = "TRTLLM_H3_VAE_RANK0_GATHER_MODE"
-_VAE_RANK0_GATHER_MODES = ("p2p", "gather", "allgather")
-
 
 def resolve_vae_rank0_gather_mode() -> str:
-    """Resolve the rank-0 VAE tile gather transport mode from the environment."""
-    mode = os.environ.get(_VAE_RANK0_GATHER_MODE_ENV, "p2p").strip().lower()
-    return mode if mode in _VAE_RANK0_GATHER_MODES else "p2p"
+    """Return the rank-0 VAE tile gather transport mode."""
+    return "p2p"
 
 
 _DEFAULT_MAX_WAVE_HEADROOM = 8
 _DEFAULT_AUDIO_MS = 25.50
-_VAE_PRE_AUDIO_MS_ENV = "H3_VAE_PRE_AUDIO_MS"
 _DEFAULT_PRE_AUDIO_MS = 30.0
-_VAE_PRE_AUDIO_DAMPING_ENV = "H3_VAE_PRE_AUDIO_DAMPING"
 _DEFAULT_PRE_AUDIO_DAMPING = 0.5
 _DEFAULT_TILE_MS = 7.80
 _DEFAULT_AG_PER_SLOT_MS = 0.061
@@ -98,108 +76,6 @@ _CALIBRATION_NOISE_DEADBAND = 0.003
 _AUDIO_OWNER_SPREAD_DEADBAND = 0.015
 _CALIBRATION_WARMUP_ITERS = 450
 _CALIBRATION_TIMED_ITERS = 300
-
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        logger.warning(f"MiniMax-H3 Video VAE: ignoring invalid float {name}={raw!r}.")
-        return default
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        logger.warning(f"MiniMax-H3 Video VAE: ignoring invalid int {name}={raw!r}.")
-        return default
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name, "").strip().lower()
-    if not raw:
-        return default
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    logger.warning(f"MiniMax-H3 Video VAE: ignoring invalid bool {name}={raw!r}.")
-    return default
-
-
-def _parse_fixed_overhead_ms(world_size: int) -> tuple[float, ...]:
-    raw = os.environ.get(_VAE_FIXED_OVERHEAD_MS_ENV, "").strip()
-    if not raw:
-        return tuple(_DEFAULT_FIXED_OVERHEAD_MS for _ in range(world_size))
-    parts = [tok.strip() for tok in raw.split(",") if tok.strip()]
-    try:
-        vals = [max(0.0, float(tok)) for tok in parts]
-    except ValueError:
-        logger.warning(
-            f"MiniMax-H3 Video VAE: ignoring malformed {_VAE_FIXED_OVERHEAD_MS_ENV}={raw!r}."
-        )
-        return tuple(_DEFAULT_FIXED_OVERHEAD_MS for _ in range(world_size))
-    if len(vals) == 1:
-        return tuple(vals[0] for _ in range(world_size))
-    if len(vals) == world_size:
-        return tuple(vals)
-    logger.warning(
-        f"MiniMax-H3 Video VAE: {_VAE_FIXED_OVERHEAD_MS_ENV}={vals} incompatible with "
-        f"world_size={world_size}; using {_DEFAULT_FIXED_OVERHEAD_MS}."
-    )
-    return tuple(_DEFAULT_FIXED_OVERHEAD_MS for _ in range(world_size))
-
-
-def _parse_tile_balance_mode() -> str:
-    raw = os.environ.get(_VAE_TILE_BALANCE_ENV, "").strip().lower()
-    if raw in ("off", "0", "false", "no", "legacy", "baseline"):
-        return "off"
-    counts_raw = os.environ.get(_VAE_TILE_COUNTS_ENV, "").strip()
-    if counts_raw:
-        return "static"
-    if raw in ("cold", "gemm", "cold_gemm"):
-        return "cold"
-    if raw in ("", "auto", "thermal", "1", "true", "on"):
-        return "auto"
-    if raw == "static":
-        logger.warning(
-            f"MiniMax-H3 Video VAE: {_VAE_TILE_BALANCE_ENV}=static requires "
-            f"{_VAE_TILE_COUNTS_ENV}; falling back to stock schedule."
-        )
-        return "off"
-    logger.warning(
-        f"MiniMax-H3 Video VAE: unrecognized {_VAE_TILE_BALANCE_ENV}={raw!r}; "
-        "falling back to stock schedule."
-    )
-    return "off"
-
-
-def _parse_explicit_tile_counts(world_size: int, total_tiles: int) -> tuple[int, ...] | None:
-    raw = os.environ.get(_VAE_TILE_COUNTS_ENV, "").strip()
-    if not raw:
-        return None
-    try:
-        counts = tuple(int(tok.strip()) for tok in raw.split(",") if tok.strip())
-    except ValueError:
-        logger.warning(
-            f"MiniMax-H3 Video VAE: malformed {_VAE_TILE_COUNTS_ENV}={raw!r}; "
-            "falling back to stock schedule."
-        )
-        return None
-    if len(counts) != world_size or sum(counts) != total_tiles or any(c < 1 for c in counts):
-        logger.warning(
-            f"MiniMax-H3 Video VAE: {_VAE_TILE_COUNTS_ENV}={counts} incompatible with "
-            f"world_size={world_size}, total_tiles={total_tiles}; falling back to stock schedule."
-        )
-        return None
-    return counts
 
 
 def _derive_thermal_per_tile_ms(
@@ -748,66 +624,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         cleanup_vae_attention_caches()
         cleanup_vae_rmsnorm_cute_caches()
 
-    def _try_reuse_dit_thermal_speeds(
-        self, group: dist.ProcessGroup, device: torch.device
-    ) -> tuple[float, ...] | None:
-        raw_flag = os.environ.get(_VAE_REUSE_DIT_CALIB_ENV, "0").strip().lower()
-        if raw_flag not in ("1", "true", "yes", "on"):
-            return None
-        world_size = dist.get_world_size(group)
-        rank = dist.get_rank(group)
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-
-        local_vals: tuple[float, ...] | None = None
-        try:
-            pg_ranks = dist.get_process_group_ranks(group)
-            ranks_match = list(pg_ranks) == list(range(world_size))
-        except Exception:  # noqa: BLE001
-            ranks_match = False
-
-        if ranks_match:
-            try:
-                from .sequence_sharder import _CALIBRATED_PHASE_A_MS_CACHE
-
-                for (_, ws, d_idx), vals in _CALIBRATED_PHASE_A_MS_CACHE.items():
-                    if (
-                        int(ws) == world_size
-                        and int(d_idx) == int(dev_idx)
-                        and vals is not None
-                        and len(vals) == world_size
-                        and all(math.isfinite(float(v)) and float(v) > 0.0 for v in vals)
-                    ):
-                        local_vals = tuple(float(v) for v in vals)
-                        break
-            except Exception:  # noqa: BLE001
-                local_vals = None
-
-        gathered: list[tuple[float, ...] | None] = [None] * world_size
-        try:
-            dist.all_gather_object(gathered, local_vals, group=group)
-        except Exception:  # noqa: BLE001
-            return None
-
-        first = gathered[0]
-        if first is None or any(g != first for g in gathered):
-            return None
-
-        max_ms = max(first)
-        min_ms = min(first)
-        spread = (max_ms - min_ms) / max_ms
-        if spread < _CALIBRATION_NOISE_DEADBAND:
-            rel_speeds = tuple(1.0 for _ in range(world_size))
-        else:
-            rel_speeds = tuple(max_ms / float(t) for t in first)
-        if rank == 0:
-            ms_str = ", ".join(f"{t:.4f}" for t in first)
-            speeds_str = ", ".join(f"{s:.4f}" for s in rel_speeds)
-            logger.info(
-                f"MiniMax-H3 Video VAE tile calibration: reused unified DiT thermal speeds "
-                f"per_rank_ms=[{ms_str}] spread={spread * 100.0:.2f}% rel_speeds=[{speeds_str}]"
-            )
-        return rel_speeds
-
     def _get_or_calibrate_rank_speeds(
         self, group: dist.ProcessGroup, device: torch.device
     ) -> tuple[float, ...]:
@@ -820,9 +636,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         speeds_key = (world_size, int(dev_idx))
         rank_speeds = speeds_cache.get(speeds_key)
         if rank_speeds is None:
-            rank_speeds = self._try_reuse_dit_thermal_speeds(group, device)
-            if rank_speeds is None:
-                rank_speeds = self._calibrate_rank_speeds(group, device)
+            rank_speeds = self._calibrate_rank_speeds(group, device)
             speeds_cache[speeds_key] = rank_speeds
         return rank_speeds
 
@@ -833,83 +647,18 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         *,
         default_rank: int = 0,
     ) -> int:
-        """Select minimax-optimal Audio VAE owner rank (slowest Video GPU under heterogeneity)."""
+        """Return the Audio VAE owner rank."""
+        del device
         world_size = dist.get_world_size(group)
-        default_rank = int(default_rank) if 0 <= int(default_rank) < world_size else 0
-        raw = os.environ.get(_VAE_AUDIO_OWNER_ENV, "fixed").strip().lower()
-        if raw in ("fixed", "off", "legacy", "default"):
-            return default_rank
-        if raw not in ("", "auto"):
-            try:
-                explicit = int(raw)
-                if 0 <= explicit < world_size:
-                    return explicit
-                logger.warning(
-                    f"MiniMax-H3 Video VAE: {_VAE_AUDIO_OWNER_ENV}={raw!r} out of range "
-                    f"[0, {world_size}); using default_rank={default_rank}."
-                )
-            except ValueError:
-                logger.warning(
-                    f"MiniMax-H3 Video VAE: invalid {_VAE_AUDIO_OWNER_ENV}={raw!r}; "
-                    f"using default_rank={default_rank}."
-                )
-            return default_rank
-
-        mode = _parse_tile_balance_mode()
-        if (
-            mode not in ("auto", "cold")
-            or device.type != "cuda"
-            or world_size < 2
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return default_rank
-
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-        thermal_map = getattr(self, "_vae_thermal_per_tile_ms", None)
-        thermal_ptm = (
-            thermal_map.get((world_size, int(dev_idx))) if isinstance(thermal_map, dict) else None
-        )
-        if thermal_ptm is not None:
-            max_ptm = max(thermal_ptm)
-            rel_speeds = tuple(max_ptm / float(t) for t in thermal_ptm)
-        elif mode == "cold":
-            try:
-                total_mem = int(torch.cuda.get_device_properties(device).total_memory)
-                if total_mem < 64 * (1024**3):
-                    return default_rank
-            except Exception:  # noqa: BLE001
-                return default_rank
-            rel_speeds = self._get_or_calibrate_rank_speeds(group, device)
-        else:
-            # In default thermal mode, wait for post-denoise warmup request 0 measurement
-            # rather than triggering a cold startup GEMM probe.
-            return default_rank
-
-        max_spd = max(rel_speeds)
-        min_spd = min(rel_speeds)
-        if max_spd <= 0.0:
-            return default_rank
-        if (rel_speeds[default_rank] - min_spd) / max_spd < _AUDIO_OWNER_SPREAD_DEADBAND:
-            return default_rank
-        best_rank = min(
-            range(world_size),
-            key=lambda r: (rel_speeds[r], 0 if r == default_rank else 1, r),
-        )
-        if dist.get_rank(group) == 0 and best_rank != default_rank:
-            speeds_str = ", ".join(f"{s:.4f}" for s in rel_speeds)
-            logger.info(
-                f"MiniMax-H3 Video VAE adaptive audio owner: selected rank={best_rank} "
-                f"(default={default_rank}, rel_speeds=[{speeds_str}])"
-            )
-        return best_rank
+        return int(default_rank) if 0 <= int(default_rank) < world_size else 0
 
     def _calibrate_rank_speeds(
         self, group: dist.ProcessGroup, device: torch.device
     ) -> tuple[float, ...]:
         world_size = dist.get_world_size(group)
         rank = dist.get_rank(group)
-        warmup_iters = max(1, _env_int(_VAE_CALIBRATION_WARMUP_ENV, _CALIBRATION_WARMUP_ITERS))
-        timed_iters = max(1, _env_int(_VAE_CALIBRATION_ITERS_ENV, _CALIBRATION_TIMED_ITERS))
+        warmup_iters = _CALIBRATION_WARMUP_ITERS
+        timed_iters = _CALIBRATION_TIMED_ITERS
 
         with torch.inference_mode():
             gen = torch.Generator(device=device)
@@ -991,10 +740,8 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         )
         if not is_audio_first:
             return False, 0.0, audio_ms, user_fixed_oh
-        prior_pre_ms = max(0.0, _env_float(_VAE_PRE_AUDIO_MS_ENV, _DEFAULT_PRE_AUDIO_MS))
-        damping = min(
-            1.0, max(0.0, _env_float(_VAE_PRE_AUDIO_DAMPING_ENV, _DEFAULT_PRE_AUDIO_DAMPING))
-        )
+        prior_pre_ms = _DEFAULT_PRE_AUDIO_MS
+        damping = _DEFAULT_PRE_AUDIO_DAMPING
         raw_pre_ms: float | None = None
         if (
             measured_pre_audio_ms is not None
@@ -1028,17 +775,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         device: torch.device,
         group: dist.ProcessGroup,
     ) -> tuple[tuple[int, ...] | None, int]:
-        mode = _parse_tile_balance_mode()
-        if mode == "off":
-            return None, 0
-
-        headroom = max(0, _env_int(_VAE_MAX_WAVE_HEADROOM_ENV, _DEFAULT_MAX_WAVE_HEADROOM))
-        if mode == "static":
-            counts = _parse_explicit_tile_counts(world_size, total_tiles)
-            if counts is None:
-                return None, 0
-            return counts, headroom
-
+        headroom = _DEFAULT_MAX_WAVE_HEADROOM
         if (
             device.type != "cuda"
             or world_size < 2
@@ -1056,12 +793,12 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             cache = {}
             self._vae_tile_balance_cache = cache
 
-        audio_ms = _env_float(_VAE_AUDIO_MS_ENV, _DEFAULT_AUDIO_MS)
-        tile_ms = _env_float(_VAE_TILE_MS_ENV, _DEFAULT_TILE_MS)
-        ag_ms_per_slot = _env_float(_VAE_AG_PER_SLOT_MS_ENV, _DEFAULT_AG_PER_SLOT_MS)
-        stitch_overlap_ms = _env_float(_VAE_STITCH_OVERLAP_MS_ENV, _DEFAULT_STITCH_OVERLAP_MS)
-        quack_scale = _env_float(_VAE_QUACK_HIGH_ROW_SCALE_ENV, 1.0)
-        fixed_oh = _parse_fixed_overhead_ms(world_size)
+        audio_ms = _DEFAULT_AUDIO_MS
+        tile_ms = _DEFAULT_TILE_MS
+        ag_ms_per_slot = _DEFAULT_AG_PER_SLOT_MS
+        stitch_overlap_ms = _DEFAULT_STITCH_OVERLAP_MS
+        quack_scale = 1.0
+        fixed_oh = tuple(_DEFAULT_FIXED_OVERHEAD_MS for _ in range(world_size))
         audio_first, pre_audio_ms, eff_audio_ms, eff_fixed_oh = (
             self._resolve_audio_first_accounting(
                 world_size=world_size,
@@ -1079,11 +816,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             if (thermal_locked and isinstance(thermal_map, dict))
             else None
         )
-        phase_tag = (
-            "thermal_locked"
-            if thermal_ptm is not None
-            else ("cold" if mode == "cold" else "thermal_prior")
-        )
+        phase_tag = "thermal_locked" if thermal_ptm is not None else "thermal_prior"
         cache_key = (
             phase_tag,
             total_tiles,
@@ -1102,29 +835,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         cached = cache.get(cache_key)
         if cached is not None:
             return cached, eff_headroom
-
-        if mode == "cold":
-            rank_speeds = self._get_or_calibrate_rank_speeds(group, device)
-            counts = _solve_balanced_tile_counts(
-                total_tiles,
-                rank_speeds,
-                max_slots_per_rank=max_slots,
-                audio_owner_rank=audio_owner_rank,
-                tile_ms_ref=tile_ms,
-                audio_ms=eff_audio_ms,
-                allgather_ms_per_slot=ag_ms_per_slot,
-                stitch_overlap_ms=stitch_overlap_ms,
-                quack_high_row_scale=quack_scale,
-                fixed_overhead_ms=eff_fixed_oh,
-            )
-            cache[cache_key] = counts
-            if dist.get_rank(group) == 0:
-                logger.info(
-                    f"MiniMax-H3 Video VAE tile balance: mode=cold total_tiles={total_tiles} "
-                    f"world_size={world_size} audio_owner={audio_owner_rank} -> "
-                    f"rank_counts={counts} slots={max(counts)} max_slots={max_slots}"
-                )
-            return counts, eff_headroom
 
         if thermal_ptm is not None:
             counts = solve_minimax_tile_counts(
@@ -1154,14 +864,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 )
             return counts, eff_headroom
 
-        # Pre-measurement prior (Call 0 startup compile warmup + Call 1 thermal measurement pass):
-        # skip the cold synthetic FP16 GEMM probe and use a uniform-speed audio-aware minimax prior
-        # (optionally reusing unified DiT thermal speeds if H3_VAE_TILE_REUSE_DIT_CALIB=1).
-        reused_speeds = self._try_reuse_dit_thermal_speeds(group, device)
-        if reused_speeds is not None:
-            prior_speeds = reused_speeds
-        else:
-            prior_speeds = tuple(1.0 for _ in range(world_size))
+        prior_speeds = tuple(1.0 for _ in range(world_size))
         counts = _solve_balanced_tile_counts(
             total_tiles,
             prior_speeds,
@@ -1176,9 +879,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         )
         cache[cache_key] = counts
         if dist.get_rank(group) == 0:
-            measure_call = max(
-                0, _env_int(_VAE_THERMAL_MEASURE_CALL_ENV, _DEFAULT_THERMAL_MEASURE_CALL)
-            )
+            measure_call = _DEFAULT_THERMAL_MEASURE_CALL
             logger.info(
                 f"MiniMax-H3 Video VAE tile balance: mode=auto(thermal_prior) "
                 f"total_tiles={total_tiles} world_size={world_size} "
@@ -1243,7 +944,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 measured_pre_audio_ms = owner_pre_us / 1000.0
                 self._vae_measured_pre_audio_ms = measured_pre_audio_ms
 
-        fixed_oh = _parse_fixed_overhead_ms(world_size)
+        fixed_oh = tuple(_DEFAULT_FIXED_OVERHEAD_MS for _ in range(world_size))
         measured_ptm, spread = _derive_thermal_per_tile_ms(
             decode_ms,
             owner_counts,
@@ -1258,15 +959,15 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         thermal_map[(world_size, int(dev_idx))] = measured_ptm
         self._vae_thermal_locked = True
 
-        headroom = max(0, _env_int(_VAE_MAX_WAVE_HEADROOM_ENV, _DEFAULT_MAX_WAVE_HEADROOM))
+        headroom = _DEFAULT_MAX_WAVE_HEADROOM
         max_slots, eff_headroom = self._compute_balance_max_slots(
             total_tiles, world_size, device, headroom
         )
-        audio_ms = _env_float(_VAE_AUDIO_MS_ENV, _DEFAULT_AUDIO_MS)
-        tile_ms = _env_float(_VAE_TILE_MS_ENV, _DEFAULT_TILE_MS)
-        ag_ms_per_slot = _env_float(_VAE_AG_PER_SLOT_MS_ENV, _DEFAULT_AG_PER_SLOT_MS)
-        stitch_overlap_ms = _env_float(_VAE_STITCH_OVERLAP_MS_ENV, _DEFAULT_STITCH_OVERLAP_MS)
-        quack_scale = _env_float(_VAE_QUACK_HIGH_ROW_SCALE_ENV, 1.0)
+        audio_ms = _DEFAULT_AUDIO_MS
+        tile_ms = _DEFAULT_TILE_MS
+        ag_ms_per_slot = _DEFAULT_AG_PER_SLOT_MS
+        stitch_overlap_ms = _DEFAULT_STITCH_OVERLAP_MS
+        quack_scale = 1.0
         eff_audio_first, pre_audio_ms, eff_audio_ms, eff_fixed_oh = (
             self._resolve_audio_first_accounting(
                 world_size=world_size,
@@ -1346,7 +1047,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 )
             )
 
-        if locked_counts != owner_counts and _env_bool(_VAE_THERMAL_PRECAPTURE_ENV, True):
+        if locked_counts != owner_counts:
             new_wave_plan, new_audio_lead = _resolve_distributed_wave_plan(
                 total_tiles,
                 world_size,
@@ -1825,12 +1526,9 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         all_gather_single = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
 
         decode_call_idx = int(getattr(self, "_vae_thermal_decode_calls", 0))
-        measure_call_idx = max(
-            0, _env_int(_VAE_THERMAL_MEASURE_CALL_ENV, _DEFAULT_THERMAL_MEASURE_CALL)
-        )
+        measure_call_idx = _DEFAULT_THERMAL_MEASURE_CALL
         should_measure_thermal = (
-            _parse_tile_balance_mode() == "auto"
-            and rank_counts is not None
+            rank_counts is not None
             and not bool(getattr(self, "_vae_thermal_locked", False))
             and decode_call_idx >= measure_call_idx
             and z_work.device.type == "cuda"

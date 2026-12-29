@@ -15,97 +15,47 @@ Active helpers retained for ``H3Bf16Sm100U8Pipeline`` (strictly OFF under ``DEFA
 
 from __future__ import annotations
 
-import logging
-import os
 import time
 from dataclasses import dataclass, field
 
 import torch
 
 from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.logger import logger as _TLLM_LOGGER
 
 from ..ops.target_policy import get_target_policy
 
-try:
-    from tensorrt_llm.logger import logger as _TLLM_LOGGER
-except Exception:  # noqa: BLE001
-    _TLLM_LOGGER = logging.getLogger("minimax_h3.r5_bookend_ops")
-
-
-def _env_flag(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
-def _env_int(name: str, default: int, *, lo: int = 0) -> int:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return max(lo, int(raw.strip()))
-    except ValueError:
-        return default
-
-
-def _env_flag_any(names: tuple[str, ...], default: bool) -> bool:
-    for name in names:
-        raw = os.environ.get(name)
-        if raw is not None and raw.strip():
-            return raw.strip().lower() not in ("0", "false", "no", "off")
-    return default
-
 
 def r5_pre_opt_enabled() -> bool:
-    """Master switch for Round-5 PRE optimizations (enabled via ``H3TargetPolicy.default_r5_pre_opt``)."""
-    return _env_flag("H3_R5_PRE_OPT", bool(get_target_policy().default_r5_pre_opt))
+    return bool(get_target_policy().default_r5_pre_opt)
 
 
 def r5_pre_trace_enabled() -> bool:
-    """Diagnostic substage timing logger for PRE (default OFF)."""
-    return _env_flag("H3_R5_PRE_TRACE", False)
+    return False
 
 
 def r5_pre_refiner_fast_sdpa_enabled() -> bool:
-    """Bypass per-seq-len FlashInfer ragged plan() for short TokenRefiner SDPA when H3_R5_PRE_OPT=1."""
-    if not r5_pre_opt_enabled():
-        return False
-    return _env_flag_any(("H3_R5_PRE_SHORT_SDPA", "H3_R5_PRE_REFINER_FAST_SDPA"), True)
+    return r5_pre_opt_enabled()
 
 
 def r5_pre_short_sdpa_enabled() -> bool:
-    """Canonical alias for ``r5_pre_refiner_fast_sdpa_enabled()``."""
-    return r5_pre_refiner_fast_sdpa_enabled()
+    return r5_pre_opt_enabled()
 
 
 def r5_pre_refiner_sdpa_max_seq() -> int:
-    """Maximum unmasked sequence length routed to no_jit_dense_sdpa under H3_R5_PRE_OPT=1."""
-    return _env_int("H3_R5_PRE_REFINER_SDPA_MAX_SEQ", 512, lo=0)
+    return 512
 
 
 def r5_pre_pool_prewarm_enabled() -> bool:
-    """Pre-warm expanded CUDACachingAllocator slabs & FlashInfer workspace during startup warmup."""
-    if not r5_pre_opt_enabled():
-        return False
-    return _env_flag("H3_R5_PRE_POOL_PREWARM", True)
+    return r5_pre_opt_enabled()
 
 
 def r5_pre_pinned_layout_enabled() -> bool:
-    """Opt-in single-DMA pinned H2D staging for packed layout int64 tensors (default OFF)."""
-    if not r5_pre_opt_enabled():
-        return False
-    return _env_flag("H3_R5_PRE_PINNED_LAYOUT", False)
+    return False
 
 
 def r5_pre_post_warmup_pool_refresh_enabled() -> bool:
-    """Refresh CUDACachingAllocator scratch pools after untimed req-0 warmup under H3_R5_PRE_OPT=1."""
-    if not r5_pre_opt_enabled():
-        return False
-    return _env_flag_any(
-        ("H3_R5_PRE_POST_WARMUP_POOL_REFRESH", "H3_R5_PRE_POST_WARMUP_REFRESH"),
-        True,
-    )
+    return r5_pre_opt_enabled()
 
 
 def r5_pre_scratch_reserve_sizes() -> tuple[int, ...]:
@@ -159,10 +109,10 @@ def prewarm_r5_pre_pools(device: torch.device) -> dict[str, int]:
 
                 _get_or_alloc_workspace(device)
                 stats["fi_workspace_warmed"] = 1
-            except Exception:  # noqa: BLE001
+            except (ImportError, RuntimeError, OSError):
                 stats["fi_workspace_warmed"] = 0
             torch.cuda.synchronize(device)
-    except Exception as exc:  # noqa: BLE001
+    except (RuntimeError, OSError) as exc:
         _TLLM_LOGGER.warning("H3_R5_PRE_OPT warmup pool pre-reservation skipped: %s", exc)
     return stats
 

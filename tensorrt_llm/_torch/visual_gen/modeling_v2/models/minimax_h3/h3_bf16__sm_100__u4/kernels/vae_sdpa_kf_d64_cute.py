@@ -21,7 +21,6 @@ CUDA-graph capture invariants:
     annotations evaluate natively at runtime.
 """
 
-import os
 from math import e, log2
 from typing import Any
 
@@ -2711,19 +2710,10 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
     _launch = _KfVaeSdpaLauncher(precise_mode="compact_pipelined", max_clusters=152)
 
 _KF_VAE_SDPA_COMPILED: dict[tuple[int, int, int, str, int], Any] = {}
-_PRECISE_MODE_ENV = "TRTLLM_H3_VAE_SDPA_PRECISE_MODE"
-_PRECISE_CLUSTERS_ENV = "TRTLLM_H3_VAE_SDPA_PRECISE_CLUSTERS"
 
 
 def _resolve_precise_mode(precise_mode: str | None = None) -> str:
-    raw = (
-        precise_mode
-        if precise_mode is not None
-        else os.environ.get(
-            _PRECISE_MODE_ENV,
-            "compact_pipelined",
-        )
-    )
+    raw = precise_mode if precise_mode is not None else "compact_pipelined"
     normalized = str(raw).strip().lower()
     if normalized in ("stock", "head_serial", "serial"):
         return "stock"
@@ -2737,19 +2727,11 @@ def _resolve_precise_mode(precise_mode: str | None = None) -> str:
 def _resolve_precise_max_clusters(device: torch.device, max_clusters: int | None = None) -> int:
     if max_clusters is not None and int(max_clusters) > 0:
         return int(max_clusters)
-    raw = os.environ.get(_PRECISE_CLUSTERS_ENV, "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except ValueError:
-            pass
     try:
         sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
         if sm_count > 0:
             return sm_count
-    except Exception:  # noqa: BLE001
+    except (RuntimeError, AttributeError):
         pass
     return 152
 

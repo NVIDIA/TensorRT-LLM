@@ -338,44 +338,6 @@ struct CublasLtDescGuard
     }
 };
 
-inline bool parse_env_bool(char const* env_name, bool default_value)
-{
-    char const* raw = std::getenv(env_name);
-    if (raw == nullptr || raw[0] == '\0')
-    {
-        return default_value;
-    }
-    std::string lowered;
-    for (char const* cursor = raw; *cursor != '\0'; ++cursor)
-    {
-        if (!std::isspace(static_cast<unsigned char>(*cursor)))
-        {
-            lowered.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*cursor))));
-        }
-    }
-    if (lowered.empty())
-    {
-        return default_value;
-    }
-    return lowered != "0" && lowered != "false" && lowered != "no" && lowered != "off";
-}
-
-inline int64_t parse_env_int64(char const* env_name, int64_t default_value)
-{
-    char const* raw = std::getenv(env_name);
-    if (raw == nullptr || raw[0] == '\0')
-    {
-        return default_value;
-    }
-    char* end_ptr = nullptr;
-    long long parsed = std::strtoll(raw, &end_ptr, 10);
-    if (end_ptr == raw)
-    {
-        return default_value;
-    }
-    return parsed < 0 ? 0 : static_cast<int64_t>(parsed);
-}
-
 inline int64_t compute_bucket_m(int64_t rows_m, int64_t step)
 {
     if (step <= 1)
@@ -671,8 +633,8 @@ public:
         configure_cluster_attribute(qk_rope_spec_);
         configure_cluster_attribute(swiglu_spec_);
 
-        cublaslt_enabled_ = parse_env_bool("H3_TE_CUBLASLT", true);
-        gemm_m_bucket_ = parse_env_int64("H3_TE_GEMM_M_BUCKET", 0);
+        cublaslt_enabled_ = true;
+        gemm_m_bucket_ = 0;
         if (cublaslt_enabled_ && cublaslt_api_.load())
         {
             c10::cuda::CUDAGuard device_guard(c10::Device(c10::DeviceType::CUDA, device_index_));

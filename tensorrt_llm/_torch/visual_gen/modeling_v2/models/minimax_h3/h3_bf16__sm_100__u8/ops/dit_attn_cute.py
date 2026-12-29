@@ -34,7 +34,6 @@ Default defaults :
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -80,105 +79,70 @@ _MIN_KEY_ROWS_TO_SPLIT = 4 * N + 1
 _TAIL_KEY_SPLITS = 16
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
 def pr24441_2cta_attn_enabled() -> bool:
-    return _env_bool("H3_ENABLE_PR24441_2CTA_ATTN", get_target_policy().default_pr24441_2cta_attn)
+    return bool(get_target_policy().default_pr24441_2cta_attn)
 
 
 def pr24441_ce_overlap_enabled() -> bool:
-    return _env_bool("H3_PR24441_CE_OVERLAP", True)
+    return True
 
 
 def pr24441_shared_certify_enabled() -> bool:
-    return _env_bool("H3_PR24441_SHARED_CERTIFY", True)
+    return True
 
 
 def pr24441_fused_qk_norm_enabled() -> bool:
-    """Return True only when fused QK-norm trailer emission is explicitly enabled (default False)."""
-    return _env_bool("H3_PR24441_FUSED_QK_NORM", False)
+    return False
 
 
 def pr24441_early_exit_enabled() -> bool:
-    return _env_bool("H3_PR24441_EARLY_EXIT", True)
+    return True
 
 
 def pr24441_adaptive_shift_enabled() -> bool:
-    return _env_bool("H3_PR24441_ADAPTIVE_SHIFT", True)
+    return True
 
 
 def pr24441_ce_tail_heads() -> int:
-    raw = os.environ.get("H3_PR24441_CE_TAIL_HEADS")
-    if raw is None or not raw.strip():
-        return 2
-    try:
-        return max(1, int(raw.strip()))
-    except ValueError:
-        return 2
+    return 2
 
 
 def r4_attn_p2p_epilogue_enabled() -> bool:
-    """Feature 1 Option A: direct MNNVL P2P output epilogue inside dit_attn_cute Pass1/Pass2."""
-    return _env_bool("H3_R4_ATTN_P2P_EPILOGUE", True)
+    return True
 
 
 def r4_ce_split_heads() -> int:
-    """Feature 1 Option B: explicit leading CE head count (e.g. 6 for 6+1 split); <=0 uses legacy tail."""
-    raw = os.environ.get("H3_R4_CE_SPLIT_HEADS", "").strip()
-    if not raw:
-        return 0
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return 0
+    return 0
 
 
 def r4_ce_sm_self_copy_enabled() -> bool:
-    """Feature 1 Option B: offload local self-peer copy from CE onto SM (frees 1/8 CE time)."""
-    return _env_bool("H3_R4_CE_SM_SELF_COPY", False)
+    return False
 
 
 def r4_persistent_pass1_enabled() -> bool:
-    """Feature 2 Mode B: 76-cluster persistent LPT work-stealing Pass-1 scheduler."""
-    return _env_bool("H3_R4_PERSISTENT_PASS1", False)
+    return False
 
 
 def r4_fused_qk_norm_v2_enabled() -> bool:
-    """Feature 3: atomic-free 1-write-per-CTA fused QK-norm certification v2 in QKV+P2P."""
-    return _env_bool("H3_R4_FUSED_QK_NORM_V2", True)
+    return True
 
 
 def resolve_ce_tail_heads(heads: int, *, tail_heads: int | None = None) -> int:
-    """Resolve trailing head count for CE overlap respecting ``H3_R4_CE_SPLIT_HEADS``."""
     if tail_heads is not None:
         return max(1, min(int(tail_heads), max(1, heads - 1)))
-    split_h = r4_ce_split_heads()
-    if split_h > 0 and heads > 1:
-        eff_first = min(split_h, heads - 1)
-        return heads - eff_first
-    return min(pr24441_ce_tail_heads(), max(1, heads - 1))
+    return min(2, max(1, heads - 1))
 
 
 def pr24441_tail_split_mode() -> str:
-    raw = os.environ.get("H3_PR24441_TAIL_SPLIT", "auto").strip().lower()
-    if raw in ("0", "false", "no", "off"):
-        return "0"
-    if raw in ("1", "true", "yes", "on", "force"):
-        return "1"
     return "auto"
 
 
 def pr24441_prewarm_enabled() -> bool:
-    return _env_bool("H3_PR24441_PREWARM", True)
+    return True
 
 
 def pr24441_runtime_weight_shift_enabled() -> bool:
-    return _env_bool("H3_PR24441_RUNTIME_WEIGHT_SHIFT", True)
+    return True
 
 
 def tail_split_rows(
@@ -407,10 +371,6 @@ class H3DitAttnCuteCache:
             else bool(include_persistent_pass1)
         )
         extra_set = {int(c) for c in extra_head_counts if int(c) > 0}
-        if os.environ.get("H3_R4_HEAD_COUNTS", "").strip() or os.environ.get(
-            "H3_R4_HEAD_BALANCE", ""
-        ).strip().lower() not in ("", "0", "false", "no", "off"):
-            extra_set.update((6, 7, 8))
         extra_hc = tuple(sorted(extra_set))
         key = (
             dev_idx,

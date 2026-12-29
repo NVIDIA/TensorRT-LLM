@@ -21,7 +21,6 @@ Supports:
 
 import math
 import operator
-import weakref
 from typing import Protocol
 
 try:
@@ -3113,8 +3112,6 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
 
 
 _compiled: dict[tuple[object, ...], object] = {}
-_LIVE_CACHES: weakref.WeakSet["H3DitAttnCuteCache"] = weakref.WeakSet()
-_DEFAULT_CACHES: dict[int, "H3DitAttnCuteCache"] = {}
 
 
 def _split_mask_i32(mask: int) -> tuple[int, int]:
@@ -3362,7 +3359,6 @@ class H3DitAttnCuteCache:
         self.last_flags: torch.Tensor | None = None
         self.last_certified: torch.Tensor | None = None
         self._self_reset_state: dict[tuple[int, int, int], torch.Tensor] = {}
-        _LIVE_CACHES.add(self)
 
     def get_workspace(
         self, device: torch.device, total_clusters: int, heads: int, norm_tiles: int
@@ -3417,10 +3413,14 @@ class H3DitAttnCuteCache:
 
 
 def h3_dit_attn_cute_cleanup() -> None:
-    """Release all retained GPU scratch buffers across live ``H3DitAttnCuteCache`` instances."""
-    for cache in list(_LIVE_CACHES):
-        cache.cleanup()
-    _DEFAULT_CACHES.clear()
+    """Release GPU scratch buffers held by the active ``U1RuntimeState``."""
+    from ..runtime_state import get_u1_runtime_state
+
+    state = get_u1_runtime_state()
+    if state is not None:
+        for cache in list(state.dit_attn_caches.values()):
+            cache.cleanup()
+        state.dit_attn_caches.clear()
 
 
 def _get_self_reset_state(

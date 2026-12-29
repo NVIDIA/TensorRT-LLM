@@ -16,8 +16,10 @@ contiguous NHD and 0-bank-conflict SMEM-transpose HND (``_UlyssesP2POutCute``) o
 with peer-first Triton fallback for non-Ulysses-4/8 or non-SM100 shapes.
 """
 
+import ctypes
 import statistics
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Optional, Sequence
 
 import torch
@@ -27,6 +29,8 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
+
+from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
 
 try:
     import triton
@@ -89,15 +93,54 @@ _CUTE_OUT_THREADS = 224  # 7 warps (W=8 HND default; NHD direct uses 224 for bot
 _CUTE_OUT_SMEM_U32S = _CUTE_OUT_BLOCK_M * _CUTE_OUT_ROW_HEADS_BYTES // 4  # 1,792 uint32 = 7,168 B
 
 _UNAVAILABLE = object()
-_GROUPS: dict[str, dist.ProcessGroup] = {}
-_WORKSPACES: dict[str, object] = {}
 _OUT_CUTE_CACHE: dict[tuple[int, int, int, bool, bool], object] = {}
-# Opaque per-group runtime request context read EXCLUSIVELY inside @torch.library.custom_op
-# implementations (never during Dynamo tracing) so unseen (S_valid, S_padded, rank_rows,
-# row_offsets) never invalidate compiled transformer block guards.
-_RUNTIME_TOKEN_SHARDS: dict[str, Any] = {}
-_RUNTIME_VALID_SEQ_LEN: dict[str, int] = {}
-_PENDING_SPLIT_QKV_SLOTS: dict[str, tuple[Any, ...]] = {}
+_PRE_COLLECTIVE_ERRORS = (
+    RuntimeError,
+    OSError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    ImportError,
+    KeyError,
+    AssertionError,
+    ctypes.ArgumentError,
+)
+
+
+@lru_cache(maxsize=256)
+def _compute_q_offsets(
+    q_mode: str,
+    q_fracs: tuple[float, float, float, float],
+    q_align: int,
+    sv: int,
+    ro_key: Optional[tuple[int, ...]],
+) -> tuple[int, int, int, int, int]:
+    if q_mode == "option_a" and ro_key is not None and len(ro_key) == 5:
+        q1 = max(1, min(ro_key[1], sv - 3))
+        q2 = max(q1 + 1, min(ro_key[2], sv - 2))
+        q3 = max(q2 + 1, min(ro_key[3], sv - 1))
+        return (0, q1, q2, q3, sv)
+    align = max(1, int(q_align))
+    f_sum = sum(q_fracs)
+    if f_sum <= 0.0:
+        norm_fracs = (0.25, 0.25, 0.25, 0.25)
+    else:
+        norm_fracs = tuple(max(0.0, float(f) / f_sum) for f in q_fracs)
+    min_q = min(max(64, align), max(1, sv // 4))
+    cum = 0.0
+    cuts: list[int] = [0]
+    for r in range(3):
+        cum += norm_fracs[r]
+        raw = int(round((cum * sv) / align)) * align
+        lo = cuts[-1] + min_q
+        hi = sv - (3 - r) * min_q
+        if lo > hi:
+            raw = min(sv, cuts[-1] + max(1, (sv - cuts[-1]) // (4 - r)))
+        else:
+            raw = max(lo, min(hi, raw))
+        cuts.append(raw)
+    cuts.append(sv)
+    return (cuts[0], cuts[1], cuts[2], cuts[3], cuts[4])
 
 
 @dataclass(frozen=True)
@@ -144,51 +187,7 @@ class H3RuntimeLayerFmhaPlan:
             return self.explicit_q_offsets
 
         ro_key = tuple(int(x) for x in rank_offsets) if rank_offsets is not None else None
-        cache_key = (id(self), sv, ro_key)
-        cached = _Q_OFFSETS_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-
-        if self.q_mode == "option_a" and ro_key is not None and len(ro_key) == 5:
-            q1 = max(1, min(ro_key[1], sv - 3))
-            q2 = max(q1 + 1, min(ro_key[2], sv - 2))
-            q3 = max(q2 + 1, min(ro_key[3], sv - 1))
-            out = (0, q1, q2, q3, sv)
-        else:
-            align = max(1, int(self.q_align))
-            fracs = self.q_fracs
-            f_sum = sum(fracs)
-            if f_sum <= 0.0:
-                norm_fracs = (0.25, 0.25, 0.25, 0.25)
-            else:
-                norm_fracs = tuple(max(0.0, float(f) / f_sum) for f in fracs)
-            # Keep every rank >= min_q tokens so FlashInfer CuTe-DSL (min 64) always engages.
-            min_q = min(max(64, align), max(1, sv // 4))
-            cum = 0.0
-            cuts: list[int] = [0]
-            for r in range(3):
-                cum += norm_fracs[r]
-                raw = int(round((cum * sv) / align)) * align
-                lo = cuts[-1] + min_q
-                hi = sv - (3 - r) * min_q
-                if lo > hi:
-                    raw = min(sv, cuts[-1] + max(1, (sv - cuts[-1]) // (4 - r)))
-                else:
-                    raw = max(lo, min(hi, raw))
-                cuts.append(raw)
-            cuts.append(sv)
-            out = (cuts[0], cuts[1], cuts[2], cuts[3], cuts[4])
-
-        if len(_Q_OFFSETS_CACHE) > 2048:
-            _Q_OFFSETS_CACHE.clear()
-        _Q_OFFSETS_CACHE[cache_key] = out
-        return out
-
-
-_RUNTIME_FMHA_PLANS: dict[str, tuple[H3RuntimeLayerFmhaPlan, ...]] = {}
-_Q_OFFSETS_CACHE: dict[
-    tuple[int, int, Optional[tuple[int, ...]]], tuple[int, int, int, int, int]
-] = {}
+        return _compute_q_offsets(self.q_mode, self.q_fracs, self.q_align, sv, ro_key)
 
 
 def set_runtime_fmha_plans(
@@ -197,8 +196,7 @@ def set_runtime_fmha_plans(
 ) -> None:
     """Install opaque per-layer runtime FMHA plans for ``group_name`` (0 Dynamo recompiles)."""
     if group_name:
-        _RUNTIME_FMHA_PLANS[group_name] = tuple(plans)
-        _Q_OFFSETS_CACHE.clear()
+        ensure_u4_runtime_state().runtime_fmha_plans[group_name] = tuple(plans)
 
 
 def get_runtime_fmha_plan(
@@ -208,7 +206,8 @@ def get_runtime_fmha_plan(
     """Return active opaque FMHA plan for ``(group_name, layer_idx)`` inside custom ops."""
     if not group_name or layer_idx < 0:
         return None
-    plans = _RUNTIME_FMHA_PLANS.get(group_name)
+    state = get_u4_runtime_state()
+    plans = state.runtime_fmha_plans.get(group_name) if state is not None else None
     if plans is None or layer_idx >= len(plans):
         return None
     return plans[layer_idx]
@@ -216,87 +215,13 @@ def get_runtime_fmha_plan(
 
 def clear_runtime_fmha_plans(group_name: str | None = None) -> None:
     """Clear opaque runtime FMHA plans (all groups when ``group_name`` is None)."""
+    state = get_u4_runtime_state()
+    if state is None:
+        return
     if group_name is None:
-        _RUNTIME_FMHA_PLANS.clear()
+        state.runtime_fmha_plans.clear()
     else:
-        _RUNTIME_FMHA_PLANS.pop(group_name, None)
-    _Q_OFFSETS_CACHE.clear()
-
-
-def frac_qkv_slot_layout(
-    *,
-    s_total: int,
-    h_int_local: int,
-    h_int_max: int,
-    h_shared: int,
-    q_len_local: int,
-    q_max: int,
-    head_dim: int = ULYSSES_P2P_HEAD_DIM,
-) -> tuple[int, int, int, int, int, int]:
-    """Compute 256B-aligned element offsets & required slot bytes for fractional-Q QKV symm_mem.
-
-    Slot layout on peer ``p`` (all sections exact multiples of ``head_dim * 2 = 256 B``):
-      - ``[0, main_elems)``: ``qkv_main`` ``[3, 1, s_total, h_int_local, head_dim]``
-      - ``[sh_base, sh_base + kv_sh_elems)``: ``k_sh`` ``[1, s_total, h_shared, head_dim]``
-      - ``[sh_base + kv_sh_elems, sh_base + 2*kv_sh_elems)``: ``v_sh`` ``[1, s_total, h_shared, head_dim]``
-      - ``[sh_base + 2*kv_sh_elems, sh_base + 2*kv_sh_elems + q_sh_elems)``:
-        ``q_sh`` ``[1, q_len_local, h_shared, head_dim]``
-
-    ``sh_base = 3 * s_total * h_int_max * head_dim`` is identical across all 4 peers so the
-    QKV+P2P epilogue writes shared K/V/Q with a single uniform peer offset.
-
-    Returns ``(main_elems, sh_base_elems, kv_sh_elems, q_sh_elems, total_local_elems, req_qkv_bytes)``.
-    """
-    main_elems = 3 * int(s_total) * int(h_int_local) * int(head_dim)
-    sh_base_elems = 3 * int(s_total) * int(h_int_max) * int(head_dim)
-    kv_sh_elems = int(s_total) * int(h_shared) * int(head_dim)
-    q_sh_elems = int(q_len_local) * int(h_shared) * int(head_dim)
-    q_max_elems = int(q_max) * int(h_shared) * int(head_dim)
-    total_local_elems = sh_base_elems + 2 * kv_sh_elems + q_sh_elems
-    req_qkv_bytes = (sh_base_elems + 2 * kv_sh_elems + q_max_elems) * 2
-    return (
-        main_elems,
-        sh_base_elems,
-        kv_sh_elems,
-        q_sh_elems,
-        total_local_elems,
-        req_qkv_bytes,
-    )
-
-
-def unpack_frac_qkv_slot(
-    buf_1d: torch.Tensor,
-    *,
-    s_total: int,
-    h_int_local: int,
-    h_int_max: int,
-    h_shared: int,
-    q_len_local: int,
-    head_dim: int = ULYSSES_P2P_HEAD_DIM,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-copy unpack of fractional-Q symm_mem QKV slot into ``(qkv_main, q_sh, k_sh, v_sh)``."""
-    main_elems, sh_base, kv_sh_elems, q_sh_elems, _, _ = frac_qkv_slot_layout(
-        s_total=s_total,
-        h_int_local=h_int_local,
-        h_int_max=h_int_max,
-        h_shared=h_shared,
-        q_len_local=q_len_local,
-        q_max=q_len_local,
-        head_dim=head_dim,
-    )
-    qkv_main = buf_1d[:main_elems].view(3, 1, s_total, h_int_local, head_dim)
-    k_sh = buf_1d[sh_base : sh_base + kv_sh_elems].view(1, s_total, h_shared, head_dim)
-    v_start = sh_base + kv_sh_elems
-    v_sh = buf_1d[v_start : v_start + kv_sh_elems].view(1, s_total, h_shared, head_dim)
-    q_start = v_start + kv_sh_elems
-    q_sh = buf_1d[q_start : q_start + q_sh_elems].view(1, q_len_local, h_shared, head_dim)
-    return qkv_main, q_sh, k_sh, v_sh
-
-
-# Lightweight 4-event closed-loop step timing hooks (gated by one bool; <50 ns when inactive).
-_TIMING_ACTIVE: bool = False
-_TIMING_RECORDERS: dict[str, "_H3StepTimingRecorder"] = {}
-_WINDOW_TIMING_RECORDERS: dict[str, "_H3WindowTimingRecorder"] = {}
+        state.runtime_fmha_plans.pop(group_name, None)
 
 
 class _H3StepTimingRecorder:
@@ -454,32 +379,35 @@ def start_closed_loop_window_step(
     total_slots: int = 16,
 ) -> None:
     """Arm one slot of the deferred multi-step steady-window recorder (ZERO host sync)."""
-    global _TIMING_ACTIVE
     if not group_name or num_layers <= 0:
         return
-    win = _WINDOW_TIMING_RECORDERS.get(group_name)
+    state = ensure_u4_runtime_state()
+    win = state.window_timing_recorders.get(group_name)
     if win is None or win.num_layers != int(num_layers) or win.device != device:
         win = _H3WindowTimingRecorder(num_layers, device, max(int(total_slots), int(slot_idx) + 1))
-        _WINDOW_TIMING_RECORDERS[group_name] = win
+        state.window_timing_recorders[group_name] = win
     elif int(slot_idx) == 0:
         win.reset_window()
     rec = win.arm_slot(int(slot_idx))
-    _TIMING_RECORDERS[group_name] = rec
-    _TIMING_ACTIVE = True
+    state.timing_recorders[group_name] = rec
+    state.timing_active = True
 
 
 def end_closed_loop_window_step(group_name: str) -> None:
     """Disarm per-layer CUDA event recording after a non-final window step (ZERO host sync)."""
-    global _TIMING_ACTIVE
     del group_name
-    _TIMING_ACTIVE = False
+    state = get_u4_runtime_state()
+    if state is not None:
+        state.timing_active = False
 
 
 def flush_closed_loop_window_timing(group_name: str) -> list[dict[str, float]]:
     """Disarm timing, perform ONE single stream sync, and return all window step summaries."""
-    global _TIMING_ACTIVE
-    _TIMING_ACTIVE = False
-    win = _WINDOW_TIMING_RECORDERS.get(group_name)
+    state = get_u4_runtime_state()
+    if state is None:
+        return []
+    state.timing_active = False
+    win = state.window_timing_recorders.get(group_name)
     if win is None:
         return []
     return win.flush()
@@ -491,23 +419,25 @@ def start_closed_loop_step_timing(
     device: torch.device,
 ) -> None:
     """Arm per-layer CUDA event recording for one denoising step (zero-overhead when disarmed)."""
-    global _TIMING_ACTIVE
     if not group_name or num_layers <= 0:
         return
-    rec = _TIMING_RECORDERS.get(group_name)
+    state = ensure_u4_runtime_state()
+    rec = state.timing_recorders.get(group_name)
     if rec is None or rec.num_layers != int(num_layers) or rec.device != device:
         rec = _H3StepTimingRecorder(num_layers, device)
-        _TIMING_RECORDERS[group_name] = rec
+        state.timing_recorders[group_name] = rec
     else:
         rec.reset()
-    _TIMING_ACTIVE = True
+    state.timing_active = True
 
 
 def stop_closed_loop_step_timing(group_name: str) -> Optional[dict[str, float]]:
     """Disarm timing and return per-layer active Phase-A/B & Barrier-1/2 durations (ms)."""
-    global _TIMING_ACTIVE
-    _TIMING_ACTIVE = False
-    rec = _TIMING_RECORDERS.get(group_name)
+    state = get_u4_runtime_state()
+    if state is None:
+        return None
+    state.timing_active = False
+    rec = state.timing_recorders.get(group_name)
     if rec is None:
         return None
     return rec.summarize(sync=True)
@@ -515,9 +445,10 @@ def stop_closed_loop_step_timing(group_name: str) -> Optional[dict[str, float]]:
 
 def record_phase_a_end(group_name: str, layer_idx: int) -> None:
     """Record CUDA event immediately before Barrier 1 (end of Phase A for ``layer_idx``)."""
-    if not _TIMING_ACTIVE or layer_idx < 0:
+    state = get_u4_runtime_state()
+    if state is None or not state.timing_active or layer_idx < 0:
         return
-    rec = _TIMING_RECORDERS.get(group_name)
+    rec = state.timing_recorders.get(group_name)
     if rec is not None and layer_idx < rec.num_layers:
         rec.a_end[layer_idx].record(torch.cuda.current_stream(rec.device))
         rec.a_end_seen[layer_idx] = True
@@ -525,9 +456,10 @@ def record_phase_a_end(group_name: str, layer_idx: int) -> None:
 
 def record_phase_b_start(group_name: str, layer_idx: int) -> None:
     """Record CUDA event immediately after Barrier 1 (start of Phase B for ``layer_idx``)."""
-    if not _TIMING_ACTIVE or layer_idx < 0:
+    state = get_u4_runtime_state()
+    if state is None or not state.timing_active or layer_idx < 0:
         return
-    rec = _TIMING_RECORDERS.get(group_name)
+    rec = state.timing_recorders.get(group_name)
     if rec is not None and layer_idx < rec.num_layers:
         rec.b_start[layer_idx].record(torch.cuda.current_stream(rec.device))
         rec.b_start_seen[layer_idx] = True
@@ -535,9 +467,10 @@ def record_phase_b_start(group_name: str, layer_idx: int) -> None:
 
 def record_phase_b_end(group_name: str, layer_idx: int) -> None:
     """Record CUDA event immediately before Barrier 2 (end of Phase B for ``layer_idx``)."""
-    if not _TIMING_ACTIVE or layer_idx < 0:
+    state = get_u4_runtime_state()
+    if state is None or not state.timing_active or layer_idx < 0:
         return
-    rec = _TIMING_RECORDERS.get(group_name)
+    rec = state.timing_recorders.get(group_name)
     if rec is not None and layer_idx < rec.num_layers:
         rec.b_end[layer_idx].record(torch.cuda.current_stream(rec.device))
         rec.b_end_seen[layer_idx] = True
@@ -545,9 +478,10 @@ def record_phase_b_end(group_name: str, layer_idx: int) -> None:
 
 def record_phase_a_start(group_name: str, layer_idx: int) -> None:
     """Record CUDA event immediately after Barrier 2 (start of next Phase A)."""
-    if not _TIMING_ACTIVE or layer_idx < 0:
+    state = get_u4_runtime_state()
+    if state is None or not state.timing_active or layer_idx < 0:
         return
-    rec = _TIMING_RECORDERS.get(group_name)
+    rec = state.timing_recorders.get(group_name)
     if rec is not None and layer_idx < rec.num_layers:
         rec.a_start[layer_idx].record(torch.cuda.current_stream(rec.device))
         rec.a_start_seen[layer_idx] = True
@@ -556,15 +490,18 @@ def record_phase_a_start(group_name: str, layer_idx: int) -> None:
 def set_runtime_token_shard(group_name: str, spec: Any) -> None:
     """Install opaque per-group token-shard spec for custom-op runtime lookup."""
     if group_name:
-        _RUNTIME_TOKEN_SHARDS[group_name] = spec
+        ensure_u4_runtime_state().runtime_token_shards[group_name] = spec
 
 
 def clear_runtime_token_shard(group_name: str | None = None) -> None:
     """Clear opaque per-group token-shard spec (all groups when ``group_name`` is None)."""
+    state = get_u4_runtime_state()
+    if state is None:
+        return
     if group_name is None:
-        _RUNTIME_TOKEN_SHARDS.clear()
+        state.runtime_token_shards.clear()
     else:
-        _RUNTIME_TOKEN_SHARDS.pop(group_name, None)
+        state.runtime_token_shards.pop(group_name, None)
 
 
 def get_runtime_token_shard(
@@ -577,7 +514,8 @@ def get_runtime_token_shard(
     """Return active uneven token-shard spec inside custom ops (never call during Dynamo trace)."""
     if not group_name or batch != 1 or world_size <= 1:
         return None
-    spec = _RUNTIME_TOKEN_SHARDS.get(group_name)
+    state = get_u4_runtime_state()
+    spec = state.runtime_token_shards.get(group_name) if state is not None else None
     if (
         spec is None
         or not spec.is_uneven
@@ -592,37 +530,48 @@ def set_runtime_valid_seq_len(group_name: str | None, valid_seq_len: int | None)
     """Record request-active valid_seq_len for opaque custom-op lookup (-1 = unpadded/full)."""
     if not group_name:
         return
-    _RUNTIME_VALID_SEQ_LEN[group_name] = -1 if valid_seq_len is None else int(valid_seq_len)
+    ensure_u4_runtime_state().runtime_valid_seq_len[group_name] = (
+        -1 if valid_seq_len is None else int(valid_seq_len)
+    )
 
 
 def clear_runtime_valid_seq_len(group_name: str | None = None) -> None:
     """Clear request-active valid_seq_len (all groups when ``group_name`` is None)."""
+    state = get_u4_runtime_state()
+    if state is None:
+        return
     if group_name is None:
-        _RUNTIME_VALID_SEQ_LEN.clear()
+        state.runtime_valid_seq_len.clear()
     else:
-        _RUNTIME_VALID_SEQ_LEN.pop(group_name, None)
+        state.runtime_valid_seq_len.pop(group_name, None)
 
 
 def get_runtime_valid_seq_len(group_name: str | None) -> int:
     """Return active valid_seq_len (>= 0) or -1 if unpadded/unset (call inside custom ops)."""
     if not group_name:
         return -1
-    return int(_RUNTIME_VALID_SEQ_LEN.get(group_name, -1))
+    state = get_u4_runtime_state()
+    if state is None:
+        return -1
+    return int(state.runtime_valid_seq_len.get(group_name, -1))
 
 
 def set_pending_split_qkv_slot(
     group_name: str,
     entry: tuple[Any, ...],
 ) -> None:
-    """Record pending split- or frac-QKV P2P slot metadata for immediate overlap FMHA consumption."""
-    _PENDING_SPLIT_QKV_SLOTS[group_name] = entry
+    """Record pending split-QKV P2P slot metadata for immediate overlap FMHA consumption."""
+    ensure_u4_runtime_state().pending_split_qkv_slots[group_name] = entry
 
 
 def pop_pending_split_qkv_slot(
     group_name: str,
 ) -> Optional[tuple[Any, ...]]:
-    """Pop pending split- or frac-QKV P2P slot metadata produced by the preceding QKV+P2P op."""
-    return _PENDING_SPLIT_QKV_SLOTS.pop(group_name, None)
+    """Pop pending split-QKV P2P slot metadata produced by the preceding QKV+P2P op."""
+    state = get_u4_runtime_state()
+    if state is None:
+        return None
+    return state.pending_split_qkv_slots.pop(group_name, None)
 
 
 def ulysses_p2p_out_cute_available() -> bool:
@@ -635,13 +584,14 @@ def _align_up(n: int, align: int = _ALIGN_BYTES) -> int:
 
 
 def register_ulysses_group(group_name: str, group: dist.ProcessGroup) -> None:
-    """Register a Ulysses ProcessGroup by name (pure host dict; MetaInitMode-safe)."""
-    _GROUPS[group_name] = group
+    """Register a Ulysses ProcessGroup by name on the active ``U4RuntimeState``."""
+    ensure_u4_runtime_state().groups[group_name] = group
 
 
 def _resolve_process_group(group_name: str) -> dist.ProcessGroup:
     """Resolve a registered Ulysses ProcessGroup by name."""
-    pg = _GROUPS.get(group_name)
+    state = get_u4_runtime_state()
+    pg = state.groups.get(group_name) if state is not None else None
     if pg is not None:
         return pg
     if hasattr(dist, "distributed_c10d") and hasattr(
@@ -653,7 +603,8 @@ def _resolve_process_group(group_name: str) -> dist.ProcessGroup:
 
 def get_registered_group(group_name: str) -> dist.ProcessGroup | None:
     """Return the registered Ulysses ProcessGroup for ``group_name``, or ``None`` if absent."""
-    pg = _GROUPS.get(group_name)
+    state = get_u4_runtime_state()
+    pg = state.groups.get(group_name) if state is not None else None
     if pg is not None:
         return pg
     if hasattr(dist, "distributed_c10d") and hasattr(
@@ -661,63 +612,51 @@ def get_registered_group(group_name: str) -> dist.ProcessGroup | None:
     ):
         try:
             return dist.distributed_c10d._resolve_process_group(group_name)
-        except Exception:  # noqa: BLE001
+        except (KeyError, ValueError, RuntimeError, AttributeError):
             return None
     return None
 
 
 def cleanup_ulysses_workspaces(group_name: str | None = None) -> None:
-    """Release cached symmetric-memory P2P workspaces and group registrations.
-
-    When ``group_name`` is ``None``, releases every cached workspace; otherwise
-    releases only the workspace registered for ``group_name``.
-    """
-    names = list(_WORKSPACES.keys()) if group_name is None else [group_name]
+    """Release cached symmetric-memory P2P workspaces and group registrations."""
+    state = get_u4_runtime_state()
+    if state is None:
+        return
+    names = list(state.workspaces.keys()) if group_name is None else [group_name]
     if torch.cuda.is_available() and torch.cuda.is_initialized():
         synced_devices: set[torch.device] = set()
         for name in names:
-            ws = _WORKSPACES.get(name)
+            ws = state.workspaces.get(name)
             if isinstance(ws, _UlyssesP2PWorkspace) and ws.device not in synced_devices:
                 torch.cuda.current_stream(ws.device).synchronize()
                 synced_devices.add(ws.device)
     if group_name is None:
-        global _TIMING_ACTIVE
-        _TIMING_ACTIVE = False
-        _WORKSPACES.clear()
-        _GROUPS.clear()
-        _RUNTIME_TOKEN_SHARDS.clear()
-        _RUNTIME_VALID_SEQ_LEN.clear()
-        _PENDING_SPLIT_QKV_SLOTS.clear()
-        _RUNTIME_FMHA_PLANS.clear()
-        _Q_OFFSETS_CACHE.clear()
-        _TIMING_RECORDERS.clear()
-        try:
-            from .ulysses_p2p_out_overlap import cleanup_ulysses_out_overlap_caches
+        state.timing_active = False
+        state.workspaces.clear()
+        state.groups.clear()
+        state.runtime_token_shards.clear()
+        state.runtime_valid_seq_len.clear()
+        state.pending_split_qkv_slots.clear()
+        state.runtime_fmha_plans.clear()
+        state.timing_recorders.clear()
+        state.window_timing_recorders.clear()
+        from .qkv_qk_rope_p2p_cute import reset_qkv_p2p_compile_state
+        from .ulysses_p2p_out_overlap import cleanup_ulysses_out_overlap_caches
 
-            cleanup_ulysses_out_overlap_caches()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            from .qkv_qk_rope_p2p_cute import reset_qkv_p2p_compile_state
-
-            reset_qkv_p2p_compile_state()
-        except Exception:  # noqa: BLE001
-            pass
+        cleanup_ulysses_out_overlap_caches()
+        reset_qkv_p2p_compile_state()
     else:
-        _WORKSPACES.pop(group_name, None)
-        _GROUPS.pop(group_name, None)
-        _RUNTIME_TOKEN_SHARDS.pop(group_name, None)
-        _RUNTIME_VALID_SEQ_LEN.pop(group_name, None)
-        _PENDING_SPLIT_QKV_SLOTS.pop(group_name, None)
-        _RUNTIME_FMHA_PLANS.pop(group_name, None)
-        _Q_OFFSETS_CACHE.clear()
-        _TIMING_RECORDERS.pop(group_name, None)
-        try:
-            from .qkv_qk_rope_p2p_cute import reset_qkv_p2p_compile_state
+        state.workspaces.pop(group_name, None)
+        state.groups.pop(group_name, None)
+        state.runtime_token_shards.pop(group_name, None)
+        state.runtime_valid_seq_len.pop(group_name, None)
+        state.pending_split_qkv_slots.pop(group_name, None)
+        state.runtime_fmha_plans.pop(group_name, None)
+        state.timing_recorders.pop(group_name, None)
+        state.window_timing_recorders.pop(group_name, None)
+        from .qkv_qk_rope_p2p_cute import reset_qkv_p2p_compile_state
 
-            reset_qkv_p2p_compile_state(group_name)
-        except Exception:  # noqa: BLE001
-            pass
+        reset_qkv_p2p_compile_state(group_name)
 
 
 def cleanup_ulysses_p2p_caches(group_name: str | None = None) -> None:
@@ -894,7 +833,7 @@ def _try_create_workspace(
                     backend = symm_mem.get_backend(device)
                     if backend != "CUDA":
                         detail = f"symm_mem backend is {backend!r}, expected 'CUDA'"
-                except Exception as exc:  # noqa: BLE001
+                except _PRE_COLLECTIVE_ERRORS as exc:
                     detail = f"symm_mem unavailable: {type(exc).__name__}: {exc}"
             if not detail:
                 pg_nccl = getattr(dist, "ProcessGroupNCCL", None)
@@ -904,7 +843,7 @@ def _try_create_workspace(
                         detail = (
                             f"group backend {type(pg_backend).__name__} is not ProcessGroupNCCL"
                         )
-                except Exception as exc:  # noqa: BLE001
+                except _PRE_COLLECTIVE_ERRORS as exc:
                     detail = f"group backend check failed: {type(exc).__name__}: {exc}"
 
         ok, reason, extras = _agree_group(group, not detail, detail, (qkv_req, out_req))
@@ -930,7 +869,7 @@ def _try_create_workspace(
             out_buf = symm_mem.empty(out_total_bytes, dtype=torch.uint8, device=device)
             if buf.untyped_storage().data_ptr() == out_buf.untyped_storage().data_ptr():
                 detail = "symm_mem returned aliased storage for qkv_buf and out_buf"
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = (
                 f"symm_mem.empty({qkv_total_bytes}, {out_total_bytes}) failed: "
                 f"{type(exc).__name__}: {exc}"
@@ -985,7 +924,7 @@ def _try_create_workspace(
                 if out_pad > 0:
                     out_handle.get_signal_pad(rank, (out_pad,), torch.uint8).zero_()
                 torch.cuda.synchronize(device)
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"rendezvous failed: {type(exc).__name__}: {exc}"
 
         ok, reason, pad_sizes = _agree_group(group, not detail, detail, pad_nbytes)
@@ -1018,7 +957,7 @@ def _try_create_workspace(
                 t.data_ptr() % 32 != 0 for t in out_peer_bufs
             ):
                 detail = "peer buffer data_ptr is not 32-byte aligned"
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"get_buffer failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -1043,7 +982,7 @@ def _try_create_workspace(
                     torch.int64
                 ).fill_(out_marker)
             torch.cuda.synchronize(device)
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"marker push failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -1067,7 +1006,7 @@ def _try_create_workspace(
             buf[: world_size * _MARKER_BYTES].zero_()
             out_buf[: world_size * _MARKER_BYTES].zero_()
             torch.cuda.synchronize(device)
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"marker check failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -1100,7 +1039,7 @@ def _try_create_workspace(
                 torch.tensor(out_peer_ptrs_host[0], dtype=torch.int64, device=device),
                 torch.tensor(out_peer_ptrs_host[1], dtype=torch.int64, device=device),
             )
-        except Exception as exc:  # noqa: BLE001
+        except _PRE_COLLECTIVE_ERRORS as exc:
             detail = f"barrier/ptr setup failed: {type(exc).__name__}: {exc}"
 
         ok, reason, _ = _agree_group(group, not detail, detail)
@@ -1143,21 +1082,22 @@ def _get_workspace(
     req_qkv_bytes: int = 0,
     req_out_bytes: int = 0,
 ) -> _UlyssesP2PWorkspace | None:
-    ws = _WORKSPACES.get(group_name)
+    state = ensure_u4_runtime_state()
+    ws = state.workspaces.get(group_name)
     if ws is _UNAVAILABLE:
         return None
     if isinstance(ws, _UlyssesP2PWorkspace):
         return ws
     if torch.cuda.is_current_stream_capturing():
         return None
-    group = _GROUPS.get(group_name)
+    group = state.groups.get(group_name)
     if group is None:
         return None
     created = _try_create_workspace(group, device, req_qkv_bytes, req_out_bytes)
     if created is None:
-        _WORKSPACES[group_name] = _UNAVAILABLE
+        state.workspaces[group_name] = _UNAVAILABLE
         return None
-    _WORKSPACES[group_name] = created
+    state.workspaces[group_name] = created
     return created
 
 
@@ -2373,7 +2313,7 @@ def _fallback_qkv(
     o3: int = 0,
     uneven_rows: bool = False,
 ) -> torch.Tensor:
-    group = _GROUPS[group_name]
+    group = _resolve_process_group(group_name)
     world_size = dist.get_world_size(group)
     batch, local_rows, heads, dim = q.shape
     base_heads = heads // world_size
@@ -2426,7 +2366,7 @@ def _fallback_out(
     full_heads: int = 0,
     rank_offsets: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    group = _GROUPS[group_name]
+    group = _resolve_process_group(group_name)
     if rank_offsets is None:
         seq = local_rows * world_size
         offs = [p * local_rows for p in range(world_size + 1)]

@@ -11,6 +11,7 @@ and ``rcp_approx`` epilogue schedule (``w6_c4_n2_gn16_e2_p4_clc3_ovlp_rcp``).
 NOTE: Do NOT add `from __future__ import annotations` -- CuTe-DSL requires evaluated annotations.
 """
 
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -47,21 +48,23 @@ L2_HINTS = {
 }
 
 # Certified SM100 schedule (w6_c4_n2_gn16_e2_p4_clc3_ovlp_rcp).
-_ACTIVE_CONFIG: dict[str, Any] = dict(
-    cluster_shape_mn=(2, 1),
-    preferred_cluster_mn=(4, 1),
-    nsub=2,
-    epi_groups=2,
-    hold=4,
-    a_collector=True,
-    group_n=16,
-    group_m=0,
-    a_hint="first",
-    b_hint="last",
-    c_hint="first",
-    clc_stages=3,
-    overlap_c=True,
-    epi_mode="rcp_approx",
+_ACTIVE_CONFIG = MappingProxyType(
+    {
+        "cluster_shape_mn": (2, 1),
+        "preferred_cluster_mn": (4, 1),
+        "nsub": 2,
+        "epi_groups": 2,
+        "hold": 4,
+        "a_collector": True,
+        "group_n": 16,
+        "group_m": 0,
+        "a_hint": "first",
+        "b_hint": "last",
+        "c_hint": "first",
+        "clc_stages": 3,
+        "overlap_c": True,
+        "epi_mode": "rcp_approx",
+    }
 )
 
 _CUTE_DSL_AVAILABLE = False
@@ -1403,7 +1406,7 @@ def _fallback_swiglu(
 def _custom_op_registered() -> bool:
     try:
         return hasattr(torch.ops.trtllm, "minimax_h3_v2_vae_ffn_swiglu_w6_u1")
-    except Exception:
+    except (AttributeError, RuntimeError):
         return False
 
 

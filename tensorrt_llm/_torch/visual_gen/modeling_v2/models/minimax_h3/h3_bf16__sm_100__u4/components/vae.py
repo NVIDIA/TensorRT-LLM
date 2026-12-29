@@ -15,13 +15,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 import types
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from weakref import WeakKeyDictionary, WeakSet
 
 import torch
 from diffusers.models.attention_dispatch import dispatch_attention_fn
@@ -818,23 +816,22 @@ class _AudioGraphState:
     stream: torch.cuda.Stream | None = None
 
 
-_LATENTS_NORM_CACHE: WeakKeyDictionary[object, dict[tuple, tuple[torch.Tensor, torch.Tensor]]] = (
-    WeakKeyDictionary()
-)
-_AUDIO_GRAPH_STATES: WeakKeyDictionary[object, _AudioGraphState] = WeakKeyDictionary()
 _DEFER_AUDIO_CLONE_VAE: ContextVar[object | None] = ContextVar(
     "_h3_defer_audio_clone_vae", default=None
 )
 
 
 def _get_audio_graph_state(audio_vae, *, create: bool) -> _AudioGraphState | None:
-    try:
-        state = _AUDIO_GRAPH_STATES.get(audio_vae)
-    except TypeError:
-        return None
+    from ..runtime_state import get_u4_runtime_state
+
+    rt = get_u4_runtime_state()
+    if rt is None:
+        return _AudioGraphState() if create else None
+    key = id(audio_vae)
+    state = rt.audio_graph_states.get(key)
     if state is None and create:
         state = _AudioGraphState()
-        _AUDIO_GRAPH_STATES[audio_vae] = state
+        rt.audio_graph_states[key] = state
     return state
 
 
@@ -848,37 +845,41 @@ def defer_audio_vae_clone(audio_vae) -> Iterator[None]:
         _DEFER_AUDIO_CLONE_VAE.reset(token)
 
 
-_AUDIO_COMPILED_VAES: WeakSet = WeakSet()
-
-
 def cleanup_vae_caches(vae=None) -> None:
     """Release cached latent normalization tensors and pinned linear caches for ``vae`` (or all)."""
+    from ..runtime_state import get_u4_runtime_state
+
     cleanup_vae_pinned_linear_caches(vae)
-    if vae is None:
-        _LATENTS_NORM_CACHE.clear()
+    rt = get_u4_runtime_state()
+    if rt is None:
         return
-    try:
-        _LATENTS_NORM_CACHE.pop(vae, None)
-    except TypeError:
-        pass
+    if vae is None:
+        rt.latents_norm_cache.clear()
+        return
+    rt.latents_norm_cache.pop(id(vae), None)
 
 
 def cleanup_audio_vae_graphs(audio_vae=None) -> None:
     """Release private CUDA graphs, static buffers, pools, and graph-off compiled decoders."""
+    from ..runtime_state import get_u4_runtime_state
+
+    _rt = get_u4_runtime_state()
+    if _rt is None:
+        return
     if audio_vae is None:
-        for state in list(_AUDIO_GRAPH_STATES.values()):
+        for state in list(_rt.audio_graph_states.values()):
             state.cache.clear()
             state.pool = None
             state.stream = None
-        _AUDIO_GRAPH_STATES.clear()
-        for tracked_vae in list(_AUDIO_COMPILED_VAES):
+        _rt.audio_graph_states.clear()
+        for tracked_vae in []:
             comp_cache = getattr(tracked_vae, "_h3_graph_off_compiled_decoders", None)
             if isinstance(comp_cache, dict):
                 comp_cache.clear()
-        _AUDIO_COMPILED_VAES.clear()
+        _rt.audio_compiled_vaes.clear()
         return
     try:
-        state = _AUDIO_GRAPH_STATES.pop(audio_vae, None)
+        state = _rt.audio_graph_states.pop(id(audio_vae), None)
     except TypeError:
         state = None
     if state is not None:
@@ -889,7 +890,7 @@ def cleanup_audio_vae_graphs(audio_vae=None) -> None:
     if isinstance(comp_cache, dict):
         comp_cache.clear()
     try:
-        _AUDIO_COMPILED_VAES.discard(audio_vae)
+        _rt.audio_compiled_vaes.discard(id(audio_vae))
     except TypeError:
         pass
 
@@ -898,12 +899,15 @@ def _get_cached_latents_norm(
     vae, device: torch.device, view_shape: tuple[int, ...]
 ) -> tuple[torch.Tensor, torch.Tensor]:
     key = (device, view_shape)
-    try:
-        cache = _LATENTS_NORM_CACHE.get(vae)
+    from ..runtime_state import get_u4_runtime_state
+
+    _rt_l = get_u4_runtime_state()
+    if _rt_l is not None:
+        cache = _rt_l.latents_norm_cache.get(id(vae))
         if cache is None:
             cache = {}
-            _LATENTS_NORM_CACHE[vae] = cache
-    except TypeError:
+            _rt_l.latents_norm_cache[id(vae)] = cache
+    else:
         cache = None
     if cache is not None and key in cache:
         return cache[key]
@@ -1060,13 +1064,8 @@ def set_audio_vae_graph_off_compile_enabled(audio_vae, enabled: bool) -> None:
 
 
 def _audio_vae_compile_graph_off_enabled(audio_vae=None) -> bool:
-    if audio_vae is None or not bool(getattr(audio_vae, "_h3_graph_off_compile_enabled", False)):
-        return False
-    return os.environ.get("TRTLLM_H3_AUDIO_VAE_COMPILE_GRAPH_OFF", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
+    return audio_vae is not None and bool(
+        getattr(audio_vae, "_h3_graph_off_compile_enabled", False)
     )
 
 
@@ -1088,7 +1087,11 @@ def _get_or_compile_audio_decoder_graph_off(
         cache = {}
         setattr(audio_vae, "_h3_graph_off_compiled_decoders", cache)
     try:
-        _AUDIO_COMPILED_VAES.add(audio_vae)
+        from ..runtime_state import get_u4_runtime_state
+
+        _rt_c = get_u4_runtime_state()
+        if _rt_c is not None:
+            _rt_c.audio_compiled_vaes.add(id(audio_vae))
     except TypeError:
         pass
     dev_idx = (

@@ -31,12 +31,11 @@ import contextlib
 import ctypes
 import ctypes.util
 import glob
-import itertools
 import os
 import sys
 import tempfile
-import weakref
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Optional
 
 import torch
@@ -45,6 +44,8 @@ import torch.nn.functional as F
 
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
+
+from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
 
 # Video VAE decoder projection geometry (36 transformer blocks, FP16 + bias)
 H3_VAE_TO_OUT_N = 2048
@@ -104,32 +105,13 @@ class _CublasLtMatmulHeuristicResult(ctypes.Structure):
     ]
 
 
-_CUBLASLT_LIB: ctypes.CDLL | None = None
-_DEVICE_HANDLES: dict[int, ctypes.c_void_p] = {}
-_DEVICE_WORKSPACES: dict[int, torch.Tensor] = {}
-_HEURISTIC_TACTIC_CACHE: dict[
-    tuple[int, int, int, int, bool, tuple[tuple[int, int, int], ...]], dict[str, Any] | None
-] = {}
-
-_REGISTERED_VAE_TUNABLE_SHAPES: dict[tuple[str, int, int, int], str] = {}
-
-_PINNED_MODULE_ID_COUNTER = itertools.count(1)
-_PINNED_MODULES: weakref.WeakValueDictionary[int, "MiniMaxH3VaePinnedLinear"] = (
-    weakref.WeakValueDictionary()
-)
-_TRACKED_PINNED_LINEARS: weakref.WeakSet["MiniMaxH3VaePinnedLinear"] = weakref.WeakSet()
-
-
+@lru_cache(maxsize=1)
 def _load_cublaslt() -> ctypes.CDLL | None:
     """Locate and bind the exact ``libcublasLt.so`` loaded by PyTorch once per process."""
-    global _CUBLASLT_LIB
-    if _CUBLASLT_LIB is not None:
-        return _CUBLASLT_LIB
-
     # Prefer the exact libcublasLt DSO already mapped by PyTorch to avoid dual-library handles.
     cands: list[str | None] = []
     if torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
-        with contextlib.suppress(Exception), torch.inference_mode():
+        with contextlib.suppress(RuntimeError, OSError), torch.inference_mode():
             dev = torch.device("cuda", torch.cuda.current_device())
             z = torch.zeros((16, 16), device=dev, dtype=torch.float16)
             _ = F.linear(z, z, torch.zeros((16,), device=dev, dtype=torch.float16))
@@ -241,12 +223,12 @@ def _load_cublaslt() -> ctypes.CDLL | None:
     ]
     lib.cublasLtMatmul.restype = c_int
 
-    _CUBLASLT_LIB = lib
     return lib
 
 
 def _get_device_handle(lib: ctypes.CDLL, dev_idx: int) -> ctypes.c_void_p:
-    handle = _DEVICE_HANDLES.get(dev_idx)
+    state = ensure_u4_runtime_state()
+    handle = state.cublaslt_handles.get(dev_idx)
     if handle is not None and handle.value:
         return handle
     prev = torch.cuda.current_device()
@@ -256,7 +238,7 @@ def _get_device_handle(lib: ctypes.CDLL, dev_idx: int) -> ctypes.c_void_p:
         status = int(lib.cublasLtCreate(ctypes.byref(h)))
         if status != 0 or not h.value:
             raise RuntimeError(f"cublasLtCreate failed on cuda:{dev_idx} (status={status})")
-        _DEVICE_HANDLES[dev_idx] = h
+        state.cublaslt_handles[dev_idx] = h
         return h
     finally:
         if prev != dev_idx:
@@ -265,14 +247,15 @@ def _get_device_handle(lib: ctypes.CDLL, dev_idx: int) -> ctypes.c_void_p:
 
 def _get_device_workspace(dev_idx: int) -> torch.Tensor:
     """Return a fixed, immutable per-device 32 MiB workspace buffer for CUDA graph safety."""
-    ws = _DEVICE_WORKSPACES.get(dev_idx)
+    state = ensure_u4_runtime_state()
+    ws = state.cublaslt_workspaces.get(dev_idx)
     if ws is None:
         ws = torch.empty(
             (H3_VAE_MAX_WORKSPACE_BYTES,),
             dtype=torch.uint8,
             device=torch.device("cuda", dev_idx),
         )
-        _DEVICE_WORKSPACES[dev_idx] = ws
+        state.cublaslt_workspaces[dev_idx] = ws
     return ws
 
 
@@ -321,6 +304,7 @@ def _make_matmul_descriptors(
     a_desc = ctypes.c_void_p(0)
     b_desc = ctypes.c_void_p(0)
     c_desc = ctypes.c_void_p(0)
+    ok = False
     try:
         if (
             lib.cublasLtMatmulDescCreate(ctypes.byref(op_desc), _CUBLAS_COMPUTE_32F, _CUDA_R_32F)
@@ -377,10 +361,11 @@ def _make_matmul_descriptors(
             raise RuntimeError("LayoutB failed")
         if lib.cublasLtMatrixLayoutCreate(ctypes.byref(c_desc), _CUDA_R_16F, n, m, n) != 0:
             raise RuntimeError("LayoutC failed")
+        ok = True
         return op_desc, a_desc, b_desc, c_desc
-    except Exception:
-        _destroy_descriptors(lib, op_desc, a_desc, b_desc, c_desc)
-        raise
+    finally:
+        if not ok:
+            _destroy_descriptors(lib, op_desc, a_desc, b_desc, c_desc)
 
 
 def _destroy_descriptors(
@@ -397,7 +382,7 @@ def _destroy_descriptors(
         (lib.cublasLtMatmulDescDestroy, op_desc),
     ):
         if ptr.value:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(RuntimeError, OSError, ctypes.ArgumentError):
                 fn(ptr)
             ptr.value = 0
 
@@ -424,13 +409,14 @@ def resolve_vae_cublaslt_tactic(
     if dev_idx is None:
         dev_idx = torch.cuda.current_device()
 
+    state = ensure_u4_runtime_state()
     cache_key = (int(m), int(n), int(k), dev_idx, bool(has_bias), tuple(preferred_configs))
-    if cache_key in _HEURISTIC_TACTIC_CACHE:
-        return _HEURISTIC_TACTIC_CACHE[cache_key]
+    if cache_key in state.heuristic_tactic_cache:
+        return state.heuristic_tactic_cache[cache_key]
 
     lib = _load_cublaslt()
     if lib is None:
-        _HEURISTIC_TACTIC_CACHE[cache_key] = None
+        state.heuristic_tactic_cache[cache_key] = None
         return None
 
     op_desc = a_desc = b_desc = c_desc = ctypes.c_void_p(0)
@@ -514,15 +500,22 @@ def resolve_vae_cublaslt_tactic(
                 if matched is not None:
                     break
 
-        _HEURISTIC_TACTIC_CACHE[cache_key] = matched
+        state.heuristic_tactic_cache[cache_key] = matched
         return matched
-    except Exception as exc:  # noqa: BLE001
+    except (
+        RuntimeError,
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        ctypes.ArgumentError,
+    ) as exc:
         logger.warning(f"H3VaeLinear: heuristic resolution failed for ({m},{n},{k}): {exc}")
-        _HEURISTIC_TACTIC_CACHE[cache_key] = None
+        state.heuristic_tactic_cache[cache_key] = None
         return None
     finally:
         if pref.value:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(RuntimeError, OSError, ctypes.ArgumentError):
                 lib.cublasLtMatmulPreferenceDestroy(pref)
         _destroy_descriptors(lib, op_desc, a_desc, b_desc, c_desc)
 
@@ -582,9 +575,11 @@ class MiniMaxH3VaePinnedLinear(nn.Module):
         self._alpha = ctypes.c_float(1.0)
         self._beta = ctypes.c_float(0.0)
         self._plans: dict[tuple[int, int, int], _CachedLtPlan | None] = {}
-        self._module_id = next(_PINNED_MODULE_ID_COUNTER)
-        _PINNED_MODULES[self._module_id] = self
-        _TRACKED_PINNED_LINEARS.add(self)
+        state = ensure_u4_runtime_state()
+        self._module_id = state.next_pinned_module_id
+        state.next_pinned_module_id += 1
+        state.pinned_modules[self._module_id] = self
+        state.tracked_pinned_linears.add(self)
 
     def _get_or_build_plan(
         self, m: int, dev_idx: int, bias_ptr: int, has_bias: bool
@@ -639,7 +634,14 @@ class MiniMaxH3VaePinnedLinear(nn.Module):
             )
             self._plans[key] = plan
             return plan
-        except Exception as exc:  # noqa: BLE001
+        except (
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ctypes.ArgumentError,
+        ) as exc:
             logger.warning(f"H3VaeLinear({self._label}): plan build failed for M={m}: {exc}")
             self._plans[key] = None
             return None
@@ -692,25 +694,30 @@ class MiniMaxH3VaePinnedLinear(nn.Module):
         self._plans.clear()
 
     def __del__(self) -> None:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(RuntimeError, OSError, AttributeError, ctypes.ArgumentError):
             self.clear_plans()
 
 
 def cleanup_vae_pinned_linear_caches(vae: nn.Module | None = None) -> None:
     """Release cached cuBLASLt plans and device workspaces for pinned Video VAE linear layers."""
+    state = get_u4_runtime_state()
+    tracked = list(state.tracked_pinned_linears) if state is not None else []
     if vae is None:
-        for mod in list(_TRACKED_PINNED_LINEARS):
-            with contextlib.suppress(Exception):
+        for mod in tracked:
+            with contextlib.suppress(RuntimeError, OSError, AttributeError, ctypes.ArgumentError):
                 mod.clear_plans()
-        _DEVICE_WORKSPACES.clear()
+        if state is not None:
+            state.cublaslt_workspaces.clear()
         return
     if hasattr(vae, "modules"):
         for mod in vae.modules():
             if isinstance(mod, MiniMaxH3VaePinnedLinear):
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(
+                    RuntimeError, OSError, AttributeError, ctypes.ArgumentError
+                ):
                     mod.clear_plans()
-    if not any(bool(mod._plans) for mod in list(_TRACKED_PINNED_LINEARS)):
-        _DEVICE_WORKSPACES.clear()
+    if state is not None and not any(bool(mod._plans) for mod in tracked):
+        state.cublaslt_workspaces.clear()
 
 
 @torch.library.custom_op(
@@ -726,7 +733,8 @@ def _vae_pinned_linear_op(
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Opaque torch.compile- and CUDA-graph-safe pinned SM100 cuBLASLt FP16+bias Linear."""
-    mod = _PINNED_MODULES.get(int(module_id))
+    state = get_u4_runtime_state()
+    mod = state.pinned_modules.get(int(module_id)) if state is not None else None
     if mod is None or not weight.is_contiguous() or (bias is not None and not bias.is_contiguous()):
         return F.linear(x, weight, bias)
 
@@ -791,25 +799,13 @@ def _vae_pinned_linear_fake(
 def install_pinned_vae_projections(
     decoder: nn.Module,
     *,
-    include_to_out: bool | None = None,
+    include_to_out: bool = True,
 ) -> int:
     """Install ``MiniMaxH3VaePinnedLinear`` on Video VAE ``to_out`` and ``ffn_down`` projections.
 
-    Safe to call from ``components/vae.py:_prepare_vae_decoder`` right after
-    ``install_fused_vae_ffn(...)``. Idempotent; no-op on SM < 100, when
-    ``H3_VAE_PINNED_GEMM=0`` / ``off``, or if ``libcublasLt`` is unavailable.
-    Set ``H3_VAE_PINNED_TO_OUT=0`` (or ``include_to_out=False``) to pin ``ffn_down`` only.
-    Returns the number of replaced ``nn.Linear`` modules (expected: 72 = 36 * 2, or 36 if ``ffn_down``-only).
+    Idempotent; no-op on SM < 100 or if ``libcublasLt`` is unavailable.
+    Returns the number of replaced ``nn.Linear`` modules.
     """
-    if os.environ.get("H3_VAE_PINNED_GEMM", "1").strip().lower() in ("0", "false", "off", "no"):
-        return 0
-    if include_to_out is None:
-        include_to_out = os.environ.get("H3_VAE_PINNED_TO_OUT", "1").strip().lower() not in (
-            "0",
-            "false",
-            "off",
-            "no",
-        )
     if getattr(decoder, "_pinned_vae_projections_installed", False):
         return 0
     if not torch.cuda.is_available() or get_sm_version() < 100:
@@ -910,8 +906,9 @@ def register_h3_vae_gemm_tunable_tactic(
     n_i, rows, k_i = int(n), int(m), int(k)
     if not tactic_name or rows < int(min_rows) or rows > int(max_rows):
         return False
+    state = ensure_u4_runtime_state()
     key = (op_cls, n_i, rows, k_i)
-    prev = _REGISTERED_VAE_TUNABLE_SHAPES.get(key)
+    prev = state.registered_vae_tunable_shapes.get(key)
     if prev is not None:
         return prev == tactic_name
     if not torch.cuda.is_available() or get_sm_version() < 100:
@@ -941,7 +938,7 @@ def register_h3_vae_gemm_tunable_tactic(
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
         if ok:
-            _REGISTERED_VAE_TUNABLE_SHAPES[key] = tactic_name
+            state.registered_vae_tunable_shapes[key] = tactic_name
             logger.info(
                 f"{label}: registered {op_cls} {tactic_name} for M={rows} (N={n_i}, K={k_i})."
             )

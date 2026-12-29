@@ -16,14 +16,12 @@
 # limitations under the License.
 
 import math
-import os
 from typing import Optional
 
 import torch
 from torch import nn
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm.logger import logger
 
 from ...components.attention import QKVMode, _dense_attention_model_config, _head_bounds
 from ...components.linear import Linear
@@ -59,115 +57,20 @@ _EXTREME_TAIL_ATTN_DEFAULT_FMA_CHUNKS = 0
 _VALID_TAIL_ATTN_MODES = frozenset({"incumbent", "online_sfu", "hybrid", "fa4"})
 _VALID_TAIL_DEFAULT_MODES = frozenset({"hybrid", "online_sfu", "fa4"})
 
-_TAIL_ATTN_LAYER_POLICIES: dict[int, dict[str, object]] = {}
-_TAIL_ATTN_ROUTE_COUNTS: dict[tuple[int, str, bool], int] = {}
-_TAIL_ATTN_LOGGED_POLICIES: set[tuple[int, str]] = set()
-
-
-def _get_h3_env(suffix: str, default: str = "") -> str:
-    for prefix in ("TRTLLM_H3_", "H3_"):
-        value = os.environ.get(f"{prefix}{suffix}")
-        if value is not None and value.strip() != "":
-            return value
-    return default
-
-
-def _normalize_tail_attn_mode(raw: str) -> str:
-    norm = raw.strip().lower()
-    if norm == "hybrid_poly_sfu":
-        return "hybrid"
-    return norm
-
-
-def _record_tail_attn_route(layer_idx: int, mode: str, used_precomputed_qk_max: bool) -> None:
-    key = (int(layer_idx), mode, bool(used_precomputed_qk_max))
-    _TAIL_ATTN_ROUTE_COUNTS[key] = _TAIL_ATTN_ROUTE_COUNTS.get(key, 0) + 1
-
-
-def get_tail_attn_route_telemetry() -> dict[str, object]:
-    """Return resolved per-layer policies and observed dispatch counts for E2E verification."""
-    dispatch_rows = [
-        {
-            "layer_idx": layer_idx,
-            "mode": mode,
-            "used_precomputed_qk_max": used_qk_max,
-            "calls": count,
-        }
-        for (layer_idx, mode, used_qk_max), count in sorted(_TAIL_ATTN_ROUTE_COUNTS.items())
-    ]
-    return {
-        "layer_policies": {
-            layer_idx: dict(policy)
-            for layer_idx, policy in sorted(_TAIL_ATTN_LAYER_POLICIES.items())
-        },
-        "dispatch_counts": dispatch_rows,
-        "fa_disable_2cta": os.environ.get("FA_DISABLE_2CTA"),
-    }
-
-
-def reset_tail_attn_route_telemetry() -> None:
-    """Clear accumulated tail-attention route counters (leaves resolved layer policies intact)."""
-    _TAIL_ATTN_ROUTE_COUNTS.clear()
-
 
 def _resolve_tail_attn_mode(
     layer_idx: int, norm_product: float, norm_inf_product: float = 0.0
 ) -> str:
-    """Resolve per-layer attention route purely from Q/K norm-weight products (with env overrides)."""
-    global_override = _normalize_tail_attn_mode(_get_h3_env("TAIL_ATTN_MODE", ""))
-    if global_override == "incumbent":
-        if not math.isfinite(norm_product) or norm_product > _INCUMBENT_FA4_NORM_PRODUCT:
-            return "fa4"
-        return "incumbent"
-    if global_override in _VALID_TAIL_ATTN_MODES:
-        return global_override
-
-    layer_env = _normalize_tail_attn_mode(_get_h3_env(f"L{int(layer_idx)}_ATTN_MODE", ""))
-    if layer_env in _VALID_TAIL_ATTN_MODES:
-        return layer_env
-
-    threshold = float(
-        _get_h3_env(
-            "SKIP_FIXED_ANCHOR_NORM_PRODUCT",
-            str(_SKIP_FIXED_ANCHOR_NORM_PRODUCT_DEFAULT),
-        )
-    )
-    inf_threshold = float(
-        _get_h3_env(
-            "SKIP_FIXED_ANCHOR_NORM_INF_PRODUCT",
-            str(_SKIP_FIXED_ANCHOR_NORM_INF_PRODUCT_DEFAULT),
-        )
-    )
-    tail_default = _normalize_tail_attn_mode(
-        _get_h3_env("TAIL_DEFAULT_MODE", _TAIL_ATTN_DEFAULT_MODE)
-    )
-    if tail_default not in _VALID_TAIL_DEFAULT_MODES:
-        tail_default = _TAIL_ATTN_DEFAULT_MODE
-
-    extreme_default = _normalize_tail_attn_mode(
-        _get_h3_env("EXTREME_TAIL_DEFAULT_MODE", _EXTREME_TAIL_ATTN_DEFAULT_MODE)
-    )
-    if extreme_default not in _VALID_TAIL_DEFAULT_MODES:
-        extreme_default = _EXTREME_TAIL_ATTN_DEFAULT_MODE
-
-    # Extreme L2 norm product (> 2000, e.g. L49) -> hybrid_fma0 (-29.72 ms vs fa4_1cta across
-    # both orientations on GB200 SwPowerCap). Moderate L2 / high L_inf tail layers (L45/L48) ->
-    # hybrid_fma1 (-4.25 ms vs hybrid_fma0 across both orientations).
-    if not math.isfinite(norm_product) or norm_product > threshold:
-        return extreme_default
-    if not math.isfinite(norm_inf_product) or norm_inf_product > inf_threshold:
-        return tail_default
+    """Resolve per-layer attention route purely from Q/K norm-weight products."""
+    del layer_idx
+    if not math.isfinite(norm_product) or norm_product > _SKIP_FIXED_ANCHOR_NORM_PRODUCT_DEFAULT:
+        return _EXTREME_TAIL_ATTN_DEFAULT_MODE
+    if (
+        not math.isfinite(norm_inf_product)
+        or norm_inf_product > _SKIP_FIXED_ANCHOR_NORM_INF_PRODUCT_DEFAULT
+    ):
+        return _TAIL_ATTN_DEFAULT_MODE
     return "incumbent"
-
-
-def _parse_optional_fma_chunks(raw: str) -> int | None:
-    norm = raw.strip().lower()
-    if not norm or norm == "auto":
-        return None
-    val = int(norm)
-    if not (0 <= val <= 8):
-        raise ValueError(f"Tail attention FMA chunk count must be in 0..8, got {val}.")
-    return val
 
 
 def _resolve_tail_attn_fma_chunks(
@@ -176,36 +79,17 @@ def _resolve_tail_attn_fma_chunks(
     norm_product: float,
     norm_inf_product: float = 0.0,
 ) -> int | None:
+    """Preserve two-tier FMA chunks: 0 for extreme L2 norm (>2000), 1 for high L_inf (>32)."""
+    del layer_idx
     if mode != "hybrid":
         return None
-    global_fma = _parse_optional_fma_chunks(_get_h3_env("TAIL_ATTN_FMA_CHUNKS", ""))
-    if global_fma is not None:
-        return global_fma
-    layer_fma = _parse_optional_fma_chunks(_get_h3_env(f"L{int(layer_idx)}_ATTN_FMA_CHUNKS", ""))
-    if layer_fma is not None:
-        return layer_fma
-    threshold = float(
-        _get_h3_env(
-            "SKIP_FIXED_ANCHOR_NORM_PRODUCT",
-            str(_SKIP_FIXED_ANCHOR_NORM_PRODUCT_DEFAULT),
-        )
-    )
-    inf_threshold = float(
-        _get_h3_env(
-            "SKIP_FIXED_ANCHOR_NORM_INF_PRODUCT",
-            str(_SKIP_FIXED_ANCHOR_NORM_INF_PRODUCT_DEFAULT),
-        )
-    )
-    extreme_fma = _parse_optional_fma_chunks(
-        _get_h3_env("EXTREME_TAIL_DEFAULT_FMA_CHUNKS", str(_EXTREME_TAIL_ATTN_DEFAULT_FMA_CHUNKS))
-    )
-    tail_fma = _parse_optional_fma_chunks(
-        _get_h3_env("TAIL_DEFAULT_FMA_CHUNKS", str(_TAIL_ATTN_DEFAULT_FMA_CHUNKS))
-    )
-    if not math.isfinite(norm_product) or norm_product > threshold:
-        return _EXTREME_TAIL_ATTN_DEFAULT_FMA_CHUNKS if extreme_fma is None else extreme_fma
-    if not math.isfinite(norm_inf_product) or norm_inf_product > inf_threshold:
-        return _TAIL_ATTN_DEFAULT_FMA_CHUNKS if tail_fma is None else tail_fma
+    if not math.isfinite(norm_product) or norm_product > _SKIP_FIXED_ANCHOR_NORM_PRODUCT_DEFAULT:
+        return _EXTREME_TAIL_ATTN_DEFAULT_FMA_CHUNKS
+    if (
+        not math.isfinite(norm_inf_product)
+        or norm_inf_product > _SKIP_FIXED_ANCHOR_NORM_INF_PRODUCT_DEFAULT
+    ):
+        return _TAIL_ATTN_DEFAULT_FMA_CHUNKS
     return None
 
 
@@ -429,23 +313,16 @@ class MiniMaxH3Attention(nn.Module):
         self._skip_fixed_anchor_attn = mode != "incumbent"
         self._qk_norm_versions = (wq._version, wk._version)
         self._qk_norm_stats = (prod, inf_prod)
-        _TAIL_ATTN_LAYER_POLICIES[self.layer_idx] = {
-            "mode": mode,
-            "fma_chunks": fma_chunks,
-            "norm_product": prod,
-            "norm_inf_product": inf_prod,
-        }
-        if _get_h3_env("TAIL_ATTN_LOG", "").strip().lower() in ("1", "true", "yes", "on"):
-            log_key = (self.layer_idx, mode)
-            if log_key not in _TAIL_ATTN_LOGGED_POLICIES:
-                _TAIL_ATTN_LOGGED_POLICIES.add(log_key)
-                logger.info(
-                    "MiniMax-H3 attention route L%d -> %s (norm_prod=%.2f, norm_inf_prod=%.3f)",
-                    self.layer_idx,
-                    mode,
-                    prod,
-                    inf_prod,
-                )
+        from ..runtime_state import get_u2_runtime_state
+
+        _u2_state = get_u2_runtime_state()
+        if _u2_state is not None:
+            _u2_state.tail_attn_layer_policies[self.layer_idx] = {
+                "mode": mode,
+                "fma_chunks": fma_chunks,
+                "norm_product": prod,
+                "norm_inf_product": inf_prod,
+            }
         return self._skip_fixed_anchor_attn
 
     def get_qkv(self, x):
@@ -611,7 +488,6 @@ class MiniMaxH3Attention(nn.Module):
                 if self.use_sm100_dit_attn and not torch.compiler.is_compiling():
                     used_qk_max = pass_qk_max is not None
                     self._last_route_used = (tail_attn_mode, used_qk_max)
-                    _record_tail_attn_route(self.layer_idx, tail_attn_mode, used_qk_max)
                 out_raw = self.attn.forward_preexchanged_raw(
                     q_full,
                     k_full,
@@ -665,7 +541,6 @@ class MiniMaxH3Attention(nn.Module):
             if self.use_sm100_dit_attn and not torch.compiler.is_compiling():
                 used_qk_max = precomputed_qk_max is not None
                 self._last_route_used = (tail_attn_mode, used_qk_max)
-                _record_tail_attn_route(self.layer_idx, tail_attn_mode, used_qk_max)
             out_4d = self.attn.forward_preexchanged(
                 q_full,
                 k_full,
@@ -688,7 +563,6 @@ class MiniMaxH3Attention(nn.Module):
             return self.to_out[0](out_4d.flatten(2))
         if self.use_sm100_dit_attn and not torch.compiler.is_compiling():
             self._last_route_used = (tail_attn_mode, False)
-            _record_tail_attn_route(self.layer_idx, tail_attn_mode, False)
         query, key, value = self._project_qkv(hidden_states, rotary_emb)
         attn_kwargs: dict[str, object] = dict(
             key_padding_mask=key_padding_mask,

@@ -44,7 +44,7 @@ try:
     import triton.language as tl
 
     IS_TRITON_AVAILABLE = True
-except Exception:  # pragma: no cover - CPU-only environments without triton
+except ImportError:  # pragma: no cover - CPU-only environments without triton
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
     IS_TRITON_AVAILABLE = False
@@ -71,7 +71,7 @@ def _uses_tf32_matmul() -> bool:
                 return True
             if fp32_prec == "ieee":
                 return False
-    except Exception:
+    except (AttributeError, RuntimeError):
         pass
     return bool(torch.backends.cuda.matmul.allow_tf32)
 

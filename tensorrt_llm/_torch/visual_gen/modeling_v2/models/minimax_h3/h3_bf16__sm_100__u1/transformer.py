@@ -54,16 +54,19 @@ try:
     import triton as _triton_mod  # noqa: F401
 
     _IS_TRITON_AVAILABLE = True
-except Exception:
+except ImportError:
     _IS_TRITON_AVAILABLE = False
 
-_ADALN_PLAN_CACHE: dict[tuple[Any, ...], list[Any]] = {}
 _ADALN_PLAN_CACHE_MAX = 8
 
 
 def clear_u1_adaln_plan_cache() -> None:
-    """Release cached cross-request GPU AdaLN plan tensors."""
-    _ADALN_PLAN_CACHE.clear()
+    """Release cached cross-request GPU AdaLN plan tensors for the active ``U1RuntimeState``."""
+    from .runtime_state import get_u1_runtime_state
+
+    state = get_u1_runtime_state()
+    if state is not None:
+        state.adaln_plan_cache.clear()
 
 
 def _uses_tf32_matmul() -> bool:
@@ -75,7 +78,7 @@ def _uses_tf32_matmul() -> bool:
                 return True
             if fp32_prec == "ieee":
                 return False
-    except Exception:
+    except (AttributeError, RuntimeError):
         pass
     return bool(torch.backends.cuda.matmul.allow_tf32)
 
@@ -134,6 +137,7 @@ def h3_prepare_adaln_plan_fast(
         return None
 
     cache_key = None
+    _plan_cache = None
     if use_cache and schedule_key is not None:
         dev = unique_timesteps_per_step[0].device
         cache_key = (
@@ -142,7 +146,11 @@ def h3_prepare_adaln_plan_fast(
             bool(batched),
             _adaln_weight_fingerprint(transformer),
         )
-        cached_plan = _ADALN_PLAN_CACHE.get(cache_key)
+        from .runtime_state import get_u1_runtime_state
+
+        _u1_state = get_u1_runtime_state()
+        _plan_cache = _u1_state.adaln_plan_cache if _u1_state is not None else None
+        cached_plan = _plan_cache.get(cache_key) if _plan_cache is not None else None
         if cached_plan is not None:
             return cached_plan
 
@@ -218,9 +226,10 @@ def h3_prepare_adaln_plan_fast(
         ]
 
     if cache_key is not None:
-        if len(_ADALN_PLAN_CACHE) >= _ADALN_PLAN_CACHE_MAX:
-            _ADALN_PLAN_CACHE.pop(next(iter(_ADALN_PLAN_CACHE)))
-        _ADALN_PLAN_CACHE[cache_key] = plan
+        if _plan_cache is not None:
+            if len(_plan_cache) >= _ADALN_PLAN_CACHE_MAX:
+                _plan_cache.pop(next(iter(_plan_cache)))
+            _plan_cache[cache_key] = plan
     return plan
 
 

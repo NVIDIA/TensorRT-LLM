@@ -36,7 +36,6 @@ The resulting steady-state timings feed:
 from __future__ import annotations
 
 import math
-import os
 import statistics
 import time
 from typing import Any, Sequence
@@ -57,7 +56,6 @@ from ..ops.dit_attn import (
     finalize_dit_attn_warmup_routing,
     flashinfer_cute_dsl_sdpa_available,
     flush_closed_loop_window_timing,
-    frac_qkv_slot_layout,
     get_ulysses_p2p_workspace,
     prewarm_dit_attn_cute,
     prewarm_p2p_output_overlap_kernels,
@@ -65,7 +63,6 @@ from ..ops.dit_attn import (
     register_dit_attn_layer_norm_bounds,
     resolve_out_overlap_tail_config,
     run_dit_attn_cute,
-    run_flashinfer_cute_dsl_sdpa_qkv,
     set_runtime_fmha_plans,
     start_closed_loop_step_timing,
     start_closed_loop_window_step,
@@ -173,13 +170,6 @@ _DEFAULT_CLOSED_LOOP_PHASE_A_VERIFY_STEPS = (
     22,
     23,
 )  # 4-step deferred steady-state Phase-A makespan verification window when explicitly enabled
-
-
-def _env_enabled(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 def head_cutoffs_for_layer(counts: Sequence[int], rank: int) -> tuple[int, int, int, int, int]:
@@ -451,193 +441,6 @@ def _largest_remainder_apportion(
     return (floors[0], floors[1], floors[2], floors[3])
 
 
-def _resolve_frac_fmha_config() -> tuple[bool, str, str, int]:
-    """Resolve ``(enabled, q_mode, h_shared_spec, q_align)`` from environment variables.
-
-    Env controls:
-      - ``TRTLLM_H3_FRAC_FMHA`` (default ``"0"``): master toggle for fractional-Q FMHA
-        (default off -> pure-integer closed-loop ``[12, 16]`` + Pillar-1 zero-memset skip-self CE).
-      - ``TRTLLM_H3_FRAC_FMHA_Q_MODE`` (default ``"option_b"`` when enabled): ``"option_b"``
-        (independent continuous Q routing) or ``"option_a"`` (Phase-A-aligned Q routing).
-      - ``TRTLLM_H3_FRAC_FMHA_H_SHARED`` (default ``"auto"``): ``"auto"`` (4 if ``min(f) >= 0.10``
-        else 6), or explicit ``"0"``, ``"2"``, ``"4"``, ``"6"``.
-      - ``TRTLLM_H3_FRAC_FMHA_Q_ALIGN`` (default ``"128"``): FlashInfer CTA Q-tile alignment.
-    """
-    enabled = _env_enabled("TRTLLM_H3_FRAC_FMHA", default=False)
-    try:
-        q_align = max(
-            1, int(os.environ.get("TRTLLM_H3_FRAC_FMHA_Q_ALIGN", str(_DEFAULT_FRAC_Q_ALIGN)))
-        )
-    except ValueError:
-        q_align = _DEFAULT_FRAC_Q_ALIGN
-    if not enabled:
-        return False, "off", "0", q_align
-    raw_mode = os.environ.get("TRTLLM_H3_FRAC_FMHA_Q_MODE", "option_b").strip().lower()
-    if raw_mode in ("0", "off", "false", "none"):
-        return False, "off", "0", q_align
-    elif raw_mode in ("a", "option_a", "local", "aligned"):
-        q_mode = "option_a"
-    else:
-        q_mode = "option_b"
-    raw_hs = os.environ.get("TRTLLM_H3_FRAC_FMHA_H_SHARED", "auto").strip().lower()
-    if raw_hs == "0":
-        return False, "off", "0", q_align
-    return True, q_mode, raw_hs, q_align
-
-
-def solve_fractional_fmha_plan(
-    per_rank_fmha_ms: Sequence[float],
-    *,
-    rank: int,
-    q_mode: str = "option_b",
-    h_shared_spec: str | int = "auto",
-    q_align: int = _DEFAULT_FRAC_Q_ALIGN,
-    phase_a_fracs: Sequence[float] | None = None,
-    total_heads: int = NUM_HEADS,
-    min_q_frac: float = _DEFAULT_FRAC_H_SHARED_MIN_Q_FRAC,
-) -> tuple[H3RuntimeLayerFmhaPlan, dict[str, Any]]:
-    """Solve continuous Fractional-Q Ulysses-4 FMHA plan eliminating integer quantization error.
-
-    Under **Option B** (``q_mode="option_b"``):
-      Given steady-state FMHA speeds ``s_r = 1 / t_r``, continuous ideal effective heads are
-      ``h*_r = 56 * s_r / sum(s)``. For candidate ``h_shared in {4, 6, 2}`` (``H_int = 56 - h_shared``),
-      we apportion integer owned heads ``h_int[r]`` near ``h*_r - 0.25 * h_shared`` via
-      largest-remainder rounding and assign exact continuous shared-Q fractions
-      ``f_r = (h*_r - h_int[r]) / h_shared`` (guaranteeing ``sum(f_r) == 1.0`` and
-      ``h_int[r] + h_shared * f_r == h*_r`` -> **0.000% barrier-2 imbalance**!).
-      When ``h_shared_spec == "auto"``, selects ``h_shared=4`` whenever ``min(f_r) >= min_q_frac``
-      (lowest KV multicast overhead: 4/56 = 7.1%) and upgrades to ``h_shared=6`` only if
-      ``min(f_r) < min_q_frac`` (guaranteeing ``min(f_r) >= 0.125`` for all speed vectors).
-
-    Under **Option A** (``q_mode="option_a"``):
-      Shared-Q slices follow Phase-A ``rank_offsets`` (``f_r = phase_a_fracs[r]``) so both
-      ``q_sh`` and ``out_sh`` stay 100% local (zero cross-rank shared-Q communication), and
-      integer owned heads ``h_int[r]`` are solved by minimax enumeration over ``H_int = 56 - h_shared``.
-    """
-    if len(per_rank_fmha_ms) != _DEFAULT_WORLD_SIZE or any(
-        not math.isfinite(t) or t <= 0.0 for t in per_rank_fmha_ms
-    ):
-        raise ValueError(
-            f"Expected 4 positive finite per_rank_fmha_ms, got {list(per_rank_fmha_ms)}."
-        )
-    if not (0 <= int(rank) < _DEFAULT_WORLD_SIZE):
-        raise ValueError(f"Invalid rank={rank} for world_size=4.")
-
-    speeds = [1.0 / float(t) for t in per_rank_fmha_ms]
-    s_sum = sum(speeds)
-    h_star = [float(total_heads) * (s / s_sum) for s in speeds]
-    unif_cost = max((total_heads / 4.0) / s for s in speeds)
-
-    # Parse candidate h_shared sequence.
-    if isinstance(h_shared_spec, int):
-        cand_hs = (int(h_shared_spec),)
-    else:
-        spec_str = str(h_shared_spec).strip().lower()
-        if spec_str in ("", "auto"):
-            cand_hs = (4, 6)
-        else:
-            val = int(spec_str)
-            cand_hs = (val,)
-
-    eff_q_mode = "option_a" if q_mode == "option_a" else "option_b"
-    if phase_a_fracs is not None and len(phase_a_fracs) == _DEFAULT_WORLD_SIZE:
-        pa_sum = sum(max(0.0, float(x)) for x in phase_a_fracs)
-        pa_norm = (
-            tuple(max(0.0, float(x)) / pa_sum for x in phase_a_fracs)
-            if pa_sum > 0.0
-            else (0.25, 0.25, 0.25, 0.25)
-        )
-    else:
-        pa_norm = (0.25, 0.25, 0.25, 0.25)
-
-    chosen_h_int: tuple[int, int, int, int] | None = None
-    chosen_f: tuple[float, float, float, float] | None = None
-    chosen_hs = 4
-
-    for hs in cand_hs:
-        if hs <= 0 or hs >= total_heads - 4:
-            continue
-        h_int_total = total_heads - hs
-        if eff_q_mode == "option_a":
-            h_int_target = [h_star[r] - hs * pa_norm[r] for r in range(4)]
-            tuples = _enumerate_valid_head_tuples(h_int_target, h_int_total, radius=2, min_heads=1)
-            if not tuples:
-                tuples = [_largest_remainder_apportion(h_int_target, h_int_total, min_val=1)]
-            best_t = min(
-                tuples,
-                key=lambda h: (
-                    round(max((h[r] + hs * pa_norm[r]) / speeds[r] for r in range(4)), 12),
-                    sum(((h[r] + hs * pa_norm[r]) - h_star[r]) ** 2 for r in range(4)),
-                    h,
-                ),
-            )
-            chosen_h_int = best_t
-            chosen_f = pa_norm
-            chosen_hs = hs
-            break
-        else:
-            h_int_target = [h_star[r] - 0.25 * hs for r in range(4)]
-            h_int = _largest_remainder_apportion(h_int_target, h_int_total, min_val=1)
-            f_raw = [(h_star[r] - h_int[r]) / float(hs) for r in range(4)]
-            # Check if every rank has >= min_q_frac (guarantees high FlashInfer occupancy & CE hiding).
-            if min(f_raw) >= min_q_frac or hs == cand_hs[-1]:
-                # Clamp defensively only if user forced an extreme small h_shared (e.g. h_shared=2 on 15% spread).
-                if min(f_raw) < 0.04:
-                    f_clamped = [max(0.04, x) for x in f_raw]
-                    fc_sum = sum(f_clamped)
-                    f_raw = [x / fc_sum for x in f_clamped]
-                chosen_h_int = h_int
-                chosen_f = (f_raw[0], f_raw[1], f_raw[2], f_raw[3])
-                chosen_hs = hs
-                break
-
-    assert chosen_h_int is not None and chosen_f is not None
-    o1 = chosen_h_int[0]
-    o2 = o1 + chosen_h_int[1]
-    o3 = o2 + chosen_h_int[2]
-    o4 = o3 + chosen_h_int[3]
-    assert o4 + chosen_hs == total_heads
-    offs = (0, o1, o2, o3, o4)
-    local_h_int = chosen_h_int[rank]
-    local_head_offset = offs[rank]
-    h_int_max = max(chosen_h_int)
-
-    eff_heads = [chosen_h_int[r] + chosen_hs * chosen_f[r] for r in range(4)]
-    loads = [eff_heads[r] / speeds[r] for r in range(4)]
-    mean_load = statistics.fmean(loads)
-    residual_imbalance_pct = ((max(loads) - min(loads)) / mean_load) * 100.0
-    max_load = max(loads)
-    pred_fmha_gain_pct = ((unif_cost - max_load) / unif_cost) * 100.0
-
-    plan = H3RuntimeLayerFmhaPlan(
-        o1=o1,
-        o2=o2,
-        o3=o3,
-        o4=o4,
-        h_shared=chosen_hs,
-        h_int_per_rank=chosen_h_int,
-        local_h_int=local_h_int,
-        local_head_offset=local_head_offset,
-        h_int_max=h_int_max,
-        tail_heads=0,
-        q_mode=eff_q_mode,
-        q_fracs=chosen_f,
-        q_align=int(q_align),
-    )
-    meta = {
-        "q_mode": eff_q_mode,
-        "h_shared": chosen_hs,
-        "h_int_per_rank": list(chosen_h_int),
-        "q_fracs": [round(x, 5) for x in chosen_f],
-        "eff_heads": [round(x, 4) for x in eff_heads],
-        "h_star": [round(x, 4) for x in h_star],
-        "residual_imbalance_pct": round(residual_imbalance_pct, 4),
-        "pred_fmha_gain_pct": round(pred_fmha_gain_pct, 4),
-        "q_align": int(q_align),
-    }
-    return plan, meta
-
-
 def build_runtime_fmha_plans_from_times(
     per_rank_fmha_ms: Sequence[float],
     *,
@@ -652,17 +455,7 @@ def build_runtime_fmha_plans_from_times(
     max_heads_int: int = _DEFAULT_CLOSED_LOOP_MAX_HEADS,
 ) -> tuple[tuple[H3RuntimeLayerFmhaPlan, ...], dict[str, Any]]:
     """Build per-layer ``H3RuntimeLayerFmhaPlan`` tuple for ``num_layers`` transformer blocks."""
-    use_frac = str(h_shared_spec).strip().lower() != "0" and q_mode != "off"
-    if use_frac:
-        plan, meta = solve_fractional_fmha_plan(
-            per_rank_fmha_ms,
-            rank=rank,
-            q_mode=q_mode,
-            h_shared_spec=h_shared_spec,
-            q_align=q_align,
-            phase_a_fracs=phase_a_fracs,
-        )
-        return tuple(plan for _ in range(num_layers)), meta
+    del q_mode, h_shared_spec, phase_a_fracs
 
     # Pure-integer schedule packaged as opaque H3RuntimeLayerFmhaPlan (h_shared == 0),
     # strictly clamped to [min_heads_int, max_heads_int] (default [12, 16]) so every
@@ -732,48 +525,6 @@ def _trimmed_mean(
     if 2 * k >= n:
         return float(statistics.median(arr))
     return float(statistics.fmean(arr[k:-k]))
-
-
-def _resolve_closed_loop_step_list(
-    env_name: str, default_steps: tuple[int, ...]
-) -> tuple[int, ...]:
-    raw = os.environ.get(env_name, "").strip()
-    if not raw:
-        return default_steps
-    parsed: list[int] = []
-    for tok in raw.split(","):
-        tok = tok.strip()
-        if not tok:
-            continue
-        if ".." in tok or "-" in tok:
-            sep = ".." if ".." in tok else "-"
-            parts = tok.split(sep, 1)
-            try:
-                lo, hi = int(parts[0].strip()), int(parts[1].strip())
-                if lo >= 0 and hi >= lo:
-                    parsed.extend(range(lo, hi + 1))
-                continue
-            except ValueError:
-                pass
-        try:
-            v = int(tok)
-            if v >= 0:
-                parsed.append(v)
-        except ValueError:
-            pass
-    return tuple(sorted(set(parsed))) if parsed else default_steps
-
-
-def _resolve_closed_loop_probe_steps() -> tuple[int, ...]:
-    return _resolve_closed_loop_step_list(
-        "TRTLLM_H3_CLOSED_LOOP_PROBE_STEPS", _DEFAULT_CLOSED_LOOP_PROBE_STEPS
-    )
-
-
-def _resolve_closed_loop_phase_a_verify_steps() -> tuple[int, ...]:
-    return _resolve_closed_loop_step_list(
-        "TRTLLM_H3_CLOSED_LOOP_PHASE_A_VERIFY_STEPS", _DEFAULT_CLOSED_LOOP_PHASE_A_VERIFY_STEPS
-    )
 
 
 def _plans_total_heads(
@@ -1007,98 +758,6 @@ def _plans_signature(
     )
 
 
-_DEFAULT_CLOSED_LOOP_OVERSHOOT_MIX_ENABLED = False
-_DEFAULT_OVERSHOOT_MIX_HIGH_CROSS = 0.30
-_DEFAULT_OVERSHOOT_MIX_LOW_CROSS = 0.20
-
-
-def _try_build_overshoot_bisection_plans(
-    prev_plans: Sequence[H3RuntimeLayerFmhaPlan] | None,
-    cand_plans: Sequence[H3RuntimeLayerFmhaPlan] | None,
-    pb_before: Sequence[float] | None,
-    pb_after: Sequence[float] | None,
-    bar2_after: Sequence[float] | None = None,
-) -> tuple[tuple[H3RuntimeLayerFmhaPlan, ...], dict[str, Any]] | None:
-    """Build a rank-invariant Bresenham mixed-layer schedule on single-head verification overshoot.
-
-    When shifting 1 head from donor rank ``i`` to recipient rank ``j`` causes makespan rollback
-    because ``j`` flipped from faster than ``i`` (under ``prev_plans``) to slower than ``i``
-    (under ``cand_plans``), interpolate the linear zero-crossing ``f_cross`` between the two
-    measured operating points and quantize to a stable coarse Bresenham mix (1/3 or 1/4 of layers).
-    Returns ``None`` when the transition is not a clean single-head overshoot or ``f_cross < 0.20``.
-    """
-    if prev_plans is None or cand_plans is None or pb_before is None or pb_after is None:
-        return None
-    num_layers = len(prev_plans)
-    if num_layers < 4 or len(cand_plans) != num_layers:
-        return None
-    if len(pb_before) != _DEFAULT_WORLD_SIZE or len(pb_after) != _DEFAULT_WORLD_SIZE:
-        return None
-    if any(not math.isfinite(float(x)) or float(x) <= 0.0 for x in pb_before):
-        return None
-    if any(not math.isfinite(float(x)) or float(x) <= 0.0 for x in pb_after):
-        return None
-    if any(p.h_shared != 0 for p in prev_plans) or any(p.h_shared != 0 for p in cand_plans):
-        return None
-    prev_tuples = {p.h_int_per_rank for p in prev_plans}
-    cand_tuples = {p.h_int_per_rank for p in cand_plans}
-    if len(prev_tuples) != 1 or len(cand_tuples) != 1:
-        return None
-    h_prev = prev_plans[0].h_int_per_rank
-    h_cand = cand_plans[0].h_int_per_rank
-    if len(h_prev) != _DEFAULT_WORLD_SIZE or len(h_cand) != _DEFAULT_WORLD_SIZE:
-        return None
-    diffs = [int(h_cand[r]) - int(h_prev[r]) for r in range(_DEFAULT_WORLD_SIZE)]
-    donors = [r for r, d in enumerate(diffs) if d == -1]
-    recips = [r for r, d in enumerate(diffs) if d == 1]
-    zeros = [r for r, d in enumerate(diffs) if d == 0]
-    if len(donors) != 1 or len(recips) != 1 or len(zeros) != (_DEFAULT_WORLD_SIZE - 2):
-        return None
-    donor = donors[0]
-    recip = recips[0]
-
-    gap_before = float(pb_before[donor]) - float(pb_before[recip])
-    gap_after = float(pb_after[recip]) - float(pb_after[donor])
-    if gap_before <= 0.0 or gap_after <= 0.0:
-        return None
-    if (
-        bar2_after is not None
-        and len(bar2_after) == _DEFAULT_WORLD_SIZE
-        and all(math.isfinite(float(x)) for x in bar2_after)
-        and float(bar2_after[recip]) >= float(bar2_after[donor])
-    ):
-        return None
-
-    f_cross = gap_before / (gap_before + gap_after)
-    if f_cross >= _DEFAULT_OVERSHOOT_MIX_HIGH_CROSS:
-        alt_layers = max(1, min(num_layers - 1, int(round(num_layers / 3.0))))
-    elif f_cross >= _DEFAULT_OVERSHOOT_MIX_LOW_CROSS:
-        alt_layers = max(1, min(num_layers - 1, int(round(num_layers / 4.0))))
-    else:
-        return None
-
-    mixed: list[H3RuntimeLayerFmhaPlan] = []
-    acc = 0
-    for li in range(num_layers):
-        acc += alt_layers
-        if acc >= num_layers:
-            acc -= num_layers
-            mixed.append(cand_plans[li])
-        else:
-            mixed.append(prev_plans[li])
-
-    meta = {
-        "f_cross": round(f_cross, 4),
-        "alt_layers": int(alt_layers),
-        "num_layers": int(num_layers),
-        "donor_rank": int(donor),
-        "recipient_rank": int(recip),
-        "gap_before_ms": round(gap_before, 4),
-        "gap_after_ms": round(gap_after, 4),
-    }
-    return tuple(mixed), meta
-
-
 class H3ClosedLoopController:
     """2-phase 4-event steady-state closed-loop rebalancer for Ulysses-4 MiniMax-H3 DiT.
 
@@ -1177,94 +836,47 @@ class H3ClosedLoopController:
         self.h_shared_spec = h_shared_spec
         self.q_align = int(q_align)
         self.tail_heads_int = int(tail_heads_int)
-        eff_ema = (
-            float(ema_beta)
-            if ema_beta is not None
-            else float(
-                os.environ.get("TRTLLM_H3_CLOSED_LOOP_EMA_BETA", str(_DEFAULT_CLOSED_LOOP_EMA_BETA))
-            )
-        )
+        eff_ema = float(ema_beta) if ema_beta is not None else float(_DEFAULT_CLOSED_LOOP_EMA_BETA)
         eff_deadband = (
-            float(deadband)
-            if deadband is not None
-            else float(
-                os.environ.get("TRTLLM_H3_CLOSED_LOOP_DEADBAND", str(_DEFAULT_CLOSED_LOOP_DEADBAND))
-            )
+            float(deadband) if deadband is not None else float(_DEFAULT_CLOSED_LOOP_DEADBAND)
         )
         eff_max_delta = (
             float(max_step_delta)
             if max_step_delta is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_MAX_STEP_DELTA",
-                    str(_DEFAULT_CLOSED_LOOP_MAX_STEP_DELTA),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_MAX_STEP_DELTA)
         )
         eff_min_gain = (
             float(min_gain_pct)
             if min_gain_pct is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_MIN_GAIN_PCT",
-                    str(_DEFAULT_CLOSED_LOOP_MIN_GAIN_PCT),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_MIN_GAIN_PCT)
         )
         eff_agree_tol = (
             float(ema_agree_tol)
             if ema_agree_tol is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_EMA_AGREE_TOL",
-                    str(_DEFAULT_CLOSED_LOOP_EMA_AGREE_TOL),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_EMA_AGREE_TOL)
         )
         eff_phase_b_damping = (
             float(phase_b_damping)
             if phase_b_damping is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_PHASE_B_DAMPING",
-                    str(_DEFAULT_CLOSED_LOOP_PHASE_B_DAMPING),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_PHASE_B_DAMPING)
         )
         eff_breather_gamma = (
             float(breather_gamma)
             if breather_gamma is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_BREATHER_GAMMA",
-                    str(_DEFAULT_CLOSED_LOOP_BREATHER_GAMMA),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_BREATHER_GAMMA)
         )
         eff_rollback_tol = (
             float(rollback_tol)
             if rollback_tol is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_ROLLBACK_TOL",
-                    str(_DEFAULT_CLOSED_LOOP_ROLLBACK_TOL),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_ROLLBACK_TOL)
         )
         eff_trim_frac = (
-            float(trim_frac)
-            if trim_frac is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_TRIM_FRAC",
-                    str(_DEFAULT_CLOSED_LOOP_TRIM_FRAC),
-                )
-            )
+            float(trim_frac) if trim_frac is not None else float(_DEFAULT_CLOSED_LOOP_TRIM_FRAC)
         )
         eff_probes = (
             tuple(sorted(set(int(s) for s in probe_steps if int(s) >= 0)))
             if probe_steps is not None
-            else _resolve_closed_loop_probe_steps()
+            else _DEFAULT_CLOSED_LOOP_PROBE_STEPS
         )
         if verify_steps is not None:
             eff_verify = tuple(sorted(set(int(s) for s in verify_steps if int(s) >= 0)))
@@ -1293,81 +905,43 @@ class H3ClosedLoopController:
         self.trim_frac = min(0.40, max(0.0, eff_trim_frac))
         self.probe_steps = eff_probes
         self.verify_steps = eff_verify
-        self.warmup_only = (
-            bool(warmup_only)
-            if warmup_only is not None
-            else _env_enabled("TRTLLM_H3_CLOSED_LOOP_WARMUP_ONLY", default=True)
-        )
-        self.phase_a_enabled = (
-            bool(phase_a_enabled)
-            if phase_a_enabled is not None
-            else _env_enabled("TRTLLM_H3_CLOSED_LOOP_PHASE_A", default=True)
-        )
+        self.warmup_only = bool(warmup_only) if warmup_only is not None else True
+        self.phase_a_enabled = bool(phase_a_enabled) if phase_a_enabled is not None else True
         self.phase_a_warmup_only = bool(phase_a_warmup_only)
         eff_pa_rb_tol = (
             float(phase_a_rollback_tol)
             if phase_a_rollback_tol is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_PHASE_A_ROLLBACK_TOL",
-                    str(_DEFAULT_CLOSED_LOOP_PHASE_A_ROLLBACK_TOL),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_PHASE_A_ROLLBACK_TOL)
         )
         eff_pa_skew_hyst = (
             float(phase_a_skew_hyst_pct)
             if phase_a_skew_hyst_pct is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_PHASE_A_SKEW_HYST_PCT",
-                    str(_DEFAULT_CLOSED_LOOP_PHASE_A_SKEW_HYST_PCT),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_PHASE_A_SKEW_HYST_PCT)
         )
         eff_pa_win_margin = (
             float(phase_a_makespan_win_margin)
             if phase_a_makespan_win_margin is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_PHASE_A_MAKESPAN_WIN_MARGIN",
-                    str(_DEFAULT_CLOSED_LOOP_PHASE_A_MAKESPAN_WIN_MARGIN),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_PHASE_A_MAKESPAN_WIN_MARGIN)
         )
         eff_pa_skew_floor = (
             float(phase_a_skew_abs_floor_pct)
             if phase_a_skew_abs_floor_pct is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_PHASE_A_SKEW_ABS_FLOOR_PCT",
-                    str(_DEFAULT_CLOSED_LOOP_PHASE_A_SKEW_ABS_FLOOR_PCT),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_PHASE_A_SKEW_ABS_FLOOR_PCT)
         )
         eff_pa_off_b1 = (
             float(phase_a_offload_bar1_max_pct)
             if phase_a_offload_bar1_max_pct is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_PHASE_A_OFFLOAD_BAR1_MAX_PCT",
-                    str(_DEFAULT_CLOSED_LOOP_PHASE_A_OFFLOAD_BAR1_MAX_PCT),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_PHASE_A_OFFLOAD_BAR1_MAX_PCT)
         )
         eff_pa_off_b1_path = (
             float(phase_a_offload_bar1_pathological_pct)
             if phase_a_offload_bar1_pathological_pct is not None
-            else float(
-                os.environ.get(
-                    "TRTLLM_H3_CLOSED_LOOP_PHASE_A_OFFLOAD_BAR1_PATHOLOGICAL_PCT",
-                    str(_DEFAULT_CLOSED_LOOP_PHASE_A_OFFLOAD_BAR1_PATHOLOGICAL_PCT),
-                )
-            )
+            else float(_DEFAULT_CLOSED_LOOP_PHASE_A_OFFLOAD_BAR1_PATHOLOGICAL_PCT)
         )
         eff_pa_verify_steps = (
             tuple(sorted(set(int(s) for s in phase_a_verify_steps if int(s) >= 0)))
             if phase_a_verify_steps is not None
-            else _resolve_closed_loop_phase_a_verify_steps()
+            else _DEFAULT_CLOSED_LOOP_PHASE_A_VERIFY_STEPS
         )
         self.phase_a_rollback_tol = max(0.0, eff_pa_rb_tol)
         self.phase_a_makespan_win_margin = max(0.0, eff_pa_win_margin)
@@ -1379,9 +953,7 @@ class H3ClosedLoopController:
         )
         self.phase_a_verify_steps = eff_pa_verify_steps
         self.phase_a_verify_enabled = (
-            bool(phase_a_verify_enabled)
-            if phase_a_verify_enabled is not None
-            else _env_enabled("TRTLLM_H3_CLOSED_LOOP_PHASE_A_VERIFY", default=False)
+            bool(phase_a_verify_enabled) if phase_a_verify_enabled is not None else False
         )
         self.phase_a_verify_same_request = bool(phase_a_verify_same_request)
         self.enabled = bool(enabled) and self.world_size == _DEFAULT_WORLD_SIZE
@@ -1397,10 +969,6 @@ class H3ClosedLoopController:
         else:
             self._v_a_ema = None
         self._current_plans: tuple[H3RuntimeLayerFmhaPlan, ...] | None = None
-        self.overshoot_mix_enabled: bool = _env_enabled(
-            "TRTLLM_H3_HETERO_FMHA_OVERSHOOT_MIX",
-            default=_DEFAULT_CLOSED_LOOP_OVERSHOOT_MIX_ENABLED,
-        )
         self._prev_plans: tuple[H3RuntimeLayerFmhaPlan, ...] | None = None
         self._prev_makespan_ms: float | None = None
         self._prev_pb_ms: list[float] | None = None
@@ -1414,11 +982,7 @@ class H3ClosedLoopController:
         self._window_slot_idx: int = 0
         self._window_step_indices: list[int] = []
         self._pending_window_flush: tuple[int, list[int], tuple[int, ...], int] | None = None
-        raw_defer = os.environ.get("TRTLLM_H3_CLOSED_LOOP_FLUSH_DEFER_STEPS", "2").strip()
-        try:
-            self._window_flush_defer_steps: int = max(0, int(raw_defer))
-        except ValueError:
-            self._window_flush_defer_steps = 2
+        self._window_flush_defer_steps: int = 2
         self._converged_streak: int = 0
         self._converged_this_request: bool = False
         self._request_count: int = 0
@@ -1820,66 +1384,18 @@ class H3ClosedLoopController:
                     if self._verify_makespan_samples
                     else step_makespan_ms
                 )
-                pb_after_agg = (
-                    [
-                        _trimmed_mean([s[r] for s in self._verify_pb_samples], self.trim_frac)
-                        for r in range(_DEFAULT_WORLD_SIZE)
-                    ]
-                    if self._verify_pb_samples
-                    else (
-                        [float(x) for x in pb_v_step]
-                        if len(pb_v_step) == _DEFAULT_WORLD_SIZE
-                        else None
-                    )
-                )
-                bar2_after_agg = (
-                    [
-                        _trimmed_mean([s[r] for s in self._verify_bar2_samples], self.trim_frac)
-                        for r in range(_DEFAULT_WORLD_SIZE)
-                    ]
-                    if self._verify_bar2_samples
-                    else (
-                        [float(x) for x in bar2_ms_4]
-                        if (bar2_ms_4 is not None and len(bar2_ms_4) == _DEFAULT_WORLD_SIZE)
-                        else None
-                    )
-                )
                 if (
                     before_ms is not None
                     and before_ms > 0.0
                     and after_ms > before_ms * (1.0 + self.rollback_tol)
                 ):
-                    bisect_res = (
-                        _try_build_overshoot_bisection_plans(
-                            self._prev_plans,
-                            active_plans,
-                            self._prev_pb_ms,
-                            pb_after_agg,
-                            bar2_after_agg,
-                        )
-                        if self.overshoot_mix_enabled
-                        else None
-                    )
-                    if bisect_res is not None:
-                        mixed_plans, bisect_meta = bisect_res
-                        self._current_plans = mixed_plans
+                    if self._prev_plans is not None:
+                        self._current_plans = self._prev_plans
                         if apply_runtime:
-                            set_runtime_fmha_plans(self.group_name, mixed_plans)
-                        rolled_back = True
-                        self._rollback_locked = True
-                        skip_b_reason = (
-                            f"bisect_overshoot({after_ms:.4f}>{before_ms:.4f},"
-                            f"f={bisect_meta['f_cross']:.3f},"
-                            f"alt={bisect_meta['alt_layers']}/{bisect_meta['num_layers']})"
-                        )
-                    else:
-                        if self._prev_plans is not None:
-                            self._current_plans = self._prev_plans
-                            if apply_runtime:
-                                set_runtime_fmha_plans(self.group_name, self._prev_plans)
-                        rolled_back = True
-                        self._rollback_locked = True
-                        skip_b_reason = f"rollback_makespan({after_ms:.4f}>{before_ms:.4f})"
+                            set_runtime_fmha_plans(self.group_name, self._prev_plans)
+                    rolled_back = True
+                    self._rollback_locked = True
+                    skip_b_reason = f"rollback_makespan({after_ms:.4f}>{before_ms:.4f})"
                 else:
                     skip_b_reason = (
                         f"verified_makespan({after_ms:.4f}<={before_ms:.4f})"
@@ -2964,22 +2480,12 @@ def prewarm_hetero_fmha(
             if h > t_h:
                 flash_heads.add(h - t_h)
                 local_copy_chunks.add(h - t_h)
-    if include_frac:
-        local_copy_chunks.update(h_set)
-        for h in h_set:
-            if h > 2:
-                local_copy_chunks.add(h - 2)
+    del include_frac, shared_heads, q_w_len
     if not local_copy_chunks:
         local_copy_chunks.update(h_set)
 
     with torch.no_grad():
-        # Prewarm the exact 2 active R4 2D cubic-poly 2-CTA binaries (poly_zero_launch for the
-        # 38 static-certified layers + poly_guarded for the 7 runtime layers; head_selective=OFF,
-        # tail_split=OFF, frac_12p5=OFF, L45..L49 whole-layer FlashInfer, 0 compile misses).
         dit_attn_cute_warmed = prewarm_dit_attn_cute(device)
-        probe_skip_pass2 = os.environ.get(
-            "TRTLLM_H3_DIT_ATTN_STATIC_ZERO_LAUNCH", "poly"
-        ).strip().lower() not in ("0", "false", "no", "off")
         for h_w in sorted(flash_heads):
             q_w = torch.zeros(
                 (1, seq_len, h_w, HEAD_DIM),
@@ -2995,30 +2501,11 @@ def prewarm_hetero_fmha(
                     v_w,
                     eff_scale,
                     skip_norm_check=True,
-                    skip_pass2=probe_skip_pass2,
+                    skip_pass2=True,
                     tail_split=False,
                 )
             _ = h3_flashinfer_cute_dsl_sdpa(q_w, k_w, v_w, eff_scale)
             del q_w, k_w, v_w
-
-        if include_frac:
-            eff_q_len = max(
-                _DEFAULT_FRAC_Q_ALIGN, int(q_w_len) if q_w_len > 0 else seq_len // world_size
-            )
-            for hs_w in sorted({int(h) for h in shared_heads if int(h) > 0}):
-                q_sw = torch.zeros(
-                    (1, eff_q_len, hs_w, HEAD_DIM),
-                    dtype=torch.bfloat16,
-                    device=device,
-                )
-                k_sw = torch.zeros(
-                    (1, seq_len, hs_w, HEAD_DIM),
-                    dtype=torch.bfloat16,
-                    device=device,
-                )
-                v_sw = torch.zeros_like(k_sw)
-                _ = run_flashinfer_cute_dsl_sdpa_qkv(q_sw, k_sw, v_sw, eff_scale)
-                del q_sw, k_sw, v_sw
 
     ovl_counts = prewarm_p2p_output_overlap_kernels(
         device,
@@ -3026,15 +2513,12 @@ def prewarm_hetero_fmha(
         h_full=NUM_HEADS,
         local_copy_h_chunks=sorted(local_copy_chunks),
         tail_heads=t_h if ovl_enabled else 0,
-        include_frac=include_frac,
-        shared_heads=shared_heads,
     )
     qkv_count = prewarm_qkv_qk_rope_p2p_cute(
         device,
         me_rank=rank,
         world_size=world_size,
         tail_heads=t_h if ovl_enabled else 0,
-        include_frac=include_frac,
     )
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
@@ -3049,8 +2533,6 @@ def prewarm_hetero_fmha(
 
 def _can_calibrate_transformer(transformer: Any) -> tuple[bool, str]:
     """Validate all static preconditions before running 4-GPU FMHA calibration."""
-    if not _env_enabled("TRTLLM_H3_HETERO_FMHA", default=True):
-        return False, "disabled via TRTLLM_H3_HETERO_FMHA=0"
     if not torch.cuda.is_available() or get_sm_version() < 100:
         return False, "requires SM100+ CUDA GPU"
     if not flashinfer_cute_dsl_sdpa_available():
@@ -3141,53 +2623,18 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
 
     register_dit_attn_layer_norm_bounds(blocks, device, rank=rank)
 
-    seq_len = int(os.environ.get("TRTLLM_H3_HETERO_FMHA_SEQ_LEN", str(_DEFAULT_CALIB_SEQ_LEN)))
-    min_spread = float(os.environ.get("TRTLLM_H3_HETERO_FMHA_SPREAD_MIN", str(_DEFAULT_MIN_SPREAD)))
-    near_minimax_tol = float(
-        os.environ.get("TRTLLM_H3_HETERO_FMHA_NEAR_MINIMAX_TOL", str(_DEFAULT_NEAR_MINIMAX_TOL))
-    )
-    cost_penalty_alpha = float(
-        os.environ.get("TRTLLM_H3_HETERO_FMHA_COST_PENALTY_ALPHA", str(_DEFAULT_COST_PENALTY_ALPHA))
-    )
-    gemm_blend_weight = min(
-        1.0,
-        max(
-            0.0,
-            float(
-                os.environ.get("TRTLLM_H3_HETERO_FMHA_GEMM_BLEND", str(_DEFAULT_GEMM_BLEND_WEIGHT))
-            ),
-        ),
-    )
-    uniform_layer_fraction = min(
-        1.0,
-        max(
-            0.0,
-            float(
-                os.environ.get(
-                    "TRTLLM_H3_HETERO_FMHA_UNIFORM_FRAC", str(_DEFAULT_UNIFORM_LAYER_FRACTION)
-                )
-            ),
-        ),
-    )
-    thermal_prewarm_s = float(
-        os.environ.get(
-            "TRTLLM_H3_HETERO_THERMAL_PREWARM_S",
-            os.environ.get("TRTLLM_H3_HETERO_FMHA_WARMUP_S", str(_DEFAULT_THERMAL_PREWARM_S)),
-        )
-    )
-    fmha_measure_s = float(
-        os.environ.get("TRTLLM_H3_HETERO_FMHA_MEASURE_S", str(_DEFAULT_FMHA_MEASURE_S))
-    )
-    measure_gemm = _env_enabled("TRTLLM_H3_HETERO_TOKEN_BALANCE", default=True) and not bool(
-        os.environ.get("TRTLLM_H3_HETERO_TOKEN_ROWS")
-    )
-    m_cal = int(os.environ.get("TRTLLM_H3_HETERO_TOKEN_CALIB_M", str(_DEFAULT_CALIB_M)))
-    gemm_measure_s = float(
-        os.environ.get("TRTLLM_H3_HETERO_TOKEN_MEASURE_S", str(_DEFAULT_GEMM_MEASURE_S))
-    )
-    fmha_settle_s = float(
-        os.environ.get("TRTLLM_H3_HETERO_FMHA_SETTLE_S", str(_DEFAULT_FMHA_SETTLE_S))
-    )
+    seq_len = int(_DEFAULT_CALIB_SEQ_LEN)
+    min_spread = float(_DEFAULT_MIN_SPREAD)
+    near_minimax_tol = float(_DEFAULT_NEAR_MINIMAX_TOL)
+    cost_penalty_alpha = float(_DEFAULT_COST_PENALTY_ALPHA)
+    gemm_blend_weight = float(_DEFAULT_GEMM_BLEND_WEIGHT)
+    uniform_layer_fraction = float(_DEFAULT_UNIFORM_LAYER_FRACTION)
+    thermal_prewarm_s = float(_DEFAULT_THERMAL_PREWARM_S)
+    fmha_measure_s = float(_DEFAULT_FMHA_MEASURE_S)
+    measure_gemm = True
+    m_cal = int(_DEFAULT_CALIB_M)
+    gemm_measure_s = float(_DEFAULT_GEMM_MEASURE_S)
+    fmha_settle_s = float(_DEFAULT_FMHA_SETTLE_S)
 
     # Ensure symmetric-memory P2P workspace is active on all 4 ranks before rotating heads.
     padded_seq = ((seq_len + 255) // 256) * 256
@@ -3264,9 +2711,7 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
                 torch.mm(x_ff, w_down_t, out=o_k)
 
             use_dit_attn_cute_probe = can_use_dit_attn_cute(q, k, v, scale)
-            probe_skip_pass2 = os.environ.get(
-                "TRTLLM_H3_DIT_ATTN_STATIC_ZERO_LAUNCH", "poly"
-            ).strip().lower() not in ("0", "false", "no", "off")
+            probe_skip_pass2 = True
 
             def _run_fmha_probe(q=q, k=k, v=v) -> torch.Tensor:
                 if use_dit_attn_cute_probe:
@@ -3412,32 +2857,9 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
     )
     speeds = [1.0 / t for t in blended_ms]
     spread_pct = (max(speeds) - min(speeds)) / statistics.fmean(speeds) * 100.0
-    closed_loop_enabled = _env_enabled("TRTLLM_H3_CLOSED_LOOP", default=True)
-    frac_enabled, frac_q_mode, frac_hs_spec, frac_q_align = _resolve_frac_fmha_config()
-
-    # Round-2 Fractional-Q FMHA / Closed-Loop runtime plan path: eliminates integer head
-    # quantization error AND exposed remote tail scatter while keeping torch.compile graphs
-    # 100% shape-invariant (zero Dynamo guards, zero recompiles on closed-loop updates).
-    if (frac_enabled or closed_loop_enabled) and ovl_enabled:
-        pa_fracs_hint: tuple[float, float, float, float] | None = None
-        if seeded_gemm_ms is not None:
-            pa_sp = [1.0 / float(t) for t in seeded_gemm_ms]
-            pa_s = sum(pa_sp)
-            pa_fracs_hint = (pa_sp[0] / pa_s, pa_sp[1] / pa_s, pa_sp[2] / pa_s, pa_sp[3] / pa_s)
-        eff_q_mode = frac_q_mode if frac_enabled else "off"
-        eff_hs_spec: str | int = frac_hs_spec if frac_enabled else 0
-        startup_pb_damp = min(
-            1.0,
-            max(
-                0.05,
-                float(
-                    os.environ.get(
-                        "TRTLLM_H3_CLOSED_LOOP_PHASE_B_DAMPING",
-                        str(_DEFAULT_CLOSED_LOOP_PHASE_B_DAMPING),
-                    )
-                ),
-            ),
-        )
+    closed_loop_enabled = True
+    if ovl_enabled:
+        startup_pb_damp = min(1.0, max(0.05, float(_DEFAULT_CLOSED_LOOP_PHASE_B_DAMPING)))
         raw_sb = [1.0 / max(1e-6, float(t)) for t in blended_ms]
         sb_mean = statistics.fmean(raw_sb)
         startup_damped_fmha_ms = [
@@ -3447,30 +2869,13 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
             startup_damped_fmha_ms,
             rank=rank,
             num_layers=num_layers,
-            q_mode=eff_q_mode,
-            h_shared_spec=eff_hs_spec,
-            q_align=frac_q_align,
-            phase_a_fracs=pa_fracs_hint,
+            q_mode="off",
+            h_shared_spec=0,
+            q_align=_DEFAULT_FRAC_Q_ALIGN,
             tail_heads_int=ovl_tail_heads,
         )
         plan0 = frac_plans[0]
-        if plan0.h_shared > 0:
-            q_offs_cal = plan0.resolve_q_offsets(seq_len)
-            q_lens_cal = [q_offs_cal[r + 1] - q_offs_cal[r] for r in range(world_size)]
-            _, _, _, _, _, req_frac_bytes = frac_qkv_slot_layout(
-                s_total=padded_seq,
-                h_int_local=plan0.local_h_int,
-                h_int_max=plan0.h_int_max,
-                h_shared=plan0.h_shared,
-                q_len_local=max(q_lens_cal),
-                q_max=max(q_lens_cal),
-                head_dim=HEAD_DIM,
-            )
-        else:
-            q_lens_cal = [0] * world_size
-            req_frac_bytes = (
-                3 * 1 * max(p.h_int_max for p in frac_plans) * padded_seq * HEAD_DIM * 2
-            )
+        req_frac_bytes = 3 * 1 * max(p.h_int_max for p in frac_plans) * padded_seq * HEAD_DIM * 2
 
         if req_frac_bytes <= ws.qkv_slot_bytes:
             set_runtime_fmha_plans(group_name, frac_plans)
@@ -3483,35 +2888,21 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
                 device=device,
                 initial_fmha_ms=blended_ms,
                 initial_gemm_ms=seeded_gemm_ms,
-                q_mode=eff_q_mode,
-                h_shared_spec=eff_hs_spec,
-                q_align=frac_q_align,
+                q_mode="off",
+                h_shared_spec=0,
+                q_align=_DEFAULT_FRAC_Q_ALIGN,
                 tail_heads_int=ovl_tail_heads,
                 enabled=closed_loop_enabled,
             )
             ctrl.set_current_plans(frac_plans)
             transformer._closed_loop_controller = ctrl
 
-            # Eagerly pre-warm ALL FlashInfer SDPA + SM100 CuTe-DSL P2P kernels across the
-            # entire closed-loop head range [12, 16] (plus active fractional plans when enabled)
-            # so live updates and first-request steps incur ZERO mid-request JIT compiles.
             prewarm_h_range: set[int] = set(
                 range(_DEFAULT_CLOSED_LOOP_MIN_HEADS, _DEFAULT_CLOSED_LOOP_MAX_HEADS + 1)
             )
             for p in frac_plans:
                 if p.local_h_int > 0:
                     prewarm_h_range.add(p.local_h_int)
-                    if plan0.h_shared > 0 and closed_loop_enabled:
-                        if p.local_h_int > 1:
-                            prewarm_h_range.add(p.local_h_int - 1)
-                        if p.local_h_int < _DEFAULT_MAX_LOCAL_HEADS:
-                            prewarm_h_range.add(p.local_h_int + 1)
-            prewarm_shared: tuple[int, ...] = ()
-            if plan0.h_shared > 0:
-                if closed_loop_enabled and str(eff_hs_spec).strip().lower() in ("", "auto"):
-                    prewarm_shared = (4, 6)
-                else:
-                    prewarm_shared = (int(plan0.h_shared),)
             prewarm_meta = prewarm_hetero_fmha(
                 device,
                 rank=rank,
@@ -3520,9 +2911,6 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
                 scale=scale,
                 h_local_range=sorted(prewarm_h_range),
                 tail_heads=ovl_tail_heads,
-                include_frac=bool(plan0.h_shared > 0),
-                shared_heads=prewarm_shared,
-                q_w_len=max(frac_q_align, q_lens_cal[rank]) if plan0.h_shared > 0 else 0,
                 ovl_enabled=ovl_enabled,
             )
             dist.barrier(group=group)

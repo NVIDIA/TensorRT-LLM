@@ -4,11 +4,10 @@
 
 from __future__ import annotations
 
-import os
+import contextvars
 import time
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ContextDecorator as _ContextDecorator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Optional
@@ -88,32 +87,10 @@ from .ops.linear import register_h3_to_out_tunable_tactic
 from .ops.target_policy import target_policy_context
 from .ops.ulysses_qkv import cleanup_ulysses_p2p_workspaces
 from .policy import TARGET_POLICY
+from .runtime_state import U8RuntimeState, u8_runtime_state_context
 
 if TYPE_CHECKING:
     from .text_encoder_tp import MiniMaxH3TensorParallelTextEncoder
-
-
-class _NvtxRange(_ContextDecorator):
-    """Local NVTX range helper."""
-
-    def __init__(
-        self, message: str, color: Optional[str] = None, category: Optional[str] = None
-    ) -> None:
-        del color, category
-        self._message = message
-
-    def __enter__(self) -> None:
-        torch.cuda.nvtx.range_push(self._message)
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
-        torch.cuda.nvtx.range_pop()
-        return False
-
-
-def nvtx_range(
-    message: str, color: Optional[str] = None, category: Optional[str] = None
-) -> _NvtxRange:
-    return _NvtxRange(message, color=color, category=category)
 
 
 @dataclass
@@ -156,36 +133,16 @@ def _validate_step_check_results(
             )
 
 
-def _env_disabled(name: str) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return False
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
-
-
 def _pre_te_warmup_enabled() -> bool:
-    return pre_refiner_opt_enabled() and not _env_disabled("H3_DISABLE_PRE_TE_WARMUP")
+    return pre_refiner_opt_enabled()
 
 
 def _pre_te_broadcast_opt_enabled() -> bool:
-    return pre_refiner_opt_enabled() and not _env_disabled("H3_DISABLE_PRE_TE_BROADCAST_OPT")
+    return pre_refiner_opt_enabled()
 
 
 def _pre_scratch_reserve_enabled() -> bool:
-    """Return True when untimed startup warmup should pre-populate CUDACachingAllocator pools.
-
-    Eliminates first-long-prompt ``cudaMalloc`` stalls observed on ``p0`` (e.g., 3.03 ms + 6.98 ms
-    = 10.01 ms inside TokenRefiner Block 0/1 QK-Norm when prompt token count exceeds warmup).
-    Opt out via ``H3_R4_PRE_SCRATCH_RESERVE=0``.
-    """
-    return pre_refiner_opt_enabled() and _env_bool("H3_R4_PRE_SCRATCH_RESERVE", True)
+    return pre_refiner_opt_enabled()
 
 
 def _pre_scratch_reserve_sizes() -> tuple[int, ...]:
@@ -504,7 +461,10 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
     @contextmanager
     def _execution_context(self) -> Iterator[None]:
         """Scope target policy, graph-off compiler settings, and FMHA delegation to target calls."""
+        rt_state = getattr(self, "_runtime_state", None)
         with ExitStack() as stack:
+            if rt_state is not None:
+                stack.enter_context(u8_runtime_state_context(rt_state))
             stack.enter_context(
                 target_policy_context(getattr(self, "_target_policy", TARGET_POLICY))
             )
@@ -514,6 +474,8 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
 
     def _configure_target_policy(self, pipeline_config: DiffusionPipelineConfig) -> None:
         self._target_policy = TARGET_POLICY
+        if getattr(self, "_runtime_state", None) is None:
+            self._runtime_state = U8RuntimeState()
         if pipeline_config.torch_compile.enable_autotune:
             raise ValueError("Graph-off target requires torch_compile_config.enable_autotune=false")
 
@@ -574,6 +536,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         self._audio_interstep_schedule: Optional[H3InterstepSchedule] = None
         self._active_interstep_state: Optional[_FusedInterstepState] = None
         self.workflow = pipeline_config.extra_attrs.get("workflow", "fl2va")
+        self._runtime_state = U8RuntimeState()
         with self._execution_context():
             self._configure_target_policy(pipeline_config)
             super().__init__(pipeline_config)
@@ -701,6 +664,9 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             cleanup_flashinfer_cute_sdpa_caches()
             cleanup_dit_attn_cute_caches()
             cleanup_ce_scatter_states()
+            rt_state = getattr(self, "_runtime_state", None)
+            if rt_state is not None:
+                rt_state.cleanup()
             self._audio_decode_stream = None
             super().cleanup()
 
@@ -1062,7 +1028,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             sigmas_cpu=audio_sigmas_cpu_t,
         )
 
-    @nvtx_range("_scheduler_step", color="blue")
     def _scheduler_step(
         self,
         latents,
@@ -1214,8 +1179,9 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             self.audio_vae.config.latent_channels,
         )
         video_buf, audio_buf = self._acquire_cpu_randn_buffers(video_shape, audio_shape)
+        ctx = contextvars.copy_context()
         return self._get_rng_executor().submit(
-            self._fill_cpu_latents, video_buf, audio_buf, generator
+            ctx.run, self._fill_cpu_latents, video_buf, audio_buf, generator
         )
 
     def _finish_async_cpu_latents(

@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
+from typing import Any, Iterator
 
 import torch
 import torch.nn.functional as F
@@ -16,22 +19,66 @@ FLASHINFER_CUTE_HEAD_DIM = 128
 FLASHINFER_CUTE_MIN_SEQ_LEN = 64
 _WORKSPACE_BYTES = 256 * 1024 * 1024  # 256 MiB per device
 
-_FI_WORKSPACES: dict[int, torch.Tensor] = {}
-_FI_CACHE: dict[
-    tuple[Any, ...],
-    tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-] = {}
-_FI_RAGGED_CACHE: dict[
-    tuple[Any, ...], tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-] = {}
-_SM100_PLUS: bool | None = None
+
+class FlashInferCuteState:
+    """Owner-scoped FlashInfer CuTe-DSL workspaces and bound plan wrappers.
+
+    Workspaces and wrappers must share the same lifetime because FlashInfer
+    ``BatchPrefillWithRaggedKVCacheWrapper`` retains the raw workspace pointer.
+    """
+
+    def __init__(self) -> None:
+        self.workspaces: dict[int, torch.Tensor] = {}
+        self.cache: dict[
+            tuple[Any, ...],
+            tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        ] = {}
+        self.ragged_cache: dict[
+            tuple[Any, ...], tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+
+    def get_or_alloc_workspace(self, device: torch.device) -> tuple[int, torch.Tensor]:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        ws = self.workspaces.get(dev_idx)
+        if ws is None:
+            with torch.cuda.device(device), torch.inference_mode(False):
+                ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+            self.workspaces[dev_idx] = ws
+        return dev_idx, ws
+
+    def cleanup(self) -> None:
+        """Synchronize device streams and release wrappers before freeing workspaces."""
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            for dev_idx in list(self.workspaces.keys()):
+                torch.cuda.current_stream(dev_idx).synchronize()
+        self.cache.clear()
+        self.ragged_cache.clear()
+        self.workspaces.clear()
 
 
+_ACTIVE_FI_STATE: ContextVar[FlashInferCuteState | None] = ContextVar(
+    "_h3_active_flashinfer_cute_state", default=None
+)
+
+
+@contextmanager
+def flashinfer_cute_state_context(state: FlashInferCuteState) -> Iterator[FlashInferCuteState]:
+    """Bind an owner-scoped ``FlashInferCuteState`` for custom ops on this context."""
+    token = _ACTIVE_FI_STATE.set(state)
+    try:
+        yield state
+    finally:
+        _ACTIVE_FI_STATE.reset(token)
+
+
+def get_active_flashinfer_cute_state() -> FlashInferCuteState | None:
+    """Return the active pipeline-owned ``FlashInferCuteState``, or None outside a scope."""
+    return _ACTIVE_FI_STATE.get()
+
+
+@lru_cache(maxsize=1)
 def _is_sm100_plus() -> bool:
-    global _SM100_PLUS
-    if _SM100_PLUS is None:
-        _SM100_PLUS = bool(torch.cuda.is_available() and get_sm_version() >= 100)
-    return _SM100_PLUS
+    return bool(torch.cuda.is_available() and get_sm_version() >= 100)
 
 
 def flashinfer_cute_dsl_sdpa_available() -> bool:
@@ -44,24 +91,22 @@ def flashinfer_cute_dsl_sdpa_ragged_available() -> bool:
     return flashinfer_cute_dsl_sdpa_available()
 
 
-def cleanup_flashinfer_cute_caches() -> None:
+def cleanup_flashinfer_cute_caches(state: FlashInferCuteState | None = None) -> None:
     """Release cached FlashInfer CuTe-DSL wrappers and per-device scratch workspaces."""
-    if torch.cuda.is_available() and torch.cuda.is_initialized():
-        for dev_idx in list(_FI_WORKSPACES.keys()):
-            torch.cuda.current_stream(dev_idx).synchronize()
-    _FI_CACHE.clear()
-    _FI_RAGGED_CACHE.clear()
-    _FI_WORKSPACES.clear()
+    target = state if state is not None else _ACTIVE_FI_STATE.get()
+    if target is not None:
+        target.cleanup()
 
 
-def _get_or_alloc_workspace(device: torch.device) -> tuple[int, torch.Tensor]:
+def _get_or_alloc_workspace(
+    device: torch.device, state: FlashInferCuteState | None = None
+) -> tuple[int, torch.Tensor]:
+    target = state if state is not None else _ACTIVE_FI_STATE.get()
+    if target is not None:
+        return target.get_or_alloc_workspace(device)
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    ws = _FI_WORKSPACES.get(dev_idx)
-    if ws is None:
-        with torch.cuda.device(device), torch.inference_mode(False):
-            ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
-        _FI_WORKSPACES[dev_idx] = ws
-    return dev_idx, ws
+    with torch.cuda.device(device), torch.inference_mode(False):
+        return dev_idx, torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
 
 
 def _get_fi_wrapper(
@@ -73,13 +118,15 @@ def _get_fi_wrapper(
     dtype: torch.dtype,
     scale: float,
     seq_len_kv: int | None = None,
-) -> tuple[Any, torch.Tensor, torch.Tensor]:
-    """Return a cached FlashInfer CuTe-DSL ragged wrapper for ``(seq_len_q, seq_len_kv)``."""
+    state: FlashInferCuteState | None = None,
+) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Return ``(wrapper, qo_indptr, kv_indptr, transient_ws)`` for ``(seq_len_q, seq_len_kv)``."""
     import flashinfer
 
     eff_q = int(seq_len)
     eff_kv = eff_q if seq_len_kv is None else int(seq_len_kv)
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    target = state if state is not None else _ACTIVE_FI_STATE.get()
     key = (
         dev_idx,
         int(batch),
@@ -90,12 +137,18 @@ def _get_fi_wrapper(
         dtype,
         round(float(scale), 10),
     )
-    entry = _FI_CACHE.get(key)
-    if entry is not None:
-        return entry[0], entry[1], entry[2]
+    if target is not None:
+        entry = target.cache.get(key)
+        if entry is not None:
+            return entry[0], entry[1], entry[2], None
 
     with torch.cuda.device(device), torch.inference_mode(False):
-        _, ws = _get_or_alloc_workspace(device)
+        if target is not None:
+            _, ws = target.get_or_alloc_workspace(device)
+            transient_ws = None
+        else:
+            ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+            transient_ws = ws
         qo_indptr_gpu = torch.arange(
             0, (batch + 1) * eff_q, eff_q, dtype=torch.int32, device=device
         )
@@ -136,8 +189,15 @@ def _get_fi_wrapper(
             )
         except TypeError:
             wrapper.plan(qo_indptr_gpu, kv_indptr_gpu, **plan_kwargs)
-        _FI_CACHE[key] = (wrapper, qo_indptr_gpu, kv_indptr_gpu, qo_indptr_cpu, kv_indptr_cpu)
-        return wrapper, qo_indptr_gpu, kv_indptr_gpu
+        if target is not None:
+            target.cache[key] = (
+                wrapper,
+                qo_indptr_gpu,
+                kv_indptr_gpu,
+                qo_indptr_cpu,
+                kv_indptr_cpu,
+            )
+        return wrapper, qo_indptr_gpu, kv_indptr_gpu, transient_ws
 
 
 def _get_fi_ragged_wrapper(
@@ -152,10 +212,12 @@ def _get_fi_ragged_wrapper(
     head_dim: int,
     dtype: torch.dtype,
     scale: float,
-) -> Any:
+    state: FlashInferCuteState | None = None,
+) -> tuple[Any, torch.Tensor | None]:
     import flashinfer
 
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    target = state if state is not None else _ACTIVE_FI_STATE.get()
     qo_tuple = tuple(int(x) for x in qo_indptr_cpu.tolist())
     kv_tuple = tuple(int(x) for x in kv_indptr_cpu.tolist())
     key = (
@@ -169,12 +231,18 @@ def _get_fi_ragged_wrapper(
         dtype,
         round(float(scale), 10),
     )
-    entry = _FI_RAGGED_CACHE.get(key)
-    if entry is not None:
-        return entry[0]
+    if target is not None:
+        entry = target.ragged_cache.get(key)
+        if entry is not None:
+            return entry[0], None
 
     with torch.cuda.device(device), torch.inference_mode(False):
-        _, ws = _get_or_alloc_workspace(device)
+        if target is not None:
+            _, ws = target.get_or_alloc_workspace(device)
+            transient_ws = None
+        else:
+            ws = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+            transient_ws = ws
         qo_gpu_owned = qo_indptr_gpu.to(device=device, dtype=torch.int32).contiguous().clone()
         kv_gpu_owned = kv_indptr_gpu.to(device=device, dtype=torch.int32).contiguous().clone()
         qo_cpu_owned = qo_indptr_cpu.to(device="cpu", dtype=torch.int32).contiguous().clone()
@@ -207,8 +275,15 @@ def _get_fi_ragged_wrapper(
         except TypeError:
             wrapper.plan(qo_gpu_owned, kv_gpu_owned, **plan_kwargs)
 
-        _FI_RAGGED_CACHE[key] = (wrapper, qo_gpu_owned, kv_gpu_owned, qo_cpu_owned, kv_cpu_owned)
-        return wrapper
+        if target is not None:
+            target.ragged_cache[key] = (
+                wrapper,
+                qo_gpu_owned,
+                kv_gpu_owned,
+                qo_cpu_owned,
+                kv_cpu_owned,
+            )
+        return wrapper, transient_ws
 
 
 def _fallback_sdpa_ragged(
@@ -258,15 +333,15 @@ def run_flashinfer_cute_dsl_sdpa_ragged(
     if (
         IS_FLASHINFER_AVAILABLE
         and q_rag.is_cuda
+        and _is_sm100_plus()
+        and head_dim == FLASHINFER_CUTE_HEAD_DIM
         and q_rag.dtype in (torch.bfloat16, torch.float16)
         and k_rag.dtype == q_rag.dtype
         and v_rag.dtype == q_rag.dtype
-        and head_dim == FLASHINFER_CUTE_HEAD_DIM
         and max_q >= FLASHINFER_CUTE_MIN_SEQ_LEN
         and max_kv >= FLASHINFER_CUTE_MIN_SEQ_LEN
-        and _is_sm100_plus()
     ):
-        wrapper = _get_fi_ragged_wrapper(
+        wrapper, _transient_ws = _get_fi_ragged_wrapper(
             q_rag.device,
             qo_indptr_gpu,
             kv_indptr_gpu,
@@ -279,10 +354,13 @@ def run_flashinfer_cute_dsl_sdpa_ragged(
             q_rag.dtype,
             scale,
         )
-        q_c = q_rag if q_rag.is_contiguous() else q_rag.contiguous()
-        k_c = k_rag if k_rag.is_contiguous() else k_rag.contiguous()
-        v_c = v_rag if v_rag.is_contiguous() else v_rag.contiguous()
-        return wrapper.run(q_c, k_c, v_c)
+        qc = q_rag if q_rag.is_contiguous() else q_rag.contiguous()
+        kc = k_rag if k_rag.is_contiguous() else k_rag.contiguous()
+        vc = v_rag if v_rag.is_contiguous() else v_rag.contiguous()
+        out = wrapper.run(qc, kc, vc)
+        if _transient_ws is not None:
+            torch.cuda.current_stream(q_rag.device).synchronize()
+        return out
 
     return _fallback_sdpa_ragged(q_rag, k_rag, v_rag, qo_indptr_cpu, kv_indptr_cpu, scale)
 
@@ -293,61 +371,23 @@ def run_flashinfer_cute_dsl_sdpa_asym(
     v: torch.Tensor,
     scale: float,
 ) -> torch.Tensor:
-    """Execute unequal-length ``q: [B, S_q, H, D]``, ``k, v: [B, S_kv, H, D]`` FMHA."""
-    batch, s_q, num_heads, head_dim = q.shape
-    s_kv = k.shape[1]
-    if batch == 0 or s_q == 0:
-        return q.new_empty(q.shape)
-
-    qo_cpu = torch.arange(0, (batch + 1) * s_q, s_q, dtype=torch.int32, device="cpu")
-    kv_cpu = torch.arange(0, (batch + 1) * s_kv, s_kv, dtype=torch.int32, device="cpu")
-    qo_gpu = qo_cpu.to(device=q.device)
-    kv_gpu = kv_cpu.to(device=q.device)
-    q_rag = (
-        q.view(batch * s_q, num_heads, head_dim)
-        if q.is_contiguous()
-        else q.contiguous().view(batch * s_q, num_heads, head_dim)
-    )
-    k_rag = (
-        k.view(batch * s_kv, num_heads, head_dim)
-        if k.is_contiguous()
-        else k.contiguous().view(batch * s_kv, num_heads, head_dim)
-    )
-    v_rag = (
-        v.view(batch * s_kv, num_heads, head_dim)
-        if v.is_contiguous()
-        else v.contiguous().view(batch * s_kv, num_heads, head_dim)
-    )
-    out_rag = run_flashinfer_cute_dsl_sdpa_ragged(
-        q_rag, k_rag, v_rag, qo_gpu, kv_gpu, qo_cpu, kv_cpu, s_q, s_kv, scale
-    )
-    return out_rag.view(batch, s_q, num_heads, head_dim)
-
-
-def run_flashinfer_cute_dsl_sdpa_qkv(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    scale: float,
-) -> torch.Tensor:
-    """Run FlashInfer SM100 CuTe-DSL NHD FMHA supporting equal and unequal ``(S_q, S_kv)``."""
+    """Execute unequal-length ``[B, S_q, H, D] x [B, S_k, H, D]`` FlashInfer SM100 CuTe-DSL FMHA."""
     batch, seq_len_q, num_heads, head_dim = q.shape
     seq_len_kv = k.shape[1]
-    if seq_len_q == 0 or seq_len_kv == 0 or num_heads == 0:
-        return q.new_empty(q.shape)
-
+    if seq_len_q == seq_len_kv:
+        return run_flashinfer_cute_dsl_sdpa_qkv(q, k, v, scale)
     if (
         IS_FLASHINFER_AVAILABLE
         and q.is_cuda
+        and _is_sm100_plus()
+        and head_dim == FLASHINFER_CUTE_HEAD_DIM
         and q.dtype in (torch.bfloat16, torch.float16)
         and k.dtype == q.dtype
         and v.dtype == q.dtype
-        and head_dim == FLASHINFER_CUTE_HEAD_DIM
         and seq_len_q >= FLASHINFER_CUTE_MIN_SEQ_LEN
         and seq_len_kv >= FLASHINFER_CUTE_MIN_SEQ_LEN
-        and _is_sm100_plus()
     ):
-        wrapper, _, _ = _get_fi_wrapper(
+        wrapper, _, _, _transient_ws = _get_fi_wrapper(
             q.device,
             batch,
             seq_len_q,
@@ -373,6 +413,70 @@ def run_flashinfer_cute_dsl_sdpa_qkv(
             else v.contiguous().view(batch * seq_len_kv, num_heads, head_dim)
         )
         out = wrapper.run(q_rag, k_rag, v_rag)
+        if _transient_ws is not None:
+            torch.cuda.current_stream(q.device).synchronize()
+        return out.view(batch, seq_len_q, num_heads, head_dim)
+
+    out_bhsd = F.scaled_dot_product_attention(
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        attn_mask=None,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=scale,
+    )
+    return out_bhsd.transpose(1, 2).contiguous()
+
+
+def run_flashinfer_cute_dsl_sdpa_qkv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Execute zero-copy NHD FlashInfer SM100 CuTe-DSL FMHA (falls back to SDPA)."""
+    batch, seq_len_q, num_heads, head_dim = q.shape
+    seq_len_kv = k.shape[1]
+    if (
+        IS_FLASHINFER_AVAILABLE
+        and q.is_cuda
+        and _is_sm100_plus()
+        and head_dim == FLASHINFER_CUTE_HEAD_DIM
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and k.dtype == q.dtype
+        and v.dtype == q.dtype
+        and seq_len_q >= FLASHINFER_CUTE_MIN_SEQ_LEN
+        and seq_len_kv >= FLASHINFER_CUTE_MIN_SEQ_LEN
+    ):
+        wrapper, _, _, _transient_ws = _get_fi_wrapper(
+            q.device,
+            batch,
+            seq_len_q,
+            num_heads,
+            head_dim,
+            q.dtype,
+            scale,
+            seq_len_kv=seq_len_kv,
+        )
+        q_rag = (
+            q.view(batch * seq_len_q, num_heads, head_dim)
+            if q.is_contiguous()
+            else q.contiguous().view(batch * seq_len_q, num_heads, head_dim)
+        )
+        k_rag = (
+            k.view(batch * seq_len_kv, num_heads, head_dim)
+            if k.is_contiguous()
+            else k.contiguous().view(batch * seq_len_kv, num_heads, head_dim)
+        )
+        v_rag = (
+            v.view(batch * seq_len_kv, num_heads, head_dim)
+            if v.is_contiguous()
+            else v.contiguous().view(batch * seq_len_kv, num_heads, head_dim)
+        )
+        out = wrapper.run(q_rag, k_rag, v_rag)
+        if _transient_ws is not None:
+            torch.cuda.current_stream(q.device).synchronize()
         return out.view(batch, seq_len_q, num_heads, head_dim)
 
     out_bhsd = F.scaled_dot_product_attention(

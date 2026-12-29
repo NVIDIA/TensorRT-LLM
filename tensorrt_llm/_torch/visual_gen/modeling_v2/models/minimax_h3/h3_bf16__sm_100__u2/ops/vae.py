@@ -13,21 +13,13 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, t
 from tensorrt_llm._utils import get_sm_version
 
 from ..kernels.fused_vae import (
-    apply_vae_attn_cute,
-    apply_vae_attn_cute_2cta,
     apply_vae_cudnn_sdpa,
-    apply_vae_flashinfer,
     apply_vae_qk_norm_rope,
     apply_vae_qk_norm_rope_fp16,
-    apply_vae_rmsnorm_bf16,
     apply_vae_rmsnorm_fp16,
     apply_vae_scale_resid_add,
-    apply_vae_scale_resid_rmsnorm_bf16,
     apply_vae_scale_resid_rmsnorm_fp16,
     apply_vae_swiglu_fp16,
-    vae_attn_cute_2cta_available,
-    vae_attn_cute_available,
-    vae_flashinfer_available,
 )
 from ..kernels.vae_attn_persistent_cute import (
     apply_vae_attn_persistent_cute,
@@ -282,10 +274,8 @@ class H3VaeScaleResRmsNorm(OpWrapper):
         out_dtype: torch.dtype = torch.float16,
         use_cute_norm: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if out_dtype == torch.bfloat16:
-            return apply_vae_scale_resid_rmsnorm_bf16(
-                x, a, scale, weight, eps, use_cute_norm=use_cute_norm
-            )
+        if out_dtype != torch.float16:
+            raise ValueError(f"u2 Video VAE scale_resid_rmsnorm expects FP16, got {out_dtype}")
         return apply_vae_scale_resid_rmsnorm_fp16(
             x, a, scale, weight, eps, use_cute_norm=use_cute_norm
         )
@@ -365,8 +355,8 @@ class H3VaeRmsNorm(OpWrapper):
         *,
         out_dtype: torch.dtype = torch.float16,
     ) -> torch.Tensor:
-        if out_dtype == torch.bfloat16:
-            return apply_vae_rmsnorm_bf16(x, weight, eps)
+        if out_dtype != torch.float16:
+            raise ValueError(f"u2 Video VAE rmsnorm expects FP16, got {out_dtype}")
         return apply_vae_rmsnorm_fp16(x, weight, eps)
 
     def reference(
@@ -550,84 +540,6 @@ class H3VaeCudnnSdpa(OpWrapper):
         assert q.shape[3] == k.shape[3] == v.shape[3] and q.shape[3] in (64, 128)
 
 
-class H3VaeFlashInfer(OpWrapper):
-    """FlashInfer dense BSHD attention wrapper (FP16 & BF16)."""
-
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
-    CELLS = ()
-
-    def available(self) -> bool:
-        return vae_flashinfer_available()
-
-    def can_use(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        *,
-        enabled: bool | None = None,
-        attn_mask: torch.Tensor | None = None,
-        backend: object = None,
-        parallel_config: object = None,
-        causal: bool = False,
-    ) -> bool:
-        if enabled is None:
-            if not self.available():
-                return False
-        elif not enabled:
-            return False
-        if attn_mask is not None or backend is not None or parallel_config is not None or causal:
-            return False
-        return (
-            q.is_cuda
-            and k.is_cuda
-            and v.is_cuda
-            and q.device == k.device == v.device
-            and q.dtype in (torch.float16, torch.bfloat16)
-            and q.dtype == k.dtype == v.dtype
-            and q.ndim == 4
-            and k.ndim == 4
-            and v.ndim == 4
-            and q.shape[0] == k.shape[0] == v.shape[0]
-            and k.shape[1] == v.shape[1]
-            and q.shape[3] == k.shape[3] == v.shape[3]
-            and q.shape[3] in (64, 128)
-            and q.shape[0] > 0
-            and q.shape[1] > 0
-            and k.shape[1] > 0
-        )
-
-    def __call__(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        *,
-        softmax_scale: float | None = None,
-        backend: str | None = None,
-    ) -> torch.Tensor:
-        return apply_vae_flashinfer(q, k, v, softmax_scale=softmax_scale, backend=backend)
-
-    def reference(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        *,
-        softmax_scale: float | None = None,
-        backend: str | None = None,
-    ) -> torch.Tensor:
-        del backend
-        scale = (1.0 / math.sqrt(q.shape[-1])) if softmax_scale is None else float(softmax_scale)
-        qh = q.transpose(1, 2).float()
-        kh = k.transpose(1, 2).float()
-        vh = v.transpose(1, 2).float()
-        out = F.scaled_dot_product_attention(
-            qh, kh, vh, attn_mask=None, dropout_p=0.0, is_causal=False, scale=scale
-        )
-        return out.transpose(1, 2).contiguous().to(q.dtype)
-
-
 class H3VaeFlashAttention4(OpWrapper):
     """SM100 FlashAttention-4 (1CTA) dense BSHD attention for MiniMax-H3 Video VAE blocks."""
 
@@ -760,11 +672,7 @@ class H3VaeAttnCute(OpWrapper):
     )
 
     def available(self) -> bool:
-        return (
-            vae_attn_persistent_cute_available()
-            or vae_attn_cute_available()
-            or vae_attn_cute_2cta_available()
-        )
+        return vae_attn_persistent_cute_available()
 
     def persistent_available(self) -> bool:
         return vae_attn_persistent_cute_available()
@@ -821,29 +729,17 @@ class H3VaeAttnCute(OpWrapper):
         poly_mode: str = "v2_deg3",
         prescaled_q: bool = False,
     ) -> torch.Tensor:
-        if persistent and not two_cta and not legacy_2cta and vae_attn_persistent_cute_available():
-            return apply_vae_attn_persistent_cute(
-                q,
-                k,
-                v,
-                softmax_scale=softmax_scale,
-                persistent=True,
-                poly_mode=poly_mode,
-                fma_pairs=fma_pairs,
-                prescaled_q=prescaled_q,
-                skip_oob_warps=True,
-            )
-        eff_scale = math.log(2.0) if prescaled_q else softmax_scale
-        if legacy_2cta:
-            return apply_vae_attn_cute_2cta(q, k, v, softmax_scale=eff_scale)
-        return apply_vae_attn_cute(
+        del two_cta, bounded_qk, legacy_2cta, persistent
+        return apply_vae_attn_persistent_cute(
             q,
             k,
             v,
-            softmax_scale=eff_scale,
-            two_cta=two_cta,
-            bounded_qk=bounded_qk,
+            softmax_scale=softmax_scale,
+            persistent=True,
+            poly_mode=poly_mode,
             fma_pairs=fma_pairs,
+            prescaled_q=prescaled_q,
+            skip_oob_warps=True,
         )
 
     def reference(
@@ -907,7 +803,6 @@ class H3VaeAttnCute(OpWrapper):
 
 h3_vae_attn_cute = H3VaeAttnCute()
 h3_vae_cudnn_sdpa = H3VaeCudnnSdpa()
-h3_vae_flashinfer = H3VaeFlashInfer()
 h3_vae_fa4 = H3VaeFlashAttention4()
 h3_vae_qkv_qk_rope = H3VaeQkvQkRope()
 h3_vae_qk_norm_rope = H3VaeQkNormRope()
@@ -920,7 +815,6 @@ __all__ = [
     "H3VaeAttnCute",
     "H3VaeCudnnSdpa",
     "H3VaeFlashAttention4",
-    "H3VaeFlashInfer",
     "H3VaeQkNormRope",
     "H3VaeQkvQkRope",
     "H3VaeRmsNorm",
@@ -930,7 +824,6 @@ __all__ = [
     "h3_vae_attn_cute",
     "h3_vae_cudnn_sdpa",
     "h3_vae_fa4",
-    "h3_vae_flashinfer",
     "h3_vae_qk_norm_rope",
     "h3_vae_qkv_qk_rope",
     "h3_vae_rmsnorm",

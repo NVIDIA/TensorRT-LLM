@@ -9,9 +9,6 @@ import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention.flash_attention_4 import (
-    flash_attention_4,
-)
 
 from ..kernels.dit_attn_cute import (
     DEFAULT_ONLINE_RESCALE_THRESHOLD,
@@ -25,7 +22,6 @@ from ..kernels.dit_attn_cute import run as run_dit_attn_cute
 
 _MASK64 = (1 << 64) - 1
 _SIGN64 = 1 << 63
-_DIT_ATTN_CACHES: dict[tuple[int, int], H3DitAttnCuteCache] = {}
 
 
 def _pack_mask_i64(mask: int) -> int:
@@ -37,14 +33,19 @@ def _unpack_mask_u64(mask: int) -> int:
     return int(mask) & _MASK64
 
 
-def _get_cache(device: torch.device) -> H3DitAttnCuteCache:
+def _get_cache(device: torch.device) -> H3DitAttnCuteCache | None:
+    from ..runtime_state import get_u1_runtime_state
+
+    state = get_u1_runtime_state()
+    if state is None:
+        return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
     key = (dev_idx, stream_ptr)
-    cache = _DIT_ATTN_CACHES.get(key)
+    cache = state.dit_attn_caches.get(key)
     if cache is None:
         cache = H3DitAttnCuteCache()
-        _DIT_ATTN_CACHES[key] = cache
+        state.dit_attn_caches[key] = cache
     return cache
 
 
@@ -115,50 +116,19 @@ def _fallback_dit_attn(
     v: torch.Tensor,
     sm_scale: float,
 ) -> torch.Tensor:
-    scale = float(sm_scale)
-    if (
-        q.is_cuda
-        and k.is_cuda
-        and v.is_cuda
-        and k.device == q.device
-        and v.device == q.device
-        and q.ndim == 4
-        and k.ndim == 4
-        and v.ndim == 4
-        and q.dtype in (torch.float16, torch.bfloat16)
-        and k.dtype == q.dtype
-        and v.dtype == q.dtype
-        and q.shape[0] == k.shape[0] == v.shape[0]
-        and q.shape[2] == k.shape[2] == v.shape[2]
-        and q.shape[3] == k.shape[3] == v.shape[3]
-        and k.shape[1] == v.shape[1]
-    ):
-        try:
-            out, _ = flash_attention_4(
-                q.contiguous(),
-                k.contiguous(),
-                v.contiguous(),
-                softmax_scale=scale,
-            )
-            return out.contiguous()
-        except Exception:
-            pass
     out = F.scaled_dot_product_attention(
         q.transpose(1, 2),
         k.transpose(1, 2),
         v.transpose(1, 2),
         attn_mask=None,
         is_causal=False,
-        scale=scale,
+        scale=float(sm_scale),
     )
     return out.transpose(1, 2).contiguous()
 
 
 def h3_dit_attn_cute_cleanup() -> None:
-    """Release all cached CuTe-DSL DiT attention workspaces across devices."""
-    for cache in list(_DIT_ATTN_CACHES.values()):
-        cache.cleanup()
-    _DIT_ATTN_CACHES.clear()
+    """Release cached CuTe-DSL DiT attention workspaces for the active ``U1RuntimeState``."""
     _kernel_dit_attn_cute_cleanup()
 
 

@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import math
-import os
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +33,7 @@ _VALID_TEXT_ENC_MODES = ("baseline", "eager_opt")
 
 def resolve_text_encoder_mode(mode: str | None = None) -> str:
     """Resolve active text-encoder mode from argument or ``TRTLLM_H3_TEXT_ENC_MODE``."""
-    raw = mode if mode is not None else os.environ.get("TRTLLM_H3_TEXT_ENC_MODE", "eager_opt")
+    raw = mode if mode is not None else "eager_opt"
     norm = str(raw).strip().lower()
     if not norm:
         return "eager_opt"
@@ -409,17 +408,6 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
 
         torch.cuda.set_device(device)
         _ = self._get_positions(512, device)
-        if os.environ.get("TRTLLM_H3_TEXT_ENC_PREWARM_CUBLAS", "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        ):
-            dummy = torch.zeros(200, device=device, dtype=torch.long)
-            x, reduce = self._embed_input_ids(dummy)
-            pos = self._get_positions(200, device)
-            off = self._get_offsets(200, device)
-            _ = self.layers[0].forward_fast(x, None, pos, off, reduce)
-            info["warmed_lengths"].append(200)
 
         self._prewarmed_modes.add(resolved_mode)
         return info

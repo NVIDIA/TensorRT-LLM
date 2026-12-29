@@ -13,46 +13,36 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-_FLASH_ATTN_VARLEN_FN: Any = None
-_VARLEN_FWD: Any = None
-_FLASH_ATTN_RESOLVED = False
+
+@lru_cache(maxsize=1)
+def _resolve_flash_attn() -> tuple[Any, Any]:
+    """Lazily resolve ``(varlen_fwd, flash_attn_varlen_func)`` once per process."""
+    try:
+        fa2_cuda = importlib.import_module("flash_attn_2_cuda")
+        varlen_fwd = getattr(fa2_cuda, "varlen_fwd", None)
+    except (ImportError, OSError, AttributeError):
+        varlen_fwd = None
+    try:
+        from flash_attn.flash_attn_interface import flash_attn_varlen_func
+    except (ImportError, OSError, AttributeError):
+        flash_attn_varlen_func = None
+    return varlen_fwd, flash_attn_varlen_func
 
 
 @lru_cache(maxsize=1)
 def text_causal_attention_available() -> bool:
     """Return True when the FA2 ``flash_attn_varlen_func`` required by the native text encoder is importable."""
-    try:
-        from flash_attn.flash_attn_interface import flash_attn_varlen_func
-    except (ImportError, OSError):
-        return False
-    return callable(flash_attn_varlen_func)
+    _, fn = _resolve_flash_attn()
+    return callable(fn)
 
 
 def _get_flash_attn_varlen_fn():
-    global _FLASH_ATTN_VARLEN_FN
-    if _FLASH_ATTN_VARLEN_FN is None:
+    _, fn = _resolve_flash_attn()
+    if fn is None:
         from flash_attn.flash_attn_interface import flash_attn_varlen_func
 
-        _FLASH_ATTN_VARLEN_FN = flash_attn_varlen_func
-    return _FLASH_ATTN_VARLEN_FN
-
-
-def _resolve_flash_attn() -> None:
-    global _VARLEN_FWD, _FLASH_ATTN_VARLEN_FN, _FLASH_ATTN_RESOLVED
-    if _FLASH_ATTN_RESOLVED:
-        return
-    try:
-        fa2_cuda = importlib.import_module("flash_attn_2_cuda")
-        _VARLEN_FWD = getattr(fa2_cuda, "varlen_fwd", None)
-    except (ImportError, OSError, AttributeError):
-        _VARLEN_FWD = None
-    try:
-        from flash_attn.flash_attn_interface import flash_attn_varlen_func
-
-        _FLASH_ATTN_VARLEN_FN = flash_attn_varlen_func
-    except (ImportError, OSError, AttributeError):
-        _FLASH_ATTN_VARLEN_FN = None
-    _FLASH_ATTN_RESOLVED = True
+        return flash_attn_varlen_func
+    return fn
 
 
 def _call_flash_attn_varlen(
@@ -134,8 +124,7 @@ def text_causal_attention_into(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Causal GQA into an optional pre-allocated contiguous output buffer."""
-    if not _FLASH_ATTN_RESOLVED:
-        _resolve_flash_attn()
+    varlen_fwd, varlen_fn = _resolve_flash_attn()
     if query.stride(-1) != 1:
         query = query.contiguous()
     if key.stride(-1) != 1:
@@ -144,14 +133,14 @@ def text_causal_attention_into(
         value = value.contiguous()
     seq_len = query.shape[0]
     softmax_scale = 1.0 / math.sqrt(query.shape[-1])
-    if _VARLEN_FWD is not None:
+    if varlen_fwd is not None:
         if out is None:
             out = torch.empty(
                 (seq_len, query.shape[1], query.shape[2]),
                 dtype=query.dtype,
                 device=query.device,
             )
-        result = _VARLEN_FWD(
+        result = varlen_fwd(
             query,
             key,
             value,
@@ -175,11 +164,11 @@ def text_causal_attention_into(
             None,
         )
         return result[0]
-    if _FLASH_ATTN_VARLEN_FN is None:
+    if varlen_fn is None:
         raise RuntimeError(
             "Neither flash_attn_2_cuda.varlen_fwd nor flash_attn_varlen_func is available."
         )
-    res = _FLASH_ATTN_VARLEN_FN(
+    res = varlen_fn(
         query,
         key,
         value,

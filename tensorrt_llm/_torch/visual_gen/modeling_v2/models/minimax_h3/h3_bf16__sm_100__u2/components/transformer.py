@@ -18,7 +18,6 @@
 """MiniMax-H3 packed audio-video diffusion transformer."""
 
 import contextlib
-import os
 import weakref
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -572,16 +571,9 @@ class MiniMaxH3TokenRefiner(nn.Module):
     ) -> None:
         super().__init__()
         refiner_config = model_config
-        local_refiner_raw = os.environ.get("TRTLLM_H3_LOCAL_TOKEN_REFINER", "1").strip().lower()
         vgm = model_config.visual_gen_mapping
         tp_size = model_config.mapping.tp_size if model_config.mapping is not None else 1
-        if (
-            replicate_refiner
-            and local_refiner_raw not in ("0", "false", "off", "no")
-            and vgm is not None
-            and vgm.ulysses_size > 1
-            and tp_size == 1
-        ):
+        if replicate_refiner and vgm is not None and vgm.ulysses_size > 1 and tp_size == 1:
             refiner_config = model_config.model_copy(deep=False)
             refiner_config.visual_gen_mapping = None
         self._local_replicated = refiner_config is not model_config
@@ -1237,7 +1229,7 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
 
     @staticmethod
     def _resolve_adaln_plan_mode(mode: Optional[str] = None, *, default: str = "stock") -> str:
-        raw = mode if mode is not None else os.environ.get("TRTLLM_H3_ADALN_PLAN_MODE", default)
+        raw = mode if mode is not None else default
         norm = str(raw).strip().lower()
         if not norm:
             return default

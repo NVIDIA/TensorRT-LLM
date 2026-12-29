@@ -27,22 +27,19 @@ zero extra specialization keys for lengths, heads, or strides):
 
 from __future__ import annotations
 
-import json
 import math
 import operator
-import os
-import tempfile
-import time
+from functools import lru_cache
 from typing import Any, Protocol, Sequence
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
+
+from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
 
 
 def cute_dsl_target_matches(capability: tuple[int, int]) -> bool:
@@ -56,7 +53,7 @@ def cute_dsl_target_matches(capability: tuple[int, int]) -> bool:
 
         arch_name = str(BaseDSL._get_dsl().get_arch_enum().name).lower()
         return arch_name.startswith(prefix)
-    except Exception:  # noqa: BLE001
+    except (ImportError, AttributeError, RuntimeError):
         return capability in ((10, 0), (10, 3)) or get_sm_version() in (100, 103)
 
 
@@ -3429,9 +3426,7 @@ def _use_polynomial_for_capability(capability: tuple[int, int]) -> bool:
     FMHA clock (1450 MHz), so cycle count directly determines E2E attention latency.
     Set ``TRTLLM_H3_DIT_ATTN_USE_POLY=0`` to opt into pure ``MUFU.EX2`` (8/8 chunks).
     """
-    if capability not in _SUPPORTED_CAPABILITIES:
-        return False
-    return _env_flag("TRTLLM_H3_DIT_ATTN_USE_POLY", "1")
+    return capability in _SUPPORTED_CAPABILITIES
 
 
 def _normalize_shd_view(t: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -3457,34 +3452,6 @@ def _normalize_shd_view(t: torch.Tensor) -> tuple[torch.Tensor, int]:
         tc = tc.clone()
     row_stride = h * D
     return tc.squeeze(0), row_stride
-
-
-_COMPILE_EVENTS: list[dict[str, Any]] = []
-_RUNTIME_STATS: dict[str, int] = {}
-
-
-def get_compile_events() -> list[dict[str, Any]]:
-    """Return recorded CuTe-DSL compile events for compile-once telemetry audits."""
-    return list(_COMPILE_EVENTS)
-
-
-def reset_compile_events() -> None:
-    """Clear recorded CuTe-DSL compile telemetry events (does not evict compiled binaries)."""
-    _COMPILE_EVENTS.clear()
-
-
-def _bump_stat(name: str, delta: int = 1) -> None:
-    _RUNTIME_STATS[name] = _RUNTIME_STATS.get(name, 0) + int(delta)
-
-
-def get_runtime_stats() -> dict[str, int]:
-    """Return recorded runtime dispatch/certification counters for audit scripts."""
-    return dict(_RUNTIME_STATS)
-
-
-def reset_runtime_stats() -> None:
-    """Clear recorded runtime dispatch/certification counters."""
-    _RUNTIME_STATS.clear()
 
 
 def _get_compiled(
@@ -3526,7 +3493,6 @@ def _get_compiled(
     )
     code = _compiled.get(key)
     if code is None:
-        t0 = time.perf_counter()
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
             assert cute is not None
             s_q = cute.sym_int()
@@ -3549,7 +3515,6 @@ def _get_compiled(
                 BFloat16, (s_q, heads_sym, D), stride=(o_rs_sym, D, 1), assumed_align=32
             )
             if online:
-                variant = "native_online_1pass"
                 code = cute.compile(
                     _launch_dit_attn_online_1pass,
                     q_f,
@@ -3561,7 +3526,6 @@ def _get_compiled(
                     options="--enable-tvm-ffi",
                 )
             elif skip_p2:
-                variant = "poly_zero_launch" if use_poly else "native_zero_launch"
                 code = cute.compile(
                     _launch_dit_attn_static_zero_launch,
                     q_f,
@@ -3575,7 +3539,6 @@ def _get_compiled(
                     options="--enable-tvm-ffi",
                 )
             elif precert:
-                variant = "poly_precertified" if use_poly else "native_precertified"
                 flags_len = cute.sym_int()
                 flags_f = make_fake_tensor(Int32, (flags_len,), stride=(1,), assumed_align=32)
                 certified_f = make_fake_tensor(Int32, (heads_sym,), stride=(1,), assumed_align=32)
@@ -3594,7 +3557,6 @@ def _get_compiled(
                     options="--enable-tvm-ffi",
                 )
             elif skip_norm:
-                variant = "skip_norm_guarded" if use_poly else "native_guarded"
                 flags_len = cute.sym_int()
                 flags_f = make_fake_tensor(Int32, (flags_len,), stride=(1,), assumed_align=32)
                 certified_f = make_fake_tensor(Int32, (heads_sym,), stride=(1,), assumed_align=32)
@@ -3613,7 +3575,6 @@ def _get_compiled(
                     options="--enable-tvm-ffi",
                 )
             else:
-                variant = "poly_guarded" if use_poly else "norm_native_guarded"
                 flags_len = cute.sym_int()
                 norm_tiles = cute.sym_int()
                 flags_f = make_fake_tensor(Int32, (flags_len,), stride=(1,), assumed_align=32)
@@ -3640,19 +3601,6 @@ def _get_compiled(
                     options="--enable-tvm-ffi",
                 )
             _compiled[key] = code
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        _COMPILE_EVENTS.append(
-            {
-                "variant": variant,
-                "key": tuple(str(x) for x in key),
-                "use_polynomial": use_poly,
-                "skip_norm_check": skip_norm,
-                "skip_pass2": skip_p2,
-                "online_softmax": online,
-                "precertified": precert,
-                "elapsed_ms": round(elapsed_ms, 3),
-            }
-        )
     return code
 
 
@@ -3663,7 +3611,6 @@ def _get_compiled_split_cert(device: torch.device):
     key = ("split_cert", device_idx, capability)
     code = _compiled.get(key)
     if code is None:
-        t0 = time.perf_counter()
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
             assert cute is not None
             s_q0 = cute.sym_int()
@@ -3719,19 +3666,6 @@ def _get_compiled_split_cert(device: torch.device):
                 options="--enable-tvm-ffi",
             )
             _compiled[key] = code
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        _COMPILE_EVENTS.append(
-            {
-                "variant": "split_cert",
-                "key": tuple(str(x) for x in key),
-                "use_polynomial": True,
-                "skip_norm_check": False,
-                "skip_pass2": False,
-                "online_softmax": False,
-                "precertified": False,
-                "elapsed_ms": round(elapsed_ms, 3),
-            }
-        )
     return code
 
 
@@ -3747,7 +3681,6 @@ def _get_compiled_producer_split_cert(device: torch.device):
     key = ("producer_split_cert", device_idx, capability)
     code = _compiled.get(key)
     if code is None:
-        t0 = time.perf_counter()
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
             assert cute is not None
             h_tot_sym = cute.sym_int()
@@ -3782,20 +3715,6 @@ def _get_compiled_producer_split_cert(device: torch.device):
                 options="--enable-tvm-ffi",
             )
             _compiled[key] = code
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        _COMPILE_EVENTS.append(
-            {
-                "variant": "producer_split_cert",
-                "key": tuple(str(x) for x in key),
-                "use_polynomial": True,
-                "skip_norm_check": False,
-                "skip_pass2": False,
-                "online_softmax": False,
-                "precertified": False,
-                "producer_norm_cert": True,
-                "elapsed_ms": round(elapsed_ms, 3),
-            }
-        )
     return code
 
 
@@ -3816,7 +3735,6 @@ def _get_compiled_static_p2p_scatter(
     key = ("static_p2p_scatter", device_idx, capability, pass2_budget, use_poly)
     code = _compiled.get(key)
     if code is None:
-        t0 = time.perf_counter()
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
             assert cute is not None
             s_q = cute.sym_int()
@@ -3835,7 +3753,6 @@ def _get_compiled_static_p2p_scatter(
                 BFloat16, (s_k, heads_sym, D), stride=(v_rs_sym, D, 1), assumed_align=32
             )
             peer_ptrs_f = make_fake_tensor(Int64, (4,), stride=(1,), assumed_align=8)
-            variant = "poly_static_p2p_scatter" if use_poly else "native_static_p2p_scatter"
             code = cute.compile(
                 _launch_dit_attn_static_p2p_scatter,
                 q_f,
@@ -3856,19 +3773,6 @@ def _get_compiled_static_p2p_scatter(
                 options="--enable-tvm-ffi",
             )
             _compiled[key] = code
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        _COMPILE_EVENTS.append(
-            {
-                "variant": variant,
-                "key": tuple(str(x) for x in key),
-                "use_polynomial": use_poly,
-                "skip_norm_check": True,
-                "skip_pass2": True,
-                "online_softmax": False,
-                "direct_p2p_scatter": True,
-                "elapsed_ms": round(elapsed_ms, 3),
-            }
-        )
     return code
 
 
@@ -3889,7 +3793,6 @@ def _get_compiled_runtime_p2p_scatter(
     key = ("runtime_p2p_scatter", device_idx, capability, pass2_budget, use_poly)
     code = _compiled.get(key)
     if code is None:
-        t0 = time.perf_counter()
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
             assert cute is not None
             s_q = cute.sym_int()
@@ -3911,7 +3814,6 @@ def _get_compiled_runtime_p2p_scatter(
             peer_ptrs_f = make_fake_tensor(Int64, (4,), stride=(1,), assumed_align=8)
             flags_f = make_fake_tensor(Int32, (flags_len,), stride=(1,), assumed_align=32)
             certified_f = make_fake_tensor(Int32, (heads_sym,), stride=(1,), assumed_align=32)
-            variant = "poly_runtime_p2p_scatter" if use_poly else "native_runtime_p2p_scatter"
             code = cute.compile(
                 _launch_dit_attn_runtime_p2p_scatter,
                 q_f,
@@ -3934,20 +3836,6 @@ def _get_compiled_runtime_p2p_scatter(
                 options="--enable-tvm-ffi",
             )
             _compiled[key] = code
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        _COMPILE_EVENTS.append(
-            {
-                "variant": variant,
-                "key": tuple(str(x) for x in key),
-                "use_polynomial": use_poly,
-                "skip_norm_check": True,
-                "skip_pass2": False,
-                "online_softmax": False,
-                "direct_p2p_scatter": True,
-                "runtime_direct_p2p_scatter": True,
-                "elapsed_ms": round(elapsed_ms, 3),
-            }
-        )
     return code
 
 
@@ -3958,7 +3846,6 @@ def _get_compiled_single_cert(device: torch.device):
     key = ("single_cert", device_idx, capability)
     code = _compiled.get(key)
     if code is None:
-        t0 = time.perf_counter()
         with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
             assert cute is not None
             s_q = cute.sym_int()
@@ -3993,166 +3880,18 @@ def _get_compiled_single_cert(device: torch.device):
                 options="--enable-tvm-ffi",
             )
             _compiled[key] = code
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        _COMPILE_EVENTS.append(
-            {
-                "variant": "single_cert",
-                "key": tuple(str(x) for x in key),
-                "use_polynomial": True,
-                "skip_norm_check": False,
-                "skip_pass2": False,
-                "online_softmax": False,
-                "elapsed_ms": round(elapsed_ms, 3),
-            }
-        )
     return code
 
 
-_CERTIFIED_ONES_CACHE: dict[tuple[int, int], torch.Tensor] = {}
-
-
 def _get_certified_ones(device: torch.device, heads: int) -> torch.Tensor:
+    state = ensure_u4_runtime_state()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (dev_idx, int(heads))
-    t = _CERTIFIED_ONES_CACHE.get(key)
+    t = state.certified_ones_cache.get(key)
     if t is None:
         t = torch.ones((int(heads),), dtype=torch.int32, device=device)
-        _CERTIFIED_ONES_CACHE[key] = t
+        state.certified_ones_cache[key] = t
     return t
-
-
-# ---------------------------------------------------------------------------
-# SwPowerCap-aware tail-row split & FlashInfer NHD auxiliary runner
-# ---------------------------------------------------------------------------
-_TAIL_FI_WS_BYTES = 128 * 1024 * 1024
-_TAIL_FI_WS: dict[int, torch.Tensor] = {}
-_TAIL_FI_WRAPPERS: dict[tuple[int, str, int, int, int, torch.dtype, float], Any] = {}
-_TAIL_FI_PLAN_EVENTS: list[dict[str, Any]] = []
-
-
-def get_tail_plan_events() -> list[dict[str, Any]]:
-    """Return recorded FlashInfer tail-wrapper plan events for compile/plan audits."""
-    return list(_TAIL_FI_PLAN_EVENTS)
-
-
-def reset_tail_plan_events() -> None:
-    """Clear recorded FlashInfer tail-wrapper plan telemetry events."""
-    _TAIL_FI_PLAN_EVENTS.clear()
-
-
-def compute_tail_split_rows(
-    q_len: int,
-    kv_len: int,
-    *,
-    max_tail_rows: int = PAIR_M,
-    min_kv: int = CLUSTER_M,
-) -> tuple[int, int]:
-    """Return ``(s_q_main, tail_rows)`` for SwPowerCap-aware tail splitting.
-
-    When ``0 < q_len % 512 <= max_tail_rows`` (default ``256`` = one 2-CTA half-cluster),
-    the partial final 2-CTA cluster wastes 50% of its Q MMA and TMEM capacity on empty
-    ``q_tile1`` rows while keeping full power draw across ``H`` partial clusters.
-    Splitting out the final ``tail_rows`` into FlashInfer NHD leaves ``s_q_main`` an
-    exact multiple of ``CLUSTER_M = 512`` with 100% full 2-CTA clusters.
-    """
-    if q_len <= CLUSTER_M or kv_len < min_kv or max_tail_rows <= 0:
-        return q_len, 0
-    rem = q_len % CLUSTER_M
-    if 0 < rem <= max_tail_rows:
-        return q_len - rem, rem
-    return q_len, 0
-
-
-def _get_flashinfer_nhd_wrapper(
-    device: torch.device,
-    backend: str,
-    s_q: int,
-    s_kv: int,
-    heads: int,
-    dtype: torch.dtype,
-    scale: float,
-) -> Any | None:
-    if not IS_FLASHINFER_AVAILABLE:
-        return None
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx, backend, int(s_q), int(s_kv), int(heads), dtype, round(float(scale), 8))
-    wrapper = _TAIL_FI_WRAPPERS.get(key)
-    if wrapper is not None:
-        return wrapper
-    try:
-        import flashinfer
-    except Exception:  # noqa: BLE001
-        return None
-    t0 = time.perf_counter()
-    ws = _TAIL_FI_WS.get(dev_idx)
-    if ws is None:
-        ws = torch.empty(_TAIL_FI_WS_BYTES, dtype=torch.uint8, device=device)
-        _TAIL_FI_WS[dev_idx] = ws
-    wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
-        ws,
-        kv_layout="NHD",
-        backend=backend,
-    )
-    qo_indptr = torch.tensor([0, int(s_q)], dtype=torch.int32, device=device)
-    kv_indptr = torch.tensor([0, int(s_kv)], dtype=torch.int32, device=device)
-    wrapper.plan(
-        qo_indptr,
-        kv_indptr,
-        int(heads),
-        int(heads),
-        D,
-        causal=False,
-        sm_scale=float(scale),
-        q_data_type=dtype,
-        kv_data_type=dtype,
-    )
-    if len(_TAIL_FI_WRAPPERS) >= 64:
-        _TAIL_FI_WRAPPERS.clear()
-    _TAIL_FI_WRAPPERS[key] = wrapper
-    _TAIL_FI_PLAN_EVENTS.append(
-        {
-            "backend": backend,
-            "s_q": int(s_q),
-            "s_kv": int(s_kv),
-            "heads": int(heads),
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
-        }
-    )
-    return wrapper
-
-
-@torch.no_grad()
-def _run_flashinfer_or_sdpa_bshd(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    out: torch.Tensor,
-    scale: float = SCALE,
-    *,
-    backend: str = "cute-dsl",
-) -> torch.Tensor:
-    """Compute dense BF16 attention on ``[1, S_q, H, 128]`` directly into ``out``."""
-    s_q, heads = int(q.shape[1]), int(q.shape[2])
-    s_kv = int(k.shape[1])
-    if backend != "sdpa":
-        wrapper = _get_flashinfer_nhd_wrapper(q.device, backend, s_q, s_kv, heads, q.dtype, scale)
-        if wrapper is not None:
-            q_rag = q.squeeze(0).contiguous()
-            k_rag = k.squeeze(0).contiguous()
-            v_rag = v.squeeze(0).contiguous()
-            out_view = out.squeeze(0)
-            if out_view.is_contiguous():
-                wrapper.run(q_rag, k_rag, v_rag, out=out_view)
-                return out
-            res = wrapper.run(q_rag, k_rag, v_rag)
-            out.copy_(res.unsqueeze(0))
-            return out
-    q_t = q.transpose(1, 2)
-    k_t = k.transpose(1, 2)
-    v_t = v.transpose(1, 2)
-    res_t = F.scaled_dot_product_attention(q_t, k_t, v_t, scale=float(scale), is_causal=False)
-    out.copy_(res_t.transpose(1, 2))
-    return out
 
 
 def allocate_workspace(
@@ -4204,10 +3943,9 @@ def _run_core(
         return None
 
     if online_softmax:
-        _bump_stat("native_online_1pass")
-        if workspace_provider is _WORKSPACE_CACHE:
-            _WORKSPACE_CACHE.last_flags = None
-            _WORKSPACE_CACHE.last_certified = _get_certified_ones(q_v.device, heads)
+        if isinstance(workspace_provider, _DitAttnCuteWorkspaceCache):
+            workspace_provider.last_flags = None
+            workspace_provider.last_certified = _get_certified_ones(q_v.device, heads)
         code = _get_compiled(q_v.device, online_softmax=True)
         with torch.cuda.device(q_v.device):
             code(q_v, k_v, v_v, o_v)
@@ -4221,10 +3959,9 @@ def _run_core(
 
     eff_skip_p2 = bool(skip_pass2) and not return_flags
     if eff_skip_p2:
-        _bump_stat("poly_zero_launch" if use_polynomial is not False else "native_zero_launch")
-        if workspace_provider is _WORKSPACE_CACHE:
-            _WORKSPACE_CACHE.last_flags = None
-            _WORKSPACE_CACHE.last_certified = _get_certified_ones(q_v.device, heads)
+        if isinstance(workspace_provider, _DitAttnCuteWorkspaceCache):
+            workspace_provider.last_flags = None
+            workspace_provider.last_certified = _get_certified_ones(q_v.device, heads)
         code = _get_compiled(
             q_v.device,
             use_polynomial=use_polynomial,
@@ -4238,10 +3975,9 @@ def _run_core(
         return None
 
     if pre_certified is not None and pre_flags is not None:
-        _bump_stat("poly_precertified" if use_polynomial is not False else "native_precertified")
-        if workspace_provider is _WORKSPACE_CACHE:
-            _WORKSPACE_CACHE.last_flags = pre_flags
-            _WORKSPACE_CACHE.last_certified = pre_certified
+        if isinstance(workspace_provider, _DitAttnCuteWorkspaceCache):
+            workspace_provider.last_flags = pre_flags
+            workspace_provider.last_certified = pre_certified
         code = _get_compiled(
             q_v.device,
             use_polynomial=use_polynomial,
@@ -4266,10 +4002,9 @@ def _run_core(
             q_v.device, total_clusters, heads, norm_tiles
         )
     if skip_norm_check:
-        _bump_stat("skip_norm_guarded" if use_polynomial is not False else "native_guarded")
         cert_ones = _get_certified_ones(q_v.device, heads)
-        if workspace_provider is _WORKSPACE_CACHE:
-            _WORKSPACE_CACHE.last_certified = cert_ones
+        if isinstance(workspace_provider, _DitAttnCuteWorkspaceCache):
+            workspace_provider.last_certified = cert_ones
         code = _get_compiled(
             q_v.device,
             use_polynomial=use_polynomial,
@@ -4279,10 +4014,8 @@ def _run_core(
         with torch.cuda.device(q_v.device):
             code(q_v, k_v, v_v, o_v, flags, cert_ones, float(weight_shift))
     else:
-        _bump_stat("poly_guarded" if use_polynomial is not False else "norm_native_guarded")
-        _bump_stat("single_norm_partials_launches")
-        if workspace_provider is _WORKSPACE_CACHE:
-            _WORKSPACE_CACHE.last_certified = certified
+        if isinstance(workspace_provider, _DitAttnCuteWorkspaceCache):
+            workspace_provider.last_certified = certified
         code = _get_compiled(
             q_v.device,
             use_polynomial=use_polynomial,
@@ -4336,34 +4069,12 @@ def run(
     (``pre_certified`` + ``pre_flags``), and exact 1-pass online-softmax execution
     (``online_softmax=True``).
     """
-    q_len = int(q.shape[1])
-    kv_len = int(k.shape[1])
-    s_q_main, tail_rows = (
-        compute_tail_split_rows(q_len, kv_len, max_tail_rows=tail_max_rows)
-        if tail_split
-        else (q_len, 0)
-    )
-    if tail_rows <= 0:
-        return _run_core(
-            q,
-            k,
-            v,
-            out,
-            workspace_provider=workspace_provider,
-            return_flags=return_flags,
-            use_polynomial=use_polynomial,
-            skip_norm_check=skip_norm_check,
-            skip_pass2=skip_pass2,
-            online_softmax=online_softmax,
-            pre_certified=pre_certified,
-            pre_flags=pre_flags,
-        )
-
-    flags = _run_core(
-        q[:, :s_q_main],
+    del tail_split, tail_backend, tail_max_rows
+    return _run_core(
+        q,
         k,
         v,
-        out[:, :s_q_main],
+        out,
         workspace_provider=workspace_provider,
         return_flags=return_flags,
         use_polynomial=use_polynomial,
@@ -4373,16 +4084,6 @@ def run(
         pre_certified=pre_certified,
         pre_flags=pre_flags,
     )
-    eff_tail_backend = _tail_backend_env() if tail_backend is None else str(tail_backend)
-    _run_flashinfer_or_sdpa_bshd(
-        q[:, s_q_main:],
-        k,
-        v,
-        out[:, s_q_main:],
-        scale=SCALE,
-        backend=eff_tail_backend,
-    )
-    return flags
 
 
 class _DitAttnCuteWorkspaceCache:
@@ -4459,340 +4160,42 @@ class _DitAttnSplitCertWorkspaceCache:
         return ws
 
 
-_WORKSPACE_CACHE = _DitAttnCuteWorkspaceCache()
-_SPLIT_CERT_WORKSPACE_CACHE = _DitAttnSplitCertWorkspaceCache()
-_DEVICE_CLUSTERS_CACHE: dict[int, int] = {}
 _STATIC_CERT_ROUNDING_MARGIN = 1.02
 _DEFAULT_ROPE_ROTARY_DIM = 96
 _DEFAULT_ROPE_LAYOUT = "half_split"
 _STARTUP_FORCE_FI_RATIO_SQ = 16.0
-_STARTUP_FORCE_FI_EXTREME_RATIO_SQ = 10000.0
-_HEAD_SELECTIVE_WHOLE_LAYER_FRAC = 0.5
-
-_LAYER_NORM_PROD_BOUNDS: dict[int, float] = {}
-_LAYER_NAIVE_NORM_PROD_BOUNDS: dict[int, float] = {}
-_LAYER_ROPE_NORM_PROD_BOUNDS: dict[int, float] = {}
-_LAYER_HEAD_NORM_PROD_BOUNDS: dict[int, list[float]] = {}
-_LAYER_CERT_AUDIT: dict[int, dict[str, Any]] = {}
-_LAYER_FORCE_FLASHINFER: set[int] = set()
-_LAYER_ONLINE_SOFTMAX: set[int] = set()
-_LAYER_FORCE_FI_HEADS: dict[int, frozenset[int]] = {}
-_WARMUP_RETRY_BUF: dict[int, torch.Tensor] = {}
-_WARMUP_HEAD_RETRY_BUF: dict[int, torch.Tensor] = {}
-_WARMUP_NUM_HEADS: dict[int, int] = {}
-_RUNTIME_RETRY_COUNTERS: dict[int, dict[str, torch.Tensor]] = {}
-_RUNTIME_RETRY_LOG_SEQ: dict[int, int] = {}
-_MAX_LOG_LAYERS = 64
-_MAX_LOG_HEADS = 64
 
 
-def _env_flag(name: str, default: str = "1") -> bool:
-    raw = os.environ.get(name, default).strip().lower()
-    return raw not in ("0", "false", "no", "off")
+def _get_workspace_cache() -> _DitAttnCuteWorkspaceCache:
+    state = ensure_u4_runtime_state()
+    cache = state.dit_attn_workspace_cache
+    if cache is None:
+        cache = _DitAttnCuteWorkspaceCache()
+        state.dit_attn_workspace_cache = cache
+    return cache
 
 
-def _dit_attn_cute_env_enabled() -> bool:
-    return _env_flag("TRTLLM_H3_DIT_ATTN_CUTE", "1")
-
-
-def _static_cert_env_enabled() -> bool:
-    return _env_flag("TRTLLM_H3_DIT_ATTN_STATIC_CERT", "1")
-
-
-def _pass2_route_env_enabled() -> bool:
-    return _env_flag("TRTLLM_H3_DIT_ATTN_PASS2_ROUTE", "1")
-
-
-def _retry_counter_log_env_enabled() -> bool:
-    """Opt-in zero-sync device-side retry/cert counter logging (default OFF = 0 overhead)."""
-    return _env_flag("TRTLLM_H3_DIT_ATTN_LOG_RETRY_COUNTERS", "0")
-
-
-def _get_runtime_retry_counters(
-    device: torch.device,
-    *,
-    num_layers: int = _MAX_LOG_LAYERS,
-    num_heads: int = _MAX_LOG_HEADS,
-) -> dict[str, torch.Tensor]:
-    """Allocate static CUDA int32 counter buffers once per device (CUDA-graph safe)."""
-    dev_idx = (
-        device.index
-        if device.index is not None
-        else (torch.cuda.current_device() if device.type == "cuda" else 0)
-    )
-    bufs = _RUNTIME_RETRY_COUNTERS.get(dev_idx)
-    if bufs is not None:
-        return bufs
-    bufs = {
-        "calls": torch.zeros((num_layers, 2), dtype=torch.int32, device=device),
-        "pass2_any_retry_launches": torch.zeros((num_layers, 2), dtype=torch.int32, device=device),
-        "pass2_exec_launches": torch.zeros((num_layers, 2), dtype=torch.int32, device=device),
-        "pass2_retry_ctas": torch.zeros((num_layers, num_heads), dtype=torch.int32, device=device),
-        "pass2_retry_heads": torch.zeros((num_layers, num_heads), dtype=torch.int32, device=device),
-        "uncertified_heads": torch.zeros((num_layers, num_heads), dtype=torch.int32, device=device),
-    }
-    _RUNTIME_RETRY_COUNTERS[dev_idx] = bufs
-    return bufs
-
-
-@torch.no_grad()
-def _accumulate_runtime_retry_counters(
-    bufs: dict[str, torch.Tensor],
-    *,
-    layer_idx: int,
-    head_offset: int,
-    heads: int,
-    flags: torch.Tensor,
-    certified: torch.Tensor | None,
-) -> None:
-    """Accumulate per-layer/per-head retry & cert counters strictly on device (zero host sync)."""
-    if layer_idx < 0 or layer_idx >= int(bufs["calls"].shape[0]):
-        return
-    chunk_idx = 1 if heads <= 2 else 0
-    bufs["calls"][layer_idx, chunk_idx].add_(1)
-    any_retry = (flags[-2:-1] != 0).to(torch.int32).squeeze(0)
-    exec_p2 = (flags[-1:] != 0).to(torch.int32).squeeze(0)
-    bufs["pass2_any_retry_launches"][layer_idx, chunk_idx].add_(any_retry)
-    bufs["pass2_exec_launches"][layer_idx, chunk_idx].add_(exec_p2)
-    max_h = int(bufs["pass2_retry_ctas"].shape[1])
-    if head_offset >= 0 and head_offset + heads <= max_h:
-        cta_slots = int(flags.shape[0]) - 2
-        if cta_slots > 0 and (cta_slots % heads) == 0:
-            nz = flags[:cta_slots].view(heads, cta_slots // heads) != 0
-            cta_cnt = nz.sum(dim=1, dtype=torch.int32)
-            head_any = (cta_cnt != 0).to(torch.int32)
-            bufs["pass2_retry_ctas"][layer_idx, head_offset : head_offset + heads].add_(cta_cnt)
-            bufs["pass2_retry_heads"][layer_idx, head_offset : head_offset + heads].add_(head_any)
-        if certified is not None and int(certified.shape[0]) >= heads:
-            uncert = (certified[:heads] == 0).to(torch.int32)
-            bufs["uncertified_heads"][layer_idx, head_offset : head_offset + heads].add_(uncert)
-
-
-@torch.no_grad()
-def reset_runtime_retry_counters(device: torch.device | None = None) -> None:
-    """Zero device-side runtime retry & certification counters without reallocating."""
-    if device is None:
-        for bufs in _RUNTIME_RETRY_COUNTERS.values():
-            for t in bufs.values():
-                t.zero_()
-        return
-    dev_idx = (
-        device.index
-        if device.index is not None
-        else (torch.cuda.current_device() if device.type == "cuda" else 0)
-    )
-    bufs = _RUNTIME_RETRY_COUNTERS.get(dev_idx)
-    if bufs is not None:
-        for t in bufs.values():
-            t.zero_()
-
-
-@torch.no_grad()
-def dump_runtime_retry_counters(
-    device: torch.device | None = None,
-    *,
-    group: Any = None,
-    request_tag: str = "",
-    out_jsonl: str | None = None,
-    reset: bool = True,
-) -> dict[str, Any] | None:
-    """Read & emit per-layer/per-head retry & certification counters ONCE after denoise completes."""
-    if not _retry_counter_log_env_enabled():
-        return None
-    if device is None:
-        dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
-    else:
-        dev_idx = (
-            device.index
-            if device.index is not None
-            else (torch.cuda.current_device() if device.type == "cuda" else 0)
-        )
-    bufs = _RUNTIME_RETRY_COUNTERS.get(dev_idx)
-    if bufs is None:
-        return None
-    rank = (
-        dist.get_rank(group)
-        if (group is not None and dist.is_available() and dist.is_initialized())
-        else (dist.get_rank() if (dist.is_available() and dist.is_initialized()) else 0)
-    )
-    local_cpu = {k: v.detach().cpu().tolist() for k, v in bufs.items()}
-    per_layer: dict[str, Any] = {}
-    total_calls = 0
-    total_any_retry = 0
-    total_exec = 0
-    total_retry_ctas = 0
-    total_uncert_head_calls = 0
-    for l_idx, (c0, c1) in enumerate(local_cpu["calls"]):
-        c_tot = int(c0) + int(c1)
-        if c_tot <= 0:
-            continue
-        ar0, ar1 = (int(x) for x in local_cpu["pass2_any_retry_launches"][l_idx])
-        ex0, ex1 = (int(x) for x in local_cpu["pass2_exec_launches"][l_idx])
-        ctas_by_h = {
-            str(h): int(v) for h, v in enumerate(local_cpu["pass2_retry_ctas"][l_idx]) if int(v) > 0
-        }
-        heads_retry = {
-            str(h): int(v)
-            for h, v in enumerate(local_cpu["pass2_retry_heads"][l_idx])
-            if int(v) > 0
-        }
-        heads_uncert = {
-            str(h): int(v)
-            for h, v in enumerate(local_cpu["uncertified_heads"][l_idx])
-            if int(v) > 0
-        }
-        l_ctas = sum(ctas_by_h.values())
-        l_uncert = sum(heads_uncert.values())
-        total_calls += c_tot
-        total_any_retry += ar0 + ar1
-        total_exec += ex0 + ex1
-        total_retry_ctas += l_ctas
-        total_uncert_head_calls += l_uncert
-        per_layer[str(l_idx)] = {
-            "calls_by_chunk": [int(c0), int(c1)],
-            "pass2_any_retry_by_chunk": [ar0, ar1],
-            "pass2_exec_by_chunk": [ex0, ex1],
-            "pass2_retry_ctas_by_global_head": ctas_by_h,
-            "pass2_retry_launches_by_global_head": heads_retry,
-            "uncertified_launches_by_global_head": heads_uncert,
-        }
-    seq_idx = _RUNTIME_RETRY_LOG_SEQ.get(dev_idx, 0)
-    _RUNTIME_RETRY_LOG_SEQ[dev_idx] = seq_idx + 1
-    record = {
-        "schema": "r7.dit_attn_retry_counters/1",
-        "rank": int(rank),
-        "device_index": int(dev_idx),
-        "dump_index": int(seq_idx),
-        "request_tag": request_tag,
-        "total_runtime_chunk_calls": total_calls,
-        "total_pass2_any_retry_launches": total_any_retry,
-        "total_pass2_exec_launches": total_exec,
-        "total_pass2_retry_ctas": total_retry_ctas,
-        "total_uncertified_head_launches": total_uncert_head_calls,
-        "per_layer": per_layer,
-    }
-    if reset:
-        for t in bufs.values():
-            t.zero_()
-    target_path = out_jsonl or os.environ.get(
-        "TRTLLM_H3_DIT_ATTN_RETRY_LOG_PATH",
-        os.path.join(tempfile.gettempdir(), f"h3_dit_attn_retry_counters_rank{rank}.jsonl"),
-    )
-    if target_path:
-        with open(target_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, sort_keys=True) + "\n")
-    if total_calls > 0:
-        nonzero_layers = {
-            k: (v["pass2_exec_by_chunk"], sum(v["pass2_retry_ctas_by_global_head"].values()))
-            for k, v in per_layer.items()
-            if sum(v["pass2_any_retry_by_chunk"]) > 0 or v["uncertified_launches_by_global_head"]
-        }
-        logger.info(
-            f"H3DitAttnCute retry counters [rank={rank} dump={seq_idx} tag={request_tag!r}]: "
-            f"calls={total_calls} pass2_any_retry={total_any_retry} pass2_exec={total_exec} "
-            f"retry_ctas={total_retry_ctas} uncert_head_calls={total_uncert_head_calls} "
-            f"nonzero_layers={nonzero_layers}"
-        )
-    return record
-
-
-def _direct_p2p_scatter_env_enabled() -> bool:
-    """When True (default), static 2-head Chunk-1 scatters directly from epilogue SMEM to 4 peers."""
-    return _env_flag("TRTLLM_H3_DIT_ATTN_DIRECT_P2P_SCATTER", "1")
-
-
-def _split_cert_env_enabled() -> bool:
-    """When True (default), runtime 12+2 chunks share ONE combined 14-head norm_partials/certify pass."""
-    return _env_flag("TRTLLM_H3_DIT_ATTN_SPLIT_CERT", "1")
-
-
-def _rope_coupled_cert_env_enabled() -> bool:
-    """When True (default), use exact RoPE-coupled RMSNorm block-operator-norm static bound."""
-    return _env_flag("TRTLLM_H3_DIT_ATTN_ROPE_COUPLED_CERT", "1")
+def _get_split_cert_workspace_cache() -> _DitAttnSplitCertWorkspaceCache:
+    state = ensure_u4_runtime_state()
+    cache = state.dit_attn_split_cert_workspace_cache
+    if cache is None:
+        cache = _DitAttnSplitCertWorkspaceCache()
+        state.dit_attn_split_cert_workspace_cache = cache
+    return cache
 
 
 def producer_norm_cert_env_enabled() -> bool:
-    """When True (default), QKV producer emits post-RoPE Q/K tile norm maxima for runtime-checked layers."""
-    if "H3_PRODUCER_NORM_CERT" in os.environ:
-        return _env_flag("H3_PRODUCER_NORM_CERT", "1")
-    return _env_flag("TRTLLM_H3_PRODUCER_NORM_CERT", "1")
+    return True
 
 
-def _runtime_direct_p2p_scatter_env_enabled() -> bool:
-    """When True (default), runtime-checked 2-head Chunk-1 scatters directly to 4 peers with Pass-2 retry."""
-    if "H3_RUNTIME_DIRECT_P2P_SCATTER" in os.environ:
-        return _env_flag("H3_RUNTIME_DIRECT_P2P_SCATTER", "1")
-    return _env_flag("TRTLLM_H3_DIT_ATTN_RUNTIME_DIRECT_P2P_SCATTER", "1")
-
-
-def _static_zero_launch_mode() -> str:
-    """Return static zero-launch policy: ``'poly'`` (default, 38/50 layers), ``'strict'``, or ``'off'``.
-
-    Under ``'poly'``, all 38 polynomial-statically-certified layers run the single-kernel 2D
-    ``h3_dit_attn_cute_static_kernel`` (0 ``reset_flags``, 0 ``pass2``, 0 ``norm_partials``,
-    0 ``warp_flags`` SMEM). Mathematically, ``prod_bnd <= _compute_norm_limit_sq(ws)`` bounds
-    ``|s_ij| <= 89.78`` and ``total = sum_j 2^(s_ij - 19) in [6.9e-29, 7.7e+25]`` for all
-    ``kv_len <= 38144`` — 9+ orders of magnitude above FP32 min normal (1.18e-38) and 12+ orders
-    below FP32 max (3.40e+38), with 0/14,896 observed retries across all 4 ranks in baseline.
-    """
-    raw = os.environ.get("TRTLLM_H3_DIT_ATTN_STATIC_ZERO_LAUNCH", "poly").strip().lower()
-    if raw in ("0", "false", "no", "off"):
-        return "off"
-    if raw in ("strict", "no_retry"):
-        return "strict"
-    return "poly"
-
-
-def _runtime_native_env_enabled() -> bool:
-    """When True (opt-in), uncertified runtime layers skip ``norm_partials`` via native exp2+Pass2.
-
-    Defaults to ``False`` (use ``use_poly=True`` + ``norm_partials`` on the 7 runtime layers
-    [3, 36, 37, 38, 40, 43, 44]): under GEMM-interleaved SwPowerCap, avoiding MUFU.EX2's +8.7%
-    SM cycle penalty across 343 runtime layers/req outweighs the ~25 ms/req norm_partials cost.
-    """
-    return _env_flag("TRTLLM_H3_DIT_ATTN_RUNTIME_NATIVE", "0")
-
-
-def _online_outlier_env_enabled() -> bool:
-    """Opt-in 1-pass online 2-CTA CuTe-DSL for outlier layers (defaults to False, FlashInfer NHD)."""
-    return _env_flag("TRTLLM_H3_DIT_ATTN_ONLINE_OUTLIER", "0")
-
-
-def _online_all_env_enabled() -> bool:
-    """When True (opt-in), route all layers through 1-pass online 2-CTA CuTe-DSL (single binary)."""
-    return _env_flag("TRTLLM_H3_DIT_ATTN_ONLINE_ALL", "0")
-
-
-def _tail_split_env_enabled() -> bool:
-    """Opt-in tail-row splitting for SM100 CuTe-DSL attention (default OFF)."""
-    return _env_flag("TRTLLM_H3_DIT_ATTN_TAIL_SPLIT", "0")
-
-
-def _tail_max_rows_env() -> int:
-    raw = os.environ.get("TRTLLM_H3_DIT_ATTN_TAIL_MAX_ROWS", str(PAIR_M)).strip()
-    try:
-        return max(0, min(CLUSTER_M - 1, int(raw)))
-    except ValueError:
-        return PAIR_M
-
-
-def _tail_backend_env() -> str:
-    raw = os.environ.get("TRTLLM_H3_DIT_ATTN_TAIL_BACKEND", "cute-dsl").strip().lower()
-    return raw if raw in ("cute-dsl", "fa2", "auto", "sdpa") else "cute-dsl"
-
-
-def _head_selective_env_enabled() -> bool:
-    """Opt-in head-selective attention routing (default OFF)."""
-    return _env_flag("TRTLLM_H3_DIT_ATTN_HEAD_SELECTIVE", "0")
+@lru_cache(maxsize=8)
+def _cached_device_clusters_by_idx(dev_idx: int) -> int:
+    return _device_pass2_clusters(torch.device("cuda", dev_idx))
 
 
 def _cached_device_clusters(device: torch.device) -> int:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    n = _DEVICE_CLUSTERS_CACHE.get(dev_idx)
-    if n is None:
-        n = _device_pass2_clusters(device)
-        _DEVICE_CLUSTERS_CACHE[dev_idx] = n
-    return n
+    return _cached_device_clusters_by_idx(int(dev_idx))
 
 
 def compute_rope_coupled_rmsnorm_bound(
@@ -4902,9 +4305,7 @@ def _extract_rmsnorm_per_head_bounds(
     w_k = getattr(norm_k, "weight", None)
     if eps_q <= 0.0 or eps_k <= 0.0 or w_q is None or w_k is None:
         return None, None, None
-    eff_rope = (
-        _rope_coupled_cert_env_enabled() if use_rope_coupled is None else bool(use_rope_coupled)
-    )
+    eff_rope = True if use_rope_coupled is None else bool(use_rope_coupled)
     nq, nk = int(w_q.numel()), int(w_k.numel())
     if nq == D and nk == D:
         if rotary_dim is not None:
@@ -4960,7 +4361,10 @@ def _extract_rmsnorm_per_head_bounds(
 
 def get_layer_cert_audit() -> dict[int, dict[str, Any]]:
     """Return per-layer naive vs exact RoPE-coupled RMSNorm certification proof audit."""
-    return {k: dict(v) for k, v in _LAYER_CERT_AUDIT.items()}
+    state = get_u4_runtime_state()
+    if state is None:
+        return {}
+    return {k: dict(v) for k, v in state.layer_cert_audit.items()}
 
 
 def register_dit_attn_layer_norm_bounds(
@@ -4974,39 +4378,26 @@ def register_dit_attn_layer_norm_bounds(
     rotary_dim: int | None = _DEFAULT_ROPE_ROTARY_DIM,
     rope_layout: str = _DEFAULT_ROPE_LAYOUT,
 ) -> dict[str, Any]:
-    """Compute exact RMSNorm-derived per-layer and per-head static dot-product bounds at startup.
-
-    Uses the exact RoPE-coupled block-operator-norm theorem (``compute_rope_coupled_rmsnorm_bound``)
-    when ``TRTLLM_H3_DIT_ATTN_ROPE_COUPLED_CERT=1`` (default) and ``rotary_dim`` is provided,
-    and also records the naive uncoupled Cauchy-Schwarz bound for side-by-side audit telemetry.
-    Never certifies any layer from observed activations alone — every static promotion is
-    unconditionally proven across all finite inputs and all RoPE angles.
-    """
-    _LAYER_NORM_PROD_BOUNDS.clear()
-    _LAYER_NAIVE_NORM_PROD_BOUNDS.clear()
-    _LAYER_ROPE_NORM_PROD_BOUNDS.clear()
-    _LAYER_HEAD_NORM_PROD_BOUNDS.clear()
-    _LAYER_CERT_AUDIT.clear()
-    _LAYER_FORCE_FLASHINFER.clear()
-    _LAYER_ONLINE_SOFTMAX.clear()
-    _LAYER_FORCE_FI_HEADS.clear()
+    """Compute exact RMSNorm-derived per-layer and per-head static dot-product bounds at startup."""
+    state = ensure_u4_runtime_state()
+    state.layer_norm_prod_bounds.clear()
+    state.layer_naive_norm_prod_bounds.clear()
+    state.layer_rope_norm_prod_bounds.clear()
+    state.layer_head_norm_prod_bounds.clear()
+    state.layer_cert_audit.clear()
+    state.layer_force_flashinfer.clear()
+    state.layer_online_softmax.clear()
+    state.layer_force_fi_heads.clear()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     ref_limit_sq = _compute_norm_limit_sq(int(ref_weight_shift))
     ref_no_retry_sq = _compute_no_retry_norm_limit_sq(int(ref_weight_shift), int(ref_kv_len))
-    head_sel = _head_selective_env_enabled()
-    online_outlier = _online_outlier_env_enabled()
-    rope_coupled_enabled = _rope_coupled_cert_env_enabled() and rotary_dim is not None
-    startup_ratio_sq = (
-        _STARTUP_FORCE_FI_RATIO_SQ
-        if online_outlier
-        else (_STARTUP_FORCE_FI_EXTREME_RATIO_SQ if head_sel else _STARTUP_FORCE_FI_RATIO_SQ)
-    )
+    rope_coupled_enabled = rotary_dim is not None
+    startup_ratio_sq = _STARTUP_FORCE_FI_RATIO_SQ
 
     strict_no_retry_layers: list[int] = []
     static_cert_layers: list[int] = []
     runtime_check_layers: list[int] = []
     startup_fi_layers: list[int] = []
-    startup_online_layers: list[int] = []
     per_head_partial_layers: list[int] = []
     rope_promoted_static_layers: list[int] = []
     rope_promoted_strict_layers: list[int] = []
@@ -5016,8 +4407,8 @@ def register_dit_attn_layer_norm_bounds(
             return "strict_no_retry"
         if bnd <= ref_limit_sq:
             return "static_poly"
-        if _pass2_route_env_enabled() and bnd > startup_ratio_sq * ref_limit_sq:
-            return "startup_online" if online_outlier else "startup_flashinfer"
+        if bnd > startup_ratio_sq * ref_limit_sq:
+            return "startup_flashinfer"
         return "runtime_check"
 
     for idx, blk in enumerate(blocks):
@@ -5036,17 +4427,17 @@ def register_dit_attn_layer_norm_bounds(
         )
         if prod_bnd is None:
             runtime_check_layers.append(idx)
-            _LAYER_CERT_AUDIT[idx] = {
+            state.layer_cert_audit[idx] = {
                 "layer_idx": idx,
                 "active_tier": "runtime_check",
                 "reason": "non_rmsnorm_or_missing_weight",
             }
             continue
-        _LAYER_NORM_PROD_BOUNDS[idx] = prod_bnd
+        state.layer_norm_prod_bounds[idx] = prod_bnd
         naive_bnd = float(info["naive_prod_bnd"]) if info is not None else prod_bnd
         rope_bnd = float(info["rope_prod_bnd"]) if info is not None else prod_bnd
-        _LAYER_NAIVE_NORM_PROD_BOUNDS[idx] = naive_bnd
-        _LAYER_ROPE_NORM_PROD_BOUNDS[idx] = rope_bnd
+        state.layer_naive_norm_prod_bounds[idx] = naive_bnd
+        state.layer_rope_norm_prod_bounds[idx] = rope_bnd
         naive_tier = _classify_tier(naive_bnd)
         rope_tier = _classify_tier(rope_bnd)
         active_tier = _classify_tier(prod_bnd)
@@ -5054,7 +4445,7 @@ def register_dit_attn_layer_norm_bounds(
             rope_promoted_static_layers.append(idx)
         if naive_bnd > ref_no_retry_sq and rope_bnd <= ref_no_retry_sq:
             rope_promoted_strict_layers.append(idx)
-        _LAYER_CERT_AUDIT[idx] = {
+        state.layer_cert_audit[idx] = {
             "layer_idx": idx,
             "naive_prod_bnd": naive_bnd,
             "rope_prod_bnd": rope_bnd,
@@ -5078,7 +4469,7 @@ def register_dit_attn_layer_norm_bounds(
             "rope_layout": info.get("rope_layout") if info is not None else None,
         }
         if per_head_bnds is not None:
-            _LAYER_HEAD_NORM_PROD_BOUNDS[idx] = per_head_bnds
+            state.layer_head_norm_prod_bounds[idx] = tuple(per_head_bnds)
             if any(b <= ref_limit_sq for b in per_head_bnds) and any(
                 b > ref_limit_sq for b in per_head_bnds
             ):
@@ -5088,30 +4479,20 @@ def register_dit_attn_layer_norm_bounds(
             static_cert_layers.append(idx)
         elif prod_bnd <= ref_limit_sq:
             static_cert_layers.append(idx)
-        elif _pass2_route_env_enabled() and prod_bnd > startup_ratio_sq * ref_limit_sq:
-            if online_outlier:
-                _LAYER_ONLINE_SOFTMAX.add(idx)
-                startup_online_layers.append(idx)
-            else:
-                _LAYER_FORCE_FLASHINFER.add(idx)
-                startup_fi_layers.append(idx)
+        elif prod_bnd > startup_ratio_sq * ref_limit_sq:
+            state.layer_force_flashinfer.add(idx)
+            startup_fi_layers.append(idx)
         else:
             runtime_check_layers.append(idx)
 
-    if _pass2_route_env_enabled() and len(blocks) > 0:
-        _WARMUP_RETRY_BUF[dev_idx] = torch.zeros((len(blocks),), dtype=torch.int32, device=device)
-        if head_sel and not online_outlier and int(num_heads) > 0:
-            _WARMUP_HEAD_RETRY_BUF[dev_idx] = torch.zeros(
-                (len(blocks), int(num_heads)), dtype=torch.int32, device=device
-            )
-            _WARMUP_NUM_HEADS[dev_idx] = int(num_heads)
-        else:
-            _WARMUP_HEAD_RETRY_BUF.pop(dev_idx, None)
-            _WARMUP_NUM_HEADS.pop(dev_idx, None)
+    if len(blocks) > 0:
+        state.warmup_retry_buf[dev_idx] = torch.zeros(
+            (len(blocks),), dtype=torch.int32, device=device
+        )
     else:
-        _WARMUP_RETRY_BUF.pop(dev_idx, None)
-        _WARMUP_HEAD_RETRY_BUF.pop(dev_idx, None)
-        _WARMUP_NUM_HEADS.pop(dev_idx, None)
+        state.warmup_retry_buf.pop(dev_idx, None)
+    state.warmup_head_retry_buf.pop(dev_idx, None)
+    state.warmup_num_heads.pop(dev_idx, None)
 
     summary = {
         "num_layers": len(blocks),
@@ -5121,25 +4502,25 @@ def register_dit_attn_layer_norm_bounds(
         "static_cert_layers": static_cert_layers,
         "runtime_check_layers": runtime_check_layers,
         "startup_flashinfer_layers": startup_fi_layers,
-        "startup_online_layers": startup_online_layers,
+        "startup_online_layers": [],
         "per_head_partial_layers": per_head_partial_layers,
         "rope_coupled_cert": rope_coupled_enabled,
         "rope_promoted_static_layers": rope_promoted_static_layers,
         "rope_promoted_strict_layers": rope_promoted_strict_layers,
-        "head_selective": head_sel,
-        "static_zero_launch_mode": _static_zero_launch_mode(),
-        "direct_p2p_scatter": _direct_p2p_scatter_env_enabled(),
-        "split_cert": _split_cert_env_enabled(),
-        "runtime_native": _runtime_native_env_enabled(),
-        "online_outlier": online_outlier,
-        "online_all": _online_all_env_enabled(),
-        "tail_split": _tail_split_env_enabled(),
+        "head_selective": False,
+        "static_zero_launch_mode": "poly",
+        "direct_p2p_scatter": True,
+        "split_cert": True,
+        "runtime_native": False,
+        "online_outlier": False,
+        "online_all": False,
+        "tail_split": False,
     }
     if rank == 0:
         _use_poly_log = (
             _use_polynomial_for_capability(torch.cuda.get_device_capability(device))
             if device.type == "cuda"
-            else _env_flag("TRTLLM_H3_DIT_ATTN_USE_POLY", "1")
+            else True
         )
         logger.info(
             "H3DitAttnCute static RMSNorm cert (r4-2d): "
@@ -5149,16 +4530,8 @@ def register_dit_attn_layer_norm_bounds(
             f"rope_promoted_static={rope_promoted_static_layers} "
             f"rope_promoted_strict={rope_promoted_strict_layers} "
             f"runtime_check={runtime_check_layers} "
-            f"startup_online={startup_online_layers} "
             f"startup_flashinfer={startup_fi_layers} "
-            f"use_poly={_use_poly_log} "
-            f"zero_launch={summary['static_zero_launch_mode']} "
-            f"direct_p2p={summary['direct_p2p_scatter']} "
-            f"split_cert={summary['split_cert']} "
-            f"head_selective={head_sel} "
-            f"runtime_native={summary['runtime_native']} "
-            f"online_outlier={online_outlier} "
-            f"tail_split={summary['tail_split']}"
+            f"use_poly={_use_poly_log}"
         )
     return summary
 
@@ -5167,43 +4540,22 @@ def finalize_dit_attn_warmup_routing(
     group: Any,
     device: torch.device,
 ) -> list[int]:
-    """Finalize layer- and head-level outlier promotion from warmup Pass-2 retry telemetry."""
+    """Finalize layer-level outlier promotion from warmup Pass-2 retry telemetry."""
+    state = ensure_u4_runtime_state()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    buf = _WARMUP_RETRY_BUF.pop(dev_idx, None)
-    head_buf = _WARMUP_HEAD_RETRY_BUF.pop(dev_idx, None)
-    full_heads = _WARMUP_NUM_HEADS.pop(dev_idx, 0)
-    if buf is None or not _pass2_route_env_enabled():
-        return sorted(_LAYER_FORCE_FLASHINFER)
+    buf = state.warmup_retry_buf.pop(dev_idx, None)
+    state.warmup_head_retry_buf.pop(dev_idx, None)
+    state.warmup_num_heads.pop(dev_idx, None)
+    if buf is None:
+        return sorted(state.layer_force_flashinfer)
     if group is not None and dist.is_available() and dist.is_initialized():
         dist.all_reduce(buf, op=dist.ReduceOp.MAX, group=group)
-        if head_buf is not None:
-            dist.all_reduce(head_buf, op=dist.ReduceOp.MAX, group=group)
 
-    online_outlier = _online_outlier_env_enabled()
     promoted_layers: list[int] = []
-    promoted_online_layers: list[int] = []
-    promoted_head_map: dict[int, list[int]] = {}
-    layer_vals = buf.cpu().tolist()
-    head_vals = head_buf.cpu().tolist() if head_buf is not None else None
-
-    for idx, flag in enumerate(layer_vals):
-        if int(flag) <= 0 or idx in _LAYER_FORCE_FLASHINFER or idx in _LAYER_ONLINE_SOFTMAX:
+    for idx, flag in enumerate(buf.cpu().tolist()):
+        if int(flag) <= 0 or idx in state.layer_force_flashinfer:
             continue
-        if online_outlier:
-            _LAYER_ONLINE_SOFTMAX.add(idx)
-            promoted_online_layers.append(idx)
-            continue
-        if head_vals is not None and full_heads > 0 and _head_selective_env_enabled():
-            failing_heads = [h for h, hf in enumerate(head_vals[idx]) if int(hf) > 0]
-            if (
-                0
-                < len(failing_heads)
-                < int(math.ceil(full_heads * _HEAD_SELECTIVE_WHOLE_LAYER_FRAC))
-            ):
-                _LAYER_FORCE_FI_HEADS[idx] = frozenset(failing_heads)
-                promoted_head_map[idx] = failing_heads
-                continue
-        _LAYER_FORCE_FLASHINFER.add(idx)
+        state.layer_force_flashinfer.add(idx)
         promoted_layers.append(idx)
 
     rank = (
@@ -5214,45 +4566,38 @@ def finalize_dit_attn_warmup_routing(
     if rank == 0:
         logger.info(
             "H3DitAttnCute warmup Pass-2 routing finalized (r4-2d): "
-            f"promoted_online={promoted_online_layers} "
-            f"all_online_layers={sorted(_LAYER_ONLINE_SOFTMAX)} "
             f"promoted_fi_layers={promoted_layers} "
-            f"promoted_fi_heads={promoted_head_map} "
-            f"all_flashinfer_layers={sorted(_LAYER_FORCE_FLASHINFER)}"
+            f"all_flashinfer_layers={sorted(state.layer_force_flashinfer)}"
         )
-    return sorted(_LAYER_FORCE_FLASHINFER)
+    return sorted(state.layer_force_flashinfer)
 
 
 def is_layer_force_flashinfer(layer_idx: int) -> bool:
-    if layer_idx < 0 or not _pass2_route_env_enabled():
+    if layer_idx < 0:
         return False
-    if _online_all_env_enabled() or _online_outlier_env_enabled():
-        return False
-    return int(layer_idx) in _LAYER_FORCE_FLASHINFER
+    state = get_u4_runtime_state()
+    return state is not None and int(layer_idx) in state.layer_force_flashinfer
 
 
 def is_layer_online_softmax(layer_idx: int) -> bool:
-    """Return True when ``layer_idx`` should run 1-pass online-softmax 2-CTA CuTe-DSL."""
-    if _online_all_env_enabled():
-        return True
-    if layer_idx < 0 or not _pass2_route_env_enabled() or not _online_outlier_env_enabled():
-        return False
-    return int(layer_idx) in _LAYER_ONLINE_SOFTMAX
+    del layer_idx
+    return False
 
 
 def get_layer_force_flashinfer_heads(layer_idx: int) -> frozenset[int]:
-    """Return global head indices promoted to FlashInfer on ``layer_idx`` (empty if none)."""
-    if layer_idx < 0 or not _pass2_route_env_enabled():
-        return frozenset()
-    return _LAYER_FORCE_FI_HEADS.get(int(layer_idx), frozenset())
+    del layer_idx
+    return frozenset()
 
 
 def _layer_head_prod_bound(layer_idx: int, head_offset: int, local_heads: int) -> float | None:
     """Return worst-case RMSNorm squared product bound for this rank's active head slice."""
-    per_head = _LAYER_HEAD_NORM_PROD_BOUNDS.get(int(layer_idx))
+    state = get_u4_runtime_state()
+    if state is None:
+        return None
+    per_head = state.layer_head_norm_prod_bounds.get(int(layer_idx))
     if per_head is not None and head_offset >= 0 and head_offset + local_heads <= len(per_head):
         return max(per_head[head_offset : head_offset + local_heads])
-    return _LAYER_NORM_PROD_BOUNDS.get(int(layer_idx))
+    return state.layer_norm_prod_bounds.get(int(layer_idx))
 
 
 def _can_skip_norm_for_layer(
@@ -5262,7 +4607,7 @@ def _can_skip_norm_for_layer(
     head_offset: int = 0,
     local_heads: int = 0,
 ) -> bool:
-    if layer_idx < 0 or not _static_cert_env_enabled():
+    if layer_idx < 0:
         return False
     prod_bnd = _layer_head_prod_bound(layer_idx, head_offset, local_heads)
     if prod_bnd is None:
@@ -5278,16 +4623,9 @@ def _can_skip_pass2_for_layer(
     head_offset: int = 0,
     local_heads: int = 0,
 ) -> bool:
-    mode = _static_zero_launch_mode()
-    if mode == "off" or layer_idx < 0 or not _static_cert_env_enabled():
-        return False
-    prod_bnd = _layer_head_prod_bound(layer_idx, head_offset, local_heads)
-    if prod_bnd is None:
-        return False
-    ws = _compute_weight_shift(int(kv_len))
-    if mode == "poly":
-        return prod_bnd <= _compute_norm_limit_sq(ws)
-    return prod_bnd <= _compute_no_retry_norm_limit_sq(ws, int(kv_len))
+    return _can_skip_norm_for_layer(
+        layer_idx, kv_len, head_offset=head_offset, local_heads=local_heads
+    )
 
 
 def can_use_dit_attn_cute(
@@ -5297,8 +4635,6 @@ def can_use_dit_attn_cute(
     scale: float = SCALE,
 ) -> bool:
     """Return True when SM100/SM103 2-CTA CuTe-DSL attention is eligible and occupancy-profitable."""
-    if not _dit_attn_cute_env_enabled():
-        return False
     if (
         not q.is_cuda
         or q.dtype != torch.bfloat16
@@ -5327,108 +4663,6 @@ def can_use_dit_attn_cute(
 
 
 @torch.no_grad()
-def _run_head_selective_dit_attn(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    out: torch.Tensor,
-    fi_local_indices: list[int],
-    *,
-    scale: float,
-    use_polynomial: bool | None,
-    skip_norm_check: bool,
-    skip_pass2: bool,
-    tail_split: bool,
-    tail_backend: str | None,
-) -> torch.Tensor:
-    """Route only promoted outlier heads to FlashInfer while clean heads stay on 2-CTA CuTe-DSL."""
-    heads = int(q.shape[2])
-    fi_set = set(fi_local_indices)
-    cute_indices = [h for h in range(heads) if h not in fi_set]
-    eff_backend = _tail_backend_env() if tail_backend is None else str(tail_backend)
-
-    if len(fi_local_indices) == heads:
-        return _run_flashinfer_or_sdpa_bshd(q, k, v, out, scale=scale, backend=eff_backend)
-
-    # Contiguous prefix/suffix fast paths avoid gather/scatter copies completely.
-    if cute_indices == list(range(len(cute_indices))):
-        split = len(cute_indices)
-        run(
-            q[:, :, :split],
-            k[:, :, :split],
-            v[:, :, :split],
-            out[:, :, :split],
-            workspace_provider=_WORKSPACE_CACHE,
-            use_polynomial=use_polynomial,
-            skip_norm_check=skip_norm_check,
-            skip_pass2=skip_pass2,
-            tail_split=tail_split,
-            tail_backend=eff_backend,
-        )
-        _run_flashinfer_or_sdpa_bshd(
-            q[:, :, split:],
-            k[:, :, split:],
-            v[:, :, split:],
-            out[:, :, split:],
-            scale=scale,
-            backend=eff_backend,
-        )
-        return out
-
-    if fi_local_indices == list(range(len(fi_local_indices))):
-        split = len(fi_local_indices)
-        _run_flashinfer_or_sdpa_bshd(
-            q[:, :, :split],
-            k[:, :, :split],
-            v[:, :, :split],
-            out[:, :, :split],
-            scale=scale,
-            backend=eff_backend,
-        )
-        run(
-            q[:, :, split:],
-            k[:, :, split:],
-            v[:, :, split:],
-            out[:, :, split:],
-            workspace_provider=_WORKSPACE_CACHE,
-            use_polynomial=use_polynomial,
-            skip_norm_check=skip_norm_check,
-            skip_pass2=skip_pass2,
-            tail_split=tail_split,
-            tail_backend=eff_backend,
-        )
-        return out
-
-    cute_idx_t = torch.tensor(cute_indices, dtype=torch.long, device=q.device)
-    fi_idx_t = torch.tensor(fi_local_indices, dtype=torch.long, device=q.device)
-    o_cute = q.new_empty((1, q.shape[1], len(cute_indices), D))
-    run(
-        q.index_select(2, cute_idx_t),
-        k.index_select(2, cute_idx_t),
-        v.index_select(2, cute_idx_t),
-        o_cute,
-        workspace_provider=_WORKSPACE_CACHE,
-        use_polynomial=use_polynomial,
-        skip_norm_check=skip_norm_check,
-        skip_pass2=skip_pass2,
-        tail_split=tail_split,
-        tail_backend=eff_backend,
-    )
-    out.index_copy_(2, cute_idx_t, o_cute)
-    o_fi = q.new_empty((1, q.shape[1], len(fi_local_indices), D))
-    _run_flashinfer_or_sdpa_bshd(
-        q.index_select(2, fi_idx_t),
-        k.index_select(2, fi_idx_t),
-        v.index_select(2, fi_idx_t),
-        o_fi,
-        scale=scale,
-        backend=eff_backend,
-    )
-    out.index_copy_(2, fi_idx_t, o_fi)
-    return out
-
-
-@torch.no_grad()
 def can_use_dit_attn_direct_p2p_scatter(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -5441,24 +4675,17 @@ def can_use_dit_attn_direct_p2p_scatter(
     force_static: bool = False,
 ) -> bool:
     """Return True when static-certified 2-CTA attention can scatter directly to 4 peer symm_mem buffers."""
-    if not _direct_p2p_scatter_env_enabled() or int(world_size) != 4:
+    if int(world_size) != 4:
         return False
     if not can_use_dit_attn_cute(q, k, v, scale):
         return False
     if force_static:
         return True
-    if layer_idx < 0 or is_layer_force_flashinfer(layer_idx) or is_layer_online_softmax(layer_idx):
-        return False
-    if _online_all_env_enabled() or _tail_split_env_enabled():
+    if layer_idx < 0 or is_layer_force_flashinfer(layer_idx):
         return False
     heads = int(q.shape[2])
     kv_len = int(k.shape[1])
-    if not _can_skip_pass2_for_layer(layer_idx, kv_len, head_offset=head_offset, local_heads=heads):
-        return False
-    fi_heads = get_layer_force_flashinfer_heads(layer_idx)
-    if fi_heads and any((head_offset + h) in fi_heads for h in range(heads)):
-        return False
-    return True
+    return _can_skip_pass2_for_layer(layer_idx, kv_len, head_offset=head_offset, local_heads=heads)
 
 
 @torch.no_grad()
@@ -5515,7 +4742,6 @@ def run_dit_attn_cute_static_p2p_scatter(
         if use_polynomial is None
         else bool(use_polynomial)
     )
-    _bump_stat("poly_static_p2p_scatter" if eff_use_poly else "native_static_p2p_scatter")
     code = _get_compiled_static_p2p_scatter(q_v.device, use_polynomial=eff_use_poly)
     with torch.cuda.device(q_v.device):
         code(
@@ -5545,11 +4771,7 @@ def can_use_dit_attn_runtime_direct_p2p_scatter(
     world_size: int = 4,
 ) -> bool:
     """Return True when Chunk-1 can run guarded direct-P2P scatter + Pass-2 direct-P2P retry."""
-    if not _direct_p2p_scatter_env_enabled() or not _runtime_direct_p2p_scatter_env_enabled():
-        return False
     if world_size != 4 or q.ndim != 4 or int(q.shape[0]) != 1:
-        return False
-    if _online_all_env_enabled() or is_layer_online_softmax(layer_idx):
         return False
     if is_layer_force_flashinfer(layer_idx):
         return False
@@ -5559,12 +4781,9 @@ def can_use_dit_attn_runtime_direct_p2p_scatter(
     kv_len = int(k.shape[1])
     if heads < 1 or kv_len < 1:
         return False
-    if _can_skip_pass2_for_layer(layer_idx, kv_len, head_offset=head_offset, local_heads=heads):
-        return False
-    fi_heads = get_layer_force_flashinfer_heads(layer_idx)
-    if fi_heads and any((head_offset + h) in fi_heads for h in range(heads)):
-        return False
-    return True
+    return not _can_skip_pass2_for_layer(
+        layer_idx, kv_len, head_offset=head_offset, local_heads=heads
+    )
 
 
 @torch.no_grad()
@@ -5647,9 +4866,6 @@ def run_dit_attn_cute_runtime_p2p_scatter(
     elif static_poly_cert:
         eff_skip_norm = True
         eff_use_poly = True
-    elif _runtime_native_env_enabled() and use_polynomial is None:
-        eff_skip_norm = True
-        eff_use_poly = False
     else:
         eff_skip_norm = False
         eff_use_poly = default_use_poly
@@ -5660,7 +4876,8 @@ def run_dit_attn_cute_runtime_p2p_scatter(
         certified = pre_certified
     else:
         norm_tiles = (max(q_len, kv_len) + NORM_ROWS - 1) // NORM_ROWS
-        flags, partials, certified = _WORKSPACE_CACHE.get_workspace(
+        ws_cache = _get_workspace_cache()
+        flags, partials, certified = ws_cache.get_workspace(
             q_v.device, total_clusters, heads, norm_tiles
         )
         if eff_skip_norm:
@@ -5680,9 +4897,9 @@ def run_dit_attn_cute_runtime_p2p_scatter(
                     int(k_rs),
                 )
 
-    _WORKSPACE_CACHE.last_flags = flags
-    _WORKSPACE_CACHE.last_certified = certified
-    _bump_stat("poly_runtime_p2p_scatter" if eff_use_poly else "native_runtime_p2p_scatter")
+    ws_cache = _get_workspace_cache()
+    ws_cache.last_flags = flags
+    ws_cache.last_certified = certified
     code = _get_compiled_runtime_p2p_scatter(q_v.device, use_polynomial=eff_use_poly)
     with torch.cuda.device(q_v.device):
         code(
@@ -5704,44 +4921,16 @@ def run_dit_attn_cute_runtime_p2p_scatter(
 
     dev_idx = q_v.device.index if q_v.device.index is not None else torch.cuda.current_device()
     track_runtime = layer_idx >= 0 and not static_poly_cert
-    retry_buf = _WARMUP_RETRY_BUF.get(dev_idx) if track_runtime else None
-    head_retry_buf = _WARMUP_HEAD_RETRY_BUF.get(dev_idx) if retry_buf is not None else None
-    if (
-        track_runtime
-        and retry_buf is None
-        and "_retry_counter_log_env_enabled" in globals()
-        and globals()["_retry_counter_log_env_enabled"]()
-    ):
-        log_bufs = globals()["_get_runtime_retry_counters"](q_v.device)
-        globals()["_accumulate_runtime_retry_counters"](
-            log_bufs,
-            layer_idx=layer_idx,
-            head_offset=head_offset,
-            heads=heads,
-            flags=flags,
-            certified=certified,
-        )
+    state = get_u4_runtime_state()
+    retry_buf = (
+        state.warmup_retry_buf.get(dev_idx) if (track_runtime and state is not None) else None
+    )
     if retry_buf is not None and layer_idx < retry_buf.shape[0]:
         torch.maximum(
             retry_buf[layer_idx : layer_idx + 1],
             flags[-2:-1],
             out=retry_buf[layer_idx : layer_idx + 1],
         )
-        if (
-            head_retry_buf is not None
-            and layer_idx < head_retry_buf.shape[0]
-            and head_offset >= 0
-            and head_offset + heads <= head_retry_buf.shape[1]
-        ):
-            cta_slots = int(flags.shape[0]) - 2
-            if cta_slots > 0 and (cta_slots % heads) == 0:
-                per_head_retry = (
-                    (flags[:cta_slots].view(heads, cta_slots // heads) != 0)
-                    .any(dim=1)
-                    .to(torch.int32)
-                )
-                dst = head_retry_buf[layer_idx, head_offset : head_offset + heads]
-                torch.maximum(dst, per_head_retry, out=dst)
     if return_flags:
         return flags
     return None
@@ -5756,26 +4945,15 @@ def needs_runtime_poly_cert(
     device: torch.device | None = None,
 ) -> bool:
     """Return True when ``layer_idx`` uses runtime polynomial norm certification (eligible for split-cert)."""
-    if not _split_cert_env_enabled() or not _dit_attn_cute_env_enabled():
-        return False
-    if _online_all_env_enabled() or _runtime_native_env_enabled():
-        return False
     if layer_idx >= 0:
-        if is_layer_force_flashinfer(layer_idx) or is_layer_online_softmax(layer_idx):
+        if is_layer_force_flashinfer(layer_idx):
             return False
         if _can_skip_norm_for_layer(
             layer_idx, kv_len, head_offset=head_offset, local_heads=local_heads
         ):
             return False
-        if _can_skip_pass2_for_layer(
-            layer_idx, kv_len, head_offset=head_offset, local_heads=local_heads
-        ):
-            return False
     if device is not None and device.type == "cuda":
-        if not _use_polynomial_for_capability(torch.cuda.get_device_capability(device)):
-            return False
-    elif not _env_flag("TRTLLM_H3_DIT_ATTN_USE_POLY", "1"):
-        return False
+        return _use_polynomial_for_capability(torch.cuda.get_device_capability(device))
     return True
 
 
@@ -5855,11 +5033,10 @@ def certify_dit_attn_split_chunks_from_producer(
         cert0 = torch.empty((h0_i,), dtype=torch.int32, device=prod_v.device)
         cert1 = torch.empty((h1_i,), dtype=torch.int32, device=prod_v.device)
     else:
-        flags0, flags1, _partials, cert0, cert1 = _SPLIT_CERT_WORKSPACE_CACHE.get_workspace(
+        flags0, flags1, _partials, cert0, cert1 = _get_split_cert_workspace_cache().get_workspace(
             prod_v.device, clusters0, clusters1, h0_i, h1_i, 1
         )
 
-    _bump_stat("producer_split_cert_launches")
     code = _get_compiled_producer_split_cert(prod_v.device)
     with torch.cuda.device(prod_v.device):
         code(
@@ -5922,11 +5099,10 @@ def certify_dit_attn_split_chunks(
         cert0 = torch.empty((h0,), dtype=torch.int32, device=q0_v.device)
         cert1 = torch.empty((h1,), dtype=torch.int32, device=q0_v.device)
     else:
-        flags0, flags1, partials, cert0, cert1 = _SPLIT_CERT_WORKSPACE_CACHE.get_workspace(
+        flags0, flags1, partials, cert0, cert1 = _get_split_cert_workspace_cache().get_workspace(
             q0_v.device, clusters0, clusters1, h0, h1, norm_tiles
         )
 
-    _bump_stat("split_cert_launches")
     code = _get_compiled_split_cert(q0_v.device)
     with torch.cuda.device(q0_v.device):
         code(
@@ -5973,23 +5149,17 @@ def run_dit_attn_cute(
     heads = int(q.shape[2])
     kv_len = int(k.shape[1])
 
-    eff_tail_split = _tail_split_env_enabled() if tail_split is None else bool(tail_split)
-    eff_tail_max = _tail_max_rows_env()
+    del tail_split, tail_backend
+    ws_cache = _get_workspace_cache()
 
-    eff_online = (
-        bool(online_softmax) if online_softmax is not None else is_layer_online_softmax(layer_idx)
-    )
-    if eff_online:
+    if online_softmax:
         run(
             q,
             k,
             v,
             out,
-            workspace_provider=_WORKSPACE_CACHE,
+            workspace_provider=ws_cache,
             online_softmax=True,
-            tail_split=eff_tail_split,
-            tail_backend=tail_backend,
-            tail_max_rows=eff_tail_max,
         )
         return out
 
@@ -6009,8 +5179,6 @@ def run_dit_attn_cute(
         else bool(use_polynomial)
     )
     has_precert = (pre_certified is not None and pre_flags is not None) and not eff_skip_pass2
-    # Hardware MUFU.EX2 (use_polynomial=False) never requires norm_partials/certify_heads
-    # because MUFU.EX2 smoothly flushes negative scores to 0 and overflows to +inf caught by row_bad.
     if has_precert:
         eff_skip_norm = True
         eff_use_poly = default_use_poly
@@ -6023,86 +5191,35 @@ def run_dit_attn_cute(
     elif static_poly_cert:
         eff_skip_norm = True
         eff_use_poly = True
-    elif _runtime_native_env_enabled() and use_polynomial is None and not eff_skip_pass2:
-        eff_skip_norm = True
-        eff_use_poly = False
     else:
         eff_skip_norm = False
         eff_use_poly = default_use_poly
 
-    fi_heads = get_layer_force_flashinfer_heads(layer_idx)
-    if fi_heads and not _online_outlier_env_enabled():
-        fi_local = [h for h in range(heads) if (head_offset + h) in fi_heads]
-        if fi_local:
-            return _run_head_selective_dit_attn(
-                q,
-                k,
-                v,
-                out,
-                fi_local,
-                scale=scale,
-                use_polynomial=eff_use_poly,
-                skip_norm_check=eff_skip_norm,
-                skip_pass2=eff_skip_pass2,
-                tail_split=eff_tail_split,
-                tail_backend=tail_backend,
-            )
-
     dev_idx = q.device.index if q.device.index is not None else torch.cuda.current_device()
     track_runtime = layer_idx >= 0 and not static_poly_cert and not eff_skip_pass2
-    retry_buf = _WARMUP_RETRY_BUF.get(dev_idx) if track_runtime else None
-    head_retry_buf = _WARMUP_HEAD_RETRY_BUF.get(dev_idx) if retry_buf is not None else None
-    log_bufs = (
-        _get_runtime_retry_counters(q.device)
-        if (track_runtime and retry_buf is None and _retry_counter_log_env_enabled())
-        else None
+    state = get_u4_runtime_state()
+    retry_buf = (
+        state.warmup_retry_buf.get(dev_idx) if (track_runtime and state is not None) else None
     )
     flags = run(
         q,
         k,
         v,
         out,
-        workspace_provider=_WORKSPACE_CACHE,
-        return_flags=(retry_buf is not None or log_bufs is not None),
+        workspace_provider=ws_cache,
+        return_flags=(retry_buf is not None),
         use_polynomial=eff_use_poly,
         skip_norm_check=eff_skip_norm,
         skip_pass2=eff_skip_pass2,
-        tail_split=eff_tail_split,
-        tail_backend=tail_backend,
-        tail_max_rows=eff_tail_max,
         pre_certified=pre_certified if has_precert else None,
         pre_flags=pre_flags if has_precert else None,
     )
-    if log_bufs is not None and flags is not None:
-        _accumulate_runtime_retry_counters(
-            log_bufs,
-            layer_idx=layer_idx,
-            head_offset=head_offset,
-            heads=heads,
-            flags=flags,
-            certified=pre_certified if has_precert else _WORKSPACE_CACHE.last_certified,
-        )
     if retry_buf is not None and flags is not None and layer_idx < retry_buf.shape[0]:
         torch.maximum(
             retry_buf[layer_idx : layer_idx + 1],
             flags[-2:-1],
             out=retry_buf[layer_idx : layer_idx + 1],
         )
-        if (
-            head_retry_buf is not None
-            and layer_idx < head_retry_buf.shape[0]
-            and head_offset >= 0
-            and head_offset + heads <= head_retry_buf.shape[1]
-        ):
-            cta_slots = int(flags.shape[0]) - 2
-            if cta_slots > 0 and (cta_slots % heads) == 0:
-                per_head_retry = (
-                    (flags[:cta_slots].view(heads, cta_slots // heads) != 0)
-                    .any(dim=1)
-                    .to(torch.int32)
-                )
-                dst = head_retry_buf[layer_idx, head_offset : head_offset + heads]
-                torch.maximum(dst, per_head_retry, out=dst)
     return out
 
 
@@ -6111,43 +5228,23 @@ dit_attn_cute_forward = run_dit_attn_cute
 
 def prewarm_dit_attn_cute(device: torch.device) -> bool:
     """Compile the active symbolic SM100/SM103 2-CTA attention binaries once at startup."""
-    if not _dit_attn_cute_env_enabled() or not dit_attn_cute_available(device):
+    if not dit_attn_cute_available(device):
         return False
-    if _online_all_env_enabled():
-        _get_compiled(device, online_softmax=True)
-        return True
     capability = torch.cuda.get_device_capability(device)
     use_poly = _use_polynomial_for_capability(capability)
-    mode = _static_zero_launch_mode()
-    if mode in ("strict", "poly"):
-        _get_compiled(device, use_polynomial=use_poly, skip_norm_check=True, skip_pass2=True)
-        if _direct_p2p_scatter_env_enabled():
-            _get_compiled_static_p2p_scatter(device, use_polynomial=use_poly)
-    if _direct_p2p_scatter_env_enabled() and _runtime_direct_p2p_scatter_env_enabled():
-        if _runtime_native_env_enabled() or not use_poly:
-            _get_compiled_runtime_p2p_scatter(device, use_polynomial=False)
-        else:
-            _get_compiled_runtime_p2p_scatter(device, use_polynomial=use_poly)
+    _get_compiled(device, use_polynomial=use_poly, skip_norm_check=True, skip_pass2=True)
+    _get_compiled_static_p2p_scatter(device, use_polynomial=use_poly)
+    _get_compiled_runtime_p2p_scatter(device, use_polynomial=use_poly)
     if not use_poly:
         _get_compiled(device, use_polynomial=False, skip_norm_check=True, skip_pass2=False)
     else:
-        if mode in ("strict", "off"):
-            _get_compiled(device, use_polynomial=True, skip_norm_check=True, skip_pass2=False)
-        if _runtime_native_env_enabled():
-            _get_compiled(device, use_polynomial=False, skip_norm_check=True, skip_pass2=False)
-        elif _split_cert_env_enabled():
-            _get_compiled_split_cert(device)
-            if producer_norm_cert_env_enabled():
-                _get_compiled_producer_split_cert(device)
-            _get_compiled(
-                device,
-                use_polynomial=True,
-                skip_norm_check=True,
-                skip_pass2=False,
-                precertified=True,
-            )
-        else:
-            _get_compiled(device, use_polynomial=True, skip_norm_check=False, skip_pass2=False)
-    if _online_outlier_env_enabled():
-        _get_compiled(device, online_softmax=True)
+        _get_compiled_split_cert(device)
+        _get_compiled_producer_split_cert(device)
+        _get_compiled(
+            device,
+            use_polynomial=True,
+            skip_norm_check=True,
+            skip_pass2=False,
+            precertified=True,
+        )
     return True

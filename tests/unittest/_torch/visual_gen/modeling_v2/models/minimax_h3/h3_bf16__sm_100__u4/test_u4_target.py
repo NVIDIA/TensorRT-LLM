@@ -146,6 +146,48 @@ def test_u4_single_thread_cpu_ops_and_cached_packing() -> None:
         torch.set_num_threads(orig)
 
 
+@pytest.mark.cpu_only
+def test_u4_runtime_state_isolation_lifecycle_and_cleanup() -> None:
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.runtime_state import (
+        U4RuntimeState,
+        get_u4_runtime_state,
+        u4_runtime_state_context,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.sdpa_flashinfer_cute import (
+        get_active_flashinfer_cute_state,
+    )
+
+    assert get_u4_runtime_state() is None
+    st_a, st_b = U4RuntimeState(), U4RuntimeState()
+    st_a.layer_force_flashinfer.add(3)
+    with u4_runtime_state_context(st_a):
+        assert get_u4_runtime_state() is st_a
+        assert get_active_flashinfer_cute_state() is st_a.flashinfer_state
+        with u4_runtime_state_context(st_b):
+            assert get_u4_runtime_state() is st_b
+            assert get_active_flashinfer_cute_state() is st_b.flashinfer_state
+        assert get_u4_runtime_state() is st_a
+    assert get_u4_runtime_state() is None
+    st_a.cleanup()
+    assert not st_a.layer_force_flashinfer
+
+    seen: list[object] = []
+    pipe = MiniMaxH3Bf16Sm100U4Pipeline.__new__(MiniMaxH3Bf16Sm100U4Pipeline)
+    pipe._runtime_state = st_b
+    with patch.object(H3PipelineBase, "wake_up", lambda _self: seen.append(get_u4_runtime_state())):
+        pipe.wake_up()
+    with patch.object(
+        MiniMaxH3Bf16Sm100U4Pipeline,
+        "_decode_latents_impl",
+        lambda _self, *_a, **_kw: seen.append(get_u4_runtime_state()),
+    ):
+        pipe.decode_latents(torch.zeros(1), lambda x: x)
+    assert seen == [st_b, st_b]
+    assert get_u4_runtime_state() is None
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(2)

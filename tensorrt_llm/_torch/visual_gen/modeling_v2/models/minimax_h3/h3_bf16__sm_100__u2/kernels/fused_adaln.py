@@ -12,7 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+# Target-local kernel: reuses stock helpers and adds pointer-alignment-unspecialized Triton
+# kernels (odd-m0 Rank-1 narrow slices) plus FP32-output norm_mod/final_fp32 entry points.
 
 """MiniMax-H3 AdaLN fusions: RMSNorm + per-token gathered shift/scale, optionally preceded by the gated residual.
 
@@ -40,7 +41,9 @@ import torch
 import triton
 import triton.language as tl
 
-_CH = 1024
+from ...kernels.fused_adaln import _CH, _ld, _st
+from ...kernels.fused_adaln import h3_adaln_supported as h3_adaln_supported
+
 _TRITON_JIT_PARAMS = frozenset(inspect.signature(triton.jit).parameters)
 
 
@@ -72,18 +75,6 @@ def _ensure_1d_aligned(t: torch.Tensor) -> torch.Tensor:
     if t.stride(0) != 1 or (t.data_ptr() & 15) != 0:
         return t.clone(memory_format=torch.contiguous_format)
     return t
-
-
-@triton.jit
-def _ld(ptr, off, D, CH: tl.constexpr):
-    c = off + tl.arange(0, CH)
-    return tl.load(ptr + c, mask=c < D, other=0.0).to(tl.float32)
-
-
-@triton.jit
-def _st(ptr, off, D, val, CH: tl.constexpr):
-    c = off + tl.arange(0, CH)
-    tl.store(ptr + c, val.to(tl.bfloat16), mask=c < D)
 
 
 @triton.jit
@@ -263,11 +254,6 @@ def _minimax_h3_adaln_pow2_bf16_kernel(
         mask=mask,
         eviction_policy="evict_first",
     )
-
-
-def h3_adaln_supported(hidden_size: int, dtype: torch.dtype) -> bool:
-    """BF16 on CUDA with a hidden size within the supported fused AdaLN bound."""
-    return dtype == torch.bfloat16 and torch.cuda.is_available() and hidden_size <= 6 * _CH
 
 
 def _launch_impl(

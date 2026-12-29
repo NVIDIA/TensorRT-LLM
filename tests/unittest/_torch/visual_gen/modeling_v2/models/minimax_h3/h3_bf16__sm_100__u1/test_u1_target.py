@@ -174,6 +174,51 @@ def test_u1_qkv_qk_rope_and_vae_ops_contracts_and_references() -> None:
     torch.testing.assert_close(sw, (up * F.silu(gate)).to(torch.float16), atol=1e-3, rtol=1e-3)
 
 
+@pytest.mark.cpu_only
+def test_u1_runtime_state_isolation_lifecycle_and_cleanup() -> None:
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.runtime_state import (
+        U1RuntimeState,
+        get_u1_runtime_state,
+        u1_runtime_state_context,
+    )
+
+    assert get_u1_runtime_state() is None
+    st_a, st_b = U1RuntimeState(), U1RuntimeState()
+    st_a.adaln_plan_cache[("k",)] = ["v"]
+    with u1_runtime_state_context(st_a):
+        assert get_u1_runtime_state() is st_a
+        with u1_runtime_state_context(st_b):
+            assert get_u1_runtime_state() is st_b
+        assert get_u1_runtime_state() is st_a
+    assert get_u1_runtime_state() is None
+    st_a.cleanup()
+    assert not st_a.adaln_plan_cache
+
+    seen: list[object] = []
+    pipe = MiniMaxH3Bf16Sm100U1Pipeline.__new__(MiniMaxH3Bf16Sm100U1Pipeline)
+    pipe._runtime_state = st_b
+    with patch.object(H3PipelineBase, "wake_up", lambda _self: seen.append(get_u1_runtime_state())):
+        pipe.wake_up()
+    with patch.object(
+        MiniMaxH3Bf16Sm100U1Pipeline,
+        "_forward_impl",
+        lambda _self, **_kw: seen.append(get_u1_runtime_state()),
+    ):
+        pipe._forward(
+            prompt="p",
+            seed=0,
+            height=64,
+            width=64,
+            num_frames=1,
+            frame_rate=24.0,
+            num_inference_steps=1,
+        )
+    assert seen == [st_b, st_b]
+    assert get_u1_runtime_state() is None
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(0)

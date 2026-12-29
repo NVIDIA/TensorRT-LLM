@@ -9,7 +9,6 @@ from ...kernels.sdpa_flashinfer_cute import (
 )
 from ..kernels.dit_attn_cute import (
     can_use_dit_attn_cute,
-    dump_runtime_retry_counters,
     finalize_dit_attn_warmup_routing,
     prewarm_dit_attn_cute,
     register_dit_attn_layer_norm_bounds,
@@ -25,7 +24,6 @@ from ..kernels.ulysses_p2p_scatter import (
     H3RuntimeLayerFmhaPlan,
     end_closed_loop_window_step,
     flush_closed_loop_window_timing,
-    frac_qkv_slot_layout,
     set_runtime_fmha_plans,
     start_closed_loop_step_timing,
     start_closed_loop_window_step,
@@ -39,12 +37,10 @@ __all__ = [
     "NUM_HEADS",
     "OVERLAP_MIN_LOCAL_ROWS",
     "can_use_dit_attn_cute",
-    "dump_runtime_retry_counters",
     "end_closed_loop_window_step",
     "finalize_dit_attn_warmup_routing",
     "flashinfer_cute_dsl_sdpa_available",
     "flush_closed_loop_window_timing",
-    "frac_qkv_slot_layout",
     "get_ulysses_p2p_workspace",
     "prewarm_dit_attn_cute",
     "prewarm_p2p_output_overlap_kernels",

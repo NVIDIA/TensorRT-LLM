@@ -15,13 +15,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 import types
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from weakref import WeakKeyDictionary
 
 import torch
 import torch.nn.functional as F
@@ -62,10 +60,10 @@ from ..ops.vae import (
     vae_extra_fusions_enabled,
     vae_rmsnorm_mode_name,
 )
+from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
 from .tiled_vae import TiledAutoencoderKLMiniMaxH3
 
 _ROPE_CACHE_MAX_ENTRIES = 16
-_AUDIO_DIRECT_WARM_KEYS: set[tuple] = set()
 
 
 class MiniMaxH3FusedVideoAttnProcessor:
@@ -729,8 +727,8 @@ def _prepare_vae_decoder(vae: TiledAutoencoderKLMiniMaxH3) -> None:
 
 
 def _audio_vae_mode() -> str:
-    """Active Audio VAE execution mode (default ``fp32_fused``)."""
-    return os.environ.get("TLLM_H3_AUDIO_VAE_MODE", "fp32_fused").strip().lower() or "fp32_fused"
+    """Active Audio VAE execution mode (``fp32_fused``)."""
+    return "fp32_fused"
 
 
 def _is_eligible_audio_activation1d(module: torch.nn.Module) -> bool:
@@ -863,24 +861,22 @@ class _AudioGraphState:
     stream: torch.cuda.Stream | None = None
 
 
-_LATENTS_NORM_CACHE: WeakKeyDictionary[object, dict[tuple, tuple[torch.Tensor, torch.Tensor]]] = (
-    WeakKeyDictionary()
-)
-_AUDIO_GRAPH_STATES: WeakKeyDictionary[object, _AudioGraphState] = WeakKeyDictionary()
 _DEFER_AUDIO_CLONE_VAE: ContextVar[object | None] = ContextVar(
     "_h3_defer_audio_clone_vae", default=None
 )
 
 
 def _get_audio_graph_state(audio_vae, *, create: bool) -> _AudioGraphState | None:
-    try:
-        state = _AUDIO_GRAPH_STATES.get(audio_vae)
-    except TypeError:
-        return None
-    if state is None and create:
-        state = _AudioGraphState()
-        _AUDIO_GRAPH_STATES[audio_vae] = state
-    return state
+    key = id(audio_vae)
+    if create:
+        rt = ensure_u8_runtime_state()
+        state = rt.audio_graph_states.get(key)
+        if state is None:
+            state = _AudioGraphState()
+            rt.audio_graph_states[key] = state
+        return state
+    rt = get_u8_runtime_state()
+    return rt.audio_graph_states.get(key) if rt is not None else None
 
 
 @contextmanager
@@ -895,29 +891,29 @@ def defer_audio_vae_clone(audio_vae) -> Iterator[None]:
 
 def cleanup_vae_caches(vae=None) -> None:
     """Release cached latent normalization tensors for ``vae`` (or all VAEs if ``None``)."""
-    if vae is None:
-        _LATENTS_NORM_CACHE.clear()
+    rt = get_u8_runtime_state()
+    if rt is None:
         return
-    try:
-        _LATENTS_NORM_CACHE.pop(vae, None)
-    except TypeError:
-        pass
+    if vae is None:
+        rt.latents_norm_cache.clear()
+        return
+    rt.latents_norm_cache.pop(id(vae), None)
 
 
 def cleanup_audio_vae_graphs(audio_vae=None) -> None:
     """Release private CUDA graphs, static buffers, and pools for ``audio_vae`` (or all)."""
-    _AUDIO_DIRECT_WARM_KEYS.clear()
+    rt = get_u8_runtime_state()
+    if rt is None:
+        return
+    rt.audio_direct_warm_keys.clear()
     if audio_vae is None:
-        for state in list(_AUDIO_GRAPH_STATES.values()):
+        for state in list(rt.audio_graph_states.values()):
             state.cache.clear()
             state.pool = None
             state.stream = None
-        _AUDIO_GRAPH_STATES.clear()
+        rt.audio_graph_states.clear()
         return
-    try:
-        state = _AUDIO_GRAPH_STATES.pop(audio_vae, None)
-    except TypeError:
-        state = None
+    state = rt.audio_graph_states.pop(id(audio_vae), None)
     if state is not None:
         state.cache.clear()
         state.pool = None
@@ -928,13 +924,8 @@ def _get_cached_latents_norm(
     vae, device: torch.device, view_shape: tuple[int, ...]
 ) -> tuple[torch.Tensor, torch.Tensor]:
     key = (device, view_shape)
-    try:
-        cache = _LATENTS_NORM_CACHE.get(vae)
-        if cache is None:
-            cache = {}
-            _LATENTS_NORM_CACHE[vae] = cache
-    except TypeError:
-        cache = None
+    rt = get_u8_runtime_state()
+    cache = rt.latents_norm_cache.setdefault(id(vae), {}) if rt is not None else None
     if cache is not None and key in cache:
         return cache[key]
     mean = torch.tensor(vae.config.latents_mean, device=device).view(*view_shape)
@@ -1081,8 +1072,9 @@ def ensure_audio_vae_graph_captured(
         if audio_vae is None or device.type != "cuda" or not rows.is_cuda:
             return
         shape = (2, int(rows.shape[-1]), int(num_audio_latents))
+        rt = ensure_u8_runtime_state()
         key = _audio_graph_key(audio_vae, shape, rows.dtype, device)
-        if key is None or (id(audio_vae), key) in _AUDIO_DIRECT_WARM_KEYS:
+        if key is None or (id(audio_vae), key) in rt.audio_direct_warm_keys:
             return
         current = torch.cuda.current_stream(device)
         target = stream if stream is not None else current
@@ -1095,7 +1087,7 @@ def ensure_audio_vae_graph_captured(
         target.synchronize()
         if target != current:
             current.wait_stream(target)
-        _AUDIO_DIRECT_WARM_KEYS.add((id(audio_vae), key))
+        rt.audio_direct_warm_keys.add((id(audio_vae), key))
         return
     if audio_vae is None or device.type != "cuda" or not rows.is_cuda:
         return

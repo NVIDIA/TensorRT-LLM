@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 import torch
 import triton
@@ -1095,23 +1096,12 @@ def apply_vae_video_to_uint8(
 # 9. Lossless FP16 SM100 Video VAE D=64 Attention (FlashAttention-4)
 # =============================================================================
 
-_VAE_FA4_FWD = None
-_VAE_FA4_CHECKED = False
 _VAE_FA4_D64_CLC_RUNNERS: dict[tuple[torch.dtype, int, int, int, int, bool], object] = {}
-_VAE_FA4_D64_CLC_LOGGED: bool = False
-_VAE_FA4_D64_CLC_STATS: dict[str, int] = {"calls": 0, "compiles": 0, "fallbacks": 0}
-
-
-def get_vae_d64_fa4_clc_stats() -> dict[str, int]:
-    """Return runtime dispatch/compile counters for the SM100 D=64 FA4 CLC fast path."""
-    return dict(_VAE_FA4_D64_CLC_STATS)
 
 
 def cleanup_vae_attention_caches() -> None:
-    """Release cached Video VAE attention state."""
-    global _VAE_FA4_D64_CLC_LOGGED
+    """Release cached Video VAE compiled FA4 CLC runners."""
     _VAE_FA4_D64_CLC_RUNNERS.clear()
-    _VAE_FA4_D64_CLC_LOGGED = False
 
 
 def vae_attention_backend_name() -> str:
@@ -1119,21 +1109,17 @@ def vae_attention_backend_name() -> str:
     return "fa4"
 
 
+@lru_cache(maxsize=1)
 def _get_fa4_fwd():
-    global _VAE_FA4_FWD, _VAE_FA4_CHECKED
-    if _VAE_FA4_CHECKED:
-        return _VAE_FA4_FWD
-    _VAE_FA4_CHECKED = True
     try:
         from flash_attn.cute.interface import _flash_attn_fwd
 
         from ....catalog.attention.flash_attention_4 import flash_attention_4 as _fa4_cat
 
         _ = _fa4_cat
-        _VAE_FA4_FWD = _flash_attn_fwd
+        return _flash_attn_fwd
     except (AttributeError, ImportError, OSError):
-        _VAE_FA4_FWD = None
-    return _VAE_FA4_FWD
+        return None
 
 
 def _get_fa4_d64_clc_runner(
@@ -1260,7 +1246,6 @@ def _get_fa4_d64_clc_runner(
             return out_buf
 
         _VAE_FA4_D64_CLC_RUNNERS[cache_key] = _run
-        _VAE_FA4_D64_CLC_STATS["compiles"] += 1
         return _run
     except (ImportError, OSError, AttributeError, RuntimeError):
         return None
@@ -1288,7 +1273,6 @@ def apply_vae_attention_fp16(
     s0_s1_barrier: bool = False,
 ) -> torch.Tensor:
     """Run FlashAttention-4 self-attention on contiguous BSHD FP16/BF16 ``(q, k, v)``."""
-    global _VAE_FA4_D64_CLC_LOGGED
     selected = vae_attention_backend_name() if backend is None else backend.strip().lower()
     if selected != "fa4":
         raise ValueError(f"Unsupported Video VAE attention backend: {selected!r}")
@@ -1315,31 +1299,7 @@ def apply_vae_attention_fp16(
             s0_s1_barrier=s0_s1_barrier,
         )
         if runner is not None:
-            out = runner(q_c, k_c, v_c)
-            _VAE_FA4_D64_CLC_STATS["calls"] += 1
-            if not _VAE_FA4_D64_CLC_LOGGED:
-                _VAE_FA4_D64_CLC_LOGGED = True
-                dev_idx = (
-                    q_c.device.index
-                    if q_c.device.index is not None
-                    else torch.cuda.current_device()
-                )
-                if dev_idx == 0:
-                    import logging
-
-                    logging.getLogger(__name__).info(
-                        "H3VaeD64Fa4Clc[dev=0]: active fa4_clc "
-                        "(ex2_emu_freq=%d, ex2_emu_start_frg=%d, s0_s1_barrier=%s, "
-                        "compiles=%d, shape=%s, dtype=%s)",
-                        int(ex2_emu_freq),
-                        int(ex2_emu_start_frg),
-                        bool(s0_s1_barrier),
-                        _VAE_FA4_D64_CLC_STATS["compiles"],
-                        tuple(q_c.shape),
-                        str(q_c.dtype),
-                    )
-            return out
-        _VAE_FA4_D64_CLC_STATS["fallbacks"] += 1
+            return runner(q_c, k_c, v_c)
 
     fa4_fwd = _get_fa4_fwd()
     if fa4_fwd is None:

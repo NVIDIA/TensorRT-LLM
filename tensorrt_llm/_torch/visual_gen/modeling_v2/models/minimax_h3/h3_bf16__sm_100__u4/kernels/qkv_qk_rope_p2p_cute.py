@@ -22,7 +22,7 @@ Epilogue and tile-scheduler design:
      drain each 32 KB head contiguously to one peer with zero straddling and zero prepack bloat.
 """
 
-from typing import Any
+import ctypes
 
 import torch
 import torch.distributed as dist
@@ -48,13 +48,13 @@ from ...kernels.qkv_qk_rope_cute import (
     _ensure_aligned_contiguous,
     qkv_qk_rope_cute,
 )
+from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
 from .dit_attn_cute import needs_layer_wide_runtime_poly_cert, producer_norm_cert_env_enabled
 from .ulysses_p2p_scatter import (
     _DEFAULT_TIMEOUT_MS,
     PRODUCER_NORM_MAX_HEADS,
     PRODUCER_NORM_MAX_M_TILES,
     _get_workspace,
-    frac_qkv_slot_layout,
     get_registered_group,
     get_runtime_fmha_plan,
     get_runtime_token_shard,
@@ -384,141 +384,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
                     v4 = _ld_shared_v4(smem_ptr + step * 2048)
                     _st_v4_cs(dst_ptr + Int64(step) * row_step_bytes, v4)
 
-    @cute.jit
-    def _map_head_w4_frac(head: Int32, o1: Int32, o2: Int32, o3: Int32, o4: Int32):
-        # Map global head index in [0, NUM_HEADS) for hybrid fractional-Q Ulysses-4:
-        #   head <  o4 -> integer Ulysses head on peer in {0..3}
-        #   head >= o4 -> shared-Q head (is_shared=1, hloc=head-o4, pheads=NUM_HEADS-o4)
-        is_shared = Int32(0)
-        peer = Int32(0)
-        h_start = Int32(0)
-        pheads = o1
-        if head >= o1:
-            peer = Int32(1)
-            h_start = o1
-            pheads = o2 - o1
-        if head >= o2:
-            peer = Int32(2)
-            h_start = o2
-            pheads = o3 - o2
-        if head >= o3:
-            peer = Int32(3)
-            h_start = o3
-            pheads = o4 - o3
-        if head >= o4:
-            is_shared = Int32(1)
-            peer = Int32(0)
-            h_start = o4
-            pheads = Int32(NUM_HEADS) - o4
-        return is_shared, peer, head - h_start, pheads
-
-    @cute.jit
-    def _drain_head_to_peer_nhd_frac(
-        sc_base: Int32,
-        mPeerPtrs: cute.Tensor,
-        is_shared: Int32,
-        peer_base: Int64,
-        region: Int32,
-        hloc: Int32,
-        s_total: Int32,
-        row_offset: Int32,
-        peer_heads: Int32,
-        h_int_max: Int32,
-        q1: Int32,
-        q2: Int32,
-        q3: Int32,
-        q4: Int32,
-        seq_len: Int32,
-        cta_m_blk: Int32,
-        tidx: Int32,
-        me_rank: cutlass.Constexpr,
-    ):
-        # Hybrid fractional-Q slot layout on peer p:
-        #   [0, 3*S*h_int_p*256):                 qkv_main [3, 1, S, h_int_p, 128]
-        #   sh_base = 3*S*h_int_max*256:
-        #   [sh_base, +S*h_sh*256):               k_sh [1, S, h_sh, 128] (4-peer multicast)
-        #   [sh_base+S*h_sh*256, +S*h_sh*256):    v_sh [1, S, h_sh, 128] (4-peer multicast)
-        #   [sh_base+2*S*h_sh*256, +q_p*h_sh*256):q_sh [1, q_p, h_sh, 128] (routed by q1..q4)
-        lane_c = tidx % 16
-        row_base = tidx // 16  # 0..7
-        swiz_c = (lane_c + row_base) % 16
-        smem_ptr = sc_base + row_base * 256 + swiz_c * 16
-        row0 = cta_m_blk * 128 + row_base
-        row_g0 = Int64(row_offset) + Int64(row0)
-        if is_shared == 0:
-            dst_ptr = (
-                peer_base
-                + ((Int64(region) * Int64(s_total) + row_g0) * Int64(peer_heads) + Int64(hloc))
-                * Int64(256)
-                + Int64(lane_c * 16)
-            )
-            row_step_bytes = Int64(peer_heads) * Int64(8 * 256)
-            for step in cutlass.range_constexpr(16):
-                if row0 + step * 8 < seq_len:
-                    v4 = _ld_shared_v4(smem_ptr + step * 2048)
-                    _st_v4_cs(dst_ptr + Int64(step) * row_step_bytes, v4)
-        else:
-            sh_base_bytes = Int64(3) * Int64(s_total) * Int64(h_int_max) * Int64(256)
-            if region != 0:
-                # K (region=1) / V (region=2): rank-rotated 4-peer multicast (compile-time index).
-                p_rot0 = Int64(mPeerPtrs[cutlass.const_expr((me_rank + 1) % 4)])
-                p_rot1 = Int64(mPeerPtrs[cutlass.const_expr((me_rank + 2) % 4)])
-                p_rot2 = Int64(mPeerPtrs[cutlass.const_expr((me_rank + 3) % 4)])
-                p_rot3 = Int64(mPeerPtrs[cutlass.const_expr(me_rank % 4)])
-                kv_off_bytes = (
-                    sh_base_bytes
-                    + (
-                        (Int64(region - 1) * Int64(s_total) + row_g0) * Int64(peer_heads)
-                        + Int64(hloc)
-                    )
-                    * Int64(256)
-                    + Int64(lane_c * 16)
-                )
-                row_step_bytes = Int64(peer_heads) * Int64(8 * 256)
-                for step in cutlass.range_constexpr(16):
-                    if row0 + step * 8 < seq_len:
-                        v4 = _ld_shared_v4(smem_ptr + step * 2048)
-                        off = kv_off_bytes + Int64(step) * row_step_bytes
-                        _st_v4_cs(p_rot0 + off, v4)
-                        _st_v4_cs(p_rot1 + off, v4)
-                        _st_v4_cs(p_rot2 + off, v4)
-                        _st_v4_cs(p_rot3 + off, v4)
-            else:
-                # Q (region=0): route each valid row_g < q4 to its single owning Q peer.
-                p0 = Int64(mPeerPtrs[0])
-                p1 = Int64(mPeerPtrs[1])
-                p2 = Int64(mPeerPtrs[2])
-                p3 = Int64(mPeerPtrs[3])
-                q_section_base = sh_base_bytes + Int64(2) * Int64(s_total) * Int64(
-                    peer_heads
-                ) * Int64(256)
-                for step in cutlass.range_constexpr(16):
-                    r_loc = row0 + step * 8
-                    if r_loc < seq_len:
-                        row_g = row_offset + r_loc
-                        if row_g < q4:
-                            v4 = _ld_shared_v4(smem_ptr + step * 2048)
-                            dst_base = p0
-                            q_start = Int32(0)
-                            if row_g >= q1:
-                                dst_base = p1
-                                q_start = q1
-                            if row_g >= q2:
-                                dst_base = p2
-                                q_start = q2
-                            if row_g >= q3:
-                                dst_base = p3
-                                q_start = q3
-                            local_q_row = row_g - q_start
-                            dst_q_ptr = (
-                                dst_base
-                                + q_section_base
-                                + (Int64(local_q_row) * Int64(peer_heads) + Int64(hloc))
-                                * Int64(256)
-                                + Int64(lane_c * 16)
-                            )
-                            _st_v4_cs(dst_q_ptr, v4)
-
     class FusedQKVNormRopeP2P:
         def __init__(
             self,
@@ -532,7 +397,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
             cluster_m: int = CLUSTER_M,
             heads_first: bool = True,
             tail_heads: int = 0,
-            frac_mode: bool = False,
             emit_norm_max: bool = False,
         ):
             ws_int = int(world_size)
@@ -544,9 +408,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
             self.world_size = ws_int
             self.heads_per_rank = NUM_HEADS // ws_int
             self.heads_first = bool(heads_first)
-            self.frac_mode = bool(frac_mode)
-            if self.frac_mode and (ws_int != 4 or self.heads_first):
-                raise ValueError("frac_mode=True requires world_size=4 and heads_first=False.")
             tail_int = int(tail_heads)
             if tail_int < 0 or tail_int >= NUM_HEADS:
                 raise ValueError(
@@ -554,13 +415,9 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
                 )
             if tail_int > 0 and self.heads_first:
                 raise ValueError("tail_heads > 0 requires NHD layout (heads_first=False).")
-            if self.frac_mode and tail_int > 0:
-                raise ValueError("frac_mode=True is mutually exclusive with tail_heads > 0.")
             self.emit_norm_max = bool(emit_norm_max)
-            if self.emit_norm_max and (self.frac_mode or self.heads_first or ws_int != 4):
-                raise ValueError(
-                    "emit_norm_max=True requires world_size=4, heads_first=False, and frac_mode=False."
-                )
+            if self.emit_norm_max and (self.heads_first or ws_int != 4):
+                raise ValueError("emit_norm_max=True requires world_size=4 and heads_first=False.")
             self.tail_heads = tail_int
             self.shift_nl = (self.me_rank * self.heads_per_rank + 1) // 2
             self.full_m_max_seq_len = int(full_m_max_seq_len)
@@ -1046,17 +903,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
                     # (14, 28, 42) and uneven per-layer head rotation with zero extra copies.
                     head0 = nl * 2
                     head1 = head0 + 1
-                    is_sh0 = Int32(0)
-                    is_sh1 = Int32(0)
-                    if cutlass.const_expr(self.frac_mode):
-                        is_sh0, peer0, hloc0, pheads0 = _map_head_w4_frac(head0, o1, o2, o3, o4)
-                        plane0 = region * pheads0 + hloc0
-                        pbase0 = Int64(mPeerPtrs[peer0])
-
-                        is_sh1, peer1, hloc1, pheads1 = _map_head_w4_frac(head1, o1, o2, o3, o4)
-                        plane1 = region * pheads1 + hloc1
-                        pbase1 = Int64(mPeerPtrs[peer1])
-                    elif cutlass.const_expr(self.world_size == 4):
+                    if cutlass.const_expr(self.world_size == 4):
                         peer0, hloc0, pheads0 = _map_head_w4(head0, o1, o2, o3)
                         plane0 = region * pheads0 + hloc0
                         pbase0 = Int64(mPeerPtrs[peer0])
@@ -1083,7 +930,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
                             pbase1 = Int64(mPeerPtrs[peer1])
                             pheads1 = pheads0
 
-                    is_shareds = [is_sh0, is_sh1]
                     pbases = [pbase0, pbase1]
                     planes = [plane0, plane1]
                     hlocs = [hloc0, hloc1]
@@ -1221,28 +1067,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
                                             pbases[h] + norm_byte_offset + norm_idx * Int64(4),
                                             tile_max,
                                         )
-                            if cutlass.const_expr(self.frac_mode):
-                                _drain_head_to_peer_nhd_frac(
-                                    sc_base,
-                                    mPeerPtrs,
-                                    is_shareds[h],
-                                    pbases[h],
-                                    region,
-                                    hlocs[h],
-                                    s_total,
-                                    row_offset,
-                                    pheads[h],
-                                    h_int_max,
-                                    q1,
-                                    q2,
-                                    q3,
-                                    q4,
-                                    seq_len,
-                                    cta_m_blk,
-                                    tidx,
-                                    self.me_rank,
-                                )
-                            elif cutlass.const_expr(self.heads_first):
+                            if cutlass.const_expr(self.heads_first):
                                 _drain_head_to_peer(
                                     sc_base,
                                     pbases[h],
@@ -1299,28 +1124,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
                                     acc_pipeline.consumer_release(acc_consumer_state)
 
                             epi_barrier.arrive_and_wait()
-                            if cutlass.const_expr(self.frac_mode):
-                                _drain_head_to_peer_nhd_frac(
-                                    sc_base,
-                                    mPeerPtrs,
-                                    is_shareds[h],
-                                    pbases[h],
-                                    region,
-                                    hlocs[h],
-                                    s_total,
-                                    row_offset,
-                                    pheads[h],
-                                    h_int_max,
-                                    q1,
-                                    q2,
-                                    q3,
-                                    q4,
-                                    seq_len,
-                                    cta_m_blk,
-                                    tidx,
-                                    self.me_rank,
-                                )
-                            elif cutlass.const_expr(self.heads_first):
+                            if cutlass.const_expr(self.heads_first):
                                 _drain_head_to_peer(
                                     sc_base,
                                     pbases[h],
@@ -1378,16 +1182,18 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
 
 
 _cache = {}
-_verified_compile_keys: set[tuple[str, tuple]] = set()
 
 
 def reset_qkv_p2p_compile_state(group_name: str | None = None) -> None:
-    """Clear coordinated compile-verification keys and reset the P2P fallback flag."""
+    """Clear coordinated compile-verification keys."""
+    state = get_u4_runtime_state()
+    if state is None:
+        return
     if group_name is None:
-        _verified_compile_keys.clear()
+        state.qkv_p2p_verified_compile_keys.clear()
     else:
-        for entry in [key for key in _verified_compile_keys if key[0] == group_name]:
-            _verified_compile_keys.discard(entry)
+        for entry in [key for key in state.qkv_p2p_verified_compile_keys if key[0] == group_name]:
+            state.qkv_p2p_verified_compile_keys.discard(entry)
 
 
 def _make_qkv_p2p_shared_key(
@@ -1396,7 +1202,6 @@ def _make_qkv_p2p_shared_key(
     heads_first: bool,
     world_size: int,
     tail_heads: int = 0,
-    frac_mode: bool = False,
     emit_norm_max: bool = False,
 ) -> tuple:
     """Build a rank- and device-index-invariant compile coordination key across peer ranks."""
@@ -1410,7 +1215,6 @@ def _make_qkv_p2p_shared_key(
         bool(heads_first),
         int(world_size),
         int(tail_heads),
-        bool(frac_mode),
         bool(emit_norm_max),
     )
 
@@ -1430,8 +1234,9 @@ def _coordinate_qkv_p2p_compile(
     ``dist.all_reduce(MIN)`` on the registered Ulysses group so either every rank enters the
     P2P slot/barrier together or every rank disables fused P2P and takes the unfused fallback.
     """
+    state = ensure_u4_runtime_state()
     verify_key = (group_name, shared_key)
-    if verify_key in _verified_compile_keys:
+    if verify_key in state.qkv_p2p_verified_compile_keys:
         return compile_fn()
 
     fn = None
@@ -1439,7 +1244,17 @@ def _coordinate_qkv_p2p_compile(
     try:
         fn = compile_fn()
         local_ok = 1 if fn is not None else 0
-    except Exception as exc:  # noqa: BLE001
+    except (
+        RuntimeError,
+        OSError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        ImportError,
+        KeyError,
+        AssertionError,
+        ctypes.ArgumentError,
+    ) as exc:
         logger.warning(
             f"H3QkvP2PCute compile failed locally (group={group_name!r}, key={shared_key}): {exc}"
         )
@@ -1457,7 +1272,7 @@ def _coordinate_qkv_p2p_compile(
     if not all_ok:
         return None
 
-    _verified_compile_keys.add(verify_key)
+    state.qkv_p2p_verified_compile_keys.add(verify_key)
     return fn
 
 
@@ -1474,7 +1289,6 @@ def _get_compiled(
     group_m: int | None = None,
     full_m_max_seq_len: int | None = None,
     tail_heads: int = 0,
-    frac_mode: bool = False,
     emit_norm_max: bool = False,
 ):
     ws_int = int(world_size)
@@ -1483,7 +1297,6 @@ def _get_compiled(
             f"Unsupported world_size={world_size}; expected one of {SUPPORTED_WORLD_SIZES}."
         )
     tail_int = int(tail_heads)
-    frac_bool = bool(frac_mode)
     emit_norm_bool = bool(emit_norm_max)
     eff_group_m = int(P2P_GROUP_M_BY_WORLD[ws_int] if group_m is None else group_m)
     eff_full_m_max = int(FULL_M_MAX_SEQ_LEN if full_m_max_seq_len is None else full_m_max_seq_len)
@@ -1496,7 +1309,6 @@ def _get_compiled(
         eff_group_m,
         eff_full_m_max,
         tail_int,
-        frac_bool,
         emit_norm_bool,
     )
     fn = _cache.get(key)
@@ -1505,7 +1317,7 @@ def _get_compiled(
             mac = 148 // CLUSTER_M
             try:
                 mac = utils.HardwareInfo().get_max_active_clusters(CLUSTER_M)
-            except Exception:
+            except (RuntimeError, OSError, AttributeError, ValueError):
                 pass
             op = FusedQKVNormRopeP2P(
                 me_rank=me_rank,
@@ -1516,7 +1328,6 @@ def _get_compiled(
                 full_m_max_seq_len=eff_full_m_max,
                 heads_first=bool(heads_first),
                 tail_heads=tail_int,
-                frac_mode=frac_bool,
                 emit_norm_max=emit_norm_bool,
             )
             s_sym = cute.sym_int()
@@ -1563,13 +1374,7 @@ def _get_compiled(
             )
             _cache[key] = fn
             layout_tag = (
-                "HND"
-                if heads_first
-                else (
-                    "NHD_FRAC_SHARED_Q"
-                    if frac_bool
-                    else (f"NHD_SPLIT_TAIL{tail_int}" if tail_int > 0 else "NHD")
-                )
+                "HND" if heads_first else (f"NHD_SPLIT_TAIL{tail_int}" if tail_int > 0 else "NHD")
             )
             if emit_norm_bool:
                 layout_tag = f"{layout_tag}_NORMMAX"
@@ -1594,7 +1399,6 @@ def prewarm_qkv_qk_rope_p2p_cute(
     *,
     world_size: int = 4,
     tail_heads: int = 2,
-    include_frac: bool = False,
 ) -> int:
     """Eagerly compile SM100 QKV+QK-Norm+RoPE+P2P CuTe-DSL kernel(s) outside request timing."""
     if (
@@ -1614,7 +1418,6 @@ def prewarm_qkv_qk_rope_p2p_cute(
             heads_first=False,
             world_size=ws_int,
             tail_heads=int(tail_heads),
-            frac_mode=False,
             emit_norm_max=False,
         )
         if ws_int == 4 and producer_norm_cert_env_enabled():
@@ -1624,18 +1427,7 @@ def prewarm_qkv_qk_rope_p2p_cute(
                 heads_first=False,
                 world_size=4,
                 tail_heads=int(tail_heads),
-                frac_mode=False,
                 emit_norm_max=True,
-            )
-        if include_frac and ws_int == 4:
-            _get_compiled(
-                device,
-                int(me_rank),
-                heads_first=False,
-                world_size=4,
-                tail_heads=0,
-                frac_mode=True,
-                emit_norm_max=False,
             )
     return len(_cache)
 
@@ -1751,7 +1543,6 @@ def qkv_qk_rope_p2p_cute(
             heads_first=bool(heads_first),
             world_size=world_size,
             tail_heads=0,
-            frac_mode=False,
             emit_norm_max=False,
         )
         fn = _coordinate_qkv_p2p_compile(
@@ -1960,7 +1751,6 @@ def _run_qkv_qk_rope_p2p_split_impl(
             heads_first=False,
             world_size=world_size,
             tail_heads=tail_heads,
-            frac_mode=False,
             emit_norm_max=use_emit_norm,
         )
         fn = _coordinate_qkv_p2p_compile(
@@ -2123,248 +1913,6 @@ def _(
     return x.new_empty((3 * 1 * eff_s_total * eff_local_heads * HEAD_DIM,))
 
 
-def _fallback_frac_qkv_allgather(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_q: torch.Tensor,
-    weight_k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    group_name: str,
-    *,
-    o1: int,
-    o2: int,
-    o3: int,
-    o4: int,
-    q_offsets: tuple[int, int, int, int, int],
-    rank_offsets: tuple[int, ...],
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact PyTorch/NCCL fallback for fractional-Q QKV exchange when symm_mem/CuTe is unavailable."""
-    import torch.distributed as dist
-
-    from .ulysses_p2p_scatter import _GROUPS
-
-    group = _GROUPS[group_name]
-    rank = dist.get_rank(group)
-    world_size = dist.get_world_size(group)
-    q_2d, k_2d, v_2d = qkv_qk_rope_cute(x, weight, weight_q, weight_k, cos, sin)
-    seq_len = x.shape[0]
-    rank_rows = [int(rank_offsets[p + 1] - rank_offsets[p]) for p in range(world_size)]
-    max_rows = max(rank_rows)
-    qkv_loc = torch.stack(
-        (
-            q_2d.view(seq_len, NUM_HEADS, HEAD_DIM),
-            k_2d.view(seq_len, NUM_HEADS, HEAD_DIM),
-            v_2d.view(seq_len, NUM_HEADS, HEAD_DIM),
-        ),
-        dim=0,
-    )  # [3, M_r, 56, 128]
-    if seq_len < max_rows:
-        pad = qkv_loc.new_zeros((3, max_rows - seq_len, NUM_HEADS, HEAD_DIM))
-        qkv_send = torch.cat((qkv_loc, pad), dim=1).contiguous()
-    else:
-        qkv_send = qkv_loc.contiguous()
-    gathered = [torch.empty_like(qkv_send) for _ in range(world_size)]
-    dist.all_gather(gathered, qkv_send, group=group)
-    full_qkv = torch.cat([gathered[p][:, : rank_rows[p]] for p in range(world_size)], dim=1)
-    cuts = (0, o1, o2, o3, o4)
-    h_start, h_end = cuts[rank], cuts[rank + 1]
-    qkv_main = full_qkv[:, :, h_start:h_end, :].unsqueeze(1).contiguous()
-    q_s, q_e = q_offsets[rank], q_offsets[rank + 1]
-    q_sh = full_qkv[0, q_s:q_e, o4:, :].unsqueeze(0).contiguous()
-    k_sh = full_qkv[1, :, o4:, :].unsqueeze(0).contiguous()
-    v_sh = full_qkv[2, :, o4:, :].unsqueeze(0).contiguous()
-    return qkv_main, q_sh, k_sh, v_sh
-
-
-def _run_qkv_qk_rope_p2p_frac_impl(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_q: torch.Tensor,
-    weight_k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    group_name: str,
-    *,
-    o1: int,
-    o2: int,
-    o3: int,
-    o4: int,
-    h_int_local: int,
-    h_int_max: int,
-    local_head_offset: int,
-    q_offsets: tuple[int, int, int, int, int],
-    s_total: int,
-    row_offset: int,
-    rank_offsets: tuple[int, ...],
-    layer_idx: int = -1,
-) -> tuple[Any, ...]:
-    """Fused QKV+QK-Norm+RoPE+P2P for hybrid fractional-Q (integer heads + shared-Q heads)."""
-    if x.ndim != 2 or x.shape[1] != K_DIM:
-        raise ValueError(f"Expected x [S, {K_DIM}], got {tuple(x.shape)}.")
-    if weight.shape != (N_QKV, K_DIM):
-        raise ValueError(f"Expected weight [{N_QKV}, {K_DIM}], got {tuple(weight.shape)}.")
-    h_shared = NUM_HEADS - int(o4)
-    if not (0 < o1 < o2 < o3 < o4 < NUM_HEADS) or h_shared <= 0:
-        raise ValueError(
-            f"Invalid frac cutoffs ({o1}, {o2}, {o3}, {o4}) for NUM_HEADS={NUM_HEADS}."
-        )
-
-    seq_len = x.shape[0]
-    eff_s_total = int(s_total) if s_total > 0 else seq_len * 4
-    q1, q2, q3, q4 = int(q_offsets[1]), int(q_offsets[2]), int(q_offsets[3]), int(q_offsets[4])
-    q_lens = (q1, q2 - q1, q3 - q2, q4 - q3)
-    q_max = max(q_lens)
-
-    _, _, _, _, _, req_qkv_bytes = frac_qkv_slot_layout(
-        s_total=eff_s_total,
-        h_int_local=h_int_local,
-        h_int_max=h_int_max,
-        h_shared=h_shared,
-        q_len_local=q_max,
-        q_max=q_max,
-        head_dim=HEAD_DIM,
-    )
-    req_out_bytes = max((req_qkv_bytes + 2) // 3, seq_len * NUM_HEADS * HEAD_DIM * 2)
-    ws = _get_workspace(
-        group_name, x.device, req_qkv_bytes=req_qkv_bytes, req_out_bytes=req_out_bytes
-    )
-    if (
-        _CUTE_DSL_AVAILABLE
-        and ws is not None
-        and ws.world_size == 4
-        and req_qkv_bytes <= ws.qkv_slot_bytes
-        and x.is_cuda
-        and weight.is_cuda
-        and weight_q.is_cuda
-        and weight_k.is_cuda
-        and cos.is_cuda
-        and sin.is_cuda
-        and weight.device == x.device
-        and weight_q.device == x.device
-        and weight_k.device == x.device
-        and cos.device == x.device
-        and sin.device == x.device
-        and x.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
-        and weight_q.dtype == torch.bfloat16
-        and weight_k.dtype == torch.bfloat16
-        and weight_q.shape == (HEAD_DIM,)
-        and weight_k.shape == (HEAD_DIM,)
-        and cos.shape == (seq_len, ROT)
-        and sin.shape == (seq_len, ROT)
-        and torch.cuda.get_device_capability(x.device)[0] >= 10
-    ):
-        eff_row_offset = int(row_offset) if row_offset >= 0 else ws.rank * seq_len
-        if eff_row_offset < 0 or eff_row_offset + seq_len > eff_s_total:
-            raise ValueError(
-                f"Invalid QKV frac P2P slice [{eff_row_offset}, {eff_row_offset + seq_len}) "
-                f"for s_total={eff_s_total}."
-            )
-        shared_key = _make_qkv_p2p_shared_key(
-            x.device,
-            heads_first=False,
-            world_size=4,
-            tail_heads=0,
-            frac_mode=True,
-            emit_norm_max=False,
-        )
-        fn = _coordinate_qkv_p2p_compile(
-            group_name,
-            shared_key,
-            x.device,
-            4,
-            lambda: _get_compiled(
-                x.device,
-                ws.rank,
-                heads_first=False,
-                world_size=4,
-                tail_heads=0,
-                frac_mode=True,
-            ),
-        )
-        if fn is not None:
-            x_c = _ensure_aligned_contiguous(x)
-            w_c = _ensure_aligned_contiguous(weight)
-            wq_c = _ensure_aligned_contiguous(weight_q)
-            wk_c = _ensure_aligned_contiguous(weight_k)
-            cos_f32 = cos if cos.dtype == torch.float32 else cos.float()
-            sin_f32 = sin if sin.dtype == torch.float32 else sin.float()
-            cos_c = _ensure_aligned_contiguous(cos_f32)
-            sin_c = _ensure_aligned_contiguous(sin_f32)
-            slot, peer_ptrs, elem_offset = ws.next_qkv_slot()
-            with torch.cuda.device(x_c.device):
-                fn(
-                    x_c,
-                    w_c,
-                    wq_c,
-                    wk_c,
-                    cos_c,
-                    sin_c,
-                    peer_ptrs,
-                    int(o1),
-                    int(o2),
-                    int(o3),
-                    eff_s_total,
-                    eff_row_offset,
-                    int(o4),
-                    int(h_int_max),
-                    q1,
-                    q2,
-                    q3,
-                    q4,
-                    0,
-                    0,
-                )
-            record_phase_a_end(group_name, layer_idx)
-            ws.handle.barrier(channel=slot, timeout_ms=_DEFAULT_TIMEOUT_MS)
-            record_phase_b_start(group_name, layer_idx)
-            return (
-                "frac",
-                slot,
-                elem_offset,
-                eff_s_total,
-                int(h_int_local),
-                int(h_int_max),
-                int(h_shared),
-                int(o4),
-                q_offsets,
-                int(local_head_offset),
-                None,
-            )
-
-    record_phase_a_end(group_name, layer_idx)
-    fallback_qkv = _fallback_frac_qkv_allgather(
-        x,
-        weight,
-        weight_q,
-        weight_k,
-        cos,
-        sin,
-        group_name,
-        o1=int(o1),
-        o2=int(o2),
-        o3=int(o3),
-        o4=int(o4),
-        q_offsets=q_offsets,
-        rank_offsets=rank_offsets,
-    )
-    record_phase_b_start(group_name, layer_idx)
-    return (
-        "frac",
-        -1,
-        0,
-        eff_s_total,
-        int(h_int_local),
-        int(h_int_max),
-        int(h_shared),
-        int(o4),
-        q_offsets,
-        int(local_head_offset),
-        fallback_qkv,
-    )
-
-
 @torch.library.custom_op(
     "trtllm::minimax_h3_v2_qkv_qk_rope_p2p_split_slot_cute_u4",
     mutates_args=(),
@@ -2400,39 +1948,6 @@ def qkv_qk_rope_p2p_split_slot_cute(
     eff_s_total = int(token_shard.s_total) if token_shard is not None else x.shape[0] * world_size
     eff_row_offset = int(token_shard.row_offset) if token_shard is not None else -1
     plan = get_runtime_fmha_plan(group_name, layer_idx) if world_size == 4 else None
-
-    if plan is not None and plan.h_shared > 0:
-        rt_valid = get_runtime_valid_seq_len(group_name)
-        eff_s_valid = rt_valid if (0 < rt_valid <= eff_s_total) else eff_s_total
-        rank_offsets = (
-            token_shard.rank_offsets
-            if token_shard is not None
-            else tuple(p * x.shape[0] for p in range(world_size + 1))
-        )
-        q_offsets = plan.resolve_q_offsets(eff_s_valid, rank_offsets)
-        entry = _run_qkv_qk_rope_p2p_frac_impl(
-            x,
-            weight,
-            weight_q,
-            weight_k,
-            cos,
-            sin,
-            group_name,
-            o1=plan.o1,
-            o2=plan.o2,
-            o3=plan.o3,
-            o4=plan.o4,
-            h_int_local=plan.local_h_int,
-            h_int_max=plan.h_int_max,
-            local_head_offset=plan.local_head_offset,
-            q_offsets=q_offsets,
-            s_total=eff_s_total,
-            row_offset=eff_row_offset,
-            rank_offsets=rank_offsets,
-            layer_idx=layer_idx,
-        )
-        set_pending_split_qkv_slot(group_name, entry)
-        return x.new_empty((1,), dtype=torch.uint8)
 
     eff_tail = tail_heads
     eff_local_h = local_heads
@@ -2513,108 +2028,6 @@ def _(
     return x.new_empty((1,), dtype=torch.uint8)
 
 
-@torch.library.custom_op(
-    "trtllm::minimax_h3_v2_qkv_qk_rope_p2p_frac_slot_cute_u4",
-    mutates_args=(),
-    device_types="cuda",
-    tags=(torch.Tag.needs_fixed_stride_order,),
-)
-def qkv_qk_rope_p2p_frac_slot_cute(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_q: torch.Tensor,
-    weight_k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    group_name: str,
-    o1: int,
-    o2: int,
-    o3: int,
-    o4: int,
-    h_int_local: int,
-    h_int_max: int,
-    local_head_offset: int,
-    q1: int,
-    q2: int,
-    q3: int,
-    q4: int,
-    s_total: int = 0,
-    row_offset: int = -1,
-    layer_idx: int = -1,
-) -> torch.Tensor:
-    """Explicit fractional-Q QKV+QK-Norm+RoPE+P2P slot custom op (parity & microbench entry)."""
-    token_shard = get_runtime_token_shard(group_name, local_rows=x.shape[0], batch=1, world_size=4)
-    eff_s_total = (
-        int(s_total)
-        if s_total > 0
-        else (int(token_shard.s_total) if token_shard is not None else x.shape[0] * 4)
-    )
-    eff_row_offset = (
-        int(row_offset)
-        if row_offset >= 0
-        else (int(token_shard.row_offset) if token_shard is not None else -1)
-    )
-    rank_offsets = (
-        token_shard.rank_offsets
-        if token_shard is not None
-        else tuple(p * x.shape[0] for p in range(5))
-    )
-    q_offsets = (0, int(q1), int(q2), int(q3), int(q4))
-    entry = _run_qkv_qk_rope_p2p_frac_impl(
-        x,
-        weight,
-        weight_q,
-        weight_k,
-        cos,
-        sin,
-        group_name,
-        o1=int(o1),
-        o2=int(o2),
-        o3=int(o3),
-        o4=int(o4),
-        h_int_local=int(h_int_local),
-        h_int_max=int(h_int_max),
-        local_head_offset=int(local_head_offset),
-        q_offsets=q_offsets,
-        s_total=eff_s_total,
-        row_offset=eff_row_offset,
-        rank_offsets=rank_offsets,
-        layer_idx=int(layer_idx),
-    )
-    set_pending_split_qkv_slot(group_name, entry)
-    return x.new_empty((1,), dtype=torch.uint8)
-
-
-@qkv_qk_rope_p2p_frac_slot_cute.register_fake
-def _(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    weight_q: torch.Tensor,
-    weight_k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    group_name: str,
-    o1: int,
-    o2: int,
-    o3: int,
-    o4: int,
-    h_int_local: int,
-    h_int_max: int,
-    local_head_offset: int,
-    q1: int,
-    q2: int,
-    q3: int,
-    q4: int,
-    s_total: int = 0,
-    row_offset: int = -1,
-    layer_idx: int = -1,
-) -> torch.Tensor:
-    del weight, weight_q, weight_k, cos, sin, group_name
-    del o1, o2, o3, o4, h_int_local, h_int_max, local_head_offset
-    del q1, q2, q3, q4, s_total, row_offset, layer_idx
-    return x.new_empty((1,), dtype=torch.uint8)
-
-
 try:  # Enforce strict Inductor ordering for slot-handoff QKV P2P custom ops on PyTorch 2.6+.
     from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
 
@@ -2622,9 +2035,5 @@ try:  # Enforce strict Inductor ordering for slot-handoff QKV P2P custom ops on 
         torch.ops.trtllm.minimax_h3_v2_qkv_qk_rope_p2p_split_slot_cute_u4.default,
         _EffectType.ORDERED,
     )
-    _register_effectful_op(
-        torch.ops.trtllm.minimax_h3_v2_qkv_qk_rope_p2p_frac_slot_cute_u4.default,
-        _EffectType.ORDERED,
-    )
-except Exception:  # noqa: BLE001
+except (ImportError, AttributeError, RuntimeError):
     pass

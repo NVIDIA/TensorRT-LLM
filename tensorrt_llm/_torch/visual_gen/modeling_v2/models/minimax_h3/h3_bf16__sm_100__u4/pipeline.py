@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import os
+import contextvars
 import time
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -74,6 +74,7 @@ from .components.vae import (
 )
 from .ops.linear import register_h3_to_out_tunable_tactic
 from .ops.ulysses_qkv import cleanup_ulysses_p2p_workspaces
+from .runtime_state import U4RuntimeState, u4_runtime_state_context
 
 if TYPE_CHECKING:
     from .text_encoder import MiniMaxH3TensorParallelTextEncoder
@@ -185,8 +186,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         self._text_encoder_hidden_size: int | None = None
         self.workflow = pipeline_config.extra_attrs.get("workflow", "fl2va")
         self._error_coord_gloo_group = None
-        self._token_ids_pinned_buf: torch.Tensor | None = None
-        self._token_ids_transfer_event: torch.cuda.Event | None = None
+        self._runtime_state = U4RuntimeState()
         self._rng_executor: Optional[ThreadPoolExecutor] = None
         self._randn_video_buf: Optional[torch.Tensor] = None
         self._randn_audio_buf: Optional[torch.Tensor] = None
@@ -195,7 +195,8 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         self._h2d_staging_events: dict[str, torch.cuda.Event] = {}
         self._video_timesteps_cpu: Optional[list[float]] = None
         self._audio_timesteps_cpu: Optional[list[float]] = None
-        super().__init__(pipeline_config)
+        with u4_runtime_state_context(self._runtime_state):
+            super().__init__(pipeline_config)
         self._setup_error_coord_group()
 
     @property
@@ -242,31 +243,25 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             self.vae.eval()
 
     def post_load_weights(self) -> None:
-        super(H3PipelineBase, self).post_load_weights()
-        self._configure_scheduler_shifts()
-        if self.vae is not None and self.device.type == "cuda":
-            _prepare_vae_decoder(self.vae)
-        if self.audio_vae is not None:
-            removed = _prepare_audio_vae_decoder(self.audio_vae)
-            if removed:
-                logger.info(
-                    f"MiniMax-H3 audio VAE: folded {removed} weight_norm modules into static weights"
-                )
-        if self.transformer is not None and self.device.type == "cuda":
-            calibrate_and_apply_hetero_fmha(self.transformer)
-            prewarm_hetero_token_balance(self.transformer)
+        with u4_runtime_state_context(self._runtime_state):
+            super(H3PipelineBase, self).post_load_weights()
+            self._configure_scheduler_shifts()
+            if self.vae is not None and self.device.type == "cuda":
+                _prepare_vae_decoder(self.vae)
+            if self.audio_vae is not None:
+                removed = _prepare_audio_vae_decoder(self.audio_vae)
+                if removed:
+                    logger.info(
+                        f"MiniMax-H3 audio VAE: folded {removed} weight_norm modules into static weights"
+                    )
+            if self.transformer is not None and self.device.type == "cuda":
+                calibrate_and_apply_hetero_fmha(self.transformer)
+                prewarm_hetero_token_balance(self.transformer)
 
     def _setup_error_coord_group(self) -> None:
         """Create an optional CPU-only Gloo group for zero-GPU-stall Python error coordination."""
         self._error_coord_gloo_group = None
         if self.world_size <= 1 or not dist.is_initialized():
-            return
-        if os.environ.get("H3_GLOO_ERROR_COORD", "1").strip().lower() in (
-            "0",
-            "false",
-            "no",
-            "off",
-        ):
             return
         if not hasattr(dist, "is_gloo_available") or not dist.is_gloo_available():
             return
@@ -309,48 +304,6 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         if int(flag.item()) == 1:
             self._error_coord_gloo_group = gloo_pg
 
-    def _stage_token_ids_pinned(self, token_ids: list[int]) -> torch.Tensor:
-        """Stage prompt token IDs in a reusable pinned host buffer when explicitly enabled."""
-        if os.environ.get("H3_PINNED_H2D_STAGING", "0").strip().lower() not in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        ):
-            return torch.tensor([token_ids], dtype=torch.long, device=self.device)
-        num_tokens = len(token_ids)
-        if self.device.type != "cuda" or not torch.cuda.is_available():
-            return torch.tensor([token_ids], dtype=torch.long, device=self.device)
-        prev_event = getattr(self, "_token_ids_transfer_event", None)
-        if prev_event is not None:
-            if not prev_event.query():
-                prev_event.synchronize()
-            self._token_ids_transfer_event = None
-        with torch.inference_mode(False):
-            buf = getattr(self, "_token_ids_pinned_buf", None)
-            cap = max(512, num_tokens)
-            if buf is None or buf.numel() < num_tokens or not buf.is_pinned():
-                buf = torch.empty(cap, dtype=torch.long, pin_memory=prefer_pinned())
-                self._token_ids_pinned_buf = buf
-            view = buf[:num_tokens]
-            if num_tokens > 0:
-                view.copy_(torch.tensor(token_ids, dtype=torch.long))
-        return view.unsqueeze(0)
-
-    def _record_token_ids_transfer(self) -> None:
-        if (
-            getattr(self, "_token_ids_pinned_buf", None) is not None
-            and self.device.type == "cuda"
-            and torch.cuda.is_available()
-        ):
-            event = torch.cuda.Event()
-            event.record(torch.cuda.current_stream(self.device))
-            self._token_ids_transfer_event = event
-
-    def _release_token_ids_staging(self) -> None:
-        self._token_ids_pinned_buf = None
-        self._token_ids_transfer_event = None
-
     def _release_randn_buffers(self) -> None:
         self._randn_video_buf = None
         self._randn_audio_buf = None
@@ -382,9 +335,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             return torch.empty(tensor.shape, dtype=tensor.dtype, device=self.device)
         if tensor.is_pinned():
             return tensor.to(self.device, non_blocking=True)
-        if not force_pinned_stage and os.environ.get(
-            "H3_PINNED_H2D_STAGING", "0"
-        ).strip().lower() not in ("1", "true", "yes", "on"):
+        if not force_pinned_stage:
             return tensor.to(self.device)
         bufs = getattr(self, "_h2d_staging_bufs", None)
         if bufs is None:
@@ -439,44 +390,52 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         if self._sleep_manager is None:
             raise RuntimeError("Pipeline sleep was not enabled during loading")
         self._check_sleep_world_size()
-        self._release_token_ids_staging()
-        if self.vae is not None and hasattr(self.vae, "cleanup"):
-            self.vae.cleanup()
-        if self.audio_vae is not None:
-            cleanup_audio_vae_graphs(self.audio_vae)
-        if getattr(self, "text_encoder", None) is not None and hasattr(
-            self.text_encoder, "cleanup"
-        ):
-            self.text_encoder.cleanup()
-        invalidate_adaln_plan_cache(getattr(self, "transformer", None))
-        self._release_h2d_staging_buffers()
-        self._release_randn_buffers()
-        super().sleep()
+        with u4_runtime_state_context(self._runtime_state):
+            if self.vae is not None and hasattr(self.vae, "cleanup"):
+                self.vae.cleanup()
+            if self.audio_vae is not None:
+                cleanup_audio_vae_graphs(self.audio_vae)
+            if getattr(self, "text_encoder", None) is not None and hasattr(
+                self.text_encoder, "cleanup"
+            ):
+                self.text_encoder.cleanup()
+            invalidate_adaln_plan_cache(getattr(self, "transformer", None))
+            self._release_h2d_staging_buffers()
+            self._release_randn_buffers()
+            super().sleep()
+
+    def wake_up(self) -> None:
+        rt_state = getattr(self, "_runtime_state", None)
+        with u4_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            super().wake_up()
 
     def cleanup(self) -> None:
-        self._release_token_ids_staging()
-        if self.vae is not None:
-            if hasattr(self.vae, "cleanup"):
-                self.vae.cleanup()
-            cleanup_vae_caches(self.vae)
-        if self.audio_vae is not None:
-            cleanup_audio_vae_graphs(self.audio_vae)
-            cleanup_vae_caches(self.audio_vae)
-        if getattr(self, "text_encoder", None) is not None and hasattr(
-            self.text_encoder, "cleanup"
-        ):
-            self.text_encoder.cleanup()
-        invalidate_adaln_plan_cache(getattr(self, "transformer", None))
-        self._release_h2d_staging_buffers()
-        self._release_randn_buffers()
-        executor = getattr(self, "_rng_executor", None)
-        if executor is not None:
-            executor.shutdown(wait=True)
-            self._rng_executor = None
-        cleanup_ulysses_p2p_workspaces()
-        cleanup_flashinfer_cute_sdpa_caches()
-        self._audio_decode_stream = None
-        super().cleanup()
+        rt_state = getattr(self, "_runtime_state", None)
+        with u4_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            if self.vae is not None:
+                if hasattr(self.vae, "cleanup"):
+                    self.vae.cleanup()
+                cleanup_vae_caches(self.vae)
+            if self.audio_vae is not None:
+                cleanup_audio_vae_graphs(self.audio_vae)
+                cleanup_vae_caches(self.audio_vae)
+            if getattr(self, "text_encoder", None) is not None and hasattr(
+                self.text_encoder, "cleanup"
+            ):
+                self.text_encoder.cleanup()
+            invalidate_adaln_plan_cache(getattr(self, "transformer", None))
+            self._release_h2d_staging_buffers()
+            self._release_randn_buffers()
+            executor = getattr(self, "_rng_executor", None)
+            if executor is not None:
+                executor.shutdown(wait=True)
+                self._rng_executor = None
+            cleanup_ulysses_p2p_workspaces()
+            cleanup_flashinfer_cute_sdpa_caches()
+            if rt_state is not None:
+                rt_state.cleanup()
+            self._audio_decode_stream = None
+            super().cleanup()
 
     def _load_tensor_parallel_text_encoder(
         self,
@@ -504,13 +463,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         text_encoder.load_weights(weights)
         text_encoder = text_encoder.eval()
         text_encoder.set_cuda_graph_enabled(False)
-        compile_tp1 = os.environ.get("TRTLLM_H3_TE_TP1_COMPILE", "1").strip().lower() not in (
-            "0",
-            "false",
-            "no",
-            "off",
-        )
-        text_encoder.set_compiled_tp1_enabled(compile_tp1)
+        text_encoder.set_compiled_tp1_enabled(True)
         return text_encoder
 
     def _load_text_encoder(self, checkpoint_dir: str, device: torch.device, offloaded):
@@ -722,11 +675,9 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                     "text-only prompts; set text_encoder_tp_size=1 for requests "
                     "with Qwen3-VL vision inputs."
                 )
-            input_ids = self._stage_token_ids_pinned(token_ids)
+            input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
             with self.offloader.context_if_requested("text_encoder"):
-                out = self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
-            self._record_token_ids_transfer()
-            return out
+                return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
         if getattr(self, "_text_encoder_is_fused", False):
             if vision_inputs:
                 checkpoint_dir = getattr(self, "_text_encoder_checkpoint_dir", None)
@@ -745,39 +696,16 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 )
                 self._text_encoder_is_fused = False
                 return super()._encode_text_tokens(token_ids, vision_inputs)
-            input_ids = self._stage_token_ids_pinned(token_ids)
+            input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
             with self.offloader.context_if_requested("text_encoder"):
-                out = self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
-            self._record_token_ids_transfer()
-            return out
+                return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)
         return super()._encode_text_tokens(token_ids, vision_inputs)
 
     def _coalesce_pre_h2d_enabled(self) -> bool:
-        if self.device.type != "cuda" or not torch.cuda.is_available():
-            return False
-        if os.environ.get("H3_PINNED_H2D_STAGING", "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        ):
-            return False
-        return os.environ.get("H3_COALESCE_PRE_H2D", "1").strip().lower() not in (
-            "0",
-            "false",
-            "no",
-            "off",
-        )
+        return self.device.type == "cuda" and torch.cuda.is_available()
 
     def _pre_pinned_coalesced_h2d_enabled(self) -> bool:
-        if self.device.type != "cuda" or not torch.cuda.is_available():
-            return False
-        return os.environ.get("H3_PRE_PINNED_COALESCED_H2D", "1").strip().lower() not in (
-            "0",
-            "false",
-            "no",
-            "off",
-        )
+        return self.device.type == "cuda" and torch.cuda.is_available()
 
     def _set_timesteps_cpu(self, num_inference_steps: int) -> None:
         self.scheduler.set_timesteps(num_inference_steps, device="cpu")
@@ -841,12 +769,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
 
     @staticmethod
     def _pre_overlap_layout_prep_enabled() -> bool:
-        return os.environ.get("H3_PRE_OVERLAP_LAYOUT_PREP", "1").strip().lower() not in (
-            "0",
-            "false",
-            "no",
-            "off",
-        )
+        return True
 
     def _prepack_layout_and_timesteps_cpu(
         self,
@@ -1063,8 +986,9 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             self.audio_vae.config.latent_channels,
         )
         video_buf, audio_buf = self._acquire_cpu_randn_buffers(video_shape, audio_shape)
+        ctx = contextvars.copy_context()
         return self._get_rng_executor().submit(
-            self._fill_cpu_latents, video_buf, audio_buf, generator
+            ctx.run, self._fill_cpu_latents, video_buf, audio_buf, generator
         )
 
     def _finish_async_cpu_latents(
@@ -1087,12 +1011,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
 
     @staticmethod
     def _bcast_cpu_latents_enabled() -> bool:
-        return os.environ.get("H3_BCAST_CPU_LATENTS", "1").strip().lower() not in (
-            "0",
-            "false",
-            "no",
-            "off",
-        )
+        return True
 
     def _resolve_latent_bcast_group(self) -> tuple[Any, int, int] | None:
         """Return ``(group, group_rank, src_global_rank)`` when SP world_size > 1 on CUDA."""
@@ -1212,6 +1131,15 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         extra_latents=None,
     ):
         """Overlap Audio VAE decoding cleanly behind Video VAE decoding."""
+        with u4_runtime_state_context(self._runtime_state):
+            return self._decode_latents_impl(latents, decode_fn, extra_latents=extra_latents)
+
+    def _decode_latents_impl(
+        self,
+        latents: torch.Tensor,
+        decode_fn,
+        extra_latents=None,
+    ):
         vgm = self.pipeline_config.visual_gen_mapping if self._parallel_vae_enabled else None
         if self._parallel_vae_enabled:
             assert vgm is not None
@@ -1278,12 +1206,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 wave_done_event = torch.cuda.Event()
 
             rank0_global = dist.get_global_rank(vae_group, 0)
-            rank0_only_out = (
-                rank0_global == 0
-                and os.environ.get("TRTLLM_H3_VAE_RANK0_ONLY_OUTPUT", "1").strip().lower()
-                not in ("0", "false", "no", "off")
-                and hasattr(self.vae, "rank0_only_output_context")
-            )
+            rank0_only_out = rank0_global == 0 and hasattr(self.vae, "rank0_only_output_context")
             rank0_ctx = (
                 self.vae.rank0_only_output_context(True) if rank0_only_out else nullcontext()
             )
@@ -1294,9 +1217,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 audio_result_early: torch.Tensor | None = None
                 pre_audio_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
                 audio_done: torch.cuda.Event | None = None
-                audio_concurrent = os.environ.get(
-                    "TRTLLM_H3_AUDIO_CONCURRENT_VAE", "1"
-                ).strip().lower() not in ("0", "false", "no", "off")
+                audio_concurrent = True
                 audio_launched = False
                 denoise_done: torch.cuda.Event | None = None
                 if group_rank == 0:
@@ -1464,7 +1385,10 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         output_type: Literal["pt", "latent"] = "pt",
     ) -> PipelineOutput:
         manager = getattr(self, "_sleep_manager", None)
-        with manager.generation() if manager is not None else nullcontext():
+        with (
+            u4_runtime_state_context(self._runtime_state),
+            manager.generation() if manager is not None else nullcontext(),
+        ):
             return self._forward(
                 prompt=prompt,
                 seed=seed,
@@ -1565,9 +1489,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             )
             early_refined_text_embeds: Optional[torch.Tensor] = None
             can_early_refine = (
-                os.environ.get("H3_EARLY_REFINER_LAUNCH", "1").strip().lower()
-                not in ("0", "false", "no", "off")
-                and self.device.type == "cuda"
+                self.device.type == "cuda"
                 and self.transformer is not None
                 and hasattr(self.transformer, "prepare_refined_text_embeds")
                 and not getattr(self, "_transformer_quant_dispatchers", None)
@@ -2074,20 +1996,6 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                                 "this decodes to a blank output, so the result is rejected."
                             )
         finally:
-            if os.environ.get("TRTLLM_H3_DIT_ATTN_LOG_RETRY_COUNTERS", "0").strip().lower() not in (
-                "0",
-                "false",
-                "no",
-                "off",
-            ):
-                from .ops.dit_attn import dump_runtime_retry_counters
-
-                dump_runtime_retry_counters(
-                    device=denoise_video_init.device,
-                    group=sharded_plan.sharder.group if sharded_plan is not None else None,
-                    request_tag=f"S_video={int(latents.shape[0])},S_text={int(prompt_embeds.shape[1])}",
-                    reset=True,
-                )
             used_sharded_interstep = sharded_plan is not None
             adaln_plan = None
             sharded_plan = None
@@ -2162,6 +2070,10 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         )
 
     def torch_compile(self) -> None:
+        with u4_runtime_state_context(self._runtime_state):
+            self._torch_compile_impl()
+
+    def _torch_compile_impl(self) -> None:
         compile_options = _graph_off_compile_options()
         if self.transformer is not None and self.device.type == "cuda":
             calibrate_and_apply_hetero_fmha(self.transformer)
@@ -2223,6 +2135,10 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             set_audio_vae_graph_off_compile_enabled(self.audio_vae, bool(tc_config.enable))
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
+        with u4_runtime_state_context(self._runtime_state):
+            self._run_warmup_impl(height, width, num_frames, steps)
+
+    def _run_warmup_impl(self, height: int, width: int, num_frames: int, steps: int) -> None:
         if self.workflow != "ref2va":
             with self._coordinate_startup_errors("text_encoder_compile_warmup"):
                 if (

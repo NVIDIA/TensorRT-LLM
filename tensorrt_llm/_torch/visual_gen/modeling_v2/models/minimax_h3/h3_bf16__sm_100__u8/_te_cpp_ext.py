@@ -13,6 +13,7 @@ import stat
 import sys
 import sysconfig
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -23,16 +24,6 @@ from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 
 from ..kernels.text_qk_norm_rope import text_qk_norm_rope_kernel
 from ..kernels.text_swiglu import text_swiglu_kernel
-
-_EXT_MODULE: Any = None
-_EXT_MODULE_PATH: str | None = None
-
-
-def _env_flag(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 def _load_so_module(module_name: str, so_path: Path) -> Any:
@@ -56,37 +47,22 @@ def _source_build_key(source_path: Path) -> str:
     return hasher.hexdigest()[:16]
 
 
+@lru_cache(maxsize=1)
 def load_te_cpp_extension() -> Any:
-    global _EXT_MODULE, _EXT_MODULE_PATH
-    if _EXT_MODULE is not None:
-        return _EXT_MODULE
-
-    prebuilt_env = os.environ.get("H3_TE_CPP_PREBUILT_SO", "").strip()
-    if prebuilt_env:
-        prebuilt_path = Path(prebuilt_env)
-        if not prebuilt_path.is_file():
-            raise RuntimeError(f"H3_TE_CPP_PREBUILT_SO does not exist: {prebuilt_path}")
-        module_name = prebuilt_path.name.split(".", 1)[0]
-        _EXT_MODULE = _load_so_module(module_name, prebuilt_path)
-        _EXT_MODULE_PATH = str(prebuilt_path)
-        return _EXT_MODULE
-
     source_path = Path(__file__).resolve().parent / "csrc" / "te_cpp_runner.cpp"
     if not source_path.is_file():
         raise RuntimeError(f"Missing C++ runner source file: {source_path}")
 
     build_key = _source_build_key(source_path)
     module_name = f"h3_te_cpp_runner_{build_key}"
-    env_cache = os.environ.get("H3_TE_CPP_BUILD_DIR", "").strip()
     uid = os.getuid() if hasattr(os, "getuid") else None
-    default_root = Path(tempfile.gettempdir()) / (
+    cache_root = Path(tempfile.gettempdir()) / (
         f"h3_te_cpp_ext_cache_{uid}" if uid is not None else "h3_te_cpp_ext_cache"
     )
-    cache_root = Path(env_cache) if env_cache else default_root
-    if not env_cache and uid is not None and cache_root.is_symlink():
+    if uid is not None and cache_root.is_symlink():
         raise RuntimeError(f"Refusing symlinked TE C++ extension cache dir: {cache_root}")
     cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if not env_cache and uid is not None:
+    if uid is not None:
         root_st = os.lstat(cache_root)
         if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
             raise RuntimeError(
@@ -105,10 +81,10 @@ def load_te_cpp_extension() -> Any:
                     f"mode={oct(stat.S_IMODE(root_st.st_mode))}"
                 )
     build_dir = cache_root / build_key
-    if not env_cache and uid is not None and build_dir.is_symlink():
+    if uid is not None and build_dir.is_symlink():
         raise RuntimeError(f"Refusing symlinked TE C++ extension build dir: {build_dir}")
     build_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if not env_cache and uid is not None:
+    if uid is not None:
         b_st = os.lstat(build_dir)
         if stat.S_ISLNK(b_st.st_mode) or not stat.S_ISDIR(b_st.st_mode) or b_st.st_uid != uid:
             raise RuntimeError(f"Unsafe TE C++ extension build dir: {build_dir}")
@@ -128,13 +104,11 @@ def load_te_cpp_extension() -> Any:
                         raise RuntimeError(
                             f"Refusing TE C++ extension owned by another user: {cand_so}"
                         )
-                    _EXT_MODULE = _load_so_module(module_name, cand_so)
-                    _EXT_MODULE_PATH = str(cand_so)
-                    return _EXT_MODULE
+                    return _load_so_module(module_name, cand_so)
 
             from torch.utils import cpp_extension
 
-            module = cpp_extension.load(
+            return cpp_extension.load(
                 name=module_name,
                 sources=[str(source_path)],
                 build_directory=str(build_dir),
@@ -142,11 +116,8 @@ def load_te_cpp_extension() -> Any:
                 extra_ldflags=["-ldl"],
                 with_cuda=True,
                 is_python_module=True,
-                verbose=_env_flag("H3_TE_CPP_VERBOSE_BUILD", False),
+                verbose=False,
             )
-            _EXT_MODULE = module
-            _EXT_MODULE_PATH = getattr(module, "__file__", None)
-            return module
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
@@ -218,8 +189,7 @@ def _extract_flashinfer_norm_handles(
     if _use_cuda_norm(device):
         raise RuntimeError("FLASHINFER_USE_CUDA_NORM is active; CuTe TVM-FFI path unavailable")
 
-    pdl_env = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
-    enable_pdl = device_support_pdl(device) if (pdl_env is None or pdl_env) else False
+    enable_pdl = device_support_pdl(device)
     dtype_str = _torch_dtype_to_str(torch.bfloat16)
     sm_version = get_sm_version(device)
 
@@ -497,7 +467,7 @@ class ConsolidatedTextEncoderRunner:
         self._pinned_handles = (pinned_norms, pinned_qk, pinned_swiglu)
         self._weight_ptrs = tuple(weight_ptrs)
         self._pg_name = pg_name
-        self._ext_so_path = _EXT_MODULE_PATH
+        self._ext_so_path = getattr(ext, "__file__", None)
         self._fp32_partials = bool(fp32_partials)
         self._qk_meta = qk_meta
         self._swiglu_meta = swiglu_meta

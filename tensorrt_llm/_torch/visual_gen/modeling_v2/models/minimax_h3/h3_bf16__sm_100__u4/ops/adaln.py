@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import os
 
 import torch
 
@@ -17,16 +16,13 @@ _ADALN_CUTE_U8_AVAILABLE = bool(
     torch.cuda.is_available()
     and adaln_sharded_cute.adaln_cute_u8_available(torch.device("cuda", 0))
 )
-_ADALN_FINAL_CUTE_ENABLED = os.environ.get(
-    "TRTLLM_H3_ADALN_FINAL_CUTE", "1"
-).strip().lower() not in ("0", "false", "no", "off")
+_ADALN_FINAL_CUTE_ENABLED = True
 
 
 def step_boundary_fp32_pack_enabled(env: dict[str, str] | None = None) -> bool:
-    """Return True when Block-0 fused FP32->BF16 + AdaLN pack entry is enabled (default ON)."""
-    src = os.environ if env is None else env
-    raw = src.get("TRTLLM_H3_STEP_BOUNDARY_FP32_PACK", "1").strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    """Return True (deployed Block-0 fused FP32->BF16 + AdaLN pack entry)."""
+    del env
+    return True
 
 
 def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .ops.target_policy import H3TargetPolicy, set_target_policy
+from .ops.target_policy import H3TargetPolicy
 
 CONFIGS_DIR = Path(__file__).resolve().parent / "configs"
 
@@ -47,8 +47,3 @@ TARGET_POLICY = H3TargetPolicy(
     fmha_r5_min_donor_ctas=6,
     fmha_r5_min_helper_ctas=2,
 )
-
-
-def activate_target_policy() -> H3TargetPolicy:
-    """Install the SM100 Ulysses-8 BF16 target policy as the active H3 policy."""
-    return set_target_policy(TARGET_POLICY)

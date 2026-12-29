@@ -34,7 +34,6 @@ Zero math change, zero quantization, zero sparsity, 100.0000% bitwise identical 
 
 import math
 import operator
-import os
 import weakref
 from typing import Optional
 
@@ -47,11 +46,7 @@ from tensorrt_llm._utils import get_sm_version
 # Lossless adaptive per-head GPU weight_shift (default ON): normal heads stay bitwise at
 # base weight_shift; high-norm heads (e.g. L45/L48) raise their per-head shift dynamically
 # up to weight_shift + 42 so Pass-1 softmax stays inside [1e-20, 1e20] without Pass-2 retries.
-_USE_ADAPTIVE_SHIFT = os.environ.get("H3_DIT_ATTN_ADAPTIVE_SHIFT", "1").strip() not in (
-    "0",
-    "false",
-    "False",
-)
+_USE_ADAPTIVE_SHIFT = True
 
 M = 128
 N = 128
@@ -1738,7 +1733,6 @@ _device_sms_cache: dict[int, int] = {}
 _tail_prewarmed: set[tuple[int, int]] = set()
 # Single-entry weakref cache for per-step static key_padding_mask -> (is_prefix, prefix_len),
 # eliminating 49/50 redundant GPU reductions & host syncs per denoising step.
-_mask_cache_entry = None
 
 
 def dit_attn_cute_available() -> bool:
@@ -1756,7 +1750,7 @@ def _get_max_active_clusters(device: torch.device) -> int:
             mac = int(cute_utils.HardwareInfo().get_max_active_clusters(2))
         if mac > 0:
             return mac
-    except Exception:
+    except (RuntimeError, AttributeError, OSError):
         pass
     return fallback
 
@@ -1771,7 +1765,8 @@ def _ensure_aligned_32(tensor: torch.Tensor) -> torch.Tensor:
 
 def _resolve_prefix_mask(key_padding_mask: torch.Tensor, s_pad: int) -> tuple[bool, int]:
     """Resolve ``key_padding_mask`` ``[1, S_pad]`` bool into ``(is_prefix_mask, prefix_len)``."""
-    global _mask_cache_entry
+    from ..runtime_state import get_u2_runtime_state
+
     if (
         key_padding_mask.ndim != 2
         or key_padding_mask.shape != (1, s_pad)
@@ -1779,10 +1774,11 @@ def _resolve_prefix_mask(key_padding_mask: torch.Tensor, s_pad: int) -> tuple[bo
     ):
         return False, 0
 
+    state = get_u2_runtime_state()
     ptr = key_padding_mask.data_ptr()
     ver = key_padding_mask._version
     shape = tuple(key_padding_mask.shape)
-    entry = _mask_cache_entry
+    entry = state.dit_attn_mask_cache if state is not None else None
     if entry is not None:
         ref, c_ptr, c_ver, c_shape, c_result = entry
         if ref() is key_padding_mask and c_ptr == ptr and c_ver == ver and c_shape == shape:
@@ -1794,7 +1790,8 @@ def _resolve_prefix_mask(key_padding_mask: torch.Tensor, s_pad: int) -> tuple[bo
         result = (False, 0)
     else:
         result = (True, int(kpm.sum().item()))
-    _mask_cache_entry = (weakref.ref(key_padding_mask), ptr, ver, shape, result)
+    if state is not None:
+        state.dit_attn_mask_cache = (weakref.ref(key_padding_mask), ptr, ver, shape, result)
     return result
 
 
@@ -1923,9 +1920,6 @@ def _get_device_num_sms(device: torch.device) -> int:
 
 def _tail_split_rows_u2(seq_q: int, seq_k: int, heads: int, device: torch.device) -> int:
     """Return ``floor(seq_q / 512) * 512`` when splitting the tail saves a 2-CTA wave, else 0."""
-    raw = os.environ.get("H3_U2_TAIL_SPLIT", "auto").strip().lower()
-    if raw in ("0", "false", "no", "off"):
-        return 0
     cluster_m = 2 * PAIR_M
     tail = seq_q % cluster_m
     main = seq_q - tail
@@ -1935,8 +1929,6 @@ def _tail_split_rows_u2(seq_q: int, seq_k: int, heads: int, device: torch.device
     num_clusters = max(1, num_sms // 2)
     if 2 * heads > num_clusters:
         return 0
-    if raw in ("1", "true", "yes", "on", "force"):
-        return main
     main_clusters = heads * (main // cluster_m)
     rounds_main = -(-main_clusters // num_clusters)
     rounds_single = -(-(main_clusters + heads) // num_clusters)

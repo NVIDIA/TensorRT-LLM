@@ -12,6 +12,7 @@ pinning schedule (``w6_c2x2_n256_clc3_st_bl``).
 NOTE: Do NOT add `from __future__ import annotations` -- CuTe-DSL requires evaluated annotations.
 """
 
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -60,19 +61,21 @@ RSTD_ROW_BYTES_F32 = VAE_OUT_DIM * 4  # 8,192 B
 RSTD_ROW_BYTES_F16 = VAE_OUT_DIM * 2  # 4,096 B
 
 # Certified SM100 schedule (w6_c2x2_n256_clc3_st_bl).
-_ACTIVE_CONFIG: dict[str, Any] = dict(
-    cluster_shape_mn=(2, 2),
-    tile_n=256,
-    group_n=0,
-    group_m=1,
-    epi_batch=8,
-    early_tmem_drain=False,
-    clc_stages=3,
-    stream_x=True,
-    stream_out="first",
-    a_hint="first",
-    b_hint="last",
-    max_ab_stage=5,
+_ACTIVE_CONFIG = MappingProxyType(
+    {
+        "cluster_shape_mn": (2, 2),
+        "tile_n": 256,
+        "group_n": 0,
+        "group_m": 1,
+        "epi_batch": 8,
+        "early_tmem_drain": False,
+        "clc_stages": 3,
+        "stream_x": True,
+        "stream_out": "first",
+        "a_hint": "first",
+        "b_hint": "last",
+        "max_ab_stage": 5,
+    }
 )
 _ACTIVE_N_PARTS = VAE_OUT_DIM // int(_ACTIVE_CONFIG["tile_n"])
 
@@ -1527,7 +1530,7 @@ def _fallback_rmsnorm_fp16(x: torch.Tensor, weight: torch.Tensor, eps: float) ->
 def _custom_ops_registered() -> bool:
     try:
         return hasattr(torch.ops.trtllm, "minimax_h3_v2_vae_gemm_res_ss_w6_u1")
-    except Exception:
+    except (AttributeError, RuntimeError):
         return False
 
 

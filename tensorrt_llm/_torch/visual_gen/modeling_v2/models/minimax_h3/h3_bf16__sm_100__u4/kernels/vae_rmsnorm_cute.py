@@ -30,7 +30,7 @@ NOTE: Intentionally omits ``from __future__ import annotations`` so CuTe-DSL ``@
 parameter annotations evaluate natively at runtime.
 """
 
-import os
+from functools import lru_cache
 from typing import Any
 
 import torch
@@ -48,7 +48,6 @@ from ...kernels.fused_vae_extra import (
 VAE_RMSNORM_CUTE_DIM = 2048
 _ROW_BYTES_F32 = VAE_RMSNORM_CUTE_DIM * 4
 _ROW_BYTES_F16 = VAE_RMSNORM_CUTE_DIM * 2
-_RMSNORM_IMPL_ENV = "TRTLLM_H3_VAE_RMSNORM_IMPL"
 
 _CUTE_DSL_AVAILABLE = False
 BFloat16 = None
@@ -345,343 +344,6 @@ if (
             ip=ip,
         )
         return tuple(_ext(res, T.f32(), 2, Float32, loc=loc, ip=ip))
-
-    class VaeScaleResRmsNormFp32Res1Warp:
-        """256-bit 1-warp/row fused ``x1 = x + a * scale`` (FP32) + RMSNorm -> FP16 (D=2048)."""
-
-        def __init__(self, m_hint: str = "normal"):
-            self.m_hint = str(m_hint)
-
-        @cute.jit
-        def __call__(
-            self,
-            mX: cute.Tensor,
-            mA: cute.Tensor,
-            mScale: cute.Tensor,
-            mW: cute.Tensor,
-            mX1: cute.Tensor,
-            mM: cute.Tensor,
-            eps: Float32,
-            stream: cuda.CUstream,
-        ):
-            rows = mX.shape[0]
-            self._kernel(mX, mA, mScale, mW, mX1, mM, rows, eps).launch(
-                grid=[(rows + 3) // 4, 1, 1],
-                block=[128, 1, 1],
-                min_blocks_per_mp=4,
-                preferred_smem_carveout=0,
-                stream=stream,
-            )
-
-        @cute.kernel
-        def _kernel(
-            self,
-            mX: cute.Tensor,
-            mA: cute.Tensor,
-            mScale: cute.Tensor,
-            mW: cute.Tensor,
-            mX1: cute.Tensor,
-            mM: cute.Tensor,
-            rows: Int32,
-            eps: Float32,
-        ):
-            bidx, _, _ = cute.arch.block_idx()
-            warp, lane = cute.arch.warp_idx(), cute.arch.lane_idx()
-            row = bidx * Int32(4) + warp
-            if row < rows:
-                r_f32 = Int64(row) * Int64(_ROW_BYTES_F32)
-                r_f16 = Int64(row) * Int64(_ROW_BYTES_F16)
-
-                x_p, a_p = (
-                    mX.iterator.toint() + r_f32,  # pyrefly: ignore[missing-attribute]
-                    mA.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
-                )  # pyrefly: ignore[missing-attribute]
-
-                x1_p, m_p = (
-                    mX1.iterator.toint() + r_f32,  # pyrefly: ignore[missing-attribute]
-                    mM.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
-                )  # pyrefly: ignore[missing-attribute]
-                s_p, w_p = (
-                    mScale.iterator.toint(),  # pyrefly: ignore[missing-attribute]
-                    mW.iterator.toint(),  # pyrefly: ignore[missing-attribute]
-                )
-                s00 = Float32(0.0)
-                s01 = Float32(0.0)
-                s10 = Float32(0.0)
-                s11 = Float32(0.0)
-                y_buf = []
-                for c in cutlass.range_constexpr(8):
-                    off_f32 = Int64(c * 1024 + lane * 32)
-                    off_f16 = Int64(c * 512 + lane * 16)
-                    xu = _ld_v8_nc_ef(x_p + off_f32)
-                    au = _ld_v4_nc_ef(a_p + off_f16)
-                    su = _ld_v8_nc_keep(s_p + off_f32)
-                    yu = []
-                    yf = []
-                    for q in cutlass.range_constexpr(4):
-                        yp = _fma2(
-                            _unpack_f16x2(au[q]),
-                            (_u32_to_f32(su[2 * q]), _u32_to_f32(su[2 * q + 1])),
-                            (_u32_to_f32(xu[2 * q]), _u32_to_f32(xu[2 * q + 1])),
-                        )
-                        yf.append(yp[0])
-                        yf.append(yp[1])
-                        yu.append(_f32_to_u32(yp[0]))
-                        yu.append(_f32_to_u32(yp[1]))
-                        if cutlass.const_expr(q % 2 == 0):
-                            s00, s01 = _fma2(yp, yp, (s00, s01))
-                        else:
-                            s10, s11 = _fma2(yp, yp, (s10, s11))
-                    _st_v8_ef(x1_p + off_f32, yu)
-                    y_buf.append(yf)
-                rstd = cute.math.rsqrt(
-                    cute.arch.warp_reduction_sum((s00 + s10) + (s01 + s11))
-                    * Float32(1.0 / VAE_RMSNORM_CUTE_DIM)
-                    + eps,
-                    fastmath=True,
-                )
-                rs2 = (rstd, rstd)
-                for c in cutlass.range_constexpr(8):
-                    off_f32 = Int64(c * 1024 + lane * 32)
-                    off_f16 = Int64(c * 512 + lane * 16)
-                    wu = _ld_v8_nc_keep(w_p + off_f32)
-                    yf = y_buf[c]
-                    mv = []
-                    for q in cutlass.range_constexpr(4):
-                        t0 = _mul2((yf[2 * q], yf[2 * q + 1]), rs2)
-                        o0 = _mul2(t0, (_u32_to_f32(wu[2 * q]), _u32_to_f32(wu[2 * q + 1])))
-                        mv.append(_pack_f16x2(o0[0], o0[1]))
-                    if cutlass.const_expr(self.m_hint == "first"):
-                        _st_v4_ef(m_p + off_f16, mv)
-                    else:
-                        _st_v4_normal(m_p + off_f16, mv)
-
-    VaeScaleResRmsNormFp32Res1Warp._kernel.set_name_prefix(
-        VaeScaleResRmsNormFp32Res1Warp.__name__,
-        remove_cutlass_symbol=True,
-        keep_mangled_name=False,
-    )
-
-    class VaeScaleResRmsNormFp16Res1Warp:
-        """256-bit 1-warp/row fused ``x1 = x + a * scale`` (FP16) + RMSNorm -> FP16 (D=2048)."""
-
-        def __init__(self, m_hint: str = "normal"):
-            self.m_hint = str(m_hint)
-
-        @cute.jit
-        def __call__(
-            self,
-            mX: cute.Tensor,
-            mA: cute.Tensor,
-            mScale: cute.Tensor,
-            mW: cute.Tensor,
-            mX1: cute.Tensor,
-            mM: cute.Tensor,
-            eps: Float32,
-            stream: cuda.CUstream,
-        ):
-            rows = mX.shape[0]
-            self._kernel(mX, mA, mScale, mW, mX1, mM, rows, eps).launch(
-                grid=[(rows + 3) // 4, 1, 1],
-                block=[128, 1, 1],
-                min_blocks_per_mp=4,
-                preferred_smem_carveout=0,
-                stream=stream,
-            )
-
-        @cute.kernel
-        def _kernel(
-            self,
-            mX: cute.Tensor,
-            mA: cute.Tensor,
-            mScale: cute.Tensor,
-            mW: cute.Tensor,
-            mX1: cute.Tensor,
-            mM: cute.Tensor,
-            rows: Int32,
-            eps: Float32,
-        ):
-            bidx, _, _ = cute.arch.block_idx()
-            warp, lane = cute.arch.warp_idx(), cute.arch.lane_idx()
-            row = bidx * Int32(4) + warp
-            if row < rows:
-                r_f16 = Int64(row) * Int64(_ROW_BYTES_F16)
-
-                x_p, a_p = (
-                    mX.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
-                    mA.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
-                )  # pyrefly: ignore[missing-attribute]
-
-                x1_p, m_p = (
-                    mX1.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
-                    mM.iterator.toint() + r_f16,  # pyrefly: ignore[missing-attribute]
-                )  # pyrefly: ignore[missing-attribute]
-                s_p, w_p = (
-                    mScale.iterator.toint(),  # pyrefly: ignore[missing-attribute]
-                    mW.iterator.toint(),  # pyrefly: ignore[missing-attribute]
-                )
-                s00 = Float32(0.0)
-                s01 = Float32(0.0)
-                s10 = Float32(0.0)
-                s11 = Float32(0.0)
-                y_buf = []
-                for c in cutlass.range_constexpr(4):
-                    off_f16 = Int64(c * 1024 + lane * 32)
-                    off_f32 = Int64(c * 2048 + lane * 64)
-                    xu = _ld_v8_nc_ef(x_p + off_f16)
-                    au = _ld_v8_nc_ef(a_p + off_f16)
-                    su0 = _ld_v8_nc_keep(s_p + off_f32)
-                    su1 = _ld_v8_nc_keep(s_p + off_f32 + Int64(32))
-                    yf = []
-                    x1_pack = []
-                    for q in cutlass.range_constexpr(4):
-                        yp = _fma2(
-                            _unpack_f16x2(au[q]),
-                            (_u32_to_f32(su0[2 * q]), _u32_to_f32(su0[2 * q + 1])),
-                            _unpack_f16x2(xu[q]),
-                        )
-                        yf.append(yp[0])
-                        yf.append(yp[1])
-                        x1_pack.append(_pack_f16x2(yp[0], yp[1]))
-                        if cutlass.const_expr(q % 2 == 0):
-                            s00, s01 = _fma2(yp, yp, (s00, s01))
-                        else:
-                            s10, s11 = _fma2(yp, yp, (s10, s11))
-                    for q in cutlass.range_constexpr(4):
-                        yp = _fma2(
-                            _unpack_f16x2(au[4 + q]),
-                            (_u32_to_f32(su1[2 * q]), _u32_to_f32(su1[2 * q + 1])),
-                            _unpack_f16x2(xu[4 + q]),
-                        )
-                        yf.append(yp[0])
-                        yf.append(yp[1])
-                        x1_pack.append(_pack_f16x2(yp[0], yp[1]))
-                        if cutlass.const_expr(q % 2 == 0):
-                            s00, s01 = _fma2(yp, yp, (s00, s01))
-                        else:
-                            s10, s11 = _fma2(yp, yp, (s10, s11))
-                    _st_v8_ef(x1_p + off_f16, x1_pack)
-                    y_buf.append(yf)
-                rstd = cute.math.rsqrt(
-                    cute.arch.warp_reduction_sum((s00 + s10) + (s01 + s11))
-                    * Float32(1.0 / VAE_RMSNORM_CUTE_DIM)
-                    + eps,
-                    fastmath=True,
-                )
-                rs2 = (rstd, rstd)
-                for c in cutlass.range_constexpr(4):
-                    off_f16 = Int64(c * 1024 + lane * 32)
-                    off_f32 = Int64(c * 2048 + lane * 64)
-                    wu0 = _ld_v8_nc_keep(w_p + off_f32)
-                    wu1 = _ld_v8_nc_keep(w_p + off_f32 + Int64(32))
-                    yf = y_buf[c]
-                    mv = []
-                    for q in cutlass.range_constexpr(4):
-                        t0 = _mul2((yf[2 * q], yf[2 * q + 1]), rs2)
-                        o0 = _mul2(t0, (_u32_to_f32(wu0[2 * q]), _u32_to_f32(wu0[2 * q + 1])))
-                        mv.append(_pack_f16x2(o0[0], o0[1]))
-                    for q in cutlass.range_constexpr(4):
-                        t1 = _mul2((yf[8 + 2 * q], yf[8 + 2 * q + 1]), rs2)
-                        o1 = _mul2(t1, (_u32_to_f32(wu1[2 * q]), _u32_to_f32(wu1[2 * q + 1])))
-                        mv.append(_pack_f16x2(o1[0], o1[1]))
-                    if cutlass.const_expr(self.m_hint == "first"):
-                        _st_v8_ef(m_p + off_f16, mv)
-                    else:
-                        _st_v8_normal(m_p + off_f16, mv)
-
-    VaeScaleResRmsNormFp16Res1Warp._kernel.set_name_prefix(
-        VaeScaleResRmsNormFp16Res1Warp.__name__,
-        remove_cutlass_symbol=True,
-        keep_mangled_name=False,
-    )
-
-    class VaeRmsNormFp32ToFp16_1Warp:
-        """256-bit 1-warp/row single-pass FP32 -> FP16 RMSNorm (Block-0, D=2048)."""
-
-        def __init__(self, m_hint: str = "normal"):
-            self.m_hint = str(m_hint)
-
-        @cute.jit
-        def __call__(
-            self,
-            mX: cute.Tensor,
-            mW: cute.Tensor,
-            mM: cute.Tensor,
-            eps: Float32,
-            stream: cuda.CUstream,
-        ):
-            rows = mX.shape[0]
-            self._kernel(mX, mW, mM, rows, eps).launch(
-                grid=[(rows + 3) // 4, 1, 1],
-                block=[128, 1, 1],
-                min_blocks_per_mp=4,
-                preferred_smem_carveout=0,
-                stream=stream,
-            )
-
-        @cute.kernel
-        def _kernel(
-            self,
-            mX: cute.Tensor,
-            mW: cute.Tensor,
-            mM: cute.Tensor,
-            rows: Int32,
-            eps: Float32,
-        ):
-            bidx, _, _ = cute.arch.block_idx()
-            warp, lane = cute.arch.warp_idx(), cute.arch.lane_idx()
-            row = bidx * Int32(4) + warp
-            if row < rows:
-                r_f32 = Int64(row) * Int64(_ROW_BYTES_F32)
-                r_f16 = Int64(row) * Int64(_ROW_BYTES_F16)
-                x_p = mX.iterator.toint() + r_f32  # pyrefly: ignore[missing-attribute]
-                m_p = mM.iterator.toint() + r_f16  # pyrefly: ignore[missing-attribute]
-                w_p = mW.iterator.toint()  # pyrefly: ignore[missing-attribute]
-                s00 = Float32(0.0)
-                s01 = Float32(0.0)
-                s10 = Float32(0.0)
-                s11 = Float32(0.0)
-                y_buf = []
-                for c in cutlass.range_constexpr(8):
-                    off_f32 = Int64(c * 1024 + lane * 32)
-                    xu = _ld_v8_nc_ef(x_p + off_f32)
-                    yf = []
-                    for q in cutlass.range_constexpr(4):
-                        yp = (_u32_to_f32(xu[2 * q]), _u32_to_f32(xu[2 * q + 1]))
-                        yf.append(yp[0])
-                        yf.append(yp[1])
-                        if cutlass.const_expr(q % 2 == 0):
-                            s00, s01 = _fma2(yp, yp, (s00, s01))
-                        else:
-                            s10, s11 = _fma2(yp, yp, (s10, s11))
-                    y_buf.append(yf)
-                rstd = cute.math.rsqrt(
-                    cute.arch.warp_reduction_sum((s00 + s10) + (s01 + s11))
-                    * Float32(1.0 / VAE_RMSNORM_CUTE_DIM)
-                    + eps,
-                    fastmath=True,
-                )
-                rs2 = (rstd, rstd)
-                for c in cutlass.range_constexpr(8):
-                    off_f32 = Int64(c * 1024 + lane * 32)
-                    off_f16 = Int64(c * 512 + lane * 16)
-                    wu = _ld_v8_nc_keep(w_p + off_f32)
-                    yf = y_buf[c]
-                    mv = []
-                    for q in cutlass.range_constexpr(4):
-                        t0 = _mul2((yf[2 * q], yf[2 * q + 1]), rs2)
-                        o0 = _mul2(t0, (_u32_to_f32(wu[2 * q]), _u32_to_f32(wu[2 * q + 1])))
-                        mv.append(_pack_f16x2(o0[0], o0[1]))
-                    if cutlass.const_expr(self.m_hint == "first"):
-                        _st_v4_ef(m_p + off_f16, mv)
-                    else:
-                        _st_v4_normal(m_p + off_f16, mv)
-
-    VaeRmsNormFp32ToFp16_1Warp._kernel.set_name_prefix(
-        VaeRmsNormFp32ToFp16_1Warp.__name__,
-        remove_cutlass_symbol=True,
-        keep_mangled_name=False,
-    )
 
     class VaeScaleResAddFp32_1Warp:
         """256-bit 1-warp/row single-pass FP32 scaled residual ``x + a * scale`` (Block-35, D=2048)."""
@@ -1740,25 +1402,17 @@ _COMPILED_SCALE_RES_ADD: dict[int, Any] = {}
 _COMPILED_PROLOGUE: dict[tuple[int, str, str], Any] = {}
 _COMPILED_EPILOGUE_LN: dict[tuple[int, str, bool], Any] = {}
 _COMPILED_UNPATCHIFY: dict[int, Any] = {}
-_SM_IS_SM100_PLUS: bool | None = None
 
 
 def _resolve_rmsnorm_impl(impl: str | None = None) -> str:
-    raw = impl if impl is not None else os.environ.get(_RMSNORM_IMPL_ENV, "2warp")
-    norm = str(raw).strip().lower()
-    if norm in ("1warp", "1-warp", "r2", "stock"):
-        return "1warp"
+    del impl
     return "2warp"
 
 
+@lru_cache(maxsize=1)
 def vae_rmsnorm_cute_available() -> bool:
     """Return whether the SM100+ CuTe-DSL 256-bit Video VAE RMSNorm/Epilogue kernels are available."""
-    global _SM_IS_SM100_PLUS
-    if not _CUTE_DSL_AVAILABLE:
-        return False
-    if _SM_IS_SM100_PLUS is None:
-        _SM_IS_SM100_PLUS = bool(torch.cuda.is_available() and get_sm_version() >= 100)
-    return _SM_IS_SM100_PLUS
+    return bool(_CUTE_DSL_AVAILABLE and torch.cuda.is_available() and get_sm_version() >= 100)
 
 
 def cleanup_vae_rmsnorm_cute_caches() -> None:
@@ -1816,18 +1470,11 @@ def _get_compiled_scale_res_rmsnorm(dev_idx: int, res_dtype: str, impl: str | No
     if fn is None:
         with torch.cuda.device(dev_idx):
             res_cute = _key_to_cute_dtype(res_dtype)
-            if eff_impl == "1warp":
-                op = (
-                    VaeScaleResRmsNormFp32Res1Warp(m_hint="normal")
-                    if res_dtype == "fp32"
-                    else VaeScaleResRmsNormFp16Res1Warp(m_hint="normal")
-                )
-            else:
-                op = (
-                    VaeScaleResRmsNormFp32Res2Warp(m_hint="normal")
-                    if res_dtype == "fp32"
-                    else VaeScaleResRmsNorm16bRes2Warp(res_dtype=res_dtype, m_hint="normal")
-                )
+            op = (
+                VaeScaleResRmsNormFp32Res2Warp(m_hint="normal")
+                if res_dtype == "fp32"
+                else VaeScaleResRmsNorm16bRes2Warp(res_dtype=res_dtype, m_hint="normal")
+            )
             s_sym = cute.sym_int()
             fn = cute.compile(
                 op,
@@ -1870,11 +1517,7 @@ def _get_compiled_rmsnorm(dev_idx: int, in_dtype: str = "fp32", impl: str | None
     if fn is None:
         with torch.cuda.device(dev_idx):
             in_cute = _key_to_cute_dtype(in_dtype)
-            op = (
-                VaeRmsNormFp32ToFp16_1Warp(m_hint="normal")
-                if eff_impl == "1warp"
-                else VaeRmsNorm2Warp(in_dtype=in_dtype, m_hint="normal")
-            )
+            op = VaeRmsNorm2Warp(in_dtype=in_dtype, m_hint="normal")
             s_sym = cute.sym_int()
             fn = cute.compile(
                 op,

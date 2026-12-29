@@ -200,6 +200,49 @@ def test_u8_ops_contracts_and_cpu_references() -> None:
     )
 
 
+@pytest.mark.cpu_only
+def test_u8_runtime_state_and_graph_off_context_isolation() -> None:
+    import torch._inductor.config as inductor_cfg
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.ops.graph_off_policy import (
+        graph_off_execution_context,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.runtime_state import (
+        U8RuntimeState,
+        get_u8_runtime_state,
+        u8_runtime_state_context,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.sdpa_flashinfer_cute import (
+        get_active_flashinfer_cute_state,
+    )
+
+    assert get_u8_runtime_state() is None
+    st_a, st_b = U8RuntimeState(), U8RuntimeState()
+    st_a.registered_to_out_rows.add(1024)
+    with u8_runtime_state_context(st_a):
+        assert get_u8_runtime_state() is st_a
+        assert get_active_flashinfer_cute_state() is st_a.flashinfer_state
+        with u8_runtime_state_context(st_b):
+            assert get_u8_runtime_state() is st_b
+        assert get_u8_runtime_state() is st_a
+    assert get_u8_runtime_state() is None
+    st_a.cleanup()
+    assert not st_a.registered_to_out_rows
+
+    orig_cg = inductor_cfg.triton.cudagraphs
+    with graph_off_execution_context():
+        assert inductor_cfg.triton.cudagraphs is False
+        assert inductor_cfg.cudagraph_policy is None
+    assert inductor_cfg.triton.cudagraphs == orig_cg
+
+    pipe = H3Bf16Sm100U8Pipeline.__new__(H3Bf16Sm100U8Pipeline)
+    pipe._runtime_state = st_b
+    with pipe._execution_context():
+        assert get_u8_runtime_state() is st_b
+        assert get_target_policy() == TARGET_POLICY
+    assert get_u8_runtime_state() is None
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u8_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(3)

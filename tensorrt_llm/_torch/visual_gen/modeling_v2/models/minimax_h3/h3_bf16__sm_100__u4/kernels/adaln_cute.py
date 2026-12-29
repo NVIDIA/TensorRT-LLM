@@ -27,8 +27,6 @@ gate_col = 2, shift_col = 3, scale_col = 4``) with configurable launch modes:
 # Intentionally omit ``from __future__ import annotations`` so CuTe-DSL resolves
 # ``cute.Tensor``, ``cutlass.Constexpr``, ``Int32``, and ``cuda.CUstream`` annotations.
 
-import os
-
 import torch
 
 cute = None
@@ -101,22 +99,8 @@ def resolve_pf_dist(pf_mode: str, rows: int) -> int:
 
 
 def _resolve_adaln_runtime_cfg() -> tuple[str, int, bool, str]:
-    """Read AdaLN runtime configuration from environment variables (defaults: ``mode='v1'``, ``pf_mode='off'``)."""
-    mode = os.environ.get("TRTLLM_H3_ADALN_MODE", "v1").strip().lower()
-    if mode not in VALID_ADALN_MODES:
-        mode = "v1"
-    raw_minb = os.environ.get("TRTLLM_H3_ADALN_MINB", "5").strip()
-    try:
-        minb = int(raw_minb)
-        if minb < 1 or minb > 8:
-            minb = 5
-    except ValueError:
-        minb = 5
-    m_normal = os.environ.get("TRTLLM_H3_ADALN_M_POLICY", "first").strip().lower() == "normal"
-    pf_mode = os.environ.get("TRTLLM_H3_ADALN_PF_MODE", "off").strip().lower()
-    if pf_mode not in VALID_ADALN_PF_MODES:
-        pf_mode = "off"
-    return mode, minb, m_normal, pf_mode
+    """Return deployed AdaLN runtime configuration (``mode='v1'``, ``minb=5``, ``pf_mode='off'``)."""
+    return "v1", 5, False, "off"
 
 
 if _CUTE_AVAILABLE and cute is not None and dsl_user_op is not None:

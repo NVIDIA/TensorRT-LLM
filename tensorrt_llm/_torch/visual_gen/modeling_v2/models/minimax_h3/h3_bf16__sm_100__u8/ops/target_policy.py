@@ -64,35 +64,14 @@ class H3TargetPolicy:
 
 
 DEFAULT_TARGET_POLICY = H3TargetPolicy()
-_ACTIVE_POLICY: H3TargetPolicy = DEFAULT_TARGET_POLICY
-_POLICY_CVAR: ContextVar[H3TargetPolicy | None] = ContextVar(
-    "_h3_active_target_policy", default=None
+_POLICY_CVAR: ContextVar[H3TargetPolicy] = ContextVar(
+    "_h3_active_target_policy", default=DEFAULT_TARGET_POLICY
 )
-_POLICY_GENERATION: int = 0
 
 
 def get_target_policy() -> H3TargetPolicy:
     """Return the active deployment target policy for the current execution context."""
-    ctx_pol = _POLICY_CVAR.get()
-    return ctx_pol if ctx_pol is not None else _ACTIVE_POLICY
-
-
-def get_target_policy_generation() -> int:
-    """Return a monotonic counter incremented on every policy change."""
-    return _POLICY_GENERATION
-
-
-def set_target_policy(policy: H3TargetPolicy) -> H3TargetPolicy:
-    """Activate ``policy`` as the process fallback policy and advance the cache generation."""
-    global _ACTIVE_POLICY, _POLICY_GENERATION
-    _ACTIVE_POLICY = policy
-    _POLICY_GENERATION += 1
-    return _ACTIVE_POLICY
-
-
-def reset_target_policy() -> H3TargetPolicy:
-    """Reset the process fallback target policy back to the neutral default."""
-    return set_target_policy(DEFAULT_TARGET_POLICY)
+    return _POLICY_CVAR.get()
 
 
 @contextmanager

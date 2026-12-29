@@ -1,21 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Target-local kernel: specialized for 2-GPU (Ulysses=2) SM100 BF16 CE/asymmetric-split path.
+# Target-local kernel: diverges from stock by fusing in-register prescaled_q (VAE_Q_SCALE_LOG2)
+# into rotate_head to pair with u2 persistent deg3 prescaled FP16 Video VAE attention.
 
 """Blackwell SM100+ CuTe-DSL fused Video VAE QKV GEMM + bias + QK-RMSNorm + partial RoPE.
 
-SM100 Blackwell 2-CTA persistent CLC CuTe-DSL Video VAE QKV+QK-Norm+RoPE kernel supporting
-both FP16 and BF16 operands in a ``torch.compile(fullgraph=True)``-safe custom op
-``trtllm::minimax_h3_v2_vae_qkv_qk_rope_cute_u2``.
+SM100 Blackwell 2-CTA persistent CLC CuTe-DSL Video VAE FP16 QKV+QK-Norm+RoPE kernel with
+optional in-register ``prescale_q_log2`` in ``trtllm::minimax_h3_v2_vae_qkv_qk_rope_cute_u2``.
 
 Contract:
-    - ``x``:      CUDA FP16 or BF16 ``[B, 1797, 2048]`` (contiguous)
-    - ``weight``: CUDA (matching ``x.dtype``) ``[6144, 2048]`` packed ``[Q; K; V]`` (contiguous)
-    - ``bias``:   CUDA (matching ``x.dtype``) ``[6144]`` packed ``[Q; K; V]`` (contiguous)
+    - ``x``:      CUDA FP16 ``[B, 1797, 2048]`` (contiguous)
+    - ``weight``: CUDA FP16 ``[6144, 2048]`` packed ``[Q; K; V]`` (contiguous)
+    - ``bias``:   CUDA FP16 ``[6144]`` packed ``[Q; K; V]`` (contiguous)
     - ``cos``:    CUDA FP32 ``[B, 1797, 48]`` (contiguous; required for ``.view(-1, 48)``)
     - ``sin``:    CUDA FP32 ``[B, 1797, 48]`` (contiguous; required for ``.view(-1, 48)``)
-    - Returns contiguous CUDA ``(q_out, k_out, v_out)`` in ``x.dtype``, each shaped
+    - Returns contiguous CUDA FP16 ``(q_out, k_out, v_out)``, each shaped
       ``[B, 1797, 32, 64]`` (Q and K have weightless FP32 per-head RMSNorm ``eps=1e-5`` +
       partial 48/64 split-half RoPE applied in-register inside the GEMM epilogue; V is
       bias-added and written contiguously).
@@ -51,22 +51,6 @@ VAE_QKV_HEAD_DIM = 64
 VAE_QKV_ROTARY_DIM = 48
 VAE_QKV_EPS = 1e-5
 VAE_Q_SCALE_LOG2 = (1.0 / math.sqrt(VAE_QKV_HEAD_DIM)) * math.log2(math.e)
-
-_dispatch_counts: dict[str, int] = {
-    "standard": 0,
-    "prescaled_q": 0,
-}
-
-
-def get_dispatch_counts() -> dict[str, int]:
-    """Return copy of fused Video VAE QKV+QK-Norm+RoPE dispatch telemetry counters."""
-    return dict(_dispatch_counts)
-
-
-def reset_dispatch_counts() -> None:
-    """Reset fused Video VAE QKV+QK-Norm+RoPE dispatch telemetry counters."""
-    for key in _dispatch_counts:
-        _dispatch_counts[key] = 0
 
 
 if _CUTE_AVAILABLE and cute is not None and cutlass is not None:
@@ -865,7 +849,6 @@ if _CUTE_AVAILABLE and cute is not None and cutlass is not None:
             )
             _compiled[key] = executable
         executable(*tensors)
-        _dispatch_counts["prescaled_q" if prescale_flag else "standard"] += 1
 
 
 def vae_qkv_qk_rope_cute_available() -> bool:
@@ -899,14 +882,9 @@ def _vae_qkv_qk_rope_cute_op(
     """Opaque Blackwell SM100+ CuTe-DSL fused QKV GEMM + bias + QK-RMSNorm + partial 48/64 RoPE."""
     if not _CUTE_AVAILABLE:
         raise RuntimeError("CuTe-DSL (nvidia-cutlass-dsl) is not available")
-    if (
-        not x.is_cuda
-        or x.dtype not in (torch.float16, torch.bfloat16)
-        or x.ndim != 3
-        or x.shape[2] != VAE_QKV_HIDDEN_DIM
-    ):
+    if not x.is_cuda or x.dtype != torch.float16 or x.ndim != 3 or x.shape[2] != VAE_QKV_HIDDEN_DIM:
         raise ValueError(
-            f"Expected CUDA FP16/BF16 x of shape [B, T, {VAE_QKV_HIDDEN_DIM}], "
+            f"Expected CUDA FP16 x of shape [B, T, {VAE_QKV_HIDDEN_DIM}], "
             f"got {tuple(x.shape)} {x.dtype}"
         )
     if (

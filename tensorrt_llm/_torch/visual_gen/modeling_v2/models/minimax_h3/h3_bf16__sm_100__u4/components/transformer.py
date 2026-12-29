@@ -17,7 +17,6 @@
 
 """MiniMax-H3 packed audio-video diffusion transformer."""
 
-import os
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Hashable, Optional
@@ -551,10 +550,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         )
 
     def _can_use_local_dense(self, hidden_states: torch.Tensor) -> bool:
-        try:
-            max_seq = int(os.environ.get("TRTLLM_H3_LOCAL_REFINER_MAX_SEQ", "512"))
-        except ValueError:
-            max_seq = 512
+        max_seq = 512
         seq_len = int(hidden_states.shape[1])
         if max_seq <= 0 or seq_len <= 0 or seq_len > max_seq or not hidden_states.is_cuda:
             return False
@@ -832,12 +828,7 @@ _ADALN_UNIFIED_MOD_ROWS = (
 
 
 def _env_block_caps_cache_enabled() -> bool:
-    return os.environ.get("H3_BLOCK_CAPS_CACHE", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
+    return True
 
 
 def _supports_xblk_adaln(block: nn.Module) -> bool:
@@ -1162,9 +1153,6 @@ class MiniMaxH3Transformer3DModel(_StockMiniMaxH3Transformer3DModel):
         hetero-token row transitions (``M=9728`` on ``proj_in``) avoid multi-millisecond
         ``cuLibraryLoadData`` stalls during measured requests.
         """
-        raw = os.environ.get("H3_PREWARM_PRE_DENOISE_GEMMS", "1").strip().lower()
-        if raw in ("0", "false", "no", "off"):
-            return
         try:
             dev = self.device
         except StopIteration:

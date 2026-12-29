@@ -11,7 +11,6 @@ compute identical per-step ``(m0, m1)`` row splits with zero NCCL collectives.
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -52,39 +51,13 @@ ONLINE_REBAL_DEFAULT_SETTLE_STREAK: int = 4
 ONLINE_REBAL_DEFAULT_SETTLED_STRIDE: int = 0
 
 
-def _env_get(primary: str, alias: str, default: str) -> str:
-    """Read ``primary`` env var if set and non-empty, else fall back to ``alias`` / ``default``."""
-    val = os.environ.get(primary)
-    if val is not None and val.strip() != "":
-        return val
-    val_alias = os.environ.get(alias)
-    if val_alias is not None and val_alias.strip() != "":
-        return val_alias
-    return default
-
-
 def rebal_signal_mode() -> str:
-    """Return telemetry signal mode for ``OnlineTokenRebalancer`` (``seg_ab|seg_a|barrier|coupled``)."""
-    raw = _env_get("H3_ASYM_U2_SIGNAL", "H3_ASYM_U2_REBAL_SIGNAL", "seg_ab").strip().lower()
-    if raw in ("seg_ab", "segab", "segment_ab", "ab", "power_aware"):
-        return "seg_ab"
-    if raw in ("seg_a", "sega", "segment_a", "decoupled"):
-        return "seg_a"
-    if raw in ("barrier", "bar", "legacy"):
-        return "barrier"
-    if raw in ("coupled", "total", "both", "bar_ws"):
-        return "coupled"
-    raise ValueError(
-        f"Invalid H3_ASYM_U2_SIGNAL/H3_ASYM_U2_REBAL_SIGNAL={raw!r}; "
-        "expected 'seg_ab', 'seg_a', 'barrier', or 'coupled'."
-    )
+    """Return deployed telemetry signal mode for ``OnlineTokenRebalancer`` (``seg_ab``)."""
+    return "seg_ab"
 
 
 def default_rebal_deadband_ms_per_block(signal_mode: str | None = None) -> float:
-    """Resolve token rebalancer deadband (ms/block), honoring ``H3_ASYM_U2_REBAL_DEADBAND_MS``."""
-    raw = os.environ.get("H3_ASYM_U2_REBAL_DEADBAND_MS")
-    if raw is not None and raw.strip() != "":
-        return max(0.0, float(raw.strip()))
+    """Return token rebalancer deadband (ms/block)."""
     sig = rebal_signal_mode() if signal_mode is None else str(signal_mode).strip().lower()
     if sig == "seg_ab":
         return ONLINE_REBAL_SEG_AB_DEADBAND_MS_PER_BLOCK
@@ -94,19 +67,8 @@ def default_rebal_deadband_ms_per_block(signal_mode: str | None = None) -> float
 
 
 def online_rebal_enabled(*, mode_override: str | None = None) -> bool:
-    """Return True when closed-loop online per-step token rebalancing is permitted by env."""
-    raw = os.environ.get("H3_ASYM_U2_ONLINE_REBAL")
-    if raw is not None and raw.strip() != "":
-        return raw.strip().lower() not in ("0", "false", "no", "off")
-    mode = (
-        (
-            mode_override
-            if mode_override is not None
-            else _env_get("H3_ASYM_U2_MODE", "H3_ASYM_MODE", "auto")
-        )
-        .strip()
-        .lower()
-    )
+    """Return True when closed-loop online per-step token rebalancing is enabled."""
+    mode = ("auto" if mode_override is None else mode_override).strip().lower()
     if mode in ("off", "0", "none", "false", "disabled", "sym", "symmetric", "heads", "head", "h"):
         return False
     if mode.startswith("fixed:"):
@@ -115,19 +77,12 @@ def online_rebal_enabled(*, mode_override: str | None = None) -> bool:
 
 
 def _active_ffn_cluster_slot_rows() -> int:
-    """Return the ladder zero-waste slot height (256-row linear tile by default)."""
-    raw = os.environ.get("TRTLLM_H3_ONLINE_REBAL_FILTER_512_CLUSTER")
-    if raw is not None and raw.strip() != "":
-        if raw.strip().lower() not in ("0", "false", "no", "off"):
-            return FFN_CLUSTER_SLOT_ROWS
+    """Return the ladder zero-waste slot height (256-row linear tile)."""
     return LINEAR_TILE_M
 
 
 def _online_rebal_slow_align_enabled() -> bool:
-    """Return True when tiny-tail prompts (1 <= S % 256 <= 64) align ``m_slow`` to 256 rows."""
-    raw = os.environ.get("TRTLLM_H3_ONLINE_REBAL_SLOW_ALIGN")
-    if raw is not None and raw.strip() != "":
-        return raw.strip().lower() not in ("0", "false", "no", "off")
+    """Return whether tiny-tail prompts align ``m_slow`` to 256 rows (disabled by default)."""
     return False
 
 
@@ -313,30 +268,13 @@ class OnlineTokenRebalancer:
         self._confirm_dir: int = 0
         self._confirm_cnt: int = 0
         if settle_streak is None:
-            try:
-                settle_streak = int(
-                    os.environ.get(
-                        "TRTLLM_H3_ONLINE_REBAL_SETTLE_STREAK",
-                        str(ONLINE_REBAL_DEFAULT_SETTLE_STREAK),
-                    )
-                )
-            except ValueError:
-                settle_streak = ONLINE_REBAL_DEFAULT_SETTLE_STREAK
+            settle_streak = ONLINE_REBAL_DEFAULT_SETTLE_STREAK
         if settled_stride is None:
-            try:
-                settled_stride = int(
-                    os.environ.get(
-                        "TRTLLM_H3_ONLINE_REBAL_SETTLED_STRIDE",
-                        str(ONLINE_REBAL_DEFAULT_SETTLED_STRIDE),
-                    )
-                )
-            except ValueError:
-                settled_stride = ONLINE_REBAL_DEFAULT_SETTLED_STRIDE
+            settled_stride = ONLINE_REBAL_DEFAULT_SETTLED_STRIDE
         self.settle_streak: int = max(1, int(settle_streak))
         self.settled_stride: int = max(0, int(settled_stride))
         if rebound_lock is None:
-            raw_rl = os.environ.get("TRTLLM_H3_ONLINE_REBAL_REBOUND_LOCK", "1").strip().lower()
-            rebound_lock = raw_rl not in ("0", "false", "no", "off")
+            rebound_lock = True
         self.rebound_lock: bool = bool(rebound_lock)
         self._last_shift_from: int | None = None
         self._last_shift_to: int | None = None

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import os
+import ctypes
 
 import torch
 import torch.distributed as dist
@@ -20,14 +20,8 @@ from ..kernels.qkv_qk_rope_cute import (
     NUM_HEADS,
     TILE_M,
     qkv_qk_rope_cute,
-    qkv_qk_rope_u2_cute_available,
-    qkv_qk_rope_u2_half_cute_available,
-    qkv_qk_rope_u2_half_norm_cute_available,
     qkv_qk_rope_u2_peer_first_available,
     qkv_qk_rope_u2_peer_first_norm_available,
-    run_u2_half_into,
-    run_u2_half_norm_into,
-    run_u2_into,
     run_u2_peer_first_into,
     run_u2_peer_first_norm_into,
 )
@@ -148,7 +142,7 @@ try:
             tl.store(scratch_ptr + s_i + idx, z)
 
     _TRITON_TELEM_AVAILABLE = True
-except Exception:  # noqa: BLE001
+except ImportError:
     _TRITON_TELEM_AVAILABLE = False
 
 # Verified GB200 defaults:
@@ -158,42 +152,18 @@ except Exception:  # noqa: BLE001
 #   wait for the slower rank's local split-K GEMM before starting addmm/FFN.
 # - Async Copy-Engine cudaMemsetAsync for ping-pong qk_max norm buffers eliminates all 4,802
 #   FillFunctor<float> .zero_() SM kernel launches on compute_stream per request.
-_U2_QKV_MODE = os.environ.get("H3_U2_QKV_MODE", "direct_peer_tma").strip().lower()
-_U2_BARRIER_ON_CE = os.environ.get("H3_U2_BARRIER_ON_CE", "0").strip() != "0"
-_U2_DECOUPLED_OUT_SIGNAL = (
-    os.environ.get(
-        "TRTLLM_H3_U2_DECOUPLED_OUT_SIGNAL",
-        os.environ.get("H3_U2_DECOUPLED_OUT_SIGNAL", "1"),
-    ).strip()
-    != "0"
-)
-_U2_ASYNC_NORM_ZERO = (
-    os.environ.get(
-        "TRTLLM_H3_U2_ASYNC_NORM_ZERO",
-        os.environ.get("H3_U2_ASYNC_NORM_ZERO", "1"),
-    ).strip()
-    != "0"
-)
-_U2_SM_P2P_NORM_COPY = (
-    os.environ.get(
-        "TRTLLM_H3_U2_SM_P2P_NORM_COPY",
-        os.environ.get("H3_U2_SM_P2P_NORM_COPY", "1"),
-    ).strip()
-    != "0"
-)
-_U2_FULLK_LOCAL_FIRST = (
-    os.environ.get(
-        "TRTLLM_H3_U2_FULLK_LOCAL_FIRST",
-        os.environ.get("H3_U2_FULLK_LOCAL_FIRST", "1"),
-    ).strip()
-    != "0"
-)
+_U2_QKV_MODE = "direct_peer_tma"
+_U2_BARRIER_ON_CE = False
+_U2_DECOUPLED_OUT_SIGNAL = True
+_U2_ASYNC_NORM_ZERO = True
+_U2_SM_P2P_NORM_COPY = True
+_U2_FULLK_LOCAL_FIRST = True
 
 try:
     from cuda.bindings import runtime as _cudart_runtime
 
     _CUDART_MEMSET_ASYNC = getattr(_cudart_runtime, "cudaMemsetAsync", None)
-except Exception:  # noqa: BLE001
+except (ImportError, OSError, AttributeError):
     _CUDART_MEMSET_ASYNC = None
 
 
@@ -210,90 +180,34 @@ def _try_cudart_memset_zero_async(tensor: torch.Tensor, stream: torch.cuda.Strea
         )
         err = res[0] if isinstance(res, tuple) else res
         return int(err) == 0
-    except Exception:  # noqa: BLE001
+    except (RuntimeError, OSError, ValueError, TypeError, AttributeError, ctypes.ArgumentError):
         return False
 
 
 def get_u2_out_sync_mode() -> str:
-    """Return active U2 output sync mode: ``decoupled_signal|ce_barrier|post_gemm_barrier``."""
-    if _U2_DECOUPLED_OUT_SIGNAL:
-        return "decoupled_signal"
-    if _U2_BARRIER_ON_CE:
-        return "ce_barrier"
-    return "post_gemm_barrier"
-
-
-def set_u2_out_sync_mode(mode: str) -> str:
-    """Switch U2 output sync mode at runtime."""
-    global _U2_DECOUPLED_OUT_SIGNAL, _U2_BARRIER_ON_CE
-    m = mode.strip().lower()
-    if m in ("decoupled_signal", "decoupled", "signal"):
-        _U2_DECOUPLED_OUT_SIGNAL = True
-        _U2_BARRIER_ON_CE = False
-    elif m in ("post_gemm_barrier", "compute_barrier", "barrier"):
-        _U2_DECOUPLED_OUT_SIGNAL = False
-        _U2_BARRIER_ON_CE = False
-    elif m in ("ce_barrier", "copy_barrier"):
-        _U2_DECOUPLED_OUT_SIGNAL = False
-        _U2_BARRIER_ON_CE = True
-    else:
-        raise ValueError(
-            f"Unknown u2_out sync mode {mode!r}; expected decoupled_signal|post_gemm_barrier|ce_barrier."
-        )
-    return get_u2_out_sync_mode()
-
-
-def get_u2_async_norm_zero() -> bool:
-    """Return whether async CE ``qk_max`` norm zeroing is currently enabled."""
-    return bool(_U2_ASYNC_NORM_ZERO)
-
-
-def set_u2_async_norm_zero(enabled: bool) -> bool:
-    """Toggle async CE ``qk_max`` norm zeroing at runtime."""
-    global _U2_ASYNC_NORM_ZERO
-    _U2_ASYNC_NORM_ZERO = bool(enabled)
-    return _U2_ASYNC_NORM_ZERO
-
-
-def get_u2_sm_p2p_norm_copy() -> bool:
-    """Return whether 1-CTA SM P2P 512 B norm copy+zero (Fix C) is currently enabled."""
-    return bool(_U2_SM_P2P_NORM_COPY)
-
-
-def set_u2_sm_p2p_norm_copy(enabled: bool) -> bool:
-    """Toggle 1-CTA SM P2P 512 B norm copy+zero at runtime."""
-    global _U2_SM_P2P_NORM_COPY
-    _U2_SM_P2P_NORM_COPY = bool(enabled)
-    return _U2_SM_P2P_NORM_COPY
-
-
-def get_u2_fullk_local_first() -> bool:
-    """Return whether single-launch local-first 3-slab FullK (``lf3``) is currently enabled."""
-    return bool(_U2_FULLK_LOCAL_FIRST)
-
-
-def set_u2_fullk_local_first(enabled: bool) -> bool:
-    """Toggle single-launch local-first 3-slab FullK at runtime."""
-    global _U2_FULLK_LOCAL_FIRST
-    _U2_FULLK_LOCAL_FIRST = bool(enabled)
-    return _U2_FULLK_LOCAL_FIRST
-
-
-_ULYSSES_PROCESS_GROUPS: dict[str, dist.ProcessGroup] = {}
-_U2_CE_POOLS: dict[tuple[str, int], _Ulysses2CePool] = {}
+    """Return active U2 output sync mode (``decoupled_signal``)."""
+    return "decoupled_signal"
 
 
 def register_ulysses_group(group: dist.ProcessGroup) -> str:
-    """Register ``group`` by name for compile-safe opaque custom ops."""
+    """Register ``group`` by name on the active ``U2RuntimeState`` for compile-safe custom ops."""
+    from ..runtime_state import get_u2_runtime_state
+
     name = group.group_name
-    _ULYSSES_PROCESS_GROUPS[name] = group
+    state = get_u2_runtime_state()
+    if state is not None:
+        state.ulysses_process_groups[name] = group
     return name
 
 
 def _resolve_ulysses_pg(group_name: str) -> dist.ProcessGroup:
-    pg = _ULYSSES_PROCESS_GROUPS.get(group_name)
-    if pg is not None:
-        return pg
+    from ..runtime_state import get_u2_runtime_state
+
+    state = get_u2_runtime_state()
+    if state is not None:
+        pg = state.ulysses_process_groups.get(group_name)
+        if pg is not None:
+            return pg
     return dist.distributed_c10d._resolve_process_group(group_name)
 
 
@@ -331,37 +245,6 @@ def prune_split_out_weights(
     """No-op compatibility hook retained for callers pruning split-K ``to_out`` caches."""
     del weights, keep_split_heads
     return 0
-
-
-def _resolve_u2_qkv_chunks(seq_len: int, *, mode: str = "stock_3chunk") -> tuple[int, ...]:
-    """Choose 256-aligned M-row splits for M-split QKV+CE overlap modes."""
-    if seq_len < _QKV_OVERLAP_MIN_M:
-        return (seq_len,)
-    if mode == "msplit_2chunk":
-        if seq_len >= _QKV_3CHUNK_MIN_M and seq_len > _QKV_2CHUNK_C0:
-            return (_QKV_2CHUNK_C0, seq_len - _QKV_2CHUNK_C0)
-        c0 = ((int(seq_len * 0.80) + TILE_M - 1) // TILE_M) * TILE_M
-        if c0 >= seq_len:
-            c0 = (seq_len // TILE_M) * TILE_M
-        c1 = seq_len - c0
-        if c0 > 0 and c1 > 0:
-            return (c0, c1)
-        return (seq_len,)
-    if seq_len >= _QKV_3CHUNK_MIN_M:
-        if seq_len > _QKV_3CHUNK_C0 + _QKV_3CHUNK_C1:
-            return (_QKV_3CHUNK_C0, _QKV_3CHUNK_C1, seq_len - _QKV_3CHUNK_C0 - _QKV_3CHUNK_C1)
-        c0 = ((int(seq_len * 0.68) + TILE_M - 1) // TILE_M) * TILE_M
-        c1 = ((int(seq_len * 0.23) + TILE_M - 1) // TILE_M) * TILE_M
-        c2 = seq_len - c0 - c1
-        if c0 > 0 and c1 > 0 and c2 > 0:
-            return (c0, c1, c2)
-    m0 = ((seq_len // 2 + TILE_M - 1) // TILE_M) * TILE_M
-    if m0 >= seq_len:
-        m0 = (seq_len // TILE_M) * TILE_M
-    m1 = seq_len - m0
-    if m0 > 0 and m1 > 0:
-        return (m0, m1)
-    return (seq_len,)
 
 
 def _agree(
@@ -513,6 +396,17 @@ class _Ulysses2CePool:
         )
         self.ev_send_norm_copied = (torch.cuda.Event(), torch.cuda.Event())
         self.ev_send_norm_zero_done = (torch.cuda.Event(), torch.cuda.Event())
+
+    def cleanup(self) -> None:
+        self._buf = None
+        self._handle = None
+        self._peer_buf = None
+        self._send_buf = None
+        self._norm_symm_buf = None
+        self._norm_symm_hdl = None
+        self._norm_peer_buf = None
+        self._cap_slice_bytes = 0
+        self._probed = False
         self.ev_local_norm_zero_done = (torch.cuda.Event(), torch.cuda.Event())
 
         self._supports_decoupled_signal = False
@@ -627,7 +521,15 @@ class _Ulysses2CePool:
         detail = ""
         try:
             norm_buf = symm_mem.empty(_NORM_SYMM_BYTES, dtype=torch.uint8, device=self.device)
-        except Exception as exc:  # noqa: BLE001
+        except (
+            ImportError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ctypes.ArgumentError,
+        ) as exc:
             detail = f"norm symm_mem.empty({_NORM_SYMM_BYTES}) failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         if not ok:
@@ -653,7 +555,15 @@ class _Ulysses2CePool:
                     f"norm symm_mem buffer_size {norm_hdl.buffer_size} < "
                     f"{norm_offset + _NORM_SYMM_BYTES}"
                 )
-        except Exception as exc:  # noqa: BLE001
+        except (
+            ImportError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ctypes.ArgumentError,
+        ) as exc:
             detail = f"norm symm_mem.rendezvous failed: {type(exc).__name__}: {exc}"
 
         ok, why = _agree(self.group, not detail, detail)
@@ -680,7 +590,15 @@ class _Ulysses2CePool:
             )
             norm_peer_buf[:8].copy_(src_marker)
             torch.cuda.synchronize(self.device)
-        except Exception as exc:  # noqa: BLE001
+        except (
+            ImportError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ctypes.ArgumentError,
+        ) as exc:
             detail = f"norm peer CE marker push failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         if not ok:
@@ -698,7 +616,15 @@ class _Ulysses2CePool:
             seen = int(norm_buf[:8].view(torch.int64).item())
             if seen != marker_peer:
                 detail = f"norm peer marker mismatch: got {seen}, expected {marker_peer}"
-        except Exception as exc:  # noqa: BLE001
+        except (
+            ImportError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ctypes.ArgumentError,
+        ) as exc:
             detail = f"norm peer marker read failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         norm_buf.zero_()
@@ -732,7 +658,15 @@ class _Ulysses2CePool:
                     and int(local_probe.sum().item()) == 0
                 )
                 del local_probe
-            except Exception:  # noqa: BLE001
+            except (
+                ImportError,
+                RuntimeError,
+                OSError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                ctypes.ArgumentError,
+            ):
                 memset_ok = False
         norm_buf.zero_()
         torch.cuda.synchronize(self.device)
@@ -763,7 +697,15 @@ class _Ulysses2CePool:
         detail = ""
         try:
             buf = symm_mem.empty(total_symm_bytes, dtype=torch.uint8, device=self.device)
-        except Exception as exc:  # noqa: BLE001
+        except (
+            ImportError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ctypes.ArgumentError,
+        ) as exc:
             detail = f"symm_mem.empty({total_symm_bytes}) failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         if not ok:
@@ -801,7 +743,15 @@ class _Ulysses2CePool:
             else:
                 handle.get_signal_pad(self.rank, (pad_nbytes,), torch.uint8).zero_()
                 torch.cuda.synchronize(self.device)
-        except Exception as exc:  # noqa: BLE001
+        except (
+            ImportError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ctypes.ArgumentError,
+        ) as exc:
             detail = f"symm_mem.rendezvous failed: {type(exc).__name__}: {exc}"
 
         ok, why = _agree(self.group, not detail, detail, same=("signal_pad_size", pad_nbytes))
@@ -827,7 +777,15 @@ class _Ulysses2CePool:
             )
             peer_buf[:8].copy_(src_marker)
             torch.cuda.synchronize(self.device)
-        except Exception as exc:  # noqa: BLE001
+        except (
+            ImportError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ctypes.ArgumentError,
+        ) as exc:
             detail = f"peer CE marker push failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         if not ok:
@@ -845,7 +803,15 @@ class _Ulysses2CePool:
             seen = int(buf[:8].view(torch.int64).item())
             if seen != marker_peer:
                 detail = f"peer marker mismatch: got {seen}, expected {marker_peer}"
-        except Exception as exc:  # noqa: BLE001
+        except (
+            ImportError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ctypes.ArgumentError,
+        ) as exc:
             detail = f"peer marker read failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         buf[:8].zero_()
@@ -872,7 +838,15 @@ class _Ulysses2CePool:
             assert self._norm_symm_buf is not None
             self._norm_symm_buf.zero_()
             torch.cuda.synchronize(self.device)
-        except Exception as exc:  # noqa: BLE001
+        except (
+            ImportError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ctypes.ArgumentError,
+        ) as exc:
             detail = f"local send buffer alloc failed: {type(exc).__name__}: {exc}"
         ok, why = _agree(self.group, not detail, detail)
         if not ok:
@@ -1434,10 +1408,15 @@ def reset_u2_wait_telemetry(group: dist.ProcessGroup, device: torch.device) -> N
 def _get_u2_ce_pool(group: dist.ProcessGroup, device: torch.device) -> _Ulysses2CePool:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (group.group_name, idx)
-    pool = _U2_CE_POOLS.get(key)
+    from ..runtime_state import get_u2_runtime_state
+
+    state = get_u2_runtime_state()
+    if state is None:
+        return _Ulysses2CePool(group, torch.device("cuda", idx))
+    pool = state.u2_ce_pools.get(key)
     if pool is None or pool.group is not group:
         pool = _Ulysses2CePool(group, torch.device("cuda", idx))
-        _U2_CE_POOLS[key] = pool
+        state.u2_ce_pools[key] = pool
     return pool
 
 
@@ -1649,9 +1628,7 @@ def u2_qkv_qk_norm_rope_ce(
     is_symmetric = (r_m0 == r_m1) and (r_h0 == HALF_HEADS)
     req_slice_bytes = _required_u2_slice_bytes(r_m0, r_m1, r_h0)
     capturing = torch.cuda.is_current_stream_capturing()
-    can_try_u2_cute = qkv_qk_rope_u2_peer_first_available() or (
-        is_symmetric and (qkv_qk_rope_u2_half_cute_available() or qkv_qk_rope_u2_cute_available())
-    )
+    can_try_u2_cute = qkv_qk_rope_u2_peer_first_available()
     pool_already_active = pool._handle is not None and pool._norm_symm_hdl is not None
     if (
         slot_override is not None or (not capturing and (can_try_u2_cute or pool_already_active))
@@ -1696,137 +1673,6 @@ def u2_qkv_qk_norm_rope_ce(
                     split_heads=r_h0,
                 )
                 if ok_pf:
-                    pool.barrier(channel=slot)
-                    return qkv_full
-
-            if (
-                is_symmetric
-                and overlap_qkv
-                and _U2_QKV_MODE in ("direct_peer_tma", "head_split_2chunk")
-                and qkv_qk_rope_u2_half_cute_available()
-            ):
-                compute_stream = torch.cuda.current_stream(x.device)
-                ce_stream = pool.ce_stream
-                ok_peer_half = run_u2_half_into(
-                    x, weight, weight_q, weight_k, cos, sin, q_send, k_send, v_send, peer
-                )
-                if ok_peer_half:
-                    ev_ready = pool.ev_qkv_ready[0]
-                    ev_ready.record(compute_stream)
-                    use_ce_barrier = _U2_BARRIER_ON_CE and not capturing
-                    with torch.cuda.stream(ce_stream):
-                        ce_stream.wait_event(ev_ready)
-                        pq_u8.copy_(sq_u8)
-                        pk_u8.copy_(sk_u8)
-                        pv_u8.copy_(sv_u8)
-                        if use_ce_barrier:
-                            pool.barrier(channel=slot)
-                        pool.ev_qkv_done.record(ce_stream)
-
-                    ok_local_half = run_u2_half_into(
-                        x, weight, weight_q, weight_k, cos, sin, q_local, k_local, v_local, rank
-                    )
-                    if ok_local_half:
-                        compute_stream.wait_event(pool.ev_qkv_done)
-                        if not use_ce_barrier:
-                            pool.barrier(channel=slot)
-                        return qkv_full
-                    q_2d, k_2d, v_2d = qkv_qk_rope_cute(x, weight, weight_q, weight_k, cos, sin)
-                    h0_hd = r_h0 * HEAD_DIM
-                    if rank == 0:
-                        q_local.copy_(q_2d[:, :h0_hd])
-                        k_local.copy_(k_2d[:, :h0_hd])
-                        v_local.copy_(v_2d[:, :h0_hd])
-                    else:
-                        q_local.copy_(q_2d[:, h0_hd:])
-                        k_local.copy_(k_2d[:, h0_hd:])
-                        v_local.copy_(v_2d[:, h0_hd:])
-                    compute_stream.wait_event(pool.ev_qkv_done)
-                    if not use_ce_barrier:
-                        pool.barrier(channel=slot)
-                    return qkv_full
-
-            if (
-                is_symmetric
-                and overlap_qkv
-                and seq_len >= _QKV_OVERLAP_MIN_M
-                and qkv_qk_rope_u2_cute_available()
-            ):
-                msplit_mode = "msplit_2chunk" if _U2_QKV_MODE == "msplit_2chunk" else "stock_3chunk"
-                chunk_sizes = _resolve_u2_qkv_chunks(seq_len, mode=msplit_mode)
-                if len(chunk_sizes) > 1:
-                    compute_stream = torch.cuda.current_stream(x.device)
-                    ce_stream = pool.ce_stream
-                    row_start = 0
-                    all_ok = True
-                    launched_ce = False
-                    last_idx = len(chunk_sizes) - 1
-                    for idx, m_c in enumerate(chunk_sizes):
-                        row_end = row_start + m_c
-                        b_start = row_start * HALF_HD * 2
-                        b_end = row_end * HALF_HD * 2
-                        q_loc_c = q_local.narrow(0, row_start, m_c)
-                        k_loc_c = k_local.narrow(0, row_start, m_c)
-                        v_loc_c = v_local.narrow(0, row_start, m_c)
-
-                        sq_c = sq_u8[b_start:b_end]
-                        sk_c = sk_u8[b_start:b_end]
-                        sv_c = sv_u8[b_start:b_end]
-                        q_s_c = sq_c.view(torch.bfloat16).view(m_c, HALF_HD)
-                        k_s_c = sk_c.view(torch.bfloat16).view(m_c, HALF_HD)
-                        v_s_c = sv_c.view(torch.bfloat16).view(m_c, HALF_HD)
-                        if rank == 0:
-                            outs_c = (q_loc_c, q_s_c, k_loc_c, k_s_c, v_loc_c, v_s_c)
-                        else:
-                            outs_c = (q_s_c, q_loc_c, k_s_c, k_loc_c, v_s_c, v_loc_c)
-
-                        chunk_ok = run_u2_into(
-                            x.narrow(0, row_start, m_c),
-                            weight,
-                            weight_q,
-                            weight_k,
-                            cos.narrow(0, row_start, m_c),
-                            sin.narrow(0, row_start, m_c),
-                            *outs_c,
-                        )
-                        if not chunk_ok:
-                            all_ok = False
-                            break
-
-                        ev_ready = pool.ev_qkv_ready[idx]
-                        ev_ready.record(compute_stream)
-                        with torch.cuda.stream(ce_stream):
-                            ce_stream.wait_event(ev_ready)
-                            pq_u8[b_start:b_end].copy_(sq_c)
-                            pk_u8[b_start:b_end].copy_(sk_c)
-                            pv_u8[b_start:b_end].copy_(sv_c)
-                            if idx == last_idx:
-                                pool.ev_qkv_done.record(ce_stream)
-                        launched_ce = True
-                        row_start = row_end
-
-                    if all_ok:
-                        compute_stream.wait_event(pool.ev_qkv_done)
-                        pool.barrier(channel=slot)
-                        return qkv_full
-                    if launched_ce:
-                        compute_stream.wait_stream(ce_stream)
-
-            if is_symmetric and qkv_qk_rope_u2_cute_available():
-                if rank == 0:
-                    q0, q1 = q_local, q_send
-                    k0, k1 = k_local, k_send
-                    v0, v1 = v_local, v_send
-                else:
-                    q0, q1 = q_send, q_local
-                    k0, k1 = k_send, k_local
-                    v0, v1 = v_send, v_local
-
-                ok_u2 = run_u2_into(x, weight, weight_q, weight_k, cos, sin, q0, q1, k0, k1, v0, v1)
-                if ok_u2:
-                    pq_u8.copy_(sq_u8)
-                    pk_u8.copy_(sk_u8)
-                    pv_u8.copy_(sv_u8)
                     pool.barrier(channel=slot)
                     return qkv_full
 
@@ -1939,10 +1785,7 @@ def u2_qkv_qk_norm_rope_ce_with_norm(
     mode_eligible = (overlap_qkv or not is_symmetric) and (
         _U2_QKV_MODE in ("direct_peer_tma", "head_split_2chunk") or not is_symmetric
     )
-    can_try_norm_cute = mode_eligible and (
-        qkv_qk_rope_u2_peer_first_norm_available()
-        or (is_symmetric and qkv_qk_rope_u2_half_norm_cute_available())
-    )
+    can_try_norm_cute = mode_eligible and qkv_qk_rope_u2_peer_first_norm_available()
     pool_already_active = mode_eligible and (
         pool._handle is not None and pool._norm_symm_hdl is not None
     )
@@ -1962,11 +1805,7 @@ def u2_qkv_qk_norm_rope_ce_with_norm(
             q_local = q_full_2d.narrow(0, row_offset, seq_len)
             k_local = k_full_2d.narrow(0, row_offset, seq_len)
             v_local = v_full_2d.narrow(0, row_offset, seq_len)
-            sq_u8, sk_u8, sv_u8 = pool.local_send_qkv_u8(seq_len, peer_h)
             pq_u8, pk_u8, pv_u8 = pool.peer_qkv_dst_u8(slot, total_s, row_offset, seq_len, peer_h)
-            q_send = sq_u8.view(torch.bfloat16).view(seq_len, peer_hd)
-            k_send = sk_u8.view(torch.bfloat16).view(seq_len, peer_hd)
-            v_send = sv_u8.view(torch.bfloat16).view(seq_len, peer_hd)
 
             send_norm_u8 = pool.local_send_norm_u8(slot)
             send_norm_f32 = pool.local_send_norm_f32(slot)
@@ -1980,7 +1819,6 @@ def u2_qkv_qk_norm_rope_ce_with_norm(
                 valid_local_rows = max(0, min(seq_len, valid_seq_len - row_offset))
 
             compute_stream = torch.cuda.current_stream(x.device)
-            ce_stream = pool.ce_stream
             use_async_norm_zero = _U2_ASYNC_NORM_ZERO and not capturing
 
             # Strictly local zeroing before launches: peer slice is overwritten verbatim by CE.
@@ -2029,77 +1867,6 @@ def u2_qkv_qk_norm_rope_ce_with_norm(
                             pool.mark_norm_slot_used_and_zero_send(slot, compute_stream)
                     pool.barrier(channel=slot)
                     return qkv_full, local_norm_pair_f32
-
-            if is_symmetric and qkv_qk_rope_u2_half_norm_cute_available():
-                tmp_send_norm = torch.zeros((2, HALF_HEADS), dtype=torch.float32, device=x.device)
-                tmp_local_norm = torch.zeros((2, HALF_HEADS), dtype=torch.float32, device=x.device)
-                ok_half_peer = run_u2_half_norm_into(
-                    x,
-                    weight,
-                    weight_q,
-                    weight_k,
-                    cos,
-                    sin,
-                    q_send,
-                    k_send,
-                    v_send,
-                    tmp_send_norm,
-                    peer,
-                    valid_local_rows,
-                )
-                if ok_half_peer:
-                    send_norm_f32[:, :HALF_HEADS].copy_(tmp_send_norm)
-                    ev_ready = pool.ev_qkv_ready[0]
-                    ev_ready.record(compute_stream)
-                    use_ce_barrier = _U2_BARRIER_ON_CE and not capturing
-                    with torch.cuda.stream(ce_stream):
-                        ce_stream.wait_event(ev_ready)
-                        pq_u8.copy_(sq_u8)
-                        pk_u8.copy_(sk_u8)
-                        pv_u8.copy_(sv_u8)
-                        peer_norm_u8.copy_(send_norm_u8)
-                        if use_ce_barrier:
-                            pool.barrier(channel=slot)
-                        pool.ev_qkv_done.record(ce_stream)
-
-                    ok_half_local = run_u2_half_norm_into(
-                        x,
-                        weight,
-                        weight_q,
-                        weight_k,
-                        cos,
-                        sin,
-                        q_local,
-                        k_local,
-                        v_local,
-                        tmp_local_norm,
-                        rank,
-                        valid_local_rows,
-                    )
-                    if ok_half_local:
-                        local_norm_self_f32[:, :HALF_HEADS].copy_(tmp_local_norm)
-                        pool._send_norm_dirty[slot & 1] = True
-                        pool._local_norm_self_dirty[slot & 1] = True
-                        compute_stream.wait_event(pool.ev_qkv_done)
-                        if not use_ce_barrier:
-                            pool.barrier(channel=slot)
-                        return qkv_full, local_norm_pair_f32
-                    q_2d, k_2d, v_2d = qkv_qk_rope_cute(x, weight, weight_q, weight_k, cos, sin)
-                    h0_hd = r_h0 * HEAD_DIM
-                    if rank == 0:
-                        q_local.copy_(q_2d[:, :h0_hd])
-                        k_local.copy_(k_2d[:, :h0_hd])
-                        v_local.copy_(v_2d[:, :h0_hd])
-                    else:
-                        q_local.copy_(q_2d[:, h0_hd:])
-                        k_local.copy_(k_2d[:, h0_hd:])
-                        v_local.copy_(v_2d[:, h0_hd:])
-                    pool._send_norm_dirty[slot & 1] = True
-                    pool._local_norm_self_dirty[slot & 1] = True
-                    compute_stream.wait_event(pool.ev_qkv_done)
-                    if not use_ce_barrier:
-                        pool.barrier(channel=slot)
-                    return qkv_full, _compute_fallback_qk_max(qkv_full, valid_seq_len)
 
             # Peer may have succeeded on the norm-cert path for ``slot``; write +inf to its
             # norm receive slice before the fallback barrier so it never falsely certifies heads.
