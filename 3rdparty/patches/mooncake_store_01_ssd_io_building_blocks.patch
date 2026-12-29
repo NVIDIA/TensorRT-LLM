@@ -1,8 +1,8 @@
 diff --git a/mooncake-store/include/config/bucket_backend_config.h b/mooncake-store/include/config/bucket_backend_config.h
-index 1007d59b..f96405a4 100644
+index 1007d59b..fa58e592 100644
 --- a/mooncake-store/include/config/bucket_backend_config.h
 +++ b/mooncake-store/include/config/bucket_backend_config.h
-@@ -71,4 +71,39 @@ struct BucketBackendConfig {
+@@ -71,4 +71,43 @@ struct BucketBackendConfig {
      static BucketBackendConfig FromEnvironment();
  };
  
@@ -11,9 +11,10 @@ index 1007d59b..f96405a4 100644
 +// policy, IsEnableOffloading() admits on the bucket cap alone and
 +// PrepareEviction() enforces only the bucket caps, so without this clamp every
 +// owner in a process/node inherits the full env cap regardless of its share.
-+// The physical cap keeps its configured overhang ratio over the logical cap.
-+// Returns true when either cap changed. No-op for owner <= 0 or policy NONE
-+// (NONE admits on FileStorageConfig::total_size_limit already).
++// The physical cap keeps its configured overhang ratio over the logical cap;
++// a disabled one (0) becomes the owner's bytes, so retained bucket files are
++// bounded too. Returns true when either cap changed. No-op for owner <= 0 or
++// policy NONE (NONE admits on FileStorageConfig::total_size_limit already).
 +inline bool ClampBucketCapsToOwner(BucketBackendConfig& config,
 +                                   int64_t owner_bytes) {
 +    if (owner_bytes <= 0 ||
@@ -27,7 +28,10 @@ index 1007d59b..f96405a4 100644
 +        config.max_total_size = owner_bytes;
 +        changed = true;
 +    }
-+    if (physical > 0) {
++    if (physical <= 0) {
++        config.max_physical_bytes = owner_bytes;
++        changed = true;
++    } else {
 +        int64_t physical_cap = owner_bytes;
 +        if (logical > 0 && physical > logical) {
 +            physical_cap = static_cast<int64_t>(
@@ -531,10 +535,10 @@ index 00000000..2c0a0d18
 +}  // namespace mooncake::detail
 diff --git a/mooncake-store/src/offset_parallel_write.h b/mooncake-store/src/offset_parallel_write.h
 new file mode 100644
-index 00000000..40e424c7
+index 00000000..43f5a0da
 --- /dev/null
 +++ b/mooncake-store/src/offset_parallel_write.h
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,153 @@
 +#pragma once
 +
 +// Parallel offload writes for the offset_allocator SSD backend.
@@ -563,6 +567,7 @@ index 00000000..40e424c7
 +#include <cstdlib>
 +#include <cstring>
 +#include <deque>
++#include <exception>
 +#include <functional>
 +#include <mutex>
 +#include <thread>
@@ -582,9 +587,21 @@ index 00000000..40e424c7
 +// runs jobs, so RunAll never waits on an idle pool.
 +class OffsetWriterPool {
 +   public:
-+    explicit OffsetWriterPool(size_t threads) {
++    explicit OffsetWriterPool(size_t threads)
++        : OffsetWriterPool(threads, [](std::function<void()> loop) {
++              return std::thread(std::move(loop));
++          }) {}
++    // A worker that cannot be started (e.g. at the thread limit) leaves the
++    // pool smaller instead of failing; RunAll then runs more on the caller.
++    template <typename Spawn>
++    OffsetWriterPool(size_t threads, Spawn&& spawn) {
++        workers_.reserve(threads);
 +        for (size_t i = 0; i < threads; ++i) {
-+            workers_.emplace_back([this] { Loop(); });
++            try {
++                workers_.push_back(spawn([this] { Loop(); }));
++            } catch (const std::exception&) {
++                break;
++            }
 +        }
 +    }
 +    ~OffsetWriterPool() {
@@ -595,6 +612,7 @@ index 00000000..40e424c7
 +        cv_.notify_all();
 +        for (auto& t : workers_) t.join();
 +    }
++    size_t workers() const { return workers_.size(); }
 +    OffsetWriterPool(const OffsetWriterPool&) = delete;
 +    OffsetWriterPool& operator=(const OffsetWriterPool&) = delete;
 +
@@ -675,7 +693,7 @@ index 00000000..40e424c7
 +
 +}  // namespace mooncake::detail
 diff --git a/mooncake-store/src/uring_file.cpp b/mooncake-store/src/uring_file.cpp
-index f2d8b654..36076545 100644
+index f2d8b654..4eec195f 100644
 --- a/mooncake-store/src/uring_file.cpp
 +++ b/mooncake-store/src/uring_file.cpp
 @@ -19,6 +19,7 @@
@@ -736,13 +754,15 @@ index f2d8b654..36076545 100644
      // Chunked contiguous read or write.
      tl::expected<size_t, ErrorCode> submit_rw(bool is_write, int fd, void* buf,
                                                size_t len, off_t off,
-@@ -454,10 +477,15 @@ class SharedUringRing {
+@@ -454,10 +477,16 @@ class SharedUringRing {
          size_t remaining = len;
          off_t cur = off;
  
 +        const bool read_prio = is_write && detail::read_priority_enabled();
          while (remaining > 0) {
-             size_t cs = calc_chunk(remaining, QUEUE_DEPTH);
+-            size_t cs = calc_chunk(remaining, QUEUE_DEPTH);
++            const size_t cs = detail::write_wave_chunk_bytes(
++                calc_chunk(remaining, QUEUE_DEPTH), read_prio);
              unsigned n = std::min(
                  static_cast<unsigned>((remaining + cs - 1) / cs), QUEUE_DEPTH);
 +            if (read_prio) {
@@ -752,15 +772,26 @@ index f2d8b654..36076545 100644
  
              for (unsigned i = 0; i < n; ++i) {
                  size_t chunk = std::min({cs, remaining, max_rw_count()});
-@@ -512,6 +540,7 @@ class SharedUringRing {
+@@ -505,13 +534,16 @@ class SharedUringRing {
+                                                   off_t off) {
+         const ErrorCode err_code =
+             is_write ? ErrorCode::FILE_WRITE_FAIL : ErrorCode::FILE_READ_FAIL;
+-        const size_t max_io = max_rw_count();
+-
+         uint64_t op = next_operation_tag();
+         size_t total = 0;
          off_t cur = off;
          int remaining = cnt;
          int idx = 0;
 +        const bool read_prio = is_write && detail::read_priority_enabled();
++        // An iovec above this goes through submit_rw, which splits it (into
++        // write waves with read priority on).
++        const size_t max_io =
++            detail::vector_iov_limit(max_rw_count(), read_prio);
  
          while (remaining > 0) {
              if (iovs[idx].iov_len > max_io) {
-@@ -531,6 +560,11 @@ class SharedUringRing {
+@@ -531,6 +563,11 @@ class SharedUringRing {
                     iovs[idx + batch].iov_len <= max_io) {
                  ++batch;
              }
@@ -774,10 +805,10 @@ index f2d8b654..36076545 100644
                  struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
 diff --git a/mooncake-store/src/uring_read_priority.h b/mooncake-store/src/uring_read_priority.h
 new file mode 100644
-index 00000000..8e3e249f
+index 00000000..9ae6c042
 --- /dev/null
 +++ b/mooncake-store/src/uring_read_priority.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,112 @@
 +#pragma once
 +
 +// Read-over-write priority for the io_uring SSD path (restores before
@@ -848,6 +879,18 @@ index 00000000..8e3e249f
 +    return static_cast<unsigned>(std::min<size_t>(n, cap));
 +}
 +
++// Chunk size of a write wave: at most kWriteWaveBytes, so even a chunk of a
++// very large write fits one wave.
++inline size_t write_wave_chunk_bytes(size_t chunk, bool enabled) {
++    return enabled ? std::min(chunk, kWriteWaveBytes) : chunk;
++}
++
++// Largest iovec a vector write submits as one SQE: with read priority on,
++// a larger one is split into write waves like a contiguous write.
++inline size_t vector_iov_limit(size_t max_io, bool enabled) {
++    return enabled ? std::min(max_io, kWriteWaveBytes) : max_io;
++}
++
 +// Number of leading iovecs (of @p batch) a write wave may carry: stop before
 +// the running byte total would exceed kWriteWaveBytes. Always >= 1.
 +template <typename LenFn>
@@ -878,11 +921,101 @@ index 00000000..8e3e249f
 +}
 +
 +}  // namespace mooncake::detail
+diff --git a/mooncake-store/tests/CMakeLists.txt b/mooncake-store/tests/CMakeLists.txt
+index c351956b..f2297e9a 100644
+--- a/mooncake-store/tests/CMakeLists.txt
++++ b/mooncake-store/tests/CMakeLists.txt
+@@ -395,6 +395,7 @@ add_store_test(nvme_kv_io_concurrency_config_test
+ add_store_test(nvme_kv_storage_backend_test nvme_kv/storage_backend_test.cpp)
+ add_store_test(storage_backend_test storage_backend_test.cpp)
+ add_store_test(bucket_backend_config_test bucket_backend_config_test.cpp)
++add_store_test(ssd_io_building_blocks_test ssd_io_building_blocks_test.cpp)
+ add_store_test(file_per_key_config_test file_per_key_config_test.cpp)
+ add_store_test(offset_allocator_backend_config_test
+                offset_allocator_backend_config_test.cpp)
+diff --git a/mooncake-store/tests/ssd_io_building_blocks_test.cpp b/mooncake-store/tests/ssd_io_building_blocks_test.cpp
+new file mode 100644
+index 00000000..20f8a74f
+--- /dev/null
++++ b/mooncake-store/tests/ssd_io_building_blocks_test.cpp
+@@ -0,0 +1,64 @@
++#include <gtest/gtest.h>
++
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <system_error>
++#include <thread>
++#include <vector>
++
++#include "../src/offset_parallel_write.h"
++#include "../src/uring_read_priority.h"
++#include "config/bucket_backend_config.h"
++
++namespace mooncake {
++namespace {
++
++TEST(SsdIoBuildingBlocks, OwnerBoundsADisabledPhysicalCap) {
++    BucketBackendConfig config;
++    config.eviction_policy = BucketEvictionPolicy::FIFO;
++    config.max_total_size = 0;
++    config.max_physical_bytes = 0;
++    EXPECT_TRUE(ClampBucketCapsToOwner(config, 1000));
++    EXPECT_EQ(config.max_total_size, 1000);
++    EXPECT_EQ(config.max_physical_bytes, 1000);
++    // An explicit physical cap keeps its overhang ratio.
++    config.max_total_size = 2000;
++    config.max_physical_bytes = 3000;
++    EXPECT_TRUE(ClampBucketCapsToOwner(config, 1000));
++    EXPECT_EQ(config.max_physical_bytes, 1500);
++}
++
++TEST(SsdIoBuildingBlocks, WriterPoolSurvivesAFailedWorkerStart) {
++    int started = 0;
++    detail::OffsetWriterPool pool(3, [&](std::function<void()> loop) {
++        if (started++ == 1) {
++            throw std::system_error(
++                std::make_error_code(std::errc::resource_unavailable_try_again));
++        }
++        return std::thread(std::move(loop));
++    });
++    EXPECT_EQ(pool.workers(), 1U);
++    std::atomic<int> ran{0};
++    std::vector<std::function<void()>> jobs(8, [&] { ++ran; });
++    pool.RunAll(jobs);
++    EXPECT_EQ(ran.load(), 8);
++}
++
++TEST(SsdIoBuildingBlocks, ReadPrioritySplitsALargeVectorWrite) {
++    constexpr size_t kMaxIo = size_t{1} << 31;
++    // A 64 MiB iovec is above the limit, so it is written in waves.
++    EXPECT_LT(detail::vector_iov_limit(kMaxIo, true), size_t{64} << 20);
++    EXPECT_EQ(detail::vector_iov_limit(kMaxIo, true), detail::kWriteWaveBytes);
++    EXPECT_EQ(detail::vector_iov_limit(kMaxIo, false), kMaxIo);
++    // A 1.5 GiB write at queue depth 32 has 64 MiB chunks: each wave of
++    // chunks stays within kWriteWaveBytes.
++    const size_t chunk = detail::write_wave_chunk_bytes(size_t{64} << 20, true);
++    EXPECT_EQ(chunk * detail::write_wave_chunks(32, chunk, true),
++              detail::kWriteWaveBytes);
++    EXPECT_EQ(detail::write_wave_chunk_bytes(size_t{64} << 20, false),
++              size_t{64} << 20);
++}
++
++}  // namespace
++}  // namespace mooncake
 diff --git a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
-index 859734e2..3e204e05 100644
+index 859734e2..7d94eef1 100644
 --- a/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
 +++ b/mooncake-transfer-engine/include/transport/nvlink_transport/nvlink_transport.h
-@@ -137,6 +137,13 @@ class NvlinkTransport : public Transport {
+@@ -5,6 +5,7 @@
+ 
+ #include "cuda_alike.h"
+ 
++#include <atomic>
+ #include <functional>
+ #include <iostream>
+ #include <memory>
+@@ -137,6 +138,13 @@ class NvlinkTransport : public Transport {
      int relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
                                      uint64_t target_id);
  
@@ -896,7 +1029,7 @@ index 859734e2..3e204e05 100644
      const char* getName() const override { return policy_->protocol(); }
  
     private:
-@@ -148,10 +155,33 @@ class NvlinkTransport : public Transport {
+@@ -148,11 +156,38 @@ class NvlinkTransport : public Transport {
          void* shm_addr;
          uint64_t length;
          int device_id{-1};
@@ -906,6 +1039,7 @@ index 859734e2..3e204e05 100644
 +        // unmapping) when the mapping is closed.
 +        CUmemGenericAllocationHandle fabric_handle{};
 +        bool owns_fabric_handle{false};
++        uint64_t installed_seq{0};  // remap_seq_ when it was installed
      };
  
 +    static const TransferMetadata::BufferDesc* findRemoteRegion(
@@ -914,11 +1048,13 @@ index 859734e2..3e204e05 100644
 +    // Maps `entry` of segment `target_id` (reusing a current mapping),
 +    // rebases dest_addr onto it and reports the mapping's base in *mapping.
 +    // If the region is mapped for a different registration, it is replaced
-+    // only with may_replace; otherwise kMappingDiffers is returned.
++    // only when that mapping was installed at or before replace_up_to (the
++    // remap sequence read before `entry`'s descriptor was fetched);
++    // otherwise kMappingDiffers is returned.
 +    static constexpr int kMappingDiffers = 1;
 +    int mapRemoteRegion(const TransferMetadata::BufferDesc& entry,
 +                        uint64_t& dest_addr, uint64_t target_id,
-+                        bool may_replace, void** mapping = nullptr);
++                        uint64_t replace_up_to, void** mapping = nullptr);
 +    void closeRemoteMapping(const OpenedShmEntry& entry);
 +
      std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
@@ -928,10 +1064,12 @@ index 859734e2..3e204e05 100644
 +    // when the transport is destroyed. Guarded by remap_lock_.
 +    std::vector<OpenedShmEntry> retired_remap_entries_;
      RWSpinlock remap_lock_;
++    std::atomic<uint64_t> remap_seq_{0};  // last installed_seq
      bool use_fabric_mem_;
      std::shared_ptr<GpuIpcTransportPolicy> policy_;
+ 
 diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-index 1804f9a4..42de8172 100644
+index 1804f9a4..f22549a8 100644
 --- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 +++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 @@ -28,6 +28,7 @@
@@ -1061,9 +1199,8 @@ index 1804f9a4..42de8172 100644
 +        return fail_tasks(
 +            Status::Context("cudaEventSynchronize failed: " +
 +                            std::string(cudaGetErrorString(sync_err))));
-     }
- 
--    // Phase 1: Prepare slices and collect memcpy parameters
++    }
++
 +    // Phase 1: Resolve every destination (see submitTransfer()), then prepare
 +    // slices and collect memcpy parameters.
 +    std::vector<const TransferRequest *> requests;
@@ -1071,11 +1208,12 @@ index 1804f9a4..42de8172 100644
 +    for (auto *task : task_list) {
 +        assert(task && task->request);
 +        requests.push_back(task->request);
-+    }
+     }
 +    std::vector<uint64_t> dest_addrs;
 +    Status relocated = relocateRequests(requests, dest_addrs);
 +    if (!relocated.ok()) return fail_tasks(relocated);
-+
+ 
+-    // Phase 1: Prepare slices and collect memcpy parameters
      std::vector<void *> dsts, srcs;
      std::vector<size_t> sizes;
      std::vector<Slice *> slices;
@@ -1095,7 +1233,7 @@ index 1804f9a4..42de8172 100644
          task.total_bytes = request.length;
          Slice *slice = getSliceCache().allocate();
          slice->source_addr = (char *)request.source;
-@@ -1316,119 +1338,289 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+@@ -1316,119 +1338,310 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
  #endif
  }
  
@@ -1103,9 +1241,19 @@ index 1804f9a4..42de8172 100644
 +    const std::vector<const TransferRequest *> &requests,
 +    std::vector<uint64_t> &dest_addrs) {
 +    constexpr int kMaxAttempts = 4;
-+    // Targets whose descriptor this submission force-refreshed: their view is
-+    // at least as new as any mapping another submission installed before.
-+    std::unordered_set<uint64_t> refreshed;
++    // Targets this submission force-refreshed: the descriptor fetched, and
++    // the remap sequence read before the fetch began. A mapping installed at
++    // or before that sequence is no newer than the fetched view.
++    std::unordered_map<uint64_t,
++                       std::pair<uint64_t, std::shared_ptr<SegmentDesc>>>
++        fetched;
++    auto refresh = [&](uint64_t target_id) {
++        const uint64_t seq = remap_seq_.load();
++        auto desc = metadata_->getSegmentDescByID(target_id,
++                                                  /*force_update=*/true);
++        fetched[target_id] = {seq, desc};
++        return desc;
++    };
 +    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
 +        // One descriptor per target for the whole batch: every request of a
 +        // target resolves against the same registration view.
@@ -1120,8 +1268,13 @@ index 1804f9a4..42de8172 100644
 +            uint64_t dest_addr = request->target_offset;
 +            if (request->target_id != LOCAL_SEGMENT_ID) {
 +                auto &view = views[request->target_id];
-+                if (!view)
-+                    view = metadata_->getSegmentDescByID(request->target_id);
++                if (!view) {
++                    auto it = fetched.find(request->target_id);
++                    view = it != fetched.end()
++                               ? it->second.second
++                               : metadata_->getSegmentDescByID(
++                                     request->target_id);
++                }
 +                auto region =
 +                    findRemoteRegion(view, dest_addr, request->length);
 +                if (!region) {
@@ -1129,8 +1282,7 @@ index 1804f9a4..42de8172 100644
 +                    // registering its SSD staging buffer. Refresh the
 +                    // descriptor before rejecting a range; the batch is then
 +                    // resolved again so no request keeps the older view.
-+                    auto fresh = metadata_->getSegmentDescByID(
-+                        request->target_id, /*force_update=*/true);
++                    auto fresh = refresh(request->target_id);
 +                    region =
 +                        findRemoteRegion(fresh, dest_addr, request->length);
 +                    if (!region) {
@@ -1144,19 +1296,17 @@ index 1804f9a4..42de8172 100644
 +                        << "NVLINK_REGION_REFRESHED segment=" << fresh->name;
 +                    consistent = consistent && fresh == view;
 +                    view = fresh;
-+                    refreshed.insert(request->target_id);
 +                }
++                auto fit = fetched.find(request->target_id);
 +                void *mapping = nullptr;
-+                int rc = mapRemoteRegion(*region, dest_addr, request->target_id,
-+                                         refreshed.count(request->target_id),
-+                                         &mapping);
++                int rc = mapRemoteRegion(
++                    *region, dest_addr, request->target_id,
++                    fit != fetched.end() ? fit->second.first : 0, &mapping);
 +                if (rc == kMappingDiffers) {
 +                    // Another submission mapped a different registration of
-+                    // this region. The view may be the older one: refresh it
-+                    // and resolve the batch again before replacing anything.
-+                    view = metadata_->getSegmentDescByID(request->target_id,
-+                                                         /*force_update=*/true);
-+                    refreshed.insert(request->target_id);
++                    // this region, maybe a newer one: refresh the view and
++                    // resolve the batch again before replacing anything.
++                    view = refresh(request->target_id);
 +                    consistent = false;
 +                    dest_addrs.push_back(dest_addr);
 +                    continue;
@@ -1235,7 +1385,7 @@ index 1804f9a4..42de8172 100644
 +        return ERR_INVALID_ARGUMENT;
 +    }
 +    return mapRemoteRegion(*region, dest_addr, target_id,
-+                           /*may_replace=*/true);
++                           /*replace_up_to=*/UINT64_MAX);
 +}
 +
 +void NvlinkTransport::closeRemoteMapping(const OpenedShmEntry &entry) {
@@ -1260,7 +1410,7 @@ index 1804f9a4..42de8172 100644
 +
 +int NvlinkTransport::mapRemoteRegion(const TransferMetadata::BufferDesc &entry,
 +                                     uint64_t &dest_addr, uint64_t target_id,
-+                                     bool may_replace, void **mapping) {
++                                     uint64_t replace_up_to, void **mapping) {
 +    // A mapping opened for an earlier registration at the same address maps
 +    // that registration's memory. When the segment now registers another
 +    // handle or length there, the new registration is mapped in its place.
@@ -1285,17 +1435,26 @@ index 1804f9a4..42de8172 100644
 +    }
 +    remap_lock_.unlockShared();
 +    RWSpinlock::WriteGuard lock_guard(remap_lock_);
-+    if (auto it = remap_entries_.find(key);
-+        it != remap_entries_.end() && stale_mapping(it->second)) {
-+        if (!may_replace) return kMappingDiffers;
++    auto current = remap_entries_.find(key);
++    const bool replacing =
++        current != remap_entries_.end() && stale_mapping(current->second);
++    if (replacing) {
++        // A mapping installed after this view was fetched may be newer.
++        if (current->second.installed_seq > replace_up_to) {
++            return kMappingDiffers;
++        }
 +        LOG(WARNING) << "NVLink segment " << target_id << " re-registered "
-+                     << (void *)entry.addr << " (" << it->second.length
++                     << (void *)entry.addr << " (" << current->second.length
 +                     << " -> " << entry.length
 +                     << " bytes); mapping the new registration";
-+        retired_remap_entries_.push_back(it->second);
-+        remap_entries_.erase(it);
 +    }
-+    if (!remap_entries_.count(key)) {
++    // The current mapping is retired only once the new one is open.
++    auto install = [&](OpenedShmEntry &opened) {
++        if (replacing) retired_remap_entries_.push_back(current->second);
++        opened.installed_seq = ++remap_seq_;
++        remap_entries_[key] = opened;
++    };
++    if (replacing || current == remap_entries_.end()) {
 +        std::vector<unsigned char> output_buffer;
 +        try {
 +            deserializeBinaryData(entry.shm_name, output_buffer);
@@ -1380,7 +1539,7 @@ index 1804f9a4..42de8172 100644
 -                            << "NvlinkTransport: cuMemMap failed: " << result;
 -                        return -1;
 -                    }
-+            remap_entries_[key] = shm_entry;
++            install(shm_entry);
 +        } else if (output_buffer.size() == sizeof(CUmemFabricHandle) &&
 +                   use_fabric_mem_) {
 +            CUmemFabricHandle export_handle;
@@ -1470,7 +1629,7 @@ index 1804f9a4..42de8172 100644
 +            // The imported handle is released when the mapping is closed.
 +            shm_entry.fabric_handle = handle;
 +            shm_entry.owns_fabric_handle = true;
-+            remap_entries_[key] = shm_entry;
++            install(shm_entry);
 +        } else {
 +            LOG(ERROR) << "Mismatched NVLink data transfer method";
 +            return -1;
@@ -1501,18 +1660,46 @@ index 2a3292e4..c47bc6a3 100644
      set_tests_properties(nvlink_host_numa_registration_test
                           PROPERTIES LABELS "nvlink_vmm_unit")
 diff --git a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
-index 8ff0c4e5..759a17b5 100644
+index 8ff0c4e5..d5e09826 100644
 --- a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
 +++ b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
-@@ -39,6 +39,7 @@ class NvlinkTransportTestPeer {
+@@ -39,6 +39,35 @@ class NvlinkTransportTestPeer {
      using RemoveLocalMemoryBufferOp =
          NvlinkTransport::RemoveLocalMemoryBufferOp;
      using UpdateLocalSegmentDescOp = NvlinkTransport::UpdateLocalSegmentDescOp;
 +    using BatchDesc = NvlinkTransport::BatchDesc;
++    static constexpr int kMappingDiffers = NvlinkTransport::kMappingDiffers;
++
++    static int MapRegion(NvlinkTransport& transport,
++                         const TransferMetadata::BufferDesc& entry,
++                         uint64_t target_id, uint64_t replace_up_to) {
++        uint64_t dest_addr = entry.addr;
++        return transport.mapRemoteRegion(entry, dest_addr, target_id,
++                                         replace_up_to);
++    }
++    // A fake mapping, never opened: DropMappings removes it before teardown.
++    static void InstallMapping(NvlinkTransport& transport, uint64_t target_id,
++                               const TransferMetadata::BufferDesc& entry,
++                               uint64_t installed_seq) {
++        NvlinkTransport::OpenedShmEntry opened{};
++        opened.length = entry.length;
++        opened.shm_name = entry.shm_name;
++        opened.installed_seq = installed_seq;
++        transport.remap_entries_[{target_id, entry.addr}] = opened;
++    }
++    static std::string MappedHandle(NvlinkTransport& transport,
++                                    uint64_t target_id, uint64_t addr) {
++        auto it = transport.remap_entries_.find({target_id, addr});
++        return it == transport.remap_entries_.end() ? "" : it->second.shm_name;
++    }
++    static void DropMappings(NvlinkTransport& transport) {
++        transport.remap_entries_.clear();
++        transport.retired_remap_entries_.clear();
++    }
  
      static std::unique_ptr<NvlinkHostNumaAllocation> MakeOwnedRange(
          void* base, size_t length, const DriverApi& api, bool mapped = false) {
-@@ -959,6 +960,63 @@ TEST(NvlinkHostNumaRegistrationTest,
+@@ -959,6 +988,99 @@ TEST(NvlinkHostNumaRegistrationTest,
      EXPECT_TRUE(ob->Release().ok());
  }
  
@@ -1571,6 +1758,42 @@ index 8ff0c4e5..759a17b5 100644
 +        EXPECT_EQ(static_cast<uint64_t>(task.failed_slice_count), 1U);
 +        EXPECT_EQ(static_cast<uint64_t>(task.success_slice_count), 0U);
 +    }
++}
++
++TEST(NvlinkRelocationTest, ReplacesOnlyAMappingOlderThanTheView) {
++    int devices = 0;
++    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
++        GTEST_SKIP() << "needs a CUDA device";
++    }
++    NvlinkTransport transport;
++    NvlinkTransportTestPeer::Configure(transport);
++    constexpr SegmentID kPeerId = 1;
++    auto region = [](const std::string& handle) {
++        TransferMetadata::BufferDesc buffer;
++        buffer.addr = 0x10000;
++        buffer.length = 0x1000;
++        buffer.shm_name = handle;  // one hex byte: never a valid handle
++        return buffer;
++    };
++    // Another submission mapped "bb" as the 5th installation. A view fetched
++    // before that ("aa", fetched at sequence 4) must not replace it.
++    NvlinkTransportTestPeer::InstallMapping(transport, kPeerId, region("bb"), 5);
++    EXPECT_EQ(
++        NvlinkTransportTestPeer::MapRegion(transport, region("aa"), kPeerId, 4),
++        NvlinkTransportTestPeer::kMappingDiffers);
++    EXPECT_EQ(NvlinkTransportTestPeer::MappedHandle(transport, kPeerId, 0x10000),
++              "bb");
++    // A view fetched after it may replace it; the fake handle fails to open,
++    // so the current mapping (and its sequence) stays.
++    EXPECT_EQ(
++        NvlinkTransportTestPeer::MapRegion(transport, region("cc"), kPeerId, 5),
++        -1);
++    EXPECT_EQ(NvlinkTransportTestPeer::MappedHandle(transport, kPeerId, 0x10000),
++              "bb");
++    EXPECT_EQ(
++        NvlinkTransportTestPeer::MapRegion(transport, region("aa"), kPeerId, 4),
++        NvlinkTransportTestPeer::kMappingDiffers);
++    NvlinkTransportTestPeer::DropMappings(transport);
 +}
 +
  }  // namespace
