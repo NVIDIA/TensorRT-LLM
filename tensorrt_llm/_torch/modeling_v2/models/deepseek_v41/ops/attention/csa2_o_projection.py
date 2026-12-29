@@ -106,6 +106,26 @@ class _LowMProjectionRunner(TunableRunner):
 
 
 _LOW_M_PAIR = _LowMProjectionRunner()
+_PAIR_OP = "trtllm::dsv41_sm103_o_projection"
+
+
+def _tune_decode_pair(pos, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale):
+    """Profile the registered decode shape during the engine's separate eager tuning pass."""
+    from tensorrt_llm._torch.modules.low_m_gemm import sm103_o_a_two_tiles_supported
+
+    from .csa2_mxfp8_linear import _tune_rows
+
+    if (
+        6 not in _tune_rows
+        or wo_b.shape != (5120, 1024)
+        or not sm103_o_a_two_tiles_supported(6, wo_a)
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    # Prefill can have fewer than six rows. Use valid RoPE indices for all synthetic rows.
+    att = wo_a.new_zeros((6, 4096), dtype=torch.bfloat16)
+    inputs = [att, pos.new_zeros((6,)), cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale]
+    AutoTuner.get().choose_one(_PAIR_OP, [_LOW_M_PAIR], _LOW_M_PAIR.tuning_config, inputs)
 
 
 class Csa2OProjection(OpWrapper):
@@ -203,6 +223,12 @@ class Csa2OProjection(OpWrapper):
         )
 
         g, r, d = wo_a.shape
+        if (
+            wo_b_scale is not None
+            and not torch.compiler.is_compiling()
+            and AutoTuner.get().is_tuning_mode
+        ):
+            _tune_decode_pair(pos, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale)
         if att_mxfp8 is not None:
             m = att_mxfp8[0].shape[1]
             if att is None:  # nothing reads it: one cached NaN row broadcast, as the engine passes
@@ -237,7 +263,7 @@ class Csa2OProjection(OpWrapper):
             tactic = -1
             if wo_b.shape == (5120, 1024) and sm103_o_a_two_tiles_supported(m, wo_a):
                 _, tactic = AutoTuner.get().choose_one(
-                    "trtllm::dsv41_sm103_o_projection",
+                    _PAIR_OP,
                     [runner],
                     runner.tuning_config,
                     inputs,

@@ -558,3 +558,54 @@ def test_sm103_low_m_dispatch(monkeypatch):
         torch.ops.trtllm, "low_m_router_sm103", lambda *_: pytest.fail("unexpected native launch")
     )
     assert torch.equal(runner([x, weight], tactic=1), runner([x, weight], tactic=0))
+
+
+def test_sm103_router_cache_dispatch(monkeypatch):
+    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+    from tensorrt_llm._torch.custom_ops import torch_custom_ops as ops
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_router_logits import (
+        dsv4_router_logits,
+    )
+    from tensorrt_llm._torch.modules.low_m_gemm import sm103_dense_available
+
+    if not sm103_dense_available(torch.device("cuda", torch.cuda.current_device())):
+        pytest.skip("requires an SM103 build and device")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    x = _act(7, 5120, 27)
+    w = _bf16_weight(384, 5120, 31)
+    tuner = AutoTuner.get()
+    tuner.clear_cache()
+
+    def route(a):
+        return ops.router_gemm_autotuned(a, w, use_sm103_low_m=True)
+
+    # Prime only the fallback kernel, then capture with an empty tuning cache.
+    ref = route(x[:6])
+    graph = torch.cuda.CUDAGraph()
+    with autotune(), torch.cuda.graph(graph):
+        out = route(x[:6])
+    graph.replay()
+    assert torch.equal(out, ref)
+
+    keys = []
+    launches = []
+    native = torch.ops.trtllm.low_m_router_sm103
+
+    def track_native(a, b):
+        launches.append(a.shape[0])
+        return native(a, b)
+
+    def cache_hit(custom_op, runners, tuning_config, inputs, **kwargs):
+        keys.append(custom_op)
+        return runners[0], 1 if isinstance(runners[0], ops.Sm103RouterGemmRunner) else 0
+
+    monkeypatch.setattr(tuner, "choose_one", cache_hit)
+    monkeypatch.setattr(torch.ops.trtllm, "low_m_router_sm103", track_native)
+    for m in (2, 5, 6, 7):
+        assert torch.equal(route(x[:m]), dsv4_router_logits(x[:m], w))
+    assert len(set(keys)) == 1
+    assert launches == [2, 2, 6, 6]
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+    route(x[:6])
+    assert keys[-1] != keys[0]
+    assert launches == [2, 2, 6, 6]

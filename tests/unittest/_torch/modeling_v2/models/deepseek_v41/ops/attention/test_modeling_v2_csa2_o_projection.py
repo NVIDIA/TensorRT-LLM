@@ -143,17 +143,38 @@ def test_sm103_o_projection_tuning(monkeypatch):
     with flashinfer_mxfp8_decode_graph_capture():
         ref = run()
         assert tiles == [1]
-        tiles.clear()
-        with autotune():
-            run()
-        assert set(tiles) == {1, 2}
+    # The engine profiles with the decode flag off, then warms the graph without tuning.
+    import importlib
+
+    tune_module = importlib.import_module(mxfp8_row_scales.__module__)
+    monkeypatch.setattr(tune_module, "_tune_rows", (6,))
+    monkeypatch.setattr(tune_module, "_tuned", set())
+    tiles.clear()
+    tuner = AutoTuner.get()
+    choose = tuner.choose_one
+    choices = []
+
+    def observe(custom_op, *args, **kwargs):
+        result = choose(custom_op, *args, **kwargs)
+        if custom_op == "trtllm::dsv41_sm103_o_projection":
+            choices.append(result[1])
+        return result
+
+    monkeypatch.setattr(tuner, "choose_one", observe)
+    with autotune():
+        csa2_o_projection(args[0][:3], args[1][:3], *args[2:], wo_b_scale=scales)
+    assert set(tiles) == {1, 2}
+    assert choices[0] in (1, 2)
+    with flashinfer_mxfp8_decode_graph_capture():
         assert torch.equal(run(), ref)
+        assert choices == [choices[0]] * 2
         winner = tiles[-1]
         tiles.clear()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             out = run()
         assert tiles == [winner]
+        assert choices == [winner] * 3
         args[0].normal_(generator=gen)
         graph.replay()
         monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")

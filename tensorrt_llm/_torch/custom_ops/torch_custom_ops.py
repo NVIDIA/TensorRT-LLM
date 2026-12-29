@@ -2741,14 +2741,23 @@ def router_gemm_autotuned(input: torch.Tensor,
     op = _ROUTER_GEMM_AUTOTUNED_OP
     runner = RouterGemmRunner()
     if use_sm103_low_m and weight.shape == (384, 5120):
+        from ..flashinfer_utils import get_env_enable_pdl
         from ..modules.low_m_gemm import sm103_dense_available
-        if sm103_dense_available(input.device):
+        if sm103_dense_available(input.device) and get_env_enable_pdl():
             runner = Sm103RouterGemmRunner()
             op += "::sm103"
     inputs = [input, weight]
-    if not small_m_applies_on_tuning_group(runner, inputs):
+    capturing = (use_sm103_low_m and input.is_cuda
+                 and torch.cuda.is_current_stream_capturing())
+    # Graph capture cannot run tuning collectives or start another capture.
+    applies = (runner.small_m_applies(inputs) if capturing else
+               small_m_applies_on_tuning_group(runner, inputs))
+    if not applies:
         return runner(inputs)
-    _, tactic = tuner.choose_one(op, [runner], runner.tuning_config, inputs)
+    _, tactic = tuner.choose_one(op, [runner],
+                                 runner.tuning_config,
+                                 inputs,
+                                 lookup_only=capturing)
     if tactic == 1 and isinstance(runner, Sm103RouterGemmRunner):
         return runner(inputs, tactic=1)
     return runner(inputs, tactic=tactic if tactic in (-1, 0) else -1)
