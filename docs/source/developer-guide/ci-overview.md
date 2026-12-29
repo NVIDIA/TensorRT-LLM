@@ -36,6 +36,47 @@ Pull requests do not start testing by themselves. Developers trigger the CI by c
 
 `stage` tags live in the YAML files under `tests/integration/test_lists/test-db/`. Searching those files for `stage: pre_merge` shows exactly which tests the merge-request pipeline covers.
 
+### Copyright header checks
+
+The `copyright-headers` pre-commit hook examines the copyright notice and the license
+statement at the top of each supported file. It supports Python, C, C++, CUDA, JavaScript,
+shell, PowerShell, batch, CMake, Makefile, and Dockerfile files. It also supports Python and
+shell scripts that have no file suffix. The **Release Checks** GitHub Actions workflow runs the
+same hook in the **Pre-commit Check** job. The Jenkins **Release-Check** stage also runs it,
+because the two use `scripts/release_check.py`.
+
+The hook is in advisory mode. It reports each problem and gives a remedy, but a header
+problem does not stop a commit or a pull request. The hook changes no file and does not read
+the Git history.
+
+| Run | Files that the hook examines | Results that need the Git index |
+|-----|------------------------------|---------------------------------|
+| Commit | The files in the commit | Yes |
+| Pull request with fewer than 2500 changed files | The changed files | No |
+| Larger pull request, a Jenkins run after a merge, or a manual workflow run | All files | No |
+
+Two results need the Git index: the reminder of an old end year (`year-reminder`), and a
+changed, renamed, or copied file that lost a notice (`lost-notice`). A CI run cannot give
+these two results, because its index has no changes. Thus reviewers must compare the notices
+of moved, copied, and extracted code.
+
+pre-commit applies its global exclusions before it calls the hook. The hook also ignores
+generated files, Git LFS files, and the directories that `LICENSE` puts under a different
+license.
+
+`scripts/copyright_headers/exceptions.json` contains the reviewed exceptions. The OSS
+compliance team approves each change of this file. A record with an incorrect form in this
+file stops each commit, also in advisory mode.
+
+To get a report on all tracked files, run the scan. The scan changes no file:
+
+```bash
+python -m scripts.copyright_headers --scan --advisory
+```
+
+[NVIDIA Copyright](source:CODING_GUIDELINES.md#nvidia-copyright) in the coding guidelines
+gives the header text and the commands that correct a header.
+
 ### C++ license checks
 
 The **Release Checks** GitHub Actions workflow checks C++ license headers through
