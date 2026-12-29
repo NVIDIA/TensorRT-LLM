@@ -18,6 +18,8 @@
 #include "fusedSamplingKernelsCommon.cuh"
 #include "tensorrt_llm/common/cudaUtils.h"
 
+#include <type_traits>
+
 TRTLLM_NAMESPACE_BEGIN
 
 namespace kernels
@@ -28,9 +30,16 @@ namespace fusedSampling
 namespace
 {
 
+//! The vocabulary width the FIXED_VOCAB kernels are compiled for (DeepSeek-V3 and V4).
+constexpr int kFixedVocab = 129280;
+constexpr int kFixedSplit = kFixedVocab / kSmallBatchSplits;
+static_assert(kFixedVocab % kSmallBatchSplits == 0);
+//! Draft length of the single-request rows that use the FIXED_VOCAB kernels.
+constexpr int kFixedDraftTokens = 5;
+
 //! Several CTAs independently reduce contiguous vocabulary slices and leave their
 //! online-softmax partials at the start of the output row.
-template <typename T>
+template <typename T, bool FIXED_VOCAB = false>
 __global__ void smallBatchSplitStatsKernel(FusedSamplingParams params)
 {
     int const row = blockIdx.x / kSmallBatchSplits;
@@ -38,15 +47,34 @@ __global__ void smallBatchSplitStatsKernel(FusedSamplingParams params)
     int const tid = threadIdx.x;
     RowParams const rp = loadRowParams(params, row);
 
-    int const vocabSize = params.vocabSize;
+    int const vocabSize = FIXED_VOCAB ? kFixedVocab : params.vocabSize;
     int const begin = static_cast<int>(static_cast<long long>(vocabSize) * split / kSmallBatchSplits);
     int const end = static_cast<int>(static_cast<long long>(vocabSize) * (split + 1) / kSmallBatchSplits);
     T const* rowLogits = static_cast<T const*>(params.logits) + static_cast<size_t>(row) * vocabSize;
 
     OnlineSoftmax local{-FLT_MAX, 0.0f, begin};
-    for (int i = begin + tid; i < end; i += blockDim.x)
+    if constexpr (FIXED_VOCAB)
     {
-        local = combineOnlineSoftmax(local, OnlineSoftmax{__fmul_rn(toFloat(rowLogits[i]), rp.tempInv), 1.0f, i});
+        // The strided loop below, unrolled: each thread folds the same columns in the same order.
+#pragma unroll
+        for (int j = 0; j < kFixedSplit; j += kSmallBatchSplitBlock)
+        {
+            if (j + tid < kFixedSplit)
+            {
+                int const i = begin + j + tid;
+                float const value = toFloat(rowLogits[i]);
+                // Limit load hoisting across the dependent softmax updates.
+                asm volatile("" ::: "memory");
+                local = combineOnlineSoftmax(local, OnlineSoftmax{__fmul_rn(value, rp.tempInv), 1.0f, i});
+            }
+        }
+    }
+    else
+    {
+        for (int i = begin + tid; i < end; i += blockDim.x)
+        {
+            local = combineOnlineSoftmax(local, OnlineSoftmax{__fmul_rn(toFloat(rowLogits[i]), rp.tempInv), 1.0f, i});
+        }
     }
 
     using BlockReduceOnline = cub::BlockReduce<OnlineSoftmax, kSmallBatchSplitBlock>;
@@ -204,7 +232,7 @@ __global__ void smallBatchSplitOutputKernel(FusedSamplingParams params)
 
 //! Finish split-owned rows, or continue the normal fused body from the precomputed
 //! statistics. Mixing both in one grid keeps heterogeneous rows concurrent.
-template <typename T, bool NEED_TOKENS>
+template <typename T, bool NEED_TOKENS, bool FIXED_VOCAB = false>
 __global__ void smallBatchSplitFinalizeKernel(FusedSamplingParams params)
 {
     int const row = blockIdx.x;
@@ -408,14 +436,33 @@ __global__ void smallBatchSplitFinalizeKernel(FusedSamplingParams params)
     float const scale = 1.0f / totalMass;
     if constexpr (NEED_TOKENS)
     {
+        if constexpr (FIXED_VOCAB)
+        {
+            // Threads stage the header in the unused candidate buffer; thread zero still sums it in order.
+            static_assert(kSmallBatchWorkspaceFloats <= kWideBlock && kSmallBatchWorkspaceFloats <= kCandCap);
+            if (tid < kSmallBatchWorkspaceFloats)
+            {
+                float const p = weightOf(rowLogits, tid, rp.tempInv, maxScaled) * scale;
+                rowProbs[tid] = p;
+                sCand[tid] = p;
+            }
+            __syncthreads();
+        }
         if (tid == 0)
         {
             float headMass = 0.0f;
             for (int i = 0; i < kSmallBatchWorkspaceFloats; ++i)
             {
-                float const p = weightOf(rowLogits, i, rp.tempInv, maxScaled) * scale;
-                rowProbs[i] = p;
-                headMass += p;
+                if constexpr (FIXED_VOCAB)
+                {
+                    headMass += sCand[i];
+                }
+                else
+                {
+                    float const p = weightOf(rowLogits, i, rp.tempInv, maxScaled) * scale;
+                    rowProbs[i] = p;
+                    headMass += p;
+                }
             }
             sMass[0] += headMass;
 
@@ -458,10 +505,36 @@ __global__ void smallBatchSplitFinalizeKernel(FusedSamplingParams params)
         int const splitBegin = static_cast<int>(static_cast<long long>(vocabSize) * chosenSplit / kSmallBatchSplits);
         int const splitEnd
             = static_cast<int>(static_cast<long long>(vocabSize) * (chosenSplit + 1) / kSmallBatchSplits);
+        // A fixed split width keeps each thread's probabilities in registers for the scan and the walk.
+        constexpr int kTerms = (kFixedSplit + kWideBlock - 1) / kWideBlock;
+        float terms[kTerms];
         float localProbMass = 0.0f;
-        for (int i = splitBegin + tid; i < splitEnd; i += blockDim.x)
+        if constexpr (FIXED_VOCAB)
         {
-            localProbMass += rowProbs[i];
+#pragma unroll
+            for (int j = 0; j < kTerms; ++j)
+            {
+                int const col = tid + j * kWideBlock;
+                if (col < kFixedSplit)
+                {
+                    terms[j] = rowProbs[splitBegin + col];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < kTerms; ++j)
+            {
+                if (tid + j * kWideBlock < kFixedSplit)
+                {
+                    localProbMass += terms[j];
+                }
+            }
+        }
+        else
+        {
+            for (int i = splitBegin + tid; i < splitEnd; i += blockDim.x)
+            {
+                localProbMass += rowProbs[i];
+            }
         }
         float base = 0.0f;
         float splitTotal = 0.0f;
@@ -479,17 +552,37 @@ __global__ void smallBatchSplitFinalizeKernel(FusedSamplingParams params)
         {
             float running = base;
             bool found = false;
-            for (int i = splitBegin + tid; i < splitEnd; i += blockDim.x)
+            if constexpr (FIXED_VOCAB)
             {
-                if (found)
+#pragma unroll
+                for (int j = 0; j < kTerms; ++j)
                 {
-                    continue;
+                    int const col = tid + j * kWideBlock;
+                    if (!found && col < kFixedSplit)
+                    {
+                        running += terms[j];
+                        if (running > target)
+                        {
+                            sToken = splitBegin + col;
+                            found = true;
+                        }
+                    }
                 }
-                running += rowProbs[i];
-                if (running > target)
+            }
+            else
+            {
+                for (int i = splitBegin + tid; i < splitEnd; i += blockDim.x)
                 {
-                    sToken = i;
-                    found = true;
+                    if (found)
+                    {
+                        continue;
+                    }
+                    running += rowProbs[i];
+                    if (running > target)
+                    {
+                        sToken = i;
+                        found = true;
+                    }
                 }
             }
         }
@@ -501,26 +594,51 @@ __global__ void smallBatchSplitFinalizeKernel(FusedSamplingParams params)
     }
 }
 
-} // namespace
-
+//! Whether the call is one request's verification rows (BF16, probabilities only) or draft rows (FP32, with
+//! tokens) over kFixedVocab on SM103.
 template <typename T>
-void launchFusedSamplingMultiCta(FusedSamplingParams const& params, cudaStream_t stream)
+bool usesFixedVocab(FusedSamplingParams const& params)
+{
+    bool const verify
+        = std::is_same_v<T, __nv_bfloat16> && params.numRows == kFixedDraftTokens + 1 && params.outputTokens == nullptr;
+    bool const draft
+        = std::is_same_v<T, float> && params.numRows == kFixedDraftTokens && params.outputTokens != nullptr;
+    return (verify || draft) && params.vocabSize == kFixedVocab && common::getSMVersion() == 103;
+}
+
+template <typename T, bool FIXED_VOCAB>
+void launchSplitKernels(FusedSamplingParams const& params, cudaStream_t stream)
 {
     dim3 const statsGrid(params.numRows * kSmallBatchSplits);
     dim3 const statsBlock(kSmallBatchSplitBlock);
-    smallBatchSplitStatsKernel<T><<<statsGrid, statsBlock, 0, stream>>>(params);
+    smallBatchSplitStatsKernel<T, FIXED_VOCAB><<<statsGrid, statsBlock, 0, stream>>>(params);
 
     dim3 const rowGrid(params.numRows);
     dim3 const finishBlock(kWideBlock);
     if (params.outputTokens != nullptr)
     {
         smallBatchSplitOutputKernel<T, true><<<statsGrid, statsBlock, 0, stream>>>(params);
-        smallBatchSplitFinalizeKernel<T, true><<<rowGrid, finishBlock, 0, stream>>>(params);
+        smallBatchSplitFinalizeKernel<T, true, FIXED_VOCAB><<<rowGrid, finishBlock, 0, stream>>>(params);
     }
     else
     {
         smallBatchSplitOutputKernel<T, false><<<statsGrid, statsBlock, 0, stream>>>(params);
         smallBatchSplitFinalizeKernel<T, false><<<rowGrid, finishBlock, 0, stream>>>(params);
+    }
+}
+
+} // namespace
+
+template <typename T>
+void launchFusedSamplingMultiCta(FusedSamplingParams const& params, cudaStream_t stream)
+{
+    if (usesFixedVocab<T>(params))
+    {
+        launchSplitKernels<T, true>(params, stream);
+    }
+    else
+    {
+        launchSplitKernels<T, false>(params, stream);
     }
     sync_check_cuda_error(stream);
 }
