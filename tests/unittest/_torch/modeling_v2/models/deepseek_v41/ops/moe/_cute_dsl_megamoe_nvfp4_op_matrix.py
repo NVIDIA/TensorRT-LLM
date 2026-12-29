@@ -601,7 +601,7 @@ def check_fused_shared_expert():
 
 @check
 def check_low_precision_combine_formats():
-    """The kernel's wire formats for the cross-rank combine. Not usable with the fused shared expert."""
+    """The kernel's wire formats for the cross-rank combine. 32e4m3xe8m0 is refused with the fused shared expert."""
     x, ids, w = STATE["x"], STATE["ids"], STATE["w"]
     a = M["slots"].megamoe_default_placement(EXPERTS, SLOTS_REPL, WORLD)
     for fmt, bound in (("32e4m3xe8m0", 0.055), ("16e2m1xbf16", 0.19)):
@@ -613,7 +613,7 @@ def check_low_precision_combine_formats():
         )
         print(f"[rank {RANK}] combine {fmt}: within {pct:.4f} rel-RMS {rms:.4f}", flush=True)
         _all_ok(rms <= bound, f"combine {fmt}")
-    # with the fused shared expert the wrapper refuses a low-precision combine
+    # with the fused shared expert the wrapper refuses the FP8 combine
     refused = False
     try:
         shared, _ = STATE["shared_ref"]
@@ -621,8 +621,36 @@ def check_low_precision_combine_formats():
     except (
         AssertionError
     ) as error:  # the entry's own diagnostic, not any assertion on the way to it
-        refused = "the fused shared expert needs the bf16 combine" in str(error)
-    _all_ok(refused, "fused shared + low-precision combine must be refused")
+        refused = "the fused shared expert needs the bf16 or 16e2m1xbf16 combine" in str(error)
+    _all_ok(refused, "fused shared + 32e4m3xe8m0 combine must be refused")
+
+
+@check
+def check_fused_shared_expert_under_nvfp4_combine():
+    """The fused shared expert under the 16e2m1xbf16 routed combine: only the routed rows are quantized, so the
+    layer differs from the BF16-combine fused layer by exactly what the routed-only layers differ by."""
+    x, ids, w = STATE["x"], STATE["ids"], STATE["w"]
+    a = M["slots"].megamoe_default_placement(EXPERTS, SLOTS_REPL, WORLD)
+    shared, real = STATE["shared_ref"]
+    # every rank launches the same layers in the same order (collective); busy ranks compare
+    fused_fp4 = Layer(a, shared, "16e2m1xbf16", STATE["group"]).forward(x, ids, w, ROWS).clone()
+    fused_bf16 = STATE["layer_shared"].forward(x, ids, w, ROWS).clone()
+    routed_fp4 = Layer(a, None, "16e2m1xbf16", STATE["group"]).forward(x, ids, w, ROWS).clone()
+    routed_bf16 = Layer(a, None, "bf16", STATE["group"]).forward(x, ids, w, ROWS).clone()
+    torch.cuda.synchronize()
+    ok = True
+    if x.shape[0]:
+        rms = rel_rms(fused_fp4, reference(x, ids, w, STATE["layer_shared"], True, real))
+        # BF16 rounding of the four outputs leaves a few percent of the NVFP4 delta; an NVFP4 shared term, most of it.
+        delta = rel_rms(
+            fused_fp4.float() - fused_bf16.float(), routed_fp4.float() - routed_bf16.float()
+        )
+        print(
+            f"[rank {RANK}] fused shared + 16e2m1xbf16: rel-RMS {rms:.4f}  vs routed-only delta {delta:.4f}",
+            flush=True,
+        )
+        ok = rms <= 0.19 and delta <= 0.06
+    _all_ok(ok, "fused shared expert under the 16e2m1xbf16 combine")
 
 
 # Graph captures go last: once a graph has captured a (local, shared) workspace pairing, the op refuses
@@ -633,6 +661,7 @@ _ORDER = [
     "check_replicated_placement_matches_one_copy",
     "check_fused_shared_expert",
     "check_low_precision_combine_formats",
+    "check_fused_shared_expert_under_nvfp4_combine",
     "check_permuted_placement_and_inplace_rewrite_under_graph",
 ]
 CHECKS[:] = sorted(CHECKS, key=lambda f: _ORDER.index(f.__name__))
@@ -675,7 +704,11 @@ def _run_one_rank() -> int:
     arch = Arch.SM_107 if torch.cuda.get_device_capability() == (10, 7) else Arch.SM_103
     checks = CHECKS
     if arch == Arch.SM_107:
-        sm103_only = (check_fused_shared_expert, check_low_precision_combine_formats)
+        sm103_only = (
+            check_fused_shared_expert,
+            check_low_precision_combine_formats,
+            check_fused_shared_expert_under_nvfp4_combine,
+        )
         checks = [check_fn for check_fn in checks if check_fn not in sm103_only]
     for check_fn in checks:
         try:

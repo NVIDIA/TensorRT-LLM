@@ -114,7 +114,8 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
     `epilogue_warpgroups=2` (SM107 generation-phase kernel): two epilogue warpgroups share each tile; the same bits.
 
     Wire formats: `combine_format` `bf16` (default), `32e4m3xe8m0` (relative RMS 0.027 against 0.0023 for
-    bf16), `16e2m1xbf16` (0.094). The fused shared expert is certified with `bf16` only. The target
+    bf16), `16e2m1xbf16` (0.094). The fused shared expert is certified with `bf16` and with `16e2m1xbf16`, where
+    only the routed rows travel NVFP4 and the shared expert's BF16 output is added in the top-k reduce. The target
     selects the wire format at load time and sizes the symmetric workspace for that format.
     """
 
@@ -160,6 +161,18 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
                 bucket=256,
                 rows=_ROWS,
                 shared=False,
+                combine="16e2m1xbf16",
+                arch=Arch.SM_103,
+            ),
+        ),
+        Cell(
+            why="EP4, replicated placement, the FP8 shared expert fused in under the 16e2m1xbf16 routed combine",
+            spec=dict(
+                world=4,
+                slots=34,
+                bucket=256,
+                rows=_ROWS,
+                shared=True,
                 combine="16e2m1xbf16",
                 arch=Arch.SM_103,
             ),
@@ -399,7 +412,9 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
         ):
             assert t.is_contiguous(), f"{name} must be contiguous"
         if shared_intermediate_size is not None:
-            assert combine_format == "bf16", "the fused shared expert needs the bf16 combine"
+            assert combine_format in ("bf16", "16e2m1xbf16"), (
+                "the fused shared expert needs the bf16 or 16e2m1xbf16 combine"
+            )
             assert None not in (
                 shared_fc1_weight,
                 shared_fc1_weight_sf,
