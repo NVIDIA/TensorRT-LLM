@@ -136,6 +136,8 @@ class PixtralTransformer(torch.nn.Module):
         elif inputs_embeds.ndim == 2:
             batch_size = 1
             patches = inputs_embeds.size(0)
+        else:
+            raise ValueError(f"Expected 2D or 3D input embeddings, got {inputs_embeds.shape}")
         rope_function = _RopeFunction(
             batch_size=batch_size,
             patches=patches,

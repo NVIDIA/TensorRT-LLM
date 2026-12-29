@@ -28,10 +28,15 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import (
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
-from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.resource_manager import (
+    KVCacheManager,
+    ResourceManager,
+    ResourceManagerType,
+)
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
-from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, PrefillCudaGraphBackend
 from tensorrt_llm.mapping import Mapping
 
 
@@ -60,6 +65,7 @@ def test_context_promotion_follows_qwen4_exp_ple(model_kind: str, has_ple: bool)
     if model_kind != "plain":
         text_model = Qwen4ExpForCausalLM.__new__(Qwen4ExpForCausalLM)
         torch.nn.Module.__init__(text_model)
+        text_model.resets_recurrent_state_in_context = False
         text_model.model = torch.nn.Identity()
         text_model.model.has_ple = has_ple
         if model_kind.startswith("compiled"):
@@ -86,6 +92,70 @@ def test_context_promotion_follows_qwen4_exp_ple(model_kind: str, has_ple: bool)
     )
 
     blocked = model_kind != "plain" and has_ple
+    assert promoted_ids == (frozenset() if blocked else frozenset({10}))
+    assert (graph_batch is batch) is blocked
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("promotes", [True, False])
+def test_context_promotion_follows_the_cache_capability(promotes: bool) -> None:
+    """A cache whose decode needs state that its prefill sets up keeps final contexts as contexts."""
+    graphs = decoder_graphs(decoder_config(), model=torch.nn.Identity())
+    graphs.cuda_graph_runner.enabled = True
+    context = _make_request_stub(10, prompt_len=1)
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [context]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        SimpleNamespace(context_swa_layer_limit=None, promotes_final_contexts=promotes),
+        enable_spec_decode=False,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    assert promoted_ids == (frozenset({10}) if promotes else frozenset())
+    assert (graph_batch is batch) is not promotes
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model_kind", ["plain", "qwen3-next", "qwen3.5-vl", "qwen4-exp"])
+def test_zero_draft_context_promotion_preserves_gdn_state_reset(model_kind: str) -> None:
+    from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5VLModel
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextForCausalLM
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpForCausalLM
+
+    text_cls = {
+        "plain": torch.nn.Identity,
+        "qwen3-next": Qwen3NextForCausalLM,
+        "qwen3.5-vl": Qwen3_5ForCausalLM,
+        "qwen4-exp": Qwen4ExpForCausalLM,
+    }[model_kind]
+    text_model = text_cls.__new__(text_cls)
+    torch.nn.Module.__init__(text_model)
+    model: torch.nn.Module = text_model
+    if model_kind == "qwen3.5-vl":
+        wrapper = Qwen3_5VLModel.__new__(Qwen3_5VLModel)
+        torch.nn.Module.__init__(wrapper)
+        wrapper.llm = text_model
+        model = wrapper
+
+    spec_config = MTPDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 2: 0})
+    graphs = decoder_graphs(decoder_config(spec_config=spec_config), model=model)
+    graphs.cuda_graph_runner.enabled = True
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [_make_request_stub(10, prompt_len=1)]
+    batch.generation_requests = [_make_request_stub(11)]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        SimpleNamespace(context_swa_layer_limit=None),
+        enable_spec_decode=True,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    blocked = model_kind != "plain"
     assert promoted_ids == (frozenset() if blocked else frozenset({10}))
     assert (graph_batch is batch) is blocked
 
@@ -809,6 +879,28 @@ def test_dynamic_warmup_graphs_match_replay_schedule(schedule: dict[int, int]) -
     assert len(graphs) == len(reachable_graphs)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "manager_cls,expected_length", [(KVCacheManager, 256), (KVCacheManagerV2, 1024)]
+)
+def test_helix_graph_warmup_uses_cache_token_units(manager_cls, expected_length: int) -> None:
+    requests = Mock()
+    requests.release_batch_context.return_value = contextlib.nullcontext(None)
+    graphs = decoder_graphs(
+        decoder_config(max_seq_len=1024, cuda_graph_batch_sizes=[1]),
+        mapping=Mapping(world_size=4, cp_size=4, cp_config={"cp_type": "HELIX"}),
+        cuda_graph_runner=Mock(
+            enabled=True, is_warmup_only=False, short_long_seq_len_threshold=None
+        ),
+        dummy_requests=requests,
+    )
+    manager = Mock(spec=manager_cls, context_swa_layer_limit=None)
+    resources = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    graphs.run_cuda_graph_warmup(resources)
+    lengths = [c.args[3] for c in requests.create_cuda_graph_warmup_request.call_args_list]
+    assert lengths == [expected_length]
+
+
 @pytest.fixture
 def lora_graph_warmup(
     monkeypatch: pytest.MonkeyPatch,
@@ -890,7 +982,7 @@ def test_lora_graph_warmup_failure_does_not_repeat_a_completed_handoff(
     lora_graph_warmup: tuple[DecoderCudaGraphs, ResourceManager, list[str]],
 ) -> None:
     graphs, resources, events = lora_graph_warmup
-    graphs._forward_warmup.side_effect = [None, RuntimeError("warmup failed")]
+    graphs._forward_warmup = Mock(side_effect=[None, RuntimeError("warmup failed")])
 
     with pytest.raises(RuntimeError, match="warmup failed"):
         graphs.run_cuda_graph_warmup(resources)
@@ -1239,9 +1331,6 @@ class _SplitMetadata:
 
 
 def _split_warmup_graphs(plans_splits: bool, max_num_tokens: int = 258):
-    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
-
     kv = Mock(spec=KVCacheManagerV2)
     kv.inforward_snapshot_rows = 2 if plans_splits else 0
     kv.inforward_snapshot_min_main, kv.inforward_snapshot_max_tail = 3, 64
@@ -1292,6 +1381,45 @@ def test_split_warmup_skipped_after_break_graph_capture_or_without_room():
     graphs, resource_manager, forwards_small = _split_warmup_graphs(True, max_num_tokens=32)
     graphs._warm_inforward_split(resource_manager)
     assert forwards == [] and forwards_small == []
+
+
+@pytest.mark.cpu_only
+def test_mrope_dummy_slot_fill_skips_rows_that_hold_it(monkeypatch) -> None:
+    """A replay without MRoPE read slots fills the static buffer with the dummy seq slot only
+    where it does not hold it already; a copy of real slots, another dummy slot value, more rows,
+    another buffer or a capture fill again. A skip writes nothing (the sentinel stays)."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    runner = object.__new__(CUDAGraphRunner)
+    runner.clear = Mock()  # This fixture allocates no graph pool.
+    runner._mrope_dummy_rows = None
+    buf = torch.zeros(16, dtype=torch.long)
+    fill = runner._fill_mrope_dummy_slots
+
+    fill(buf, 4, 7)
+    assert buf[:4].tolist() == [7] * 4 and int(buf[4]) == 0
+    assert runner._mrope_dummy_rows == (buf.data_ptr(), 7, 4)
+    buf[0] = -1  # a sentinel no real fill leaves
+    fill(buf, 4, 7)  # the rows hold the slot: skipped
+    fill(buf, 2, 7)  # fewer rows: skipped
+    assert int(buf[0]) == -1
+    runner.on_engine_memory_change()
+    fill(buf, 4, 7)
+    assert buf[:4].tolist() == [7] * 4
+    fill(buf, 8, 7)  # more rows: filled
+    assert buf[:8].tolist() == [7] * 8
+    buf[0] = -1
+    runner._mrope_dummy_rows = None  # what replay()'s copy of real slots does
+    fill(buf, 4, 7)
+    assert buf[:4].tolist() == [7] * 4
+    fill(buf, 4, 9)  # another dummy slot value
+    assert buf[:4].tolist() == [9] * 4
+    other = torch.zeros(16, dtype=torch.long)
+    fill(other, 4, 9)  # another buffer
+    assert other[:4].tolist() == [9] * 4 and runner._mrope_dummy_rows[0] == other.data_ptr()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    other[0] = -1
+    fill(other, 4, 9)  # a capture always fills
+    assert int(other[0]) == 9
 
 
 def _capture_pass_runner() -> MagicMock:

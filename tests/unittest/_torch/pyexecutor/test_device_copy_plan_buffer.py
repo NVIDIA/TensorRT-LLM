@@ -189,7 +189,13 @@ def test_debug_check_reports_a_write_by_anything_else(monkeypatch) -> None:
     dst = torch.zeros(8, dtype=torch.int32)
     buffer = DeviceCopyBuffer(dst)
     buffer.update(_host([3, 1]))
+    with pytest.raises(RuntimeError, match="stale reuse key"):
+        buffer.holds_last_upload(_host([3, 2]))
     dst[:2].copy_(_host([5, 6]))
+    with pytest.raises(
+        RuntimeError, match=r"reuse of _Site\.UPLOAD.*Held \[5, 6\], expected \[3, 1\]"
+    ):
+        buffer.holds_last_upload(_host([3, 1]))
     with pytest.raises(
         RuntimeError, match=r"_Site\.UPLOAD was passed unchanged=True, but its destination"
     ):
@@ -255,6 +261,7 @@ def test_specialized_copy_records_host_inputs_and_layout_key() -> None:
     assert not buffer.matches(host, key=key, exact=True)
     buffer.record(host, key=key)
     assert buffer.matches(host, key=key, exact=True)
+    assert not buffer.holds_last_upload(host)
     assert not buffer.matches(host, key=((9, 7), 1, 2, 8), exact=True)
     assert not buffer.matches(host.flatten(), key=key, exact=True)
     assert not buffer.matches(host.to(torch.int64), key=key, exact=True)
@@ -326,6 +333,7 @@ def test_a_buffer_needs_an_upload_site_or_none() -> None:
     record_only = DeviceCopyBuffer(torch.zeros(4, dtype=torch.int32), site=None)
     record_only.record(_host([1, 2]))
     assert record_only.matches(_host([1, 2]))
+    assert not record_only.holds_last_upload(_host([1, 2]))
     with pytest.raises(ValueError, match="record-only"):
         record_only.update(_host([1, 2]))
 

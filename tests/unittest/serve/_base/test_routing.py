@@ -68,16 +68,20 @@ def test_role_group_of_every_role():
         ServerRole.MM_ENCODER: RoleGroup.MM_ENCODER,
         ServerRole.EMBEDDING: RoleGroup.EMBEDDING,
         ServerRole.RERANK: RoleGroup.RERANK,
-        ServerRole.VISUAL_GEN: RoleGroup.VISUAL_GEN,
     }
-    # Every ServerRole member must have a row here: a new role must decide its
-    # role group (and its routes) explicitly.
-    assert set(expected) - {None} == set(ServerRole)
+    # Every ServerRole member must be explicitly routed or rejected here: a new
+    # role must decide its role group (and its routes) explicitly.
+    assert (set(expected) - {None}) | {ServerRole.VISUAL_GEN} == set(ServerRole)
     for role, group in expected.items():
         assert role_group_of(role) is group
         caps = ServerCapabilities.for_role(role)
         assert caps.role is role
         assert caps.role_group is group
+
+    with pytest.raises(ValueError, match="VisualGenServer"):
+        role_group_of(ServerRole.VISUAL_GEN)
+    with pytest.raises(ValueError, match="VisualGenServer"):
+        ServerCapabilities.for_role(ServerRole.VISUAL_GEN)
 
 
 _ROUTER_MODULE_TEMPLATE = """
@@ -186,12 +190,11 @@ def test_every_router_spec_module_exposes_attach_router():
         )
         tree = ast.parse(Path(module.__file__).read_text())
         for node in ast.walk(tree):
-            is_include_call = (
+            if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr == "include_router"
-            )
-            if is_include_call:
+            ):
                 assert all(keyword.arg != "prefix" for keyword in node.keywords), (
                     f"{spec.module} passes prefix= to include_router; give the prefix to "
                     "make_router(prefix=...) instead: FastAPI 0.139 drops include prefixes "

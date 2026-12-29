@@ -304,23 +304,27 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
 cute_dsl_fp8_paged_mqa_logits = CuteDslFp8PagedMqaLogits()
 
 
-_PDL_KERNELS: dict = {}
+_NATIVE_KERNELS: dict = {}
 
 
-def _compiled_pdl(page: int, num_heads: int, head_dim: int, next_n: int, num_sms: int):
-    """The same kernel as the registered op's runner builds for one native atom, compiled with
-    programmatic dependent launch (its TMA warps wait before the first predecessor-produced read;
-    the math warps release the dependents after their last logits store)."""
-    key = (page, num_heads, head_dim, next_n, num_sms)
-    compiled = _PDL_KERNELS.get(key)
+def compile_native_logits(
+    page: int,
+    num_heads: int,
+    head_dim: int,
+    next_n: int,
+    num_sms: int,
+    kernel_type,
+    *,
+    pdl: bool,
+    two_stage_kv: bool = False,
+):
+    """Compile the native, unsplit FP8 score tile for a caller-owned, row-pitched output."""
+    key = (page, num_heads, head_dim, next_n, num_sms, kernel_type, pdl, two_stage_kv)
+    compiled = _NATIVE_KERNELS.get(key)
     if compiled is not None:
         return compiled
     import cutlass
     import cutlass.cute as cute
-
-    from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.fp8_paged_mqa_logits import (
-        FP8MQALogitsKernel,
-    )
 
     n_tile = next_n * num_heads
     kv_fake = cute.runtime.make_fake_tensor(
@@ -344,7 +348,7 @@ def _compiled_pdl(page: int, num_heads: int, head_dim: int, next_n: int, num_sms
     sm_fake = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32, (cute.sym_int(), 2), stride_order=(1, 0)
     )
-    kernel = FP8MQALogitsKernel(
+    kernel = kernel_type(
         block_kv=_COMPUTE_BLOCK_KV,
         phys_block_kv=page,
         num_heads=num_heads,
@@ -357,8 +361,11 @@ def _compiled_pdl(page: int, num_heads: int, head_dim: int, next_n: int, num_sms
         epi_dtype=cutlass.Float32,
         acc_dtype=cutlass.Float32,
         output_dtype=cutlass.Float32,
-        pdl=True,
+        pdl=pdl,
     )
+    if two_stage_kv:
+        # The two KV buffers leave room for the local selector during the score epilogue.
+        kernel.num_kv_stages = 2
     compiled = cute.compile(
         kernel,
         kv_fake,
@@ -373,8 +380,33 @@ def _compiled_pdl(page: int, num_heads: int, head_dim: int, next_n: int, num_sms
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
-    _PDL_KERNELS[key] = compiled
+    _NATIVE_KERNELS[key] = compiled
     return compiled
+
+
+def _compiled_pdl(
+    page: int,
+    num_heads: int,
+    head_dim: int,
+    next_n: int,
+    num_sms: int,
+    release_for_key_shard: bool = False,
+    two_stage_kv: bool = False,
+):
+    """Compile the FP8 score pipeline and its dependent-grid release schedule."""
+    if release_for_key_shard:
+        from ...kernels.attention.early_fp8_score_on_key_shard import K31KeyShardFp8LogitsKernel
+
+        kernel_type = K31KeyShardFp8LogitsKernel
+    else:
+        from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.fp8_paged_mqa_logits import (
+            FP8MQALogitsKernel,
+        )
+
+        kernel_type = FP8MQALogitsKernel
+    return compile_native_logits(
+        page, num_heads, head_dim, next_n, num_sms, kernel_type, pdl=True, two_stage_kv=two_stage_kv
+    )
 
 
 class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):
@@ -410,13 +442,24 @@ class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):
         num_next_n_atoms: int,
         atom: Optional[int],
         out: torch.Tensor,
+        *,
+        release_for_key_shard: bool = False,
+        two_stage_kv: bool = False,
     ) -> torch.Tensor:
         batch, next_n, num_heads, head_dim = q.shape
         n_tile = next_n * num_heads
         q_3d = q.reshape(-1).as_strided((n_tile, head_dim, batch), (head_dim, 1, n_tile * head_dim))
         w_2d = weights.reshape(-1).as_strided((n_tile, batch), (1, n_tile))
         num_pages, page = kv_cache.shape[0], kv_cache.shape[1]
-        compiled = _compiled_pdl(page, num_heads, head_dim, next_n, _dsl_ops._get_num_sms())
+        compiled = _compiled_pdl(
+            page,
+            num_heads,
+            head_dim,
+            next_n,
+            _dsl_ops._get_num_sms(),
+            release_for_key_shard,
+            two_stage_kv,
+        )
         compiled(
             kv_cache.reshape(num_pages, -1),
             q_3d.view(torch.uint8),
@@ -442,6 +485,9 @@ class CuteDslFp8PagedMqaLogitsPdl(CuteDslFp8PagedMqaLogits):
         num_next_n_atoms: int,
         atom: Optional[int],
         out: torch.Tensor,
+        *,
+        release_for_key_shard: bool = False,
+        two_stage_kv: bool = False,
     ) -> None:
         assert num_next_n_atoms == 1 and atom is None, "native tiles only"
         assert q.shape[1] * q.shape[2] <= MAX_N_TILE, "the N tile is at most 256"

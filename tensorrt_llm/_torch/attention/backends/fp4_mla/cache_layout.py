@@ -166,25 +166,24 @@ class Fp4MlaCacheLayout:
 
     def _fp8_mla_local_layer_indices(self) -> list[int]:
         fallback_layers = self._fp8_mla_global_layer_ids
-        is_linear_layer = getattr(self._manager, "_is_local_mamba_layer", None)
+        manager = self._manager
         return [
             local_layer
-            for local_layer in range(self._manager.num_local_layers)
-            if self._manager.pp_layers[local_layer] in fallback_layers
-            and (not callable(is_linear_layer) or not is_linear_layer(local_layer))
+            for local_layer in range(manager.num_local_layers)
+            if manager.pp_layers[local_layer] in fallback_layers
+            and not manager.is_local_recurrent_layer(local_layer)
         ]
 
     def _fp4_mla_local_layer_indices(self) -> list[int]:
         # Draft layers appended by a standalone drafter keep their own storage.
+        manager = self._manager
         excluded = set(self._fp8_mla_local_layer_indices()) | set(
-            self._manager._appended_draft_layer_specs
+            manager._appended_draft_layer_specs
         )
-        is_linear_layer = getattr(self._manager, "_is_local_mamba_layer", None)
         return [
             local_layer
-            for local_layer in range(self._manager.num_local_layers)
-            if local_layer not in excluded
-            and (not callable(is_linear_layer) or not is_linear_layer(local_layer))
+            for local_layer in range(manager.num_local_layers)
+            if local_layer not in excluded and not manager.is_local_recurrent_layer(local_layer)
         ]
 
     def _fp4_mla_compact_layer_idx(self, local_layer: int) -> int:
@@ -225,8 +224,7 @@ class Fp4MlaCacheLayout:
         the manager's own keyword arguments, for the view it builds.
         """
         local_layer = self._manager.layer_offsets[layer_idx]
-        is_linear_layer = getattr(self._manager, "_is_local_mamba_layer", None)
-        if callable(is_linear_layer) and is_linear_layer(local_layer):
+        if self._manager.is_local_recurrent_layer(local_layer):
             return None
         if local_layer not in self._fp8_mla_local_layer_indices():
             return default(layer_idx, kv_layout, **kwargs)
@@ -397,7 +395,7 @@ class Fp4MlaCacheLayout:
                 + self._manager._kv_reserve_draft_tokens
                 + 2
             )
-            draft_layer = cache_layers[int(layer_id)]
+            draft_layer: AttentionLayerConfig = cache_layers[int(layer_id)]
             cache_layers[int(layer_id)] = AttentionLayerConfig(
                 layer_id=layer_id,
                 buffers=list(draft_layer.buffers),

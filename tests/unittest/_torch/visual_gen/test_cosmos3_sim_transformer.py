@@ -36,7 +36,7 @@ from diffusers import FlowMatchEulerDiscreteScheduler
 from diffusers.utils.torch_utils import randn_tensor
 from utils.llm_data import get_checkpoint
 
-from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, RolloutSpec
+from tensorrt_llm._torch.visual_gen.cache import PagedRolloutKVCache, RolloutSpec
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionPipelineConfig,
     create_attention_metadata_state,
@@ -83,6 +83,16 @@ H = W = 8  # latent cells; patch 2 -> 4 x 4 = 16 vision tokens per frame
 TEXT_LEN, MAX_TEXT = 29, 48
 CHUNK_FRAMES, WINDOW_FRAMES = 4, 8
 NUM_TRAIN_TIMESTEPS = 1000.0
+_TOKENS_PER_FRAME = A + (H // 2) * (W // 2)
+_ROLLOUT_SPEC = RolloutSpec(
+    window_tokens=(WINDOW_FRAMES - 1) * _TOKENS_PER_FRAME,
+    max_staged_tokens=CHUNK_FRAMES * _TOKENS_PER_FRAME,
+    causal_blocks={
+        _TOKENS_PER_FRAME: CHUNK_FRAMES,
+        **{k * _TOKENS_PER_FRAME: 1 for k in range(2, CHUNK_FRAMES + 1)},
+    },
+    max_pin_tokens=MAX_TEXT,
+)
 REQUEST_DOMAIN = 2  # the embodiment of every action row of a request built by ``run_request``
 # The VAE's compression: pixel frames per latent frame after the first, pixels per latent cell.
 VAE_TEMPORAL, VAE_SPATIAL = 4, 16
@@ -151,26 +161,14 @@ def model(request):
 
 
 def make_cache(model):
-    tokens_per_frame = A + (H // 2) * (W // 2)
-    spec = RolloutSpec(
-        window_tokens=(WINDOW_FRAMES - 1) * tokens_per_frame,
-        max_staged_tokens=CHUNK_FRAMES * tokens_per_frame,
-        causal_blocks={
-            tokens_per_frame: CHUNK_FRAMES,
-            **{k * tokens_per_frame: 1 for k in range(2, CHUNK_FRAMES + 1)},
-        },
-        max_pin_tokens=MAX_TEXT,
-    )
-    cache = BlockCausalKVCacheManager(
+    return PagedRolloutKVCache(
         num_layers=len(model.gen_layers),
         num_kv_heads=model.cache_kv_heads,
         head_dim=model.gen_layers[0].cross_attention.head_dim,
         dtype=DTYPE,
         tokens_per_page=32,
-        pool_tokens=BlockCausalKVCacheManager.pool_tokens_for(spec, tokens_per_page=32),
+        pool_tokens=PagedRolloutKVCache.pool_tokens_for(_ROLLOUT_SPEC, tokens_per_page=32),
     )
-    cache.test_spec = spec
-    return cache
 
 
 def prompt(text_len=TEXT_LEN):
@@ -192,7 +190,7 @@ def open_with_prompt(model, cache, text_len=TEXT_LEN):
     """Open ``cache`` and write a prompt of ``text_len`` tokens; the text tower runs
     over ``MAX_TEXT`` positions, as it does over the checkpoint's text cache."""
     text_ids, text_mask = prompt(text_len)
-    cache.open(cache.test_spec, pin_tokens=text_len)
+    cache.open(_ROLLOUT_SPEC, pin_tokens=text_len)
     model.write_prompt_kv(cache, text_ids, text_len, MAX_TEXT)
     cache.commit(text_len)
     return text_ids, text_mask
@@ -201,8 +199,7 @@ def open_with_prompt(model, cache, text_len=TEXT_LEN):
 def cached_kv(cache, layer, start, stop):
     """Copies of the K and the V the cache holds at logical positions ``[start, stop)``."""
     buf = cache.kv_buffer(layer)
-    pos = torch.arange(start, stop, device=DEVICE)
-    page, slot = cache.table.long()[pos // cache.tokens_per_page], pos % cache.tokens_per_page
+    page, slot = (torch.from_numpy(x).to(DEVICE) for x in cache.locate(range(start, stop)))
     return buf[page, 0, :, slot].clone(), buf[page, 1, :, slot].clone()
 
 
@@ -458,7 +455,7 @@ def test_prompt_tower_has_one_shape_for_every_prompt(model):
             hook = tower.register_forward_pre_hook(
                 lambda module, args: seen.append((args[0].shape[1], int(args[1].sum())))
             )
-        cache.open(cache.test_spec, pin_tokens=MAX_TEXT)
+        cache.open(_ROLLOUT_SPEC, pin_tokens=MAX_TEXT)
         text_ids, _ = prompt(TEXT_LEN)
         with pytest.raises(ValueError, match="prompt length 49 is outside the 48 positions"):
             model.write_prompt_kv(cache, text_ids, MAX_TEXT + 1, MAX_TEXT)
@@ -1102,8 +1099,9 @@ def test_frame_size_warmup_did_not_run_is_served_without_graphs(model, monkeypat
     try:
         pipe.warmup()
         cache, captured = pipe._kv_cache, list(runner.graphs.values())
-        warmed_specs, warmed_metadata = list(cache._states), dict(cache.attention_metadata)
-        assert captured and len(warmed_specs) == 1 and warmed_metadata
+        warmed_specs = list(cache._states)
+        warmed_state_ptrs = {spec: state.device.data_ptr() for spec, state in cache._states.items()}
+        assert captured and len(warmed_specs) == 1 and warmed_state_ptrs
         assert reported == []
         warmed, _, _ = run_request(pipe, 9, seed=81)
 
@@ -1112,7 +1110,9 @@ def test_frame_size_warmup_did_not_run_is_served_without_graphs(model, monkeypat
             assert not left.is_open
             assert list(runner.graphs.values()) == captured, "an unwarmed size captured graphs"
             assert list(cache._states) == warmed_specs, "an unwarmed size's state was kept"
-            assert cache.attention_metadata == warmed_metadata
+            assert {
+                spec: state.device.data_ptr() for spec, state in cache._states.items()
+            } == warmed_state_ptrs
             assert_same_model_output(out, expected, label="unwarmed size without graphs")
         assert len(reported) == 1 and "without CUDA graphs" in reported[0]
         assert f"{W // 2 * VAE_SPATIAL}x{H * VAE_SPATIAL} frames" in reported[0]

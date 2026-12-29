@@ -117,7 +117,9 @@ class GvrClusKernel:
         cr_shift: int = 0,
         hint_free: bool = False,
         det: bool = False,
+        score_pdl: bool = False,
     ) -> None:
+        self.score_pdl = score_pdl and varlen
         self.det = bool(det)
         assert blk == 1024, "gvr_clus is always BLK=1024"
         assert minb == 1, "gvr_clus is __launch_bounds__(BLK, 1)"
@@ -456,6 +458,10 @@ class GvrClusKernel:
                     TGT2 = cutlass.Int32(1)
                 # NB: the Q launch slot is dead in this family (no in-kernel
                 # consumer); chunk ownership derives from n4/STEPC below.
+            if cutlass.const_expr(self.score_pdl):
+                # The step prepares row lengths before scoring. Wait for scores before
+                # the first logits load or the short-row stores.
+                cute.arch.griddepcontrol_wait()
             if short != cutlass.Int32(0):
                 if rank == cutlass.Int32(0):
                     if tidx < kq:
@@ -1504,6 +1510,9 @@ class GvrClusKernel:
             # all DSMEM traffic retired; the ONLY exit rendezvous. rank!=0
             # falls through to the kernel end (post-barrier asymmetric exit);
             # NO later cluster barrier.
+            if cutlass.const_expr(self.score_pdl):
+                # The merge grid waits for all local winners before reading them.
+                cute.arch.griddepcontrol_launch_dependents()
             C._cluster_sync_aligned()  # ==== clus.sync (exit) ====
 
             if rank == cutlass.Int32(0):
@@ -1873,6 +1882,7 @@ class GvrClusKernel:
             cluster=(self.cs, 1, 1),
             stream=stream,
             min_blocks_per_mp=self.minb,
+            use_pdl=self.score_pdl,
         )
 
 
@@ -1897,6 +1907,7 @@ def get_compiled__clus(
     cr_shift: int = 0,
     hint_free: bool = False,
     det: bool = False,
+    score_pdl: bool = False,
 ) -> Any:
     """Compile (or fetch) the gvr_clus variant for constexpr tuple
     tpl = (BLK, U, MINB, NBS, CS); scap/cmp are smem-extent keys (every
@@ -1911,6 +1922,7 @@ def get_compiled__clus(
         int(cr_shift),
         bool(hint_free),
         bool(det),
+        bool(score_pdl),
     )
     hit = _COMPILE_CACHE__clus.get(key)
     if hit is not None:
@@ -1929,6 +1941,7 @@ def get_compiled__clus(
         cr_shift=cr_shift,
         hint_free=hint_free,
         det=det,
+        score_pdl=score_pdl,
     )
     r0, c0 = cute.sym_int(), cute.sym_int()
     r1, c1 = cute.sym_int(), cute.sym_int()

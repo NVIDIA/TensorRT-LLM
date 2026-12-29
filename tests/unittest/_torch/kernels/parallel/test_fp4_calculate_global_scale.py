@@ -20,6 +20,8 @@ from parameterized import parameterized
 from utils.util import skip_pre_blackwell_unittest, unittest_name_func
 
 import tensorrt_llm
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._utils import is_sm_100f
 
 
 def reference_calculate_global_scale(input_tensor):
@@ -45,6 +47,9 @@ class TestFP4CalculateGlobalScale(unittest.TestCase):
         [8, 8 * 64, 7168, torch.bfloat16, True],
         [16, 16 * 64, 7168, torch.bfloat16, True],
         [32, 32 * 64, 7168, torch.bfloat16, True],
+        [1, 64, 12288, torch.bfloat16, False],
+        [1, 64, 16384, torch.bfloat16, False],
+        [1, 1024, 12288, torch.bfloat16, False],
     ],
                           name_func=unittest_name_func)
     @skip_pre_blackwell_unittest
@@ -217,6 +222,50 @@ class TestFP4CalculateGlobalScale(unittest.TestCase):
         with self.assertRaises(Exception):
             torch.ops.trtllm.calculate_nvfp4_global_scale(
                 input_tensor, tokens_per_batch)
+
+    @unittest.skipUnless(
+        is_sm_100f() and get_env_enable_pdl(),
+        "Requires an SM10x GPU (100 <= SM < 110) and PDL enabled (TRTLLM_ENABLE_PDL=1)",
+    )
+    def test_calculate_nvfp4_global_scale_pdl_dependency(self):
+        # Verify calculate_nvfp4_global_scale waits for a prebuilt early-triggering PDL producer.
+        producer_tokens, producer_k, producer_n = 16, 7168, 2112
+        producer_weight = torch.randn(
+            producer_n, producer_k, dtype=torch.bfloat16, device='cuda') * 0.05
+        producer_input = torch.randn(producer_tokens,
+                                     producer_k,
+                                     dtype=torch.bfloat16,
+                                     device='cuda')
+        tokens_per_batch = torch.tensor([33], dtype=torch.int32, device='cuda')
+
+        def run_pair():
+            produced = torch.ops.trtllm.dsv3_fused_a_gemm_op(
+                producer_input, producer_weight.t(), None, None)
+            return produced, torch.ops.trtllm.calculate_nvfp4_global_scale(
+                produced.view(33, 1024), tokens_per_batch)
+
+        run_pair()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            produced, graph_output = run_pair()
+
+        stale_runs = 0
+        num_runs = 100
+        for step in range(num_runs):
+            scale = 0.1 if (step % 2 == 0) else 10.0
+            producer_input.copy_(torch.randn_like(producer_input) * scale)
+            graph.replay()
+            torch.cuda.synchronize()
+            expected = torch.ops.trtllm.calculate_nvfp4_global_scale(
+                produced.view(33, 1024), tokens_per_batch)
+            torch.cuda.synchronize()
+            if not torch.allclose(graph_output, expected, atol=1e-3, rtol=1e-3):
+                stale_runs += 1
+        self.assertEqual(
+            stale_runs, 0,
+            f"calculate_nvfp4_global_scale read stale PDL output in {stale_runs}/{num_runs} runs"
+        )
 
 
 if __name__ == '__main__':

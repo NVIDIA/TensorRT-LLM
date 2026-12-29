@@ -25,10 +25,10 @@ pytest.importorskip("fla")
 
 from kimi_kda_test_utils import get_production_decode_kernel_path
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.modules.kimi_kda import KimiKDALinearAttention
 from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
 from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 
 
 class _Cfg:
@@ -66,6 +66,8 @@ def test_forward_preserves_native_int32_state_indices(monkeypatch):
         return torch.zeros_like(hidden_states)
 
     monkeypatch.setattr(attention, "forward_decode", forward_decode)
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KDAVerifyMode
+
     layer_cache = SimpleNamespace(
         conv=torch.empty(4, 3 * attention.proj_size, attention.conv_size),
         temporal=torch.empty(
@@ -74,12 +76,17 @@ def test_forward_preserves_native_int32_state_indices(monkeypatch):
             attention.head_dim,
             attention.head_k_dim,
         ),
+        kda_verify_mode=KDAVerifyMode.INTERMEDIATE,
     )
     metadata = SimpleNamespace(
         mamba_metadata=SimpleNamespace(
             state_indices=state_indices,
             replay_state_indices=state_indices,
             query_start_loc_long=torch.zeros(1, dtype=torch.long),
+            kda_cu_seqlens=None,
+            generation_state_indices=None,
+            generation_replay_state_indices=None,
+            generation_slot_pairs=None,
         ),
         num_contexts=0,
         num_ctx_tokens=0,
@@ -125,17 +132,21 @@ def test_forward_uses_metadata_aligned_generation_state_indices(
 
     monkeypatch.setattr(attention, "forward_prefill", forward_prefill)
     monkeypatch.setattr(attention, "forward_verify", forward_verify)
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KDAVerifyMode
+
     layer_cache = SimpleNamespace(
         conv=torch.empty(0, device="cuda"),
         temporal=torch.empty(0, device="cuda"),
+        kda_verify_mode=KDAVerifyMode.FUSED_REPLAY,
     )
 
     class KdaCacheManager:
-        use_kda_replay_update = True
+        kda_verify_mode = KDAVerifyMode.FUSED_REPLAY
 
         def __init__(self) -> None:
             self._state_indices_buffer = DeviceCopyBuffer(
-                torch.tensor([9, 4], dtype=torch.int32, device="cuda")
+                torch.tensor([9, 4], dtype=torch.int32, device="cuda"),
+                site=CopySite.RECURRENT_STATE_INDICES,
             )
 
         def get_state_indices(self, request_ids: list[int], is_padding: list[bool]) -> torch.Tensor:
@@ -185,9 +196,12 @@ class _LayerCache:
         )
         # The cache manager allocates the scratch states in the pool's dtype.
         self.intermediate_ssm = torch.zeros(slots, t_max, h, v, k, dtype=ssm_dtype, device=device)
+        from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KDAVerifyMode
+
         # This double drives the sequential-verify path, not the KDA
         # fused-replay path, so it has no kda_* replay caches.
-        self.has_kda_replay_caches = False
+        self.kda_verify_mode = KDAVerifyMode.INTERMEDIATE
+        self.uniform_verify_steps = t_max
 
 
 def _decode_metadata(layer_cache: SimpleNamespace, slot_indices: torch.Tensor) -> SimpleNamespace:
@@ -197,6 +211,10 @@ def _decode_metadata(layer_cache: SimpleNamespace, slot_indices: torch.Tensor) -
         state_indices=state_indices,
         replay_state_indices=state_indices,
         query_start_loc_long=torch.zeros(1, device=slot_indices.device, dtype=torch.long),
+        kda_cu_seqlens=None,
+        generation_state_indices=None,
+        generation_replay_state_indices=None,
+        generation_slot_pairs=None,
         _arange_buffer=torch.arange(batch + 1, device=slot_indices.device, dtype=torch.int32),
     )
     cache_manager = SimpleNamespace(mamba_layer_cache=lambda _: layer_cache)
@@ -222,6 +240,14 @@ def _prefill_metadata(
         query_start_loc_long=cu_seqlens,
         has_initial_states=torch.zeros(batch, dtype=torch.bool, device=slot_indices.device),
         use_initial_states=False,
+        kda_cu_seqlens=None,
+        kda_cu_seqlens_cpu=None,
+        kda_max_seqlen=int((cu_seqlens[1:] - cu_seqlens[:-1]).max()) if batch else 0,
+        kda_seq_order=None,
+        kda_cu_chunks=None,
+        generation_state_indices=None,
+        generation_replay_state_indices=None,
+        generation_slot_pairs=None,
     )
     cache_manager = SimpleNamespace(mamba_layer_cache=lambda _: layer_cache)
     return SimpleNamespace(
@@ -269,13 +295,19 @@ def test_kda_prefill_matches_reference():
         torch.randn(slots, h, head_dim, head_dim, device=device, dtype=torch.float32) * 0.01
     )
 
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KDAVerifyMode
+
     expected_cache = SimpleNamespace(
-        conv=conv_seed.clone(), temporal=state_seed.clone(), has_kda_replay_caches=False
+        conv=conv_seed.clone(),
+        temporal=state_seed.clone(),
+        kda_verify_mode=KDAVerifyMode.INTERMEDIATE,
     )
     expected = reference(hidden_states, _prefill_metadata(expected_cache, slot_indices, cu_seqlens))
 
     actual_cache = SimpleNamespace(
-        conv=conv_seed.clone(), temporal=state_seed.clone(), has_kda_replay_caches=False
+        conv=conv_seed.clone(),
+        temporal=state_seed.clone(),
+        kda_verify_mode=KDAVerifyMode.INTERMEDIATE,
     )
     actual = runtime(hidden_states, _prefill_metadata(actual_cache, slot_indices, cu_seqlens))
 
@@ -322,13 +354,19 @@ def test_kda_decode_matches_reference(num_heads):
         torch.randn(slots, h, head_dim, head_dim, device=device, dtype=torch.float32) * 0.01
     )
 
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KDAVerifyMode
+
     expected_cache = SimpleNamespace(
-        conv=conv_seed.clone(), temporal=state_seed.clone(), has_kda_replay_caches=False
+        conv=conv_seed.clone(),
+        temporal=state_seed.clone(),
+        kda_verify_mode=KDAVerifyMode.INTERMEDIATE,
     )
     expected = reference(hidden_states, _decode_metadata(expected_cache, slot_indices))
 
     actual_cache = SimpleNamespace(
-        conv=conv_seed.clone(), temporal=state_seed.clone(), has_kda_replay_caches=False
+        conv=conv_seed.clone(),
+        temporal=state_seed.clone(),
+        kda_verify_mode=KDAVerifyMode.INTERMEDIATE,
     )
     with with_multi_stream(True):
         actual = runtime(hidden_states, _decode_metadata(actual_cache, slot_indices))

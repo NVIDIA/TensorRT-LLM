@@ -310,6 +310,57 @@ class MoeLoadBalancer(AdvancedFeature):
         return f"{self.mode} EPLB (moe_config.load_balancer at moe_ep_size={self.moe_ep_size})"
 
 
+def _checks_feature(deployment: type, feature: type[AdvancedFeature]) -> bool:
+    """Limit incremental feature checks to deployments that have adopted the contract."""
+    return feature in getattr(deployment, "opt_in_feature_checks", ())
+
+
+@dataclass(frozen=True)
+class ReturnRoutedExperts(AdvancedFeature):
+    """Router Replay requires capture of the logical expert IDs before EPLB."""
+
+    @classmethod
+    def from_args(
+        cls, model_config: ModelConfig, llm_args: TorchLlmArgs
+    ) -> ReturnRoutedExperts | None:
+        return cls() if llm_args.enable_return_routed_experts else None
+
+    @classmethod
+    def from_deployment(
+        cls, deployment: type, model_config: ModelConfig, llm_args: TorchLlmArgs
+    ) -> ReturnRoutedExperts | None:
+        return cls.from_args(model_config, llm_args) if _checks_feature(deployment, cls) else None
+
+    def __str__(self) -> str:
+        return "enable_return_routed_experts (Router Replay)"
+
+
+@dataclass(frozen=True)
+class Sleep(AdvancedFeature):
+    """Sleep and wakeup must preserve the state of the configured model."""
+
+    model_config: ModelConfig
+
+    @classmethod
+    def from_args(cls, model_config: ModelConfig, llm_args: TorchLlmArgs) -> Sleep | None:
+        return cls(model_config) if llm_args.sleep_config is not None else None
+
+    @classmethod
+    def from_deployment(
+        cls, deployment: type, model_config: ModelConfig, llm_args: TorchLlmArgs
+    ) -> Sleep | None:
+        return cls.from_args(model_config, llm_args) if _checks_feature(deployment, cls) else None
+
+    @classmethod
+    def _gap_message(cls, deployment: type, target: type, feature: Feature) -> str:
+        message = super()._gap_message(deployment, target, feature)
+        reason = getattr(deployment, "sleep_blocked_reason", None)
+        return f"{message}: {reason}" if reason else message
+
+    def __str__(self) -> str:
+        return "sleep_config"
+
+
 @dataclass(frozen=True)
 class PrefillCudaGraph(AdvancedFeature):
     """A prefill CUDA graph (``prefill_cuda_graph_backend`` other than ``disabled``).

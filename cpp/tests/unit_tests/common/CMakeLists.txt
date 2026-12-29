@@ -206,9 +206,29 @@ if(BUILD_PYT)
     tllm::common_profiler_metadata
     LABELS
     "unit;common;host")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_NANOBIND_PROFILING)
+    target_compile_definitions(
+      profilerTest PRIVATE TRTLLM_ENABLE_NANOBIND_PROFILING=1
+                           NB_NAME_PROPERTY_ACCESSORS)
+    target_link_libraries(profilerTest PRIVATE nanobind-trtllm-profiled-static
+                                               Python3::Python)
+  endif()
   target_compile_definitions(
     profilerTest
     PRIVATE
       TRTLLM_PROFILER_SELECTOR_CASES="${TOP_LEVEL_DIR}/tests/unittest/profiler_selector_cases.json"
   )
+endif()
+
+if(ENABLE_MULTI_DEVICE AND BUILD_PYT)
+  add_tllm_gtest(
+    ncclTuningSupportTest
+    OWNER
+    common
+    SOURCES
+    ncclTuningSupportTest.cpp
+    LINK_LIBRARIES
+    tllm::common_nccl
+    LABELS
+    "unit;common;nccl;host")
 endif()

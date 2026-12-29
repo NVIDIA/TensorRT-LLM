@@ -1,22 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Calibration of the backend's decode time model on the GPUs it prices.
-
-Per decode bucket (tokens per GPU per forward), random slot-row designs run as forced routes
-through a live MoE layer. ``per_active_slot_us`` is the read cost of a slot with rows that the
-designs show (:func:`read_cost`) and ``scale`` the slope of the times on the model's times at that
-cost; the bucket holds when the scale of every fourth design, held out, agrees with the others'
-within ``holdout_z`` standard errors (:func:`fit_bucket`). ``route_us`` is what the route op adds to
-a layer once its route table holds a replica (:func:`fixed_costs`). The random designs reach far
-from the load decode steps put on a layer (every rank's home slots active, a hot slot of a few
-tiles or none beyond one): pairs of designs of that load, on the home layout and on a planned
-layout with replicas (:func:`natural_designs`), are timed beside them, and ``replica_us`` is the
-time per replica they show that the fit of the random designs misses (:func:`replica_cost`). Ranks
-vote before timing and share rank 0's fit.
-"""
+"""Calibration of the backend's decode time model on the GPUs it prices."""
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import fcntl
 import hashlib
 import importlib.metadata
 import json
@@ -25,10 +15,10 @@ import os
 import re
 import tempfile
 import time
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable
 
 import numpy as np
 import pynvml
@@ -47,39 +37,25 @@ KEYS = ("per_active_slot_us", "per_extra_tile_us", "per_row_us", "hot_slot_extra
 FIXED_PARTS = ("layer", "route_home", "route_replicas")
 DIGEST_WORDS = 1 << 22
 """int: 32-bit words of a tensor :func:`snapshot` digests at a time: one chunk at a time is widened
-to int64 (32 MiB, and as much for its square); a tensor of at most 16 MiB is copied whole instead."""
+to int64 (32 MiB, squared in place); a tensor of at most 16 MiB is copied whole instead."""
+CACHE_LOCK = ".adaptive_eplb.lock"
+"""Lock file in the calibration cache directory serializing rank-0 publication and eviction."""
 
 
 @dataclass(frozen=True)
 class Settings:
-    """How a calibration measures: internal, not configuration (:data:`SETTINGS`). The cache key
-    records them, so a calibration measured with other settings is another entry."""
+    """Internal calibration parameters (:data:`SETTINGS`), included in the cache key."""
 
     designs: int = 128
-    """Random slot-row designs timed per decode bucket, every fourth held out. At least 12: the
-    held-out scale is a line fitted on three or more designs, the fewest that leave it a residual."""
     fixed_designs: int = 8
-    """Designs of the home slots alone per decode bucket that time the route op's cost of a replica;
-    times ``reps`` gives the paired differences it averages (24), at least 2 for its standard error."""
     reps: int = 3
-    """Passes over every bucket's designs, in a new order each pass."""
     iters: int = 10
-    """Timed launches per design and pass."""
     warmup: int = 2
-    """Untimed launches before a design's timed launches."""
     holdout_z: float = 3.0
-    """A bucket holds when the scale fitted on its held-out designs differs from the other designs'
-    by at most this many standard errors (bootstrap over the designs); else no layout decision is
-    made while the batch runs in it. Also the standard errors of the check after an install."""
 
 
 SETTINGS = Settings()
-"""The settings of every calibration."""
 CACHE_MAX_ENTRIES = 32
-"""Calibrations a cache directory keeps (:func:`evict`): an entry with its times is about 37 KB, so
-32 keep about 1.2 MB, room for the identities of several deployments (GPU, EP size, slots, decode
-kernels) across a few builds and drivers; one evicted too early costs one more measurement in the
-warmup (about 40 s at EP32)."""
 
 
 def digest(value: object) -> str:
@@ -99,7 +75,9 @@ def cache_path(config: object, identity: dict) -> Path | str:
         return f"the GPU driver version is unreadable ({type(error).__name__}: {error})"
     key = dict(identity, settings=asdict(SETTINGS), schema=CALIBRATION)
     wheels = importlib.metadata.distributions(name="tensorrt_llm")  # the build: its source commit
-    build = [u for w in wheels for u in w.metadata.get_all("Project-URL") or [] if "/commit/" in u]
+    build = sorted(
+        {u for w in wheels for u in w.metadata.get_all("Project-URL") or [] if "/commit/" in u}
+    )
     lib = Path(tensorrt_llm.__file__).parent / "libs" / "libth_common.so"  # and its kernels' bytes,
     build.append(file_sha256(lib) if lib.is_file() else None)  # also when replaced under one wheel
     fit = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()  # this measurement and its fit
@@ -138,6 +116,68 @@ def read_cache(path: Path | str) -> str | None:
         return None
 
 
+@contextlib.contextmanager
+def cache_lock(path: Path | str, timeout_s: float = 5.0) -> Iterator[str | None]:
+    """Serialize rank-0 cache publication and eviction on :data:`CACHE_LOCK` beside ``path``; yields
+    why the cache cannot be locked (keeping the fit in memory only) instead of raising."""
+    if isinstance(path, str):
+        yield path
+        return
+    fd: int | None = None
+    failure: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path.parent / CACHE_LOCK, os.O_CREAT | os.O_RDWR, 0o666)
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if not isinstance(error, BlockingIOError) and error.errno not in (
+                    errno.EACCES,
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    closing, fd = fd, None
+                    with contextlib.suppress(OSError):
+                        os.close(closing)
+                    failure = f"{path} lock timed out after {timeout_s:g}s"
+                    break
+                time.sleep(min(0.02, remaining))
+    except OSError as error:
+        if fd is not None:
+            closing, fd = fd, None
+            with contextlib.suppress(OSError):
+                os.close(closing)
+        failure = f"{path} is not writable ({type(error).__name__}: {error})"
+    except BaseException:
+        if fd is not None:
+            closing, fd = fd, None
+            with contextlib.suppress(OSError):
+                os.close(closing)
+        raise
+    if failure is not None:
+        yield failure
+        return
+    assert fd is not None
+    try:
+        yield None
+    finally:
+        try:
+            os.close(fd)
+        except OSError as error:
+            from tensorrt_llm.logger import logger
+
+            logger.warning(
+                f"adaptive EPLB could not close cache lock for {path} "
+                f"({type(error).__name__}: {error})"
+            )
+
+
 def write_cache(path: Path | str, text: str) -> str | None:
     """Write ``text`` at ``path``; why it stays in memory only, if it does."""
     if isinstance(path, str):  # why the run has no cache file
@@ -148,30 +188,97 @@ def write_cache(path: Path | str, text: str) -> str | None:
             part = Path(staging, path.name)
             part.write_text(text)
             os.replace(part, path)
+        if not path.is_file():
+            return f"{path} was not published"
     except OSError as error:
         return f"{path} is not writable ({type(error).__name__}: {error})"
     return None
 
 
-def _cache_entry(path: Path, times: bool) -> bool:
-    """Recognize the on-disk model or replay layout before counting or unlinking it."""
+def _fit_state(
+    path: Path, expected: tuple[dict, list[int]] | None = None
+) -> tuple[str, str | None]:
+    """``("absent" | "valid" | "corrupt" | "unreadable", reason)`` of a calibration file path."""
     from .balancer import _calibration_buckets
 
     try:
+        if path.is_symlink():
+            return "unreadable", f"{path} is a symlink"
+        if not path.exists():
+            return "absent", None
+        if not path.is_file():
+            return "unreadable", f"{path} is not a regular file"
+        text = path.read_text()
+        if expected is None:  # Eviction and replay-only writes have no replacement fit.
+            doc = json.loads(text)
+            keys = {"schema", "version", "identity", "measurement", "rates", "buckets"}
+            if not isinstance(doc, dict) or set(doc) != keys or type(doc["version"]) is not int:
+                return "corrupt", None
+            expected = doc["identity"], [b["tokens"] for b in doc["buckets"]]
+        _calibration_buckets(text, path, *expected)
+    except FileNotFoundError:
+        return "absent", None
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return "corrupt", None
+    except OSError as error:
+        return "unreadable", f"{path} is not readable ({type(error).__name__}: {error})"
+    return "valid", None
+
+
+def publish_cache(
+    path: Path | str,
+    text: str | None,
+    times: dict,
+    keep: int = CACHE_MAX_ENTRIES,
+    *,
+    expected: tuple[dict, list[int]] | None = None,
+) -> tuple[str | None, list[str]]:
+    """Publish the replay before the optional fit under :func:`cache_lock`. Preserve an
+    unreadable fit or one matching the expected identity and decode buckets for this run.
+    Return ``(warning_reason, eviction_failures)``."""
+    if isinstance(path, str):
+        return (path if text is not None else None), []
+    replay = path.with_suffix(".times.json")
+    replay_text = None
+    if times:
+        try:
+            replay_text = json.dumps(times)
+        except (TypeError, ValueError, OverflowError) as error:
+            why = f"{replay} is not serializable ({type(error).__name__}: {error})"
+            return (why if text is not None else None), []
+    if text is None and replay_text is None:
+        return None, []
+    with cache_lock(path) as locked:
+        if locked is not None:
+            return (locked if text is not None else None), []
+        state, why = _fit_state(path, expected if text is not None else None)
+        if state == "valid":
+            return None, []
+        if state == "unreadable":
+            return (why if text is not None else None), []
+        if text is None:
+            if replay_text is None:
+                return None, []
+            err = write_cache(replay, replay_text)
+            return (None, evict(replay, keep)) if err is None else (None, [])
+        if replay_text is not None:
+            err = write_cache(replay, replay_text)
+            if err is not None:
+                return err, []
+        err = write_cache(path, text)
+        if err is not None:
+            return err, []
+        return None, evict(path, keep)
+
+
+def _is_replay(path: Path) -> bool:
+    """Recognize a replay before counting or unlinking it."""
+    try:
         if path.is_symlink() or not path.is_file():
             return False
-        text = path.read_text()
-        doc = json.loads(text)
+        doc = json.loads(path.read_text())
         if not isinstance(doc, dict) or not doc:
             return False
-        if not times:
-            if set(doc) != {"schema", "version", "identity", "measurement", "rates", "buckets"}:
-                return False
-            tokens = [b["tokens"] for b in doc["buckets"]]
-            # The loader's check, which raises on what it refuses; a bucket it reads as untrusted
-            # (a nonpositive fitted scale) still makes an entry the loader takes.
-            _calibration_buckets(text, path, doc["identity"], tokens)
-            return type(doc["version"]) is int
         for token, row in doc.items():
             if not re.fullmatch(r"[1-9][0-9]*", token) or set(row) != {"model_us", "us"}:
                 return False
@@ -188,41 +295,66 @@ def _cache_entry(path: Path, times: bool) -> bool:
         return False
 
 
+def _file_stamp(path: Path) -> tuple[int, int]:
+    stat = path.stat(follow_symlinks=False)
+    return stat.st_ino, stat.st_mtime_ns
+
+
 def evict(written: Path, keep: int) -> list[str]:
     """Delete all but the ``keep`` newest calibrations beside ``written`` (by write time; never
-    ``written``), each with its ``.times.json`` first; 0 keeps all. A ``.times.json`` without its
-    calibration (no bucket held, or a file there that is not one) is an entry of its own. Only
-    ``<sha256>.json`` files of this schema and times of its layout count, so a shared directory keeps
-    everything else; a file another process deleted first is no failure. Why a file stayed, never an
-    exception: it loses only space."""
+    ``written`` or its pair), removing a replay only after its fit was removed or confirmed absent;
+    0 keeps all. A ``.times.json`` without its calibration (no bucket held, or a corrupt file
+    there) is an entry of its own. Only ``<sha256>.json`` files of this schema and times of its
+    layout count, so a shared directory keeps everything else; a file another process deleted or
+    atomically refreshed first is skipped."""
     if keep <= 0:
         return []
+    own = re.fullmatch(r"([0-9a-f]{64})(\.times)?\.json", written.name)
+    own_stem = own[1] if own else None
     entries, failed = [], []
     try:
         for path in written.parent.glob("*.json"):
             name = re.fullmatch(r"([0-9a-f]{64})(\.times)?\.json", path.name)
             times = bool(name and name[2])  # alone: one beside its calibration goes with it
-            if not name or path == written:
+            if not name or path == written or name[1] == own_stem:
                 continue
-            if times and _cache_entry(path.with_name(f"{name[1]}.json"), False):
+            if times:
+                state, _ = _fit_state(path.with_name(f"{name[1]}.json"))
+                if state in ("valid", "unreadable") or not _is_replay(path):
+                    continue
+            elif _fit_state(path)[0] != "valid":
                 continue
             try:
-                if _cache_entry(path, times):
-                    entries.append((path.stat().st_mtime_ns, path.name, path, not times))
+                stamp = _file_stamp(path)
+                replay_stamp = None
+                if not times:
+                    replay = path.with_suffix(".times.json")
+                    if _is_replay(replay):
+                        replay_stamp = _file_stamp(replay)
+                entries.append((stamp[1], path.name, path, stamp, replay_stamp))
             except (OSError, ValueError):  # gone, or not ours
                 continue
     except OSError as error:
         return [f"{written.parent} ({type(error).__name__}: {error})"]
-    for *_, path, whole in sorted(entries, reverse=True)[keep - 1 :]:
-        for part in (path.with_suffix(".times.json"), path) if whole else (path,):
+    for *_, path, stamp, replay_stamp in sorted(entries, reverse=True)[keep - 1 :]:
+        try:
+            if _file_stamp(path) != stamp:  # refreshed via os.replace after scan
+                continue
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            failed.append(f"{path} ({type(error).__name__}: {error})")
+            continue
+        if replay_stamp is not None:
+            replay = path.with_suffix(".times.json")
             try:
-                if part != path and not _cache_entry(part, True):
-                    continue
-                part.unlink()
+                if _file_stamp(replay) == replay_stamp:
+                    replay.unlink()
             except FileNotFoundError:
                 pass
             except OSError as error:
-                failed.append(f"{part} ({type(error).__name__}: {error})")
+                failed.append(f"{replay} ({type(error).__name__}: {error})")
     return failed
 
 
@@ -246,14 +378,7 @@ def make_designs(g: SimpleNamespace, n: int, rng: np.random.Generator) -> np.nda
 def natural_designs(
     g: SimpleNamespace, pairs: int, rng: np.random.Generator, experts: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """``2 * pairs`` designs ``[ep, slots]`` of the load decode steps put on a layer, and the
-    replicas of each: in pairs, every expert's rows (``ep * T * K`` routes over the experts at a
-    concentration drawn as :func:`make_designs` draws it) on the home layout, then the same rows on
-    the layout :func:`~.policy.plan_layout` plans with a random number of replicas, an expert's rows
-    split evenly over its copies. The hottest expert takes, in turn, the tiles of an expert at the
-    mean rows (one where the bucket's rows fit in a tile per expert: a step whose hot slot has no
-    tile to save) and up to 3 more, as many as a slot takes; rows beyond them go to the experts
-    with room. None without spare slots."""
+    """``2 * pairs`` paired home vs replica designs ``[ep, slots]`` and their replica counts."""
     geometry = policy.ExpertGeometry(experts, g.ep * g.M, g.ep)
     home, most = geometry.home_layout(), policy.active_slots(geometry)
     if most <= experts or pairs <= 0:
@@ -294,12 +419,7 @@ def natural_designs(
 
 
 def forced_routes(x: np.ndarray, rank: int, top_k: int) -> np.ndarray:
-    """Rank ``rank``'s ``[tokens, top_k]`` global slot ids that route design ``x`` ``[ep, slots]``.
-
-    The rows of all slots in slot order are dealt to the ranks in turn, so a rank sends every GPU
-    about 1 / ep of its rows and takes at most ``ceil(rows / ep) <= tokens`` rows of a slot; written
-    column by column, a token's ``top_k`` slots are distinct.
-    """
+    """Rank ``rank``'s ``[tokens, top_k]`` global slot ids routing design ``x`` ``[ep, slots]``."""
     rows = np.repeat(np.arange(x.size), x.ravel())[rank :: len(x)]
     return np.ascontiguousarray(rows.reshape(top_k, -1).T)
 
@@ -312,12 +432,7 @@ def model_terms(xs: np.ndarray, tile_rows: int) -> np.ndarray:
 
 
 def fit_read(terms: np.ndarray, costs: np.ndarray, y: np.ndarray) -> float:
-    """The read cost ``theta >= 0`` of a slot with rows that fits the designs best.
-
-    The fit is ``y ~ a + k * max_g(theta * slots_g + rest_g)``, the other unit costs held: a linear
-    fit of ``a``, ``k * theta`` and ``k`` on every design's busiest GPU, repeated until the busiest
-    GPUs repeat.
-    """
+    """The read cost ``theta >= 0`` of a slot with rows that fits the designs best."""
     slots, rest = terms[..., 0], terms[..., 1:] @ costs[1:]
     theta, seen, rows = costs[0], set(), np.arange(len(y))
     while True:
@@ -327,17 +442,13 @@ def fit_read(terms: np.ndarray, costs: np.ndarray, y: np.ndarray) -> float:
         seen.add(busiest.tobytes())
         a = np.stack([np.ones(len(y)), slots[rows, busiest], rest[rows, busiest]], 1)
         _, k_theta, k = np.linalg.lstsq(a, y, rcond=None)[0]
-        if not k > 0.0:  # no row cost resolved: theta, a slot read in rows (a row costs 1 at the
-            return costs[0] or float(rest.max())  # unit rates), at most the designs' largest rest
+        if not k > 0.0:
+            return costs[0] or float(rest.max())
         theta = max(k_theta, 0.0) / k
 
 
 def read_cost(terms: np.ndarray, costs: np.ndarray, y: np.ndarray) -> tuple[float, float, float]:
-    """``(theta, held-out RMSE at theta, at the prior read cost)`` of a bucket's designs.
-
-    ``theta`` is fitted on all designs when, fitted on three in four, it predicts the fourth better
-    than the prior read cost (``costs[0]``) does at a scale fitted alike; else it is the prior.
-    """
+    """``(theta, held-out RMSE at theta, at the prior read cost)`` of a bucket's designs."""
     held = np.arange(len(y)) % 4 == 3
 
     def held_rmse(theta):
@@ -350,12 +461,7 @@ def read_cost(terms: np.ndarray, costs: np.ndarray, y: np.ndarray) -> tuple[floa
 
 
 def fit_bucket(p: np.ndarray, y: np.ndarray, rng: np.random.Generator, draws: int = 1000) -> tuple:
-    """``(scale, its SE, z)`` of a bucket's designs.
-
-    Scale is the slope of ``y`` on ``p`` with an intercept and SE its bootstrap over the designs; z
-    is the slope of every fourth design, held out, minus the others' in standard errors of that
-    difference (the same bootstrap).
-    """
+    """``(scale, its SE, z)`` of a bucket's designs."""
     idx = np.arange(len(p))
     out, fit = idx[idx % 4 == 3], idx[idx % 4 != 3]
 
@@ -377,12 +483,7 @@ def replica_cost(
     rng: np.random.Generator,
     draws: int = 1000,
 ) -> tuple[float, float]:
-    """``(us, its SE)`` per replica that pairs of :func:`natural_designs` take beyond the model.
-
-    Per pair, the planned design's time over the home design's, less ``k`` times their difference
-    in the model ``p``, is the time the replicas add that the model misses; ``us`` is its slope on
-    the replicas through the origin and SE its bootstrap over the pairs.
-    """
+    """``(us, its SE)`` per replica that pairs of :func:`natural_designs` take beyond the model."""
     extra = (y[1::2] - y[::2]) - k * (p[1::2] - p[::2])
     n = (replicas[1::2] - replicas[::2]).astype(float)
 
@@ -463,19 +564,11 @@ class LiveTimer:
             raise AgreedFailure(failure)
 
     def _passes(self, tokens: int, top_k: int, xs: np.ndarray, *, fixed: bool) -> np.ndarray:
-        s = self.settings
-        # Prepare one phase at a time. A rank that cannot materialize its routes, or stage a
-        # launch (bucket hint, routes, quantization: the host part before the collective kernel),
-        # must vote it before any rank enters that kernel. The first pass's probes do: the first
-        # launch, which may build the bucket's staging, then one step of each kind (forced routes;
-        # in the fixed passes also the route op), each voting its host part before its kernel. The
-        # first vote is also the preparation's. Every later launch repeats a probe's host path.
-        why = None
+        s, why = self.settings, None
 
         def agree(error: BaseException | None) -> None:
             self._agree(None if error is None else self._failure(error, tokens))
 
-        # Set in the try below. A failure there is voted and every rank raises before they are read.
         y, passes, time_steps, kinds = np.empty((0, 0)), [], None, []
         try:
             steps = self._steps(tokens, top_k, xs, fixed)
@@ -491,14 +584,16 @@ class LiveTimer:
         if why is not None:
             self._agree(why)  # the vote of the peers' first probe
         for rep, (order, ordered_steps) in enumerate(passes):
-            # Every launch of every pass votes its host part (outside the timed interval).
-            probes = dict(probes=[ordered_steps[0], *kinds]) if rep == 0 else {}
-            # A local failure after the launches (reading the events) is this pass's gather entry,
-            # so every rank raises at the same gather instead of posting different collectives.
+            # Only pass 0's probes vote via megamoe_before_enqueue (followed by one sync vote once
+            # the probe stream drains); host_us calibration and timed passes run with agree=None,
+            # and any post-launch error is voted at self.gather(mine) below.
+            kwargs = (
+                dict(agree=agree, probes=[ordered_steps[0], *kinds])
+                if rep == 0
+                else dict(agree=None)
+            )
             try:
-                mine = time_steps(
-                    ordered_steps, warmup=s.warmup, iters=s.iters, agree=agree, **probes
-                )
+                mine = time_steps(ordered_steps, warmup=s.warmup, iters=s.iters, **kwargs)
             except AgreedFailure:
                 raise  # every rank raised it at the same probe
             except Exception as error:  # noqa: BLE001 - all EP ranks must see it
@@ -530,6 +625,9 @@ class LiveTimer:
         on = torch.ones(1, dtype=torch.int32, device=self.device)
         stats = (rows["rows"][0], rows["forwards"][0], on)
         weights = torch.full((tokens, top_k), 1.0 / top_k, device=self.device)
+        fallback = torch.empty(
+            (tokens, top_k), dtype=self.backend.slot_id_dtype, device=self.device
+        )
         for x in xs:
             ids = self._ids(x, top_k)
             home, *tables = (torch.from_numpy(t).to(self.device) for t in route_tables(x, homes))
@@ -537,14 +635,13 @@ class LiveTimer:
             steps.append(lambda ids=ids: ids)
             for table in tables:
                 split = table.split([self.num_experts] * 2 + [home.numel()] * 2)
-                steps.append(lambda t=split, e=experts: self._route(e, t, weights, stats))
+                steps.append(lambda t=split, e=experts: self._route(e, t, weights, stats, fallback))
         return steps
 
-    def _route(self, experts, table, weights, stats) -> torch.Tensor:
+    def _route(self, experts, table, weights, stats, fallback: torch.Tensor) -> torch.Tensor:
         staging = self.backend.route_staging(*experts.shape, experts.device)
         if staging is None:
-            out = experts.new_empty(experts.shape, dtype=self.backend.slot_id_dtype)
-            pair, word = (None, None), None
+            out, pair, word = fallback, (None, None), None
         else:
             out, pair = staging.topk_idx, (weights, staging.topk_weights)
             word = staging.live_row_word
@@ -686,9 +783,10 @@ def snapshot(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
             out.append(flat.clone())
             continue
         sums = []
-        for chunk in flat.view(torch.int32).split(DIGEST_WORDS):  # one chunk widened at a time
-            words = chunk.long()
-            sums.append(torch.stack((words.sum(), words.square().sum())))
+        for view in flat.view(torch.int32).split(DIGEST_WORDS):  # one chunk widened at a time
+            chunk = view.long()
+            total = chunk.sum()
+            sums.append(torch.stack((total, chunk.mul_(chunk).sum())))
         out.append(torch.stack(sums))
     return out
 

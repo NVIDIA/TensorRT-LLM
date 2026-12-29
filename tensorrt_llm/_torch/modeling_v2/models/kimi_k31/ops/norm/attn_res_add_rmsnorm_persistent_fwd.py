@@ -9,9 +9,13 @@ from typing import Optional
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from . import _attn_res_common as _c
+
+if IS_CUTLASS_DSL_AVAILABLE:
+    from ...kernels.norm.rubin_attn_res_persistent_x import try_verify_post_add
 
 
 def _cell(rows: int, candidates: int, add: bool, why: str) -> Cell:
@@ -42,6 +46,7 @@ class AttnResAddRmsnormPersistentFwd(OpWrapper):
             for add in (False, True)
         ),
         _cell(16384, 5, True, "a 16384-token prefill chunk on one rank"),
+        _cell(198, 7, True, "33-request verify with an input-consumed PDL handoff"),
     )
     note = """
     Requires B == 1 (rows as [M, 1, 7168] internally), H == 7168 and 2..9 candidates (Kimi K3.1:
@@ -66,6 +71,19 @@ class AttnResAddRmsnormPersistentFwd(OpWrapper):
         out_eps: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         m = prefix.shape[0]
+        if (
+            IS_CUTLASS_DSL_AVAILABLE
+            and addend is not None
+            and 198 <= m <= 240
+            and block.ndim == 3
+            and 2 <= block.shape[0] <= 8
+            and not torch.compiler.is_compiling()
+        ):
+            result = try_verify_post_add(
+                prefix, addend, block, res_weight, rms_weight, out_weight, rms_eps, out_eps
+            )
+            if result is not None:
+                return result
         updated, out = torch.ops.trtllm.attn_res_add_rmsnorm_persistent_fwd(
             prefix.reshape(m, 1, _c.HIDDEN),
             None if addend is None else addend.reshape(m, 1, _c.HIDDEN),

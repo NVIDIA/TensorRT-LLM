@@ -22,6 +22,8 @@ from utils.util import getSMVersion, skip_pre_blackwell
 
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
 
+pytestmark = pytest.mark.no_xdist
+
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="requires four GPUs")
 @skip_pre_blackwell

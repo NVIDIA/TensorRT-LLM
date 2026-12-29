@@ -2,13 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the Kimi K3.1 dep16 target's adaptive EPLB bridge (``adaptive_eplb.py``).
 
-The functions and the backend class are read from the source by name and run on stand-in objects, so
-the tests need neither a GPU nor the compiled extensions. They cover which balancer the target
-follows (through the catalog's EPLB entry, whose adaptive functions are read from its source the
-same way) and the capacity check under ``balance`` off, the weight slots per rank, the layer
-registration, the layer's slot planes, the three hand-offs to the dispatch router (the route of a
-launch, the count of the generation rows of a mixed step and the route op for a launch without
-the adaptive route) and the MoE chunk of ``modeling.py`` that makes them, staged or in its bucket.
+The tests run the bridge and shared adaptive EPLB helpers on stand-in objects.
+They check the active load balancer, capacity with ``balance`` off, slots per rank, layer
+registration and slot planes. The MoE chunk in ``modeling.py`` runs staged or in its bucket.
+Both paths check the launch route, the generation row count for mixed steps and the route
+op when adaptive routing is off.
 """
 
 import __future__
@@ -31,8 +29,7 @@ TARGET = ROOT / "tensorrt_llm/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nv
 BRIDGE = TARGET / "adaptive_eplb.py"
 MODELING = TARGET / "modeling.py"
 KERNEL = TARGET / "kernels/moe/rubin_megamoe.py"
-CATALOG_EPLB = ROOT / "tensorrt_llm/_torch/modeling_v2/catalog/moe/eplb.py"
-CATALOG_MODULE = "tensorrt_llm._torch.modeling_v2.catalog.moe.eplb"
+ADAPTIVE_EPLB = ROOT / "tensorrt_llm/_torch/modeling_v2/eplb/adaptive_eplb.py"
 
 
 def _load(names: list, namespace: dict, path: Path = BRIDGE) -> dict:
@@ -69,16 +66,16 @@ class _Logger:
         pass
 
 
-def _catalog_backend_base() -> type:
-    """The catalog's ``AdaptiveEplbBackendModule``, read from its source over a stand-in of the balancer's
-    ``AdaptiveEplbModule`` base."""
-    namespace = {
-        "AdaptiveEplbModule": type("AdaptiveEplbModule", (), {}),
-        "MoEStaticCapability": lambda **kw: SimpleNamespace(**kw),
+def _transport_base() -> type:
+    """Load the engine's backend base without importing the compiled extensions."""
+    transport = ROOT / "tensorrt_llm/_torch/moe/fused_moe/adaptive_eplb/transport.py"
+    base_ns = {
+        "torch": SimpleNamespace(nn=SimpleNamespace(Module=object), Tensor=object, device=object),
+        "time": __import__("time"),
+        "Callable": object,
+        "Sequence": object,
     }
-    return _load(["AdaptiveEplbBackendModule"], namespace, CATALOG_EPLB)[
-        "AdaptiveEplbBackendModule"
-    ]
+    return _load(["AdaptiveEplbModule"], base_ns, transport)["AdaptiveEplbModule"]
 
 
 def _route_staging_type() -> type:
@@ -91,7 +88,7 @@ def _route_staging_type() -> type:
     return _load(["MegaMoeRouteStaging"], namespace, KERNEL)["MegaMoeRouteStaging"]
 
 
-def _bridge(_register_names=False, **extra):
+def _bridge(*, balancer=None, _register_names=False, **extra):
     namespace = {
         "logger": _Logger(),
         "Any": object,
@@ -103,58 +100,41 @@ def _bridge(_register_names=False, **extra):
         "weakref": weakref,
         "nn": SimpleNamespace(Parameter=object, ModuleList=list),
         "torch": SimpleNamespace(Tensor=object, dtype=object, device=object),
-        "AdaptiveEplbBackendModule": _catalog_backend_base(),
+        "AdaptiveEplbModule": _transport_base(),
+        "MoEStaticCapability": SimpleNamespace,
+        "get_moe_load_balancer": lambda: balancer,
         "MegaMoeRouteStaging": _route_staging_type(),
         "MegaMoeBucket": object,
         "TOPK_DTYPE": "int32",
+        "MAX_M": _load(["MAX_M"], {}, TARGET / "ops/moe/rubin_route_topk_out.py")["MAX_M"],
         "NamedTuple": typing.NamedTuple,
     }
     namespace.update(extra)
+    _load(
+        [
+            "AdaptiveEplbBackendModule",
+            "adaptive_eplb_balancer",
+            "adaptive_eplb_add_layer",
+            "AdaptiveRoute",
+            "adaptive_route",
+        ],
+        namespace,
+        ADAPTIVE_EPLB,
+    )
     names = [
         "SLOT_PLANES",
         "TOP_K",
-        "adaptive_balancer",
         "local_slots",
         "K31Dep16AdaptiveBackend",
         "router_kwargs",
         "record_routed_rows",
         "route_fallback",
         "RouteSlotMap",
-        "ROUTE_SLOT_MAP_MIN_ROWS",
         "route_slot_map",
     ]
     if _register_names:
         names.append("register_layers")
     return _load(names, namespace)
-
-
-def _engine_balancer(monkeypatch, balancer):
-    """The catalog's EPLB entry, its adaptive functions read from its source, over ``balancer`` as the
-    engine's load balancer: the only way the bridge reaches it."""
-    module = types.ModuleType(CATALOG_MODULE)
-    module.__dict__.update(
-        {
-            "get_moe_load_balancer": lambda: balancer,
-            "Any": object,
-            "Optional": object,
-            "NamedTuple": typing.NamedTuple,
-            "torch": SimpleNamespace(Tensor=object),
-        }
-    )
-    _load(
-        ["adaptive_eplb_balancer", "adaptive_eplb_add_layer", "AdaptiveRoute", "adaptive_route"],
-        module.__dict__,
-        CATALOG_EPLB,
-    )
-    monkeypatch.setitem(sys.modules, CATALOG_MODULE, module)
-    return module
-
-
-@pytest.fixture(autouse=True)
-def _catalog_without_a_balancer(monkeypatch):
-    """Every test reaches the catalog's EPLB entry read from its source, never the compiled stack; a
-    test that needs a balancer installs it with ``_engine_balancer``."""
-    _engine_balancer(monkeypatch, None)
 
 
 class _Config(SimpleNamespace):
@@ -179,39 +159,35 @@ def _balancer(mode="adaptive", balance="on", slots=60, num_slots=960):
     + [(_balancer(balance="off"), False)],
     ids=["adaptive", "none", "other-mode", "balance-off"],
 )
-def test_the_target_follows_only_an_adaptive_balancer_that_balances(
-    monkeypatch, balancer, followed
-):
-    _engine_balancer(monkeypatch, balancer)
-    assert _bridge()["adaptive_balancer"](896) is (balancer if followed else None)
+def test_the_target_follows_only_an_adaptive_balancer_that_balances(balancer, followed):
+    assert _bridge(balancer=balancer)["adaptive_eplb_balancer"](896) is (
+        balancer if followed else None
+    )
 
 
 @pytest.mark.parametrize("balance", ["on", "off"])
-def test_the_capacity_is_checked_also_when_balancing_is_off(monkeypatch, balance):
+def test_the_capacity_is_checked_also_when_balancing_is_off(balance):
     """``balance: off`` builds as without a balancer, but not on a configuration that cannot hold
     every expert: 512 slots for 896 experts is refused either way, as the generic stack refuses it
     when it registers a layer."""
     balancer = _balancer(balance=balance, num_slots=512)
-    _engine_balancer(monkeypatch, balancer)
-    ns = _bridge()
+    ns = _bridge(balancer=balancer)
     with pytest.raises(ValueError, match="at least `num_experts`"):
-        ns["adaptive_balancer"](896)
+        ns["adaptive_eplb_balancer"](896)
     with pytest.raises(ValueError, match="at least `num_experts`"):
         ns["local_slots"]("generation", 56, 896)
     assert balancer.config.checked == 896
 
 
-def test_balancing_off_with_room_for_every_expert_holds_the_home_slots(monkeypatch):
+def test_balancing_off_with_room_for_every_expert_holds_the_home_slots():
     balancer = _balancer(balance="off", slots=60, num_slots=960)
-    _engine_balancer(monkeypatch, balancer)
-    assert _bridge()["local_slots"]("generation", 56, 896) == 56
+    assert _bridge(balancer=balancer)["local_slots"]("generation", 56, 896) == 56
     assert balancer.config.checked == 896
 
 
-def test_another_mode_is_not_checked_for_adaptive_capacity(monkeypatch):
+def test_another_mode_is_not_checked_for_adaptive_capacity():
     balancer = _balancer(mode="standard", num_slots=512)
-    _engine_balancer(monkeypatch, balancer)
-    assert _bridge()["adaptive_balancer"](896) is None
+    assert _bridge(balancer=balancer)["adaptive_eplb_balancer"](896) is None
     assert not hasattr(balancer.config, "checked")
 
 
@@ -221,15 +197,13 @@ def test_another_mode_is_not_checked_for_adaptive_capacity(monkeypatch):
     + [(None, "generation", 56)],
     ids=["generation", "context", "no-balancer"],
 )
-def test_the_weight_slots_per_rank(monkeypatch, balancer, role, slots):
-    _engine_balancer(monkeypatch, balancer)
-    assert _bridge()["local_slots"](role, 56, 896) == slots
+def test_the_weight_slots_per_rank(balancer, role, slots):
+    assert _bridge(balancer=balancer)["local_slots"](role, 56, 896) == slots
 
 
-def test_a_balancer_with_fewer_slots_than_home_experts_is_refused(monkeypatch):
-    _engine_balancer(monkeypatch, _balancer(slots=48))
+def test_a_balancer_with_fewer_slots_than_home_experts_is_refused():
     with pytest.raises(ValueError, match="fewer than the 56 home experts"):
-        _bridge()["local_slots"]("generation", 56, 896)
+        _bridge(balancer=_balancer(slots=48))["local_slots"]("generation", 56, 896)
 
 
 class _AddLayerBalancer(SimpleNamespace):
@@ -252,24 +226,22 @@ def _registering_core(local_slots=60):
     return _RegisteringCore(local_slots)
 
 
-def test_every_moe_layer_registers_through_the_catalog_in_layer_order(monkeypatch):
+def test_every_moe_layer_registers_in_layer_order():
     balancer = _AddLayerBalancer(
         config=_Config(mode="adaptive", balance="on", num_slots=960), num_local_slots=60, added=[]
     )
-    _engine_balancer(monkeypatch, balancer)
-    ns = _bridge(_register_names=True)
+    ns = _bridge(balancer=balancer, _register_names=True)
     backends, handles = ns["register_layers"](_registering_core())
     assert balancer.added == [(896, 16, 60)] * 3
     assert sorted(handles) == [1, 2, 5] and [b.global_layer_idx for b in backends] == [1, 2, 5]
     assert [h.layer_idx for h in handles.values()] == [0, 1, 2]
 
 
-def test_balancing_off_registers_no_layer(monkeypatch):
+def test_balancing_off_registers_no_layer():
     balancer = _AddLayerBalancer(
         config=_Config(mode="adaptive", balance="off", num_slots=960), num_local_slots=60, added=[]
     )
-    _engine_balancer(monkeypatch, balancer)
-    ns = _bridge(_register_names=True)
+    ns = _bridge(balancer=balancer, _register_names=True)
     assert ns["register_layers"](_registering_core(local_slots=0)) == (None, {})
     assert balancer.added == [] and balancer.config.checked == 896
 
@@ -369,13 +341,17 @@ def test_a_calibration_launch_votes_its_host_part_before_the_bucket_kernel(failu
         if error is not None or failure == "vote":
             raise RuntimeError("an EP rank could not stage its launch")
 
-    launch = backend._calibration_launch
-    args = (SimpleNamespace(top_k=16), bucket, (), None, SimpleNamespace(shape=(8, 64)), None)
+    stage_step, on_error = backend._calibration_stage(
+        8,
+        SimpleNamespace(shape=(8, 64)),
+        None,
+        overrides=(SimpleNamespace(top_k=16), bucket, (), None),
+    )
     if failure is None:
-        launch(*args, step, agree)
+        backend.run_calibration_launch(stage_step, step, agree, on_error=on_error)
     else:
         with pytest.raises(RuntimeError, match="could not stage"):
-            launch(*args, step, agree)
+            backend.run_calibration_launch(stage_step, step, agree, on_error=on_error)
     staged = ["route", "quantize", "stage"]
     expected = {
         None: [*staged, "kernel"],
@@ -754,7 +730,7 @@ def test_a_launch_in_its_bucket_gets_expert_ids_and_the_route_or_mapped_slots(
         assert bool((launch["ids"] == _expert_ids(8) + _SLOT_OFFSET).all())
 
 
-# ---- the routing launch maps the slots itself (``route_slot_map``): more than 256 rows, pure decode steps ------------
+# ---- the routing launch maps the slots itself (``route_slot_map``): 1..2048 rows, pure decode steps ----------------
 
 
 class _SlotHandle(_RoutingHandle):
@@ -769,7 +745,7 @@ class _SlotHandle(_RoutingHandle):
 
 
 @pytest.mark.parametrize(
-    "case", ["no-balancer", "min-rows-raised", "cluster-rows", "mixed-step", "no-route"]
+    "case", ["no-balancer", "zero-rows", "over-max-rows", "mixed-step", "no-route"]
 )
 def test_the_routing_launch_keeps_expert_ids_where_the_router_must_map(monkeypatch, case):
     _live_rows(monkeypatch)
@@ -778,57 +754,185 @@ def test_the_routing_launch_keeps_expert_ids_where_the_router_must_map(monkeypat
     handle, rows = _SlotHandle(route), 510
     if case == "no-balancer":
         handle = None
-    elif case == "min-rows-raised":  # how a measurement compares the router's map at this width
-        ns["ROUTE_SLOT_MAP_MIN_ROWS"] = rows + 1
-    elif case == "cluster-rows":
-        rows = ns["ROUTE_SLOT_MAP_MIN_ROWS"] - 1
+    elif case == "zero-rows":
+        rows = 0
+    elif case == "over-max-rows":
+        rows = 2049
     elif case == "mixed-step":
         handle = _SlotHandle(route, counted_rows=(0, 100))
     else:
         handle = _SlotHandle(None)
     assert ns["route_slot_map"](handle, _bucket(max_tokens=512), rows, first=True) is None
-    if case in ("min-rows-raised", "cluster-rows", "mixed-step"):
+    if case in ("zero-rows", "over-max-rows", "mixed-step"):
         assert handle.calls == []  # the router's route is left for the launch
 
 
-def test_a_wide_launch_in_its_bucket_gets_the_routing_slots_and_no_route(monkeypatch):
-    """510 rows: the routing writes and counts the slots, the launch takes no adaptive route and the route op does not
-    run; with ``ROUTE_SLOT_MAP_MIN_ROWS`` raised past them the launch's router maps the expert ids as before."""
-    ns, launches, rt = _chunk(monkeypatch, routes_adaptive=True, max_tokens=512)
+@pytest.mark.parametrize("rows", [1, 32, 2048])
+def test_a_bucket_launch_gets_the_routing_slots_and_no_route_across_1_to_2048(monkeypatch, rows):
+    """Pure decode across 1..2048 rows: the bucket path writes and counts slots in routing and
+    launches MegaMoE with ``ak=None`` (except ``M = 32``, where ``_MOE_ROUTE_SKIP_M`` takes the
+    staged dispatch-router path), and a mixed step with context requests falls back to the dispatch
+    router."""
+    cap = max(64, rows)
+    ns, launches, rt = _chunk(monkeypatch, routes_adaptive=True, max_tokens=cap)
     handle = _SlotHandle((TABLE, STATS, FORWARDS, True, True))
-    _run(ns, rt, handle, 510, chunk_max=510)
+    _run(ns, rt, handle, rows, chunk_max=rows)
+    if rows == 32:
+        (launch,) = launches
+        assert launch["entry"] == "staged" and launch["ak"]["adaptive_route_tables"] == TABLE
+        assert bool((launch["ids"] == _expert_ids(rows)).all())
+        assert handle.calls == [(True, {})] and handle.counted == []
+        return
     route, launch = launches
     slot_map = route["slot_map"]
-    assert route["entry"] == "route" and slot_map.stats_tokens == 510
-    # What the routing launch maps with: the layer's table, statistics, forward count, recording flag
-    # and first call, its EP rank and slots, and the live rows of the step (all of a chunked launch's
-    # rows when it has chunks).
+    assert route["entry"] == "route" and slot_map.stats_tokens == rows
     assert (slot_map.tables, slot_map.stats, slot_map.forwards) == (TABLE, STATS, FORWARDS)
     assert slot_map.stats_enabled is True and slot_map.stats_first is True
     assert (slot_map.ep_rank, slot_map.num_slots) == (3, 960)
     assert slot_map.live_word == ("current", "cuda:0")
     chunked = ns["route_slot_map"](
-        _SlotHandle(handle._route), _bucket(max_tokens=512), 300, first=True, multi_chunk=True
+        _SlotHandle(handle._route), _bucket(max_tokens=cap), rows, first=True, multi_chunk=True
     )
     assert chunked.live_word == ("all", "cuda:0")
     assert launch["entry"] == "bucket" and launch["ak"] is None
-    assert bool((launch["ids"] == _expert_ids(510) + _SLOT_OFFSET).all())
+    assert bool((launch["ids"] == _expert_ids(rows) + _SLOT_OFFSET).all())
     assert handle.calls == [(True, {})] and handle.counted == []
-    ns, launches, rt = _chunk(monkeypatch, routes_adaptive=True, max_tokens=512)
-    ns["ROUTE_SLOT_MAP_MIN_ROWS"] = 511
-    handle = _SlotHandle((TABLE, STATS, FORWARDS, True, True))
-    _run(ns, rt, handle, 510, chunk_max=510)
+
+    ns, launches, rt = _chunk(monkeypatch, routes_adaptive=True, max_tokens=cap)
+    mixed_handle = _SlotHandle((TABLE, STATS, FORWARDS, False, True), counted_rows=(0, 1))
+    _run(ns, rt, mixed_handle, rows, chunk_max=rows)
     (launch,) = launches
     assert launch["ak"]["adaptive_route_tables"] == TABLE
-    assert bool((launch["ids"] == _expert_ids(510)).all())
+    assert bool((launch["ids"] == _expert_ids(rows)).all())
+
+
+def test_rubin_megamoe_prime_warms_both_variants_and_precompiles_routing(monkeypatch):
+    """Under adaptive EPLB ``rubin_megamoe._prime`` warms both MegaMoE variants (``None`` for
+    routing-mapped pure decode, ``route_kwargs`` for staged and mixed launches) on every
+    ``routes_adaptive`` bucket without overwriting ``live``'s staged rows, and precompiles the
+    K3 routing kernels once on CUDA."""
+    import torch
+
+    launches, precompiled, synced = [], [], []
+    pkg = "tensorrt_llm._torch.modeling_v2.models.kimi_k31"
+    tail_mod = types.ModuleType(f"{pkg}.kernels.moe.rubin_route_tail")
+    tail_mod.precompile_k3_route_slot_map = precompiled.append
+    cute_mod = types.ModuleType("tensorrt_llm._torch.cute_dsl_utils")
+    cute_mod.IS_CUTLASS_DSL_AVAILABLE = True
+    monkeypatch.setitem(sys.modules, tail_mod.__name__, tail_mod)
+    monkeypatch.setitem(sys.modules, cute_mod.__name__, cute_mod)
+    monkeypatch.setattr(torch.cuda, "synchronize", synced.append)
+
+    ns = {
+        "__package__": f"{pkg}.kimi_k31_pro_nvfp4__sm_107__dep16.kernels.moe",
+        "Any": typing.Any,
+        "Mapping": typing.Mapping,
+        "NamedTuple": typing.NamedTuple,
+        "Optional": typing.Optional,
+        "Sequence": typing.Sequence,
+        "time": __import__("time"),
+        "torch": torch,
+        "logger": _Logger(),
+        "TOPK_DTYPE": torch.int32,
+        "_launch": lambda ws, b, act, sf, ids, w, ex, n, ak=None: launches.append(
+            (b.max_tokens, n, ids.clone(), ak)
+        ),
+    }
+    _load(
+        [
+            "_PRIMED",
+            "MegaMoeBucket",
+            "MegaMoeWorkspace",
+            "stage",
+            "_prime_adaptive_kwargs",
+            "_prime",
+        ],
+        ns,
+        KERNEL,
+    )
+    shared = torch.zeros(64, dtype=torch.uint8)
+
+    def make_bucket(cap, routes_adaptive, fill_id=99, combine_device=None):
+        combine = (
+            SimpleNamespace(device=combine_device)
+            if combine_device is not None
+            else torch.zeros(cap, 1, 32, dtype=torch.bfloat16)
+        )
+        return ns["MegaMoeBucket"](
+            max_tokens=cap,
+            activation=torch.zeros(cap, 16, dtype=torch.uint8),
+            activation_sf=torch.zeros(cap, 2, dtype=torch.uint8),
+            topk_weights=torch.full((cap, 16), 0.5),
+            combine_output=combine,
+            shared_workspace=shared,
+            peer_offsets=[0],
+            topk_idx=torch.full((cap, 16), fill_id, dtype=torch.int32),
+            direct_inputs=False,
+            routes_adaptive=routes_adaptive,
+        )
+
+    buckets = (make_bucket(128, True, fill_id=42), make_bucket(512, True), make_bucket(2048, False))
+    ws = ns["MegaMoeWorkspace"](
+        buckets=buckets,
+        ep_rank=0,
+        ep_size=16,
+        num_local_experts=60,
+        hidden=32,
+        intermediate=16,
+        top_k=16,
+        chunk_tokens=2048,
+        situ=(1.0, 1.0),
+        adaptive_route_experts=896,
+    )
+    ns["_prime"](ws, buckets[0], (), adaptive_kwargs=None)
+    assert [(cap, ak is not None) for cap, _, _, ak in launches] == [
+        (128, False),
+        (128, True),
+        (512, False),
+        (512, True),
+        (2048, False),
+    ]
+    assert all(n == 0 and bool((ids == -1).all()) for _, n, ids, _ in launches)
+    ak = launches[1][3]
+    assert (ak["adaptive_route_experts"], ak["adaptive_route_stats_tokens"]) == (896, 0)
+    assert ak["adaptive_route_stats_first"] is False
+    assert ak["adaptive_route_tables"].numel() == 2 * (896 + 960)
+    assert bool((buckets[0].topk_idx == 42).all()) and bool((buckets[0].topk_weights == 0.5).all())
+    assert bool((buckets[1].topk_idx == -1).all()) and not buckets[1].topk_weights.any()
+
+    ns["_prime"](ws, buckets[0], (), adaptive_kwargs=None)
+    assert len(launches) == 5  # _PRIMED hit
+
+    launches.clear()
+    ns["_prime"](ws._replace(adaptive_route_experts=0), buckets[0], ())
+    assert [(cap, ak) for cap, _, _, ak in launches] == [(512, None), (2048, None)]
+
+    launches.clear()
+    cuda_dev = SimpleNamespace(type="cuda")
+    cuda_buckets = (
+        make_bucket(128, True, fill_id=7, combine_device=cuda_dev),
+        make_bucket(512, True, combine_device=cuda_dev),
+    )
+    handed = dict(
+        adaptive_route_experts=896,
+        adaptive_route_tables="T",
+        adaptive_route_stats_tokens=64,
+        adaptive_route_stats_first=True,
+    )
+    ns["_prime"](ws._replace(buckets=cuda_buckets), cuda_buckets[0], (), adaptive_kwargs=handed)
+    assert precompiled == [960] and synced == []
+    got = [
+        (cap, ak and (ak["adaptive_route_stats_tokens"], ak["adaptive_route_stats_first"]))
+        for cap, _, _, ak in launches
+    ]
+    assert got == [(128, None), (128, (0, False)), (512, None), (512, (0, False))]
 
 
 # ---- the target reaches the balancer and its own kernels, not the engine's MoE backends -----------------------------
 
 
-def test_the_backend_is_the_catalogs_adaptive_eplb_backend_module():
-    """The layer's backend derives from the catalog's base, whose capabilities declare adaptive EPLB (the balancer's
-    ``find_backends`` takes it): the target imports no balancer or MoE backend type itself."""
+def test_the_backend_inherits_adaptive_eplb_support():
+    """The balancer finds the layer through the shared backend's capabilities."""
     ns = _bridge()
     backend_cls = ns["K31Dep16AdaptiveBackend"]
     assert issubclass(backend_cls, ns["AdaptiveEplbBackendModule"])
@@ -861,7 +965,7 @@ def test_a_calibration_step_gets_the_buckets_staging_with_the_fields_the_balance
 # Where the target may import from ``tensorrt_llm._torch.moe``: the MegaMoE kernel library and the CuTe DSL
 # MegaMoE op module its launcher binds (workspace provider, kernel properties, tactic tables), the engine's
 # live-row word, and the MoE A2A timeout guard, as on main. No fused MoE backend, quant method, MoE contract
-# or balancer module: the balancer through ``catalog/moe/eplb.py`` only.
+# or balancer module: the target uses ``eplb/adaptive_eplb.py``.
 _MOE_IMPORTS_ALLOWED = (
     "tensorrt_llm._torch.moe.kernels.",
     "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op",
@@ -890,8 +994,7 @@ def _moe_imports(path: Path) -> list:
 
 
 def test_the_target_imports_no_engine_moe_backend_or_balancer_module():
-    """modeling_v2/README.md: a ModelCore does not import Modeling V1 fused MoE code, and reaches the balancer
-    through the catalog only. Every ``_torch.moe`` import of the dep16 target is on the allowed list."""
+    """The target accesses the balancer through V2's EPLB helpers, not a V1 backend."""
     imports = {
         f"{path.relative_to(TARGET)}:{line}": module
         for path in sorted(TARGET.rglob("*.py"))

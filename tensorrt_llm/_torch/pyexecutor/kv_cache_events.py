@@ -464,17 +464,26 @@ def validate_streaming_support(
     cp_size: int,
     ranks_per_host: int,
     data_parallel_size: int,
+    has_cp_ulysses: bool = False,
+    enable_attention_dp: bool = False,
 ) -> None:
     """Reject streaming-KV-event configurations the engine cannot honour.
 
     Split out of ``KVCacheManagerV2.__init__`` so the preconditions are testable
     without building a manager, which needs a GPU.
 
+    Ulysses CP without attention DP (e.g. CEP8/CEP16) replicates the full logical
+    token sequence on every rank, so rank 0 publishes exact full-sequence radix
+    blocks at ``_ledger_tokens_per_block`` granularity. Helix CP and CP+ADP remain
+    unsupported.
     """
     if pp_size > 1:
         raise ValueError("Streaming KV events do not support pipeline parallelism")
-    if cp_size > 1:
-        raise ValueError("Streaming KV events do not support context parallelism")
+    if cp_size > 1 and not (has_cp_ulysses and not enable_attention_dp and data_parallel_size == 1):
+        raise ValueError(
+            "Streaming KV events only support context parallelism with Ulysses CP and "
+            "enable_attention_dp=False"
+        )
     validate_endpoint_ranges(config, ranks_per_host, data_parallel_size)
 
 

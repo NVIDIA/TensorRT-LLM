@@ -424,6 +424,115 @@ def test_multimodal_encoder_rejects_unknown_output_lengths_before_batching(monke
         assert [item.id for item in h.executor._waiting_queue] == [image, text]
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled_wrapper"])
+def test_multimodal_encoder_rejects_model_invalid_payloads_before_batching(
+    monkeypatch, compiled: bool
+) -> None:
+    from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import NemotronHMultimodalEncoder
+    from tensorrt_llm._torch.pyexecutor.engine.runners.mm_encoder import MultimodalEncoderRunner
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(ScheduledEncoderExecutor, "_warmup", Mock())
+
+    encoder = object.__new__(NemotronHMultimodalEncoder)
+    torch.nn.Module.__init__(encoder)
+    wrapped_model = (
+        SimpleNamespace(_orig_mod=encoder, modules=encoder.modules) if compiled else encoder
+    )
+    runner = MultimodalEncoderRunner(
+        wrapped_model, encoder_cache_enabled=False, moe_load_balancer=None
+    )
+    monkeypatch.setattr(runner, "release", threading.Event(), raising=False)
+
+    def _video_data(*, with_audio: bool) -> dict:
+        video = {"pixel_values": torch.ones(1)}
+        if with_audio:
+            video["audio"] = {"input_audio_features": torch.ones(1)}
+        return {
+            "video": video,
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                [("video", 0)], output_embedding_lengths=(1,)
+            ),
+        }
+
+    def _audio_data() -> dict:
+        return {
+            "audio": {"input_audio_features": torch.ones(1)},
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                [("audio", 0)], output_embedding_lengths=(1,)
+            ),
+        }
+
+    with _harness(completion="multimodal", runner=runner) as h:
+        bad_video = h.submit(py_multimodal_data=_video_data(with_audio=True))
+        bad_audio = h.submit(py_multimodal_data=_audio_data())
+        good_video = h.submit(py_multimodal_data=_video_data(with_audio=False))
+        good_image = h.submit(py_multimodal_data=_image_data())
+
+        h.executor._receive()
+
+        (video_error,) = h.responses(bad_video, NO_WAIT)
+        assert "does not yet encode audio extracted from video" in video_error.error_msg
+        (audio_error,) = h.responses(bad_audio, NO_WAIT)
+        assert "currently supports image/video inputs, not audio" in audio_error.error_msg
+        assert [item.id for item in h.executor._waiting_queue] == [good_video, good_image]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("host_completion_mode")
+def test_a_launch_waits_on_events_that_block_under_auto(
+    monkeypatch: pytest.MonkeyPatch, cuda_event_calls: list[tuple[dict, Mock]]
+) -> None:
+    """The completion thread synchronizes each launched batch's done event, a background wait,
+    which blocks under ``auto``. The next launch synchronizes the staged-inputs event, which the
+    runner records after its forward, so that wait spans about a forward: a result wait, which
+    blocks too. ``_run`` launches one batch on a stand-in runner, and the test reads the events
+    it created. Fail-before: the staged-inputs event was a fence, which spun under ``auto``."""
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(
+        scheduled_encoder_executor,
+        "merge_requests_to_llm_requests",
+        lambda items, **_kwargs: [
+            SimpleNamespace(return_perf_metrics=False, py_return_context_logits=False)
+            for _ in items
+        ],
+    )
+    flights = []
+    executor = object.__new__(ScheduledEncoderExecutor)
+    executor.__dict__.update(
+        _perf_manager=SimpleNamespace(
+            enabled=False,
+            create_timing_events=lambda: (None, None, None),
+            record_perf_events=lambda start, end: nullcontext(),
+        ),
+        _iter_log=False,
+        _last_staged=None,
+        _slots=threading.Semaphore(2),
+        _execution_stream=None,
+        _runner=Mock(),
+        _complete=Mock(),
+        _completion=Mock(),
+        _fail=Mock(),
+        _cancel_lock=threading.Lock(),
+        _launched_ids=set(),
+        _in_flight=SimpleNamespace(put=flights.append),
+        _iter_counter=0,
+        _waiting_queue=[],
+    )
+
+    executor._run([_item(1, 4)])
+
+    executor._fail.assert_not_called()
+    (flight,) = flights
+    (inputs,), _ = executor._runner.forward.call_args
+    assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}, {"blocking": True}]
+    assert inputs.inputs_staged is cuda_event_calls[0][1]
+    assert flight.done is cuda_event_calls[1][1]
+    flight.done.record.assert_called_once_with()
+
+
 @pytest.mark.parametrize(
     ("max_seq_len", "max_num_tokens"), [(32, 64), (64, 32)], ids=["max_seq_len", "max_num_tokens"]
 )
@@ -632,7 +741,13 @@ def test_only_rank_0_of_a_multimodal_encoder_exports(monkeypatch, rank, exports)
         model_path="",
         checkpoint_loader=Mock(),
         mapping=Mapping(world_size=2, rank=rank, tp_size=2),
-        dist=SimpleNamespace(rank=rank, world_size=2, has_pp=False, barrier=lambda: None),
+        dist=SimpleNamespace(
+            rank=rank,
+            world_size=2,
+            has_pp=False,
+            barrier=lambda: None,
+            allgather=Mock(),
+        ),
     )
     request = SimpleNamespace(py_result=PyResult(prompt_len=1, max_new_tokens=1))
 

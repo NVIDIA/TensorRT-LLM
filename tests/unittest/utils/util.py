@@ -186,21 +186,6 @@ def skip_num_gpus_less_than(num_gpus: int):
 skip_single_gpu = skip_num_gpus_less_than(2)
 
 
-def compose_decorator(*decorators):
-
-    def composed_decorator(f):
-        for dec in reversed(decorators):
-            f = dec(f)
-        return f
-
-    return composed_decorator
-
-
-pytest.mark.gpu2 = compose_decorator(skip_single_gpu, pytest.mark.gpu2)
-pytest.mark.gpu4 = compose_decorator(skip_num_gpus_less_than(4),
-                                     pytest.mark.gpu4)
-
-
 def skip_gpu_memory_less_than(required_memory: int):
     memory = get_total_gpu_memory(0)
     return pytest.mark.skipif(
@@ -511,6 +496,7 @@ def stage_headerless_trtllm_package(
             "fmha_sm100",
             "fmha_sm100_prefill_bf16x",
             "fmha_sm100_q8kv8",
+            "msa_v1_q8kv4",
             "nccl",
     ):
         sibling_src = real_pkg.parent / sibling

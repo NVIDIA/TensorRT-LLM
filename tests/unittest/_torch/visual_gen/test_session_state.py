@@ -557,6 +557,7 @@ def test_registered_pointer_is_the_exported_storage_pointer(monkeypatch):
 
 def test_input_declares_a_known_type_and_its_default_matches_it():
     with pytest.raises(ValueError):
+        # pyrefly: ignore [missing-argument]
         SessionInputSpec(name="controls")  # the type is required
     with pytest.raises(ValueError, match="unknown type 'ndarray'"):
         SessionInputSpec(name="controls", type="ndarray")

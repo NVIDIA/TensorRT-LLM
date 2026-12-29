@@ -20,7 +20,7 @@ import PIL.Image
 import pytest
 import torch
 from cosmos3_fixtures import bare_resolver, write_checkpoint_files
-from diffusers import UniPCMultistepScheduler
+from diffusers.schedulers.scheduling_unipc_multistep import UniPCMultistepScheduler
 from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.modules.mlp import MLP
@@ -631,7 +631,8 @@ class TestNativeFlowSchedule:
         scheduler = UniPCMultistepScheduler.from_config(EDGE_UNIPC_CONFIG)
         policy = Cosmos3SamplingPolicy.from_scheduler(scheduler, native_flow_schedule=False)
         assert policy.set_flow_shift(scheduler, _resolved(policy, 1.0)) is scheduler
-        assert scheduler.config.use_karras_sigmas is True
+        assert isinstance(scheduler, UniPCMultistepScheduler)
+        assert scheduler.config["use_karras_sigmas"] is True
 
     @pytest.mark.parametrize("shift,steps", sorted(COSMOS_FRAMEWORK_FIXTURES))
     def test_matches_cosmos_framework_reference(self, shift, steps):

@@ -26,7 +26,7 @@ Grouped K/V heads:
 Cross-attention:
     * k and v may hold another sequence, BF16 [B, SK, Hkv, 128]. q and out keep [B, SQ, H, 128].
     * workspace_size takes seq_len_kv. The default draw samples the rows of Q over SQ and the rows of K over SK.
-    * A cross-attention call takes no valid_seq_lens.
+    * A cross-attention call takes valid_kv_lens and valid_q_lens in place of valid_seq_lens.
 
 Workspace:
     * One flat buffer owned by the caller; a call keeps the operands of the attention and its scratch in it.
@@ -57,6 +57,17 @@ Compensation (the switches of prepare; workspace_size takes rank, bases, qk and 
     * attention takes rescale_threshold, one of rescale_thresholds(pv).
     * A pair (rank, rows, basis) is a tuple or a list of two.
 
+LSE (attention: lse):
+    * FP32 [B, SQ, H], contiguous on the device of q and disjoint from out: the log2 LSE of every query row,
+      log2 sum_j 2^(log2(e) s_j) over its valid keys, s = q k^T / sqrt(128). Ring and Attention2D parallelism merge
+      partial outputs with it.
+    * It is that of the weights the output was normalized with (the P of the kernel), less the mean landing bias of
+      the kernel (constants.LSE_LANDING_BIAS_LOG2, LSE_LANDING_BIAS_LOG2_NVFP4). A merge through it is exact for the
+      kernel's own output. A query row past the valid query length, or a row without a valid key, gets -inf; its
+      output is zero.
+    * With qk_smoothing the scores are those of K - Operands.k_mean: add log2(e) q k_mean^T / sqrt(128) for the LSE
+      of q k^T.
+
 CUDA graphs:
     * prepare and attention can be captured: every scale stays on the device, nothing is read back or allocated.
     * A capture follows one eager call with the same shape and arguments. That call compiles the kernels of the
@@ -69,8 +80,12 @@ from typing import NamedTuple
 
 import torch
 
+from .._deco_eligibility import CROSS_ATTENTION_MIN_SEQ_LEN as CROSS_ATTENTION_MIN_SEQ_LEN
+from .._deco_eligibility import HEAD_DIM as HEAD_DIM
+from .._deco_eligibility import SELF_ATTENTION_MIN_SEQ_LEN as SELF_ATTENTION_MIN_SEQ_LEN
+from .._deco_eligibility import ineligible_reason as ineligible_reason
 from . import target
-from .constants import BASES, DEFAULT_QK, HEAD_DIM, RESCALE_THRESHOLDS
+from .constants import BASES, DEFAULT_QK, RESCALE_THRESHOLDS, Lens
 from .inputs import Compensation, rank_pair, sample_rows
 from .runtime import Basis
 
@@ -85,9 +100,11 @@ class Operands(NamedTuple):
     shape: tuple[int, int, int]
     seq_len_kv: int
     buffers: dict[str, torch.Tensor]
-    valid_seq_lens: torch.Tensor | None = None
+    lens: Lens | None = None
     basis: torch.Tensor | Basis | None = None
     qk: str = DEFAULT_QK
+    # with qk_smoothing: the FP32 [B, H, 128] K centers (m_safe) that the preparation subtracted
+    k_mean: torch.Tensor | None = None
 
 
 def pv_formats() -> tuple[str, ...]:
@@ -225,13 +242,13 @@ def _check_rows(
     name: str, rows: torch.Tensor, shape: tuple[int, ...], device: torch.device, per_sample: bool
 ) -> None:
     """Check a caller's rows: an int32 tensor that the kernels read in place (_read_in_place), not empty, [m] or,
-    where per_sample allows it (a call with valid_seq_lens), [B, m]."""
+    where per_sample allows it (a call with valid lengths), [B, m]."""
     if not _read_in_place(rows, torch.int32, device) or not (
         rows.dim() == 1 or (per_sample and rows.dim() == 2 and rows.shape[0] == shape[0])
     ):
         raise ValueError(
             f"{name} must be a contiguous int32 tensor on {device} at a 16-byte aligned address, one-dimensional "
-            f"or, with valid_seq_lens, [{shape[0]}, m]"
+            f"or, with valid lengths, [{shape[0]}, m]"
         )
     if rows.numel() == 0:
         raise ValueError(f"{name} must hold at least one token: the basis is estimated on them")
@@ -312,6 +329,8 @@ def prepare(
     qk: str | None = None,
     qk_smoothing: bool = False,
     k_mean: torch.Tensor | None = None,
+    valid_kv_lens: torch.Tensor | None = None,
+    valid_q_lens: torch.Tensor | None = None,
 ) -> Operands:
     """Run the preparation: write the operands of the attention into the workspace and return them (views into it).
 
@@ -328,7 +347,8 @@ def prepare(
         rank, bases: the compensation channels and their bases (module docstring).
         rows: int32 [m] on that device at a 16-byte aligned address, not empty: the tokens the Gram matrices of Q and
             of K are estimated on; a pair (rows of Q, rows of K) gives each operand its own.
-            * None selects the default draw, sample_rows(seq_len, device, rank=rank), when grams and basis are absent.
+            * None selects the default draw, sample_rows(seq_len, device, rank=rank), when rank != (0, 0) and grams
+              and basis are absent. Without compensation channels, rows is rejected (smoothing draws its own 512 rows).
             * A caller's draw should hold at least twice the channels of the larger term where the sequence has that
               many tokens, as the default draw does; the kernels clamp a row outside [0, SQ) to the sequence.
             * Cross-attention draws the rows of Q over SQ and the rows of K over SK by default. The kernels clamp a
@@ -336,7 +356,8 @@ def prepare(
         grams: FP32 [2, B, H, 128, 128] on the input device. The matrices of Q and K, in that order, are read in
             place before trace normalization and must lie outside the workspace. When qk_smoothing is True, grams must
             be mean outer products matching the sample weights of k_mean (as modality_grams and modality_k_mean
-            produce). Mutually exclusive with rows and basis.
+            produce); a supplied K Gram whose uncentered trace is below MIN_GRAM_TRACE counts as zero. Rejected when
+            rank == (0, 0). Mutually exclusive with rows and basis.
         basis: None, or Operands.basis of an earlier call of this batch, heads, rank and bases: the preparation then
             runs no eigensolver and reads the tensors in place, and rows is not used.
             * Operands.basis of a call that computed its basis is a view into the workspace. A later call on that
@@ -346,11 +367,13 @@ def prepare(
             * A basis that overlaps the bytes of this call in the workspace must be the view of such a call
               (ValueError otherwise); a clone lies anywhere else.
         qk: QK format ("nvfp4" or "mxfp8", None selects the GPU default).
-        qk_smoothing: True selects the fused Q/K smoothing of the preparation (constants.py). K is centered by its
-            sampled channel mean, then each channel of Q is multiplied and that of K divided by a factor in
-            [1/32, 32] that equalizes their RMS, before rotation and quantization. Mutually exclusive with basis.
+        qk_smoothing: True selects the fused Q/K smoothing of the preparation (constants.py). Over a deterministic
+            stratified 512-row draw, K is safely centered by m_safe and each channel of Q is multiplied and that of K
+            divided by a factor in [1/32, 32] that equalizes their token-normalized peaks, before rotation and
+            quantization. Mutually exclusive with basis.
         k_mean: required when both qk_smoothing and grams are given: contiguous FP32 [B, H, 128] weighted mean of K
-            on the input device, outside the workspace, matching the sample weights of grams (e.g. modality_k_mean).
+            on the input device, outside the workspace, used to center the supplied K Gram. Rejected when
+            rank == (0, 0).
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
             * A call with valid_seq_lens is self-attention. Its q, k and v have one sequence length.
             * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, SQ) positions: it attends
@@ -363,6 +386,10 @@ def prepare(
               sample_rows(seq_len, device, rank=rank, tokens=mask, rate=..., min_rows=...) with the bool mask
               [B, seq_len] of the valid prefixes, arange(seq_len) < valid_seq_lens[:, None]. Eager calls can reuse
               the draw for the same mask while its version counter matches. Inference tensors are sampled each time.
+        valid_kv_lens, valid_q_lens: None, or int32 [B] like valid_seq_lens, for any SK: the valid keys and the valid
+            queries of each batch element. Mutually exclusive with valid_seq_lens. Keys and queries past them have no
+            influence, the output rows past the valid queries are zero, and so is every row of a batch element without
+            valid keys. The default draw maps the rows of K into the valid keys, and those of Q into the valid queries.
     """
     family, pv, qk = _family(pv, qk)
     if not isinstance(qk_smoothing, bool):
@@ -384,25 +411,30 @@ def prepare(
         or not workspace.is_contiguous()
     ):
         raise ValueError(f"workspace must be a contiguous one-dimensional uint8 tensor on {device}")
-    lens = valid_seq_lens
-    if lens is not None and not (
-        _read_in_place(lens, torch.int32, device) and tuple(lens.shape) == shape[:1]
-    ):
-        raise ValueError(
-            f"valid_seq_lens must be a contiguous int32 tensor [{shape[0]}] on {device} at a 16-byte aligned "
-            "address"
-        )
-    if lens is not None and kv_shape[1] != shape[1]:
+    lens = Lens(valid_seq_lens, valid_kv_lens, valid_q_lens)
+    if lens.seq is not None and (lens.kv is not None or lens.q is not None):
+        raise ValueError("valid_seq_lens excludes valid_kv_lens and valid_q_lens")
+    for name, given in zip(Lens._fields, lens):
+        if given is not None and not (
+            _read_in_place(given, torch.int32, device) and tuple(given.shape) == shape[:1]
+        ):
+            raise ValueError(
+                f"valid_{name}_lens must be a contiguous int32 tensor [{shape[0]}] on {device} at a 16-byte aligned "
+                "address"
+            )
+    if lens.seq is not None and kv_shape[1] != shape[1]:
         raise ValueError("valid_seq_lens requires q, k and v of one sequence length")
+    if all(given is None for given in lens):
+        lens = None
     rows_q = rows_k = None
     compensated = rank != (0, 0)
-    needs_stats = compensated or qk_smoothing
+    needs_stats = compensated
     if k_mean is not None and (not qk_smoothing or grams is None):
         raise ValueError("k_mean is only used when both qk_smoothing and grams are given")
     if grams is not None:
         if not needs_stats or rows is not None or basis is not None:
             raise ValueError(
-                "grams requires compensation channels or qk_smoothing and cannot be combined with rows or basis"
+                "grams requires compensation channels and cannot be combined with rows or basis"
             )
         gram_shape = (2, shape[0], shape[2], HEAD_DIM, HEAD_DIM)
         if not _read_in_place(grams, torch.float32, device) or tuple(grams.shape) != gram_shape:
@@ -441,9 +473,10 @@ def prepare(
         basis = _basis_tensors(basis, bases, shape, device)
     elif needs_stats:
         if rows is None:
-            rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
-            if kv_shape[1] != shape[1]:
-                rows_k = sample_rows(kv_shape[1], device, rank=rank)
+            if compensated:
+                rows_q = rows_k = sample_rows(shape[1], device, rank=rank)
+                if kv_shape[1] != shape[1]:
+                    rows_k = sample_rows(kv_shape[1], device, rank=rank)
         elif isinstance(rows, (tuple, list)):
             if len(rows) != 2:
                 raise ValueError("rows must be one tensor or a pair (rows of Q, rows of K)")
@@ -468,15 +501,22 @@ def prepare(
         basis = family.basis(buffers, pv, bases)
     if basis is not None and len(basis) == 1:
         basis = basis[0]
-    return Operands(pv, rank, shape[:3], kv_shape[1], buffers, lens, basis, qk)
+    k_center = buffers["k_mean"] if qk_smoothing else None
+    return Operands(pv, rank, shape[:3], kv_shape[1], buffers, lens, basis, qk, k_center)
 
 
 def attention(
-    operands: Operands, out: torch.Tensor, *, rescale_threshold: float | None = None
+    operands: Operands,
+    out: torch.Tensor,
+    *,
+    rescale_threshold: float | None = None,
+    lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the attention on operands of prepare: fill and return out, contiguous BF16 [B, SQ, H, 128] on their device at
     a 256-byte aligned address. rescale_threshold: T of the online softmax, one of rescale_thresholds(pv) (None: the
-    first): the anchor of a row moves, and its output is rescaled, when a key tile exceeds it by more than T binades."""
+    first): the anchor of a row moves, and its output is rescaled, when a key tile exceeds it by more than T binades.
+    lse: None, or contiguous FP32 [B, SQ, H] on that device disjoint from out, filled with the log2 LSE of every
+    query row (module docstring)."""
     if not isinstance(operands, Operands):
         raise ValueError("operands is not a result of prepare")
     offered = RESCALE_THRESHOLDS[operands.pv]
@@ -489,14 +529,25 @@ def attention(
         )
     device = next(iter(operands.buffers.values())).device
     _check((*operands.shape, HEAD_DIM), device, out=out)
+    if lse is not None and (
+        not torch.is_tensor(lse)
+        or lse.dtype != torch.float32
+        or tuple(lse.shape) != operands.shape
+        or not lse.is_contiguous()
+        or lse.device != device
+    ):
+        raise ValueError(
+            f"lse must be a contiguous FP32 tensor of shape {list(operands.shape)} on {device}"
+        )
     target.family().attention(
         operands.buffers,
         out,
         operands.seq_len_kv,
         operands.pv,
         operands.rank,
-        operands.valid_seq_lens,
+        operands.lens,
         float(rescale_threshold),
         operands.qk,
+        lse,
     )
     return out

@@ -22,7 +22,7 @@ import pytest
 from tensorrt_llm.executor.utils import is_context_length_exceeded_message
 from tensorrt_llm.serve.encode_batcher import EncodeBatcher
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.cpu_only]
 
 
 async def test_single_submission_returns_its_result():

@@ -21,11 +21,17 @@ entries: the family's own (`models/deepseek_v41/ops/{attention,residual,moe,engr
 slots, compressor, RoPE and `csa2_q_norm`, `hc_post_mapping` / `hc_pre_mapping`, `dsv4_router_logits`,
 `engram_gate_fused`, `engram_lookback_hash`, `engram_ll_allgather` / `engram_ll_allgather_pair`), this target's (`ops/`:
 `mxfp8_linear`, `csa2_fa2_decode` / `csa2_fa2_context`, `csa2_indexer_sm120`, `dsv4_gate_route`,
-`cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128`) and the shared catalog's (`norm/flashinfer_rmsnorm`,
-`quantization/mxfp8_quantize`), with the engine's `CSA2CacheManager` as the allocator of the cache pools. This file owns
-the trunk: the HC loop, the engram branch (hash, table lookup), weight routing and the registration shell. Not an entry:
-the engram n-gram hash and table lookup, the token embedding, the engine's all-reduce and all-gather, and the inherited
-`DecoderModel` shells (lm_head, logits gather).
+`cutlass_w4a8_mxfp4_moe`, `shared_expert_fp8_1x128`, the MoE decode ops of `ops/moe` with their kernels in `kernels/moe`
+and `csrc/`) and the shared catalog's (`norm/flashinfer_rmsnorm`, `quantization/mxfp8_quantize`), with the engine's
+`CSA2CacheManager` as the allocator of the cache pools. This file owns the trunk: the HC loop, the engram branch (hash,
+table lookup), weight routing and the registration shell. Not an entry: the engram n-gram hash and table lookup, the
+token embedding, the engine's all-reduce and all-gather, and the inherited `DecoderModel` shells (lm_head, logits
+gather).
+
+The MoE sub-layer picks its op sequence by the rows it computes, against boundaries fixed in this file (`_Layer._ffn`):
+1..128 rows FlashInfer's SM12x decode chain behind the fused router, whose launch also routes, with the shared
+expert's piece beside it (its decode MLP); above, the CUTLASS W4A8 MoE and the SM120 FP8 block-scale shared expert.
+Every sequence leaves this rank's partial sum for the layer's all-reduce.
 
 Two execution paths, chosen per step by `ModelingV2Core._select_target`: `DecodeTarget` (generation-only steps of
 at most `_PAGED_MAX_ROWS` rows with equal request lengths: the indexer reads lengths on the device, so the step is
@@ -143,6 +149,8 @@ from .attention import StepCtx, _Attention
 from .ops.gemm.mxfp8_linear import mxfp8_linear, mxfp8_weight_scales
 from .ops.moe.cutlass_w4a8_mxfp4_moe import cutlass_w4a8_mxfp4_moe
 from .ops.moe.dsv4_gate_route import dsv4_gate_route
+from .ops.moe.moe_decode import MAX_ROWS as _MOE_DECODE_MAX
+from .ops.moe.moe_decode import dsv4_fused_router_sm12x_moe, shared_decode_fp8_1x128
 from .ops.moe.shared_expert_fp8_1x128 import K_BLOCK as _SHARED_K
 from .ops.moe.shared_expert_fp8_1x128 import packed_row_scales, shared_expert_fp8_1x128
 
@@ -347,6 +355,10 @@ class _SharedExpert(nn.Module):
     checkpoint's block-32 E4M3 is requantized at load to one power-of-two scale per row per 128 columns
     (`moe_weights.load_shared_expert`), the granularity of the SM120 FP8 block-scale GEMM (`shared_expert_fp8_1x128`).
     Its output is this rank's share of the layer all-reduce's sum (no replicas, no output scale).
+
+    One set of weights for every token count, two op sequences (`_Layer._ffn` picks one by the rows), each a bf16
+    partial: `forward_decode` (1..128 rows: `shared_decode_fp8_1x128`) and `forward` (prefill:
+    `shared_expert_fp8_1x128`).
     """
 
     def __init__(self, dim: int, inter: int, limit: float, tp: int = 1):
@@ -369,6 +381,9 @@ class _SharedExpert(nn.Module):
         self.sf13 = packed_row_scales(self.w13_s)
         self.sf2 = packed_row_scales(self.w2_s)
 
+    def forward_decode(self, x: torch.Tensor) -> torch.Tensor:
+        return shared_decode_fp8_1x128(x, self.w13, self.w13_s, self.w2, self.w2_s, self.limit)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return shared_expert_fp8_1x128(
             x.contiguous(), self.w13, self.sf13, self.w2, self.sf2, self.limit
@@ -387,9 +402,16 @@ def _moe_chunk_sizes(total: int) -> list:
 
 
 class _Moe(nn.Module):
-    """Routed experts: the bf16 router GEMM (`dsv4_router_logits`), sqrtsoftplus routing (bias picks, raw scores weigh,
-    top-6 of 384, renormalized, times 1.5: `dsv4_gate_route`), the rows' MXFP8 quantization (`mxfp8_quantize`) and the
-    CUTLASS W4A8 MXFP4 x MXFP8 fused MoE (`cutlass_w4a8_mxfp4_moe`) on the checkpoint's MXFP4 experts.
+    """Routed experts: the router (bias picks, raw scores weigh, top-6 of 384, renormalized, times 1.5) and this rank's
+    MXFP4 experts, one op sequence per token count (rows), all on the same stored experts (`load_routed_experts`'s
+    CUTLASS layout, read in place):
+
+    * `forward_decode`, 1..128 rows: the fused router, whose launch also writes the route and q0 of FlashInfer's SM12x
+      MXFP8 x MXFP4 decode chain, then the chain's persistent fc1 + fc2 launch (`dsv4_fused_router_sm12x_moe`). A bf16
+      partial.
+    * `forward`, above 128 rows (prefill): the bf16 router GEMM (`dsv4_router_logits`), sqrtsoftplus routing
+      (`dsv4_gate_route`), the rows' MXFP8 quantization (`mxfp8_quantize`) and the CUTLASS W4A8 MXFP4 x MXFP8 fused MoE
+      (`cutlass_w4a8_mxfp4_moe`), in chunks of at most `_MOE_MAX_T` rows.
 
     Experts are split `moe_ep_size` ways (a contiguous window of `local` experts each, from `offset`) and each expert's
     intermediate width `moe_tp_size` ways (`inter` rows per rank), so every rank holds a partial sum. Every rank holds
@@ -427,6 +449,15 @@ class _Moe(nn.Module):
         self.unit = buf(e, dtype=f32)  # ones: the format's per-expert FC1 / FC2 dequant scales
         self.limit = buf(e, dtype=f32)  # the SwiGLU limit, per expert as the kernel reads it
 
+    def forward_decode(self, x: torch.Tensor) -> torch.Tensor:
+        """1..128 rows -> this rank's bf16 partial `[n, H]`."""
+        limit, scale = float(self.cfg.swiglu_limit), float(self.cfg.routed_scaling_factor)
+        _, _, routed = dsv4_fused_router_sm12x_moe(
+            x, self.gate_weight, self.gate_bias, scale, self.w31, self.w31_sf, self.w2, self.w2_sf, limit,
+            self.offset,
+        )  # fmt: skip
+        return routed
+
     def _run(self, chunk: torch.Tensor) -> torch.Tensor:
         logits = dsv4_router_logits(chunk, self.gate_weight)
         topk_ids, topk_w = dsv4_gate_route(
@@ -439,8 +470,7 @@ class _Moe(nn.Module):
         )  # fmt: skip
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """This rank's partial sum `[n, H]` bf16: the layer's all-reduce completes it."""
-        x = x.contiguous()
+        """Above 128 rows: this rank's partial sum `[n, H]` bf16: the layer's all-reduce completes it."""
         parts = [self._run(chunk) for chunk in torch.split(x, _moe_chunk_sizes(x.shape[0]), dim=0)]
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
@@ -523,29 +553,41 @@ class _Layer(nn.Module):
     def _reduce(self, x: torch.Tensor):
         return engine_allreduce(self.allreduce, x)
 
-    def _shared_overlapped(self, x: torch.Tensor):
-        """-> (the shared expert's output, event to wait on before reading it). Under a multi-stream (CUDA-graph)
-        forward it runs on the side stream, overlapping the routed experts; else inline (event None)."""
+    def _shared_overlapped(self, shared, x: torch.Tensor):
+        """-> (`shared(x)`, the shared expert's op sequence, and the event to wait on before reading it). Under a
+        multi-stream (CUDA-graph) forward it runs on the side stream, overlapping the routed experts; else inline (event
+        None)."""
         # MV2-EXCEPTION(target): graph-captured vs eager is this step's input: the side stream runs only under a
         # multi-stream (CUDA-graph) forward (`do_multi_stream`): the engine's graph steps overlap the shared expert,
         # its eager steps do not.
         if self._shared_stream is None or not do_multi_stream():
-            return self.shared(x), None
+            return shared(x), None
         fork, done = self._events["shared"]
         fork.record()
         with torch.cuda.stream(self._shared_stream):
             fork.wait()
-            out = self.shared(x)
+            out = shared(x)
             done.record()
         return out, done
 
-    def _ffn(self, x: torch.Tensor, all_rank_num_tokens) -> torch.Tensor:
-        """This rank's partial sum of the routed and shared experts (both are split over the tensor-parallel group),
-        reduced by the next boundary."""
-        shared, done = self._shared_overlapped(x)
-        routed = self.moe(x)
+    @staticmethod
+    def _join(done) -> None:
         if done is not None:
             torch.cuda.current_stream().wait_event(done)
+
+    def _ffn(self, x: torch.Tensor, all_rank_num_tokens) -> torch.Tensor:
+        """This rank's partial sum of the routed and shared experts (both are split over the tensor-parallel group),
+        reduced by the next boundary. The op sequence follows the rows against the load-time boundary 128."""
+        x = x.contiguous()
+        n = x.shape[0]
+        if n <= _MOE_DECODE_MAX:
+            shared, done = self._shared_overlapped(self.shared.forward_decode, x)
+            routed = self.moe.forward_decode(x)
+            self._join(done)
+            return torch.add(routed, shared)
+        shared, done = self._shared_overlapped(self.shared, x)
+        routed = self.moe(x)
+        self._join(done)
         return torch.add(routed, shared)
 
     def _boundary(self, which, x_prev, residual, post_prev, comb_prev, pre_mix):
@@ -1349,9 +1391,9 @@ class ModelingV2DeepseekV41FlashMxfp4Sm120Tp4MoeTp2Ep2(
     DecoderModelForCausalLM[ModelingV2Core, PretrainedConfig]
 ):
     step_targets = (PrefillTarget, DecodeTarget)
-    # The routed experts run the CUTLASS W4A8 MXFP4 x MXFP8 grouped GEMM (`ops/moe/cutlass_w4a8_mxfp4_moe`), the
-    # implementation `moe_config.tactic` names with this id.
-    moe_impls_honored = frozenset({"trtllm.cutlass.grouped_gemm.w4a8_mxfp4_mxfp8"})
+    # No `moe_impls_honored`: the routed experts run two kernels by row count (the SM12x chain at 1..128 rows, the
+    # CUTLASS W4A8 grouped GEMM above), so no one MoE tactic names what runs and a pinned `moe_config.tactic` is
+    # declined.
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:

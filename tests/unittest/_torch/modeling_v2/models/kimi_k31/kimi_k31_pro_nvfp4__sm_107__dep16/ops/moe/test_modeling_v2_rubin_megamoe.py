@@ -74,6 +74,7 @@ class _Engine:
             supports_direct_inputs=capacity in self.direct,
             masks_invalid_routes=False,
             routes_adaptive=False,
+            resolved_tactic=(capacity,),
         )
 
     def provider(self, **kw):
@@ -205,6 +206,7 @@ def test_large_tactic_matches_workspace_query_and_launch(
     monkeypatch.setenv(env, "stages2" if choice is None else "")
     experts = _experts()
     for bucket in ws.buckets:
+        assert bucket.resolved_tactic == (bucket.max_tokens,)
         K.run_in_bucket(ws, bucket, experts, 0)
     assert [cap for cap, _ in engine.queries] == [32, 4096, 8192]
     assert {cap for cap, tactic in engine.queries if tactic is not None} == expected

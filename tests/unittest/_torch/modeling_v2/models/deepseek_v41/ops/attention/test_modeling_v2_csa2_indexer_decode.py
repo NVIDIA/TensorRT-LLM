@@ -161,6 +161,29 @@ def test_prefill_certified_cells(cell, certifying):  # noqa: F811
         check_consumer_picks(picks, q2, w, rid, pool, table, ratio, TOPK, cand[0], c_len, mp)
 
 
+def test_paged_prefill_respects_logits_budget(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention import (
+        csa2_indexer_decode,
+    )
+
+    pool, table, pos, rid, q, w = _inputs(1, [range(256, 289)], [289])
+    args = (q, w, pos, rid, pool, table, 1, TOPK, 296)
+    reference, candidates = csa2_indexer_topk_prefill(*args, want_cand=(8, 16))
+    tile_rows = []
+
+    def track_tile(q, w, *args, **kwargs):
+        tile_rows.append(w.shape[0])
+        return csa2_indexer_topk_decode(q, w, *args, **kwargs)
+
+    monkeypatch.setattr(csa2_indexer_decode, "csa2_indexer_topk_decode", track_tile)
+    tiled, _ = csa2_indexer_topk_prefill(*args, logits_budget=32 * 296)
+    assert sum(tile_rows) == len(pos) and max(tile_rows) <= 16
+    assert torch.equal(tiled, reference)
+    tile_rows.clear()
+    csa2_indexer_topk_prefill(*args, cand_in=candidates, logits_budget=32 * 296)
+    assert tile_rows == [len(pos)]
+
+
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("gvr", [False, True])
 def test_deepgemm_masked_table_replaces_the_mask_launch(ratio, gvr):

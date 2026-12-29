@@ -24,9 +24,11 @@ The engine is stubbed, so what these tests read is the prompt dict as it leaves
 """
 
 import base64
+import inspect
 import io
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
@@ -35,6 +37,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+from tensorrt_llm.serve.exception_handling.register import (
+    OPENAI,
+    default_error_renderers,
+    install_exception_handlers,
+)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponse,
     ChatCompletionResponseChoice,
@@ -170,6 +177,7 @@ def route_client(tmp_path):
         return SimpleNamespace(request_id=1, prompt_token_ids=RELAYED_TOKEN_IDS, finished=True)
 
     server = make_stub_openai_server(tmp_path, MODEL, _StubModelConfig(), generate_async)
+    assert isinstance(server.generator, SimpleNamespace)
     server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
     server.await_disconnected = AsyncMock()
     server._create_chat_response = AsyncMock(return_value=_stub_response())
@@ -241,3 +249,88 @@ def test_aggregated_request_keeps_media(route_client, media_kind):
     prompt = _post(route_client, media_kind, None)
 
     assert prompt[prompt_key]
+
+
+class _MistralNativeModelConfig(_StubModelConfig):
+    """A model whose chat renderer needs the loaded media."""
+
+    model_type = "mistral_common"
+
+
+@pytest.mark.parametrize(
+    "route, model_config, make_parts, prompt_token_ids, error",
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            _StubModelConfig,
+            [_image_url_part, _image_embeds_part],
+            RELAYED_TOKEN_IDS,
+            "at the same time is not supported",
+            id="mixed",
+        ),
+        pytest.param(
+            "/v1/responses",
+            _StubModelConfig,
+            [_image_url_part, _image_embeds_part],
+            None,
+            "at the same time is not supported",
+            id="responses-mixed",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            _MistralNativeModelConfig,
+            [_image_embeds_part],
+            None,
+            "renders its prompt from the loaded media",
+            id="rendered-from-media",
+        ),
+    ],
+)
+def test_refused_media_is_rejected_before_any_is_loaded(
+    tmp_path: Path,
+    route: str,
+    model_config: type,
+    make_parts: list,
+    prompt_token_ids: list[int] | None,
+    error: str,
+) -> None:
+    """A request a route refuses for its media loads and decodes none of it."""
+    generate_async = Mock()
+    server = make_stub_openai_server(tmp_path, MODEL, model_config(), generate_async)
+    app = FastAPI()
+    install_exception_handlers(app, renderers=default_error_renderers(), default_dialect=OPENAI)
+    app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
+    app.add_api_route("/v1/responses", server.openai_responses, methods=["POST"])
+    content = [{"type": "text", "text": "Describe the image."}]
+    message = {"role": "user", "content": content + [make() for make in make_parts]}
+    if route == "/v1/responses":
+        # This route looks up the chat template before it renders and loads the media.
+        server.chat_template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+        body = {"model": MODEL, "input": [message]}
+    else:
+        body = {"model": MODEL, "messages": [message], "max_tokens": 4}
+    if prompt_token_ids is not None:
+        body["prompt_token_ids"] = prompt_token_ids
+
+    loads, started = [], []
+
+    def park_load(media_io: object, url: str) -> object:
+        async def load() -> None:
+            started.append(url)
+
+        loads.append(load())
+        return loads[-1]
+
+    with (
+        patch("tensorrt_llm.serve.chat_utils._load_request_media", park_load),
+        patch("tensorrt_llm.serve.chat_utils.async_load_base64_tensor_sized") as decode,
+    ):
+        response = TestClient(app).post(route, json=body)
+
+    assert response.status_code == 400, response.text
+    assert error in response.text
+    # Each parked load was closed before it started.
+    assert not started
+    assert all(inspect.getcoroutinestate(load) == inspect.CORO_CLOSED for load in loads)
+    decode.assert_not_awaited()
+    generate_async.assert_not_called()

@@ -65,6 +65,8 @@ class MoEEnvFlag(str, Enum):
     #: (``TrtllmTritonFp8ActGroupedGemmFp8BlockScalesImpl``). Collected for the
     #: same reason: it decides which leaf every rank builds.
     SM90_TRITON_FP8_DECODE = "TLLM_MOE_ENABLE_SM90_TRITON_FP8_DECODE"
+    #: DenseGEMM uses a scalar FC2 scale instead of splitting K at expert boundaries.
+    FUSED_FC2_ALPHA = "TRTLLM_MOE_FUSED_FC2_ALPHA"
 
 
 # Probe details are logged but excluded from the stable fingerprint.
@@ -166,6 +168,7 @@ _DEP_PROBES: Dict[MoEDep, DepProbe] = {
 _ENV_FLAG_DEFAULTS: Dict[MoEEnvFlag, str] = {
     MoEEnvFlag.SHARED_EXPERT_FUSION: "0",
     MoEEnvFlag.SM90_TRITON_FP8_DECODE: "0",
+    MoEEnvFlag.FUSED_FC2_ALPHA: "0",
 }
 
 #: Removed in 1.4 (TRTLLM-17328); kept only to warn deployments that still
