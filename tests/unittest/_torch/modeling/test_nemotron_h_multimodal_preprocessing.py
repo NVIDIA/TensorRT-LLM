@@ -3353,12 +3353,12 @@ class TestVisionFinalLayerNorm:
     def test_extract_feature_and_dynamic_apply_vision_final_layernorm(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        torch.manual_seed(0)
+        generator = torch.Generator().manual_seed(0)
         encoder = self._build_vision_encoder(monkeypatch=monkeypatch, layer_norm_eps=1e-6)
         ln_w = torch.linspace(0.9, 1.1, 8)
         ln_b = torch.linspace(-0.2, 0.2, 8)
 
-        raw_vit = torch.randn(2, 16, 8) * 45.0 + 3.0
+        raw_vit = torch.randn(2, 16, 8, generator=generator) * 45.0 + 3.0
         pixel_values = torch.zeros(2, 3, 64, 64)
         pixel_values_flat = torch.zeros(1, 32, 768)
         image_sizes = [(64, 64), (64, 64)]
