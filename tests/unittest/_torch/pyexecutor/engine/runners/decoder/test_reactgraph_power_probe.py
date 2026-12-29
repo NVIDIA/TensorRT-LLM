@@ -345,13 +345,13 @@ class TestReactGraphPowerProbe(unittest.TestCase):
             {"power_probe_window_seconds": float("nan")},
             {"expected_isl": 0},
             {"expected_osl": 0},
-            {"shared_prefix_tokens": -1},
+            {"expected_shared_prefix_tokens": -1},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValidationError):
                 DecodeCudaGraphConfig(**kwargs)
-        cfg = DecodeCudaGraphConfig(power_probe_cutoff=1.0, shared_prefix_tokens=0)
+        cfg = DecodeCudaGraphConfig(power_probe_cutoff=1.0, expected_shared_prefix_tokens=0)
         self.assertEqual(cfg.power_probe_cutoff, 1.0)
-        self.assertEqual(cfg.shared_prefix_tokens, 0)
+        self.assertEqual(cfg.expected_shared_prefix_tokens, 0)
         self.assertEqual(cfg.power_probe_window_seconds, 1.0)
         self.assertEqual(
             DecodeCudaGraphConfig(power_probe_window_seconds=60.0).power_probe_window_seconds,

@@ -108,7 +108,7 @@ def _make_config(
     *,
     expected_isl: int | None = 1024,
     expected_osl: int | None = 512,
-    shared_prefix_tokens: int = 0,
+    expected_shared_prefix_tokens: int = 0,
     batch_sizes: list[int] | None = None,
     sizes: list[int] | None = None,
     enable_padding: bool = True,
@@ -124,7 +124,7 @@ def _make_config(
         "enable_padding": enable_padding,
         "expected_isl": expected_isl,
         "expected_osl": expected_osl,
-        "shared_prefix_tokens": shared_prefix_tokens,
+        "expected_shared_prefix_tokens": expected_shared_prefix_tokens,
     }
     if batch_sizes is not None:
         cg_kwargs["batch_sizes"] = batch_sizes
@@ -169,7 +169,7 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         cfg = DecodeCudaGraphConfig()
         self.assertIsNone(cfg.expected_isl)
         self.assertIsNone(cfg.expected_osl)
-        self.assertEqual(cfg.shared_prefix_tokens, 0)
+        self.assertEqual(cfg.expected_shared_prefix_tokens, 0)
 
     def test_apply_admit_limit_disabled_by_default_is_noop(self) -> None:
         kv = _FakeKV(is_estimating=True)
@@ -318,7 +318,7 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                     NS(enable_block_reuse=False),
                     expected_isl=1024,
                     expected_osl=osl,
-                    shared_prefix_tokens=0,
+                    expected_shared_prefix_tokens=0,
                     counts_osl=True,
                 )
                 self.assertEqual(tokens, expected)
@@ -385,19 +385,19 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         cfg_no_prefix = _make_config(
             expected_isl=1024,
             expected_osl=1,
-            shared_prefix_tokens=0,
+            expected_shared_prefix_tokens=0,
             free_gpu_memory_fraction=1.0,
         )
         cfg_shared = _make_config(
             expected_isl=1024,
             expected_osl=1,
-            shared_prefix_tokens=512,
+            expected_shared_prefix_tokens=512,
             free_gpu_memory_fraction=1.0,
         )
         cfg_shared_no_reuse = _make_config(
             expected_isl=1024,
             expected_osl=1,
-            shared_prefix_tokens=512,
+            expected_shared_prefix_tokens=512,
             free_gpu_memory_fraction=1.0,
         )
         with (
@@ -485,12 +485,14 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
             DecodeCudaGraphConfig(expected_isl=1024)
         with self.assertRaisesRegex(ValidationError, "expected_isl and expected_osl"):
             DecodeCudaGraphConfig(expected_osl=512)
-        with self.assertRaisesRegex(ValidationError, "shared_prefix_tokens"):
-            DecodeCudaGraphConfig(shared_prefix_tokens=512)
-        cfg = DecodeCudaGraphConfig(expected_isl=1024, expected_osl=512, shared_prefix_tokens=512)
+        with self.assertRaisesRegex(ValidationError, "expected_shared_prefix_tokens"):
+            DecodeCudaGraphConfig(expected_shared_prefix_tokens=512)
+        cfg = DecodeCudaGraphConfig(
+            expected_isl=1024, expected_osl=512, expected_shared_prefix_tokens=512
+        )
         self.assertEqual(cfg.expected_isl, 1024)
         self.assertEqual(cfg.expected_osl, 512)
-        self.assertEqual(cfg.shared_prefix_tokens, 512)
+        self.assertEqual(cfg.expected_shared_prefix_tokens, 512)
 
     def test_ineligible_admit_limit_logs_skip_reason_on_rank_zero(self) -> None:
         class _PeerIneligibleDist:
@@ -724,7 +726,7 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 cfg = _make_config(
                     expected_isl=1024,
                     expected_osl=512,
-                    shared_prefix_tokens=512,
+                    expected_shared_prefix_tokens=512,
                     enable_padding=False,
                 )
                 runner = _make_runner(cfg.cuda_graph_batch_sizes)
@@ -752,7 +754,7 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                     kv,
                     expected_isl=isl,
                     expected_osl=1,
-                    shared_prefix_tokens=prefix,
+                    expected_shared_prefix_tokens=prefix,
                     counts_osl=True,
                 )
                 self.assertEqual(shared, expected)

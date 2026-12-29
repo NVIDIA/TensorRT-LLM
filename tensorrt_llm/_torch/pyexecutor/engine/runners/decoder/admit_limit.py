@@ -3,7 +3,7 @@
 
 """KV cache admit-limit pruning for decode CUDA graph capture.
 
-When any of ``expected_isl``, ``expected_osl``, or ``shared_prefix_tokens > 0``
+When any of ``expected_isl``, ``expected_osl``, or ``expected_shared_prefix_tokens > 0``
 is set on ``DecodeCudaGraphConfig`` (without an explicit ``batch_sizes`` list),
 this module bounds the captured decode CUDA graph batch sizes to the largest
 batch size the KV cache can admit at the declared lengths:
@@ -126,7 +126,7 @@ def _request_shape(
     *,
     expected_isl: int,
     expected_osl: int,
-    shared_prefix_tokens: int,
+    expected_shared_prefix_tokens: int,
     counts_osl: bool,
 ) -> tuple[int, int]:
     """Return (KV tokens per request, shared prefix tokens stored once under block reuse)."""
@@ -136,7 +136,7 @@ def _request_shape(
     shared = 0
     tokens_per_block = int(getattr(kv_cache_manager, "tokens_per_block", 0) or 0)
     if getattr(kv_cache_manager, "enable_block_reuse", False) and tokens_per_block > 0:
-        reusable = max(0, min(int(shared_prefix_tokens), isl - 1))
+        reusable = max(0, min(int(expected_shared_prefix_tokens), isl - 1))
         shared = reusable // tokens_per_block * tokens_per_block
     return tokens, shared
 
@@ -173,7 +173,7 @@ def _cut_estimation_admit_bound(
     *,
     expected_isl: int,
     expected_osl: int,
-    shared_prefix_tokens: int,
+    expected_shared_prefix_tokens: int,
     counts_osl: bool,
 ) -> list[int] | None:
     """Trim estimation capture to the projected upper bound on final KV capacity."""
@@ -189,7 +189,7 @@ def _cut_estimation_admit_bound(
         kv_cache_manager,
         expected_isl=expected_isl,
         expected_osl=expected_osl,
-        shared_prefix_tokens=shared_prefix_tokens,
+        expected_shared_prefix_tokens=expected_shared_prefix_tokens,
         counts_osl=counts_osl,
     )
     can_project = (
@@ -265,7 +265,7 @@ def _measure_final_admit_limit(
     *,
     expected_isl: int,
     expected_osl: int,
-    shared_prefix_tokens: int,
+    expected_shared_prefix_tokens: int,
     counts_osl: bool,
     max_size: int,
 ) -> int:
@@ -279,7 +279,7 @@ def _measure_final_admit_limit(
         kv_cache_manager,
         expected_isl=expected_isl,
         expected_osl=expected_osl,
-        shared_prefix_tokens=shared_prefix_tokens,
+        expected_shared_prefix_tokens=expected_shared_prefix_tokens,
         counts_osl=counts_osl,
     )
     num_locality_domains = int(getattr(kv_cache_manager, "num_locality_domains", 1) or 1)
@@ -349,8 +349,8 @@ def apply_admit_limit(
         return None
     expected_isl = getattr(cuda_graph_config, "expected_isl", None)
     expected_osl = getattr(cuda_graph_config, "expected_osl", None)
-    shared_prefix_tokens = getattr(cuda_graph_config, "shared_prefix_tokens", 0)
-    if expected_isl is None and expected_osl is None and not shared_prefix_tokens:
+    expected_shared_prefix_tokens = getattr(cuda_graph_config, "expected_shared_prefix_tokens", 0)
+    if expected_isl is None and expected_osl is None and not expected_shared_prefix_tokens:
         return None
     if _batch_sizes_set_by_user(cuda_graph_config):
         if mapping.rank == 0:
@@ -428,7 +428,7 @@ def apply_admit_limit(
             mapping,
             expected_isl=expected_isl,
             expected_osl=expected_osl,
-            shared_prefix_tokens=shared_prefix_tokens,
+            expected_shared_prefix_tokens=expected_shared_prefix_tokens,
             counts_osl=counts_osl,
         )
 
@@ -448,7 +448,7 @@ def apply_admit_limit(
             draft,
             expected_isl=expected_isl,
             expected_osl=expected_osl,
-            shared_prefix_tokens=shared_prefix_tokens,
+            expected_shared_prefix_tokens=expected_shared_prefix_tokens,
             counts_osl=counts_osl,
             max_size=sizes[-1],
         )
@@ -466,7 +466,7 @@ def apply_admit_limit(
         kv_cache_manager,
         expected_isl=expected_isl,
         expected_osl=expected_osl,
-        shared_prefix_tokens=shared_prefix_tokens,
+        expected_shared_prefix_tokens=expected_shared_prefix_tokens,
         counts_osl=counts_osl,
     )
     if admissible <= 0:
@@ -488,7 +488,7 @@ def apply_admit_limit(
         logger.info(
             f"ReactGraph admit limit: KV cache holds "
             f"{'at least ' if admissible >= sizes[-1] else ''}{admissible} requests at {lengths} "
-            f"({request_tokens} tokens, shared_prefix_tokens={shared_prefix_tokens}); "
+            f"({request_tokens} tokens, expected_shared_prefix_tokens={expected_shared_prefix_tokens}); "
             f"keeping {len(kept)} of {len(sizes)} decode CUDA graphs (up to batch {kept[-1]})"
         )
     return kept
