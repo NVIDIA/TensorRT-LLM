@@ -1564,13 +1564,15 @@ def test_gb300_mainstream_perf_tables_fixture() -> None:
     p_small = store.predict_candidates(ds_fp8_q1, 1, 1024, mla_all)
     assert min(p_small, key=lambda k: p_small[k].latency_us) == "fallback"
     p_p2 = store.predict_candidates(ds_fp8_q1, 32, 16384, mla_all)
-    assert min(p_p2, key=lambda k: p_p2[k].latency_us) == "cute_dsl_mla"
+    assert min(p_p2, key=lambda k: p_p2[k].latency_us) == "prims_ts"
+    p_p2_fast = store.predict_candidates(ds_fp8_q1, 32, 16384, mla_fast)
+    assert min(p_p2_fast, key=lambda k: p_p2_fast[k].latency_us) == "cute_dsl_mla"
     p_np2_fast = store.predict_candidates(ds_fp8_q1, 10, 6144, mla_fast)
     assert min(p_np2_fast, key=lambda k: p_np2_fast[k].latency_us) == "cute_dsl_mla"
     assert p_np2_fast["cute_dsl_mla"].mode == "interpolated"
     p_np2_all = store.predict_candidates(ds_fp8_q1, 10, 6144, mla_all)
     assert min(p_np2_all, key=lambda k: p_np2_all[k].latency_us) == "prims_ts"
-    p_w2 = store.predict_candidates(ds_fp8_q1, 80, 8192, mla_all)
+    p_w2 = store.predict_candidates(ds_fp8_q1, 80, 16384, mla_all)
     assert min(p_w2, key=lambda k: p_w2[k].latency_us) == "cute_dsl_mla"
     p_64k1 = store.predict_candidates(ds_fp8_q1, 16, 65537, mla_all)
     assert min(p_64k1, key=lambda k: p_64k1[k].latency_us) == "cute_dsl_mla"
@@ -1765,7 +1767,7 @@ def test_gb300_mainstream_perf_tables_fixture() -> None:
 
 @pytest.mark.cpu_only
 def test_b100_mainstream_perf_tables_fixture() -> None:
-    """Validate packaged SM100 perf tables across all 11 backends and 23-sig parity with SM103."""
+    """Validate packaged SM100 (GB200) perf tables across all 10 backends and 23-sig parity with SM103."""
     b100_dir = BUILTIN_FMHA_PERF_TABLES_DIR / "sm100"
     gb300_dir = BUILTIN_FMHA_PERF_TABLES_DIR / "sm103"
     store = FmhaPerfTableStore.load_dir(b100_dir)
@@ -1774,7 +1776,6 @@ def test_b100_mainstream_perf_tables_fixture() -> None:
     assert set(store.backend_names) == {
         "cute_dsl_mla",
         "fallback",
-        "flash_attn4_generation",
         "gqa_decode",
         "gqa_kv_replica",
         "gqa_kv_replica_fused",
@@ -1784,7 +1785,7 @@ def test_b100_mainstream_perf_tables_fixture() -> None:
         "prims_ts_dsa_sparse_mla",
         "prims_ts_sparse_mla",
     }
-    assert len(store) >= 1200
+    assert len(store) >= 1700
 
     def _sig_no_sm(sig: FmhaStaticSignature) -> tuple[tuple[str, object], ...]:
         d = sig.to_dict()
@@ -1848,8 +1849,8 @@ def test_b100_mainstream_perf_tables_fixture() -> None:
             kv_replicas=kv_replicas,
         )
 
-    # Dense GQA + opt-in FlashAttention-4 (FA4) win on SM100 spec-decode q=4 B=32 KV=1024.
-    p_fa4_spec = store.predict_candidates(
+    # Dense GQA Decode competition on SM100 (GB200, 152 SMs) across wave-refined grid.
+    p_gqa_gen = store.predict_candidates(
         _sig(
             is_mla=False,
             num_heads=64,
@@ -1857,13 +1858,14 @@ def test_b100_mainstream_perf_tables_fixture() -> None:
             head_dim=128,
             v_head_dim=128,
             fp8=False,
-            seq_len_q=4,
+            seq_len_q=1,
         ),
-        32,
-        1024,
-        ("flash_attn4_generation", "fallback"),
+        38,
+        4096,
+        ("prims_ts", "fallback", "gqa_decode"),
     )
-    assert min(p_fa4_spec, key=lambda k: p_fa4_spec[k].latency_us) == "flash_attn4_generation"
+    assert set(p_gqa_gen.keys()) == {"prims_ts", "fallback", "gqa_decode"}
+    assert p_gqa_gen["fallback"].mode == "exact"
 
     # Dense MLA Decode & Context competition.
     p_mla = store.predict_candidates(
@@ -2364,6 +2366,38 @@ def test_backend_perf_table_suppresses_interior_kv_spike() -> None:
     assert gqa_pred.mode == "interpolated"
     # Without secant spike suppression, this jumps to ~393 us (>25% error); dampened is ~315 us.
     assert 305.0 <= gqa_pred.latency_us <= 325.0
+
+
+@pytest.mark.cpu_only
+def test_backend_perf_table_extrapolation_skips_wave_step_cliff() -> None:
+    """Right-tail extrapolation must not use a tight (left, left+1) SM-wave step jump as slope."""
+    sig = FmhaStaticSignature(
+        sm_version=107,
+        is_mla=False,
+        num_heads=64,
+        num_kv_heads=8,
+        head_dim=128,
+        v_head_dim=128,
+        has_fp8_kv_cache=False,
+        has_fp4_kv_cache=False,
+        q_dtype="bfloat16",
+        output_dtype="bfloat16",
+        tokens_per_block=64,
+        sparse_algorithm="",
+        phase="generation",
+        seq_len_q=4,
+    )
+    table = BackendPerfTable(backend="fallback")
+    # Plateau at ~100 us up to wave boundary B=53, then a vertical +40 us wave jump at B=54.
+    for b, us in ((16, 60.0), (32, 95.0), (53, 100.0), (54, 140.0)):
+        table.record(sig, b, 4096, us)
+
+    # Naive slope from (53, 54) would extrapolate B=58 to 140 + 4 * 40 = 300 us.
+    # Skipping the 1-unit wave step uses secant (32 -> 54) -> ~148 us.
+    pred = table.predict(sig, 58, 4096)
+    assert pred is not None
+    assert pred.mode == "extrapolated"
+    assert 140.0 <= pred.latency_us <= 160.0
 
 
 @pytest.mark.cpu_only

@@ -386,7 +386,12 @@ def _predict_1d(
         if x0 / float(target_x) > max_ratio:
             return None
         if len(sorted_pts) >= 2:
+            min_span = max(2, x0 // 8)
             x1, y1 = sorted_pts[1]
+            for cand_x, cand_y in sorted_pts[1:]:
+                if cand_x - x0 >= min_span:
+                    x1, y1 = cand_x, cand_y
+                    break
             slope = max(0.0, (y1 - y0) / float(x1 - x0))
             pred = max(y0 * 0.5, y0 + slope * float(target_x - x0))
             return float(pred), "extrapolated", (x0, x1)
@@ -396,7 +401,12 @@ def _predict_1d(
     if target_x / float(x_last) > max_ratio:
         return None
     if len(sorted_pts) >= 2:
+        min_span = max(2, x_last // 8)
         x_prev, y_prev = sorted_pts[-2]
+        for cand_x, cand_y in reversed(sorted_pts[:-1]):
+            if x_last - cand_x >= min_span:
+                x_prev, y_prev = cand_x, cand_y
+                break
         slope = max(0.0, (y_last - y_prev) / float(x_last - x_prev))
         pred = y_last + slope * float(target_x - x_last)
         return float(pred), "extrapolated", (x_prev, x_last)
