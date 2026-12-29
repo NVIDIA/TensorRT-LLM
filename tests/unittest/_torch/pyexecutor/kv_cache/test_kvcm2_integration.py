@@ -9398,9 +9398,17 @@ def test_try_commit_generation_blocks_publishes_received_prompt_only_if_verified
 
     if verified:
         assert list(kv_cache.committed_tokens) == list(range(14))
+        assert not kv_cache.stopped_committing
     else:
         assert kv_cache.committed_tokens is None
         assert kv_cache.num_committed_tokens == 0
+        # Stopping frees the out-of-window pages that sliding-window layers hold for a commit.
+        assert kv_cache.stopped_committing
+        # The last step takes the same branch, so no commit follows the stop.
+        request.state = LlmRequestState.GENERATION_COMPLETE
+        manager.try_commit_generation_blocks(request)
+        assert kv_cache.committed_tokens is None
+        assert not kv_cache.commit_is_end
 
 
 def test_try_commit_generation_blocks_finalizes_without_new_tokens() -> None:

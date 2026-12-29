@@ -13380,6 +13380,9 @@ class KVCacheManagerV2(BaseResourceManager):
             else:
                 # A generation-only request may still have an uncommitted prompt suffix.
                 if self._received_prompt_unverified(request):
+                    # Stop now, so sliding-window layers free the out-of-window pages
+                    # held for a commit. Later steps return here and never commit.
+                    kv_cache.stop_committing()
                     return
                 tokens = self._augment_tokens_for_block_reuse(
                     tokens, request, start=start, end=stable_token_count
