@@ -1255,7 +1255,13 @@ def assign_checkpoint_io_experiment(
 
 
 def checkpoint_io_fallback_category(reason: str) -> str:
-    """Map free-form fallback text to a bounded queryable category."""
+    """Map free-form fallback text to a bounded queryable category.
+
+    The first marker of the list that the text contains sets the category.
+    So storage (``on nfs``) outranks host memory, and host memory outranks
+    the communicator. Each role reports the sorted set of the categories of
+    its statuses, or ``unknown`` when no status gives one.
+    """
     normalized = reason.lower()
     if not normalized or normalized == "none":
         return "none"
