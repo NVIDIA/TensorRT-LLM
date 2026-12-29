@@ -21,7 +21,7 @@ import sys
 import types
 from contextlib import ExitStack
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 from test_common.interface_checks import mock_target
@@ -517,8 +517,16 @@ def test_init_wires_explicit_numa_binding_for_sparse_offload(
     native_config: KVCacheManagerConfig = create_impl.call_args.args[0]
     assert native_config.host_mem_backing.numa_node == 2
     assert native_config.host_mem_backing.allow_remote_numa_fallback is False
-    sync_init.assert_called_once_with(_KVCacheManagerInitStatus.OK, mapping)
-    assert any(expected_log in str(call.args[0]) for call in info_log.call_args_list)
+    # Sync calls: (1) offload config check, (2) offload sizing, (3) final sync_init_status.
+    assert sync_init.call_args_list == [
+        call(_KVCacheManagerInitStatus.OK, mapping),
+        call(_KVCacheManagerInitStatus.OK, mapping),
+        call(_KVCacheManagerInitStatus.OK, mapping),
+    ]
+    assert any(
+        log_call.args and expected_log in str(log_call.args[0])
+        for log_call in info_log.call_args_list
+    )
 
 
 def test_sparse_only_init_failure_aborts_all_ranks_and_shuts_down_peer() -> None:
