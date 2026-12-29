@@ -32,6 +32,10 @@ Layout of the work:
   are packed as CSA2's cache write packs index queries (E2M1 values, a UE8M0 scale per group).
 * With ``out_swiglu_limit`` B is a gated MLP's gate | up weight: a CTA's 8 columns are 4 gate
   columns and their up partners ``N/2`` further on, and ``C[M, N/2]`` is their clamped SwiGLU.
+* With ``packed_n16_k64`` (two tiles) B's bytes are stored ``[N/16, K/64, 16, 64]``, so the vectors a warp loads
+  for one chunk are adjacent; scale addresses and MMA fragments keep the logical rows.
+* ``prefix_chunks`` > 0 (``early_qkv``): the weights of the warp's first chunks convert to BF16 before the
+  dependency wait, the same conversions the main loop would make.
 """
 
 from __future__ import annotations
@@ -314,6 +318,8 @@ class LowMFp8MmaGemmKernel:
         release_after_wait: bool = False,
         a_rope_smem: bool = False,
         release_at_exit: bool = False,
+        packed_n16_k64: bool = False,
+        early_qkv: bool = False,
     ) -> None:
         """``scale_block128``: S is FP32 ``[N/128, K/128]`` power-of-two multipliers instead of
         UE8M0 ``[N, K/32]``. ``group_n``: B stacks groups of ``group_n`` rows, and group ``g``
@@ -342,7 +348,10 @@ class LowMFp8MmaGemmKernel:
         ``a_rope_smem`` (with ``a_rope_head_dim``): the
         CTA stages the cos/sin table rows of its rows' positions in shared memory once, after the
         dependency wait (coalesced, in flight while the K loop runs), and every warp's inverse RoPE
-        reads them there; the same FP32 values and the same arithmetic, so the same bits."""
+        reads them there; the same FP32 values and the same arithmetic, so the same bits.
+        ``packed_n16_k64`` (two tiles of FP8 weights): B's bytes in ``[N/16, K/64, 16, 64]`` order.
+        ``early_qkv`` (the six-row packed q_a | kv launch, with PDL): the weights of the first six K chunks convert to
+        BF16 before the dependency wait."""
         if k_extent % (CHUNK * k_warps):
             raise ValueError(f"K={k_extent} must be a multiple of {CHUNK * k_warps}")
         if not 1 <= num_rows <= 64:
@@ -423,6 +432,22 @@ class LowMFp8MmaGemmKernel:
         if release_at_exit and release_after_wait:
             raise ValueError("release_at_exit and release_after_wait are exclusive")
         self.release_at_exit = bool(release_at_exit)
+        if packed_n16_k64 and (n_tiles != 2 or bf16_weights or self.out_swiglu):
+            raise ValueError("the N16 K64 layout needs two tiles of FP8 weights")
+        self.packed_n16_k64 = packed_n16_k64
+        if early_qkv and not (
+            use_pdl
+            and packed_n16_k64
+            and (num_rows, k_extent, split_n, k_warps, n_tiles) == (6, 5120, 1280, 8, 2)
+            and self.swap_ab
+            and self.bf16_dequant
+            and not (scale_block128 or scale_swizzled or group_n or a_rms_norm)
+            and not (a_rope_head_dim or rope_head_dim or release_after_wait or release_at_exit)
+        ):
+            raise ValueError("the early weight conversion needs the six-row packed q_a | kv launch")
+        self.early_qkv = early_qkv
+        # K chunks whose weights convert before the dependency wait
+        self.prefix_chunks = 6 if early_qkv else 0
 
     @cute.jit
     def __call__(
@@ -455,7 +480,8 @@ class LowMFp8MmaGemmKernel:
             block=[32 * self.k_warps, 1, 1],
             smem=self.k_warps * self.row_tiles * 16 * (N_TILE * self.n_tiles + 1) * 4
             + 16
-            + (self.row_tiles * 16 * ROPE_DIM * 4 + 16 if self.a_rope_smem else 0),
+            + (self.row_tiles * 16 * ROPE_DIM * 4 + 16 if self.a_rope_smem else 0)
+            + (32 * self.k_warps * 4 if self.early_qkv else 0),
             stream=stream,
             use_pdl=self.use_pdl,
             min_blocks_per_mp=1,
@@ -521,6 +547,10 @@ class LowMFp8MmaGemmKernel:
         s_bits = cute.make_rmem_tensor(cute.make_layout((n_tiles * chunks,)), Int32)
         s_regs = cute.recast_tensor(s_bits, Float32)
         b_vecs = cute.logical_divide(b_regs, (None, 16))
+        if const_expr(self.packed_n16_k64):
+            packed_b = cute.make_tensor(
+                gB.iterator, cute.make_layout((cute.size(gB) // 16, 16), stride=(16, 1))
+            )
         for nt in cutlass.range_constexpr(n_tiles):
             b_row = n0 + N_TILE * nt + r
             if const_expr(self.out_swiglu):
@@ -531,7 +561,11 @@ class LowMFp8MmaGemmKernel:
             for c in cutlass.range_constexpr(chunks):
                 slot = nt * chunks + c
                 k0 = k_warp0 + c * CHUNK + 16 * q
-                if const_expr(self.bf16_weights):
+                if const_expr(self.packed_n16_k64):
+                    # The warp's 32 vectors of one tile and chunk are one contiguous 8 x 64 block.
+                    group = ((bidx * k_warps + warp) * chunks + c) * n_tiles + nt
+                    cute.copy(copy_b, packed_b[group * 32 + lane, None], b_regs[slot, None])
+                elif const_expr(self.bf16_weights):
                     for v in cutlass.range_constexpr(vectors):
                         cute.copy(
                             copy_b, gB_vec[b_row, (None, k0 // 8 + v)], b_vecs[slot, (None, v)]
@@ -583,6 +617,13 @@ class LowMFp8MmaGemmKernel:
         squares = cute.make_rmem_tensor(cute.make_layout((row_tiles, 2), stride=(2, 1)), Float32)
         squares.fill(0.0)
 
+        # One allocator for the whole kernel: the early conversion's words, ``a_rope_smem``'s table rows, then the
+        # split-K reduction.
+        smem = SmemAllocator()
+        # The BF16 weights of both tiles of the first ``prefix_chunks`` chunks, in main-loop order.
+        prefix = cute.make_rmem_tensor(
+            cute.make_layout((max(2 * self.prefix_chunks, 1), 8), stride=(8, 1)), Uint32
+        )
         if const_expr(self.use_pdl and self.release_after_wait):
             # Released only once this grid's predecessors have completed.
             griddepcontrol_wait()
@@ -594,6 +635,21 @@ class LowMFp8MmaGemmKernel:
             # The dependent grid is released once the weight loads are issued; it still waits for
             # this grid's completion before reading the output.
             griddepcontrol_launch_dependents()
+            if const_expr(self.early_qkv):
+                # Only the immutable weights and scales are read before the wait; UE8M0 scales are exact in BF16.
+                self._convert_prefix(prefix, b_regs, s_regs, s2, True)
+                # A volatile shared store of the converted words keeps the conversions ahead of the wait.
+                pin = Uint32(0)
+                for i in cutlass.range_constexpr(2 * self.prefix_chunks):
+                    for j in cutlass.range_constexpr(8):
+                        pin = pin ^ prefix[i, j]
+                scratch = smem.allocate_tensor(
+                    Uint32, cute.make_layout(32 * k_warps), byte_alignment=16
+                )
+                cute.arch.inline_ptx(
+                    "st.volatile.shared.u32 [{$r0}], {$r1};",
+                    read_only_args=[scratch.iterator.toint() + tidx * 4, pin],
+                )
             griddepcontrol_wait()
 
         # A's inverse RoPE: positions of rows 16t + r and 16t + r + 8.
@@ -606,8 +662,6 @@ class LowMFp8MmaGemmKernel:
                 for h in cutlass.range_constexpr(2):
                     if 16 * t + r + 8 * h < self.num_rows:
                         rope_pos[t, h] = gPos[16 * t + r + 8 * h]
-        # One allocator for the whole kernel: ``a_rope_smem``'s table rows first, then the split-K reduction.
-        smem = SmemAllocator()
         rope_cs = gCosSin
         stage_vals = cute.make_rmem_tensor(cute.make_layout((self.rope_stage_per_thread,)), Float32)
         if const_expr(self.a_rope_smem):
@@ -643,6 +697,7 @@ class LowMFp8MmaGemmKernel:
             rope_pos,
             rope_cs,
             stage_vals,
+            prefix,
         )
         if const_expr(self.dequant_guard):
             # Warp-uniform: every lane of the warp takes the same main loop.
@@ -869,14 +924,16 @@ class LowMFp8MmaGemmKernel:
         rope_pos: cute.Tensor,
         rope_cs: cute.Tensor,
         stage_vals: cute.Tensor,
+        prefix: cute.Tensor,
         k_warp0,
         a_col0,
         q,
         r,
         fast: cutlass.Constexpr,
     ) -> None:
-        """The warp's K loop; ``fast`` converts the weights with the BF16 scale pairs, and ``rope_cs`` is the CTA's
-        staged cos/sin rows with ``a_rope_smem``, else the global table."""
+        """The warp's K loop; ``fast`` converts the weights with the BF16 scale pairs, ``rope_cs`` is the CTA's
+        staged cos/sin rows with ``a_rope_smem``, else the global table, and ``prefix`` holds the weights of the first
+        ``prefix_chunks`` chunks, converted before the wait."""
         num_rows: cutlass.Constexpr = self.num_rows
         row_tiles: cutlass.Constexpr = self.row_tiles
         chunks: cutlass.Constexpr = self.chunks_per_warp
@@ -948,10 +1005,17 @@ class LowMFp8MmaGemmKernel:
                     # A = the weights of tiles 2p (rows 0-7) and 2p + 1 (rows 8-15), B = the tokens
                     # (zeros past num_rows): the same physical k in the same MMA k position.
                     for tp in cutlass.range_constexpr(n_tiles // 2):
-                        self._convert_weights(w_bf16, b_regs, s_regs, s2, 2 * tp * chunks + c, fast)
-                        self._convert_weights(
-                            w_bf16b, b_regs, s_regs, s2, (2 * tp + 1) * chunks + c, fast
-                        )
+                        if const_expr(c < self.prefix_chunks):
+                            for j in cutlass.range_constexpr(8):
+                                w_bf16[j] = prefix[2 * c, j]
+                                w_bf16b[j] = prefix[2 * c + 1, j]
+                        else:
+                            self._convert_weights(
+                                w_bf16, b_regs, s_regs, s2, 2 * tp * chunks + c, fast
+                            )
+                            self._convert_weights(
+                                w_bf16b, b_regs, s_regs, s2, (2 * tp + 1) * chunks + c, fast
+                            )
                         for e in cutlass.range_constexpr(4):
                             tile[e] = acc[tp, e]
                         for j in cutlass.range_constexpr(4):
@@ -991,6 +1055,27 @@ class LowMFp8MmaGemmKernel:
                         tile.store(mma_sync(a_frag, b_frag, tile))
                     for e in cutlass.range_constexpr(4):
                         acc[nt * row_tiles + t, e] = tile[e]
+
+    @cute.jit
+    def _convert_prefix(
+        self,
+        prefix: cute.Tensor,
+        b_regs: cute.Tensor,
+        s_regs: cute.Tensor,
+        s2: cute.Tensor,
+        fast: cutlass.Constexpr,
+    ) -> None:
+        """Convert both weight tiles of the first ``prefix_chunks`` K chunks, as the main loop would."""
+        for c in cutlass.range_constexpr(self.prefix_chunks):
+            for nt in cutlass.range_constexpr(2):
+                self._convert_weights(
+                    prefix[2 * c + nt, None],
+                    b_regs,
+                    s_regs,
+                    s2,
+                    nt * self.chunks_per_warp + c,
+                    fast,
+                )
 
     @cute.jit
     def _convert_weights(

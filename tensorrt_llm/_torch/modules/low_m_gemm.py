@@ -1133,6 +1133,8 @@ def _compiled_mma(
     release_after_wait: bool = False,
     a_rope_smem: bool = False,
     release_at_exit: bool = False,
+    packed_n16_k64: bool = False,
+    early_qkv: bool = False,
 ):
     import cuda.bindings.driver as cuda
     import cutlass.cute as cute
@@ -1161,6 +1163,8 @@ def _compiled_mma(
         release_after_wait=release_after_wait,
         a_rope_smem=a_rope_smem,
         release_at_exit=release_at_exit,
+        packed_n16_k64=packed_n16_k64,
+        early_qkv=early_qkv,
     )
     dev = torch.device("cuda")
     groups = n // group_n if group_n else 1
@@ -1501,6 +1505,8 @@ def mxfp8_lowm_linear(
     release_at_exit: bool = False,
     sm107_ll: bool = False,
     rope_ready: bool = False,
+    packed_n16_k64: bool = False,
+    early_qkv: bool = False,
 ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
     """y = x @ dequant(weight).T for small M, in BF16.
 
@@ -1522,9 +1528,26 @@ def mxfp8_lowm_linear(
     ``release_at_exit``: dependents launch only at this launch's completion (no early trigger).
     ``sm107_ll``: a one-request decode call (fixed at load) that takes the ``lowm_decode_sm107`` parts.
     ``rope_ready``: the RoPE positions and table are final early, so an ``sm107_ll`` launch reads them before its wait.
+    ``packed_n16_k64`` (the SM103 six-row q_a | kv launch): ``weight``'s bytes in ``[N/16, K/64, 16, 64]`` order
+    (``pack_n16_k64``), the scales linear. ``early_qkv`` (with it, and PDL): the weights of its first six K chunks
+    convert before the dependency wait.
     """
     m, k = x.shape
     n = weight.shape[0]
+    if packed_n16_k64 and not (
+        (m, n, k, split_n, n_tiles) == (6, 1792, 5120, 1280, 2)
+        and _current_sm(weight.device) == 103
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.is_contiguous()
+        and scale_lin.shape == (n, k // 32)
+        and scale_lin.dtype == torch.uint8
+        and scale_lin.is_contiguous()
+        and not scale_swizzled
+        and rope is None
+        and rms_norm is None
+        and not (release_after_wait or release_at_exit)
+    ):
+        raise ValueError("the packed q_a | kv launch takes the SM103 six-row decode shape")
     if n % (8 * n_tiles):
         raise ValueError(f"N={n} is not a multiple of {8 * n_tiles}")
     out_swiglu_limit = 0.0
@@ -1534,7 +1557,7 @@ def mxfp8_lowm_linear(
         if split_n or rope is not None or rms_norm is not None or scale_swizzled or n_tiles != 1:
             raise ValueError("swiglu_out_limit takes a plain launch")
         out_swiglu_limit = float(swiglu_out_limit)
-    if not (out_swiglu_limit or release_after_wait):
+    if not (out_swiglu_limit or release_after_wait or packed_n16_k64):
         # SM107 low-M parts for batch-1 decode shapes (lowm_decode_sm107, lowm_qkva_sm107); None falls through
         from ..kernels.blackwell.lowm_decode_sm107 import lowm_decode_sm107_linear
         from ..kernels.blackwell.lowm_qkva_sm107 import lowm_qkva_sm107_gemm
@@ -1564,11 +1587,14 @@ def mxfp8_lowm_linear(
         if y is not None:
             return y
     bf16_dequant, swap_ab = lowm_mma_options() if mma_options is None else mma_options
+    pdl = get_env_enable_pdl()
+    if early_qkv and not (packed_n16_k64 and pdl):
+        raise ValueError("the early weight conversion is the packed q_a | kv launch's, with PDL")
     fn, rows = _mma_kernel(
         m,
         n,
         k,
-        get_env_enable_pdl(),
+        pdl,
         split_n,
         0,
         0 if rope is None else rope[2],
@@ -1582,7 +1608,14 @@ def mxfp8_lowm_linear(
         out_swiglu_limit=out_swiglu_limit,
         release_after_wait=release_after_wait,
         **({"release_at_exit": True} if release_at_exit else {}),
+        **({"packed_n16_k64": True} if packed_n16_k64 else {}),
+        **({"early_qkv": True} if early_qkv else {}),
     )
+    if packed_n16_k64 and torch.cuda.is_current_stream_capturing():
+        logger.info_once(
+            f"SM103 captured the packed six-row q_a | kv projection (early conversion {early_qkv})",
+            key=f"sm103_packed_qkv_{early_qkv}",
+        )
     x, x_view = _a_operand(x, rows)
     if out_swiglu_limit:
         out = out2 = torch.empty((rows, n // 2), dtype=torch.bfloat16, device=x.device)
@@ -1611,6 +1644,14 @@ def mxfp8_lowm_linear(
     if rows != m:
         out, out2 = out[:m], out2[:m]
     return (out, out2) if split_n else out
+
+
+def pack_n16_k64(weight: torch.Tensor) -> torch.Tensor:
+    """``weight`` E4M3 ``[N, K]`` (N a multiple of 16, K of 64) with its bytes in ``[N/16, K/64, 16, 64]`` order: the
+    layout of ``mxfp8_lowm_linear(packed_n16_k64=True)`` (a load-time copy)."""
+    n, k = weight.shape
+    blocks = weight.contiguous().view(torch.uint8).view(n // 16, 16, k // 64, 64)
+    return blocks.transpose(1, 2).contiguous().view(torch.float8_e4m3fn).view(n, k)
 
 
 def _is_bf16_value(value: float) -> bool:

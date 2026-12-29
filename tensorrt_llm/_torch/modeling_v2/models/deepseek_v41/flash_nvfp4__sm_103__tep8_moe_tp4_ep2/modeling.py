@@ -1112,10 +1112,12 @@ class _Layer(nn.Module):
         dd_cluster16: bool = False,
         sm103: bool = False,
         tp16_ll_decode: bool = False,
+        sm103_decode: bool = False,
     ) -> None:
         """`lamport_fc2`: the model's Lamport FC2 buffer (`lowm_lamport_buffer`), or None. `sm103`: the GPU is SM103
         (`ModelingV2Core.sm103`). `tp16_ll_decode`: the low-latency decode of the TP16 layout on SM103
-        (`ModelingV2Core.tp16_replicas` and `ll_decode`)."""
+        (`ModelingV2Core.tp16_replicas` and `ll_decode`). `sm103_decode`: an SM103 generation server whose decode graphs
+        run six rows (`ModelingV2Core.sm103`, `generation_role` and `six_rows`)."""
         if isinstance(self.shared, _SharedExpert):
             self.shared.post_load()
         if not self.count_shared and (
@@ -1154,7 +1156,9 @@ class _Layer(nn.Module):
         if self._engram_entry:
             engram_gate_collapse_norm.prepare(self.moe.gate_bias.device)
         self.moe.post_load()
-        self.attn.post_load(dd_cluster16, sm103)
+        self.attn.post_load(
+            dd_cluster16, sm103, sm103_decode=sm103_decode, tp16_ll_decode=tp16_ll_decode
+        )
         if hc_boundary.supported(self.dim):
             for n in ("attn", "ffn"):
                 setattr(self, f"hc_{n}_bw", hc_boundary.prepare_weight(getattr(self, f"hc_{n}_fn")))
@@ -1855,6 +1859,7 @@ class ModelingV2Core(DecoderModel):
                 dd_cluster16,
                 self.sm103,
                 self.tp16_replicas and self.ll_decode,
+                self.sm103 and self.generation_role and self.six_rows,
             )
             if layer.engram is not None:
                 layer.engram.table.post_load_weights()  # an importer of a node-shared table waits for its owner

@@ -4,6 +4,7 @@
 
 import zlib
 
+import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_pack_rows import (
@@ -24,6 +25,14 @@ IS_SM103 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (
 def gen_for(cell, salt: int = 0) -> torch.Generator:
     """A generator seeded from the cell's reason, so a cell's inputs are the same on every run."""
     return torch.Generator(device=DEV).manual_seed((zlib.crc32(cell.why.encode()) + salt) % 2**31)
+
+
+def skip_off_arch(cell) -> None:
+    """Skip a cell its spec pins to one architecture (`arch`, as `CuteDslMegaMoeNvfp4`'s SM103 cells) on any other.
+    Call it before `certifying` arms the entry: a later skip fails the teardown."""
+    arch = cell.spec.get("arch")
+    if arch is not None and arch != "sm_{}{}".format(*torch.cuda.get_device_capability()):
+        pytest.skip(f"a {arch.value} cell")
 
 
 def index_pool(ratio: int, nkeys: int, gen: torch.Generator):

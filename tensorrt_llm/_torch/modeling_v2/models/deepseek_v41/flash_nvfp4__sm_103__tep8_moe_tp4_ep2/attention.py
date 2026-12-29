@@ -57,6 +57,8 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     csa2_mxfp8_epilogue_rope,
     csa2_mxfp8_folds_norm_and_rope,
     csa2_mxfp8_linear,
+    csa2_mxfp8_pack_n16_k64,
+    csa2_mxfp8_packs_n16_k64,
     mxfp8_swizzled_scales,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
@@ -595,6 +597,10 @@ class _Attention(nn.Module):
             buf(self.hd, self.dim // 32, dtype=torch.uint8),
         )
         self.w_qkv = None  # wq_a | wkv as one weight (and scale), built by `post_load`
+        self.w_qkv_n16_k64: Optional[torch.Tensor] = (
+            None  # its SM103 packed decode copy (`post_load`)
+        )
+        self._sm103_early_qkv = False
         od = self.n_heads * self.hd // self.o_groups
         self.wo_a, self.wo_a_scale = grouped_o_a_parameters(
             self.gl * self.o_rank, od, native_k32=get_sm_version() == 107
@@ -621,10 +627,18 @@ class _Attention(nn.Module):
             )
             self.i_wproj = buf(self.index_heads, self.dim)
 
-    def post_load(self, cluster16: bool = False, sm103: bool = False) -> None:
+    def post_load(
+        self,
+        cluster16: bool = False,
+        sm103: bool = False,
+        sm103_decode: bool = False,
+        tp16_ll_decode: bool = False,
+    ) -> None:
         """After the weights are loaded: the fused q_a | kv weight, the swizzled scales and the compressor's weights;
         `cluster16`: every rank of the group can place the direct decode's 16-CTA clusters; `sm103`: the GPU is SM103
-        (`ModelingV2Core.sm103`)."""
+        (`ModelingV2Core.sm103`); `sm103_decode`: an SM103 generation server whose decode graphs run six rows (its
+        `sm103`, `generation_role` and `six_rows`); `tp16_ll_decode`: the low-latency decode of the TP16 layout (its
+        `tp16_replicas` and `ll_decode`)."""
         self._prep_projections(self.wq_a.device)
         if self.is_owner and self.ratio == 2:
             self.c_wkvg_bf16 = torch.cat([self.c_wkv, self.c_wgate], 0).to(torch.bfloat16)
@@ -647,6 +661,32 @@ class _Attention(nn.Module):
             and self.tp == 8
             and self.uses_cands
             and self.index_topk == 512
+            and get_env_enable_pdl()
+        )
+        # SM103's six-row q_a | kv decode launch reads a copy of the weight in the low-M kernel's load order; in the
+        # TP16 low-latency decode a layer that neither owns nor exports index keys also converts its first weight
+        # chunks before its dependency wait; fixed at load
+        packs = bool(
+            sm103_decode
+            and sm103_h8
+            and self.tp == 8
+            and (not self.deterministic_select or tp16_ll_decode)
+            and csa2_mxfp8_packs_n16_k64(self.w_qkv, self.q_rank)
+        )
+        if packs:
+            packed = csa2_mxfp8_pack_n16_k64(self.w_qkv)
+            if self.w_qkv_n16_k64 is None:
+                self.w_qkv_n16_k64 = packed
+            else:
+                self.w_qkv_n16_k64.copy_(packed)  # captured graphs read this buffer
+        else:
+            self.w_qkv_n16_k64 = None
+        self._sm103_early_qkv = bool(
+            packs
+            and tp16_ll_decode
+            and not self.is_index_source
+            and not self.is_owner
+            and self.ratio in (1, 2)
             and get_env_enable_pdl()
         )
         # SM103: an owner's index weights join this stream at its indexer, their one reader, not at its cache store
@@ -1194,6 +1234,8 @@ class _Attention(nn.Module):
             x_mxfp8=x_mxfp8,
             native_eager=True,
             sm107_ll=self._sm107_ll,
+            weight_n16_k64=self.w_qkv_n16_k64,
+            early_qkv=self._sm103_early_qkv,
         )
         # generation steps run the engine's direct decode (single launch up to 16 rows, as its CSA2 module does; more
         # rows in chunks); it rotates the query as it loads it, unless q_b's

@@ -22,7 +22,7 @@ import contextlib
 
 import pytest
 import torch
-from _v41_util import DEV, gen_for
+from _v41_util import DEV, gen_for, skip_off_arch
 
 __extra_import_path__ = ["../../../.."]
 from _validating import assert_within_ulp, certifying, validating  # noqa: E402,F401
@@ -33,6 +33,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_bf16
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (  # noqa: E501
     SMALL_M_ROWS,
     csa2_mxfp8_linear,
+    csa2_mxfp8_pack_n16_k64,
     mxfp8_row_scales,
     mxfp8_swizzled_scales,
 )
@@ -78,6 +79,7 @@ def _rel(a, b):
 
 @pytest.mark.parametrize("cell", csa2_mxfp8_linear.CELLS, ids=_ids(csa2_mxfp8_linear.CELLS))
 def test_cells(cell, certifying):  # noqa: F811
+    skip_off_arch(cell)
     certifying(csa2_mxfp8_linear)
     s, gen = cell.spec, gen_for(cell)
     m, n, k = s["m"], s["n"], s["k"]
@@ -106,6 +108,10 @@ def test_cells(cell, certifying):  # noqa: F811
     cap = s.get("lowm_max_weight_bytes", 16 << 20)
     if "lowm_max_weight_bytes" in s:
         call_kw["lowm_max_weight_bytes"] = cap
+    if s.get("packed"):
+        timing_kw = dict(
+            weight_n16_k64=csa2_mxfp8_pack_n16_k64(w), early_qkv=s.get("early_qkv", False)
+        )
     with (
         flashinfer_mxfp8_decode_graph_capture() if s.get("graph") else contextlib.nullcontext()
     ):  # a decode-graph step
@@ -119,7 +125,8 @@ def test_cells(cell, certifying):  # noqa: F811
             ]
             assert torch.equal(got, torch.cat(parts, dim=1))
         if timing_kw:
-            # release point, early RoPE loads and the RoPE's PDL launch are timing only: the plain launch's bits
+            # release point, early RoPE loads, the RoPE's PDL launch, the packed load order and the early weight
+            # conversion are timing only: the plain launch's bits
             plain = csa2_mxfp8_linear(*args, **call_kw)
             for g, p in zip(
                 got if isinstance(got, tuple) else (got,),
