@@ -342,6 +342,7 @@ l0_a100:
   # pre-merge test_llm_prompt_embeds.py entry leaves them out.
   - unittest/llmapi/test_llm_prompt_embeds.py::test_mtp_disaggregated_handoff
   - unittest/llmapi/test_llm_prompt_embeds.py::test_mtp_lookahead_row_chunk_replays_prefill_graph
+  - unittest/_torch/modeling/test_modeling_gpt_oss.py
   - unittest/_torch/modeling/test_modeling_qwen.py
   - unittest/_torch/modeling/test_modeling_qwen2_process_reward.py
   - unittest/_torch/modeling/test_modeling_qwen2_reward.py
