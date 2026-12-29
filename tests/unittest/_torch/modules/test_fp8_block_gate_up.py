@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SM103 Gate/Up epilogue values, packed scales, reload and dispatch ownership."""
+"""SM103 Gate/Up epilogue values, packed scales, reload and dispatch."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -98,7 +98,6 @@ class _RecordedDownProjection(nn.Module):
 @torch.inference_mode()
 def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, rows: int) -> None:
     component = Fp8BlockGateUp()
-    component.refresh(projection)
     x = torch.randn((rows, 5120), device="cuda", dtype=torch.bfloat16)
     ld = (rows + 3) // 4 * 4
     amplitude = torch.exp2(torch.arange(40, device="cuda").remainder(3).float() - 1)
@@ -151,8 +150,8 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, row
     offset_qa = storage[1:].view_as(qa)
     offset_qa.copy_(qa)
     assert offset_qa.is_contiguous() and offset_qa.data_ptr() % 16 == 1
-    offset_out, offset_sf = torch.ops.trtllm.fp8_block_gate_up_swiglu(
-        offset_qa, padded_sfa[:rows], component.weight, component.scales
+    offset_out, offset_sf = torch.ops.trtllm.fp8_block_gate_up_swiglu_gate_first(
+        offset_qa, padded_sfa[:rows], projection.weight, projection.weight_scale
     )
     assert torch.equal(offset_out.view(torch.uint8), direct.view(torch.uint8))
     assert torch.equal(offset_sf, direct_sf)
@@ -206,9 +205,11 @@ def test_missing_specialization_preserves_standard_mlp(
     quantize = Mock(side_effect=lambda h, *args: (h + 1, h))
     ops = SimpleNamespace(silu_and_mul_fp8_quantize_1x128_packed_ue8m0=quantize)
     if missing != "probe":
-        ops.fp8_block_gate_up_available = lambda: missing != "specialization"
+        ops.fp8_block_gate_up_available = lambda _: missing != "specialization"
+    # A library with the old operator alone must never receive the standard layout.
+    ops.fp8_block_gate_up_swiglu = launch
     if missing != "operator":
-        ops.fp8_block_gate_up_swiglu = launch
+        ops.fp8_block_gate_up_swiglu_gate_first = launch
     monkeypatch.setattr(torch.ops, "trtllm", ops)
     monkeypatch.setattr(gated_mlp, "get_sm_version", lambda: 103)
     monkeypatch.setattr(gated_mlp, "is_sm_100f", lambda: True)
@@ -219,8 +220,11 @@ def test_missing_specialization_preserves_standard_mlp(
     mlp.swiglu_limit = mlp.swiglu_alpha = mlp.swiglu_beta = None
     mlp.layer_idx = 0
     mlp._fp8_block_gate_up = component = Fp8BlockGateUp()
-    component.weight = component.scales = torch.ones(1)
     projection = nn.Module()
+    projection.weight = SimpleNamespace(device=torch.device("cuda"))
+    device = SimpleNamespace(major=10, minor=3, multi_processor_count=148)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: device)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     transform = Mock(side_effect=AssertionError("unexpected layout copy"))
     projection.transform_weights = transform
     projection.can_use_cute_dsl_nvfp4_swiglu_blackwell = Mock(return_value=False)
@@ -233,14 +237,13 @@ def test_missing_specialization_preserves_standard_mlp(
     mlp.down_proj.forward = Mock(side_effect=lambda value, **kwargs: value[0])
 
     mlp.post_load_weights()
-    mlp.post_load_weights()
-    log.assert_called_once()
-    reason = "build lacks" if missing == "specialization" else "library lacks"
-    assert reason in log.call_args.args[-1]
-    assert component.weight is None and component.scales is None
-    transform.assert_not_called()
     x = torch.ones((1025, 5120), dtype=torch.bfloat16)
     torch.testing.assert_close(mlp(x), x[:, :2] + 1)
+    log.assert_called_once()
+    reason = "build does not support" if missing == "specialization" else "library lacks"
+    assert reason in log.call_args.args[-1]
+    assert not list(component.buffers())
+    transform.assert_not_called()
     projection.forward.assert_called_once_with(x)
     quantize.assert_called_once()
     mlp.down_proj.forward.assert_called_once()
@@ -274,61 +277,46 @@ def test_missing_specialization_on_sm103_uses_standard_mlp(
     component = mlp._fp8_block_gate_up
     assert component is not None
     mlp.post_load_weights()
-    assert component.weight is not None and component.scales is not None
+    assert not list(component.buffers())
 
     # The fused path bypasses the standard Gate/Up projection for this exact input.
     calls: list[torch.Tensor] = []
     with mlp.gate_up_proj.register_forward_pre_hook(lambda _, args: calls.append(args[0])):
-        mlp(x)
+        fused = mlp(x)
         assert not calls
-        monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_available", lambda: False)
+        monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_available", lambda _: False)
         mlp.post_load_weights()
-        assert component.weight is None and component.scales is None
+        assert not list(component.buffers())
         actual = mlp(x)
         assert len(calls) == 1 and calls[0] is x
-        assert component.weight is None and component.scales is None
+        assert not list(component.buffers())
 
     mlp._fp8_block_gate_up = None
     expected = mlp(x)
     assert torch.isfinite(expected).all() and torch.count_nonzero(expected) > 0
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(fused, expected, rtol=0.02, atol=0.02)
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "minor,sms,legacy", [(3, 132, False), (3, 150, False), (0, 148, False), (3, 152, True)]
+    "minor,sms,expected",
+    [(3, 148, True), (3, 152, True), (3, 132, False), (3, 150, False), (0, 148, False)],
 )
-def test_unsupported_grid_declines_layout(
-    monkeypatch: pytest.MonkeyPatch, minor: int, sms: int, legacy: bool
+def test_dispatch_requires_matching_grid(
+    monkeypatch: pytest.MonkeyPatch, minor: int, sms: int, expected: bool
 ) -> None:
     def available(num_sms: int | None = None) -> bool:
         return num_sms is None or num_sms in (148, 152)
 
-    # Legacy libraries report a kernel but only implement the 148-SM grid.
-    monkeypatch.setattr(
-        torch.ops.trtllm, "fp8_block_gate_up_available", (lambda: True) if legacy else available
-    )
+    monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_available", available)
     device = SimpleNamespace(major=10, minor=minor, multi_processor_count=sms)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: device)
-    projection = object.__new__(Linear)
-    nn.Module.__init__(projection)
-    projection.quant_method = FP8BlockScalesLinearMethod()
-    projection.tp_size, projection.dtype = 1, torch.bfloat16
-    projection.disable_deep_gemm = projection.use_cute_dsl_blockscaling_mm = False
-    projection._locality_domain_weight_shards = None
-    projection.lora = projection.bias = None
-    projection.weight = SimpleNamespace(is_cuda=True, device="cuda", shape=(34816, 5120))
-    projection.transform_weights = Mock(side_effect=AssertionError("unexpected transform"))
-    component = Fp8BlockGateUp()
-    component.refresh(projection)
-    projection.transform_weights.assert_not_called()
-    assert component.weight is None and component.scales is None
+    assert Fp8BlockGateUp._supports_device(torch.device("cuda")) is expected
 
 
 @torch.inference_mode()
 def test_capture_rejected_before_scale_padding(projection: Linear) -> None:
-    component = Fp8BlockGateUp()
-    component.refresh(projection)
     x = torch.empty((1025, 5120), device="cuda", dtype=torch.float8_e4m3fn)
     scales = torch.empty_strided((1025, 10), (1, 1028), device="cuda", dtype=torch.int32)
     assert scales.untyped_storage().nbytes() < 1028 * 10 * 4
@@ -338,14 +326,16 @@ def test_capture_rejected_before_scale_padding(projection: Linear) -> None:
         marker.add_(1)
         before = torch.cuda.memory_stats()["allocation.all.allocated"]
         with pytest.raises(RuntimeError, match="eager-only"):
-            torch.ops.trtllm.fp8_block_gate_up_swiglu(x, scales, component.weight, component.scales)
+            torch.ops.trtllm.fp8_block_gate_up_swiglu_gate_first(
+                x, scales, projection.weight, projection.weight_scale
+            )
         assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
     graph.replay()
     assert marker.item() == 1
 
 
 @torch.inference_mode()
-def test_layout_refresh_and_model_reload_hooks(
+def test_projection_reload_and_fallback(
     projection: Linear, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
@@ -358,40 +348,43 @@ def test_layout_refresh_and_model_reload_hooks(
     mlp.swiglu_alpha = mlp.swiglu_beta = None
     mlp.down_proj = _RecordedDownProjection()
     mlp.swiglu_limit = 7.0
-    mlp.post_load_weights()
-    assert component.weight is None
+    assert not mlp._can_fuse_fp8_block_gate_up()
     mlp.swiglu_limit = None
     mlp.down_proj.has_fp8_block_scales = False
-    mlp.post_load_weights()
-    assert component.weight is None
+    assert not mlp._can_fuse_fp8_block_gate_up()
     mlp.down_proj.has_fp8_block_scales = True
-    mlp.post_load_weights()
-    assert component.weight is not None
-    assert not component.state_dict()
-    source_pointer = projection.weight.data_ptr()
-    projection.weight.view(torch.uint8).bitwise_xor_(128)
-    projection.weight_scale.bitwise_xor_(1)
-    GatedMLP.cache_derived_state(mlp)
-    assert projection.weight.data_ptr() == source_pointer
-    first = torch.arange(17408, device="cuda").reshape(-1, 128)
-    permutation = torch.cat((first, first + 17408), 1).flatten()
-    assert torch.equal(
-        component.weight.view(torch.uint8), projection.weight.view(torch.uint8)[permutation]
+    assert mlp._can_fuse_fp8_block_gate_up()
+
+    x = torch.randn((1025, 5120), device="cuda", dtype=torch.bfloat16)
+    original, _ = component(projection, x)
+    # Both in-place updates and parameter replacement must be visible without a refresh hook.
+    projection.weight.zero_()
+    updated, _ = component(projection, x)
+    assert torch.count_nonzero(original.float()) > 0
+    assert torch.count_nonzero(updated.float()) == 0
+    projection.weight = nn.Parameter(torch.ones_like(projection.weight), requires_grad=False)
+    projection.weight_scale = nn.Parameter(
+        torch.full_like(projection.weight_scale, 0x77777777), requires_grad=False
     )
-    assert torch.equal(component.scales, projection.weight_scale[permutation])
-    x = torch.zeros((1025, 5120), device="cuda", dtype=torch.bfloat16)
+    actual, actual_sf = component(projection, x)
+    qa, sfa = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x, False)
+    expected, expected_sf = torch.ops.trtllm.fp8_block_gate_up_swiglu_gate_first(
+        qa, sfa, projection.weight, projection.weight_scale
+    )
+    assert torch.count_nonzero(actual.float()) > 0
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(actual_sf, expected_sf)
+    assert not list(component.buffers()) and not component.state_dict()
+
     assert component(projection, x[:1023]) is None
     projection.use_cute_dsl_blockscaling_mm = True
     assert component(projection, x) is None
     projection.use_cute_dsl_blockscaling_mm = False
-    torch.cuda.synchronize()
+    marker = torch.zeros(1, device="cuda")
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
+        marker.add_(1)
         declined = component(projection, x)
     assert declined is None
     graph.replay()
-    GatedMLP.pre_reload_weights(mlp)
-    assert component.weight is None and component.scales is None
-    assert component(projection, x) is None
-    GatedMLP.post_load_weights(mlp)
-    assert component.weight is not None
+    assert marker.item() == 1

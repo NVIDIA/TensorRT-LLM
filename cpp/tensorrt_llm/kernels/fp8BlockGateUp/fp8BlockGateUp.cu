@@ -71,7 +71,8 @@ void launchFp8BlockGateUp(void const* input, void const* weight, uint32_t const*
     encodeMap(b, weight, CU_TENSOR_MAP_DATA_TYPE_UINT8, kK, kN, kK, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B);
     encodeMap(sfa, inputScale, CU_TENSOR_MAP_DATA_TYPE_UINT32, inputLd, 10, static_cast<uint64_t>(inputLd) * 4, 128, 1,
         CU_TENSOR_MAP_SWIZZLE_NONE);
-    encodeMap(sfb, weightScale, CU_TENSOR_MAP_DATA_TYPE_UINT32, kN, 10, static_cast<uint64_t>(kN) * 4, 256, 1,
+    // Each CTA loads two disjoint 128-row scale tiles from the gate and up halves.
+    encodeMap(sfb, weightScale, CU_TENSOR_MAP_DATA_TYPE_UINT32, kN, 10, static_cast<uint64_t>(kN) * 4, 128, 1,
         CU_TENSOR_MAP_SWIZZLE_NONE);
     encodeMap(
         result, output, CU_TENSOR_MAP_DATA_TYPE_UINT8, kN / 2, rows, kN / 2, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -95,7 +96,7 @@ void launchFp8BlockGateUp(void const* input, void const* weight, uint32_t const*
 }
 } // namespace
 
-void invokeFp8BlockGateUp(void const* input, void const* weight, uint32_t const* inputScale,
+void invokeFp8BlockGateThenUp(void const* input, void const* weight, uint32_t const* inputScale,
     uint32_t const* weightScale, void* output, uint32_t* outputScale, uint32_t rows, uint32_t scaleLeadingDimension,
     int numSms, cudaStream_t stream)
 {

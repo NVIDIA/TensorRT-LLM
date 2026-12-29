@@ -28,12 +28,12 @@ For a text-only checkpoint, put `use_fp8_block_gate_up` directly in
 any other required model overrides when adding this key. This option does not
 enable or change QKVZ quantization.
 
-Each eligible projection retains a second, interleaved copy of its FP8 weights
-and scales. It uses `34816 * 5120 + 34816 * 10 * 4` extra bytes per projection,
-or about 171 MiB. With 64 eligible projections, the copies use about 10.7 GiB.
-The pre-reload hook invalidates the cache. The post-load and cache-state hooks rebuild it. Original
-weights remain available for fallback. Mutating parameters outside the supported
-weight-loading hooks does not refresh derived buffers.
+The kernel uses the original Linear weights and packed scales. Both tensors
+contain all 17408 gate rows followed by the 17408 up rows. Each two-CTA cluster
+reads matching 128-row tiles from the two halves. Each CTA loads both scale
+tiles into shared memory. No additional reordered tensors persist between calls.
+The next call reads the current projection tensors after an in-place reload or
+replacement.
 
 ## Supported path and fallback
 
@@ -52,17 +52,16 @@ weight-loading hooks does not refresh derived buffers.
 
 `torch.ops.trtllm.fp8_block_gate_up_available()` reports whether the build
 includes the kernel. Pass the device's SM count to check a specific specialization.
-Neither query inspects the GPU. The model checks the weight device before
-interleaving weights and uses the original MLP if the library cannot confirm
-support. The native operator selects the specialization on the input device.
-Its persistent grid and scheduler stride use the same SM count, with two CTAs
-per cluster.
+Neither query inspects the GPU. The model checks the weight device and the
+gate-first operator before dispatch. Libraries with only the old interleaved
+operator use the original MLP. The native operator selects the specialization
+on the input device. Its persistent grid and scheduler stride use the same SM
+count, with two CTAs per cluster.
 
 The native operator checks the device and rejects graph capture before it
 allocates temporary storage. On the current CUDA stream, it copies scales with
 missing trailing padding to an aligned workspace for TMA. Fully padded scales
-avoid that copy. Startup and first-use logs identify cache creation and epilogue
-dispatch.
+avoid that copy. A first-use log identifies epilogue dispatch.
 
 ## Managed source
 

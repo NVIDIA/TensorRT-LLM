@@ -330,8 +330,6 @@ class GatedMLP(nn.Module):
         A checkpoint whose scales disagree quantizes each projection instead
         of loading incorrectly.
         """
-        if self._fp8_block_gate_up is not None:
-            self.cache_derived_state()
         self._maybe_share_gate_up_quantize = False
         # Sharing hands both GEMMs a tensor quantized with the stored scale, so
         # a dynamic scale computed per call has no way to reach them.
@@ -352,27 +350,10 @@ class GatedMLP(nn.Module):
             return
         self._maybe_share_gate_up_quantize = True
 
-    def cache_derived_state(self) -> None:
-        """Refresh the optional epilogue layout after post-transform sharing."""
-        if self._fp8_block_gate_up is None:
-            return
-        if self._can_fuse_fp8_block_gate_up():
-            self._fp8_block_gate_up.refresh(self.gate_up_proj)
-        else:
-            from .fp8_block_gate_up import log_gate_up_fallback
-            self._fp8_block_gate_up.reset()
-            log_gate_up_fallback("the MLP cannot consume packed SwiGLU output")
-
     def _can_fuse_fp8_block_gate_up(self) -> bool:
-        # Avoid a second weight layout when the down projection cannot use it.
         return (not self.split_gate_up and self.swiglu_limit is None
                 and self._can_fuse_swiglu_fp8_quant() and getattr(
                     self.down_proj, "weight_scale_block128", None) is None)
-
-    def pre_reload_weights(self) -> None:
-        """Drop optional epilogue buffers before loading new source weights."""
-        if self._fp8_block_gate_up is not None:
-            self._fp8_block_gate_up.reset()
 
     def _can_fuse_gate_up_swiglu(self) -> bool:
         """Check if fused GEMM + SwiGLU path is available.

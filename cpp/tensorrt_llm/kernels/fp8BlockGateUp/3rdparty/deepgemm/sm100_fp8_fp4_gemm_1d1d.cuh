@@ -113,6 +113,9 @@ sm103_fp8_block_gate_up_swiglu_impl(int* grouped_layout,
     constexpr uint32_t SF_BLOCK_M = math::constexpr_align(BLOCK_M, kNumUTCCPAlignedElems);
     constexpr uint32_t SF_BLOCK_N = math::constexpr_align(BLOCK_N, kNumUTCCPAlignedElems);
     constexpr uint32_t SF_BLOCK_K = BLOCK_K / 128;
+    DG_STATIC_ASSERT(kGemmType == GemmType::Normal and kNumMulticast == 2 and not kIsMulticastOnA and
+                     SHAPE_N > 0 and SHAPE_N % BLOCK_N == 0 and SF_BLOCK_N == 2 * LOAD_BLOCK_N and SF_BLOCK_K == 1,
+                     "Gate/Up requires two equal halves and a pair of CTA loads per tile");
     constexpr uint32_t kNumSFAStagesPerLoad = kGranKA == 32 ? 1 : 4;
     constexpr uint32_t kNumSFBStagesPerLoad = kGranKB == 32 ? 1 : 4;
     DG_STATIC_ASSERT(kGranKA == 32 or kGranKA == 128, "Invalid granularity K for A");
@@ -237,9 +240,6 @@ sm103_fp8_block_gate_up_swiglu_impl(int* grouped_layout,
 
         // Persistently schedule over blocks
         while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
-            // Use dynamic load block M, when swap-AB is enabled
-            const auto load_block_m = kSwapAB ? scheduler.get_aligned_effective_m_in_block(m_block_idx) / kNumMulticast : LOAD_BLOCK_M;
-
             // For k-grouped layout, the number of block K is variable
             const auto num_total_k_blocks = cute::max(1u, math::ceil_div(scheduler.current_shape_k, BLOCK_K));
             for (uint32_t k_block_idx = 0; k_block_idx < num_total_k_blocks; advance_pipeline(k_block_idx)) {
@@ -249,13 +249,12 @@ sm103_fp8_block_gate_up_swiglu_impl(int* grouped_layout,
                 // Compute offsets
                 // M-grouped masked A stores groups along M; contiguous A uses global M.
                 constexpr bool kAWithGroupMNOffset = kGemmType == GemmType::MGroupedMasked;
-                uint32_t m_idx = scheduler.template get_global_idx<kAWithGroupMNOffset, sched::IndexType::MN> (
+                const uint32_t m_idx = scheduler.template get_global_idx<kAWithGroupMNOffset, sched::IndexType::MN> (
                     shape_m, BLOCK_M, m_block_idx);
-                // M-grouped K-major B stores groups along N.
-                constexpr bool kBWithGroupMNOffset = (kMajorB == cute::UMMA::Major::K) and
-                                                     (is_m_grouped_contiguous(kGemmType) or kGemmType == GemmType::MGroupedMasked);
-                uint32_t n_idx = scheduler.template get_global_idx<kBWithGroupMNOffset, sched::IndexType::MN> (
-                    shape_n, BLOCK_N, n_block_idx, m_block_idx);
+                // The logical tile pairs matching gate and up channels. B stores all gate rows first.
+                const uint32_t gate_n = n_block_idx * LOAD_BLOCK_N;
+                const uint32_t up_n = gate_n + SHAPE_N / 2;
+                const uint32_t n_idx = cute::block_rank_in_cluster() == 0 ? gate_n : up_n;
 
                 DG_STATIC_ASSERT(kGemmType == GemmType::Normal or is_k_grouped_contiguous(kGemmType) or kGemmType == GemmType::Batched or
                                  kMajorA == cute::UMMA::Major::K, "Invalid major");
@@ -268,17 +267,11 @@ sm103_fp8_block_gate_up_swiglu_impl(int* grouped_layout,
                 uint32_t k_b_idx = scheduler.template get_global_idx<kBWithGroupKOffset, sched::IndexType::K> (
                     shape_k, BLOCK_K, k_block_idx, m_block_idx);
 
-                // Add 2 CTA offsets
-                if constexpr (kNumMulticast > 1) {
-                    m_idx += kIsMulticastOnA ? (cute::block_rank_in_cluster() * load_block_m) : 0;
-                    n_idx += kIsMulticastOnA ? 0 : (cute::block_rank_in_cluster() * LOAD_BLOCK_N);
-                }
-
                 constexpr bool kIsBatchedMM = (kGemmType == GemmType::Batched);
                 const uint32_t batch_idx = (kIsBatchedMM ? scheduler.current_group_idx : 0);
 
                 // Issue SFA and SFB TMAs first, so that the transpose can overlap the A/B transfer.
-                // No swizzling, so one TMA for one SF block is enough. SF loads land on their own barrier.
+                // SF loads land on their own barrier.
                 uint32_t sf_arrival_bytes = 0;
                 if (k_block_idx % kNumSFAStagesPerLoad == 0) {
                     uint32_t sfa_m_idx = m_block_idx * BLOCK_M;
@@ -288,10 +281,12 @@ sm103_fp8_block_gate_up_swiglu_impl(int* grouped_layout,
                     sf_arrival_bytes += sizeof(smem.sfa[0]);
                 }
                 if (k_block_idx % kNumSFBStagesPerLoad == 0) {
-                    uint32_t sfb_n_idx = n_block_idx * BLOCK_N;
                     uint32_t sfb_k_idx = scheduler.template get_global_idx<true, sched::IndexType::SF_K>(
                         shape_sfb_k, SF_BLOCK_K, k_block_idx / kNumSFBStagesPerLoad, m_block_idx);
-                    tma::copy<SF_BLOCK_N, SF_BLOCK_K, 0>(&tensor_map_sfb, &smem.sf_full_barriers[stage_idx], smem.sfb[stage_idx], sfb_n_idx, sfb_k_idx);
+                    // Each CTA needs both scale halves in shared memory for the existing UTCCP transpose.
+                    auto* sfb = smem.sfb[stage_idx];
+                    tma::copy<LOAD_BLOCK_N, SF_BLOCK_K, 0>(&tensor_map_sfb, &smem.sf_full_barriers[stage_idx], sfb, gate_n, sfb_k_idx);
+                    tma::copy<LOAD_BLOCK_N, SF_BLOCK_K, 0>(&tensor_map_sfb, &smem.sf_full_barriers[stage_idx], sfb + LOAD_BLOCK_N, up_n, sfb_k_idx);
                     sf_arrival_bytes += sizeof(smem.sfb[0]);
                 }
                 smem.sf_full_barriers[stage_idx].arrive_and_expect_tx(sf_arrival_bytes);

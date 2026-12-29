@@ -1500,9 +1500,10 @@ def _register_fake():
         scale = pe.new_empty((M, 1), dtype=torch.int32)
         return packed, scale
 
-    if hasattr(torch.ops.trtllm, "fp8_block_gate_up_swiglu"):
+    if hasattr(torch.ops.trtllm, "fp8_block_gate_up_swiglu_gate_first"):
 
-        @torch.library.register_fake("trtllm::fp8_block_gate_up_swiglu")
+        @torch.library.register_fake(
+            "trtllm::fp8_block_gate_up_swiglu_gate_first")
         def _gate_up_swiglu(
                 input: torch.Tensor, input_scale: torch.Tensor,
                 weight: torch.Tensor, weight_scale: torch.Tensor

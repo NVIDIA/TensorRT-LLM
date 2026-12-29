@@ -79,11 +79,10 @@ model_kwargs = {"text_config": {"use_fp8_block_gate_up": True}}
 llm = LLM(model=model_path, tensor_parallel_size=1, model_kwargs=model_kwargs)
 ```
 
-Budget an extra 171 MiB per eligible projection, about 10.7 GiB for 64 layers.
-The cache interleaves the existing FP8 weights and scales without requantization.
-Keep the original weights available for decode, reloads and fallback. See the
+The Gate/Up kernel reads the standard FP8 weights and scales directly, with
+all gate rows followed by all up rows. See the
 [Gate/Up operator contract](source:cpp/tensorrt_llm/kernels/fp8BlockGateUp/README.md)
-for the storage and lifecycle requirements.
+for dispatch requirements.
 
 The QKVZ projection defaults to BF16. Retaining checkpoint FP8 weights for
 QKVZ requires a separate [quantization override](../features/quantization.md#qwen35-block-fp8-qkvz).
@@ -92,10 +91,9 @@ Check application accuracy before enabling that override.
 ## Verify execution
 
 At the INFO log level, check the first-use messages for each fusion.
-`Gate/Up layout cache enabled` confirms allocation. Only the message
 `Gate/Up SwiGLU epilogue selected` confirms dispatch. A message containing
-`Gate/Up uses the standard MLP` explains why the model skipped the cache.
-A short request can keep the standard path even when the cache exists.
+`Gate/Up uses the standard MLP` explains a fallback to the original path.
+Requests with fewer than 1024 rows use the standard path even when the option is enabled.
 
 For video captioning, hold input files, prompts, sampled frames, generation
 budget, warmup and stop conditions fixed. Time video reading through completion

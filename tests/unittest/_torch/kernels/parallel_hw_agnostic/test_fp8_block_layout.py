@@ -60,5 +60,7 @@ def test_native_epilogue_fake_layout(rows: int) -> None:
         scale = torch.empty_strided((rows, 10), (1, (rows + 3) // 4 * 4), dtype=torch.int32)
         weight = torch.empty((34816, 5120), dtype=torch.float8_e4m3fn)
         weight_scale = torch.empty_strided((34816, 10), (1, 34816), dtype=torch.int32)
-        output = torch.ops.trtllm.fp8_block_gate_up_swiglu(x, scale, weight, weight_scale)
+        output = torch.ops.trtllm.fp8_block_gate_up_swiglu_gate_first(
+            x, scale, weight, weight_scale
+        )
         _check_layout(output, rows, 17408)
