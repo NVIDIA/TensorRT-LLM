@@ -533,6 +533,32 @@ def test_close_detached_memory_only_frees_va(memory, monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_failed_address_free_retires_window_before_release(memory, monkeypatch):
+    obj, record = memory
+    cls = type(obj)
+    monkeypatch.setattr(cls, "current_address_comm_size", record.comm_size)
+    monkeypatch.setattr(cls, "_unreleased_reservations", [])
+    monkeypatch.setattr(mnnvl.cuda, "CUdeviceptr", int)
+
+    def fail_free(ptr, length):
+        assert not cls._address_window_fits(64, 2)
+        raise RuntimeError("address free failed")
+
+    free = Mock(side_effect=fail_free)
+    monkeypatch.setattr(mnnvl.cuda, "cuMemAddressFree", free)
+
+    assert cls._address_window_fits(64, 2)
+    with pytest.raises(RuntimeError, match="address free failed"):
+        obj.close()
+    obj.close()
+    free.assert_called_once_with(1000, 512)
+    assert record.state is mnnvl.MnnvlAllocationState.BROKEN
+    assert not cls._address_window_fits(64, 2)
+    assert record.start_address not in cls.address_refcnt
+    assert cls._unreleased_reservations == [(1000, 512)]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("window", ["clean", "shared", "new", "recycled"])
 def test_create_and_map_handles_cleans_partial_allocation(memory, monkeypatch, window):
     obj, record = memory
@@ -616,6 +642,7 @@ def test_create_and_map_handles_cleans_partial_allocation(memory, monkeypatch, w
         mnnvl.cuda.cuMemAddressFree.assert_called_once_with(1000, 512)
 
 
+@pytest.mark.cpu_only
 def test_create_and_map_handles_releases_local_handle_on_export_failure(monkeypatch):
     comm = Mock()
     # A rank-local timeout here could strand a peer in the blocking startup vote.
@@ -659,6 +686,7 @@ def test_create_and_map_handles_releases_local_handle_on_export_failure(monkeypa
     release_memory.assert_called_once_with(11)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("errno_value", "expected_hint"),
     [
@@ -720,6 +748,7 @@ def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_va
     assert [call.args[0] for call in close_fd.call_args_list] == expected_fds
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_create_and_map_handles_preserves_failure_during_fd_cleanup(monkeypatch, interrupted):
     comm = Mock()
@@ -1062,7 +1091,7 @@ def test_last_owner_exits_during_allocation_setup(memory, monkeypatch, new_windo
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "failure", ["local", "peer", "timeout", "collective", "free", "record", "size"]
+    "failure", ["local", "peer", "timeout", "collective", "free", "record", "size", "preallocated"]
 )
 def test_peer_buffers_agree_on_address_setup_before_handle_exchange(
     comm_cache_cls, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -1082,6 +1111,10 @@ def test_peer_buffers_agree_on_address_setup_before_handle_exchange(
     cls.current_start_address, cls.current_rank_stride = 1024, 256
     cls.address_refcnt[1024] = 1
     cls.current_mem_offset, cls.current_address_comm_size = 240, 2
+    if failure == "preallocated":
+        # The caller owns this reservation until an allocation succeeds.
+        cls.address_refcnt.clear()
+        cls.current_mem_offset = 0
     monkeypatch.setattr(mnnvl, "TpMnnvlMemory", cls)
     monkeypatch.setattr(cls, "get_comm", Mock(return_value=comm))
     monkeypatch.setattr(cls, "get_allocation_granularity", Mock(return_value=64))
@@ -1124,6 +1157,11 @@ def test_peer_buffers_agree_on_address_setup_before_handle_exchange(
         assert PeerBuffers.create(mapping, 33, PeerTransport.MNNVL) is None
 
     cls._create_and_map_handles.assert_not_called()
+    if failure == "preallocated":
+        reserve.assert_not_called()
+        free.assert_not_called()
+        assert cls.current_start_address == 1024 and not cls.address_refcnt
+        return
     if failure == "local":
         free.assert_not_called()
     else:

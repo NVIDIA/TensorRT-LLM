@@ -235,8 +235,7 @@ class PeerBuffers:
             )
             # A peer may already be using our handle while we decode the vote.
             all_safe = bool(votes[:, 0].all())
-            sizes = votes[:, 1]
-            compatible = bool(sizes[0] >= 0 and (sizes == sizes[0]).all())
+            compatible = all_safe and bool(votes[0, 1] >= 0 and (votes[:, 1] == votes[0, 1]).all())
         except BaseException:
             if sync_error is not None or failure is None:
                 _retain(ipc)
@@ -271,7 +270,8 @@ class PeerBuffers:
                 failure = exc
                 logger.warning(f"IPC peer buffer import failed: {exc}")
             interrupted = failure is not None and not isinstance(failure, Exception)
-            votes = dist.tp_allgather_int64([buffers is not None, interrupted], prefer_cpu=True)
+            ready = buffers is not None and not interrupted
+            votes = dist.tp_allgather_int64([ready, interrupted], prefer_cpu=True)
             if votes[:, 0].all():
                 # A peer can fail to assemble its host tensor after the gather.
                 dist.tp_barrier()
@@ -282,14 +282,20 @@ class PeerBuffers:
                 ipc.close_imports()
             except BaseException as exc:
                 close_error = exc
-            if not dist.tp_allgather_int64([close_error is None], prefer_cpu=True).all():
+            # An interrupt can leave a successful import outside peer_ptrs.
+            # No rank can release its export until all imports are accounted for.
+            closed = close_error is None and not interrupted
+            if not dist.tp_allgather_int64([closed], prefer_cpu=True).all():
+                if votes[:, 1].any():
+                    _raise_setup_error(
+                        "IPC setup interrupted on a TP rank",
+                        failure if interrupted else close_error,
+                    )
                 _raise_setup_error("IPC rollback failed on a TP rank", close_error)
         except BaseException:
             _retain(ipc)
             raise
         release_export()
-        if votes[:, 1].any():
-            _raise_setup_error("IPC setup interrupted on a TP rank", failure)
         return None
 
     @classmethod

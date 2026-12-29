@@ -317,6 +317,20 @@ class _MnnvlAllocationRecord:
     pending_comm: Any = None
 
 
+def _free_address_window(memory: type["MnnvlMemory"], base: int, length: int) -> None:
+    # Remove the window before the driver call. A failed release leaves its state unknown.
+    if base == memory.current_start_address:
+        memory.current_start_address = 0
+        memory.current_rank_stride = 0
+        memory.current_mem_offset = 0
+        memory.current_address_comm_size = 0
+    try:
+        _check_cu_result(cuda.cuMemAddressFree(cuda.CUdeviceptr(base), length))
+    except BaseException:
+        memory._unreleased_reservations.append((base, length))
+        raise
+
+
 class MnnvlMemory:
     """MNNVL memory management for tensor parallel (TP) operations."""
 
@@ -353,7 +367,7 @@ class MnnvlMemory:
     comm_signature = None
     allocated_map = {}
     address_refcnt = {}
-    # Failed provisional frees are ambiguous. Keep the original (base, length)
+    # Failed address releases are ambiguous. Keep the original (base, length)
     # for diagnostics, separate from reusable windows and published mappings.
     _unreleased_reservations: list[tuple[int, int]] = []
     allocation_granularity: int = 0
@@ -841,6 +855,7 @@ class MnnvlMemory:
             cls.current_address_comm_size,
         )
         reserved_new_address = False
+        caller_reserved = False
         pinned = False
         base = stride = 0
         record = None
@@ -864,6 +879,8 @@ class MnnvlMemory:
             # reservation before constructing the record or entering a collective.
             base = cls.current_start_address
             stride = cls.current_rank_stride
+            # A caller that reserved an empty window still owns its rollback.
+            caller_reserved = not reserved_new_address and base not in cls.address_refcnt
             cls.address_refcnt[base] = cls.address_refcnt.get(base, 0) + 1
             pinned = True
             ptr = base + cls.current_mem_offset
@@ -923,7 +940,7 @@ class MnnvlMemory:
             last = (pinned or reserved_new_address) and not cls.address_refcnt.get(base)
             if last:
                 cls.address_refcnt.pop(base, None)
-            if reserved_new_address or (last and cls.current_start_address == base):
+            if reserved_new_address:
                 # CUDA can reuse a released window's base. Any pin at that
                 # address now belongs to the new reservation, not the old layout.
                 previous_base = previous_address_state[0]
@@ -935,14 +952,10 @@ class MnnvlMemory:
                     cls.current_mem_offset,
                     cls.current_address_comm_size,
                 ) = previous_address_state
-            if last:
-                length = comm_size * stride
+            if last and not caller_reserved:
                 try:
-                    _check_cu_result(cuda.cuMemAddressFree(cuda.CUdeviceptr(base), length))
-                except BaseException as error:
-                    cls._unreleased_reservations.append((base, length))
-                    if not isinstance(error, Exception):
-                        raise
+                    _free_address_window(cls, base, comm_size * stride)
+                except Exception as error:
                     _rollback_failed(failure, error)
             raise
         # The published mapping takes over the provisional reference.
@@ -964,26 +977,15 @@ class MnnvlMemory:
         try:
             if record.state is _MnnvlAllocationState.MAPPED:
                 cls._unmap_and_release_handles(record)
-            last = cls.address_refcnt[record.start_address] == 1
-            if last:
-                # The address range must have the same length as the original reservation.
-                device_ptr = cuda.CUdeviceptr(record.start_address)
-                _check_cu_result(
-                    cuda.cuMemAddressFree(device_ptr, record.comm_size * record.rank_stride)
-                )
+            base = record.start_address
+            if cls.address_refcnt[base] == 1:
+                cls.address_refcnt.pop(base)
+                _free_address_window(cls, base, record.comm_size * record.rank_stride)
+            else:
+                cls.address_refcnt[base] -= 1
         except BaseException:
             record.state = _MnnvlAllocationState.BROKEN
             raise
-
-        if last:
-            cls.address_refcnt.pop(record.start_address)
-            if record.start_address == cls.current_start_address:
-                cls.current_start_address = 0
-                cls.current_rank_stride = 0
-                cls.current_mem_offset = 0
-                cls.current_address_comm_size = 0
-        else:
-            cls.address_refcnt[record.start_address] -= 1
         cls.allocated_map.pop(ptr)
 
     @classmethod

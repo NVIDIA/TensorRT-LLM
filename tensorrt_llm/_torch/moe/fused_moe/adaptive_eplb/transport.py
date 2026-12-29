@@ -249,19 +249,23 @@ class PeerSlotTransport:
         span = int(self.ep_size * memory.current_rank_stride)
 
         def rollback() -> None:
-            if not reserved or getattr(memory, "address_refcnt", {}).get(reserved, 0) != 0:
+            refs = getattr(memory, "address_refcnt", {})
+            if not reserved or refs.get(reserved):
                 return
             from tensorrt_llm._torch.distributed import mnnvl_memory as mnnvl
 
-            try:
-                ptr = mnnvl.cuda.CUdeviceptr(reserved)
-                mnnvl._check_cu_result(mnnvl.cuda.cuMemAddressFree(ptr, span))
-            except Exception as error:  # noqa: BLE001 - cleanup must not mask start-up error
-                logger.warning(f"cuMemAddressFree failed rolling back MNNVL reservation: {error}")
-                return
-            if getattr(memory, "current_start_address", None) == reserved:
+            # The previous window's last owner may have exited during setup.
+            if (
+                memory.current_start_address == reserved
+                and prev[0] != reserved
+                and refs.get(prev[0])
+            ):
                 for k, v in zip(attrs, prev):
                     setattr(memory, k, v)
+            try:
+                mnnvl._free_address_window(memory, reserved, span)
+            except Exception as error:  # noqa: BLE001 - cleanup must not mask start-up error
+                logger.warning(f"cuMemAddressFree failed rolling back MNNVL reservation: {error}")
 
         self._pending_reservation = rollback
 
