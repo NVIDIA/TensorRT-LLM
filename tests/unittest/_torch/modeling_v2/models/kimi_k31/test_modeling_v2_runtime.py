@@ -321,9 +321,11 @@ def test_conversation_prefix_probe_and_sticky_returns(enabled, reuse, helix):
     expected = 2 if hybrid else 0
     assert pos == {1: 3, 2: expected}
     if hybrid:
-        mgr.probe_prefix_match_length.assert_called_once_with(
-            first.request.input_token_ids[:-1], 17, cache_salt="tenant"
-        )
+        mgr.probe_prefix_match_length.assert_called_once()
+        (tokens, task_id), kwargs = mgr.probe_prefix_match_length.call_args
+        # The router probes the int32 prompt array the binding returns.
+        assert list(tokens) == first.request.input_token_ids[:-1]
+        assert task_id == 17 and kwargs == {"cache_salt": "tenant"}
         dist.tp_allgather.assert_called_once()
         assert first.request.py_uncached_prefill_tokens == 2048
     else:
