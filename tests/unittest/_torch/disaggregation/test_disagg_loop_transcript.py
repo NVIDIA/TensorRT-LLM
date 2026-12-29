@@ -219,6 +219,7 @@ def _pp_executor(monkeypatch, calls: list, *, rank: int) -> PyExecutor:
     executor._pp_rebalance_drain_iters = None
     executor._pending_recompute_pause_ids = set()
     executor._disagg_pp_termination_handler = None
+    executor._check_kv_cache_disk_poison = False
     if rank != 0:
         empty_schedule = SerializableSchedulerOutput.from_scheduler_result(
             ScheduledRequests(), [], 0

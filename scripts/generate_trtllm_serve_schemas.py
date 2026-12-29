@@ -339,6 +339,18 @@ def _cross_field_rules(definitions: dict) -> None:
             when(_is_set_to("defer_generation_only_release", {"const": True}), kv_v2),
             when(_is_set_to("disagg_gen_prealloc_tokens", {"exclusiveMinimum": 0}), kv_v2),
             when(
+                _is_set_to("disk_write_behind_mib", {"type": "integer", "minimum": 1}),
+                {
+                    "required": ["disk_cache_size", "disk_io_threads", "host_cache_size"],
+                    "properties": {
+                        "use_kv_cache_manager_v2": {"not": {"const": False}},
+                        "disk_cache_size": {"type": "integer", "minimum": 1},
+                        "disk_io_threads": {"type": "integer", "minimum": 1},
+                        "host_cache_size": {"type": "integer", "minimum": 0},
+                    },
+                },
+            ),
+            when(
                 _is_set_to("remote_cache_config", _is_set_to("level", {"type": "object"})),
                 {
                     "properties": {

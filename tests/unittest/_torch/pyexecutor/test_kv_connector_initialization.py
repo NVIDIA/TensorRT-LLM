@@ -23,6 +23,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorSchedulerOutputRequest,
     KvCacheConnectorShutdownIncomplete,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     CppMambaHybridCacheManager,
@@ -430,22 +431,140 @@ def test_a_chunk_that_ends_inside_a_block_reports_only_the_blocks_it_completed()
     assert tracker.update_and_build_data(req, manager).new_block_ids == [5]
 
 
+@pytest.mark.parametrize("defers_wb", [False, True])
 def test_a_connector_start_up_that_leaves_memory_registered_retains_the_executor(
     monkeypatch: pytest.MonkeyPatch,
+    defers_wb: bool,
 ) -> None:
     executor = _connector_executor(_v2_cache(AttentionLayerConfig))
     executor._kv_connector_failed = False
+    connector = executor.kv_connector_manager
+    connector.defers_staging_wb_admission = defers_wb
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
         lambda manager: SimpleNamespace(groups=[SimpleNamespace(window_size=None)]),
     )
     monkeypatch.setattr(py_executor_module, "_failed_kv_connector_executors", {})
-    executor.kv_connector_manager.worker.register_kv_cache_layout.side_effect = (
-        KvCacheConnectorShutdownIncomplete("ring still registered")
+    connector.worker.register_kv_cache_layout.side_effect = KvCacheConnectorShutdownIncomplete(
+        "ring still registered"
     )
 
     with pytest.raises(KvCacheConnectorShutdownIncomplete):
         executor._maybe_init_kv_connector_manager()
 
+    connector.shutdown.assert_not_called()
     assert executor._kv_connector_failed
     assert py_executor_module._failed_kv_connector_executors == {id(executor): executor}
+
+
+@pytest.mark.parametrize("mode", ["local-layout-error", "peer-layout-error", "normal-order"])
+def test_v2_deferred_connector_syncs_layout_error_before_scheduler_broadcast(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    events: list[str] = []
+    layout = SimpleNamespace(
+        groups=[SimpleNamespace(window_size=64), SimpleNamespace(window_size=None)]
+    )
+
+    def build_layout(_manager: Mock) -> SimpleNamespace:
+        events.append("build_layout")
+        if mode == "local-layout-error":
+            raise ValueError("local layout failed")
+        return layout
+
+    def fake_allreduce(val: int, op: object = None) -> int:
+        events.append(f"allreduce:{val}")
+        return 1 if mode == "peer-layout-error" else int(val)
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2", build_layout
+    )
+    monkeypatch.setattr(
+        kv_cache_v2_module.Distributed,
+        "get",
+        staticmethod(lambda mapping: SimpleNamespace(allreduce=fake_allreduce)),
+    )
+
+    connector = _connector(capacity_only=False, enable_attention_dp=False)
+    connector.defers_staging_wb_admission = True
+    connector.shutdown.return_value = True
+    connector.reject_flat_only_scheduler.side_effect = lambda _n: events.append("reject_flat")
+    connector.warn_flat_scheduler_under_swa.side_effect = lambda _w: events.append("warn_swa")
+    connector.worker.register_kv_cache_layout.side_effect = lambda _l: events.append(
+        "register_layout"
+    )
+    executor = _connector_executor(_v2_cache(AttentionLayerConfig), connector=connector)
+    executor.dist = SimpleNamespace(
+        pp_size=1, cp_size=1, mapping=SimpleNamespace(world_size=2, rank=0)
+    )
+    executor._kv_connector_failed = False
+
+    if mode == "local-layout-error":
+        with pytest.raises(ValueError, match="local layout failed"):
+            executor._maybe_init_kv_connector_manager()
+        assert events == ["build_layout", "allreduce:1"]
+        connector.reject_flat_only_scheduler.assert_not_called()
+        connector.warn_flat_scheduler_under_swa.assert_not_called()
+        connector.worker.register_kv_cache_layout.assert_not_called()
+        connector.shutdown.assert_called_once_with()
+        assert executor.kv_connector_manager is None
+    elif mode == "peer-layout-error":
+        with pytest.raises(RuntimeError, match="KV connector layout setup"):
+            executor._maybe_init_kv_connector_manager()
+        assert events == ["build_layout", "allreduce:0"]
+        connector.reject_flat_only_scheduler.assert_not_called()
+        connector.warn_flat_scheduler_under_swa.assert_not_called()
+        connector.worker.register_kv_cache_layout.assert_not_called()
+        connector.shutdown.assert_called_once_with()
+        assert executor.kv_connector_manager is None
+    else:
+        executor._maybe_init_kv_connector_manager()
+        assert events == [
+            "build_layout",
+            "allreduce:0",
+            "reject_flat",
+            "warn_swa",
+            "register_layout",
+        ]
+        connector.shutdown.assert_not_called()
+        assert executor.kv_connector_manager is connector
+
+
+@pytest.mark.parametrize(
+    "shutdown_outcome",
+    [
+        pytest.param(KvCacheConnectorShutdownIncomplete("store close failed"), id="incomplete-exc"),
+        pytest.param(False, id="returns-false"),
+    ],
+)
+def test_v2_deferred_connector_unregistered_cleanup_retains_dma_and_preserves_error(
+    monkeypatch: pytest.MonkeyPatch,
+    shutdown_outcome: object,
+) -> None:
+    layout = SimpleNamespace(groups=[SimpleNamespace(window_size=None)])
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
+        lambda manager: layout,
+    )
+    retained: dict[int, PyExecutor] = {}
+    monkeypatch.setattr(py_executor_module, "_failed_kv_connector_executors", retained)
+
+    connector = _connector()
+    connector.defers_staging_wb_admission = True
+    connector.reject_flat_only_scheduler.side_effect = NotImplementedError("flat scheduler")
+    if isinstance(shutdown_outcome, BaseException):
+        connector.shutdown.side_effect = shutdown_outcome
+    else:
+        connector.shutdown.return_value = shutdown_outcome
+    executor = _connector_executor(_v2_cache(AttentionLayerConfig), connector=connector)
+    executor._kv_connector_failed = False
+
+    with pytest.raises(NotImplementedError, match="flat scheduler"):
+        executor._maybe_init_kv_connector_manager()
+
+    connector.shutdown.assert_called_once_with()
+    connector.worker.register_kv_cache_layout.assert_not_called()
+    assert executor._kv_connector_failed is True
+    assert executor.kv_connector_manager is connector
+    assert retained == {id(executor): executor}

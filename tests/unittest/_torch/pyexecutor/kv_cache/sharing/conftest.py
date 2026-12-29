@@ -52,9 +52,15 @@ class _RanksAgree:
 
     local_world_size = 1
 
+    def __init__(self, world_size: int) -> None:
+        self.world_size = world_size
+
     @staticmethod
     def allreduce(value, op=None):
         return value
+
+    def allgather(self, obj: object) -> list[object]:
+        return [obj] * self.world_size
 
 
 @contextmanager
@@ -65,7 +71,7 @@ def _collectives_for(mapping):
         return
     from tensorrt_llm._torch.distributed.communicator import Distributed
 
-    with patch.object(Distributed, "get", return_value=_RanksAgree()):
+    with patch.object(Distributed, "get", return_value=_RanksAgree(mapping.world_size)):
         yield
 
 

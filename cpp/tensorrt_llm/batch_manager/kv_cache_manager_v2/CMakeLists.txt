@@ -64,6 +64,7 @@ set(KV_CACHE_MANAGER_V2_SRCS
     kv_cache_manager_v2/copyEngine.cpp
     kv_cache_manager_v2/utils/copyUtils.cpp
     kv_cache_manager_v2/utils/copyUtils.cu
+    kv_cache_manager_v2/utils/diskIoCore.cpp
     kv_cache_manager_v2/tokenIdExt.cpp
     kv_cache_manager_v2/blockRadixTree.cpp
     kv_cache_manager_v2/batchedPageCopy.cu

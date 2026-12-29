@@ -1320,11 +1320,16 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                     [KVCacheDesc(capacity=0, history_length=0) for _ in range(ssm_floor_slots)]
                 ),
             ]
+        num_cold_ready_tiers = (
+            max(len(config.cache_tiers), 2)
+            if self._has_cold_cache_tier(kv_cache_config, config.cache_tiers)
+            else len(config.cache_tiers)
+        )
         result = replace(
             config,
             layers=layers,
             typical_step=typical_step,
-            cold_typical_step=self._cold_typical_step(kv_cache_config, len(config.cache_tiers)),
+            cold_typical_step=self._cold_typical_step(kv_cache_config, num_cold_ready_tiers),
             constraints=constraints,
             # SSM lifecycles require minimum-snapshot commit semantics. The
             # flag is harmless when reuse is disabled because no commits are

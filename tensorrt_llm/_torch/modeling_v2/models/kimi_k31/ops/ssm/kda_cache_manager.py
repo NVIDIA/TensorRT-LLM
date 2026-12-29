@@ -409,7 +409,11 @@ class K31HybridCacheManager(UnifiedDraftCacheMixin, _EngineKimiK3HybridCacheMana
         floor_tokens = self._draft_page_floor_tokens() + self._standalone_draft_reserve
         floor = BatchDesc([KVCacheDesc(capacity=floor_tokens, history_length=0)])
         config = replace(config, constraints=[*config.constraints, floor])
-        if self._draft_kv_factor == 2 and len(config.cache_tiers) > 1 and config.typical_step:
+        if (
+            self._draft_kv_factor == 2
+            and self._has_cold_cache_tier(self.kv_cache_config, config.cache_tiers)
+            and config.typical_step
+        ):
             # Keep one hot draft window per live sequence. Historical recurrent snapshots
             # still need their state slots, and their draft windows live on the cold tier.
             capacity = self._get_typical_request_capacity(self.kv_cache_config)

@@ -19,7 +19,7 @@ import sys
 import time
 import weakref
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -532,6 +532,10 @@ def _make_manager_for_cache_tier_test(
         fake_impl.buffer_grouping = [[BufferId(LayerId(0), Role.KEY)]]
         fake_impl.pool_group_descs = []
         fake_impl.get_layer_group_id.side_effect = lambda _: 0
+        fake_impl.get_quota.return_value = 0
+        fake_impl.committed_bytes.return_value = 0
+        fake_impl.sparse_backing_medium.return_value = None
+        fake_impl.get_num_bytes.return_value = 0
 
     module = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
     with (
@@ -2167,6 +2171,49 @@ def test_disk_secondary_tier_enables_eviction(tmp_path) -> None:
         GpuCacheTierConfig,
         DiskCacheTierConfig,
     ]
+
+
+@pytest.mark.cpu_only
+def test_disk_write_behind_mib_passed_to_disk_tier_config(tmp_path) -> None:
+    module = "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2"
+    impl = Mock()
+    with (
+        patch(
+            f"{module}.get_host_memory_limits",
+            return_value=HostMemoryLimits(1, float(64 << 30), float("inf")),
+        ),
+        patch(
+            f"{module}._read_cgroup_memory_snapshot",
+            return_value=SimpleNamespace(
+                host_available=64 << 30,
+                ancestors=(),
+                constraints=(),
+                verified=True,
+                unreadable_limit=False,
+            ),
+        ),
+        patch(f"{module}._disk_write_behind_snapshot", return_value=(0, 0, 0)),
+        patch(f"{module}.is_device_integrated", return_value=False),
+    ):
+        _manager, impl_constructor = _make_manager_for_cache_tier_test(
+            KvCacheConfig(
+                max_gpu_total_bytes=16 << 20,
+                host_cache_size=0,
+                disk_cache_size=16 << 20,
+                disk_cache_path=str(tmp_path),
+                disk_io_threads=2,
+                disk_write_behind_mib=2,
+            ),
+            [impl],
+        )
+
+    cache_tiers = impl_constructor.call_args.args[0].cache_tiers
+    assert [type(tier) for tier in cache_tiers] == [
+        GpuCacheTierConfig,
+        DiskCacheTierConfig,
+    ]
+    assert cache_tiers[1].num_io_threads == 2
+    assert cache_tiers[1].write_behind_bytes == 2 << 20
 
 
 def test_disk_init_failure_does_not_use_host_fallback(tmp_path) -> None:
@@ -5933,6 +5980,10 @@ def _index_mapper_capacity_for(
     fake_impl.buffer_grouping = [[BufferId(LayerId(0), Role.KEY)]]
     fake_impl.pool_group_descs = []
     fake_impl.get_layer_group_id.side_effect = lambda _: 0
+    fake_impl.get_quota.return_value = 0
+    fake_impl.committed_bytes.return_value = 0
+    fake_impl.sparse_backing_medium.return_value = None
+    fake_impl.get_num_bytes.return_value = 0
 
     @mock_target(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._build_base_config"
@@ -6011,6 +6062,21 @@ def _index_mapper_capacity_for(
                 "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._reserve_guard_page"
             )(lambda self: None),
         ),
+        patch(
+            f"{module}.get_host_memory_limits",
+            return_value=HostMemoryLimits(1, float(64 << 30), float("inf")),
+        ),
+        patch(
+            f"{module}._read_cgroup_memory_snapshot",
+            return_value=SimpleNamespace(
+                host_available=64 << 30,
+                ancestors=(),
+                constraints=(),
+                verified=True,
+                unreadable_limit=False,
+            ),
+        ),
+        patch(f"{module}._disk_write_behind_snapshot", return_value=(0, 0, 0)),
     ):
         manager = KVCacheManagerV2(
             # A quota must be set or __init__ asserts; the value is irrelevant here.
@@ -6355,6 +6421,7 @@ def _native_config_with_sparse_arena(
     host_history_budget: int = 0,
     host_pinnable_bytes: float = float("inf"),
     kv_connector_manager: object | None = None,
+    use_real_planner: bool = False,
 ) -> KVCacheManagerConfig:
     """Construct a manager that reserves ``arena_bytes`` for its arena and
     ``batch_buffer_bytes`` for its offload buffers, and plans
@@ -6374,6 +6441,10 @@ def _native_config_with_sparse_arena(
     fake_impl.buffer_grouping = [[BufferId(LayerId(0), Role.KEY)]]
     fake_impl.pool_group_descs = []
     fake_impl.get_layer_group_id.side_effect = lambda _: 0
+    fake_impl.get_quota.return_value = 0
+    fake_impl.committed_bytes.return_value = 0
+    fake_impl.sparse_backing_medium.return_value = None
+    fake_impl.get_num_bytes.return_value = 0
 
     @mock_target(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._build_base_config"
@@ -6394,12 +6465,24 @@ def _native_config_with_sparse_arena(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._plan_host_history_budget"
     )
     def plan_host_history_budget(
-        self: KVCacheManagerV2, kv_cache_config: KvCacheConfig, *, tokens_per_block: int
+        self: KVCacheManagerV2,
+        kv_cache_config: KvCacheConfig,
+        *,
+        tokens_per_block: int,
+        offload_error: Exception | None = None,
     ) -> None:
+        kv_cache_v2_module._raise_on_every_rank(
+            offload_error, self.mapping, "Sizing sparse KV cache offload"
+        )
         # Settles the budget only; the manager divides the device quota against it.
         self._host_history_budget = host_history_budget
         self._host_pinnable_bytes = host_pinnable_bytes
 
+    planner_patch = (
+        nullcontext()
+        if use_real_planner
+        else patch.object(KVCacheManagerV2, "_plan_host_history_budget", plan_host_history_budget)
+    )
     with (
         patch.dict(os.environ, {"TRTLLM_KV_GUARD_PAGE": "", "TRTLLM_KV_FRESH_PAGE_FILL": ""}),
         patch(f"{module}.IndexMapper"),
@@ -6463,7 +6546,7 @@ def _native_config_with_sparse_arena(
                 autospec=True,
             )
         ) as get_batch_buffer_bytes,
-        patch.object(KVCacheManagerV2, "_plan_host_history_budget", plan_host_history_budget),
+        planner_patch,
     ):
         KVCacheManagerV2(
             kv_cache_config or KvCacheConfig(max_gpu_total_bytes=budget, enable_block_reuse=False),
@@ -6557,7 +6640,7 @@ def test_offload_sizing_fails_on_every_rank_before_the_token_sync(
 ) -> None:
     ok, abort = int(_KVCacheManagerInitStatus.OK), int(_KVCacheManagerInitStatus.ABORT)
     dist = Mock()
-    # The config check passes everywhere; then sizing fails on some rank.
+    # The config check passes everywhere; then the real planner syncs offload_error first.
     dist.allreduce.side_effect = [ok, abort]
 
     with (
@@ -6575,9 +6658,10 @@ def test_offload_sizing_fails_on_every_rank_before_the_token_sync(
             budget=16 << 20,
             mapping=Mapping(world_size=2, rank=1, tp_size=2),
             sparse_kv_offload_config=SparseKvCacheOffloadConfig(),
+            use_real_planner=True,
         )
 
-    # Every rank stops after agreeing; none is left in the token sync.
+    # Every rank stops after agreeing; none enters _get_offload_sizing_config or token sync.
     this_rank = ok if arena_bytes == 0 else abort
     assert dist.allreduce.call_args_list == [
         call(ok, op=ReduceOp.MAX),
@@ -6655,6 +6739,11 @@ def test_automatic_host_tier_leaves_what_the_connector_pins(monkeypatch) -> None
         "get_host_memory_limits",
         (lambda mapping: HostMemoryLimits(2, float(2 * ((64 << 20) + (4 << 20))), float("inf"))),
     )
+    monkeypatch.setattr(kv_cache_v2_module, "_read_cgroup_memory_snapshot", lambda: None)
+    monkeypatch.setattr(kv_cache_v2_module, "_verified_local_host_identity", lambda: "node-0")
+    dist = Mock()
+    dist.allreduce.side_effect = lambda value, op=None: value
+    dist.allgather.side_effect = lambda item: [item, item]
     connector = SimpleNamespace(
         capacity_only=False,
         accepts_cache_tiers_below_gpu=True,
@@ -6663,9 +6752,19 @@ def test_automatic_host_tier_leaves_what_the_connector_pins(monkeypatch) -> None
         pinned_host_bytes=64 << 20,
     )
 
-    config = _native_config_with_sparse_arena(
-        arena_bytes=0, budget=16 << 20, kv_connector_manager=connector
-    )
+    with patch.object(
+        Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: dist)
+        ),
+    ):
+        config = _native_config_with_sparse_arena(
+            arena_bytes=0,
+            budget=16 << 20,
+            mapping=Mapping(world_size=2, rank=0, tp_size=2),
+            kv_connector_manager=connector,
+        )
 
     _, host_tier = config.cache_tiers
     assert host_tier.quota == int((4 << 20) * kv_cache_v2_module.AUTO_HOST_MEMORY_SHARE)
@@ -6755,8 +6854,10 @@ def test_automatic_host_tier_grows_into_unpinned_history(pinned: int, grown_to: 
 def test_host_tier_keeps_its_size_when_a_rank_cannot_grow_it() -> None:
     manager = _host_tier_growth_manager(2 << 30, world_size=2)
     dist = Mock()
-    # The ranks agree on the capacity and the 6 GiB target; another rank fails to grow.
-    dist.allreduce.side_effect = [64, 6 << 30, 0]
+    # The ranks agree on capacity (64), no active write-behind (0), the 6 GiB target,
+    # and that growth is needed (1); another rank fails to grow (0), every rank rolls
+    # back together (1), and rollback verification succeeds everywhere (1).
+    dist.allreduce.side_effect = [64, 0, 6 << 30, 1, 0, 1, 1]
 
     with (
         patch.object(
@@ -6779,6 +6880,15 @@ def test_host_tier_keeps_its_size_when_a_rank_cannot_grow_it() -> None:
             KvCacheConfig(), max_seq_len=1024, num_reserved_index_slots=0
         )
 
+    assert dist.allreduce.call_args_list == [
+        call(64, op=ReduceOp.MIN),
+        call(0, op=ReduceOp.MAX),
+        call(6 << 30, op=ReduceOp.MIN),
+        call(1, op=ReduceOp.MAX),
+        call(1, op=ReduceOp.MIN),
+        call(1, op=ReduceOp.MIN),
+        call(1, op=ReduceOp.MIN),
+    ]
     # Every rank goes back to the tier the ranks agreed on at construction.
     assert manager.impl.resize.call_args_list == [
         call(CACHE_LEVEL1, 6 << 30),
@@ -7125,7 +7235,7 @@ def test_sparse_ordinal_overflow_fails_startup_on_every_rank(local_overflow: boo
     dist = Mock()
     dist.allreduce.return_value = int(_KVCacheManagerInitStatus.ABORT)
     error_type = ValueError if local_overflow else RuntimeError
-    message = "unit_tokens=1" if local_overflow else "sequence-length check failed on another rank"
+    message = "unit_tokens=1" if local_overflow else "sizing config check failed on another rank"
     with (
         patch.object(
             Distributed,
@@ -7763,6 +7873,10 @@ def test_offload_hands_its_host_budget_to_the_manager(monkeypatch) -> None:
     fake_impl.buffer_grouping = [[BufferId(LayerId(0), Role.KEY)]]
     fake_impl.pool_group_descs = []
     fake_impl.get_layer_group_id.side_effect = lambda _: 0
+    fake_impl.get_quota.return_value = 0
+    fake_impl.committed_bytes.return_value = 0
+    fake_impl.sparse_backing_medium.return_value = None
+    fake_impl.get_num_bytes.return_value = 0
 
     @mock_target(
         "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2._build_base_config"

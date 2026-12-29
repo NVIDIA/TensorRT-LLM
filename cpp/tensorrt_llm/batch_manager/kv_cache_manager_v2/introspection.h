@@ -72,6 +72,10 @@ public:
     //! Total physical GPU VMM bytes currently owned by `manager`'s allocator (mapped + cached).
     static size_t gpuPhysicalBytes(KvCacheManager& manager);
 
+    //! Resident HOST_MEM payload bytes held by pools at `level` (for example sparse host-backed
+    //! pools inside GPU_LEVEL). Never counts GPU, disk, or remote backing.
+    static size_t levelHostCommittedBytes(KvCacheManager const& manager, CacheLevel level);
+
     //! Sizes of the cache and Batch observer registries, without inspecting the registered objects.
     static std::pair<size_t, size_t> livingCacheAndBatchCounts(KvCacheManager const& manager);
 
@@ -201,6 +205,10 @@ public:
     // Reaches StorageManager::computePoolGroupSlotsForBatch() (private) via friendship.
     static TypedVec<PoolGroupIndex, SlotCount> computeSlotsForBatch(KvCacheManager& manager, BatchDesc const& batch,
         int tokensPerBlock, std::optional<SwaScratchReuseConfig> const& swaScratchReuse);
+
+    //! Allocation-free native hot-tier minimum physical GPU bytes for `config`.
+    [[nodiscard]] static size_t hotTierMinQuotaBytes(
+        KVCacheManagerConfig const& config, size_t granularity = 0, int numLocalityDomains = 1);
 
     // White-box test hooks: mutate auto-tuner state so accuracy tests can force a
     // pool rebalance. Reach KvCacheManager's private members via friendship.

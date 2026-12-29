@@ -84,6 +84,103 @@ def delay_background_disk_writes_for_testing(seconds: float) -> None:
     _cpp().delay_background_disk_writes_for_testing(seconds)
 
 
+def disk_io_write_cap_stats_for_testing(reset: bool = False) -> dict[str, int]:
+    """How the async disk I/O pool shares its workers between reads and write pieces.
+
+    ``threads``, ``max_writers`` (workers that may run write pieces at once, 0: no cap), ``peak_writers`` (most
+    workers seen in write pieces at once), ``reads_past_capped_writes`` (reads started while a write waited at the
+    cap), and ``expired_write_holds`` (write pieces the deadline released).
+    All 0 without the pool. ``reset`` zeroes the event counters and restarts ``peak_writers`` at the currently
+    running write pieces.
+    """
+    return {k: int(v) for k, v in _cpp().disk_io_write_cap_stats_for_testing(reset).items()}
+
+
+def set_disk_io_max_write_threads_for_testing(max_writers: int) -> int:
+    """Let at most ``max_writers`` async disk I/O workers run write pieces at once (0: no cap).
+
+    Returns the previous cap (0: none), or 0 without the pool.
+    """
+    return int(_cpp().set_disk_io_max_write_threads_for_testing(max_writers))
+
+
+def hold_disk_write_pieces_for_testing(seconds: float) -> None:
+    """For the next ``seconds``, an async disk I/O worker that starts a write piece waits before writing, as a
+    buffered write blocked in the kernel would; the deadline releases them (0: release now; a later call also
+    releases writes held by an earlier one).
+
+    The deadline is kept in C++, so a test whose thread waits on the held writes is freed without a Python thread.
+    """
+    _cpp().hold_disk_write_pieces_for_testing(seconds)
+
+
+def disk_write_behind_pages_for_testing() -> int:
+    """Number of pages currently held in disk write-behind staging."""
+    return int(_cpp().disk_write_behind_pages_for_testing())
+
+
+def disk_write_behind_stats_for_testing(reset: bool = False) -> dict[str, int]:
+    """Return disk write-behind staging, buffer-pool, quota, and failure statistics."""
+    return {k: int(v) for k, v in _cpp().disk_write_behind_stats_for_testing(reset).items()}
+
+
+def disk_write_behind_process_capacity_bytes() -> int:
+    """Active process-wide disk write-behind staging cap in bytes (0 when unconfigured or disabled)."""
+    cpp_introspection = _cpp_introspection_module()
+    if cpp_introspection is None or not hasattr(
+        cpp_introspection, "disk_write_behind_process_capacity_bytes"
+    ):
+        return 0
+    return int(cpp_introspection.disk_write_behind_process_capacity_bytes())
+
+
+def disk_write_behind_host_budget_snapshot() -> dict[str, int]:
+    """Return production disk write-behind host-budget snapshot.
+
+    Contains ``process_capacity_bytes``, ``active_positive_instances``, and ``resident_bytes``
+    (physically resident staging bytes only, excluding transient allocating/releasing bytes).
+    """
+    cpp_introspection = _cpp_introspection_module()
+    if cpp_introspection is None:
+        return {
+            "process_capacity_bytes": 0,
+            "active_positive_instances": 0,
+            "resident_bytes": 0,
+        }
+    if hasattr(cpp_introspection, "disk_write_behind_host_budget_snapshot"):
+        return {
+            k: int(v) for k, v in cpp_introspection.disk_write_behind_host_budget_snapshot().items()
+        }
+    if hasattr(cpp_introspection, "disk_write_behind_stats_for_testing"):
+        stats = cpp_introspection.disk_write_behind_stats_for_testing(False)
+        return {
+            "process_capacity_bytes": int(stats.get("process_capacity_bytes", 0)),
+            "active_positive_instances": int(stats.get("active_positive_instances", 0)),
+            "resident_bytes": int(stats.get("live_allocated_bytes", 0))
+            + int(stats.get("free_bytes", 0)),
+        }
+    return {
+        "process_capacity_bytes": 0,
+        "active_positive_instances": 0,
+        "resident_bytes": 0,
+    }
+
+
+def set_disk_write_behind_for_testing(bytes_cap: int) -> None:
+    """Override the process-wide disk write-behind staging cap in bytes (0: off, resets process cap)."""
+    _cpp().set_disk_write_behind_for_testing(bytes_cap)
+
+
+def delay_disk_write_behind_flushes_for_testing(seconds: float) -> None:
+    """Delay write-behind flushes by ``seconds`` (0: no delay)."""
+    _cpp().delay_disk_write_behind_flushes_for_testing(seconds)
+
+
+def wait_for_disk_io_for_testing() -> None:
+    """Wait until the process-wide async disk I/O pool has no queued or running work."""
+    _cpp().wait_for_disk_io_for_testing()
+
+
 def create_test_padding_cold_page_codec(cold_page_bytes_by_layer: dict[int, int]) -> Any:
     """Create the private native padding codec used by cold-tier end-to-end tests."""
     return _cpp().create_test_padding_cold_page_codec(cold_page_bytes_by_layer)
@@ -301,6 +398,21 @@ def level_pool_groups(manager: Any, cache_level: int) -> list[tuple[int, int, li
         (int(slots), int(slot_bytes), list(life_cycles))
         for slots, slot_bytes, life_cycles in _cpp().level_pool_groups(manager, cache_level)
     ]
+
+
+def level_host_committed_bytes(manager: Any, cache_level: int) -> int:
+    """Return resident HOST_MEM payload bytes held by host-backed pools at ``cache_level``."""
+    return int(_cpp().level_host_committed_bytes(manager, cache_level))
+
+
+def gpu_physical_bytes(manager: Any) -> int:
+    """Return total physical GPU VMM bytes currently owned by ``manager``'s allocator."""
+    return int(_cpp().gpu_physical_bytes(manager))
+
+
+def hot_tier_min_quota_bytes(config: Any, granularity: int = 0, num_domains: int = 1) -> int:
+    """Return minimum physical GPU bytes required by ``config``'s hot tier (allocation-free)."""
+    return int(_cpp().hot_tier_min_quota_bytes(config, int(granularity), int(num_domains)))
 
 
 def disk_copy_counters(manager: Any) -> dict[str, int]:

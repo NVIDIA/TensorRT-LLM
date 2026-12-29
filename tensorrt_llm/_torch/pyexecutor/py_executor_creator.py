@@ -2094,9 +2094,21 @@ def _create_py_executor(
                         # Expansion declined (for example GPU allocation
                         # granularity mismatch) or a tier resize was rejected;
                         # tear down and rebuild the final managers.
-                        kv_cache_creator.teardown_managers(resources)
-                        gc.collect()
-                        torch.cuda.empty_cache()
+                        from .kv_cache.kv_cache_manager_v2 import \
+                            _raise_on_every_rank
+
+                        teardown_error: Optional[BaseException] = None
+                        try:
+                            kv_cache_creator.teardown_managers(resources)
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                        except BaseException as exc:
+                            teardown_error = exc
+                        _raise_on_every_rank(
+                            teardown_error,
+                            mapping,
+                            "KV cache manager teardown after expansion rollback",
+                        )
                         kv_cache_creator._max_seq_len = model_engine_max_seq_len
                         kv_cache_creator.build_managers(resources, False)
                 else:
@@ -2141,13 +2153,26 @@ def _create_py_executor(
                 py_executor.rebind_resources(execution_resources)
         except BaseException as error:
             # Also past the final build, whose target manager's shutdown would withdraw the donation unmarked.
-            kv_cache_creator.close_remote_donor(error)
+            try:
+                kv_cache_creator.close_remote_donor(error)
+            except BaseException as cleanup_err:
+                logger.error(
+                    f"Secondary error while closing remote donor after startup failure: {cleanup_err}"
+                )
             try:
                 if reuse_kv_cache_manager and py_executor.resource_manager is None:
                     kv_cache_creator.teardown_managers(resources)
-            finally:
+            except BaseException as cleanup_err:
+                logger.error(
+                    f"Secondary error while tearing down KV cache managers after startup failure: {cleanup_err}"
+                )
+            try:
                 py_executor.shutdown()
-            raise
+            except BaseException as cleanup_err:
+                logger.error(
+                    f"Secondary error while shutting down PyExecutor after startup failure: {cleanup_err}"
+                )
+            raise error
 
     torch_mem_fraction = _adjust_torch_mem_fraction(
         runtime_hooks_of(model_engine.model).torch_mem_safety_margin)

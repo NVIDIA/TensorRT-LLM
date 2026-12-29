@@ -496,12 +496,18 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   that host slot must merge `pendingDiskWrite()` into the slot's ready event.
   Write-through takes free disk slots only, never evicts or reclaims, and a
   failure skips the copy instead of failing the eviction that triggered it.
-- Async disk I/O (`utils/copyUtils.cpp`, `disk_io_threads`) is a process-wide
-  pool that starts at the first nonzero value and lives for the process. A
-  transfer is split into 4 MiB pieces; the stream waits on a completion flag in
-  device-mapped host memory with `cuStreamWaitValue64`, or in a host function
-  when that is unavailable or fails. Pieces are served reads first, then
-  required writes, then background writes, with aging so no queue starves.
+- Async disk I/O (`utils/copyUtils.cpp`, `utils/diskIoCore.cpp`, `disk_io_threads`)
+  is a process-wide pool that starts at the first nonzero value and lives for the
+  process. A transfer is split into 4 MiB pieces; the stream waits on a completion
+  flag in device-mapped host memory with `cuStreamWaitValue64`, or in a host function
+  when that is unavailable or fails. Pieces are served reads first, then required
+  writes, then background writes, with aging so no queue starves. Setting
+  `TLLM_KV_DISK_IO_MAX_WRITE_THREADS` (> 0) caps concurrent disk writers so reads
+  keep dedicated workers. When `DiskCacheTierConfig::writeBehindBytes > 0`
+  (`disk_write_behind_mib`), `DiskWriteBehindCore` stages evictions into a bounded
+  process-wide buffer pool (first positive value locks the cap; zero-quota instances
+  bypass staging) and versions every `(fd, fileGeneration, pos)` slot so reads serve
+  from staging or fail closed (`kFailed` / `Poison`) instead of exposing stale bytes.
 
 ### Remote cache levels
 

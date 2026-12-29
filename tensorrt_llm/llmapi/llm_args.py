@@ -7748,6 +7748,19 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "them, which saves the most writes; lower values keep more distinct blocks on disk when disk capacity, "
         "not write bandwidth, limits reuse. Only used by KV cache manager v2 with a disk cache."
     )
+    disk_write_behind_mib: _StrictNonNegativeInt = Field(
+        default=0,
+        le=1 << 20,
+        status="prototype",
+        description=
+        "Process-wide host memory budget, in MiB, for asynchronous disk write-behind staging "
+        "(0 disables it; maximum 1048576 MiB). Evictions from host memory to disk copy pages "
+        "into staged host buffers so host slots can be reused without waiting for disk writes "
+        "to finish. The first positive value sets the process cap; later positive instances "
+        "share it up to min(declared, cap), while instances with 0 bypass write-behind. "
+        "Requires `use_kv_cache_manager_v2`, `disk_cache_size` > 0, `disk_io_threads` > 0, "
+        "and an explicit non-negative `host_cache_size`. Only used by KV cache manager v2 "
+        "with a disk cache.")
     cross_kv_cache_fraction: Optional[float] = Field(
         default=None,
         description=
@@ -8256,6 +8269,19 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                     "kv_cache_config.use_kv_cache_manager_v2=True.")
         return self
 
+    def _v2_only_disk_options(self) -> list[str]:
+        return [
+            name for name, value in (
+                ("disk_io_threads", self.disk_io_threads > 0),
+                ("disk_keep_copy_after_restore",
+                 self.disk_keep_copy_after_restore),
+                ("disk_write_through", self.disk_write_through),
+                ("disk_protected_copy_fraction",
+                 self.disk_protected_copy_fraction != 1.0),
+                ("disk_write_behind_mib", self.disk_write_behind_mib > 0),
+            ) if value
+        ]
+
     @model_validator(mode='after')
     def validate_disk_cache_config(self):
         if self.disk_cache_size is not None and self.disk_cache_size > 0:
@@ -8271,16 +8297,16 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.disk_write_through requires disk_io_threads > 0"
             )
-        disk_options = [
-            name for name, value in (
-                ("disk_io_threads", self.disk_io_threads > 0),
-                ("disk_keep_copy_after_restore",
-                 self.disk_keep_copy_after_restore),
-                ("disk_write_through", self.disk_write_through),
-                ("disk_protected_copy_fraction",
-                 self.disk_protected_copy_fraction != 1.0),
-            ) if value
-        ]
+        if self.disk_write_behind_mib > 0:
+            if self.disk_io_threads == 0:
+                raise ValueError(
+                    "kv_cache_config.disk_write_behind_mib requires disk_io_threads > 0"
+                )
+            if self.host_cache_size is None or self.host_cache_size < 0:
+                raise ValueError(
+                    "kv_cache_config.disk_write_behind_mib requires an explicit "
+                    "non-negative host_cache_size")
+        disk_options = self._v2_only_disk_options()
         if disk_options:
             if not self.disk_cache_size:
                 raise ValueError(

@@ -59,8 +59,26 @@ static void dispatchCopy(std::vector<CopyTask> const& tasks, size_t numBytes, CU
     else if constexpr (DstTier == G && SrcTier == H) cuCheck(copyHostToDevice(std::move(t), static_cast<ssize_t>(numBytes), stream));
     else if constexpr (DstTier == H && SrcTier == G) cuCheck(copyDeviceToHost(std::move(t), static_cast<ssize_t>(numBytes), stream));
     else if constexpr (DstTier == H && SrcTier == H) cuCheck(copyHostToHost(std::move(t), static_cast<ssize_t>(numBytes), stream));
-    else if constexpr (DstTier == D && SrcTier == D) cuCheck(copyDiskToDisk(std::move(t), static_cast<ssize_t>(numBytes), stream));
-    else if constexpr (DstTier == H && SrcTier == D) cuCheck(copyDiskToHost(std::move(t), static_cast<ssize_t>(numBytes), stream));
+    else if constexpr (DstTier == D && SrcTier == D)
+    {
+        CUresult const r = copyDiskToDisk(std::move(t), static_cast<ssize_t>(numBytes), stream);
+        if (r != CUDA_SUCCESS && consumeLastDiskPreflightRejected())
+        {
+            rejectIfPoisoned("copyDiskToDisk");
+            throw DiskPageFailedError(r);
+        }
+        cuCheck(r);
+    }
+    else if constexpr (DstTier == H && SrcTier == D)
+    {
+        CUresult const r = copyDiskToHost(std::move(t), static_cast<ssize_t>(numBytes), stream);
+        if (r != CUDA_SUCCESS && consumeLastDiskPreflightRejected())
+        {
+            rejectIfPoisoned("copyDiskToHost");
+            throw DiskPageFailedError(r);
+        }
+        cuCheck(r);
+    }
     else if constexpr (DstTier == D && SrcTier == H) cuCheck(copyHostToDisk(std::move(t), static_cast<ssize_t>(numBytes), stream));
     // clang-format on
 }

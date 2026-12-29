@@ -903,6 +903,13 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
             "block_reuse_config.swa_endpoint_rewind_tokens requires KV cache "
             "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
             "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
+    if not use_v2:
+        disk_options = llm_args.kv_cache_config._v2_only_disk_options()
+        if disk_options:
+            raise ValueError(
+                f"kv_cache_config.{', '.join(disk_options)} requires KV cache "
+                "manager v2, but use_kv_cache_manager_v2='auto' resolved to V1. "
+                "Set kv_cache_config.use_kv_cache_manager_v2=True explicitly.")
     if (not use_v2 and
             llm_args.kv_cache_config.block_reuse_config.enable_branch_snapshot):
         raise ValueError(

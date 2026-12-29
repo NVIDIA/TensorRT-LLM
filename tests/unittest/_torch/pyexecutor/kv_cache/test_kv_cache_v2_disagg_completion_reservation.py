@@ -1858,7 +1858,9 @@ def test_in_place_expansion_measures_the_final_pool() -> None:
     # The profiling pool holds 128 pages; the serving pool holds 160.
     expanded = _estimation_manager([128, 160])
     assert expanded.completion_capacity() == 128
-    config = KvCacheConfig(use_kv_cache_manager_v2=True, max_gpu_total_bytes=512 << 20)
+    config = KvCacheConfig(
+        use_kv_cache_manager_v2=True, max_gpu_total_bytes=512 << 20, host_cache_size=0
+    )
 
     assert expanded.expand_from_estimation(config, max_seq_len=4112) is True
 

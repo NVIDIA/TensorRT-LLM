@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import sys
 import types
+from pathlib import Path
 from typing import Any, Optional
 
 import pytest
@@ -1776,7 +1777,9 @@ def test_early_donor_rank_gate_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.cpu_only
-def test_constructor_donor_ranks_host_tier_sizing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_constructor_donor_ranks_host_tier_sizing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """KVCacheManagerV2.__init__ subtracts only unstarted donating co-located ranks when donor.ranks is set."""
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
 
@@ -1784,29 +1787,81 @@ def test_constructor_donor_ranks_host_tier_sizing(monkeypatch: pytest.MonkeyPatc
     donor_size = 10 * gib
     gpu_quota = 40 * gib
     mem_available = 60 * gib
-    host = kv2_mod._local_host_identity()
+    host = "test-host-boot-id"
+
+    def _make_fake_dist(
+        local_world_size: int,
+        rank: int,
+        peer_budget_entries: list[tuple[object, ...]],
+        *,
+        peer_gate_votes: list[int],
+    ) -> tuple[types.SimpleNamespace, list[int]]:
+        gate_seen: list[int] = []
+        max_call_idx = 0
+
+        def allgather(item: tuple[object, ...]) -> list[tuple[object, ...]]:
+            if len(item) == 8:
+                return [
+                    item if i == rank else peer_budget_entries[i]
+                    for i in range(len(peer_budget_entries))
+                ]
+            if len(item) == 4:
+                return [
+                    item if i == rank else ((), False, False, False)
+                    for i in range(len(peer_budget_entries))
+                ]
+            return [item for _ in peer_budget_entries]
+
+        def allreduce(v: object, op: object = None, **_kw: object) -> object:
+            nonlocal max_call_idx
+            # Preserve caller's actual submission for each collective phase:
+            # 1) sizing gate MAX, 2) stale-release MAX, 3) Stage D writer/error MAX,
+            # 4) init-status MAX (kept separate from gate/release/writer votes).
+            if op == kv2_mod.ReduceOp.MAX:
+                idx = max_call_idx
+                max_call_idx += 1
+                if idx == 0:
+                    votes = [
+                        int(v) if i == rank else peer_gate_votes[i]
+                        for i in range(len(peer_gate_votes))
+                    ]
+                    gate_seen.extend(votes)
+                    return max(votes)
+                return v
+            return v
+
+        return (
+            types.SimpleNamespace(
+                local_world_size=local_world_size,
+                allgather=allgather,
+                allreduce=allreduce,
+            ),
+            gate_seen,
+        )
 
     # 4 co-located ranks, donor.ranks=[0, 2]: rank 0 already started, ranks 1 & 3 skipped, rank 2 pending.
     # Subtracting only the 1 pending donor leaves 50 GiB available (vs 20 GiB if 4*10 GiB subtracted).
     entries = [
-        (host, True, True),
-        (host, False, False),
-        (host, True, False),
-        (host, False, False),
+        (True, host, 0, 0, False, False, 0, 0),
+        (True, host, 0, 0, False, False, 0, 0),
+        (True, host, donor_size, 0, True, False, 0, 0),
+        (True, host, 0, 0, False, False, 0, 0),
     ]
-    fake_dist = types.SimpleNamespace(
-        local_world_size=4,
-        allgather=lambda _v: entries,
-        allreduce=lambda v, **_kw: v,
-    )
+    fake_dist, gate_seen = _make_fake_dist(4, 1, entries, peer_gate_votes=[0, 0, 1, 0])
     monkeypatch.setattr(kv2_mod.Distributed, "get", staticmethod(lambda _m: fake_dist))
+    monkeypatch.setattr(kv2_mod, "_verified_local_host_identity", lambda: host)
+    monkeypatch.setattr(kv2_mod, "_read_cgroup_memory_snapshot", lambda: None)
     monkeypatch.setattr(
         kv2_mod,
         "get_host_memory_limits",
         lambda _m: kv2_mod.HostMemoryLimits(4, float(mem_available), float("inf")),
     )
+
+    class _FakeCudaStream:
+        cuda_stream = 0
+
     monkeypatch.setattr(kv2_mod, "is_device_integrated", lambda: False)
-    monkeypatch.setattr(torch.cuda, "Stream", lambda: types.SimpleNamespace(cuda_stream=0))
+    monkeypatch.setattr(torch.cuda, "Stream", _FakeCudaStream)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
     class _CapturedQuota(Exception):
@@ -1821,6 +1876,7 @@ def test_constructor_donor_ranks_host_tier_sizing(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(KVCacheManagerV2, "_allocate_cache_pools", capture_alloc)
     monkeypatch.setattr(KVCacheManagerV2, "_add_remote_level", lambda self, _rc, _tiers: None)
+    monkeypatch.setattr(KVCacheManagerV2, "_report_unstarted_donation", lambda self, _err: None)
 
     expected_host_quota = kv2_mod._compute_auto_host_tier_quota(
         gpu_quota,
@@ -1845,7 +1901,7 @@ def test_constructor_donor_ranks_host_tier_sizing(monkeypatch: pytest.MonkeyPatc
             KvCacheConfig(
                 max_gpu_total_bytes=gpu_quota,
                 remote_cache_config=RemoteCacheConfig(
-                    directory="d", donor=RemoteDonorConfig(size=donor_size, ranks=[0, 2])
+                    directory=str(tmp_path), donor=RemoteDonorConfig(size=donor_size, ranks=[0, 2])
                 ),
             ),
             CacheType.SELF,
@@ -1860,15 +1916,16 @@ def test_constructor_donor_ranks_host_tier_sizing(monkeypatch: pytest.MonkeyPatc
             vocab_size=1024,
             execution_stream=types.SimpleNamespace(cuda_stream=0),
         )
+    assert gate_seen == [0, 0, 1, 0]
     assert exc_info.value.host_quota == expected_host_quota
 
-    # Defense in depth: even if foreign containers collide on host identity,
-    # donors_to_subtract is clamped to the physical local_ranks count (4), never aborting init.
-    colliding_entries = [(host, True, False)] * 8
-    fake_dist_collide = types.SimpleNamespace(
-        local_world_size=4,
-        allgather=lambda _v: colliding_entries,
-        allreduce=lambda v, **_kw: v,
+    # Two-host eight-donor control with unavailable boot IDs: at most local_ranks (4) donors
+    # can reside on this host, so 4*10 GiB is subtracted from 60 GiB (giving 2.5 GiB) rather
+    # than aborting on 8*10 GiB > 60 GiB.
+    monkeypatch.setattr(kv2_mod, "_verified_local_host_identity", lambda: None)
+    unverified_entries = [(True, None, donor_size, 0, True, False, 0, 0)] * 8
+    fake_dist_collide, gate_seen_collide = _make_fake_dist(
+        4, 1, unverified_entries, peer_gate_votes=[1] * 8
     )
     monkeypatch.setattr(kv2_mod.Distributed, "get", staticmethod(lambda _m: fake_dist_collide))
     with pytest.raises(_CapturedQuota) as exc_collide:
@@ -1876,7 +1933,8 @@ def test_constructor_donor_ranks_host_tier_sizing(monkeypatch: pytest.MonkeyPatc
             KvCacheConfig(
                 max_gpu_total_bytes=gpu_quota,
                 remote_cache_config=RemoteCacheConfig(
-                    directory="d", donor=RemoteDonorConfig(size=donor_size, ranks=[0, 2, 4, 6])
+                    directory=str(tmp_path),
+                    donor=RemoteDonorConfig(size=donor_size, ranks=list(range(8))),
                 ),
             ),
             CacheType.SELF,
@@ -1891,6 +1949,7 @@ def test_constructor_donor_ranks_host_tier_sizing(monkeypatch: pytest.MonkeyPatc
             vocab_size=1024,
             execution_stream=types.SimpleNamespace(cuda_stream=0),
         )
+    assert gate_seen_collide == [1] * 8
     assert exc_collide.value.host_quota == wrong_all_ranks_quota
 
 

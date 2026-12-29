@@ -190,6 +190,8 @@ class KvCacheLayout:
     #: keep them in that encoding. None when the cache keeps cold pages as-is,
     #: or when a host, disk or remote tier of the cache runs the codec itself.
     page_codec: Optional[KvCachePageCodec] = None
+    #: The distributed mapping of the KV cache manager that produced this layout.
+    mapping: Optional[object] = None
 
     def group(self, layer_group_id: int) -> KvCacheLayerGroupLayout:
         for group in self.groups:
@@ -364,4 +366,5 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
         groups=tuple(groups),
         dtype=dtype,
         page_codec=page_codec,
+        mapping=getattr(manager, "mapping", None),
     )
