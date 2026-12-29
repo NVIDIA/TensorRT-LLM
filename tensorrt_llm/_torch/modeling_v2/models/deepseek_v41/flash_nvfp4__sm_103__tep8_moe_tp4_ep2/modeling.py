@@ -97,6 +97,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_remote_tail import (
     SOURCE,
+    csa2_disagg_role,
     csa2_remote_tail_floors,
     csa2_remote_tail_mode,
     csa2_remote_tail_policy,
@@ -1624,9 +1625,9 @@ class ModelingV2Core(DecoderModel):
 
     def __init__(self, model_config: ModelConfig):
         super().__init__(model_config)
-        csa2_mxfp8_gemm_tune_rows(
-            csa2_mxfp8_graph_rows(model_config)
-        )  # CUDA-graph step rows: MXFP8 GEMM tactics tuned at warm-up
+        # CUDA-graph step rows: MXFP8 GEMM tactics tuned at warm-up
+        graph_rows = csa2_mxfp8_graph_rows(model_config)
+        csa2_mxfp8_gemm_tune_rows(graph_rows)
         cfg = model_config.pretrained_config
         self.cfg = cfg
         self.mapping = model_config.mapping
@@ -1634,6 +1635,37 @@ class ModelingV2Core(DecoderModel):
             self.mapping.split_tp_replicas(2, moe_tp_size=4, moe_ep_size=2)
             if self.mapping.tp_size == 16
             else self.mapping
+        )
+        # Facts of the deployment, fixed here and passed to the layers and ops that depend on them; per-step code
+        # compares only the step's token count with what they fix.
+        self.sm103 = get_sm_version() == 103
+        # TP16: two TP8 attention replicas over MoE TP4 x EP4
+        self.tp16_replicas = (
+            self.attn_mapping is not self.mapping
+            and self.mapping.tp_size == 16
+            and self.mapping.moe_tp_size == self.mapping.moe_ep_size == 4
+        )
+        # every step holds one request, and the one decode CUDA graph is of batch 1
+        graph_batches = tuple(model_config.cuda_graph_batch_sizes)
+        self.single_request = model_config.max_batch_size == 1 and graph_batches == (1,)
+        spec = model_config.spec_config
+        # the embedded DSpark drafter proposes five tokens, verified by rejection sampling
+        self.dspark_k5_rs = bool(
+            spec is not None
+            and spec.spec_dec_mode.is_dspark()
+            and spec.draft_is_embedded_in_target
+            and spec.max_draft_len == spec.block_size == 5
+            and spec.use_rejection_sampling
+        )
+        self.generation_role = csa2_disagg_role() == "generation"
+        self.six_rows = 6 in graph_rows
+        # the low-latency generation server: one request of six verify rows per decode step on SM103
+        self.ll_decode = (
+            self.sm103
+            and self.generation_role
+            and self.single_request
+            and self.dspark_k5_rs
+            and self.six_rows
         )
         self.hc = cfg.hc_mult
         self.norm_eps = cfg.rms_norm_eps
