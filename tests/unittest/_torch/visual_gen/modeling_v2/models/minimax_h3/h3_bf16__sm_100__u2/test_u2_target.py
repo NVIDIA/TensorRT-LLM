@@ -397,11 +397,10 @@ def test_u2_sm100_cuda_ops_parity_against_reference() -> None:
 
     # 4. Hybrid poly+SFU DiT attention (normal + extreme-norm heads, exercising compiled CuTe hybrid kernel)
     def _make_qk_max(qt: torch.Tensor, kt: torch.Tensor) -> torch.Tensor:
-        qn = qt.float().norm(dim=-1).amax(dim=(0, 1))
-        kn = kt.float().norm(dim=-1).amax(dim=(0, 1))
-        q_inf = qt.float().abs().amax(dim=(0, 1, 3))
-        k_inf = kt.float().abs().amax(dim=(0, 1, 3))
-        return torch.stack((torch.stack((qn, kn)), torch.stack((q_inf, k_inf)))).contiguous()
+        q_sq = qt.float().pow(2).sum(dim=-1).amax(dim=(0, 1))
+        k_sq = kt.float().pow(2).sum(dim=-1).amax(dim=(0, 1))
+        pair = torch.stack((q_sq, k_sq), dim=0)
+        return torch.stack((pair, pair), dim=0).contiguous()
 
     qk_max_norm = _make_qk_max(q, k)
     torch.testing.assert_close(
