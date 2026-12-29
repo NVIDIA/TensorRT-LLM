@@ -157,9 +157,12 @@ For video, `Inference.Generate` accepts the TensorRT-LLM extension
 `extra["media_io_kwargs"]`, for example `{"video": {"num_frames": 8}}`.
 Request sampling options override `--media_io_kwargs`, which overrides model preferences.
 The request can lower the server's `max_decoded_frame_bytes` limit but cannot raise it.
-Before allocating indices, the loader rejects selections above 32,768 frames
-or the frame buffer limit. It checks the decoded dimensions again before
-allocating the frame buffer.
+OpenEngine always supplies a memory budget. With a byte limit or a memory
+reserver, the loader rejects selections above 32,768 frames or the applicable
+buffer limit. Without either, the loader imposes no fixed index limit.
+It checks the uniform count before allocating indices. A model can select
+fewer frames than the request allows. The loader bounds that selection and
+checks the decoded dimensions again before allocating the frame buffer.
 Setting only `fps` or `num_frames` on a request resets the other to its loader
 default. Only the server can enable fast seek. OpenEngine returns
 `INVALID_ARGUMENT` for unsupported or malformed options. Valid video options

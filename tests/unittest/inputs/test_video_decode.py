@@ -539,10 +539,57 @@ def test_invalid_container_clock_is_rejected_before_decode(
 
 
 def test_video_index_limit_precedes_sampling_without_a_byte_limit() -> None:
-    selector = Mock(return_value=[0])
+    reserver = _ReservationLog()
+    with patch.object(media_io, "uniform_video_frame_indices") as uniform:
+        with pytest.raises(ValueError, match="index limit"):
+            media_io._select_video_frame_indices(
+                2**31 - 1, 30, -1, 30, None, decoded_memory_reserver=reserver
+            )
+        uniform.assert_not_called()
+
+    selector = Mock(return_value=[0] * 32769)
     with pytest.raises(ValueError, match="index limit"):
-        media_io._select_video_frame_indices(2**31 - 1, 30, -1, 30, selector)
-    selector.assert_not_called()
+        media_io._select_video_frame_indices(
+            2**31 - 1, 30, -1, 30, selector, decoded_memory_reserver=reserver
+        )
+    selector.assert_called_once_with(2**31 - 1, 30, 32769)
+
+
+def test_video_without_memory_bounds_selects_all_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    capture = _SparseVideoCapture(40_000, None)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _: capture)
+    uniform = media_io.uniform_video_frame_indices
+    indices: list[int] = []
+
+    def sample(total: int, count: int) -> list[int]:
+        nonlocal indices
+        indices = uniform(total, count)
+        # Pass only the first index to the capture double.
+        return indices[:1]
+
+    monkeypatch.setattr(media_io, "uniform_video_frame_indices", sample)
+    video = _load_video_by_cv2("clip.mp4", num_frames=0, fps=0)
+    assert len(indices) == 40_000
+    assert all(index == position for position, index in enumerate(indices))
+    assert video.metadata["frames_indices"] == [0]
+
+
+def test_chat_video_uncapped_budget_allows_small_selection(sample_video_path: str) -> None:
+    from tensorrt_llm.serve.chat_utils import _make_media_io
+
+    capture = cv2.VideoCapture(sample_video_path)
+    long_clip = Mock(wraps=capture)
+    long_clip.get.side_effect = lambda key: (
+        36000 if key == cv2.CAP_PROP_FRAME_COUNT else capture.get(key)
+    )
+    selector = Mock(return_value=[0, 5, 10, 15])
+    loader = _make_media_io(
+        "video", None, {"video": {"num_frames": 0, "select_video_frames": selector}}
+    )
+    with patch.object(cv2, "VideoCapture", return_value=long_clip):
+        video = loader.load_file(sample_video_path)
+    selector.assert_called_once_with(36000, 30, 36000)
+    assert video.metadata["frames_indices"] == [0, 5, 10, 15]
 
 
 def test_video_limit_precedes_frame_selection(sample_video_path: str) -> None:

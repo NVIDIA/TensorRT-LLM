@@ -1402,6 +1402,40 @@ async def test_video_budget_precedes_index_allocation(image_video_llm, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_video_byte_limit_applies_to_selected_frames(image_video_llm, monkeypatch) -> None:
+    cv2 = pytest.importorskip("cv2")
+    frame = np.zeros((1, 1, 3), dtype=np.uint8)
+    capture = SimpleNamespace(
+        isOpened=lambda: True,
+        get=lambda key: 10 if key == cv2.CAP_PROP_FRAME_COUNT else 1,
+        grab=lambda: True,
+        retrieve=lambda _: (True, frame),
+        release=lambda: None,
+    )
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *_: capture)
+    monkeypatch.setattr(media_io, "_select_cv2_stream_buffered_backend", lambda: cv2.CAP_FFMPEG)
+
+    indices = [0, 3, 6, 9]
+
+    def select_frames(count: int, fps: float, cap: int) -> list[int]:
+        assert (count, fps, cap) == (10, 1, 5)
+        return indices
+
+    monkeypatch.setattr(
+        request_mapping.INPUT_PROCESSOR_REGISTRY, "video_frame_selector", lambda _: select_frames
+    )
+    request = generation_pb2.GenerateRequest(prompt="<video_1>")
+    request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+    options = {"num_frames": 10, "max_decoded_frame_bytes": 4 * 2 * frame.nbytes}
+    request.extra.update({"media_io_kwargs": {"video": options}})
+    mapped = await request_mapping._input_from_request(request, image_video_llm)
+    assert mapped["multi_modal_data"]["video"][0].metadata["frames_indices"] == [0, 3, 6, 9]
+    indices.append(9)
+    with pytest.raises(ValueError, match="Decoded video frame buffers"):
+        await request_mapping._input_from_request(request, image_video_llm)
+
+
+@pytest.mark.asyncio
 async def test_video_server_defaults_are_request_local(image_video_llm, monkeypatch):
     async def load(loader, data):
         return loader._num_frames, loader._fps, loader._enable_fast_seek

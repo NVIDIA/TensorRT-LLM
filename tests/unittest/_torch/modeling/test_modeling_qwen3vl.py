@@ -2240,6 +2240,9 @@ def test_qwen_select_frames_on_source_timeline(model: str) -> None:
 
 @pytest.mark.cpu_only
 def test_qwen2_video_selection_follows_checkpoint_sampling() -> None:
+    from tensorrt_llm.inputs.media_io import _select_video_frame_indices
+    from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY
+
     processor = _make_qwen_media_processor("qwen2.5")
     component = processor.processor.video_processor
     assert not component.do_sample_frames
@@ -2250,6 +2253,14 @@ def test_qwen2_video_selection_follows_checkpoint_sampling() -> None:
     assert _select_qwen_frames(processor, component, {}, 60, 30, 10) == list(range(0, 60, 6))
     # The rule rounds a count to temporal patches, within an odd cap.
     assert _select_qwen_frames(processor, component, {}, 7, 30, 7) == [0, 1, 2, 3, 4, 5]
+
+    # A five-frame cap rounds down to four and can hide an oversized selection.
+    select = INPUT_PROCESSOR_REGISTRY.video_frame_selector(processor, {"num_frames": 8})
+    assert select is not None and len(select(60, 30, 10)) == 8
+    with pytest.raises(ValueError, match="Decoded video frame buffers"):
+        _select_video_frame_indices(
+            60, 30, 10, 30, select, peak_bytes_per_frame=6, max_decoded_frame_bytes=24
+        )
 
 
 @pytest.mark.cpu_only

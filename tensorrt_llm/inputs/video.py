@@ -9,7 +9,6 @@ import operator
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from functools import partial
 from itertools import pairwise
 from typing import Any, Optional
 
@@ -138,7 +137,7 @@ def video_frame_budget(
     zero or less sets no cap. The budget is at least one frame.
     """
     budget = min(num_frames, total_num_frames) if num_frames > 0 else total_num_frames
-    if 0 < fps <= source_fps:
+    if fps > 0:
         budget = min(budget, math.floor(total_num_frames / source_fps * fps))
     return max(1, budget)
 
@@ -166,6 +165,13 @@ class VideoSource:
     duration: Optional[float] = None
     # None for an encoded file. Otherwise the source indices of the delivered frames.
     available: Optional[tuple[int, ...]] = None
+
+
+def _sampling_patch_size(component: Any) -> int | None:
+    sample = getattr(component, "sample_frames", None)
+    if sample is not None and "temporal_patch_size" in inspect.signature(sample).parameters:
+        return component.temporal_patch_size
+    return None
 
 
 class VideoFrameSampler:
@@ -211,11 +217,8 @@ class VideoFrameSampler:
             # HF's uniform sampler: count the frames here, within the cap.
             if num_frames is None and source.fps:
                 num_frames = int(min(source.total_num_frames / source.fps * fps, cap))
-        elif (
-            num_frames is not None and "temporal_patch_size" in inspect.signature(sample).parameters
-        ):
+        elif num_frames is not None and (patch := _sampling_patch_size(component)):
             # This rule rounds a frame count to whole temporal patches. Round within the cap.
-            patch = component.temporal_patch_size
             num_frames = min(round(num_frames / patch), cap // patch) * patch
         metadata = VideoMetadata(total_num_frames=source.total_num_frames, fps=source.fps)
         try:
@@ -269,25 +272,27 @@ def _sampling_on(
     )
 
 
-def _plan_encoded_video(
-    video_processor: Any,
-    sampler: VideoFrameSampler,
-    spec: VideoSamplingSpec,
-    record: Mapping[str, Any],
-    total_num_frames: int,
-    source_fps: Optional[float],
-    cap: int,
-) -> list[int]:
-    # The loader records this clock with the decoded frames. The request's record for this
-    # clip applies to it first, as for a complete clip. A record that names other source
-    # frames describes a clip that is already sampled: the file keeps its own clock.
-    header = {"total_num_frames": total_num_frames, "fps": source_fps}
-    if not _names_source_frames(record, header, total_num_frames):
-        header = _apply_video_metadata(header, record, total_num_frames)
-    fps, duration = _source_clock(header, total_num_frames)
-    duration = duration or (total_num_frames / fps if fps else None)
-    source = VideoSource(total_num_frames, fps, duration)
-    return plan_video_frames(video_processor, sampler, spec, source, cap)
+@dataclass(frozen=True)
+class _EncodedVideoFramePlan:
+    video_processor: Any
+    sampler: VideoFrameSampler
+    spec: VideoSamplingSpec
+    record: Mapping[str, Any]
+
+    def _first_excess_count(self, limit: int) -> int:
+        # A rule that rounds down to whole temporal patches can hide a one-frame excess.
+        patch = _sampling_patch_size(self.video_processor) or 1
+        return (limit // patch + 1) * patch
+
+    def __call__(self, total_num_frames: int, source_fps: Optional[float], cap: int) -> list[int]:
+        # Apply the request clock only if the record describes the source frames.
+        header = {"total_num_frames": total_num_frames, "fps": source_fps}
+        if not _names_source_frames(self.record, header, total_num_frames):
+            header = _apply_video_metadata(header, self.record, total_num_frames)
+        fps, duration = _source_clock(header, total_num_frames)
+        duration = duration or (total_num_frames / fps if fps else None)
+        source = VideoSource(total_num_frames, fps, duration)
+        return plan_video_frames(self.video_processor, self.sampler, self.spec, source, cap)
 
 
 def bind_video_frame_plan(
@@ -304,7 +309,7 @@ def bind_video_frame_plan(
         return None
     records = video_metadata_records(spec.video_metadata or [], None)
     record = records[clip] if clip < len(records) else {}
-    return partial(_plan_encoded_video, video_processor, sampler, spec, record)
+    return _EncodedVideoFramePlan(video_processor, sampler, spec, record)
 
 
 def _source_clock(record: Mapping[str, Any], total: int) -> tuple[Any, Any]:

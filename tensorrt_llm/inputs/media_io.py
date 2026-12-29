@@ -65,6 +65,7 @@ from tensorrt_llm.inputs.multimodal_data import (
     VideoData,
 )
 from tensorrt_llm.inputs.video import (
+    _EncodedVideoFramePlan,
     uniform_video_frame_indices,
     validate_video_frame_indices,
     video_frame_budget,
@@ -1351,7 +1352,7 @@ def _cv2_seek_and_grab(
         return False
 
 
-# Bound the index list and Counter even for tiny frames or missing dimensions.
+# Protect the index list of a memory-bounded call when dimensions are tiny or missing.
 _MAX_VIDEO_FRAME_INDICES = 32 * 1024
 
 
@@ -1372,19 +1373,36 @@ def _select_video_frame_indices(
     *,
     peak_bytes_per_frame: int = 0,
     max_decoded_frame_bytes: int | None = None,
+    decoded_memory_reserver: Optional[_DecodedMemoryReserver] = None,
 ) -> list[int]:
-    frame_budget = video_frame_budget(frame_count, source_fps, num_frames, fps)
-    if frame_budget > _MAX_VIDEO_FRAME_INDICES:
-        raise ValueError(
-            f"Video frame budget {frame_budget} exceeds the index limit of {_MAX_VIDEO_FRAME_INDICES}"
-        )
-    _check_video_frame_bytes(frame_budget * peak_bytes_per_frame, max_decoded_frame_bytes)
-    if select_video_frames is None:
-        return uniform_video_frame_indices(frame_count, frame_budget)
+    bounded = max_decoded_frame_bytes is not None or decoded_memory_reserver is not None
+    if bounded and not 0 < fps <= source_fps:
+        # A higher rate cannot reduce the count and can overflow the budget calculation.
+        fps = 0
+    count = video_frame_budget(frame_count, source_fps, num_frames, fps)
+    cap = count
+    if bounded and select_video_frames is not None:
+        limit = _MAX_VIDEO_FRAME_INDICES
+        if max_decoded_frame_bytes is not None and peak_bytes_per_frame:
+            _check_video_frame_bytes(peak_bytes_per_frame, max_decoded_frame_bytes)
+            limit = int(min(limit, max_decoded_frame_bytes // peak_bytes_per_frame))
+        # Let the rule signal overflow instead of silently truncating its selection.
+        cap = min(count, limit + 1)
+        if count > cap and isinstance(select_video_frames, _EncodedVideoFramePlan):
+            cap = min(count, select_video_frames._first_excess_count(limit))
 
-    indices = select_video_frames(frame_count, source_fps, frame_budget)
-    validate_video_frame_indices(indices, frame_count, frame_budget)
-    return indices
+    indices = None
+    if select_video_frames is not None:
+        indices = select_video_frames(frame_count, source_fps, cap)
+        validate_video_frame_indices(indices, frame_count, cap)
+        count = len(indices)
+
+    if bounded and count > _MAX_VIDEO_FRAME_INDICES:
+        raise ValueError(
+            f"Video frame count {count} exceeds the index limit of {_MAX_VIDEO_FRAME_INDICES}"
+        )
+    _check_video_frame_bytes(count * peak_bytes_per_frame, max_decoded_frame_bytes)
+    return indices if indices is not None else uniform_video_frame_indices(frame_count, count)
 
 
 def _load_video_by_cv2(
@@ -1430,9 +1448,9 @@ def _load_video_by_cv2(
                 without an extra frame-by-frame copy.
       `"pil"` - list[PIL.Image], one per sampled frame.
 
-    The loader checks the frame budget against the index and frame buffer
-    limits before selection. It checks the decoded dimensions again before
-    it allocates the frame stack. This covers buffers allocated
+    With a byte limit or a memory reserver, the loader bounds index allocation.
+    It checks the byte limit against the declared dimensions and again against
+    the decoded dimensions before allocating the frame stack. This covers buffers allocated
     here, not codec state, compressed input, Python overhead, or the process's
     complete memory peak. The reserver receives peak and retained byte estimates
     and may wait for sibling conversions to release their temporary buffers.
@@ -1469,6 +1487,14 @@ def _load_video_by_cv2(
             )
         return capture
 
+    def peak_item_size() -> int:
+        if format == "pt":
+            # The uint8 stack and one float32 tensor. A device transfer adds another tensor.
+            copies = 1 if torch.device(device).type == "cpu" else 2
+            return np.dtype(np.uint8).itemsize + copies * np.dtype(np.float32).itemsize
+        # The RGB stack plus PIL copies or a compact truncated ndarray.
+        return 2 * np.dtype(np.uint8).itemsize
+
     vidcap = open_capture()
     decoded_memory_reservation: Optional[_DecodedMemoryReservation] = None
     try:
@@ -1483,19 +1509,15 @@ def _load_video_by_cv2(
         duration = frame_count / original_fps
         if not 0 < duration <= np.iinfo(np.int32).max:
             raise ValueError(f"Video duration exceeds the signed 32-bit seconds range: {duration}")
-        if format == "pt":
-            # The uint8 stack and one float32 tensor. A device transfer adds another tensor.
-            copies = 1 if torch.device(device).type == "cpu" else 2
-            peak_item_size = np.dtype(np.uint8).itemsize + copies * np.dtype(np.float32).itemsize
-        else:
-            # The RGB stack plus PIL copies or a compact truncated ndarray.
-            peak_item_size = 2 * np.dtype(np.uint8).itemsize
+        item_size = 0
+        if max_decoded_frame_bytes is not None or decoded_memory_reserver is not None:
+            item_size = peak_item_size()
         peak_bytes_per_frame = 0
         if max_decoded_frame_bytes is not None:
             # Some codecs report zero until the first decode. Check the actual size again below.
             width = max(1, int(vidcap.get(cv2.CAP_PROP_FRAME_WIDTH)))
             height = max(1, int(vidcap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
-            peak_bytes_per_frame = width * height * 3 * peak_item_size
+            peak_bytes_per_frame = width * height * 3 * item_size
         indices = _select_video_frame_indices(
             frame_count,
             original_fps,
@@ -1504,6 +1526,7 @@ def _load_video_by_cv2(
             select_video_frames,
             peak_bytes_per_frame=peak_bytes_per_frame,
             max_decoded_frame_bytes=max_decoded_frame_bytes,
+            decoded_memory_reserver=decoded_memory_reserver,
         )
         num_frames_to_sample = len(indices)
 
@@ -1600,7 +1623,7 @@ def _load_video_by_cv2(
                         H, W = fh, fw
                         frame_values = num_frames_to_sample * H * W * 3
                         retained_frame_bytes = frame_values * (4 if format == "pt" else 1)
-                        peak_decoded_frame_bytes = frame_values * peak_item_size
+                        peak_decoded_frame_bytes = frame_values * (item_size or peak_item_size())
                         _check_video_frame_bytes(peak_decoded_frame_bytes, max_decoded_frame_bytes)
                         if decoded_memory_reserver is not None:
                             decoded_memory_reservation = decoded_memory_reserver(
