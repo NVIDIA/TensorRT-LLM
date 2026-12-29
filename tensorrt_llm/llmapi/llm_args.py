@@ -3962,8 +3962,9 @@ class MooncakeStoreConfig(StrictBaseModel):
         False,
         telemetry=False,
         description="With host_tier_chain, keep each block in one tier: a "
-        "pool hit loaded into GPU pages has its pool copy removed "
-        "exclusive_delete_delay_s after the load, retried for 4.5 s more. A "
+        "pool hit a synchronous load brought into GPU pages has its pool copy "
+        "removed exclusive_delete_delay_s after the load, retried for 4.5 s "
+        "more; an asynchronous load keeps it. A "
         "server that finds a block relies on the read lease its lookup takes "
         "(the master's --default_kv_lease_ttl, 10 s by default) to keep the "
         "block until it loads, and a removal the lease still refuses keeps the "
