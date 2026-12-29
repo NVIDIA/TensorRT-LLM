@@ -520,8 +520,8 @@ class FrontendPostprocPool:
             else:
                 params = result.disaggregated_params
                 if (
-                    getattr(response.result, "mm_embedding_handles", None) is not None
-                    and result._multimodal_hashes is not None
+                    result._multimodal_hashes is not None
+                    and getattr(response.result, "mm_embedding_handles", None) is not None
                 ):
                     params = replace(
                         params or DisaggregatedParams(), multimodal_hashes=result._multimodal_hashes
