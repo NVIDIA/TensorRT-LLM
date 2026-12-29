@@ -114,11 +114,14 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
         bounded_epilogue: bool = False,
         fold_flag: bool = False,
         tmem_fences: bool = False,
+        single_unit: bool = False,
     ):
         # behind FC1's routing fold: thread 0 waits for the writer CTA's flag, and the last reader re-arms it
         self.fold_flag = fold_flag
         # tcgen05 fences around every TMEM accumulator hand-off between the MMA and epilogue warps
         self.tmem_fences = tmem_fences
+        # a grid of one block per unit: a block takes its own unit or none (the host checks the grid)
+        self.single_unit = single_unit
         if mma_k not in ((64,) if mx else (64, 128)):
             raise ValueError(f"unsupported MMA K {mma_k}")
         # MMA K: NVFP4 64 (sm100f) or 128 (sm107a 2x-K, which accumulates unlike two K-64 MMAs); mx 64
@@ -403,6 +406,11 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
             pipeline_init_wait(cluster_shape_mn=None)
             cute.arch.barrier()
 
+            if cutlass.const_expr(self.single_unit):
+                # The unit loops run once on unit bidx, or not at all; every block keeps the PDL and TMEM protocol.
+                # The second-unit prefetch stays off: bidx + 1 >= 1 >= num_tiles.
+                num_tiles = Int32(1) if bidx < num_tiles else Int32(0)
+                gdx = Int32(1)
             if warp_idx == 0:
                 self.load_a(
                     ab_full,
@@ -575,7 +583,9 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
         st = make_pipeline_state(PipelineUserType.Producer, self.num_stages)
         wp = _policy_evict_first()
         ey = e0
-        for t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
+        first = 0 if cutlass.const_expr(self.single_unit) else bidx
+        for unit in cutlass.range(first, num_tiles, gdx, unroll=1):
+            t = bidx if cutlass.const_expr(self.single_unit) else unit
             ya, mt = self._unit(t, m_tiles)
             if t != bidx:
                 ey = _ld_s32(cta_batch_addr + Int64(ya) * 4)
@@ -637,7 +647,9 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
         own = lane // 8 < gps  # lanes of the stage's 128x4 atoms
         sf = cute.make_rmem_tensor((self.k_tiles,), Int32)
         st = make_pipeline_state(PipelineUserType.Producer, self.num_stages)
-        for t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
+        first = 0 if cutlass.const_expr(self.single_unit) else bidx
+        for unit in cutlass.range(first, num_tiles, gdx, unroll=1):
+            t = bidx if cutlass.const_expr(self.single_unit) else unit
             y, _mtb = self._unit(t, m_tiles)
             if cutlass.const_expr(self.num_stages >= self.k_tiles):
                 # every K tile has its own stage: all activation TMAs, then the scales
@@ -779,7 +791,8 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
         k_step: cutlass.Constexpr = self.tile_k // num_kphases
         ab_st = make_pipeline_state(PipelineUserType.Consumer, self.num_stages)
         acc_st = make_pipeline_state(PipelineUserType.Producer, NUM_ACC)
-        for _t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
+        first = 0 if cutlass.const_expr(self.single_unit) else bidx
+        for _t in cutlass.range(first, num_tiles, gdx, unroll=1):
             cute.arch.mbarrier_wait(acc_empty + acc_st.index, acc_st.phase)
             if cutlass.const_expr(self.tmem_fences):
                 _tcgen05_after_sync()
@@ -814,7 +827,10 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
             acc_st.advance()
         # free TMEM once the epilogue has its pointer and has read the last slots, without a trailing CTA barrier
         cute.arch.mbarrier_wait(tmem_bar, 0)
-        n_done = (num_tiles - 1 - bidx) // gdx + 1 if bidx < num_tiles else Int32(0)
+        if cutlass.const_expr(self.single_unit):
+            n_done = num_tiles
+        else:
+            n_done = (num_tiles - 1 - bidx) // gdx + 1 if bidx < num_tiles else Int32(0)
         for _s in cutlass.range_constexpr(NUM_ACC):
             if n_done > _s:
                 _uses = (n_done - 1 - _s) // NUM_ACC + 1
@@ -873,7 +889,9 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
         lead4 = q < 8
         acc_st = make_pipeline_state(PipelineUserType.Consumer, NUM_ACC)
         op = _policy_evict_last()
-        for t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
+        first = 0 if cutlass.const_expr(self.single_unit) else bidx
+        for unit in cutlass.range(first, num_tiles, gdx, unroll=1):
+            t = bidx if cutlass.const_expr(self.single_unit) else unit
             y, mt = self._unit(t, m_tiles)
             ey = e0
             if t != bidx:
@@ -963,10 +981,12 @@ def moe_lowm_fc2(
     fold_flag: Optional[torch.Tensor] = None,
     reserve_sms: int = 0,
     tmem_fences: bool = False,
+    single_unit: bool = False,
 ) -> torch.Tensor:
     """FC2 of the trtllm-gen MoE path, bit for bit the FC2 cubin of tile K ``cubin_k_tile`` (None: the kernel's), on the
     MoE runner's tensors and routing tables; rows of a tile past its limit are not written. ``tmem_fences`` adds
-    tcgen05 fences around the TMEM accumulator hand-offs."""
+    tcgen05 fences around the TMEM accumulator hand-offs; with ``single_unit`` each block of the 360-block grid of six
+    rows over nine EP4 tiles takes at most its own unit."""
     import torch
 
     rows, act_cols = act.shape
@@ -1000,6 +1020,28 @@ def moe_lowm_fc2(
     )
     zero_tail = (k_valid % cubin_k_tile != 0) and (k_valid % tile_k == 0 or skipped_tail)
     grid_ctas = max(1, (num_sms(act.device) - max(0, int(reserve_sms))) * cps)
+    if single_unit and not (
+        (h, k, k_valid, cubin_k_tile, e, rows, mma_k) == (5120, 576, 576, 256, 384, 72, 64)
+        and (grid_ctas, stages, cps, wide_prefetch) == (360, 3, 3, -1)
+        and TRTLLM_ENABLE_PDL
+        and not mx
+        and not early_exit
+        and fold_flag is None
+        and skip_tail
+        and zero_tail
+        and bounded_epilogue
+        and batch_b_scales
+        and scale is not None
+        and scale.shape == (384,)
+        and w2_sf.shape == (384, 5120, 36)
+        and act_sf.numel() == rows * 36
+        and num_non_exiting.numel() == 1
+        and cta_batch.numel() == cta_limit.numel() == 9
+        and (h // TILE_M) * cta_batch.numel() == grid_ctas
+        and act.device == w2.device == w2_sf.device == cta_batch.device
+        and torch.cuda.get_device_capability(act.device) == (10, 3)
+    ):
+        raise ValueError("the single-unit FC2 takes the 360-block SM103 EP4 launch only")
     ptrs = (
         gmem_ptr(w2, cutlass.Float4E2M1FN, 32),
         gmem_ptr(w2_sf, cutlass.Float8E8M0FNU if mx else cutlass.Float8E4M3FN, 16),
@@ -1035,6 +1077,7 @@ def moe_lowm_fc2(
         bool(bounded_epilogue),
         fold_flag is not None,
         tmem_fences,
+        single_unit,
     )
     fn = _COMPILED.get(key)
     if fn is None:
@@ -1057,6 +1100,7 @@ def moe_lowm_fc2(
             bounded_epilogue=bool(bounded_epilogue),
             fold_flag=fold_flag is not None,
             tmem_fences=tmem_fences,
+            single_unit=single_unit,
         )
         fn = cute.compile(kern, *ptrs, *addrs, problem, Int32(grid_ctas), stream)
         _COMPILED[key] = fn

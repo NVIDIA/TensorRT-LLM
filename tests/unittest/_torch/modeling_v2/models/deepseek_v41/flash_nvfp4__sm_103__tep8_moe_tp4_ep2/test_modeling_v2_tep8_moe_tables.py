@@ -249,12 +249,17 @@ def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
 @pytest.mark.parametrize("rank,size", [(0, 2), (1, 2), (3, 4)])
 def test_sm103_six_row_expert_pair(big_layer, monkeypatch, rank, size) -> None:
     """Six rows of a dynamic EP2 or EP4 rank: every local pick's FC2 row from the declared CuTe pair equals the row of
-    the same call without the pair."""
+    the same call without the pair; on EP4 each FC1 and FC2 block of the pair takes one unit."""
     from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe, sm103_decode_pair
 
     if not decode_moe.sm103_lowm_moe_supported() or not TRTLLM_ENABLE_PDL:
         pytest.skip("needs the native SM103 expert kernels and PDL")
+    # The pair's 256-K FC2 form: every FC2 cubin tile K leaves the 576 columns the same zero tail (the same rows).
+    opt_in = decode_moe.cute_fc2_opt_in
+    monkeypatch.setattr(
+        decode_moe, "cute_fc2_opt_in", lambda *a, **k: None if opt_in(*a, **k) is None else 256
+    )
     full, scalars = big_layer
     gen = torch.Generator(device=DEV).manual_seed(1017 + 4 * rank + size)
     n, dyn, local = 6, (rank, size), _BIG_EXPERTS // size
@@ -283,9 +288,24 @@ def test_sm103_six_row_expert_pair(big_layer, monkeypatch, rank, size) -> None:
         calls.append(result is not None)
         return result
 
+    fc1, fc2 = sm103_decode_pair.moe_lowm_fc1, sm103_decode_pair.moe_lowm_fc2
+    units = []
     monkeypatch.setattr(sm103_decode_pair, "try_sm103_decode_pair", observe)
+    monkeypatch.setattr(
+        sm103_decode_pair,
+        "moe_lowm_fc1",
+        lambda *a, **k: units.append(k["single_unit"]) or fc1(*a, **k),
+    )
+    monkeypatch.setattr(
+        sm103_decode_pair,
+        "moe_lowm_fc2",
+        lambda *a, **k: units.append(k["single_unit"]) or fc2(*a, **k),
+    )
     actual = run(True)
     assert calls == [True], "the pair did not take the call: nothing was proved"
+    assert units == [size == 4] * 2, (
+        "the EP4 pair did not run one unit per block: nothing was proved"
+    )
     perm = tables[0, 0, : n * TOPK]
     picks = perm[perm >= 0].long()
     assert picks.numel() > 0

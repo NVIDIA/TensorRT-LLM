@@ -337,6 +337,7 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
         route_fold: bool = False,
         fold_n: int = 2,
         tmem_fences: bool = False,
+        single_unit: bool = False,
     ):
         sf_vec = MX_SF_VEC if mx else SF_VEC
         # the routing folded into the prologue (moe_route_fold); fold_n is its dynamic split size (2 or 4 ranks)
@@ -344,6 +345,8 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
         self.fold_n = fold_n
         # tcgen05 fences around every TMEM accumulator hand-off between the MMA and epilogue warps
         self.tmem_fences = tmem_fences
+        # a grid of one block per unit: a running block takes its own unit only (the host checks the grid)
+        self.single_unit = single_unit
         # mx: the K halves accumulate separately and the epilogue adds them in FP32, as the cubins' split-K
         split_k = 2 if mx else 1
         if (hidden // tile_k) % split_k != 0:
@@ -714,6 +717,10 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
             if warp_idx == 0:
                 cute.arch.griddepcontrol_launch_dependents()
         if run_cta != 0:
+            if cutlass.const_expr(self.single_unit):
+                # the unit loops below run once, on unit bidx
+                num_tiles = Int32(1)
+                gdx = Int32(1)
             if warp_idx == 0:
                 self.load_a(
                     ab_full,
@@ -855,7 +862,9 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
         tAgSFA = cute.filter_zeros(tAgSFA)
         st = make_pipeline_state(PipelineUserType.Producer, self.num_stages)
         wp = _policy_evict_first()
-        for t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
+        first = 0 if cutlass.const_expr(self.single_unit) else bidx
+        for unit in cutlass.range(first, num_tiles, gdx, unroll=1):
+            t = bidx if cutlass.const_expr(self.single_unit) else unit
             ya, mt = self._unit(t, self.m_tiles)
             ey = e0
             if t != bidx:
@@ -914,7 +923,9 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
         hb = self.row_bytes
         hs = self.hidden // self.sf_vec
         st = make_pipeline_state(PipelineUserType.Producer, self.num_stages)
-        for t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
+        first = 0 if cutlass.const_expr(self.single_unit) else bidx
+        for unit in cutlass.range(first, num_tiles, gdx, unroll=1):
+            t = bidx if cutlass.const_expr(self.single_unit) else unit
             y, _mtb = self._unit(t, self.m_tiles)
             limit = lim0
             if t != bidx:
@@ -1007,7 +1018,8 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
         ab_st = make_pipeline_state(PipelineUserType.Consumer, self.num_stages)
         acc_st = make_pipeline_state(PipelineUserType.Producer, NUM_ACC)
         n_done = Int32(0)
-        for _t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
+        first = 0 if cutlass.const_expr(self.single_unit) else bidx
+        for _t in cutlass.range(first, num_tiles, gdx, unroll=1):
             cute.arch.mbarrier_wait(acc_empty + acc_st.index, acc_st.phase)
             if cutlass.const_expr(self.tmem_fences):
                 _tcgen05_after_sync()
@@ -1095,7 +1107,9 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
         lane_addr = ((tmem_raw >> 16) + wq * 32) << 16
         ih = self.inter // 2
         acc_st = make_pipeline_state(PipelineUserType.Consumer, NUM_ACC)
-        for t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
+        first = 0 if cutlass.const_expr(self.single_unit) else bidx
+        for unit in cutlass.range(first, num_tiles, gdx, unroll=1):
+            t = bidx if cutlass.const_expr(self.single_unit) else unit
             y, mt = self._unit(t, self.m_tiles)
             if cutlass.const_expr(self.route_fold):
                 # one unit per CTA (t == bidx): its expert and limit from the fold
@@ -1299,10 +1313,12 @@ def moe_lowm_fc1(
     reserve_sms: Optional[int] = None,
     route_fold=None,
     tmem_fences: bool = False,
+    single_unit: bool = False,
 ) -> torch.Tensor:
     """Gated FC1 of the trtllm-gen MoE path, bit for bit the tile-8 FC1 cubin, on the MoE runner's tensors and routing
     tables; writes the valid rows of ``h_out`` and their 8x4 scales in ``h_sf_out``. ``tmem_fences`` adds tcgen05
-    fences around the TMEM accumulator hand-offs."""
+    fences around the TMEM accumulator hand-offs; with ``single_unit`` each block of the 81-block grid of six rows
+    over nine EP4 tiles takes exactly its own unit."""
     import torch
 
     tile_k = (MX_TILE_K if mx else TILE_K) if tile_k is None else tile_k
@@ -1330,6 +1346,23 @@ def moe_lowm_fc1(
     if reserve_sms is None:
         reserve_sms = 28 if not mx and sm_count >= 192 else 0
     grid_ctas = max(1, (sm_count - reserve_sms) * ctas_per_sm)
+    if single_unit and not (
+        (tokens, e, hidden, inter, tile_k, mma_k) == (6, 384, 5120, 576, 512, 64)
+        and (grid_ctas, num_stages, ctas_per_sm) == (81, 5, 1)
+        and not mx
+        and TRTLLM_ENABLE_PDL
+        and release_kt == 7
+        and not last_wave_pdl
+        and route_fold is None
+        and cta_batch.numel() == cta_limit.numel() == 9
+        and (m2 // TILE_M) * cta_batch.numel() == grid_ctas
+        and num_non_exiting.numel() == 1
+        and tuple(w1_sf.shape) == (384, 1152, 320)
+        and tuple(h_out.shape) == (72, 288)
+        and x.device == w1.device == w1_sf.device == cta_batch.device
+        and torch.cuda.get_device_capability(x.device) == (10, 3)
+    ):
+        raise ValueError("the single-unit FC1 takes the 81-block SM103 EP4 launch only")
     if route_fold is not None:
         # one unit per CTA and an idle last CTA (the writer): the host-side contract of the fold
         m_tiles = w1.shape[1] // TILE_M
@@ -1389,6 +1422,7 @@ def moe_lowm_fc1(
         route_fold is not None,
         fold_n,
         tmem_fences,
+        single_unit,
     )
     fn = _COMPILED.get(key)
     if fn is None:
@@ -1409,6 +1443,7 @@ def moe_lowm_fc1(
             route_fold is not None,
             fold_n,
             tmem_fences,
+            single_unit,
         )
         fn = cute.compile(kern, *ptrs, *addrs, problem, Int32(grid_ctas), stream)
         _COMPILED[key] = fn
