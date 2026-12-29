@@ -684,7 +684,19 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         if local_state is not None:
             local_state.clear()
             delattr(self, "_dsa_copy_state")
-        self._invalidate_ix_bt_shadow()
+        cache_manager = getattr(self, "kv_cache_manager", None)
+        self._invalidate_global_ix_bt_shadow(
+            cache_manager,
+            pool,
+            getattr(self, "block_table", None),
+            getattr(self, "indexer_k_cache_block_offsets", None),
+        )
+        self._invalidate_global_ix_bt_shadow(
+            cache_manager,
+            pool,
+            getattr(self, "draft_block_table", None),
+            getattr(self, "draft_indexer_k_cache_block_offsets", None),
+        )
 
     def _copy_clamped_rows(
         self, site: CopySite, dst_buf: torch.Tensor, src_rows: torch.Tensor, num_rows: int

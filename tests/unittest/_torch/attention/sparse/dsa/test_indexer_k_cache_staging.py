@@ -285,6 +285,59 @@ def test_staging_ring_slots_are_1d_contiguous_and_grow():
     assert grown["ring_bt"][0].is_contiguous()
 
 
+def test_acquire_staging_slot_synchronizes_in_flight_event_and_skips_completed():
+    class _FakeEvent:
+        def __init__(self, ready: bool):
+            self.ready = ready
+            self.query_calls = 0
+            self.sync_calls = 0
+
+        def query(self) -> bool:
+            self.query_calls += 1
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.sync_calls += 1
+            self.ready = True
+
+    dev_bt = torch.empty((2, 8), dtype=torch.int32)
+    dev_ix = torch.empty((2, 8), dtype=torch.int32)
+    ring = DSAtrtllmAttentionMetadata._get_pinned_staging_ring(dev_bt, dev_ix, 16, 16)
+
+    in_flight = _FakeEvent(ready=False)
+    completed = _FakeEvent(ready=True)
+    unused_event = _FakeEvent(ready=False)
+    ring["ring_ev"][0] = in_flight
+    ring["ring_ev"][1] = completed
+    ring["ring_ev"][2] = unused_event
+    ring["ring_used"][0] = True
+    ring["ring_used"][1] = True
+    ring["ring_used"][2] = False
+
+    # Slot 0 is marked used with an unfinished event: synchronize before reuse.
+    r0, _bt0, _ix0, ev0 = DSAtrtllmAttentionMetadata._acquire_staging_slot(ring)
+    assert r0 == 0
+    assert ev0 is in_flight
+    assert in_flight.query_calls == 1
+    assert in_flight.sync_calls == 1
+    assert ring["ring_used"][0] is False
+
+    # Slot 1 is marked used with a completed event: query returns True and skips synchronize.
+    r1, _bt1, _ix1, ev1 = DSAtrtllmAttentionMetadata._acquire_staging_slot(ring)
+    assert r1 == 1
+    assert ev1 is completed
+    assert completed.query_calls == 1
+    assert completed.sync_calls == 0
+    assert ring["ring_used"][1] is False
+
+    # Slot 2 is unused: neither query nor synchronize runs.
+    r2, _bt2, _ix2, ev2 = DSAtrtllmAttentionMetadata._acquire_staging_slot(ring)
+    assert r2 == 2
+    assert ev2 is unused_event
+    assert unused_event.query_calls == 0
+    assert unused_event.sync_calls == 0
+
+
 @pytest.mark.parametrize(
     ("rows", "width", "max_cols", "expect_driver"),
     [
@@ -720,6 +773,43 @@ def test_incremental_handles_tensor_copy_idx_bad_page_tail_and_beam_stride():
 
 
 def test_copy_plan_interop_and_forget_copy_records():
+    class _DeferredCpuCopier:
+        def __init__(self, merged_sites: set):
+            self.merged_sites = merged_sites
+            self.is_open = False
+            self.pending: list[tuple[object, torch.Tensor, torch.Tensor]] = []
+            self.events: list[str] = []
+
+        def begin(self) -> None:
+            self.is_open = True
+
+        def merges_now(self, site) -> bool:
+            return self.is_open and site in self.merged_sites
+
+        def stages_changed_span(self, site) -> bool:
+            return False
+
+        def copy(self, site, dst, src, unchanged=False, on_drop=None, snapshot=None) -> bool:
+            if unchanged:
+                return False
+            if self.merges_now(site):
+                self.pending.append((site, dst, src.clone()))
+                return True
+            if self.is_open and self.pending:
+                self.barrier()
+            dst.copy_(src if snapshot is None else snapshot(src), non_blocking=True)
+            return True
+
+        def barrier(self) -> None:
+            self.events.append("barrier")
+            for _site, dst, src in self.pending:
+                dst.copy_(src)
+            self.pending.clear()
+
+        def flush(self) -> None:
+            self.barrier()
+            self.is_open = False
+
     cm = _DummyCacheManager(max_requests=8, max_cols=8, tokens_per_block=64, page_scale=2)
     pool = _DummyPool()
     cm.set_request_blocks(1, 0, [3, 4])
@@ -731,17 +821,26 @@ def test_copy_plan_interop_and_forget_copy_records():
     assert cm.get_pool_calls == 0
     assert len(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS) == 1
     assert getattr(pool, "_dsa_copy_state", None) is None
+    step1_bt = md.block_table.clone()
+    step1_ix = md.indexer_k_cache_block_offsets.clone()
 
-    # Step 2 (merged CopyPlan): incremental shadow yields and invalidates itself;
-    # CopyPlan owns _DSACopyState copy records.
+    # Step 2 (active deferred CopyPlan): incremental shadow yields and invalidates;
+    # transfers stay queued until flush() and populate _DSACopyState copy records.
     cm.set_request_blocks(1, 0, [3, 4, 9])
     _set_batch(md, [1], [128], [1])
-    merged_sites = {CopySite.DSA_BLOCK_TABLE, CopySite.DSA_INDEXER_BLOCK_OFFSETS}
+    merged_copier = _DeferredCpuCopier(
+        {CopySite.DSA_BLOCK_TABLE, CopySite.DSA_INDEXER_BLOCK_OFFSETS}
+    )
     with (
-        patch.object(device_copy, "merges_now", side_effect=lambda site: site in merged_sites),
+        device_copy.active(merged_copier),
         patch.object(dsa_metadata, "prefer_pinned", return_value=False),
     ):
+        merged_copier.begin()
         md.prepare_for_indexer_k_cache()
+        assert len(merged_copier.pending) == 2
+        assert torch.equal(md.block_table, step1_bt)
+        assert torch.equal(md.indexer_k_cache_block_offsets, step1_ix)
+        merged_copier.flush()
 
     assert cm.get_pool_calls == 1
     assert DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS == {}
@@ -755,11 +854,35 @@ def test_copy_plan_interop_and_forget_copy_records():
     assert torch.equal(md.block_table[:1, :3], exp_bt[:1, :3])
     assert torch.equal(md.indexer_k_cache_block_offsets[:1], exp_ix[:1])
 
-    # Step 3 (back to non-merged): incremental shadow invalidates stale CopyPlan
-    # records and updates device buffers cleanly; forget_copy_records clears both.
+    # Step 3 (incremental path while an unrelated pack entry is open): barrier() must
+    # land unrelated queued transfers before incremental writes run, and invalidate stale
+    # _DSACopyState records.
     cm.set_request_blocks(1, 0, [3, 4, 9, 15])
     _set_batch(md, [1], [192], [1])
-    md.prepare_for_indexer_k_cache()
+    unrelated_copier = _DeferredCpuCopier({CopySite.ATTN_KV_LENS})
+    unrelated_dst = torch.zeros(4, dtype=torch.int32)
+    unrelated_src = torch.tensor([11, 22, 33, 44], dtype=torch.int32)
+
+    orig_async_h2d = dsa_metadata._async_h2d_copy
+
+    def _spy_h2d(dst, src, **kwargs):
+        assert torch.equal(unrelated_dst, unrelated_src)
+        unrelated_copier.events.append("h2d_copy")
+        orig_async_h2d(dst, src, **kwargs)
+
+    with (
+        device_copy.active(unrelated_copier),
+        patch.object(dsa_metadata, "_async_h2d_copy", side_effect=_spy_h2d),
+    ):
+        unrelated_copier.begin()
+        device_copy.copy(CopySite.ATTN_KV_LENS, unrelated_dst, unrelated_src)
+        assert torch.equal(unrelated_dst, torch.zeros(4, dtype=torch.int32))
+        md.prepare_for_indexer_k_cache()
+        unrelated_copier.flush()
+
+    assert unrelated_copier.events[0] == "barrier"
+    assert "h2d_copy" in unrelated_copier.events[1:]
+    assert torch.equal(unrelated_dst, unrelated_src)
     assert cm.get_pool_calls == 1
     assert len(DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS) == 1
     assert not state.copies.has_valid_record(md.block_table, CopySite.DSA_BLOCK_TABLE)
@@ -770,5 +893,6 @@ def test_copy_plan_interop_and_forget_copy_records():
     assert torch.equal(md.block_table, exp_bt)
     assert torch.equal(md.indexer_k_cache_block_offsets, exp_ix)
 
+    # Step 4: forget_copy_records() releases both copy records and the incremental shadow.
     md.forget_copy_records()
     assert DSAtrtllmAttentionMetadata._GLOBAL_IX_BT_SHADOWS == {}
