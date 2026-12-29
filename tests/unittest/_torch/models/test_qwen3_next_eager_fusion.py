@@ -219,8 +219,14 @@ def test_eager_fusion_is_enabled_for_gdn_by_default(monkeypatch) -> None:
     assert _eager_fusion_enabled(enable_attention_dp=False)
     assert not _eager_fusion_enabled(enable_attention_dp=True)
 
+    monkeypatch.setenv("TLLM_SPEC_DISABLE_DRAFT_ROW_PICK", "1")
+    assert _eager_fusion_enabled(enable_attention_dp=False)
+
     monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
     assert not _eager_fusion_enabled(enable_attention_dp=False)
+
+    monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "0")
+    assert _eager_fusion_enabled(enable_attention_dp=False)
 
 
 @torch.no_grad()
