@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the GLM-5.2 target's mla_rope_append_paged_kv_assign_q entry.
 
-The op reads paged-KV-cache addressing tensors and cumulative-length
-tensors that the runtime normally derives from a KVCacheManager and a
-TrtllmAttentionMetadata prepared with enable_context_mla_with_cached_kv=True.
+The test uses KVCacheManagerV2 and TrtllmAttentionMetadata to supply page
+addresses and cumulative lengths. It sets enable_context_mla_with_cached_kv=True.
 The test builds that state for real, pre-writes known cached-prefix rows
 into the paged pool, then checks the three kernel effects against a torch
 fp32 reference: GPT-J RoPE of each new context token's q_pe written back
@@ -38,7 +37,7 @@ from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tep4.ops.attention.mla_rope_append_paged_kv_assign_q import (  # noqa: E501
     mla_rope_append_paged_kv_assign_q as op,
 )
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -148,7 +147,7 @@ class _MlaCtxEnv:
         self.latent_size = lora_size + rope_size
         self.pool_dtype = torch.float8_e4m3fn
         self.quant_mode = QUANT_MODE_FP8_KV_CACHE
-        self.kv_cache_manager = KVCacheManager(
+        self.kv_cache_manager = KVCacheManagerV2(
             KvCacheConfig(max_tokens=131072, enable_block_reuse=False),
             CacheType.SELFKONLY,  # MLA latent cache: kv_factor=1, one kv head
             num_layers=1,
@@ -542,7 +541,6 @@ def _drive(
     )
 
 
-@pytest.mark.post_merge
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell) -> None:
     """Every configuration the entry claims, through the same driver the
@@ -571,7 +569,6 @@ def test_certified_cells(cell) -> None:
         env.shutdown()
 
 
-@pytest.mark.post_merge
 def test_fp8_kv_production_config() -> None:
     """The production fp8 context call: the KV scaling factor omitted (what
     the GLM target passes) at H = 16 and page size 32. Four context sequences
@@ -587,7 +584,6 @@ def test_fp8_kv_production_config() -> None:
         env.shutdown()
 
 
-@pytest.mark.post_merge
 def test_fp8_kv_explicit_unit_scale() -> None:
     """Explicit scaling factor 1.0 (a checkpoint whose k_scale/v_scale are the
     production 1.0, passed as a real tensor), then the wrong-variant controls
@@ -650,7 +646,6 @@ def test_fp8_kv_explicit_unit_scale() -> None:
         env.shutdown()
 
 
-@pytest.mark.post_merge
 def test_fp8_kv_scale_factor_sweep() -> None:
     """KV scaling factors other than the production 1.0. 1/1.5 is not a power
     of two, so the write-side multiply is a real rescale rather than an
@@ -695,7 +690,6 @@ def test_fp8_kv_scale_factor_sweep() -> None:
             env.shutdown()
 
 
-@pytest.mark.post_merge
 def test_fp8_kv_trailing_generation_seqs_ignored() -> None:
     """fp8 mixed batch: two context sequences followed by two generation
     sequences, all with cached prefixes. Sequence 0's new tokens fill page 3
@@ -711,7 +705,6 @@ def test_fp8_kv_trailing_generation_seqs_ignored() -> None:
         env.shutdown()
 
 
-@pytest.mark.post_merge
 def test_fp8_kv_scale_does_not_reach_q() -> None:
     """The KV scaling factor is a write-side quantization scale for the pool
     alone. Two runs over identical inputs (same seed, same batch) at
@@ -746,7 +739,6 @@ def _single_context_call_args(env: _MlaCtxEnv, tokens: int = 8):
     return metadata, q, latent_cache
 
 
-@pytest.mark.post_merge
 def test_fp8_kv_rejects_int8_kv_cache_quant_mode() -> None:
     """A quant_mode asking for a non-fp8 quantized KV cache is rejected, not
     silently treated as fp8 or as high precision."""
@@ -769,7 +761,6 @@ def test_fp8_kv_rejects_int8_kv_cache_quant_mode() -> None:
         env.shutdown()
 
 
-@pytest.mark.post_merge
 def test_guard_refuses_a_residual_dim_over_an_fp8_pool() -> None:
     """`residual_dim` names extra columns that exist only in an FP4 pool's row
     layout. Over this target's fp8 pool the guard refuses it before the kernel

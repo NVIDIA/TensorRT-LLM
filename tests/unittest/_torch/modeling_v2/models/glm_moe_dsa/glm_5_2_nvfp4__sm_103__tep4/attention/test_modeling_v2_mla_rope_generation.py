@@ -2,12 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the GLM-5.2 target's mla_rope_generation entry.
 
-The op reads paged-KV-cache addressing tensors and per-sequence length
-tensors that the runtime normally derives from a KVCacheManager and a
-prepared TrtllmAttentionMetadata. The test builds that state for real -- an
-MLA (SELFKONLY, kv_factor=1) KVCacheManager over an fp8-e4m3 latent pool and
-a prepared TrtllmAttentionMetadata -- then checks the kernel effects against
-a torch fp32 reference.
+The test uses KVCacheManagerV2 with an FP8 E4M3 latent pool and
+TrtllmAttentionMetadata to supply page addresses and sequence lengths.
+It checks the kernel outputs against a PyTorch FP32 reference.
 
 One surface: the fp8 pool (`quant_mode=128`) at GLM-5.2's TP4 geometry,
 H = 16, C/R/nope = 512/64/192, page 32, q_scaling 1, at P = 1 and the MTP
@@ -30,7 +27,7 @@ from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tep4.ops.attention.mla_rope_generation import (  # noqa: E501
     mla_rope_generation as op,
 )
-from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -117,7 +114,7 @@ class _MlaEnv:
         self.tokens_per_block = tokens_per_block
         self.num_heads = num_heads
         self.fp8_pool = fp8_pool
-        self.kv_cache_manager = KVCacheManager(
+        self.kv_cache_manager = KVCacheManagerV2(
             KvCacheConfig(max_tokens=131072, enable_block_reuse=False),
             CacheType.SELFKONLY,  # MLA latent cache: kv_factor=1, one kv head
             num_layers=1,
@@ -304,8 +301,8 @@ def _run_and_check_fp8(
     assert seq_lens[num_contexts:] == [p] * num_gen
     num_heads = env.num_heads
     for rid in gen_ids:
-        for _ in range(p):
-            env.kv_cache_manager.impl.add_token(rid)
+        cache = env.kv_cache_manager.kv_cache_map[rid]
+        assert cache.resize(cache.capacity + p)
     metadata = env.prepare_metadata(request_ids, seq_lens, num_contexts, cached_lens)
     kv_lens = [c + s for c, s in zip(cached_lens, seq_lens)]
     positions = _positions(kv_lens, num_contexts, num_gen, p)
@@ -519,7 +516,6 @@ def _assert_scheduler_buffers(
     assert fmha_scheduler_counter.item() == 0
 
 
-@pytest.mark.post_merge
 def test_fp8_kv_mixed_batch_skips_context() -> None:
     """A context sequence leading the batch: the op consumes only the
     generation tokens and indexes length and block tensors from num_contexts.
@@ -543,7 +539,6 @@ def test_fp8_kv_mixed_batch_skips_context() -> None:
         env.shutdown()
 
 
-@pytest.mark.post_merge
 def test_fp8_kv_mtp_page_straddles() -> None:
     """P = 2 at every alignment against a 32-token page: the two rows of one
     sequence either share a page or straddle into a fresh one."""
@@ -622,7 +617,6 @@ def test_is_valid_refuses_the_three_silent_configurations() -> None:
         )
 
 
-@pytest.mark.post_merge
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
 def test_certified_cells(cell) -> None:
     """Drive every configuration the entry claims, through the entry's own
