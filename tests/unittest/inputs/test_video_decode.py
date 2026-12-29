@@ -538,6 +538,11 @@ def test_invalid_container_clock_is_rejected_before_decode(
     forged.grab.assert_not_called()
 
 
+def test_large_video_rate_preserves_the_frame_cap() -> None:
+    select = media_io._select_video_frame_indices
+    assert select(300, 30, 2, 1e308, None) == select(300, 30, 2, 30, None) == [0, 299]
+
+
 def test_video_index_limit_precedes_sampling_without_a_byte_limit() -> None:
     reserver = _ReservationLog()
     with patch.object(media_io, "uniform_video_frame_indices") as uniform:

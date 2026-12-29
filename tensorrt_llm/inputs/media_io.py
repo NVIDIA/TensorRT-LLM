@@ -1376,9 +1376,6 @@ def _select_video_frame_indices(
     decoded_memory_reserver: Optional[_DecodedMemoryReserver] = None,
 ) -> list[int]:
     bounded = max_decoded_frame_bytes is not None or decoded_memory_reserver is not None
-    if bounded and not 0 < fps <= source_fps:
-        # A higher rate cannot reduce the count and can overflow the budget calculation.
-        fps = 0
     count = video_frame_budget(frame_count, source_fps, num_frames, fps)
     cap = count
     if bounded and select_video_frames is not None:

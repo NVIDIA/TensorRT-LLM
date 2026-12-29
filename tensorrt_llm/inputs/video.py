@@ -137,7 +137,9 @@ def video_frame_budget(
     zero or less sets no cap. The budget is at least one frame.
     """
     budget = min(num_frames, total_num_frames) if num_frames > 0 else total_num_frames
-    if fps > 0:
+    # Higher rates cannot reduce the count and can overflow the multiplication.
+    # Keep the original rounding when the rates are equal.
+    if 0 < fps <= source_fps:
         budget = min(budget, math.floor(total_num_frames / source_fps * fps))
     return max(1, budget)
 
