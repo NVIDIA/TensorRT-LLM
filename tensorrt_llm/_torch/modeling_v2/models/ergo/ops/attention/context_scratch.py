@@ -16,6 +16,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._utils import prefer_pinned
 
 from ...kernels.paged_verify_launch import HEAD_DIM, PAGE
+from .ergo_paged_prefill import ergo_paged_prefill
 from .mixed_kv_append import ContextRows
 
 
@@ -315,31 +316,22 @@ class PreparedScratchGroup:
 
 @dataclass(frozen=True)
 class ScratchContextReader:
-    """Use BF16 Q/K/V causal FlashInfer context on one stream; counters are initialized before serving."""
+    """Gather BF16 K and V into two contiguous planes for native causal attention."""
 
-    keys: torch.Tensor
-    values: torch.Tensor
-    workspace: torch.Tensor
-    counter: torch.Tensor
-    enable_pdl: bool
+    kv: torch.Tensor
 
     @classmethod
     def prepare(
-        cls, device: torch.device, capacity: int, *, enable_pdl: bool, kv_heads: int = 2
+        cls, device: torch.device, capacity: int, *, kv_heads: int = 2
     ) -> ScratchContextReader:
         if capacity < 1 or kv_heads not in (1, 2):
             raise ValueError(
                 "Expected positive scratch page capacity and one or two local KV heads"
             )
-        keys = torch.zeros(
-            (capacity, kv_heads, PAGE, HEAD_DIM), device=device, dtype=torch.bfloat16
-        )
         return cls(
-            keys,
-            torch.zeros_like(keys),
-            torch.zeros(128 << 20, device=device, dtype=torch.uint8),
-            torch.zeros(1 << 20, device=device, dtype=torch.uint8),
-            enable_pdl,
+            torch.zeros(
+                (2, capacity, kv_heads, PAGE, HEAD_DIM), device=device, dtype=torch.bfloat16
+            )
         )
 
     def read(
@@ -350,7 +342,7 @@ class ScratchContextReader:
         pages: torch.Tensor,
         table: torch.Tensor,
     ) -> None:
-        gather_context_pages(pages, table, group.gather, group.max_pages, self.keys, self.values)
+        gather_context_pages(pages, table, group.gather, group.max_pages, self.kv[0], self.kv[1])
         for c in group.calls:
             bf16_context_read(self, c, q[c.start : c.stop], out[c.start : c.stop])
 
@@ -373,42 +365,22 @@ class Bf16ContextRead(OpWrapper):
     def __call__(
         self, buffers: ScratchContextReader, c: _ContextCall, q: torch.Tensor, out: torch.Tensor
     ) -> torch.Tensor:
-        from flashinfer.prefill import trtllm_batch_context_with_kv_cache
-
-        trtllm_batch_context_with_kv_cache(
-            query=q,
-            kv_cache=(buffers.keys, buffers.values),
-            workspace_buffer=buffers.workspace,
-            block_tables=c.table,
-            seq_lens=c.seq,
-            max_q_len=c.max_q,
-            max_kv_len=c.max_kv,
-            bmm1_scale=HEAD_DIM**-0.5,
-            bmm2_scale=1.0,
-            batch_size=c.seq.numel(),
-            cum_seq_lens_q=c.cu_q,
-            cum_seq_lens_kv=c.cu_kv,
-            window_left=-1,
-            out=out,
-            kv_layout="HND",
-            enable_pdl=buffers.enable_pdl,
-            causal=True,
-            multi_ctas_kv_counter_buffer=buffers.counter,
+        return ergo_paged_prefill(
+            q, buffers.kv, c.table, c.seq, c.cu_q, c.cu_kv, out, max_q=c.max_q, max_kv=c.max_kv
         )
-        return out
 
     def reference(
         self, buffers: ScratchContextReader, c: _ContextCall, q: torch.Tensor, out: torch.Tensor
     ) -> torch.Tensor:
         result = torch.empty_like(out)
         offsets = c.cu_q.tolist()
-        heads = buffers.keys.size(1)
+        heads = buffers.kv.size(2)
         for r, n in enumerate(c.seq.tolist()):
             start, stop = offsets[r : r + 2]
             ids = c.table[r, : triton.cdiv(n, PAGE)].long()
             keys, values = (
                 s.index_select(0, ids).transpose(0, 1).reshape(heads, -1, HEAD_DIM)[:, :n].double()
-                for s in (buffers.keys, buffers.values)
+                for s in buffers.kv.unbind()
             )
             # Row j of a suffix sees its full prefix and suffix rows through j, inclusive.
             for j in range(start, stop):
@@ -421,44 +393,11 @@ class Bf16ContextRead(OpWrapper):
     def is_valid(
         self, buffers: ScratchContextReader, c: _ContextCall, q: torch.Tensor, out: torch.Tensor
     ) -> None:
-        heads = buffers.keys.size(1)
+        ergo_paged_prefill.is_valid(
+            q, buffers.kv, c.table, c.seq, c.cu_q, c.cu_kv, out, max_q=c.max_q, max_kv=c.max_kv
+        )
+        heads = buffers.kv.size(2)
         assert heads in (1, 2) and q.shape == out.shape == (c.stop - c.start, 8 * heads, HEAD_DIM)
-        assert q.dtype == out.dtype == buffers.keys.dtype == buffers.values.dtype == torch.bfloat16
-        assert q.stride()[1:] == out.stride()[1:] == (HEAD_DIM, 1)
-        assert buffers.keys.shape == buffers.values.shape and buffers.keys.shape[1:] == (
-            heads,
-            PAGE,
-            HEAD_DIM,
-        )
-        assert all(
-            t.is_contiguous()
-            for t in (
-                buffers.keys,
-                buffers.values,
-                buffers.counter,
-                buffers.workspace,
-                c.table,
-                c.seq,
-                c.cu_q,
-                c.cu_kv,
-            )
-        )
-        assert buffers.counter.dtype == buffers.workspace.dtype == torch.uint8
-        assert all(
-            t.device == q.device
-            for t in (
-                out,
-                buffers.keys,
-                buffers.values,
-                buffers.workspace,
-                buffers.counter,
-                c.table,
-                c.seq,
-                c.cu_q,
-                c.cu_kv,
-            )
-        )
-        assert all(t.dtype == torch.int32 for t in (c.seq, c.table, c.cu_q, c.cu_kv))
         qs = c.cu_q.diff().tolist()
         kv = c.seq.tolist()
         assert (
@@ -468,12 +407,8 @@ class Bf16ContextRead(OpWrapper):
             and c.cu_kv.diff().tolist() == kv
         )
         assert max(qs) == c.max_q and max(kv) == c.max_kv and len(qs) == len(kv) == c.table.size(0)
-        assert c.table.size(1) == 4 * triton.cdiv(c.max_kv, 4 * PAGE)
-        assert ((c.table >= 0) & (c.table < buffers.keys.size(0))).all()
-        for r, (count, n) in enumerate(zip(qs, kv, strict=True)):
+        for count, n in zip(qs, kv, strict=True):
             assert 0 < count <= n
-            last = triton.cdiv(n, PAGE) - 1
-            assert (c.table[r, last:] == c.table[r, last]).all()
 
 
 bf16_context_read = Bf16ContextRead()

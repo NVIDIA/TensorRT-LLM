@@ -201,27 +201,20 @@ class _Pool(NamedTuple):
 def _attend_paged(
     calls: tuple[ContextCall, ...],
     q: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
+    kv: torch.Tensor,
     o: torch.Tensor,
-    workspace: torch.Tensor,
-    counter: torch.Tensor,
 ) -> None:
     for c in calls:
         ergo_paged_prefill(
             q[c.rows],
-            key,
-            value,
+            kv,
             c.table,
             c.lengths,
             c.cu_q,
             c.cu_kv,
             o[c.rows],
-            workspace,
-            counter,
             max_q=c.max_q,
             max_kv=c.max_kv,
-            enable_pdl=False,
         )
 
 
@@ -236,8 +229,7 @@ class _HeadWork(NamedTuple):
 
 
 class _Peer(NamedTuple):
-    key: torch.Tensor
-    value: torch.Tensor
+    kv: torch.Tensor
     query: torch.Tensor
     output: torch.Tensor
     packed: torch.Tensor
@@ -300,11 +292,10 @@ class _HeadExchange:
 
         def peer(rank: int) -> _Peer:
             get = self.buffer.get_uc_buffer
-            kv_shape = (pages, 8, 32, 128)
+            kv_shape = (2, pages, 8, 32, 128)
             q_shape = (8, rows, 8, 128)
             return _Peer(
                 get(rank, kv_shape, torch.bfloat16, 0),
-                get(rank, kv_shape, torch.bfloat16, history),
                 get(rank, q_shape, torch.bfloat16, 2 * history),
                 get(rank, q_shape, torch.bfloat16, 2 * history + features),
                 get(rank, (8, 2, send_pages, 32, 128), torch.uint8, 0).view(torch.float8_e4m3fn),
@@ -312,17 +303,16 @@ class _HeadExchange:
 
         self.peers = tuple(peer(i) for i in self.group)
         self.local = self.peers[self.rank]
-        self.key = torch.empty((pages, 1, 32, 128), device=device, dtype=torch.bfloat16)
-        self.value = torch.empty_like(self.key)
+        self.kv = torch.empty((2, pages, 1, 32, 128), device=device, dtype=torch.bfloat16)
         self.query = torch.empty((rows, 8, 128), device=device, dtype=torch.bfloat16)
         self.output = torch.empty_like(self.query)
         self.sync = torch.zeros(1, device=device, dtype=torch.int32)
 
-        self.received = self.local.value.view(torch.float8_e4m3fn).view(16, pages, 32, 128)[-2:]
+        self.received = self.local.kv[1].view(torch.float8_e4m3fn).view(16, pages, 32, 128)[-2:]
         self.chunk_plan = None
         # The tile scheduler uses int32 products of CTA count and total page load.
         if limits.sms == 152 and rows >= SHARED_QUERY_ROWS and pages <= 32768:
-            self.chunk_plan = PagedVerifyPlan.for_context_tiles(self.value)
+            self.chunk_plan = PagedVerifyPlan.for_context_tiles(self.kv[1])
         if self.chunk_plan is not None:
             width = self.chunk_plan.rows
             self.ordinals = torch.arange(2 * pages, device=device, dtype=torch.int32)
@@ -371,7 +361,7 @@ class _HeadExchange:
                 )
                 tile_lengths = self.ends[:tiles] + (kv_rows[0] - padded)
             else:
-                ctx = _prepare_context(self.limits, q_rows, kv_rows, self.key.device, ordinals)
+                ctx = _prepare_context(self.limits, q_rows, kv_rows, self.kv.device, ordinals)
                 group = ctx.groups[0]
             work.append(_HeadWork(rank, requests, start, rows, span, group, tile_lengths))
         return tuple(work)
@@ -383,8 +373,6 @@ class _HeadExchange:
         table: torch.Tensor,
         q: torch.Tensor,
         out: torch.Tensor,
-        workspace: torch.Tensor,
-        counter: torch.Tensor,
     ) -> None:
         owned = [item for item in work if item.rank == self.rank]
         for item in owned:
@@ -440,17 +428,9 @@ class _HeadExchange:
                 )
             else:
                 key, value = dst.unbind()
-                device_copy.copy(_CopySite.READ_KEY, self.key[: len(key), 0], key)
-                device_copy.copy(_CopySite.READ_VALUE, self.value[: len(value), 0], value)
-                _attend_paged(
-                    item.group.calls,
-                    self.query,
-                    self.key,
-                    self.value,
-                    self.output,
-                    workspace,
-                    counter,
-                )
+                device_copy.copy(_CopySite.READ_KEY, self.kv[0, : len(key), 0], key)
+                device_copy.copy(_CopySite.READ_VALUE, self.kv[1, : len(value), 0], value)
+                _attend_paged(item.group.calls, self.query, self.kv, self.output)
             device_copy.copy(
                 _CopySite.RETURN_HEAD, peer.output[self.rank, rows], self.output[pad:padded]
             )
@@ -527,12 +507,13 @@ class PagedGlobalAttention:
             self.exchange = _HeadExchange.build(mapping, self.limits, device)
         self.ordinals = torch.arange(pages, dtype=torch.int32, device="cpu")
         if self.exchange is None:
-            self.key = torch.zeros((pages, kv_heads, 32, 128), dtype=torch.bfloat16, device=device)
-            self.value = torch.zeros_like(self.key)
+            self.kv = torch.zeros(
+                (2, pages, kv_heads, 32, 128), dtype=torch.bfloat16, device=device
+            )
         else:
-            self.key, self.value = self.exchange.local.key, self.exchange.local.value
+            self.kv = self.exchange.local.kv
         self.split_workspace = (
-            ContextWorkspace.build(self.key, self.value, self.limits.split_capacity)
+            ContextWorkspace.build(self.kv[0], self.kv[1], self.limits.split_capacity)
             if self.limits.split_capacity
             else None
         )
@@ -541,8 +522,6 @@ class PagedGlobalAttention:
             if self.limits.split_capacity and limits.max_sequence >= 16384
             else None
         )
-        self.workspace = torch.zeros(128 << 20, dtype=torch.uint8, device=device)
-        self.counter = torch.zeros(1 << 20, dtype=torch.uint8, device=device)
         enable_pdl = get_env_enable_pdl()
         single_tep16 = self.query_heads == 4 and limits.max_requests == 1 and enable_pdl
         # The transposed kernel schedules one unit per request and KV head.
@@ -645,7 +624,7 @@ class PagedGlobalAttention:
                 for i in range(item.requests.start, item.requests.stop)
             )
         if q:
-            ctx = _prepare_context(self.limits, q, kv, self.key.device, self.ordinals, shared=owned)
+            ctx = _prepare_context(self.limits, q, kv, self.kv.device, self.ordinals, shared=owned)
         return PageStep(
             manager,
             pools,
@@ -696,7 +675,7 @@ class PagedGlobalAttention:
         q = qkv[:, : self.query_heads * 128].unflatten(1, (self.query_heads, 128))
         o = out.view(-1, self.query_heads, 128)
         exchange = self.exchange
-        key, value = self.key, self.value
+        key, value = self.kv.unbind()
         for group in ctx.groups:
             ergo_stage_kv(
                 pages,
@@ -722,9 +701,9 @@ class PagedGlobalAttention:
                         self.ragged_workspace,
                         o[run.rows],
                     )
-            _attend_paged(group.calls, q, key, value, o, self.workspace, self.counter)
+            _attend_paged(group.calls, q, self.kv, o)
         if exchange is not None and step.shared:
-            exchange.run(step.shared, pages, table, q, o, self.workspace, self.counter)
+            exchange.run(step.shared, pages, table, q, o)
         if n < lengths.numel():
             ergo_paged_verify(
                 q[ctx.rows :],

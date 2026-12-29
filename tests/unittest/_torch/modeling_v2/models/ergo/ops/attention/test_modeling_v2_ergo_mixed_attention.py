@@ -112,11 +112,9 @@ def test_bf16_context_read(cell, device, certifying):  # noqa: F811
         start += n
     (group,) = scratch.plan_groups(tuple(rows), frozenset(), 4, 152, kv_heads=heads)
     (call,) = scratch.PreparedScratchGroup.prepare(group, device).calls
-    buffers = scratch.ScratchContextReader.prepare(
-        device, 4, kv_heads=heads, enable_pdl=get_env_enable_pdl()
-    )
+    buffers = scratch.ScratchContextReader.prepare(device, 4, kv_heads=heads)
     rng = torch.Generator().manual_seed(789)
-    for dst in (buffers.keys, buffers.values):
+    for dst in buffers.kv.unbind():
         dst.copy_(torch.randn(dst.shape, generator=rng).to(torch.float8_e4m3fn).bfloat16())
     q = torch.randn(start, 8 * heads, 128, generator=rng).bfloat16().to(device)
     args = buffers, call, q, torch.full_like(q, torch.nan)
