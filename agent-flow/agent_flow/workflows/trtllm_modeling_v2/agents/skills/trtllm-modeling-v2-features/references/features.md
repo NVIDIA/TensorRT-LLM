@@ -563,7 +563,7 @@ with `@MoeLoadBalancer.supported(when=...)`.
 
 **Target must honour.**
 - Implement the modes its step targets declare, through
-  `catalog/moe/eplb.py`: `eplb_slots` for each routed layer's slots,
+  `eplb/eplb.py`: `eplb_slots` for each routed layer's slots,
   one `EplbLayers` whose `register` takes each routed layer at construction
   in run order (a one-model draft layer with `repeat_count=max_draft_len`),
   expert weights

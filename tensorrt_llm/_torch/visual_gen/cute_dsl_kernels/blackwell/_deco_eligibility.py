@@ -91,9 +91,18 @@ def ineligible_reason(
     return None
 
 
+def indexed_device(device: torch.device | str) -> torch.device:
+    """Return the device with its index ("cuda": the current CUDA device), so cached tensors stay per device."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
 __all__ = [
     "CROSS_ATTENTION_MIN_SEQ_LEN",
     "HEAD_DIM",
     "SELF_ATTENTION_MIN_SEQ_LEN",
+    "indexed_device",
     "ineligible_reason",
 ]

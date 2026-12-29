@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.models.modeling_utils import module_name_matches
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
     BaseQuantAttentionConfig,
@@ -28,7 +28,7 @@ from .runtime import H3AttentionRuntime
 from .scheduled_quant import H3ScheduledQuantAttention
 from .scheduled_sparse import H3ScheduledSparseAttention
 from .skip_softmax_threshold import normalize_sol_params
-from .sol import H3SolAttention
+from .sol import H3SolAttention, H3SolSdpaDenseAttention
 from .trtllm_context import H3TrtllmContextAttention
 from .vanilla import H3VanillaAttention
 
@@ -143,13 +143,10 @@ def _is_quant_excluded(
     if not recipe.ignore:
         return False
     qualified = _qualified_module_name(component_name, module_name)
-    matcher = QuantConfig(exclude_modules=recipe.ignore)
-    if matcher.is_module_excluded_from_quantization(qualified):
+    if module_name_matches(qualified, recipe.ignore):
         return True
     if component_name and qualified.startswith(f"{component_name}."):
-        return matcher.is_module_excluded_from_quantization(
-            qualified.removeprefix(f"{component_name}.")
-        )
+        return module_name_matches(qualified.removeprefix(f"{component_name}."), recipe.ignore)
     return False
 
 
@@ -209,20 +206,25 @@ def _build_h3_attention(
         dense_layers, disabled_until = schedule
         dense_only = layer_idx in dense_layers
         if dense_only or disabled_until is not None:
-            dense_config = config.model_copy(
-                deep=False,
-                update={
-                    "attention": attention.model_copy(update={"sparse_attention_config": None}),
-                },
-            )
-            dense_child = _build_h3_attention(
-                dense_config,
-                num_heads=num_heads,
-                head_dim=head_dim,
-                layer_idx=layer_idx,
-                module_name=module_name,
-                runtime=runtime,
-            )
+            if cls is H3SolAttention and not H3SolAttention.cute_dense_supported():
+                # SM120: the CUTEDSL dense adapter rejects the device, so SOL's
+                # dense steps run SDPA, as the non-H3 SOL backend does there.
+                dense_child = H3SolSdpaDenseAttention(num_heads=num_heads, head_dim=head_dim)
+            else:
+                dense_config = config.model_copy(
+                    deep=False,
+                    update={
+                        "attention": attention.model_copy(update={"sparse_attention_config": None}),
+                    },
+                )
+                dense_child = _build_h3_attention(
+                    dense_config,
+                    num_heads=num_heads,
+                    head_dim=head_dim,
+                    layer_idx=layer_idx,
+                    module_name=module_name,
+                    runtime=runtime,
+                )
             if dense_only:
                 return dense_child
             assert disabled_until is not None

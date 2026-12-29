@@ -47,7 +47,7 @@ from argparse import ArgumentParser as FlexibleArgumentParser
 from collections.abc import AsyncGenerator, Callable, Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import Any, BinaryIO, Literal, Optional, Union, get_args
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Optional, Union, get_args
 
 import aiohttp
 import numpy as np
@@ -162,6 +162,14 @@ class VisualGenBenchRequest(StrictBaseModel):
     a prompt file with its text, a relative reference path with its absolute
     one -- so the locator worth recording is kept here.
     """
+
+    if TYPE_CHECKING:
+        # _workload_model adds the fields each route accepts.
+        prompt: str
+        width: int | None
+        height: int | None
+        extra_params: dict[str, Any] | None
+        image_reference: MediaReferenceItem | list[MediaReferenceItem] | None
 
     _original: dict[str, str] = PrivateAttr(default_factory=dict)
 

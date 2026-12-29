@@ -18,6 +18,7 @@ from ..._utils import nvtx_range, nvtx_range_debug, prefer_pinned
 from ...bindings.executor import GuidedDecodingParams
 from ...bindings.internal.batch_manager import LlmRequestType
 from ...logger import logger
+from ..host_completion import host_completion_event
 from ..hostfunc import drain_captured_hostfuncs, hostfunc
 from .grammar_matcher import (GrammarMatcher, LLGuidanceMatcherFactory,
                               XGrammarMatcherFactory)
@@ -481,7 +482,7 @@ class GuidedDecoder:
 
         self.stream = torch.cuda.Stream()
         self.token_event = torch.cuda.Event()
-        self.bitmask_event = torch.cuda.Event()
+        self.bitmask_event = host_completion_event("result")
 
         # The requests of a step are built one after another, and the rows of one request in order, as a row needs
         # the matcher after the previous row's token. When the rest of the step is estimated to take long enough

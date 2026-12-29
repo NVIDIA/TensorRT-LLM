@@ -3,13 +3,16 @@
 
 from abc import ABC, abstractmethod
 from os import getenv
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, NamedTuple, Optional
 
 if TYPE_CHECKING:
     import torch
 
+    from .profiler import KvTransferProfiler, _SendObserver
+
 import tensorrt_llm
 from tensorrt_llm import logger
+from tensorrt_llm._torch.disaggregation import kv_transfer_hooks as kv_hooks
 from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm.bindings import WorldConfig
 from tensorrt_llm.llmapi.llm_args import (_CACHE_TRANSCEIVER_BACKEND_ENV_VARS,
@@ -19,7 +22,7 @@ from tensorrt_llm.mapping import Mapping
 from ..pyexecutor.config_utils import resolve_cache_transceiver_config
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ..pyexecutor.kv_cache.mamba_cache_manager import (
-    BaseMambaCacheManager, CppMambaHybridCacheManager,
+    BaseMambaCacheManager, CppMambaHybridCacheManager, MambaCacheManager,
     MambaHybridCacheManagerV2, MixedMambaHybridCacheManager)
 from ..pyexecutor.llm_request import LlmRequest
 from ..pyexecutor.resource_manager import KVCacheManager
@@ -152,6 +155,20 @@ def create_kv_cache_transceiver(
     cache_transceiver_config: CacheTransceiverConfig,
     mamba_cache_manager: Optional[BaseMambaCacheManager] = None
 ) -> Optional["KvCacheTransceiver"]:
+    """Construct the configured KV resource owner and optional profiling
+    wrapper.
+
+    Args:
+        mapping: Rank and parallelism layout for the transceiver.
+        dist: Distributed operations used during setup and transfers.
+        kv_cache_manager: KV cache pools whose blocks are transferred.
+        attention_type: Attention type enum used only by the C++ runtime.
+        cache_transceiver_config: Runtime, transport, and transfer settings.
+        mamba_cache_manager: Optional state-cache manager for hybrid models.
+
+    Returns:
+        The selected transceiver, or None when transfers are disabled.
+    """
     resolve_cache_transceiver_config(cache_transceiver_config)
     lifecycle_policy = getenv(_KV_LIFECYCLE_ENFORCEMENT_ENV)
     bypasses_python = (cache_transceiver_config is None
@@ -252,13 +269,36 @@ def create_kv_cache_transceiver(
             KvCacheTransceiverV2
         logger.info("Using KvCacheTransceiverV2")
         # MambaHybridCacheManagerV2 contains both the KV and Mamba pools.
-        return KvCacheTransceiverV2(mapping, dist, kv_cache_manager,
-                                    cache_transceiver_config)
+        transceiver = KvCacheTransceiverV2(mapping, dist, kv_cache_manager,
+                                           cache_transceiver_config)
 
-    # Explicit legacy runtime: transceiver_runtime is None or "CPP".
-    return BindKvCacheTransceiver(mapping, dist, kv_cache_manager,
-                                  attention_type, cache_transceiver_config,
-                                  mamba_cache_manager)
+    else:
+        # Explicit legacy runtime: transceiver_runtime is None or "CPP".
+        transceiver = BindKvCacheTransceiver(mapping, dist, kv_cache_manager,
+                                             attention_type,
+                                             cache_transceiver_config,
+                                             mamba_cache_manager)
+
+    return _maybe_profile_kv_cache_transceiver(transceiver,
+                                               cache_transceiver_config.backend,
+                                               mapping)
+
+
+def _maybe_profile_kv_cache_transceiver(
+        transceiver: "KvCacheTransceiver", backend: str,
+        mapping: Mapping) -> "KvCacheTransceiver":
+    """Enable observation on the selected owner and preserve its identity."""
+    from tensorrt_llm._profiler import custom_region_enabled
+
+    if custom_region_enabled("kv") and transceiver._kv_profiler is None:
+        from .profiler import KvTransferProfiler
+
+        transceiver._kv_profiler = KvTransferProfiler(transceiver, backend,
+                                                      mapping.rank)
+    return transceiver
+
+
+TransferTerminalOutcome = Literal["complete", "failed", "cancelled"]
 
 
 class _CtxTransferStatusFields(NamedTuple):
@@ -345,9 +385,9 @@ class KvCacheTransceiver(ABC):
     of an instance must call them the same number of times with the same
     arguments per iteration; divergence can deadlock the instance.
 
-    Request ids in results are the ids the transceiver tracks: the request's
-    disaggregated unique id when its disaggregated params carry one,
-    otherwise ``request_id``.
+    Request ids in results use the local domain returned by
+    ``status_request_id``: C++ tracks ``request_id`` and V2 tracks the local
+    disaggregated unique id.
     """
 
     # KV-transfer timeout budget in milliseconds, taken from
@@ -377,6 +417,37 @@ class KvCacheTransceiver(ABC):
 
     def has_cancelling_gen_pages(self) -> bool:
         """Whether a receive cancellation still holds a rank-local KV allocation."""
+        return False
+
+    def status_request_id(self, req: LlmRequest) -> int:
+        """Return the request ID this runtime includes in status results."""
+        return req.request_id
+
+    def transfer_resource_ownership(self, req: LlmRequest) -> bool | None:
+        """Observe admission without changing resource ownership.
+
+        Returns True/False only when the implementation can authoritatively
+        determine whether it owns resources for req. None means unknown,
+        unlike the compatibility default of ``has_inflight_transfer``.
+        """
+        return None
+
+    def is_transfer_continuation(self,
+                                 req: LlmRequest,
+                                 *,
+                                 send: bool,
+                                 synchronous: bool = False) -> bool:
+        """Whether a submission shares an already admitted transfer."""
+        return False
+
+    _kv_profiler: Optional["KvTransferProfiler"] = None
+
+    # Only a selected profiler with tracked sends needs retirement callbacks.
+    _send_observer: Optional["_SendObserver"] = None
+
+    @property
+    def receive_completion_uses_request_state(self) -> bool:
+        """Whether receive outcomes require observing request-state mutation."""
         return False
 
     @property
@@ -410,6 +481,7 @@ class KvCacheTransceiver(ABC):
         """
         raise NotImplementedError
 
+    @kv_hooks.reap
     def reap_sync_receives(self) -> bool:
         """Retire deferred synchronous receives locally and report any progress."""
         return False
@@ -508,9 +580,10 @@ class KvCacheTransceiver(ABC):
     def cancel_request(self, req: LlmRequest) -> bool:
         """Best-effort cancellation of ``req``'s in-flight transfers.
 
-        Returns True when the transfers are cancelled and it is safe to
-        release the request's KV resources; False when a task is mid-write
-        and the caller must retry on a later iteration.
+        The Python runtime and legacy C++ mode return True only after safe
+        cancellation. With C++ in-flight cancellation enabled, True accepts
+        the cancellation request; later status polling determines the final
+        outcome and safe resource release. False requires a later retry.
         """
         raise NotImplementedError
 
@@ -666,6 +739,7 @@ class KvCacheTransceiver(ABC):
         """
         return False
 
+    @kv_hooks.shutdown
     def shutdown(self) -> None:
         """Idempotently stop the transceiver and release registered resources.
 
@@ -676,13 +750,19 @@ class KvCacheTransceiver(ABC):
 
 class BindKvCacheTransceiver(KvCacheTransceiver):
 
-    def __init__(self,
-                 mapping: Mapping,
-                 dist: Distributed,
-                 kv_cache_manager: KVCacheManager,
-                 attention_type: AttentionTypeCpp,
-                 cache_transceiver_config: CacheTransceiverConfig,
-                 mamba_cache_manager: Optional[BaseMambaCacheManager] = None):
+    @property
+    def receive_completion_uses_request_state(self) -> bool:
+        return True
+
+    def __init__(
+        self,
+        mapping: Mapping,
+        dist: Distributed,
+        kv_cache_manager: KVCacheManager,
+        attention_type: AttentionTypeCpp,
+        cache_transceiver_config: CacheTransceiverConfig,
+        mamba_cache_manager: Optional[MambaCacheManager
+                                      | CppMambaHybridCacheManager] = None):
         logger.warning_once(
             "The C++ cache transceiver "
             "(cache_transceiver_config.transceiver_runtime='CPP' or None) is "
@@ -748,7 +828,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
                 rnn_layer_num_per_pp_rank = dist.pp_allgather(
                     mamba_cache_manager.local_num_mamba_layers)
             else:
-                # MixedMambaHybridCacheManager with PythonMambaCacheManager.
+                # The standalone manager holds its layer offsets in the Python implementation.
                 rnn_layer_num_per_pp_rank = dist.pp_allgather(
                     len(mamba_cache_manager._impl.mamba_layer_offsets))
                 logger.info(
@@ -786,15 +866,19 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             cache_transceiver_config._to_pybind(), rnn_layer_num_per_pp_rank,
             indexer_layer_num_per_pp_rank)
 
+    @kv_hooks.submit("send")
     def respond_and_send_async(self, req: LlmRequest) -> None:
         return self.impl.respond_and_send_async(req)
 
+    @kv_hooks.submit("recv", synchronous=True)
     def request_and_receive_sync(self, req: LlmRequest) -> None:
         return self.impl.request_and_receive_sync(req)
 
+    @kv_hooks.submit("recv")
     def request_and_receive_async(self, req: LlmRequest) -> None:
         return self.impl.request_and_receive_async(req)
 
+    @kv_hooks.context_poll
     def check_context_transfer_status(
             self,
             at_least_request_num: Optional[int],
@@ -803,6 +887,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
             at_least_request_num, mark_complete)
         return CtxTransferStatus(completed_ids, error_ids)
 
+    @kv_hooks.generation_poll
     def check_gen_transfer_status(
             self, at_least_request_num: Optional[int]) -> GenTransferStatus:
         # The C++ runtime reports outcomes via request-state mutation only,
@@ -813,8 +898,18 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
     def check_gen_transfer_complete(self) -> bool:
         return self.impl.check_gen_transfer_complete()
 
+    @kv_hooks.cancel
     def cancel_request(self, req: LlmRequest) -> bool:
         return self.impl.cancel_request(req)
+
+    def prepare_shutdown(self) -> None:
+        """Native preparation is a no-op. Only final shutdown ends observation."""
+
+    def __enter__(self) -> "BindKvCacheTransceiver":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.shutdown()
 
     def supports_inflight_request_cancellation(self) -> bool:
         return self._supports_inflight_request_cancellation

@@ -32,6 +32,7 @@ from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import (
     NVLinkOneSided,
     sentinel_row,
 )
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
@@ -597,7 +598,7 @@ def _run(case: Case, pools: dict[tuple[int, bool], MPIPoolExecutor]) -> None:
     }
     key = (case.ep_size, case.pdl)
     if key not in pools:
-        pools[key] = MPIPoolExecutor(case.ep_size, env=env)
+        pools[key] = create_mpi_pool_executor(case.ep_size, env=env)
     executor = pools[key]
     healthy = False
     try:
@@ -911,7 +912,7 @@ def test_dispatch_publishes_watchdog_flags(ep_size: int) -> None:
     """
     if torch.cuda.device_count() < ep_size:
         pytest.skip(f"requires {ep_size} GPUs")
-    executor = MPIPoolExecutor(ep_size)
+    executor = create_mpi_pool_executor(ep_size)
     try:
         results = list(executor.map(_run_watchdog_worker, range(ep_size)))
         skipped = [r["skip"] for r in results if "skip" in r]

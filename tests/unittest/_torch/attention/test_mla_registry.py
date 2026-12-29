@@ -120,12 +120,14 @@ class _OutputGateStub:
         return attn_output[0]
 
 
+@pytest.mark.cpu_only
 def test_base_output_gate_is_identity() -> None:
     attn_output = torch.randn(2, 4)
 
     assert MLA._apply_output_gate(None, torch.randn(2, 4), attn_output) is attn_output
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("register_to_config", [False, True])
 def test_output_gate_runs_between_attention_and_output_projection(
     register_to_config: bool,
@@ -147,6 +149,7 @@ def test_output_gate_runs_between_attention_and_output_projection(
     torch.testing.assert_close(output, torch.full((2, 4), 10.0))
 
 
+@pytest.mark.cpu_only
 def test_output_gate_override_rejected_with_sparse_hooks() -> None:
     class _GatedMLA(MLA):
         def _apply_output_gate(
@@ -169,6 +172,7 @@ def test_output_gate_override_rejected_with_sparse_hooks() -> None:
         _make_mla(config, cls=_GatedMLA)
 
 
+@pytest.mark.cpu_only
 def test_duplicate_layer_ids_preserve_all_mla_registrations() -> None:
     target_config = ModelConfig(skip_create_weights_in_init=True)
     draft_config = ModelConfig(skip_create_weights_in_init=True)
@@ -255,6 +259,7 @@ def _make_dsv4_epilogue_layer() -> SimpleNamespace:
 _DSV4_MODULE = "tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.module"
 
 
+@pytest.mark.cpu_only
 def test_mla_custom_op_marks_only_final_output_mutable() -> None:
     schema = torch.ops.trtllm.mla_custom_op_inplace.default._schema
     mutated_args = [
@@ -265,11 +270,13 @@ def test_mla_custom_op_marks_only_final_output_mutable() -> None:
     assert mutated_args == ["output"]
 
 
+@pytest.mark.cpu_only
 def test_create_mla_outputs_custom_op_returns_tensor() -> None:
     schema = torch.ops.trtllm.create_mla_outputs.default._schema
     assert [str(return_value.type) for return_value in schema.returns] == ["Tensor"]
 
 
+@pytest.mark.cpu_only
 def test_dsv4_epilogue_fusion_supports_mixed_batch() -> None:
     mla_layer = _make_dsv4_epilogue_layer()
     metadata = SimpleNamespace(num_contexts=1, num_generations=1)
@@ -291,6 +298,7 @@ def test_dsv4_epilogue_fusion_supports_mixed_batch() -> None:
     mla_layer.create_output.assert_not_called()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(("num_contexts", "num_generations"), [(1, 0), (0, 1), (1, 1)])
 def test_dsv4_epilogue_fusion_supports_sm107_direct_output(
     num_contexts: int, num_generations: int
@@ -313,6 +321,7 @@ def test_dsv4_epilogue_fusion_supports_sm107_direct_output(
     mla_layer.create_output.assert_not_called()
 
 
+@pytest.mark.cpu_only
 def test_dsv4_epilogue_fusion_rejects_sm107_without_direct_output() -> None:
     mla_layer = _make_dsv4_epilogue_layer()
     fallback = torch.empty(8, 16)
@@ -331,6 +340,7 @@ def test_dsv4_epilogue_fusion_rejects_sm107_without_direct_output() -> None:
     mla_layer.create_output.assert_called_once_with(hidden_states, 1)
 
 
+@pytest.mark.cpu_only
 def test_dsv4_fusion_create_output_uses_bucket_token_count() -> None:
     mla_layer = _make_dsv4_epilogue_layer()
     metadata = SimpleNamespace(num_contexts=1, num_generations=0)
@@ -347,6 +357,7 @@ def test_dsv4_fusion_create_output_uses_bucket_token_count() -> None:
     assert output.dtype == torch.bfloat16
 
 
+@pytest.mark.cpu_only
 def test_dsv4_fusion_o_proj_returns_preprojected_output_view() -> None:
     projected = torch.randn(7, 5)
     mla_layer = SimpleNamespace(hidden_size=5)
@@ -359,6 +370,7 @@ def test_dsv4_fusion_o_proj_returns_preprojected_output_view() -> None:
     assert output.untyped_storage().data_ptr() == custom_op_output.untyped_storage().data_ptr()
 
 
+@pytest.mark.cpu_only
 def test_dsv4_epilogue_buffers_use_real_token_count() -> None:
     mla_layer = SimpleNamespace(
         n_local_groups=4,
@@ -373,6 +385,7 @@ def test_dsv4_epilogue_buffers_use_real_token_count() -> None:
     assert output_sf.shape == (4, 32 * 4, 8)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "num_context_tokens,num_generation_tokens,bucket_tokens",
     [(5, 0, 8), (0, 3, 4), (5, 3, 12)],
@@ -447,6 +460,7 @@ def test_dsv4_epilogue_bmm_writes_only_phase_ranges(
     )
 
 
+@pytest.mark.cpu_only
 def test_dsv4_quantized_o_lora_writes_projected_custom_op_output() -> None:
     bucket_tokens = 4
     num_tokens = 3
@@ -495,6 +509,7 @@ def test_dsv4_quantized_o_lora_writes_projected_custom_op_output() -> None:
     torch.testing.assert_close(output[num_tokens:], torch.full_like(output[num_tokens:], -1.0))
 
 
+@pytest.mark.cpu_only
 def test_dsv4_mixed_batch_uses_non_aliasing_o_lora_scratch() -> None:
     num_context_tokens = 2
     num_tokens = 3

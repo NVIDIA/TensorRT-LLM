@@ -1669,6 +1669,7 @@ class KeepPrefixCacheTests(unittest.TestCase):
             "PyExecutor",
             "_initialize_remote_tail_adp",
             KVCacheV2Scheduler=FakeScheduler,
+            get_llm_scheduler=lambda scheduler: scheduler,
             DSparkDecodingConfig=object,
             cast=lambda _typ, val: val,
             get_static_draft_len=lambda spec_cfg: int(getattr(spec_cfg, "max_draft_len", 0)),
@@ -1799,6 +1800,7 @@ class ExecutorHookTests(unittest.TestCase):
             _control_drain_ready=lambda transfers, connector: True,
             _dist_size=lambda dist, name: 2,
             _retire_inflight_batch_for_control=lambda: EVENTS.append("retire"),
+            _flush_staged_responses=lambda: EVENTS.append("flush"),
             _control_handlers={
                 control.CONTROL_HANDLER: lambda op: (
                     EVENTS.append("sync"),
@@ -1814,7 +1816,7 @@ class ExecutorHookTests(unittest.TestCase):
         executor.async_transfer_manager.has_any_inflight_requests = lambda: False
         handle(executor)
         self.assertEqual(votes, [0, 1])
-        self.assertEqual(EVENTS, ["cuda", "retire", "sync", ("op", threading.get_ident())])
+        self.assertEqual(EVENTS, ["cuda", "retire", "flush", "sync", ("op", threading.get_ident())])
         # An unregistered control handler raises instead of waiting on control_action_done.
         executor.control_requests.append(
             SimpleNamespace(
@@ -1879,6 +1881,7 @@ class ExecutorHookTests(unittest.TestCase):
             PY_EXECUTOR,
             "PyExecutor",
             "_release_execution_resources",
+            ResourceManagerType=SimpleNamespace(KV_CACHE_COMPRESSION_MANAGER="kv_compression"),
             torch=SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
         )
         fake_ops = types.ModuleType("tensorrt_llm._torch.custom_ops.torch_custom_ops")

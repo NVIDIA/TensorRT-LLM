@@ -27,7 +27,7 @@ import enum
 import functools
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
 import torch
 
@@ -40,11 +40,48 @@ from .decode_front import max_num_tiles
 from .kernel_inputs import get_data_or_none, to_trtllm_gen_act_type
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from ....custom_ops.trtllm_gen_custom_ops import (
         FP4BlockScaleMoEInputs,
         MxE4m3MxE2m1BlockScaleMoEInputs,
+        _MoETacticRunner,
     )
     from .fp4_block_scale import TRTLLMGenFp4BlockScaleBase
+
+    class _Gemm2Runner(Protocol):
+        """Both native FP4 runners expose the FC2 options for each tactic."""
+
+        def get_gemm2_kernel_options(self, tile: int, config: int, /) -> Mapping[str, str]: ...
+
+    class _NvFp4Gemm2Runner(_Gemm2Runner, Protocol):
+        def get_gemm2_kernel_name(self, tile: int, config: int, /) -> str: ...
+
+        def uses_fine_grained_sync(
+            self,
+            tile: int,
+            top_k: int,
+            hidden_size: int,
+            intermediate_size: int,
+            num_local_experts: int,
+            num_tokens: int,
+            /,
+        ) -> bool: ...
+
+    class _MxFp4Gemm2Runner(_Gemm2Runner, Protocol):
+        def uses_fine_grained_sync(
+            self,
+            tile: int,
+            top_k: int,
+            hidden_size: int,
+            intermediate_size: int,
+            num_local_experts: int,
+            num_tokens: int,
+            valid_hidden_size: int,
+            valid_intermediate_size: int,
+            /,
+        ) -> bool: ...
+
 
 #: Most tokens of a CuTe FC2 call (the kernel walks the runner's tile tables and has no token bound of its own).
 MAX_TOKENS = 128
@@ -118,10 +155,12 @@ def fc2_cubin_tile_k(
     tile, config = tactic
     key = (sm, mx, int(act_type), tile, config)
     if key not in _FC2_REPRODUCED:
-        options = kernel_runner.get_gemm2_kernel_options(tile, config)
+        options = cast("_Gemm2Runner", kernel_runner).get_gemm2_kernel_options(tile, config)
         if sm == 107:
             reproduced = (
-                not mx and kernel_runner.get_gemm2_kernel_name(tile, config) == _SM107_FC2_CUBIN
+                not mx
+                and cast("_NvFp4Gemm2Runner", kernel_runner).get_gemm2_kernel_name(tile, config)
+                == _SM107_FC2_CUBIN
             )
         else:
             reproduced = cute_fc2_reproduces(options, mx)
@@ -154,7 +193,7 @@ def cute_fc2_tile_k(
         mx
         or not 0 < x.shape[0] <= _SM107_FC2_MAX_TOKENS
         or w2.shape != _SM107_FC2_WEIGHT_SHAPE
-        or args.output2_scale_scalar is None
+        or getattr(args, "output2_scale_scalar", None) is None
     ):
         return None
     tile_k = fc2_cubin_tile_k(kernel_runner, act_type, tactic, mx)
@@ -168,7 +207,7 @@ def cute_fc2_tile_k(
     # has no FC1-only entry) only where TLLM_USE_FINE_GRAINED_SYNC is set and such a cubin exists for this shape.
     if mx:
         hidden = x.shape[1]
-        fine_grained = kernel_runner.uses_fine_grained_sync(
+        fine_grained = cast("_MxFp4Gemm2Runner", kernel_runner).uses_fine_grained_sync(
             tactic[0],
             top_k,
             hidden,
@@ -179,7 +218,7 @@ def cute_fc2_tile_k(
             valid_intermediate_size or intermediate_size,
         )
     else:
-        fine_grained = kernel_runner.uses_fine_grained_sync(
+        fine_grained = cast("_NvFp4Gemm2Runner", kernel_runner).uses_fine_grained_sync(
             tactic[0], top_k, 2 * x.shape[1], intermediate_size, w2.shape[0], x.shape[0]
         )
     return None if fine_grained else tile_k
@@ -1314,7 +1353,7 @@ def _lamport_out_view(lamport_out: torch.Tensor, rows: int, hidden: int) -> torc
 
 
 def lamport_buffer_rows(
-    runner: torch.ScriptObject,
+    runner: "_MoETacticRunner",
     max_rows: int,
     hidden: int,
     inter: int,

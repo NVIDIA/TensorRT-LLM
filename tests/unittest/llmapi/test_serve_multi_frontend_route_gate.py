@@ -32,6 +32,12 @@ from test_common.serve.routes import effective_routes
 from tensorrt_llm._torch.memory.monitor import configure
 from tensorrt_llm.llmapi.llm_args import MemoryMonitorConfig
 from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
+from tensorrt_llm.serve.api.anthropic.serving import (
+    AnthropicBatchesServing,
+    AnthropicCountTokensServing,
+    AnthropicMessagesServing,
+)
+from tensorrt_llm.serve.api.ops.context_cancellation.serving import ContextCancellationServing
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.multi_frontend import FORWARDED_ROUTES
 from tensorrt_llm.serve.openai_server import OpenAIServer
@@ -43,7 +49,7 @@ PER_FRONTEND_SAFE = {
     ("GET", "/health_generate"): "a real request through the shared executor",
     ("GET", "/version"): "constant",
     ("GET", "/v1/models"): "constant",
-    ("GET", "/server_info"): "static configuration",
+    ("GET", "/server_info"): "worker metadata and a read-only CTX capability probe",
     ("POST", "/v1/completions"): "request path",
     ("POST", "/v1/chat/completions"): "request path",
     ("POST", "/v1/messages"): "request path",
@@ -52,6 +58,8 @@ PER_FRONTEND_SAFE = {
     ("GET", "/v1/responses/{response_id}"): "store is off with several frontends",
     ("DELETE", "/v1/responses/{response_id}"): "store is off with several frontends",
     ("POST", "/_internal/tokenize"): "tokenizer only",
+    ("POST", "/internal/context-cancellation/reserve"): "reservation in the shared worker via RPC",
+    ("POST", "/internal/context-cancellation/cancel"): "cancellation in the shared worker via RPC",
     ("GET", "/energy_metrics"): "the same GPUs from every process",
     ("GET", "/v1/data_transceiver_state"): "read from the shared executor",
     ("GET", "/steady_clock_offset"): "every frontend reads the same host clock",
@@ -88,8 +96,21 @@ def _llm_server_routes() -> list[tuple[str, str]]:
     server._enable_runtime_control_endpoints = True
     server._runtime_control_api_key = "route-gate-key"
     server.resource_governor = None
-    # Attach the system router before the role's own routes, as in OpenAIServer.__init__.
+    # As OpenAIServer.__init__ does: the routers (the system router for every
+    # role, the Anthropic router for the LLM role) are attached before the
+    # role's own table. The routes are enumerated, never called, so the
+    # serving objects get collaborators that are never used.
     server.app.state.ops_serving_system = SystemServing(model="m", health_probe=lambda: True)
+    server.app.state.anthropic_serving_messages = AnthropicMessagesServing(backend=None)
+    server.app.state.anthropic_serving_count_tokens = AnthropicCountTokensServing(
+        render_resources=lambda: None
+    )
+    server.app.state.anthropic_serving_batches = AnthropicBatchesServing(runner=None)
+    server.app.state.ops_serving_context_cancellation = ContextCancellationServing(
+        get_auth_key=lambda: None,
+        get_executor=lambda: server.generator._executor,
+        accepts_context_controls=lambda: False,
+    )
     attach_routers(server.app, ServerCapabilities.for_role(None))
     # The configuration decides, whatever TLLM_MEM_MONITOR the caller has.
     with mock.patch.dict(os.environ):

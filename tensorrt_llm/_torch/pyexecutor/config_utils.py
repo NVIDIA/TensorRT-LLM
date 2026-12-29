@@ -4,7 +4,8 @@
 import dataclasses
 import os
 from collections.abc import Mapping as AbcMapping
-from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Sequence, Union
+from typing import (TYPE_CHECKING, Any, List, Optional, Protocol, Sequence,
+                    TypeGuard, Union)
 
 import torch
 import transformers
@@ -21,7 +22,9 @@ from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig, TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
+                                              MiniMaxM3SparseAttentionConfig,
+                                              TorchLlmArgs)
     from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -476,7 +479,9 @@ def uses_fp4_mla_attention(model_config: "ModelConfig") -> bool:
             and supports_fp4_mla_attention(model_config))
 
 
-def is_minimax_m3(sparse_attention_config):
+def is_minimax_m3(
+    sparse_attention_config: Optional[SparseAttentionConfig]
+) -> TypeGuard["MiniMaxM3SparseAttentionConfig"]:
     """True when the sparse attention config selects the MiniMax-M3 algorithm."""
     return sparse_attention_config is not None and sparse_attention_config.algorithm == "minimax_m3"
 
@@ -1226,8 +1231,8 @@ def load_pretrained_config(model_name_or_path: str,
                 for key in ("vision_config", "vision_feature_layer",
                             "image_token_id", "multimodal_projector_bias",
                             "projector_hidden_act", "projector_norm_eps",
-                            "spatial_merge_size", "video_temporal_patch_size")
-                if key in config_dict
+                            "spatial_merge_size", "video_temporal_patch_size",
+                            "separate_video_embedder") if key in config_dict
             }
         model_config.architectures = [
             NemotronShortcutTextConfig.causal_lm_architecture

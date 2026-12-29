@@ -45,7 +45,7 @@ from .metadata import DeepseekV4TrtllmAttentionMetadata
 from .params import DeepseekV4AttentionType, DeepSeekV4Params
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import SparseAttentionConfig
+    from tensorrt_llm.llmapi.llm_args import DeepSeekV4SparseAttentionConfig
 
 
 def _alloc_nvfp4_compress_fp8_scratch(
@@ -115,7 +115,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         mla_params: Optional[MLAParams] = None,
         skip_create_weights_in_init: bool = False,
         attention_chunk_size: Optional[int] = None,
-        sparse_attention_config: Optional["SparseAttentionConfig"] = None,
+        sparse_attention_config: Optional["DeepSeekV4SparseAttentionConfig"] = None,
         sparse_params: Optional[DeepSeekV4Params] = None,
         dtype: Optional[torch.dtype] = None,
         aux_stream: Optional[torch.cuda.Stream] = None,
@@ -432,7 +432,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
 
         if self.use_fp8_ds_mla:
             return result
-        global_indices = result
+        global_indices: torch.Tensor = result
 
         if (
             self.compress_ratio > 1

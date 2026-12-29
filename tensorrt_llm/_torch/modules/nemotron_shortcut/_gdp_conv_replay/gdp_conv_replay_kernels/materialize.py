@@ -1074,8 +1074,8 @@ def gdp_conv_replay_materialize(
     if any(t.device != device for t in tables + metadata):
         raise ValueError("all tensors must share one CUDA device")
     capability = torch.cuda.get_device_capability(device)
-    if capability not in ((10, 0), (10, 3)):
-        raise ValueError("B200/B300 required")
+    if capability not in ((10, 0), (10, 3), (10, 7)):
+        raise ValueError("SM100/SM103/SM107 required")
     sms = torch.cuda.get_device_properties(
         device
     ).multi_processor_count  # default: one CTA per SM (see max_ctas)
@@ -1111,31 +1111,33 @@ def gdp_conv_replay_materialize(
         hist_bank if banked else ring_start,
         seed if stochastic else ring_start,
     )
-    if key not in _COMPILED:
-        kernel = MaterializeKernel(
-            heads=heads,
-            ring_slots=R,
-            ring_layout=hist_layout,
-            state_dtype=dtype_name,
-            conv_rows=conv_rows,
-            null_block_id=null_block_id,
-            stochastic_rounding=stochastic,
-            has_num_active=num_active is not None,
-            grid_ctas=grid,
-            ctas_per_sm=ctas_per_sm,
-            groups=groups,
-        )
-        _COMPILED[key] = compile_kernel(
-            kernel,
-            compile_arch(capability),
-            *args,
-            Int32(layers),
-            Int32(batch),
-            stream_of(device),
-            tvm_ffi=False,
-            cache_key=("materialize", key),
-        )
-    _COMPILED[key](*args, Int32(layers), Int32(batch), stream_of(device))
+    with torch.cuda.device(device):
+        stm = stream_of(device)
+        if key not in _COMPILED:
+            kernel = MaterializeKernel(
+                heads=heads,
+                ring_slots=R,
+                ring_layout=hist_layout,
+                state_dtype=dtype_name,
+                conv_rows=conv_rows,
+                null_block_id=null_block_id,
+                stochastic_rounding=stochastic,
+                has_num_active=num_active is not None,
+                grid_ctas=grid,
+                ctas_per_sm=ctas_per_sm,
+                groups=groups,
+            )
+            _COMPILED[key] = compile_kernel(
+                kernel,
+                compile_arch(capability),
+                *args,
+                Int32(layers),
+                Int32(batch),
+                stm,
+                tvm_ffi=False,
+                cache_key=("materialize", key),
+            )
+        _COMPILED[key](*args, Int32(layers), Int32(batch), stm)
 
 
 def _args(tables, src, dst, ring_start, prefix, active, num_active, bank, seed):

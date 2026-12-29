@@ -8,7 +8,7 @@ import dataclasses
 import logging
 import math
 import os
-from typing import Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Literal, NoReturn, cast
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
@@ -46,6 +46,14 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+if TYPE_CHECKING:
+    _ParamDomain = (
+        pb.capabilities_pb2.FloatParamDomain
+        | pb.capabilities_pb2.Int32ParamDomain
+        | pb.capabilities_pb2.Uint32ParamDomain
+        | pb.capabilities_pb2.Uint64ParamDomain
+    )
+
 
 @dataclasses.dataclass(frozen=True)
 class FingerprintMismatch:
@@ -59,7 +67,7 @@ class FingerprintMismatch:
 
 def compare_tokenizer_fingerprint(
     local: LocalTokenizerFingerprint,
-    engine_proto: ProtoMessage | None,
+    engine_proto: pb.capabilities_pb2.TokenizerFingerprint | None,
 ) -> list[FingerprintMismatch]:
     """Compare LocalTokenizerFingerprint with capabilities_pb2.TokenizerFingerprint."""
     mismatches: list[FingerprintMismatch] = []
@@ -99,7 +107,7 @@ def _float_equal(a: float, b: float) -> bool:
     return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-9)
 
 
-def describe_param_domain(domain: ProtoMessage | None) -> str:
+def describe_param_domain(domain: _ParamDomain | None) -> str:
     """Human-readable description of a *ParamDomain proto message."""
     if domain is None:
         return "unsupported"
@@ -127,7 +135,7 @@ def describe_param_domain(domain: ProtoMessage | None) -> str:
 def check_param_domain(
     field_name: str,
     value: int | float,
-    domain: ProtoMessage | None,
+    domain: _ParamDomain | None,
     *,
     is_float: bool = False,
 ) -> None:
@@ -228,7 +236,7 @@ def check_param_domain(
 def param_domain_accepts(
     field_name: str,
     value: int | float,
-    domain: ProtoMessage | None,
+    domain: _ParamDomain | None,
     *,
     is_float: bool = False,
 ) -> bool:
@@ -558,7 +566,7 @@ class CapabilityCache:
             verify_files=verify_files,
         )
 
-    def validate_request(self, req: ProtoMessage, *, max_request_bytes: int = 0) -> None:
+    def validate_request(self, req: pb.request_pb2.Request, *, max_request_bytes: int = 0) -> None:
         """Synchronous pre-submit capability and domain validation.
 
         Raises:
@@ -932,7 +940,7 @@ class CapabilityCache:
                 _fail_validation("disagg.handoff", "handoff key_id is not accepted", err_ho)
 
     def _validate_sampling(
-        self, req: ProtoMessage, *, req_phase: int = pb.common_pb2.PHASE_AGGREGATED
+        self, req: pb.request_pb2.Request, *, req_phase: int = pb.common_pb2.PHASE_AGGREGATED
     ) -> None:
         if not req.HasField("sampling"):
             return
@@ -1057,7 +1065,7 @@ class CapabilityCache:
                     field="sampling.logprobs_mode",
                 )
 
-    def _validate_output_options(self, req: ProtoMessage) -> None:
+    def _validate_output_options(self, req: pb.request_pb2.Request) -> None:
         if not req.HasField("output"):
             return
         caps = self._caps
@@ -1234,7 +1242,7 @@ class CapabilityCache:
                     field="sched.conversation_id",
                 )
 
-    def _validate_kv(self, req: ProtoMessage) -> None:
+    def _validate_kv(self, req: pb.request_pb2.Request) -> None:
         if not req.HasField("kv"):
             return
         caps = self._caps
