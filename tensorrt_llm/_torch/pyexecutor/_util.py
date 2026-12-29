@@ -6665,7 +6665,8 @@ def create_py_executor_resources(
                                     and not mapping.enable_attention_dp),
             connector_admission=admission,
             # KV prefetch admits more generation requests than batch slots.
-            landed_generation_last=model_engine.disagg_gen_prefetch_requests > 0,
+            landed_generation_last=(model_engine.disagg_gen_prefetch_requests
+                                    > 0),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
