@@ -7593,7 +7593,7 @@ class RxSession(RxSessionBase):
         return None
 
     def notify_sleep_cancel_locked(self, targets: set[str], tracker: SleepWriterTracker) -> None:
-        """Queue each live cancel once under the session lock, independently of drain proof."""
+        """Queue live cancellations under the session lock and track backpressure."""
         if self._closed:
             return
         targets = targets - self._cancelled_sender_endpoints
@@ -7621,7 +7621,30 @@ class RxSession(RxSessionBase):
         self._cancelled_sender_endpoints.update(sent)
         tracker.cancels.update_live(rid, targets, sent)
 
-    _next_bounce_cancel_retry = 0.0
+    _next_cancel_retry = 0.0
+
+    def _retry_unsettled_writers_locked(self) -> None:
+        """A queued cancel can lose its quiescence ACK or terminal bounce result."""
+        now = time.monotonic()
+        if now < self._next_cancel_retry:
+            return
+        self._next_cancel_retry = now + 0.25
+        if not self._cancelled_sender_endpoints:
+            return
+        pending = set()
+        for task in self._kv_tasks:
+            if task._legacy_published:
+                pending.update(self._legacy_outstanding_writers(task))
+        if self._terminal_aux_awaits_writers():
+            pending.update(self._outstanding_aux_writers(self._kv_tasks[0]))
+        if not pending:
+            return
+        if self._sleep_sender_info is None:
+            # Untagged sessions retain only the set of published endpoints.
+            self._cancelled_sender_endpoints.clear()
+        else:
+            routes = self._sleep_sender_info[1]
+            self._cancelled_sender_endpoints.difference_update(routes[r] for r in pending)
 
     def notify_cancel(
         self, sender_endpoints: Optional[set[str]] = None, *, nonblocking: bool = False
@@ -7639,13 +7662,8 @@ class RxSession(RxSessionBase):
                 sender_endpoints = self.capture_cancel_targets()
             with self.lock:
                 self._cancel_notification_started = True
-                # Bounce retains its receive until the terminal piece result.
-                # A delivered cancel alone cannot prove the scatter has drained.
-                if self._bounce_writers_pending():
-                    now = time.monotonic()
-                    if now >= self._next_bounce_cancel_retry:
-                        self._next_bounce_cancel_retry = now + 0.25
-                        self._cancelled_sender_endpoints.clear()
+                if not self._enforce_physical_ownership:
+                    self._retry_unsettled_writers_locked()
                 if (
                     isinstance(self._receiver, Receiver)
                     and self._receiver._sleep_tracker is not None

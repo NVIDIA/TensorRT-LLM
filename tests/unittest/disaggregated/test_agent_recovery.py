@@ -2323,6 +2323,46 @@ def test_sleep_late_publication_on_another_rank(
     assert replies == [("gen-ep-1", result)]
 
 
+@pytest.mark.parametrize("sleep", [False, True])
+def test_direct_cancel_retries_after_lost_quiescence_ack(
+    sleep: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = b"0123456789abcdef"
+    rx = _published_receive(601, {0: token}, sleep=sleep, aux_slot=2)
+    rx._sender_endpoints = {"ctx0"}
+    if sleep:
+        rx._sleep_sender_info = ("ctx", ("ctx0",))
+    receiver = rx._receiver
+    _, sender, queue = _make_sleep_worker()
+    dealer = Mock()
+    dealer.send.side_effect = sender._handle_cancel_session
+    dealer.try_send.side_effect = lambda frames: dealer.send(frames) or True
+    receiver._dealers = {"ctx0": dealer}
+    receiver._get_or_connect_dealer = receiver._dealers.__getitem__
+    reply = Mock()
+    sender._get_or_connect_thread_dealer = Mock(return_value=reply)
+    now = transfer.time.monotonic()
+    monkeypatch.setattr(transfer.time, "monotonic", lambda: now)
+    assert rx.cancel()
+    reply.try_send.return_value = False
+    assert sender._send_session_quiesced(queue.pop())
+    _, lost_ack = queue.pop()  # The bounded result queue dropped or expired this ACK.
+    assert not rx.close()
+
+    node = object.__new__(KvCacheTransceiverV2)
+    assert node._collect_done({601: rx}, {}) == ([], [])
+    assert not queue
+    now += 0.25
+    assert node._collect_done({601: rx}, {}) == ([], [])
+    reply.try_send.return_value = True
+    assert sender._send_session_quiesced(queue.pop())
+    assert reply.try_send.call_args.args[0] == lost_ack
+    receiver._process_session_quiesced(lost_ack)
+    assert node._collect_done({601: rx}, {}) == ([], [601])
+    assert rx.close() and not receiver._sleep_tracker
+    rx._aux_buffer.free_slot.assert_called_once_with(2)
+
+
 def test_explicit_routed_cancel_after_wake_restores_session_quiesced() -> None:
     rid = 706
     token1 = b"9000000000000000"

@@ -5519,7 +5519,7 @@ def test_bounce_cancel_replays_after_full_result_backlog(monkeypatch, publicatio
         recovered.set()
         assert flushed.wait(2)
         assert not delivered.is_set()
-        session._next_bounce_cancel_retry = 0
+        session._next_cancel_retry = 0
         transceiver = object.__new__(KvCacheTransceiverV2)
         transceiver._init_receive_cancellation_state()
         transceiver._transfer_worker = Mock()

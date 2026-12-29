@@ -967,7 +967,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # Shutdown owns progress once the scheduler stops.
                 if session._sleep_sender_info:
                     self._drain_rank_info_replies()
-                self._cancel_unreached_bounce_writers(session)
+                self._retry_receive_cancel(session)
             if getattr(session, "_retirement", None) is not None:
                 # Close unpublished admission before inspecting drain state.
                 # Published accessors remain retained; do not notify peers here.
@@ -1601,15 +1601,20 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                             )
                     continue
                 if self._retirement_blocked(session):
-                    self._cancel_unreached_bounce_writers(session)
+                    self._retry_receive_cancel(session)
                     continue
                 failed.append(rid)
         return completed, failed
 
     @staticmethod
-    def _cancel_unreached_bounce_writers(session: object) -> None:
-        """Request missing bounce settlements even if an earlier cancel was delivered."""
-        if isinstance(session, RxSession) and session._bounce_writers_pending():
+    def _retry_receive_cancel(session: object) -> None:
+        """Recover lost cancellation replies while the receive still owns its pages."""
+        if (
+            isinstance(session, RxSession)
+            and not session._enforce_physical_ownership
+            and time.monotonic() >= session._next_cancel_retry
+            and (session._cancel_notification_started or session._bounce_writers_pending())
+        ):
             session.notify_cancel(nonblocking=True)
 
     def _build_to_process(
@@ -1785,6 +1790,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     self._drain_rank_info_replies()
                     if not self._retirement_blocked(session):
                         break
+                self._retry_receive_cancel(session)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if recovery_enabled:
@@ -2286,7 +2292,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         retired = False
         for rid, session in list(self._recv_sessions.items()):
             if self._retirement_blocked(session):
-                self._cancel_unreached_bounce_writers(session)
+                self._retry_receive_cancel(session)
                 continue
             if session.close() is False:
                 continue
