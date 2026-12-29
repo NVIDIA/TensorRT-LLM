@@ -225,12 +225,14 @@ class PeerBuffers:
             if confirm and not dist.tp_allgather_int64([error is None], prefer_cpu=True).all():
                 _raise_setup_error("IPC release failed on a TP rank", error)
 
-        # Exchange readiness and the 64-byte handle on the host. No peer opens
-        # a handle until every rank has completed its memset.
+        # A negative size reports a failed export. Agree on the requested size
+        # before any rank can use its local layout to write into a peer buffer.
         sync_error = _synchronize() if memset_started else None
         safe = sync_error is None and (failure is None or isinstance(failure, Exception))
         try:
-            votes = dist.tp_allgather_int64([safe, failure is None, *words], prefer_cpu=True)
+            votes = dist.tp_allgather_int64(
+                [safe, nbytes if failure is None else -1, *words], prefer_cpu=True
+            )
         except BaseException:
             # A peer may have received this handle even if the local gather failed.
             if sync_error is not None or failure is None:
@@ -245,7 +247,8 @@ class PeerBuffers:
             else:
                 release_export(confirm=False)
             _raise_setup_error("IPC synchronization failed on a TP rank", sync_error or failure)
-        if not votes[:, 1].all():
+        sizes = votes[:, 1]
+        if sizes[0] < 0 or (sizes != sizes[0]).any():
             release_export()
             return None
 
@@ -268,6 +271,8 @@ class PeerBuffers:
             interrupted = failure is not None and not isinstance(failure, Exception)
             votes = dist.tp_allgather_int64([buffers is not None, interrupted], prefer_cpu=True)
             if votes[:, 0].all():
+                # A peer can fail to assemble its host tensor after the gather.
+                dist.tp_barrier()
                 return buffers
             # An export cannot be freed until the last peer closes its import.
             close_error = None
@@ -287,12 +292,7 @@ class PeerBuffers:
 
     @classmethod
     def _create_mnnvl(cls, mapping: Mapping, nbytes: int) -> Optional["PeerBuffers"]:
-        from .mnnvl_memory import (
-            MnnvlCollectiveError,
-            MnnvlRollbackError,
-            ProcessGroupComm,
-            TpMnnvlMemory,
-        )
+        from .mnnvl_memory import MnnvlCollectiveError, MnnvlRollbackError, TpMnnvlMemory
 
         comm = TpMnnvlMemory.get_comm(mapping)
         mem = None
@@ -317,15 +317,29 @@ class PeerBuffers:
         sync_error = _synchronize() if mem is not None else None
         safe = sync_error is None and (failure is None or isinstance(failure, Exception))
         try:
-            votes = comm.allgather((safe, buffers is not None))
-            if not all(done for done, _ in votes):
+            # A typed MPI reduction commits both flags without rank-local
+            # pickle decoding after the collective.
+            reduce_flags = getattr(comm, "Allreduce", None)
+            if reduce_flags is not None:
+                from array import array
+
+                from mpi4py import MPI
+
+                flags = array("i", [safe, buffers is not None])
+                reduce_flags(MPI.IN_PLACE, flags, op=MPI.MIN)
+                done, ready = flags
+            else:
+                votes = comm.allgather((safe, buffers is not None))
+                done = all(done for done, _ in votes)
+                ready = all(ready for _, ready in votes)
+                if done and ready:
+                    # Process groups decode their result locally before this barrier.
+                    comm.barrier()
+            if not done:
                 _raise_setup_error(
                     "MNNVL synchronization failed on a TP rank", sync_error or failure
                 )
-            if all(ready for _, ready in votes):
-                if isinstance(comm, ProcessGroupComm):
-                    # Gloo decodes each object locally after the transport completes.
-                    comm.barrier()
+            if ready:
                 return buffers
         except BaseException:
             if mem is not None:

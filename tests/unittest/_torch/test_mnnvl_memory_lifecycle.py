@@ -645,7 +645,11 @@ def test_create_and_map_handles_releases_local_handle_on_export_failure(monkeypa
 
 @pytest.mark.parametrize(
     ("errno_value", "expected_hint"),
-    [(mnnvl.errno.EPERM, "--cap-add=SYS_PTRACE"), (mnnvl.errno.ENOSYS, "requires Linux 5.6+")],
+    [
+        (None, "syscall lookup"),
+        (mnnvl.errno.EPERM, "--cap-add=SYS_PTRACE"),
+        (mnnvl.errno.ENOSYS, "requires Linux 5.6+"),
+    ],
 )
 def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_value, expected_hint):
     comm = Mock()
@@ -686,6 +690,8 @@ def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_va
     monkeypatch.setattr(mnnvl.cuda, "cuMemExportToShareableHandle", Mock(return_value=100))
     monkeypatch.setattr(mnnvl.cuda, "cuMemRelease", Mock(return_value=None))
     monkeypatch.setattr(mnnvl.ctypes, "CDLL", Mock(return_value=SimpleNamespace(syscall=syscall)))
+    if errno_value is None:
+        monkeypatch.setattr(mnnvl.ctypes, "CDLL", Mock(side_effect=OSError("syscall lookup")))
     monkeypatch.setattr(mnnvl.ctypes, "get_errno", Mock(return_value=errno_value))
     close_fd = Mock()
     monkeypatch.setattr(mnnvl.os, "close", close_fd)
@@ -694,7 +700,8 @@ def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_va
         _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32)
 
     assert comm.allgather.call_count == 2
-    assert [call.args[0] for call in close_fd.call_args_list] == [10, 11, 100]
+    expected_fds = [100] if errno_value is None else [10, 11, 100]
+    assert [call.args[0] for call in close_fd.call_args_list] == expected_fds
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -893,6 +900,7 @@ def comm_cache_cls():
         _CommCacheMemory.comm = None
         _CommCacheMemory.comm_signature = None
         _CommCacheMemory.allocated_map = {}
+        _CommCacheMemory.address_refcnt = {}
         _CommCacheMemory._unreleased_reservations = []
         _CommCacheMemory.current_start_address = 0
         _CommCacheMemory.current_rank_stride = 0
@@ -1000,6 +1008,43 @@ def test_allocation_keeps_its_own_layout_after_the_comm_is_rebuilt(memory, monke
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("new_window", [False, True])
+def test_last_owner_exits_during_allocation_setup(memory, monkeypatch, new_window):
+    owner, record = memory
+    cls = type(owner)
+    mapping = _moe_mapping(0, tp_size=2, pp_size=2, moe_ep_size=2)
+    monkeypatch.setattr(cls, "current_address_comm_size", 2)
+    monkeypatch.setattr(cls, "get_comm", Mock(return_value=record.comm))
+    monkeypatch.setattr(cls, "get_allocation_granularity", lambda dev: 64)
+    monkeypatch.setattr(cls, "_create_and_map_handles", Mock(return_value=[11, 22]))
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "initialize", Mock())
+    monkeypatch.setattr(mnnvl.MnnvlMemory, "dev_id", 0)
+    monkeypatch.setattr(mnnvl.cuda, "cuCtxGetDevice", lambda: 0)
+    monkeypatch.setattr(mnnvl.cuda, "CUdeviceptr", int)
+    monkeypatch.setattr(mnnvl.cuda, "cuMemAddressReserve", Mock(return_value=4096))
+    free = Mock()
+    monkeypatch.setattr(mnnvl.cuda, "cuMemAddressFree", free)
+
+    def gather(value):
+        owner.close()
+        return [value, (1, 64, 64, None)]
+
+    record.comm.allgather = gather
+    if new_window:
+        with pytest.raises(RuntimeError, match="Inconsistent"):
+            cls(mapping, 256)
+        assert [call.args[0] for call in free.call_args_list] == [1000, 4096]
+        assert not cls._address_window_fits(64, 2)
+    else:
+        buf = cls(mapping, 64)
+        free.assert_not_called()
+        cls._create_and_map_handles.assert_called_once_with(record.comm, 64, 1000, 256, 96)
+        buf.close()
+        free.assert_called_once_with(1000, 512)
+    assert not cls.address_refcnt and not cls.allocated_map
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "failure", ["local", "peer", "timeout", "collective", "free", "record", "size"]
 )
@@ -1019,6 +1064,7 @@ def test_peer_buffers_agree_on_address_setup_before_handle_exchange(
         monkeypatch.setattr(cls, "allocated_map", FullTable())
     mapping = _moe_mapping(0, tp_size=2, pp_size=2, moe_ep_size=2)
     cls.current_start_address, cls.current_rank_stride = 1024, 256
+    cls.address_refcnt[1024] = 1
     cls.current_mem_offset, cls.current_address_comm_size = 240, 2
     monkeypatch.setattr(mnnvl, "TpMnnvlMemory", cls)
     monkeypatch.setattr(cls, "get_comm", Mock(return_value=comm))

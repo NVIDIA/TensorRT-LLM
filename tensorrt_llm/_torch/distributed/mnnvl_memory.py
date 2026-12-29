@@ -710,12 +710,12 @@ class MnnvlMemory:
             if is_fabric:
                 all_handles_data = [payload["handle"] for payload in exported_by_rank]
             else:
-                all_exported_fds = [payload["handle"] for payload in exported_by_rank]
-                all_pids = [payload["pid"] for payload in exported_by_rank]
-                syscall = ctypes.CDLL(None, use_errno=True).syscall
                 fd_import_error = None
                 try:
-                    for pid in all_pids:
+                    # All ranks must report a local preparation error in the FD vote.
+                    syscall = ctypes.CDLL(None, use_errno=True).syscall
+                    for payload in exported_by_rank:
+                        pid = payload["pid"]
                         pidfd = syscall(434, pid, 0)
                         if pidfd < 0:
                             err = ctypes.get_errno()
@@ -723,7 +723,8 @@ class MnnvlMemory:
                                 f"pidfd_open({pid}) failed with errno {err}: {os.strerror(err)}"
                             )
                         pidfds.append(pidfd)
-                    for pidfd, fd in zip(pidfds, all_exported_fds):
+                    for pidfd, payload in zip(pidfds, exported_by_rank):
+                        fd = payload["handle"]
                         remote_fd = syscall(438, pidfd, fd, 0)
                         if remote_fd < 0:
                             err = ctypes.get_errno()
@@ -840,6 +841,8 @@ class MnnvlMemory:
             cls.current_address_comm_size,
         )
         reserved_new_address = False
+        pinned = False
+        base = stride = 0
         record = None
         ptr = 0
         interrupted = None
@@ -857,9 +860,13 @@ class MnnvlMemory:
             if not cls._address_window_fits(aligned_size, comm_size):
                 cls.new_mnnvl_memory_address(mapping, aligned_size)
                 reserved_new_address = True
-            # Reserve the bookkeeping before any rank can map device memory.
-            # A failed dictionary insertion must not leave an untracked mapping.
-            ptr = cls.current_start_address + cls.current_mem_offset
+            # The last previous owner can be finalized during setup. Pin the
+            # reservation before constructing the record or entering a collective.
+            base = cls.current_start_address
+            stride = cls.current_rank_stride
+            cls.address_refcnt[base] = cls.address_refcnt.get(base, 0) + 1
+            pinned = True
+            ptr = base + cls.current_mem_offset
             record = _MnnvlAllocationRecord(
                 comm=comm,
                 comm_size=comm_size,
@@ -868,13 +875,12 @@ class MnnvlMemory:
                 comm_signature=cls.comm_layout_signature(mapping),
                 aligned_size=aligned_size,
                 mem_handles=[],
-                start_address=cls.current_start_address,
-                rank_stride=cls.current_rank_stride,
+                start_address=base,
+                rank_stride=stride,
                 address_offset=cls.current_mem_offset,
                 state=_MnnvlAllocationState.UNMAPPED,
             )
             cls.allocated_map[ptr] = record
-            cls.address_refcnt.setdefault(record.start_address, 0)
         except BaseException as error:
             if not isinstance(error, Exception):
                 interrupted = error
@@ -904,36 +910,41 @@ class MnnvlMemory:
             record.mem_handles = cls._create_and_map_handles(
                 comm,
                 aligned_size,
-                cls.current_start_address,
-                cls.current_rank_stride,
-                cls.current_mem_offset,
+                record.start_address,
+                record.rank_stride,
+                record.address_offset,
             )
         except BaseException as failure:
             if record is not None:
                 cls.allocated_map.pop(ptr, None)
-                if cls.address_refcnt.get(record.start_address) == 0:
-                    cls.address_refcnt.pop(record.start_address)
-            if reserved_new_address:
-                base, length = cls.current_start_address, comm_size * cls.current_rank_stride
+            if pinned:
+                cls.address_refcnt[base] -= 1
+            # A failed unmap holds a separate pin, even for a new window.
+            last = (pinned or reserved_new_address) and not cls.address_refcnt.get(base)
+            if last:
+                cls.address_refcnt.pop(base, None)
+            if reserved_new_address or (last and cls.current_start_address == base):
+                # A previous owner can also disappear while we try a new window.
+                if previous_address_state[0] not in cls.address_refcnt:
+                    previous_address_state = (0, 0, 0, 0)
+                (
+                    cls.current_start_address,
+                    cls.current_rank_stride,
+                    cls.current_mem_offset,
+                    cls.current_address_comm_size,
+                ) = previous_address_state
+            if last:
+                length = comm_size * stride
                 try:
-                    # A failed unmap pins even a newly reserved window.
-                    if base not in cls.address_refcnt:
-                        _check_cu_result(cuda.cuMemAddressFree(cuda.CUdeviceptr(base), length))
+                    _check_cu_result(cuda.cuMemAddressFree(cuda.CUdeviceptr(base), length))
                 except BaseException as error:
                     cls._unreleased_reservations.append((base, length))
                     if not isinstance(error, Exception):
                         raise
                     _rollback_failed(failure, error)
-                finally:
-                    (
-                        cls.current_start_address,
-                        cls.current_rank_stride,
-                        cls.current_mem_offset,
-                        cls.current_address_comm_size,
-                    ) = previous_address_state
             raise
-        cls.address_refcnt[record.start_address] += 1
-        cls.current_mem_offset += aligned_size
+        # The published mapping takes over the provisional reference.
+        cls.current_mem_offset = record.address_offset + aligned_size
         record.state = _MnnvlAllocationState.MAPPED
         return ptr, record.rank_stride
 

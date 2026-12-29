@@ -347,7 +347,7 @@ class _Cudart:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("failure", [None, "device", "import", "rollback"])
+@pytest.mark.parametrize("failure", [None, "device", "size", "import", "rollback"])
 def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
     """A failed import must close all mappings before any rank frees its export."""
     from types import SimpleNamespace
@@ -369,13 +369,16 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
 
     def gather(values, *, prefer_cpu):
         assert prefer_cpu
-        return torch.tensor(values, dtype=torch.int64).repeat(mapping.tp_size, 1).numpy()
+        rows = torch.tensor(values, dtype=torch.int64).repeat(mapping.tp_size, 1).numpy()
+        if failure == "size" and len(values) > 2:
+            rows[1, 1] = MB
+        return rows
 
-    group = SimpleNamespace(tp_allgather_int64=gather)
+    group = SimpleNamespace(tp_allgather_int64=gather, tp_barrier=Mock())
     monkeypatch.setattr(communicator.Distributed, "get", lambda mapping: group)
     if failure == "device":
         cudart.cudaGetDevice = Mock(side_effect=RuntimeError("device"))
-    elif failure:
+    elif failure in ("import", "rollback"):
         cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), RuntimeError("open")])
     if failure == "rollback":
         retained = []
@@ -390,11 +393,14 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
     buffers = PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
     if failure:
         assert buffers is None
-        assert cudart.closed_at_free == ([] if failure == "device" else [0x2000])
+        assert cudart.closed_at_free == ([0x2000] if failure == "import" else [])
+        if failure == "size":
+            assert not hasattr(cudart, "handle")
         assert cudart.freed == [0x1000] and not IpcMemory.live_allocations(3)
         return
 
     assert buffers is not None
+    group.tp_barrier.assert_called_once_with()
     assert buffers.peer_ptrs == [0x1000, 0x2000] and cudart.handle == handle
     # Rounded up to the 2 MiB IPC alignment, on the device that allocated it.
     assert IpcMemory.live_allocations(3) == {"TP peer buffers": (1, 4 * MB)}
@@ -430,7 +436,7 @@ def test_peer_buffers_finish_zeroing_before_fallback(
         owner.close.assert_called_once()
         return [status, True]
 
-    comm = Mock()
+    comm = Mock(spec=["allgather", "barrier"])
     comm.allgather.side_effect = gather
     allocator = Mock(return_value=owner)
     allocator.get_comm.return_value = comm
