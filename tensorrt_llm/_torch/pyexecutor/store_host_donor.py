@@ -30,8 +30,8 @@ One of its ranks per socket owns that socket's share: it opens a Mooncake
 client whose segment memory is bound to the socket (``MPOL_BIND`` on the
 registering thread, which Mooncake honours when it places the segment; in a
 container this needs ``--cap-add SYS_NICE``) and keeps it until the executor
-shuts down. Only rdma pools are joined: a tcp segment is committed only when
-the pool writes it, so no room check before registration could hold. No KV
+shuts down. Only rdma and nvlink pools are joined: a tcp segment is committed
+only when the pool writes it, so no room check before registration could hold. No KV
 cache is registered, so a connector-free server stays connector-free, and a
 server that also runs the ``mooncake-store`` connector keeps its connector
 client separate.
@@ -82,7 +82,7 @@ which a ``late_auto.job_memory_limit`` (a host-wide bound) requires.
 the GPUs reach through NVLink-C2C and the NVLink fabric) instead of RDMA.
 Every share, every late lend and the KV connector's own segment then
 becomes a separate Mooncake client that allocates its segment as EGM on one
-NUMA node (``enable_egm_store_pool``); the sizing above is unchanged. A
+NUMA node (``enable_egm_store_pool``), its size rounded down to whole GiB. A
 segment set up without being charged to the job cgroup
 (``STORE_EGM_UNCHARGED``) stops further lending only under
 ``late_size_per_node: auto``, whose size comes from that cgroup; a fixed late
@@ -132,12 +132,14 @@ __all__ = [
     "EGM_TAG",
     "MASTER_ENV",
     "DonorShare",
+    "EgmSetupError",
     "LateAuto",
     "StoreHostDonor",
     "active_donor",
     "adopt_store_segment",
     "cgroup_memory",
     "egm_lending_stopped",
+    "egm_setup_config",
     "egm_wheel_check",
     "close_active_donor",
     "cpu_numa_nodes",
@@ -146,7 +148,9 @@ __all__ = [
     "latch_egm_environment",
     "node_numa_disagreement",
     "plan_shares",
+    "pool_declarations",
     "PoolSettings",
+    "ProtocolDeclarationError",
     "host_used_bytes",
     "resolve_master",
     "resolve_pool_settings",
@@ -880,8 +884,9 @@ EGM_MAX_CLIENTS = 16
 #: Every EGM segment is a whole number of these, so the size asked for is the
 #: size mounted under any HOST_NUMA allocation granularity up to it.
 EGM_ALIGN = _GIB
-#: A segment whose job-cgroup growth stays below this share of its size is
-#: treated as not charged to the job (other ranks' usage can fall meanwhile).
+#: A segment counts as not charged to the job when the node lost at least this
+#: share of its size more than the job cgroup grew (other ranks' usage can fall
+#: meanwhile).
 EGM_CHARGED_FRACTION = 0.5
 #: Process environment the NVLink transport needs; Mooncake reads it when a
 #: client is set up, so it is fixed before the first one.
@@ -930,6 +935,15 @@ def latch_egm_environment(environ: Optional[Dict[str, str]] = None) -> Dict[str,
         environ.update(_EGM_ENV_SET)
         for name in popped:
             environ.pop(name, None)
+    # A value the deployment set, as opposed to one it left unset, is warned
+    # about: it applies to every Mooncake user in the process, such as a
+    # cache transceiver on the MOONCAKE backend.
+    overridden = sorted(name for name, (was, _) in changed.items() if was is not None) + popped
+    if overridden:
+        logger.warning(
+            f"{EGM_TAG}: protocol {EGM_PROTOCOL!r} overrides {overridden} for every Mooncake "
+            f"client in this process: {json.dumps({'set': changed, 'popped': popped})}"
+        )
     return {"set": changed, "popped": popped}
 
 

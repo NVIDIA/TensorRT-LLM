@@ -170,9 +170,13 @@ def make_donor(shares, node, driver=None, *, egm=True, local_rank=0, local_size=
 # -- environment ---------------------------------------------------------------
 
 
-def test_environment_latch_sets_pops_and_refuses_after_a_client():
+def test_environment_latch_sets_pops_and_refuses_after_a_client(logs):
     environ = {"MC_USE_TENT": "1", "MC_USE_NVLINK_IPC": "1", "KEEP": "x"}
     changed = shd.latch_egm_environment(environ)
+    # Values the deployment set are overridden for every Mooncake client: warned.
+    (warning,) = [line for line in logs if "overrides" in line]
+    assert "MC_USE_TENT" in warning and "MC_USE_NVLINK_IPC" in warning
+    logs.clear()
     assert {k: environ[k] for k in shd._EGM_ENV_SET} == shd._EGM_ENV_SET
     assert "MC_USE_NVLINK_IPC" not in environ and environ["KEEP"] == "x"
     assert changed["set"]["MC_USE_TENT"] == ["1", "0"] and changed["popped"] == [
@@ -180,6 +184,7 @@ def test_environment_latch_sets_pops_and_refuses_after_a_client():
     ]
     shd._EGM_STATE["clients"] = 1
     assert shd.latch_egm_environment(environ) == {"set": {}, "popped": []}
+    assert logs == []
     environ["MC_MS_AUTO_DISC"] = "1"
     with pytest.raises(RuntimeError, match="before the first client"):
         shd.latch_egm_environment(environ)

@@ -542,7 +542,15 @@ class StoreHbmLend:
             raise RuntimeError(
                 f"{LOG_TAG}: device {device} has {free_after} bytes free after the lend, "
                 f"below the {self._reserve}-byte reserve; the lend was "
-                + ("released" if released else "not fully released (cleanup incomplete)")
+                + (
+                    (
+                        "retired, its buffer kept until process exit"
+                        if self._kept_buffer is not None
+                        else "released"
+                    )
+                    if released
+                    else "not fully released (cleanup incomplete)"
+                )
             )
 
     def _release(self) -> Tuple[bool, str]:
