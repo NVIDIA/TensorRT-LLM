@@ -8,6 +8,7 @@ assertion is about request state, transfer ownership and what the executor
 was asked to do -- not about which internal method was called.
 """
 
+import datetime
 import threading
 import weakref
 from contextlib import nullcontext
@@ -333,6 +334,43 @@ def test_zero_status_id_retires_the_local_send(failed: bool) -> None:
         ]
     else:
         assert h.effects.terminated == [req]
+
+
+def test_peer_only_send_bounds_idle_wait_until_retirement() -> None:
+    """Rank zero must wake to poll a peer's send without reporting an idle heartbeat."""
+    group = FakeDistGroup(world_size=2, tp_size=2)
+
+    def run(rank: int) -> None:
+        h = _Harness(dist=group.rank(rank))
+        req = _Request(1)
+        if rank == 1:
+            h.send(req)
+        ex = object.__new__(PyExecutor)
+        ex.dist = h.dist
+        ex.kv_cache_transceiver = h.transceiver
+        ex.kv_cache_transceiver.kv_transfer_poll_interval_ms = 250
+        ex.async_transfer_manager = h.transfers
+        ex.executor_request_queue = Mock(batch_wait_timeout_ms=0)
+        ex.executor_request_queue.get_request_queue_size.return_value = 0
+        ex.request_broadcaster = RequestBroadcaster(ex.dist, Mock())
+        ex.request_accumulated = []
+        ex.control_requests = []
+        ex.previous_batch = None
+        ex.is_shutdown = False
+        ex._fatal_error = None
+
+        assert ex._sync_context_intake(idle=True) == (True, 0)
+        assert ex._idle_kv_transfer_poll_timeout() == datetime.timedelta(milliseconds=250)
+        assert ex._has_pending_iteration_stats_work()
+
+        if rank == 1:
+            h.transceiver.finish_send(req)
+        h.coordinator.poll_progress_when_idle(batch_is_empty=True)
+        assert ex._sync_context_intake(idle=True) == (True, 0)
+        assert ex._idle_kv_transfer_poll_timeout() is None
+        assert not ex._has_pending_iteration_stats_work()
+
+    group.run(run)
 
 
 @pytest.mark.parametrize("outcome", ["complete", "error", "missing_peer"])

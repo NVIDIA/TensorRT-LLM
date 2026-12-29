@@ -2475,6 +2475,7 @@ def test_pp_agent_recovery_preserves_group_agreement_and_reopens_admission():
                 has_pending_agent_recovery=False, kv_transfer_poll_interval_ms=250
             ),
             async_transfer_manager=SimpleNamespace(has_any_inflight_requests=lambda: False),
+            _context_sends_pending=False,
             _disagg_pp_termination_handler=SimpleNamespace(_pending_termination={42: object()}),
             dist=SimpleNamespace(pp_size=4, tp_size=1),
             enable_attention_dp=True,

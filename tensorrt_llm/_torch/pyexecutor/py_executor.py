@@ -4957,11 +4957,7 @@ class PyExecutor:
                 self._handle_errors(message, charge_budget=False)
             # The drain can replace the snapshotted queue with a sentinel.
             return False, None
-        # A rank without a local send has no poll timeout to wake its queue.
-        # Keep the group polling if only some peers still own sends.
-        idle = all(idle_ranks) and (not self._context_sends_pending
-                                    or all(pending))
-        return idle, int(any(arrivals)) if all(hints) else None
+        return all(idle_ranks), int(any(arrivals)) if all(hints) else None
 
     def _has_pending_context_retirement(self) -> bool:
         """Keep qualified source retirement live after the logical result leaves.
@@ -12134,8 +12130,9 @@ class PyExecutor:
         AsyncTransferManager, else None. Under attention DP the ranks own
         different requests, so the per-rank flags are combined with a TP-wide
         max; every rank calls this on the (rank-consistent) idle path, so the
-        collective is symmetric. Without attention DP all TP ranks track the
-        same requests and the local flag is authoritative.
+        collective is symmetric. Optimized context workers reuse the intake
+        vote so rank zero wakes even when only a peer still owns a send.
+        Other workers use the local flag.
         """
         transceiver = getattr(self, "kv_cache_transceiver", None)
         transfer_manager = getattr(self, "async_transfer_manager", None)
@@ -12149,7 +12146,7 @@ class PyExecutor:
             any_inflight = bool(
                 self.dist.tp_allreduce(int(local_inflight), op=ReduceOp.MAX))
         else:
-            any_inflight = local_inflight
+            any_inflight = local_inflight or self._context_sends_pending
         if not any_inflight:
             return None
         poll_interval_ms = getattr(transceiver, "kv_transfer_poll_interval_ms",
@@ -12421,6 +12418,7 @@ class PyExecutor:
                          else self.previous_batch is not None)
         return (pending_batch or bool(self.control_requests)
                 or self._has_close_outs_pending_iter_stats
+                or self._context_sends_pending
                 or (transfers is not None
                     and transfers.has_any_inflight_requests()))
 
