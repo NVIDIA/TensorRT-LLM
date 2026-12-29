@@ -5145,7 +5145,8 @@ class TxSession(TxSessionBase):
         return self._exception
 
     def close(self) -> bool:
-        settlements: list[tuple[RecvReqInfo, bool]] = []
+        unsubmitted_kv: list[RecvReqInfo] = []
+        aux_failures: list[RecvReqInfo] = []
         with self.lock:
             if self._closed:
                 return True
@@ -5165,14 +5166,19 @@ class TxSession(TxSessionBase):
                 # can no longer report. Settle every idle bounce peer first.
                 self._retired_publications = dict(get_req_info(self.disagg_request_id) or {})
                 for info in self._retired_publications.values():
-                    if getattr(info, "wants_no_submission_result", False):
-                        aux_failure = self._settle_unsubmitted_peer_locked(info.instance_rank)
-                        if aux_failure is not None:
-                            settlements.append((info, aux_failure))
-        for info, aux_failure in settlements:
+                    if not getattr(info, "wants_no_submission_result", False):
+                        continue
+                    aux_failure = self._settle_unsubmitted_peer_locked(info.instance_rank)
+                    if aux_failure is None:
+                        # A settled or in-flight KV write says nothing about an unstarted AUX write.
+                        aux_failures.extend(self._claim_unsubmitted_aux_failures_locked((info,)))
+                    else:
+                        unsubmitted_kv.append(info)
+                        if aux_failure:
+                            aux_failures.append(info)
+        for info in unsubmitted_kv:
             self._sender._send_no_submission(info)
-            if aux_failure:
-                self._sender._send_aux_result_to_receiver(info, AgentResult.FAILED)
+        self._report_unsubmitted_aux_failures(aux_failures)
         if self._aux_buffer is not None and self.aux_slot is not None:
             self._aux_buffer.free_slot(self.aux_slot)
             self.aux_slot = None

@@ -5517,29 +5517,45 @@ def test_unchanged_failing_descriptor_rebuilds_the_agent_once(monkeypatch):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("aux", [False, True])
 def test_retiring_a_failed_bounce_session_settles_a_peer_whose_write_is_still_queued(
-    monkeypatch,
+    monkeypatch, aux
 ):
     rid = 301
-    sender, ctx = _make_bounce_ctx(rid, ranks=(0, 1))
+    ranks = (0, 1, 2) if aux else (0, 1)
+    sender, ctx = _make_bounce_ctx(rid, aux=aux, ranks=ranks)
     ctx.send(_sole_piece())
     sender._agent = SimpleNamespace(name="ctx", bounce_enabled=True)
     dealer = _capture_bounce_results(sender, monkeypatch)
 
-    def fail_write(task, peer_rank, *_args, **_kwargs):
+    def submit(task, peer_rank, *_args, **_kwargs):
         with ctx.lock:
             transfer_mod._admit_kv_write_locked(ctx, task, peer_rank)
-        return False, "err"
+        return (True, None) if peer_rank == 2 else (False, "err")
 
-    sender._submit_transfer = fail_write
-    sender._deliver_kv_to_agent(_bounce_kv_write_meta(ctx, rid, 0))
+    sender._submit_transfer = submit
+    if aux:
+        # The first peer completed KV before another peer failed, ahead of send_aux().
+        sender._deliver_kv_to_agent(_bounce_kv_write_meta(ctx, rid, 2, expected_transfers=3))
+    sender._deliver_kv_to_agent(_bounce_kv_write_meta(ctx, rid, 0, expected_transfers=len(ranks)))
     assert ctx.wait_complete(blocking=False) == WaitResult.FAILED
     assert ctx.close()
     # Peer 1's write is still queued on another worker; retirement settled it.
     queued = [item for item in list(sender._send_task_queues[0].queue) if isinstance(item, tuple)]
-    assert [(endpoint, _kv_result_code(message)) for endpoint, message in queued] == [
-        ("1", AgentResult.NOT_SUBMITTED)
+    [(endpoint, unsubmitted)] = [
+        (ep, msg) for ep, msg in queued if msg[0] == MessageType.KV_AGENT_RESULT
     ]
+    assert endpoint == "1" and _kv_result_code(unsubmitted) == AgentResult.NOT_SUBMITTED
+    if aux:
+        for peer, result in zip(("2", "0"), dealer.send.call_args_list, strict=True):
+            receiver, session = _make_one_writer_bounce_rx(rid, aux=True)
+            Receiver._process_kv_agent_result(receiver, b"", result.args[0])
+            session.cancel()
+            assert not _closes_reusably(session, rid)
+            [refusal] = [msg for ep, msg in queued if ep == peer]
+            assert refusal[0] == MessageType.AUX_AGENT_RESULT and refusal[3] == b"FAILED"
+            Receiver._process_aux_agent_result(receiver, b"", refusal)
+            assert _closes_reusably(session, rid)
     dealer.reset_mock()
     sender._deliver_kv_to_agent(_bounce_kv_write_meta(ctx, rid, 1))
     # The queued piece finds no session, writes nothing and repeats the evidence.
@@ -5547,8 +5563,8 @@ def test_retiring_a_failed_bounce_session_settles_a_peer_whose_write_is_still_qu
         AgentResult.NOT_SUBMITTED
     ]
 
-    receiver, session = _make_one_writer_bounce_rx(rid, aux=False)
-    _deliver_ctx_evidence(sender, receiver)
+    receiver, session = _make_one_writer_bounce_rx(rid, aux=aux)
+    Receiver._process_kv_agent_result(receiver, b"", unsubmitted)
     Receiver._process_kv_agent_result(receiver, b"", dealer.send.call_args.args[0])
     assert _closes_reusably(session, rid)
 
@@ -5905,10 +5921,10 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("drained_failure", [False, True])
-def test_lost_bounce_result_lets_retirement_settle_the_peer(monkeypatch, drained_failure):
+@pytest.mark.parametrize("drained_failure,aux", [(False, False), (True, False), (True, True)])
+def test_lost_bounce_result_lets_retirement_settle_the_peer(monkeypatch, drained_failure, aux):
     rid = 141
-    sender, ctx = _make_bounce_ctx(rid)
+    sender, ctx = _make_bounce_ctx(rid, aux=aux)
     ctx.send(_sole_piece())
     dealer = _capture_bounce_results(sender, monkeypatch)
 
@@ -5934,12 +5950,21 @@ def test_lost_bounce_result_lets_retirement_settle_the_peer(monkeypatch, drained
     assert not ctx._kv_writing_peer_ranks
 
     if drained_failure:
-        receiver, session = _make_one_writer_bounce_rx(rid, aux=False)
+        receiver, session = _make_one_writer_bounce_rx(rid, aux=aux)
         assert session.cancel()
+        tasks = sender._send_task_queues[0]
+        if aux:
+            # Drop the first AUX refusal as well. Cancellation must replay both results.
+            endpoint, refusal = tasks.get_nowait()
+            assert endpoint == "0" and refusal[0] == MessageType.AUX_AGENT_RESULT
+            assert refusal[3] == b"FAILED"
+        assert tasks.empty()
         sender._handle_cancel_session([MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"])
-        queued = [item for item in sender._send_task_queues[0].queue if isinstance(item, tuple)]
-        assert [_kv_result_code(message) for _, message in queued] == [AgentResult.FAILED_QUIESCED]
-        _deliver_ctx_evidence(sender, receiver)
+        expected = [MessageType.SESSION_QUIESCED, MessageType.KV_AGENT_RESULT]
+        if aux:
+            expected.append(MessageType.AUX_AGENT_RESULT)
+        assert _deliver_ctx_evidence(sender, receiver) == expected
+        assert session._kv_tasks[0]._drained_writers == {0}
         assert _closes_reusably(session, rid)
         return
 
