@@ -1597,9 +1597,7 @@ class SessionReuseCache:
                         try:
                             _flush_deferred_on_thread_exit(orphaned_deferred, lock_state=lock_state)
                         finally:
-                            with _RETIRE_LOCK:
-                                thread_done.set()
-                            _flush_deferred_on_thread_exit(orphaned_deferred, lock_state=lock_state)
+                            thread_done.set()
 
             t = threading.Thread(target=_dispose, daemon=True, name="session-reuse-retire")
 
@@ -1767,9 +1765,7 @@ class SessionReuseCache:
                         try:
                             _flush_deferred_on_thread_exit(orphaned_deferred, lock_state=lock_state)
                         finally:
-                            with _RETIRE_LOCK:
-                                thread_done.set()
-                            _flush_deferred_on_thread_exit(orphaned_deferred, lock_state=lock_state)
+                            thread_done.set()
 
             t = threading.Thread(target=_reap, daemon=True, name="session-reuse-reap")
 

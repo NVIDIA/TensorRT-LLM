@@ -13,6 +13,7 @@ import threading
 import time
 import types
 import weakref
+from typing import Any
 
 import pytest
 from test_common import session_reuse
@@ -60,8 +61,7 @@ def _restore_trace(trace_fn):
         sys.settrace(prev)
 
 
-@pytest.fixture
-def reuse_cache(monkeypatch):
+def _make_reuse_cache(monkeypatch):
     monkeypatch.setenv("TRTLLM_TEST_REUSE_SESSION", "1")
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
     monkeypatch.setattr(session_reuse, "_PENDING_REAP_POOLS", [])
@@ -103,6 +103,11 @@ def reuse_cache(monkeypatch):
     cache.prefetch = _FakePrefetcher()
     monkeypatch.setattr(session_reuse, "_prefetcher", lambda: cache.prefetch)
     return cache
+
+
+@pytest.fixture
+def reuse_cache(monkeypatch):
+    return _make_reuse_cache(monkeypatch)
 
 
 def _wait(pred, timeout=5.0):
@@ -3647,7 +3652,7 @@ def test_chained_deferred_callbacks_and_submit_flush(reuse_cache):
 
 def test_acquire_and_spawn_fresh_interrupt_every_line_preserves_ownership(reuse_cache):
     """Every line of acquire()/_acquire_managed()/_spawn_fresh() keeps pool ownership."""
-    created: list[_FakePool] = []
+    created: list["_TrackedPool"] = []
 
     class _TrackedPool(_FakePool):
         def __init__(self, n_workers, wait_shutdown=False, env_overrides=None):
@@ -3741,6 +3746,7 @@ def test_background_retire_thread_flushes_deferred_cyclic_gc_finalizer(reuse_cac
     # Create an unreachable reference cycle owning s_victim so cyclic GC
     # invokes _CyclicOwner.__del__() -> s_victim.shutdown() on whichever
     # thread triggers gc.collect().
+    gc_was_enabled = gc.isenabled()
     gc.disable()
     try:
         owner_a = _CyclicOwner(s_victim)
@@ -3769,7 +3775,8 @@ def test_background_retire_thread_flushes_deferred_cyclic_gc_finalizer(reuse_cac
         session_reuse._reap_retires()
         reuse_cache.drain()
     finally:
-        gc.enable()
+        if gc_was_enabled:
+            gc.enable()
 
     assert triggered.is_set()
     assert saw_deferred[0] >= 1
@@ -4084,7 +4091,7 @@ def test_reuse_cache_fixture_does_not_swallow_outer_retire_thread_fallback(monke
     assert entered.wait(timeout=5.0)
 
     with pytest.MonkeyPatch.context() as inner_mp:
-        _ = reuse_cache.__wrapped__(inner_mp)
+        _ = _make_reuse_cache(inner_mp)
         inner_pending = session_reuse._PENDING_REAP_POOLS
         release_outer.set()
         for t in list(outer_threads):
@@ -4103,10 +4110,7 @@ def test_drain_catches_pool_returned_by_unlocked_gc_finalizer_on_background_thre
     reuse_cache,
 ):
     """drain() must not exit while a background GC finalizer directly re-caches a pool."""
-    import gc
-
-    victim = reuse_cache.acquire(_FakePool, 2)
-    victim_pool = victim._real
+    finalizer_threads: list[threading.Thread] = []
 
     class _CyclicWrapper:
         def __init__(self, session):
@@ -4114,11 +4118,8 @@ def test_drain_catches_pool_returned_by_unlocked_gc_finalizer_on_background_thre
             self.ref = None
 
         def __del__(self):
+            finalizer_threads.append(threading.current_thread())
             self.session.shutdown()
-
-    cyc = _CyclicWrapper(victim)
-    cyc.ref = cyc
-    del victim, cyc
 
     class _GcTriggerPool(_FakePool):
         def shutdown(self, wait=True):
@@ -4127,72 +4128,100 @@ def test_drain_catches_pool_returned_by_unlocked_gc_finalizer_on_background_thre
             gc.collect()
             super().shutdown()
 
-    s_trigger = reuse_cache.acquire(_GcTriggerPool, 3)
-    s_trigger.shutdown()
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        victim = reuse_cache.acquire(_FakePool, 2)
+        victim_pool = victim._real
+        cyc = _CyclicWrapper(victim)
+        cyc.ref = cyc
+        del victim, cyc
 
-    flushed_before = session_reuse._global_flush_count()
-    reuse_cache.drain()
-    assert session_reuse._global_flush_count() == flushed_before
-    assert reuse_cache._pools == {}
-    assert victim_pool.shut
+        s_trigger = reuse_cache.acquire(_GcTriggerPool, 3)
+        s_trigger.shutdown()
 
-    # Also verify a background GC finalizer that retires (rather than re-caches)
-    # a pool is joined before drain() returns.
-    victim2 = reuse_cache.acquire(_FakePool, 2)
-    victim2_pool = victim2._real
-    victim2._submit_failed = True
-    cyc2 = _CyclicWrapper(victim2)
-    cyc2.ref = cyc2
-    del victim2, cyc2
+        assert not finalizer_threads
+        assert not victim_pool.shut
+        flushed_before = session_reuse._global_flush_count()
+        reuse_cache.drain()
+        assert len(finalizer_threads) == 1
+        assert finalizer_threads[0] is not threading.current_thread()
+        assert session_reuse._global_flush_count() == flushed_before
+        assert reuse_cache._pools == {}
+        assert victim_pool.shut
 
-    s_trigger2 = reuse_cache.acquire(_GcTriggerPool, 3)
-    s_trigger2.shutdown()
-    reuse_cache.drain()
-    assert reuse_cache._pools == {}
-    assert victim2_pool.shut
-    assert not session_reuse._RETIRE_THREADS
+        # Also verify a background GC finalizer that retires (rather than re-caches)
+        # a pool is joined before drain() returns.
+        finalizer_threads.clear()
+        victim2 = reuse_cache.acquire(_FakePool, 2)
+        victim2_pool = victim2._real
+        victim2._submit_failed = True
+        cyc2 = _CyclicWrapper(victim2)
+        cyc2.ref = cyc2
+        del victim2, cyc2
 
-    # Also verify cyclic GC firing on ANY line of drain()'s final exit check
-    # before the terminal ``return`` (which emits only RETURN_CONST + C lock
-    # __exit__ with no allocations) is caught and drained before drain() returns.
-    drain_code = SessionReuseCache.drain.__code__
-    final_check_lines = sorted(
-        {
-            lineno
-            for _, _, lineno in drain_code.co_lines()
-            if lineno is not None and lineno >= drain_code.co_firstlineno
-        }
-    )[-12:-1]
-    assert final_check_lines
-    fired_count = 0
-    for target_line in final_check_lines:
-        victim3 = reuse_cache.acquire(_FakePool, 2)
-        victim3_pool = victim3._real
-        cyc3 = _CyclicWrapper(victim3)
-        cyc3.ref = cyc3
-        del victim3, cyc3
+        s_trigger2 = reuse_cache.acquire(_GcTriggerPool, 3)
+        s_trigger2.shutdown()
+        assert not finalizer_threads
+        assert not victim2_pool.shut
+        reuse_cache.drain()
+        assert len(finalizer_threads) == 1
+        assert finalizer_threads[0] is not threading.current_thread()
+        assert reuse_cache._pools == {}
+        assert victim2_pool.shut
+        assert not session_reuse._RETIRE_THREADS
 
-        gc_fired = [False]
+        # Also verify cyclic GC firing on ANY line of drain()'s final exit check
+        # before the terminal ``return`` (which emits only RETURN_CONST + C lock
+        # __exit__ with no allocations) is caught and drained before drain() returns.
+        drain_code = SessionReuseCache.drain.__code__
+        final_check_lines = sorted(
+            {
+                lineno
+                for _, _, lineno in drain_code.co_lines()
+                if lineno is not None and lineno >= drain_code.co_firstlineno
+            }
+        )[-12:-1]
+        assert final_check_lines
+        fired_count = 0
+        for target_line in final_check_lines:
+            finalizer_threads.clear()
+            victim3 = reuse_cache.acquire(_FakePool, 2)
+            victim3_pool = victim3._real
+            cyc3 = _CyclicWrapper(victim3)
+            cyc3.ref = cyc3
+            del victim3, cyc3
 
-        def _trace_final_lock_check(
-            frame, event, arg, tgt=target_line, flag=gc_fired, dc=drain_code
-        ):
-            if event == "line" and not flag[0] and frame.f_code is dc and frame.f_lineno == tgt:
-                flag[0] = True
+            gc_fired = [False]
+
+            def _trace_final_lock_check(
+                frame, event, arg, tgt=target_line, flag=gc_fired, dc=drain_code
+            ):
+                if event == "line" and not flag[0] and frame.f_code is dc and frame.f_lineno == tgt:
+                    flag[0] = True
+                    gc.collect()
+                return _trace_final_lock_check
+
+            assert not finalizer_threads
+            assert not victim3_pool.shut
+            with _restore_trace(_trace_final_lock_check):
+                reuse_cache.drain()
+            if gc_fired[0]:
+                fired_count += 1
+                assert len(finalizer_threads) == 1
+                assert finalizer_threads[0] is threading.current_thread()
+                assert reuse_cache._pools == {}, f"drain line {target_line} left pool cached"
+                assert victim3_pool.shut, f"drain line {target_line} left pool unshut"
+                assert not getattr(session_reuse._LOCK_STATE, "deferred", None)
+            else:
+                assert not finalizer_threads
                 gc.collect()
-            return _trace_final_lock_check
-
-        with _restore_trace(_trace_final_lock_check):
-            reuse_cache.drain()
-        if gc_fired[0]:
-            fired_count += 1
-            assert reuse_cache._pools == {}, f"drain line {target_line} left pool cached"
-            assert victim3_pool.shut, f"drain line {target_line} left pool unshut"
-            assert not getattr(session_reuse._LOCK_STATE, "deferred", None)
-        else:
-            gc.collect()
-            reuse_cache.drain()
-    assert fired_count >= 5
+                reuse_cache.drain()
+                assert len(finalizer_threads) == 1
+        assert fired_count >= 5
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 def test_sync_fallback_return_event_interrupt_preserves_pool_ownership(reuse_cache, monkeypatch):
@@ -4309,7 +4338,7 @@ def test_real_mpi_pool_session_shutdown_interrupted_mid_claim_is_recovered(reuse
                 ):
                     methods[item.name] = item
     assert set(methods) == {"shutdown", "release_exit_joins"}
-    ns = {
+    ns: dict[str, Any] = {
         "threading": threading,
         "logger": type(
             "L",
@@ -4519,3 +4548,113 @@ def test_drain_pool_shutdown_failure_enqueues_pending_reap_for_retry(reuse_cache
     assert pool2.calls == 2
     assert pool2.exit_joins_released
     assert not session_reuse._PENDING_REAP_POOLS
+
+
+@pytest.mark.parametrize("mode", ["retire", "reap"])
+def test_retire_and_reaper_threads_set_thread_done_after_final_deferred_flush(
+    reuse_cache, monkeypatch, mode
+):
+    """Both retire and reaper threads must set thread_done only after final deferred flush."""
+    second_started = threading.Event()
+    second_release = threading.Event()
+
+    class _GatedSecondPool(_FakePool):
+        def shutdown(self, wait=True):
+            second_started.set()
+            assert second_release.wait(timeout=5.0)
+            self.shut = True
+
+    second_session = reuse_cache.acquire(_GatedSecondPool, 3)
+    second_pool = second_session._real
+    second_session._submit_failed = True
+
+    in_flush = threading.Event()
+    release_flush = threading.Event()
+    done_before_flush: list[bool | None] = []
+    done_after_flush: list[bool | None] = []
+    primary_thread_holder: list[threading.Thread] = []
+    primary_done_holder: list[threading.Event] = []
+    target_thread_name = "session-reuse-retire" if mode == "retire" else "session-reuse-reap"
+
+    orig_flush = session_reuse._flush_deferred_on_thread_exit
+
+    def _gated_flush(*args, **kwargs):
+        cur = threading.current_thread()
+        if cur.name == target_thread_name and (
+            not primary_thread_holder or cur is primary_thread_holder[0]
+        ):
+            done = session_reuse._RETIRE_THREAD_DONE.get(cur)
+            done_before_flush.append(done.is_set() if done is not None else None)
+            if not primary_thread_holder:
+                primary_thread_holder.append(cur)
+                if done is not None:
+                    primary_done_holder.append(done)
+            in_flush.set()
+            assert release_flush.wait(timeout=5.0)
+            orig_flush(*args, **kwargs)
+            second_session.shutdown()
+            done_after_flush.append(done.is_set() if done is not None else None)
+            return
+        orig_flush(*args, **kwargs)
+
+    monkeypatch.setattr(session_reuse, "_flush_deferred_on_thread_exit", _gated_flush)
+
+    primary_pool = _FakePool(2)
+    if mode == "retire":
+        primary_pool._reuse_worker_pids = ()
+        SessionReuseCache._start_retire(primary_pool, broken=False)
+    else:
+        primary_pool._reuse_worker_pids = ((12345, b"1"),)
+        monkeypatch.setattr(session_reuse, "_recorded_workers_exited", lambda *_a, **_k: True)
+        SessionReuseCache._reap_dead_workers(primary_pool)
+
+    assert in_flush.wait(timeout=5.0)
+    assert len(primary_thread_holder) == 1
+    assert len(primary_done_holder) == 1
+    primary_thread = primary_thread_holder[0]
+    primary_done = primary_done_holder[0]
+
+    # Simulate an interrupted join() leaving is_alive() False while the thread is
+    # still inside its final deferred flush.
+    orig_done_wait = primary_done.wait
+    reap_waiting_on_done = threading.Event()
+
+    def _tracked_done_wait(timeout=None):
+        reap_waiting_on_done.set()
+        return orig_done_wait(timeout=timeout)
+
+    monkeypatch.setattr(primary_thread, "is_alive", lambda: False)
+    monkeypatch.setattr(primary_thread, "join", lambda timeout=None: None)
+    monkeypatch.setattr(primary_done, "wait", _tracked_done_wait)
+
+    reap_finished = threading.Event()
+    reap_errors: list[BaseException] = []
+
+    def _caller_reap():
+        try:
+            session_reuse._reap_retires()
+        except BaseException as exc:
+            reap_errors.append(exc)
+        finally:
+            reap_finished.set()
+
+    caller = threading.Thread(target=_caller_reap, daemon=True)
+    caller.start()
+
+    assert reap_waiting_on_done.wait(timeout=5.0)
+    assert not reap_finished.is_set()
+    assert primary_thread in session_reuse._RETIRE_THREADS
+
+    release_flush.set()
+    assert second_started.wait(timeout=5.0)
+    assert not reap_finished.is_set()
+
+    second_release.set()
+    assert reap_finished.wait(timeout=5.0)
+    caller.join(timeout=5.0)
+    assert not reap_errors
+    assert done_before_flush == [False]
+    assert done_after_flush == [False]
+    assert primary_done.is_set()
+    assert second_pool.shut
+    assert not session_reuse._RETIRE_THREADS
