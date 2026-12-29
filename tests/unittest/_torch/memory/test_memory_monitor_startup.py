@@ -1121,6 +1121,7 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
     # - enable_block_reuse=True requires >= 2 blocks so (cap_blocks - 1) * 32 - 1 > 0 -> skips bounce.
     # - enable_block_reuse=False requires 1 block (32 - 1 = 31 > 0) -> accepts bounce (5 MiB).
     dense_engine = Mock()
+    dense_engine.model.runtime_hooks = None
     dense_engine.model.model_config.attn_backend = "TRTLLM"
     dense_engine.model.model_config.is_encoder_decoder = False
     dense_engine.model.model_config.pretrained_config = SimpleNamespace(num_hidden_layers=32)
@@ -1263,19 +1264,29 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
 
     import numpy as np
 
-    from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, SchedulerConfig
+    from tensorrt_llm.llmapi.llm_args import (
+        CapacitySchedulerPolicy,
+        NGramDecodingConfig,
+        SchedulerConfig,
+    )
 
     gne_sched = SchedulerConfig(
         capacity_scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
     )
-    for enable_adp, free_mib, resume_util, expected_bytes in (
-        (False, 522, 0.95, int(522 * mib * 0.5)),
-        (False, 522, 1.0, 5 * mib),
+    ngram_spec = NGramDecodingConfig(max_draft_len=16, max_matching_ngram_size=2)
+    for enable_adp, spec_cfg, free_mib, bounce_mib, resume_util, expected_bytes in (
+        (False, None, 522, 512, 0.95, int(522 * mib * 0.5)),
+        (False, None, 522, 512, 1.0, 5 * mib),
         # With attention DP (TP2) and 530 MiB free / fraction 0.5 / 512 MiB bounce, 9 MiB yields
         # 2 slots -> floor(0.95 * 2) - 1 ADP dummy block = 0 user blocks -> must skip bounce.
-        (True, 530, 0.95, int(530 * mib * 0.5)),
-        # Without attention DP on the same 530 MiB budget, 2 slots -> floor(0.95 * 2) = 1 user block.
-        (False, 530, 0.95, 9 * mib),
+        (True, None, 530, 512, 0.95, int(530 * mib * 0.5)),
+        # Without attention DP or speculation on 530 MiB, 2 slots -> floor(0.95 * 2) = 1 user block.
+        (False, None, 530, 512, 0.95, 9 * mib),
+        # With linear NGram max_draft_len=16 (overlap off) on 530 MiB, 1 prompt + 2 output + 17
+        # step + 16 GEN draft placeholders = 36 tokens -> 2 blocks, so 9 MiB (1 admissible block)
+        # must skip bounce and preserve 265 MiB (62 admissible blocks); with bounce=0 it also fits.
+        (False, ngram_spec, 530, 512, 0.95, int(530 * mib * 0.5)),
+        (False, ngram_spec, 530, 0, 0.95, int(530 * mib * 0.5)),
     ):
         gne_cfg = KvCacheConfig(
             free_gpu_memory_fraction=0.5,
@@ -1307,13 +1318,14 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
                     cache_transceiver_config=CacheTransceiverConfig(
                         backend="NIXL",
                         transceiver_runtime="PYTHON",
-                        kv_cache_bounce_size_mb=512,
+                        kv_cache_bounce_size_mb=bounce_mib,
                     ),
                     scheduler_config=gne_sched,
+                    disable_overlap_scheduler=True,
                     enable_chunked_prefill=False,
                     cuda_graph_config=None,
                 ),
-                speculative_config=None,
+                speculative_config=spec_cfg,
                 sparse_attention_config=None,
                 profiling_stage_data=None,
                 is_disagg=True,
@@ -1336,15 +1348,20 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
             patch.object(torch.cuda, "reset_peak_memory_stats"),
             patch(f"{util}.get_attention_workspace_fixed_bytes", return_value=0),
             patch(f"{util}.get_attention_workspace_bytes_per_token", return_value=0),
-            patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=512 * mib),
+            patch(f"{util}.get_kv_cache_bounce_reserve_bytes", return_value=bounce_mib * mib),
         ):
             gne_creator.configure_kv_cache_capacity(None)
         assert gne_cfg.max_gpu_total_bytes == expected_bytes
 
-        # Feed the chosen byte cap through KVCacheManagerV2.validate_completion_capacity for a
-        # 1-block request (prompt_len=16, max_new_tokens=1, gen_headroom=1 -> 1 block).
+        # Feed the chosen byte cap through KVCacheManagerV2.validate_completion_capacity for the
+        # minimum real decoding request (prompt=1, output=2 under NGram; prompt=16, output=1 plain).
+        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+            _get_generation_kv_capacity,
+        )
+
         slots = gne_cfg.max_gpu_total_bytes // (slope_4mib_page * 32)
         admissible_blocks = math.floor(float(np.float32(resume_util)) * slots)
+        _, gen_headroom = _get_generation_kv_capacity(spec_cfg, is_draft=False)
         v2_gne = object.__new__(KVCacheManagerV2)
         v2_gne._reserves_completion = True
         v2_gne._reserves_disagg_completion = False
@@ -1354,25 +1371,27 @@ def test_memory_plan_leaves_out_the_temporary_sizing_pool():
         v2_gne.kv_cache_map = {}
         v2_gne._ledger_tokens_per_block = 32
         v2_gne._engine_max_seq_len = 4096
-        v2_gne._generation_kv_capacity_headroom = 1
+        v2_gne._generation_kv_capacity_headroom = gen_headroom
         v2_gne.num_extra_kv_tokens = 0
         v2_gne._shared_draft_block_width = 0
         v2_gne._disable_overlap_scheduler = True
         v2_gne._has_cp_helix = False
-        v2_gne.max_total_draft_tokens = 0
+        v2_gne.max_total_draft_tokens = spec_cfg.max_total_draft_tokens if spec_cfg else 0
         v2_gne._completion_adp_dummy_blocks = (
             v2_gne._adp_dummy_completion_blocks() if enable_adp else 0
         )
-        one_block_req = SimpleNamespace(
+        req_prompt = 1 if spec_cfg is not None else 16
+        req_out = 2 if spec_cfg is not None else 1
+        min_real_req = SimpleNamespace(
             is_dummy=False,
             is_context_only_request=False,
             is_generation_only_request=True,
-            prompt_len=16,
-            orig_prompt_len=16,
-            max_new_tokens=1,
+            prompt_len=req_prompt,
+            orig_prompt_len=req_prompt,
+            max_new_tokens=req_out,
             request_id=1,
         )
-        v2_gne.validate_completion_capacity(one_block_req)
+        v2_gne.validate_completion_capacity(min_real_req)
 
     # DeepSeek-V4 NVFP4 sparse offload includes residual dim (64) + dequant scratch buffers.
     dsv4_sparse_cfg = DeepSeekV4SparseAttentionConfig(

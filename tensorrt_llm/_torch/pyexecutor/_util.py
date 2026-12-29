@@ -2885,35 +2885,60 @@ class KvCacheCreator:
 
         resume_util = getattr(cfg, "max_util_for_resume", None)
         if guaranteed_no_evict:
-            # Mirror KVCacheManagerV2's completion ledger holdbacks:
-            # 1. With attention DP, reserve _adp_dummy_completion_blocks before
+            # Mirror KVCacheManagerV2's completion ledger requirements:
+            # 1. A minimum real request (prompt_len >= 1, max_new_tokens >= 1;
+            #    >= 2 output tokens when speculative decoding runs a decode step
+            #    on a disaggregated generation worker) plus its generation lead
+            #    (_completion_lead: gen_headroom, +tokens_per_step with overlap,
+            #    +max_total_draft_tokens for generation-only requests).
+            # 2. With attention DP, reserve _adp_dummy_completion_blocks before
             #    admitting any user request.
-            # 2. Apply max_util_for_resume to whole physical slots so
-            #    floor(float32(resume_util) * slots) - adp_dummy_blocks >= 1.
+            # 3. Apply max_util_for_resume to whole physical slots so
+            #    floor(float32(resume_util) * slots) - adp_dummy_blocks >= min_req_blocks.
+            min_req_blocks = 1
             adp_dummy_blocks = 0
             mapping = getattr(self, "_mapping", None)
-            if getattr(mapping, "enable_attention_dp", False):
-                try:
-                    from .kv_cache.kv_cache_manager_v2 import (
-                        _get_generation_kv_capacity, _get_kv_alloc_extra_tokens)
+            try:
+                from .kv_cache.kv_cache_manager_v2 import (
+                    _get_generation_kv_capacity, _get_kv_alloc_extra_tokens)
 
-                    spec_cfg = getattr(self, "_speculative_config", None)
-                    _, gen_headroom = _get_generation_kv_capacity(
-                        spec_cfg, is_draft=False)
-                    extra_tokens = _get_kv_alloc_extra_tokens(spec_cfg, None)
-                    draft_tokens = gen_headroom - extra_tokens - 1
-                    has_helix = bool(
-                        getattr(mapping, "has_cp_helix", lambda: False)())
-                    cp_size = max(int(getattr(mapping, "cp_size", 1) or 1), 1)
-                    ledger_tpb = (tokens_per_block *
-                                  cp_size if has_helix else tokens_per_block)
+                spec_cfg = getattr(self, "_speculative_config", None)
+                _, gen_headroom = _get_generation_kv_capacity(spec_cfg,
+                                                              is_draft=False)
+                extra_tokens = _get_kv_alloc_extra_tokens(spec_cfg, None)
+                tokens_per_step = gen_headroom - extra_tokens
+                draft_tokens = tokens_per_step - 1
+                has_helix = bool(
+                    getattr(mapping, "has_cp_helix", lambda: False)())
+                cp_size = max(int(getattr(mapping, "cp_size", 1) or 1), 1)
+                ledger_tpb = (tokens_per_block *
+                              cp_size if has_helix else tokens_per_block)
+
+                lead = gen_headroom
+                if tokens_per_step > 1:
+                    if not getattr(self, "_disable_overlap_scheduler", False):
+                        lead += tokens_per_step
+                    if getattr(self, "_is_disagg", False):
+                        max_draft = int(
+                            getattr(spec_cfg, "max_total_draft_tokens", 0) or 0)
+                        lead += max_draft
+                # Smallest decoding request that executes a generation step:
+                # 1 prompt token + 2 output tokens (1 transferred + 1 decoded
+                # on disagg GEN, or 1 prompt + 1 output without speculation).
+                min_end = 3 if (getattr(self, "_is_disagg", False)
+                                and tokens_per_step > 1) else 2
+                min_req_blocks = max(1, ceil_div(min_end + lead, ledger_tpb))
+
+                if getattr(mapping, "enable_attention_dp", False):
                     prompt_tokens = max(1 + draft_tokens, 2 if has_helix else 0)
                     dummy_tokens = (prompt_tokens + extra_tokens +
                                     draft_tokens + 1 + draft_tokens)
                     adp_dummy_blocks = ceil_div(dummy_tokens, ledger_tpb)
-                except Exception:
+            except Exception:
+                if getattr(mapping, "enable_attention_dp", False):
                     adp_dummy_blocks = 1
-            needed_admissible = 1 + adp_dummy_blocks
+
+            needed_admissible = min_req_blocks + adp_dummy_blocks
             if isinstance(resume_util, (int, float)) and 0 < resume_util <= 1:
                 resume_util_f32 = float(np.float32(resume_util))
                 while math.floor(resume_util_f32 *
