@@ -543,6 +543,8 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, server_name):
         if hardware.get("share_nodes", False):
             if dwdp_size:
                 raise ValueError("hardware.share_nodes does not support a DWDP ctx group")
+            if hardware.get("single_node", False):
+                raise ValueError("hardware.share_nodes and hardware.single_node exclude each other")
             shared_layout = share_nodes_layout(
                 gpus_per_node,
                 num_gen_servers,
