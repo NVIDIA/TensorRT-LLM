@@ -165,8 +165,8 @@ def BUILD_CONFIGS = [
     (CPP_TEST_BUNDLE): true,
     (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars ENABLE_MULTI_DEVICE=1 --nixl_root /opt/nvidia/nvda_nixl --mooncake_root /usr/local/Mooncake --micro_benchmarks",
     (TARNAME) : "TensorRT-LLM.tar.gz",
-    pythonTag: "cp312",
-    platformTag: "manylinux_2_39_x86_64",
+    pythonTag: "cp314",
+    platformTag: "manylinux_2_43_x86_64",
     wheelDirectory: "dlfw/",
     typeCheck: true,
   ],
@@ -182,8 +182,8 @@ def BUILD_CONFIGS = [
     (WHEEL_EXTRA_ARGS) : "--nixl_root /opt/nvidia/nvda_nixl --mooncake_root /usr/local/Mooncake",
     (TARNAME) : "TensorRT-LLM-GH200.tar.gz",
     (BUILD_JOBS_FOR_CONFIG): "8", // TODO: Remove after fix the build OOM issue on SBSA
-    pythonTag: "cp312",
-    platformTag: "manylinux_2_39_aarch64",
+    pythonTag: "cp314",
+    platformTag: "manylinux_2_43_aarch64",
     wheelDirectory: "dlfw/",
   ],
   (CONFIG_LINUX_AARCH64_LLVM) : [

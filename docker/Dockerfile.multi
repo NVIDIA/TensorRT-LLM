@@ -15,13 +15,13 @@
 # Multi-stage Dockerfile
 ARG BASE_IMAGE=nvcr.io/nvidia/pytorch
 ARG TRITON_IMAGE=nvcr.io/nvidia/tritonserver
-ARG BASE_TAG=26.11-py3
-ARG CUDA_TOOLKIT_VERSION=13.5.0
-ARG TRITON_BASE_TAG=26.11-py3
+ARG BASE_TAG=26.12-py3
+ARG CUDA_TOOLKIT_VERSION=13.5.1
+ARG TRITON_BASE_TAG=26.12-py3
 ARG DEVEL_IMAGE=devel
 # Use the base image's CUDA forward-compatibility driver by default. Any override must
 # ship the same CUDA toolkit version as BASE_TAG.
-ARG CUDA_COMPAT_TAG=26.11-py3
+ARG CUDA_COMPAT_TAG=26.12-py3
 
 FROM ${BASE_IMAGE}:${CUDA_COMPAT_TAG} AS cuda_compat
 
@@ -255,10 +255,11 @@ RUN --mount=type=bind,source=README.md,target=/mnt/ctx/README.md \
     ! ( ldd -v lib/libth_common.so | grep tensorrt_llm | grep -q "not found" ) && \
     # Clean up caches and CVE workarounds
     rm -rf /root/.cache/uv/archive-v0 && \
+    PYTHON_MAJOR_MINOR=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])') && \
     # WAR against https://github.com/advisories/GHSA-58pv-8j8x-9vj2
-    rm -rf /usr/local/lib/python3.12/dist-packages/setuptools/_vendor/jaraco.context-5.3.0.dist-info && \
+    rm -rf /usr/local/lib/python${PYTHON_MAJOR_MINOR}/dist-packages/setuptools/_vendor/jaraco.context-5.3.0.dist-info && \
     # WAR against https://github.com/advisories/GHSA-8rrh-rw8j-w5fx
-    rm -rf /usr/local/lib/python3.12/dist-packages/setuptools/_vendor/wheel-0.45.1.dist-info
+    rm -rf /usr/local/lib/python${PYTHON_MAJOR_MINOR}/dist-packages/setuptools/_vendor/wheel-*.dist-info
 
 ARG GIT_COMMIT
 ARG TRT_LLM_VER
