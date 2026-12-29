@@ -396,17 +396,6 @@ class _Ulysses2CePool:
         )
         self.ev_send_norm_copied = (torch.cuda.Event(), torch.cuda.Event())
         self.ev_send_norm_zero_done = (torch.cuda.Event(), torch.cuda.Event())
-
-    def cleanup(self) -> None:
-        self._buf = None
-        self._handle = None
-        self._peer_buf = None
-        self._send_buf = None
-        self._norm_symm_buf = None
-        self._norm_symm_hdl = None
-        self._norm_peer_buf = None
-        self._cap_slice_bytes = 0
-        self._probed = False
         self.ev_local_norm_zero_done = (torch.cuda.Event(), torch.cuda.Event())
 
         self._supports_decoupled_signal = False
@@ -432,6 +421,14 @@ class _Ulysses2CePool:
         self._wait_telem_last_sampled_slot = -1
         self._wait_telem_slot_for_step: dict[int, int] = {}
         self._wait_telem_warmed = False
+
+    def cleanup(self) -> None:
+        self._drop_buffers(drop_norm=True)
+        self._probed = False
+        self._wait_telem_active = False
+        self._wait_telem_warmed = False
+        self._host_wait_telem = None
+        self._wait_telem_slot_for_step.clear()
 
     @property
     def supports_decoupled_signal(self) -> bool:
