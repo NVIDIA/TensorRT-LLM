@@ -33,7 +33,7 @@ from tensorrt_llm._torch.modules.linear import (
 
 
 @pytest.fixture
-def projection() -> Linear:
+def sm103_gate_up() -> None:
     if not torch.cuda.is_available():
         pytest.skip("Requires CUDA")
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -42,6 +42,10 @@ def projection() -> Linear:
     if not torch.ops.trtllm.fp8_block_gate_up_available():
         pytest.skip("Requires the SM103 specialization")
     torch.manual_seed(42)
+
+
+@pytest.fixture
+def projection(sm103_gate_up: None) -> Linear:
     module = object.__new__(Linear)
     nn.Module.__init__(module)
     module.quant_method = FP8BlockScalesLinearMethod()
@@ -231,6 +235,53 @@ def test_missing_specialization_preserves_standard_mlp(
     quantize.assert_called_once()
     mlp.down_proj.forward.assert_called_once()
     launch.assert_not_called()
+
+
+@torch.inference_mode()
+def test_missing_specialization_on_b300_uses_standard_mlp(
+    sm103_gate_up: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing build specialization must keep the standard CUDA MLP for eligible prefill rows."""
+    from transformers import PretrainedConfig
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(use_fp8_block_gate_up=True),
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128),
+    )
+    mlp = GatedMLP(
+        hidden_size=5120, intermediate_size=17408, bias=False, dtype=torch.bfloat16, config=config
+    ).cuda()
+    for linear in (mlp.gate_up_proj, mlp.down_proj):
+        linear.weight.copy_(torch.randn_like(linear.weight, dtype=torch.bfloat16))
+        linear.weight_scale.fill_(1 / 64)
+        linear.post_load_weights()
+
+    x = torch.randn((1025, 5120), device="cuda", dtype=torch.bfloat16)
+    component = mlp._fp8_block_gate_up
+    assert component is not None
+    mlp.post_load_weights()
+    assert component.weight is not None and component.scales is not None
+
+    # The fused path bypasses the standard Gate/Up projection for this exact input.
+    calls: list[torch.Tensor] = []
+    with mlp.gate_up_proj.register_forward_pre_hook(lambda _, args: calls.append(args[0])):
+        mlp(x)
+        assert not calls
+        monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_available", lambda: False)
+        mlp.post_load_weights()
+        assert component.weight is None and component.scales is None
+        actual = mlp(x)
+        assert len(calls) == 1 and calls[0] is x
+        assert component.weight is None and component.scales is None
+
+    mlp._fp8_block_gate_up = None
+    expected = mlp(x)
+    assert torch.isfinite(expected).all() and torch.count_nonzero(expected) > 0
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.cpu_only
