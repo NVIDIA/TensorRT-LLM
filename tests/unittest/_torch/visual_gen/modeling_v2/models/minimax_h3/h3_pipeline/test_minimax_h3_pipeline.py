@@ -2283,6 +2283,7 @@ def test_prepare_request_applies_exif_orientation_for_implicit_canvas(
     import base64
     from io import BytesIO
 
+    from tensorrt_llm.inputs import media_io as inputs_media_io
     from tensorrt_llm.inputs import utils as inputs_utils
 
     pipeline = _SyntheticMiniMaxH3Pipeline()
@@ -2527,12 +2528,11 @@ def test_prepare_request_applies_exif_orientation_for_implicit_canvas(
         "https://example.com/rotated.png": rgba_transparent_png_bytes,
     }
 
-    def _fake_safe_request_get(url: str, *, stream: bool = False, **kwargs: object) -> object:
-        assert stream is True
+    def _fake_safe_request_get(url: str, **kwargs: object) -> object:
         del kwargs
-        return SimpleNamespace(raw=BytesIO(http_images[url]))
+        return SimpleNamespace(content=http_images[url])
 
-    monkeypatch.setattr(inputs_utils, "_safe_request_get", _fake_safe_request_get)
+    monkeypatch.setattr(inputs_media_io, "_safe_request_get", _fake_safe_request_get)
     http_exif_request = SimpleNamespace(
         params=SimpleNamespace(
             image_reference=[

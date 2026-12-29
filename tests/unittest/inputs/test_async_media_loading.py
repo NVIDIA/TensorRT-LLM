@@ -213,13 +213,12 @@ def test_load_image_exif_orientation(
     elif source_kind == "http_url":
         source = f"https://example.com/exif_{mode.lower()}.png"
 
-        def _fake_safe_request_get(url, *, stream=False, **kwargs):
+        def _fake_safe_request_get(url, **kwargs):
             assert url == source
-            assert stream is True
             del kwargs
-            return SimpleNamespace(raw=BytesIO(encoded))
+            return SimpleNamespace(content=encoded)
 
-        monkeypatch.setattr(utils_module, "_safe_request_get", _fake_safe_request_get)
+        monkeypatch.setattr(media_io_module, "_safe_request_get", _fake_safe_request_get)
     else:
         path = tmp_path / f"exif orientation {mode.lower()}.png"
         path.write_bytes(encoded)
