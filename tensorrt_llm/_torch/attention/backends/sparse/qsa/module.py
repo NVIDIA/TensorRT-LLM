@@ -595,7 +595,9 @@ class QSASparseHooks(AttentionSparseHooks):
         )
 
         params = attention.sparse_params
-        max_kv_len = int(attn_metadata.kv_lens_runtime[: attn_metadata.num_seqs].max())
+        max_kv_len = attn_metadata.qsa_draft_loop_max_kv_len
+        if max_kv_len is None:
+            max_kv_len = int(attn_metadata.kv_lens_runtime[: attn_metadata.num_seqs].max())
         # The index cache is updated even below this cutoff so a request can
         # switch to sparse attention later without rebuilding its prefix.
         if max_kv_len <= params.dense_seq_len_threshold:

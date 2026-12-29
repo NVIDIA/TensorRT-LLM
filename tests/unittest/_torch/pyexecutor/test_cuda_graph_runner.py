@@ -418,9 +418,9 @@ class CaptureStateTestCase(unittest.TestCase):
     def test_only_one_model_drafters_with_a_draft_loop_advance_host_lengths(self) -> None:
         for mode, expected in (
             (SpeculativeDecodingMode.EAGLE3_ONE_MODEL, True),
+            (SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, True),
             (SpeculativeDecodingMode.DRAFT_TARGET_ONE_MODEL, True),
             (SpeculativeDecodingMode.MTP, False),
-            (SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, False),
             (SpeculativeDecodingMode.NGRAM, False),
             (SpeculativeDecodingMode.NONE, False),
         ):

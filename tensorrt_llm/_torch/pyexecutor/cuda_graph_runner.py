@@ -286,7 +286,7 @@ def _draft_loop_advances_host_lens(
         spec_config: Optional[DecodingBaseConfig]) -> bool:
     """Whether the drafter of `spec_config` advances the host KV lengths in its draft loop."""
     mode = getattr(spec_config, "spec_dec_mode", None)
-    return mode is not None and (mode.is_eagle3_one_model()
+    return mode is not None and (mode.is_eagle_one_model()
                                  or mode.is_draft_target_one_model())
 
 

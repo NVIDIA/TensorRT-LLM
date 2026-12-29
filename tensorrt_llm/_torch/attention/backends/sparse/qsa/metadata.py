@@ -147,6 +147,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         self.qsa_shared_topk_indices: Optional[torch.Tensor] = None
         self.qsa_shared_topk_visible_blocks: Optional[torch.Tensor] = None
         self.qsa_shared_topk_captured_slots: set[int] = set()
+        self.qsa_draft_loop_max_kv_len: Optional[int] = None
         self.qsa_draft_block_table: Optional[torch.Tensor] = None
         if not isinstance(self.kv_cache_manager, Qwen4ExpHybridCacheManager):
             raise TypeError("QSA sparse attention requires Qwen4ExpHybridCacheManager")
@@ -318,13 +319,22 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         self.qsa_indexer_skip_topk = skip
 
     def set_in_mtp_draft_loop(self, active: bool) -> None:
-        """Bracket the MTP draft loop so the indexer captures once and reuses."""
+        """Bracket the MTP draft loop so the indexer captures once and reuses.
+
+        Snapshot the host maximum KV length at loop entry so every draft step
+        keeps the trunk's dense/sparse branch as later steps advance
+        ``kv_lens_runtime`` for dense FMHA sizing.
+        """
         self.qsa_in_mtp_draft_loop = active
         # Readiness is per layer slot, not global: a layer may reuse only the
         # row it captured itself, and the layers do not all capture in the same
         # pass. A loop whose first step is a context pass captures nothing, so
         # the next step captures layer by layer.
         self.qsa_shared_topk_captured_slots.clear()
+        if active and self.num_seqs > 0 and self.kv_lens_runtime is not None:
+            self.qsa_draft_loop_max_kv_len = int(self.kv_lens_runtime[: self.num_seqs].max())
+        else:
+            self.qsa_draft_loop_max_kv_len = None
 
     def set_mtp_num_accepted(self, num_accepted: Optional[torch.Tensor]) -> None:
         """Supply the per-request accepted counts used to pick the capture row."""

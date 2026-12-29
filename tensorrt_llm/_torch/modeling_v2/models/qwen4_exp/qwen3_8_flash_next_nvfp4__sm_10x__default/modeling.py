@@ -16540,10 +16540,16 @@ class PrefillTarget:
             f"{md.num_tokens} tokens; the QSA row mapping covers the second"
         )
         pad_rows = _draft_pad_rows(core, all_rank_num_tokens, rows)
-        # The trunk's dense/sparse decision from the same host buffer: every draft step of
-        # one engine forward takes the branch its trunk took.
         batch = md.num_seqs
-        sparse = batch > 0 and int(md.kv_lens_runtime[:batch].max()) > core.dense_threshold
+        # Keep the loop-entry host KV length bound so every draft step takes the trunk's branch.
+        draft_max_kv = getattr(md, "qsa_draft_loop_max_kv_len", None)
+        sparse = (
+            batch > 0
+            and (
+                draft_max_kv if draft_max_kv is not None else int(md.kv_lens_runtime[:batch].max())
+            )
+            > core.dense_threshold
+        )
         # IndexShare: the only draft step with context rows is the loop's first, which always
         # runs the indexer and, with sharing on, captures the selection the later steps reuse.
         share = core.mtp_index_share and md.qsa_in_mtp_draft_loop
@@ -19173,10 +19179,18 @@ class DecodeTarget:
         if rsi is not None:
             # `DP_DRAFTPACK_ENV` `headnorm`: no earlier pass's combine reaches this pass's head.
             rsi.stash = None
-        # The trunk's dense/sparse decision from the same host buffer: the worker advances
-        # only the device KV lengths through the draft loop, so every draft step of one engine
-        # forward takes the branch its trunk took, in the graph family the runner chose.
-        sparse = gen_seqs > 0 and int(md.kv_lens_runtime[:gen_seqs].max()) > core.dense_threshold
+        # Keep the loop-entry host KV length bound so later draft steps match the trunk's branch
+        # even as the worker advances `kv_lens_runtime` for dense FMHA sizing.
+        draft_max_kv = getattr(md, "qsa_draft_loop_max_kv_len", None)
+        sparse = (
+            gen_seqs > 0
+            and (
+                draft_max_kv
+                if draft_max_kv is not None
+                else int(md.kv_lens_runtime[:gen_seqs].max())
+            )
+            > core.dense_threshold
+        )
         share = core.mtp_index_share and md.qsa_in_mtp_draft_loop
         reuse = share and md.qsa_indexer_skip_topk
         assert not share or reuse == (p == 1), (
