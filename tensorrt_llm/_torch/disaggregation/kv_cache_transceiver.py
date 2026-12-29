@@ -651,6 +651,15 @@ class KvCacheTransceiver(ABC):
         Until a receive starts, the receive-status poll skips its collectives."""
         return False
 
+    def idle_receive_snapshot(self) -> Optional[tuple[int, ...]]:
+        """A witness that this rank holds no transfer and can take receives, or None.
+
+        Equal witnesses before and after a vote show that nothing changed between them."""
+        return None
+
+    def set_gen_receives_idle_agreed(self) -> None:
+        """Record that every generation rank confirmed an equal idle receive snapshot."""
+
     def closed_gen_admission_ids(self) -> frozenset[int]:
         """Wire IDs whose cancellation the GEN ranks saw in their latest progress vote."""
         return frozenset()

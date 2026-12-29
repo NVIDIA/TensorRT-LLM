@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from coordinator_harness import CoordinatorHarness, TransferRequest
-from fake_dist import FakeDistGroup
+from fake_dist import FakeDistGroup, FakeDistRank
 
 from tensorrt_llm._torch.disaggregation.orchestration.admission import (
     DisaggTransferAdmissionController,
@@ -455,6 +455,120 @@ def test_generation_admission_vote_requires_unanimity() -> None:
             assert not votes[rank].defer
         assert peer.dist.calls[-2] == ("tp_allgather_int64", [2 if rank else 0])
         assert peer.dist.calls[-1][0] == "tp_allgather"
+
+
+def _idle_vote_group(*, plain_peer=False):
+    """Use the actual V2 receive snapshot on a group of CPU-only ranks.
+
+    With ``plain_peer``, rank 0 keeps the harness transceiver, which gives no snapshot.
+    """
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+
+    group = FakeDistGroup(world_size=8, tp_size=8)
+    peers = []
+    for rank in range(group.world_size):
+        peer = CoordinatorHarness(
+            dist=group.rank(rank),
+            is_kv_manager_v2=True,
+            consumes_transfer_buffer=False,
+            compact_tp_votes=True,
+        )
+        peers.append(peer)
+        request = _candidate(9)
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        peer.active.append(request)
+        if plain_peer and rank == 0:
+            continue
+        node = object.__new__(KvCacheTransceiverV2)
+        node._init_gen_idle_poll(True)
+        node._init_receive_cancellation_state()
+        node.__dict__.update(
+            _gen_need_sync=True,
+            _ever_had_recv_session=True,
+            _fp4_mla_bridge_enabled=False,
+            _context_first_ownership=False,
+            _recv_sessions={},
+            _recv_reqs={},
+            _send_sessions={},
+            _send_reqs={},
+            _wait_reqs={},
+            _cancelled_receive_fences={},
+            _transfer_worker=SimpleNamespace(
+                _sender=SimpleNamespace(_agent_generation=0),
+                _receiver=SimpleNamespace(_registrations={}),
+                _shutdown_prepared=False,
+                agent_available=True,
+            ),
+        )
+        peer.coordinator._transceiver = node
+    return group, peers
+
+
+def test_idle_vote_needs_a_snapshot_on_every_rank() -> None:
+    """A rank without an idle snapshot keeps the full exchange and the idle polls on every rank."""
+    group, peers = _idle_vote_group(plain_peer=True)
+    votes = [GenAdmissionVote() for _ in peers]
+    group.run(
+        lambda rank: peers[rank].coordinator.align_gen_cancellation(
+            [], peers[rank].active, [], admission_vote=votes[rank]
+        )
+    )
+    for rank, peer in enumerate(peers):
+        assert not votes[rank].defer
+        assert not peer.coordinator._transceiver.gen_receives_idle_agreed()
+        assert peer.dist.calls[0] == ("tp_allgather_int64", [0 if rank == 0 else 3])
+        assert peer.dist.calls[-1][0] == "tp_allgather"
+
+
+@pytest.mark.parametrize("event", ["pending", "exception"])
+def test_idle_vote_rechecks_ownership_and_resets_on_retry(
+    monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """Never reuse a prior deferral after a late receive or a failed confirmation."""
+    group, peers = _idle_vote_group()
+    votes = [GenAdmissionVote() for _ in peers]
+    receivers = [peer.coordinator._transceiver for peer in peers]
+
+    def offer(rank):
+        peers[rank].coordinator.align_gen_cancellation(
+            [], peers[rank].active, [], admission_vote=votes[rank]
+        )
+
+    group.run(offer)
+    for peer, receiver, vote in zip(peers, receivers, votes, strict=True):
+        assert vote.defer and receiver.gen_receives_idle_agreed()
+        assert peer.dist.calls == [("tp_allgather_int64", [3]), ("tp_allgather_int64", [0])]
+        receiver.set_gen_deferred_receives(1)
+        receiver.set_gen_deferred_receives(0)
+
+    gather = FakeDistRank.tp_allgather_int64
+
+    def interrupt(node, values):
+        result = gather(node, values)
+        if event == "pending" and values == [3] and node.rank == 0:
+            receivers[0].set_gen_deferred_receives(1)
+        if event == "exception" and values == [0]:
+            raise RuntimeError("confirmation failed")
+        return result
+
+    def fail_confirmation(rank):
+        with pytest.raises(RuntimeError, match="confirmation failed"):
+            offer(rank)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeDistRank, "tp_allgather_int64", interrupt)
+        group.run(offer if event == "pending" else fail_confirmation)
+    assert not any(vote.defer for vote in votes)
+    assert not any(receiver.gen_receives_idle_agreed() for receiver in receivers)
+    if event == "pending":
+        assert receivers[0]._gen_deferred_receives == 1
+        for rank, peer in enumerate(peers):
+            assert peer.dist.calls[-2] == ("tp_allgather_int64", [int(rank == 0)])
+            assert peer.dist.calls[-1][0] == "tp_allgather"
+        receivers[0].set_gen_deferred_receives(0)
+    group.run(offer)
+    assert all(vote.defer for vote in votes)
+    assert all(receiver.gen_receives_idle_agreed() for receiver in receivers)
 
 
 def test_non_adp_admission_spans_both_tp_and_cp() -> None:

@@ -865,7 +865,8 @@ class RuntimeHooks:
     # manager V2) agrees through int64 votes. A cancellation round that has nothing to cancel, and an admission that one
     # rank leaves empty, skip their exchanges of request IDs. When a pass only continues its one running request on an
     # idle receive group, the cancellation vote also agrees that the pass admits no receive. A candidate that comes
-    # later waits for the next pass. Read once, when the executor is built.
+    # later waits for the next pass. A receive group not agreed idle yet becomes idle in that vote when a second vote
+    # confirms that every rank still gives the same idle snapshot. Read once, when the executor is built.
     # MV2-EXCEPTION(modelcore): engine executor loop - disagg_gen_compact_votes: the collectives of the TP group's
     # cancellation and admission agreements; the agreements are the executor's.
     disagg_gen_compact_votes: bool = False

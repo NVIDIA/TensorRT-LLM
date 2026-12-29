@@ -762,26 +762,64 @@ class DisaggTransferCoordinator:
             and self._transceiver.supports_idle_request_cancellation() is not True
         )
 
+    def _idle_generation_snapshot(self, active: List[LlmRequest]) -> Optional[tuple]:
+        """A witness, for one cancellation vote, that this rank decodes one request and owns no receive."""
+        if (
+            len(active) != 1
+            or not active[0].is_generation_only_request
+            or active[0].is_finished
+            or active[0].state != LlmRequestState.GENERATION_IN_PROGRESS
+            or self._started_gen_receives
+            or self._retiring_gen_receives
+            or self._deferred_gen_receives
+            or self._unpublished_gen_receives
+            or self._pending_gen_cancellation_intents
+            or self._peer_failed_gen_cancellations
+            or self._gen_termination_requested
+        ):
+            return None
+        snapshot = self._transceiver.idle_receive_snapshot()
+        return None if snapshot is None else (id(active[0]), active[0].py_request_id, snapshot)
+
     def _settle_by_compact_vote(
         self,
         ready: List[LlmRequest],
+        active: List[LlmRequest],
         cancel_ids: List[int],
         admission_vote: Optional[GenAdmissionVote],
     ) -> bool:
         """Settle by one int64 vote a round with nothing to cancel on any rank; False runs the exchange.
 
-        1: something to agree on; 2: admission offer, receive group agreed idle; 0: none."""
+        1: something to agree on; 2: admission offer, group agreed idle; 3: offer, idle snapshot; 0: none."""
         pending = bool(cancel_ids or ready) or (
             self.supports_group_receive_cancellation
             and self._transceiver.has_pending_gen_cancellation_vote()
         )
-        offer = admission_vote is not None and self._transceiver.gen_receives_idle_agreed()
-        code = 1 if pending else (2 if offer else 0)
+        snapshot = None
+        if pending:
+            code = 1
+        elif admission_vote is None:
+            code = 0
+        elif self._transceiver.gen_receives_idle_agreed():
+            code = 2
+        else:
+            snapshot = self._idle_generation_snapshot(active)
+            code = 0 if snapshot is None else 3
         votes = self._dist.tp_allgather_int64([code])
-        if votes.any() and not (code == 2 and (votes == 2).all()):
+        if code == 3 and (votes == 3).all():
+            # Check ownership and agent readiness again after the vote. A veto keeps both exchanges.
+            veto = bool(cancel_ids or ready) or self._idle_generation_snapshot(active) != snapshot
+            if self._dist.tp_allgather_int64([int(veto)]).any():
+                return False
+            self._transceiver.set_gen_receives_idle_agreed()
+            logger.info_once(
+                "Generation confirmed idle receives at the cancellation vote",
+                key="disagg_gen_idle_receive_vote",
+            )
+        elif votes.any() and not (code == 2 and (votes == 2).all()):
             return False
         if admission_vote is not None:
-            admission_vote.defer = code == 2
+            admission_vote.defer = code != 0
         # No rank can propagate a cancel ID, settle a transfer or wake a retirement poll.
         self._any_rank_requested_cancel = False
         return True
@@ -806,7 +844,7 @@ class DisaggTransferCoordinator:
         if not self.requires_gen_cancellation_consensus:
             return ready, cancel_ids, set()
         if self._compact_tp_votes and self._settle_by_compact_vote(
-            ready, cancel_ids, admission_vote
+            ready, active, cancel_ids, admission_vote
         ):
             return [], set(), set()
         gen_active = {
