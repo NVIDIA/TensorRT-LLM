@@ -196,7 +196,26 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
 
         if self.doing_shutdown:
             return
-        if not uses_collective_shutdown(getattr(self, "llm_args", None)):
+        if getattr(self, "_setup_failed", False):
+            self.doing_shutdown = True
+            quarantine = getattr(self, "_quarantine_failed_setup_engine", None)
+            if callable(quarantine):
+                quarantine()
+            return
+        if callable(getattr(self, "_should_use_collective_shutdown", None)):
+            use_collective = self._should_use_collective_shutdown()
+        elif getattr(self, "_collective_shutdown", None) is not None:
+            use_collective = bool(self._collective_shutdown)
+        elif isinstance(
+                getattr(getattr(self, "engine", None),
+                        "uses_collective_shutdown", None), bool):
+            use_collective = self.engine.uses_collective_shutdown
+        else:
+            use_collective = bool(
+                uses_collective_shutdown(getattr(self, "llm_args", None))
+                or getattr(getattr(self, "engine", None),
+                           "_peer_offload_session", None) is not None)
+        if not use_collective:
             self._shutdown_rank_local()
             return
         self.doing_shutdown = True
