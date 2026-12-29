@@ -1547,12 +1547,13 @@ def _ur_relay_init(relay, bars, sPayloadBanks, rank: ctm.Int32):
 
 @cute.jit
 def _ur_arrive_remote(remote: ctm.Int32):
+    prims.fence_sync_restrict(prims.MemOrder.RELEASE)
     # Zero-extend the relayed address for the cluster-scope release.
     cute_inline_ptx(
         "{\n"
         "\t.reg .b64 ur_addr;\n"
         "\tcvt.u64.u32 ur_addr, {$r0};\n"
-        "\tmbarrier.arrive.release.cluster.shared::cluster.b64 _, [ur_addr], 1;\n"
+        "\tmbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ur_addr], 1;\n"
         "\t}\n",
         read_only_args=[remote],
     )
@@ -2004,10 +2005,12 @@ def _ds_load_reg_score_half_and_release(
     # Match the old last-read ordering: all local score loads complete BEFORE
     # releasing S. No max/mask/exp/pack/P-source credit is on this side.
     cute.arch.fence_view_async_tmem_load()
+    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
     if prims.elect_sync():
         prims.mbarrier_arrive(
             _mapa_shared_cluster(score_empty, cute.arch.block_idx_in_cluster() & ctm.Int32(2)),
             scope=prims.MemScope.CLUSTER,
+            relaxed=True,
         )
     # All128 score values (plus8 STAT maxima on the non-tail path) must remain
     # register values after this notification. Actual SASS/spills must verify it.
@@ -2041,10 +2044,12 @@ def _ds_load_reg_tail_score_half_and_release(
     # Match the old last-read ordering: all local score loads complete BEFORE
     # releasing S. No max/mask/exp/pack/P-source credit is on this side.
     cute.arch.fence_view_async_tmem_load()
+    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
     if prims.elect_sync():
         prims.mbarrier_arrive(
             _mapa_shared_cluster(score_empty, cute.arch.block_idx_in_cluster() & ctm.Int32(2)),
             scope=prims.MemScope.CLUSTER,
+            relaxed=True,
         )
     # All128 score values (plus8 STAT maxima on the non-tail path) must remain
     # register values after this notification. Actual SASS/spills must verify it.
@@ -2081,9 +2086,11 @@ def _r93_replay_peer(
             if prims.elect_sync():
                 prims.mbarrier_arrive_expect_tx(full, 512)
         if prims.elect_sync():
+            prims.fence_sync_restrict(prims.MemOrder.RELEASE)
             prims.mbarrier_arrive(
                 _mapa_shared_cluster(bars.subview(ctm.Int32(23) + bank), rank ^ ctm.Int32(2)),
                 scope=prims.MemScope.CLUSTER,
+                relaxed=True,
             )
     newmax = cute.arch.fmax(running_max, blockmax)
     anchor, rebase, delta = _select_smem_p4_lazy_anchor_with_validity(
@@ -3604,6 +3611,7 @@ def ordered_v30_six_yield_kernel(
                 if pair_rank == ctm.Int32(0):
                     if own_index > ctm.Int32(0):
                         _ds_wait_cluster(bars.subview(3), (own_index - ctm.Int32(1)) & ctm.Int32(1))
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     sK, sKSF = _ds_k2_views(sKBanks, sKSFBanks, bank)
                     # One selected thread owns the complete QK/SF/commit packet.
                     if prims.elect_sync():

@@ -78,9 +78,15 @@ def _statement_call(stmt: ast.stmt) -> ast.Call:
     return stmt.value
 
 
-def _check_acquire(stmt: ast.stmt) -> None:
+def _check_fence(stmt: ast.stmt, order: str) -> None:
     call = _statement_call(stmt)
-    assert _callee(call) == _FENCE and _arg(call, 0) == "prims.MemOrder.ACQUIRE"
+    assert _callee(call) == _FENCE and _arg(call, 0) == f"prims.MemOrder.{order}"
+
+
+def _check_tmem_fence(stmt: ast.stmt, position: str) -> None:
+    call = _statement_call(stmt)
+    assert _callee(call) == "prims.tcgen05_fence"
+    assert _arg(call, 0) == f"prims.Tcgen05Fence.{position}_THREAD_SYNC"
 
 
 def test_cluster_wait_and_early_probe(module: ast.Module) -> None:
@@ -102,7 +108,7 @@ def test_cluster_wait_and_early_probe(module: ast.Module) -> None:
         assert _keywords(call)["order"] == "prims.MemOrder.RELAXED"
     spin_stmt, fence = _function(module, "_ds_wait_cluster").body
     assert _callee(_statement_call(spin_stmt)) == "_ds_spin_cluster"
-    _check_acquire(fence)
+    _check_fence(fence, "ACQUIRE")
 
 
 def test_reuse_acquires_both_credits_even_on_probe_hits(module: ast.Module) -> None:
@@ -134,7 +140,7 @@ def test_reuse_acquires_both_credits_even_on_probe_hits(module: ast.Module) -> N
         assert _callee(spin) == "_ds_spin_cluster"
         assert list(map(ast.unparse, spin.args)) == list(map(ast.unparse, probe.args))
         allowed_spins.add(spin)
-    _check_acquire(fence)
+    _check_fence(fence, "ACQUIRE")
 
     # The final metadata wait acquires both preceding drain credits.
     (drain,) = [
@@ -184,8 +190,13 @@ def _resolve_operand(fn: ast.FunctionDef, operand: ast.expr) -> ast.expr:
 def test_remote_releases(module: ast.Module) -> None:
     """Check mapped arrivals and the relayed PTX for pair, P-source and landing credits."""
     relay = _function(module, "_ur_arrive_remote")
-    (ptx,) = [c for c in _calls(relay) if _callee(c) == "cute_inline_ptx"]
-    assert "mbarrier.arrive.release.cluster.shared::cluster.b64" in ast.literal_eval(ptx.args[0])
+    release, instruction = relay.body
+    _check_fence(release, "RELEASE")
+    ptx = _statement_call(instruction)
+    assert _callee(ptx) == "cute_inline_ptx" and _keywords(ptx)["read_only_args"] == "[remote]"
+    asm = ast.literal_eval(ptx.args[0])
+    assert "cvt.u64.u32 ur_addr, {$r0};" in asm
+    assert "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ur_addr], 1;" in asm
     score_rank = "cute.arch.block_idx_in_cluster() & ctm.Int32(2)"
     for name, target, rank in [
         ("_r93_replay_peer", "bars.subview(ctm.Int32(23) + bank)", "rank ^ ctm.Int32(2)"),
@@ -196,7 +207,27 @@ def test_remote_releases(module: ast.Module) -> None:
         fn = _function(module, name)
         (arrive,) = [c for c in _calls(fn) if _callee(c) == "prims.mbarrier_arrive"]
         assert _keywords(arrive)["scope"] == "prims.MemScope.CLUSTER"
-        assert _keywords(arrive).get("relaxed", "False") == "False"
+        if target == "tmem_dealloc_mbar":
+            assert _keywords(arrive).get("relaxed", "False") == "False"
+        else:
+            assert _keywords(arrive)["relaxed"] == "True"
+            (election,) = [
+                stmt
+                for stmt in ast.walk(fn)
+                if isinstance(stmt, ast.If)
+                and ast.unparse(stmt.test) == "prims.elect_sync()"
+                and arrive in _calls(stmt)
+            ]
+            assert _statement_call(election.body[-1]) is arrive
+            if target == "score_empty":
+                assert len(election.body) == 1
+                index = fn.body.index(election)
+                assert index >= 2
+                load = _statement_call(fn.body[index - 2])
+                assert _callee(load) == "cute.arch.fence_view_async_tmem_load"
+                _check_tmem_fence(fn.body[index - 1], "BEFORE")
+            else:
+                _check_fence(election.body[-2], "RELEASE")
         mapped = _resolve_operand(fn, arrive.args[0])
         assert isinstance(mapped, ast.Call) and _callee(mapped) == "_mapa_shared_cluster"
         assert _arg(mapped, 0) == target
@@ -225,6 +256,24 @@ def test_remote_releases(module: ast.Module) -> None:
         arrivals = [c for c in _calls(fn) if _callee(c) == "_ur_arrive_remote"]
         operands = [_resolve_operand(fn, c.args[0]) for c in arrivals]
         assert any(isinstance(x, ast.Subscript) and ast.unparse(x.slice) == slot for x in operands)
+
+
+def test_score_wait_before_mma_reuse(module: ast.Module) -> None:
+    kernel = _function(module, "ordered_v30_six_yield_kernel")
+    (issuer,) = [
+        stmt
+        for stmt in ast.walk(kernel)
+        if isinstance(stmt, ast.If)
+        and ast.unparse(stmt.test) == "pair_rank == ctm.Int32(0)"
+        and any(_callee(c) == "_eq_mma_elected" for c in _calls(stmt))
+    ]
+    reuse = issuer.body[0]
+    assert isinstance(reuse, ast.If) and ast.unparse(reuse.test) == "own_index > ctm.Int32(0)"
+    wait_stmt, fence = reuse.body
+    wait = _statement_call(wait_stmt)
+    assert _callee(wait) == "_ds_wait_cluster" and _barrier_base(wait.args[0]) == "3"
+    assert _arg(wait, 1) == "own_index - ctm.Int32(1) & ctm.Int32(1)"
+    _check_tmem_fence(fence, "AFTER")
 
 
 def test_peer_waits_cover_remote_producers(module: ast.Module) -> None:
