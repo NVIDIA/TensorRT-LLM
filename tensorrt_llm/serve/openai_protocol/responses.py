@@ -437,6 +437,14 @@ class ResponsesRequest(OpenAIBaseModel):
             raise ValueError("prompt template is not supported")
         return data
 
+    @model_validator(mode="after")
+    def validate_unsupported_fields(self):
+        if self.max_tool_calls is not None:
+            raise ValueError("max_tool_calls is not supported")
+        if self.truncation == "auto":
+            raise ValueError("truncation='auto' is not supported")
+        return self
+
     @field_validator("thinking_token_budget", mode="before")
     @classmethod
     def check_thinking_token_budget(cls, value):

@@ -399,6 +399,30 @@ def test_null_top_level_optionals_are_unset():
     assert request.truncation == "disabled"
 
 
+@pytest.mark.parametrize(
+    "fields, match",
+    [
+        ({"max_tool_calls": 0}, "max_tool_calls is not supported"),
+        ({"max_tool_calls": 1}, "max_tool_calls is not supported"),
+        ({"truncation": "auto"}, "truncation='auto' is not supported"),
+    ],
+)
+def test_unsupported_responses_fields_are_rejected(fields, match):
+    with pytest.raises(ValueError, match=match):
+        ResponsesRequest(model="m", input="hi", **fields)
+
+
+def test_supported_truncation_and_null_max_tool_calls_are_accepted():
+    request = ResponsesRequest(
+        model="m",
+        input="hi",
+        max_tool_calls=None,
+        truncation="disabled",
+    )
+    assert request.max_tool_calls is None
+    assert request.truncation == "disabled"
+
+
 def test_meaningful_values_survive_the_null_scrub():
     request = ResponsesRequest(
         model="m",
