@@ -25,7 +25,8 @@ timing instead of timing the tactic again while all of it is unchanged:
   modules that they reference (:func:`runner_fingerprint`), and the versions of the libraries that
   build kernels at run time (CuTe DSL, Triton, FlashInfer, torch);
 * each TensorRT-LLM kernel that the tactic launched, by its device code
-  (:mod:`tensorrt_llm._torch.autotuner_kernel_ids`).
+  (:mod:`tensorrt_llm._torch.autotuner_kernel_ids`). An entry names the libraries that hold its
+  kernels, and a later process computes the identities of these libraries only.
 
 Kernels that every tactic of a shape launches (for example a MoE routing kernel) add the same time
 to every tactic. They do not take part in the identity of one tactic. Instead, the timings of a
@@ -59,7 +60,7 @@ TIMING_CACHE_DIR_ENV = "TRTLLM_AUTOTUNER_TIMING_CACHE_DIR"
 #: Set to 0 to read the directory only.
 TIMING_CACHE_WRITE_ENV = "TRTLLM_AUTOTUNER_TIMING_CACHE_WRITE"
 #: Format of the files of entries; a change of what a file holds or means takes another value.
-FORMAT = 2
+FORMAT = 3
 ENTRIES_DIR = "entries"
 #: Modules of the kernels that runners call, whose source is part of a runner's fingerprint.
 _KERNEL_PACKAGES = (
@@ -304,7 +305,8 @@ class TimingCache:
                 if data.get("v") != FORMAT:
                     continue
                 for entry in data["entries"]:
-                    found.setdefault(entry["tactic"], []).append(entry)
+                    if isinstance(entry.get("libraries"), list):
+                        found.setdefault(entry["tactic"], []).append(entry)
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
         for entries in found.values():
@@ -327,8 +329,9 @@ class TimingCache:
         entries = self._entries(unit)
         if not entries:
             return {}
-        table = self.kernel_ids().table()
-        if not table:
+        libraries = {lib for i in ids for e in entries.get(i, ()) for lib in e["libraries"]}
+        table = self.kernel_ids().table_of(libraries)
+        if table is None:
             return {}
 
         def current(name: str) -> Optional[str]:
@@ -372,7 +375,8 @@ class TimingCache:
         kernels = {name: table.get(name, "") for name in sorted(names)}
         if any(e["kernels"] == kernels for e in self._entries(unit).get(i, ())):
             return
-        entry = {"tactic": i, "ms": ms, "kernels": kernels, "time": time.time()}
+        entry = {"tactic": i, "ms": ms, "kernels": kernels, "time": time.time(),
+                 "libraries": self.kernel_ids().libraries_of(names)}
         with self._lock:
             entries = self._pending.setdefault(unit, (description, []))[1]
             if any(e["tactic"] == i and e["kernels"] == kernels for e in entries):

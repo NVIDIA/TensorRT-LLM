@@ -289,25 +289,38 @@ def cuda_libraries() -> List[Path]:
 class KernelIds:
     """Identities of the kernels of the installed libraries for the current GPU family.
 
-    Computed on first use, in the background thread that :meth:`start` starts or on the
-    caller's, and cached under ``<directory>/kernel_tables/``.
+    The table of a library is computed on its first use and cached under
+    ``<directory>/kernel_tables/``. :meth:`table` uses every library; :meth:`table_of` uses only
+    the libraries that it names, so a process that only reads timings computes no other table.
     """
 
     def __init__(self, directory: Optional[Path], major: int):
         self.directory = directory
         self.major = major
+        self._libraries: Optional[Dict[str, Path]] = None
+        #: The table of each library by its name (:meth:`libraries`); None when it failed.
+        self._parts: Dict[str, Optional[Dict[str, List[str]]]] = {}
         self._table: Optional[Dict[str, str]] = None
+        #: The merged tables of :meth:`table_of`, by their libraries.
+        self._tables_of: Dict[Tuple[str, ...], Optional[Dict[str, str]]] = {}
+        self._where: Dict[str, List[str]] = {}
         self._lock = threading.Lock()
-        self._thread: Optional[threading.Thread] = None
         self.seconds = 0.0
 
-    def start(self) -> None:
-        """Start computing the tables in a background thread, if not done yet."""
+    def libraries(self) -> Dict[str, Path]:
+        """The libraries of :func:`cuda_libraries`, by their path in the package."""
         with self._lock:
-            if self._table is None and self._thread is None:
-                self._thread = threading.Thread(target=self.table, name="tllm-kernel-ids",
-                                                daemon=True)
-                self._thread.start()
+            if self._libraries is None:
+                import tensorrt_llm
+                root = Path(tensorrt_llm.__file__).resolve().parent
+                libs = {}
+                for lib in cuda_libraries():
+                    try:
+                        libs[lib.relative_to(root).as_posix()] = lib
+                    except ValueError:
+                        libs[lib.name] = lib
+                self._libraries = libs
+            return self._libraries
 
     def _cached(self, lib: Path, digest: str, cuobjdump: Optional[str]) -> Optional[dict]:
         name = f"{lib.name}-sm{self.major}-v{TABLE_FORMAT}-{digest}.json.gz"
@@ -338,36 +351,78 @@ class KernelIds:
             os.replace(tmp, path)
             return table
 
-    def table(self) -> Dict[str, str]:
-        """``{canonical demangled kernel name: identity}``; empty when it cannot be computed."""
+    def _part(self, name: str) -> Optional[Dict[str, List[str]]]:
+        """The table of the library ``name``: ``{}`` when the package has no such library, and
+        None when the table cannot be computed."""
         with self._lock:
-            if self._table is not None:
-                return self._table
+            if name in self._parts:
+                return self._parts[name]
+        lib = self.libraries().get(name)
         start = time.perf_counter()
-        cuobjdump = _tool("cuobjdump")
+        part: Optional[Dict[str, List[str]]] = {}
+        if lib is not None:
+            try:
+                part = self._cached(lib, _file_sha256(lib), _tool("cuobjdump"))
+            except Exception as e:  # noqa: BLE001 - no identities: nothing is reused
+                logger.warning(f"[AutoTuner] kernel timing cache: kernel identities of {name} "
+                               f"failed: {e}")
+                part = None
+            if part is None:
+                logger.warning_once(
+                    "[AutoTuner] kernel timing cache: no kernel identities (is cuobjdump on "
+                    "PATH?); timings of tactics that launch TensorRT-LLM kernels are not reused",
+                    key="autotuner_kernel_ids_failed")
+        with self._lock:
+            self._parts.setdefault(name, part)
+            self.seconds += time.perf_counter() - start
+            return self._parts[name]
+
+    @staticmethod
+    def _merge(parts: Iterable[Dict[str, List[str]]]) -> Dict[str, str]:
         merged: Dict[str, List[str]] = collections.defaultdict(list)
-        try:
-            for lib in cuda_libraries():
-                part = self._cached(lib, _file_sha256(lib), cuobjdump)
-                if part is None:
-                    logger.warning_once(
-                        "[AutoTuner] kernel timing cache: cuobjdump not found; timings of "
-                        "tactics that launch TensorRT-LLM kernels are not reused",
-                        key="autotuner_kernel_ids_no_cuobjdump")
-                    merged.clear()
-                    break
-                for name, idents in part.items():
-                    merged[name].extend(idents)
-        except Exception as e:  # noqa: BLE001 - no identities: nothing is reused
-            logger.warning(f"[AutoTuner] kernel timing cache: kernel identities failed: {e}")
-            merged.clear()
-        table = {
+        for part in parts:
+            for name, idents in part.items():
+                merged[name].extend(idents)
+        return {
             name: (idents[0] if len(set(idents)) == 1 else hashlib.sha256(
                 "\n".join(sorted(idents)).encode()).hexdigest()[:24])
             for name, idents in merged.items()
         }
+
+    def table_of(self, names: Iterable[str]) -> Optional[Dict[str, str]]:
+        """``{canonical demangled kernel name: identity}`` of the libraries ``names`` only, or
+        None when a table cannot be computed."""
+        key = tuple(sorted(set(names)))
+        with self._lock:
+            if key in self._tables_of:
+                return self._tables_of[key]
+        parts = [self._part(name) for name in key]
+        table = None if any(part is None for part in parts) else self._merge(parts)
+        with self._lock:
+            return self._tables_of.setdefault(key, table)
+
+    def table(self) -> Dict[str, str]:
+        """``{canonical demangled kernel name: identity}`` of all libraries; empty when it
+        cannot be computed."""
+        with self._lock:
+            if self._table is not None:
+                return self._table
+        names = sorted(self.libraries())
+        parts = [self._part(name) for name in names]
+        where: Dict[str, List[str]] = collections.defaultdict(list)
+        if any(part is None for part in parts):
+            table: Dict[str, str] = {}
+        else:
+            table = self._merge(parts)
+            for name, part in zip(names, parts):
+                for kernel in part:
+                    where[kernel].append(name)
         with self._lock:
             if self._table is None:
-                self._table = table
-                self.seconds = time.perf_counter() - start
+                self._table, self._where = table, dict(where)
             return self._table
+
+    def libraries_of(self, kernels: Iterable[str]) -> List[str]:
+        """The libraries that hold ``kernels``, by :meth:`table`."""
+        self.table()
+        return sorted({lib for kernel in kernels for lib in self._where.get(kernel, ())})
