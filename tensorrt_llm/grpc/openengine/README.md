@@ -153,6 +153,20 @@ number of requests admitted before decoding (default: 4, per frontend process).
 Cancellation retains admission until outstanding worker threads finish. This
 does not bound encoded requests waiting for admission or engine KV-cache memory.
 
+For video, `Inference.Generate` accepts the TensorRT-LLM extension
+`extra["media_io_kwargs"]`, for example `{"video": {"num_frames": 8}}`.
+The request overrides `--media_io_kwargs`, which overrides model preferences.
+Setting only `fps` or `num_frames` on a request resets the other to its loader
+default. Only the server can enable fast seek. OpenEngine returns
+`INVALID_ARGUMENT` for unsupported or malformed options. Valid video options
+have no effect on text-only or image-only requests.
+
+For disaggregated serving, prefill accepts request video overrides. Decode
+with `kv.session` rejects these overrides with `INVALID_ARGUMENT` because it
+can reuse prepared inputs without loading video. For consistent sampling
+when decode must reload video, configure matching server defaults on both
+workers and omit request overrides.
+
 Compatible token-ID processors reuse prompt-validation tokens. Other processors
 retain their text-prompt path. For Qwen vision models, context workers also attach
 versioned prepared prompt, position, and multimodal cache-identity metadata to

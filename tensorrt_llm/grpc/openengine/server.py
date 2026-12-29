@@ -124,6 +124,7 @@ class OpenEngineServer:
         subagent_affinity_auth_key: str | None = None,
         max_media_preparations: int | None = None,
         metrics: OpenEngineMetrics | None = None,
+        media_io_kwargs: dict[str, Any] | None = None,
     ) -> None:
         if remote_engine_capabilities(llm) is not None:
             if events_config(llm) is not None:
@@ -170,6 +171,7 @@ class OpenEngineServer:
             metrics=metrics,
             input_executor=self._input_executor,
             media_executor=self._media_executor,
+            media_io_kwargs=media_io_kwargs,
             max_media_preparations=max_media_preparations,
         )
         openengine_pb2_grpc.add_InferenceServicer_to_server(inference, self._server)
@@ -377,6 +379,7 @@ def launch_server(
     subagent_affinity_auth_key: str | None = None,
     metrics_host: str | None = None,
     metrics_port: int = 8001,
+    media_io_kwargs: dict[str, Any] | None = None,
 ) -> None:
     """Launch the dedicated OpenEngine gRPC server.
 
@@ -390,6 +393,7 @@ def launch_server(
         subagent_affinity_auth_key: Shared key for authenticated parent affinity hints.
         metrics_host: HTTP bind address; defaults to the inference host.
         metrics_port: HTTP port when performance-metrics configuration enables Prometheus.
+        media_io_kwargs: Server defaults for media decoding.
     """
     # Never write into the caller's mapping; the nested serve() below edits
     # this copy.
@@ -592,6 +596,7 @@ def launch_server(
                 model=model,
                 frontend=frontend,
                 instance_id=instance_id,
+                media_io_kwargs=media_io_kwargs,
                 subagent_affinity_auth_key=subagent_affinity_auth_key,
                 metrics=metrics,
             )

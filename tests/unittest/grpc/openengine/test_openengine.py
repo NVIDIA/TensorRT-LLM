@@ -1203,3 +1203,33 @@ def test_encoder_ipc_collection_skips_transport_poisoned_during_drain(
     assert events.index("native_shutdown") < events.index("eligibility_after_shutdown")
     assert "initialized" not in events and "collect" not in events
     assert events[-4:] == ["metrics_wait", "temp_close", "signal_restore", "signal_restore"]
+
+
+def test_cli_passes_media_defaults_to_openengine(monkeypatch, tmp_path):
+    from click.testing import CliRunner
+
+    import tensorrt_llm.commands.serve as serve_mod
+    import tensorrt_llm.grpc.openengine.server as oe_server
+
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    monkeypatch.setattr(oe_server, "PyTorchLLM", Mock())
+    server = Mock(side_effect=_StopLaunch)
+    monkeypatch.setattr(oe_server, "OpenEngineServer", server)
+    result = CliRunner().invoke(
+        serve_mod.serve,
+        [
+            str(tmp_path),
+            "--grpc",
+            "--grpc-protocol",
+            "openengine",
+            "--gpus_per_node",
+            "1",
+            "--port",
+            "0",
+            "--media_io_kwargs",
+            '{"video":{"num_frames":6}}',
+        ],
+    )
+    assert isinstance(result.exception, _StopLaunch), result.output or result.exception
+    assert server.call_args.kwargs["media_io_kwargs"] == {"video": {"num_frames": 6}}

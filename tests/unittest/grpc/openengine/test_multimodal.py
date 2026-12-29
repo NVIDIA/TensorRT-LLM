@@ -1249,7 +1249,7 @@ def test_media_capability_rejects_a_malformed_placeholder_at_startup(image_llm, 
 async def test_handler_table_drives_capability_and_mapping(image_llm, monkeypatch):
     llm, _ = image_llm
 
-    def video_loader_factory(_llm, _budget):
+    def video_loader_factory(_llm, _budget, _prepared):
         async def load(item, index):
             return f"video-{index}:{bytes(item.raw_bytes).decode()}"
 
@@ -1351,6 +1351,108 @@ def test_only_the_server_can_enable_fast_seek(image_llm, monkeypatch, source):
                 llm.input_processor, "get_preferred_media_io_kwargs", lambda: options
             )
             request_mapping._media_io_for_model(llm, "video", media_io.VideoMediaIO)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("override", "frames", "fps"),
+    [({"num_frames": 2}, 2, 30), ({"fps": 0.5}, 10, 0.5), ({"fps": 2, "num_frames": 8}, 8, 2)],
+)
+async def test_video_request_overrides_model_sampling(
+    image_video_llm, monkeypatch, override, frames, fps
+):
+    async def load(loader, data):
+        assert type(loader._num_frames) is int
+        assert callable(loader._decoded_memory_reserver)
+        return loader._num_frames, loader._fps
+
+    monkeypatch.setattr(media_io.VideoMediaIO, "async_load_bytes", load)
+    request = generation_pb2.GenerateRequest(prompt="<video_1>")
+    request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+    request.extra.update({"media_io_kwargs": {"video": override}})
+    mapped = await request_mapping._input_from_request(request, image_video_llm)
+    assert mapped["multi_modal_data"]["video"] == [(frames, fps)]
+
+
+@pytest.mark.asyncio
+async def test_video_server_defaults_are_request_local(image_video_llm, monkeypatch):
+    async def load(loader, data):
+        return loader._num_frames, loader._fps, loader._enable_fast_seek
+
+    monkeypatch.setattr(media_io.VideoMediaIO, "async_load_bytes", load)
+    llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
+    server = OpenEngineInferenceServicer(
+        llm,
+        "test",
+        media_io_kwargs={"video": {"num_frames": 6, "fps": 3, "enable_fast_seek": True}},
+    )
+    for override, expected in [({"num_frames": 2}, (2, 30, True)), ({}, (6, 3, True))]:
+        request = generation_pb2.GenerateRequest(
+            request_id="video", model="test", prompt="<video_1>"
+        )
+        request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+        if override:
+            request.extra.update({"media_io_kwargs": {"video": override}})
+        async for _ in server.Generate(request, FakeServicerContext()):
+            pass
+        assert llm.generate_kwargs["inputs"]["multi_modal_data"]["video"] == [expected]
+
+    request = generation_pb2.GenerateRequest(request_id="text", model="test", prompt="hello")
+    request.extra.update({"media_io_kwargs": {"video": {"num_frames": 2}}})
+    async for _ in server.Generate(request, FakeServicerContext()):
+        pass
+    assert llm.generate_kwargs["inputs"] == "hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        "invalid",
+        {"video": 2},
+        {"other": {}},
+        {"image": {"mode": "L"}},
+        {"audio": {"sample_rate": 8000}},
+        {"video": {"num_frames": 1.5}},
+        {"video": {"fps": True}},
+        {"video": {"extract_audio": "false"}},
+        {"video": {"max_decoded_frame_bytes": 0}},
+        {"video": {"unknown": 1}},
+    ],
+)
+async def test_unusable_media_options_are_invalid_before_loading(image_llm, options):
+    model, _ = image_llm
+    llm = _ImageLlm(model.input_processor, model._hf_model_config)
+    server = OpenEngineInferenceServicer(llm, "test")
+    request = generation_pb2.GenerateRequest(request_id="options", model="test", prompt="hello")
+    request.extra.update({"media_io_kwargs": options})
+    context = FakeServicerContext()
+    with pytest.raises(AbortError):
+        async for _ in server.Generate(request, context):
+            pass
+    assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
+    assert "media_io_kwargs" in context.abort_details
+    assert llm.generate_kwargs is None
+
+
+def test_video_session_keeps_server_defaults_for_fallback(image_video_llm) -> None:
+    request = generation_pb2.GenerateRequest(prompt="<video_1>")
+    request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+    request.kv.session.SetInParent()
+    prepared = request_mapping._prepare_input_from_request(
+        request, image_video_llm, video_defaults={"num_frames": 6}
+    )
+    assert prepared.video_defaults == {"num_frames": 6}
+    assert prepared.video_kwargs is None
+
+
+def test_video_options_reject_prepared_decode(image_video_llm):
+    request = generation_pb2.GenerateRequest(prompt="<video_1>")
+    request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+    request.extra.update({"media_io_kwargs": {"video": {"fps": 2}}})
+    request.kv.session.SetInParent()
+    with pytest.raises(ValueError, match="media_io_kwargs.video.*KV session"):
+        request_mapping._prepare_input_from_request(request, image_video_llm)
 
 
 @pytest.mark.asyncio

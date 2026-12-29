@@ -61,6 +61,7 @@ from .request_mapping import (
     _metadata_from_context,
     _prepare_input_from_request,
     _validate_media_placeholders,
+    _video_options,
     conversation_affinity_enabled,
     conversation_params_from_request,
     media_capabilities_for_model,
@@ -331,12 +332,14 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         input_executor: Executor | None = None,
         media_executor: Executor | None = None,
         max_media_preparations: int = 4,
+        media_io_kwargs: dict[str, Any] | None = None,
     ) -> None:
         if type(max_media_preparations) is not int or max_media_preparations < 1:
             raise ValueError("max_media_preparations must be a positive integer")
         self._frontend = frontend
         self._input_executor = input_executor
         self._media_executor = media_executor
+        self._video_defaults = _video_options(media_io_kwargs, from_server=True)
         self._media_admission = asyncio.Semaphore(max_media_preparations)
         self._llm = llm
         cache_directory = os.environ.get("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR")
@@ -577,7 +580,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
 
             encoder_action = validate_encoder(request, self.encoder_role)
             prepared_input = _prepare_input_from_request(
-                request, self._llm, self._media_capabilities
+                request, self._llm, self._media_capabilities, self._video_defaults
             )
             facts = resolve_engine_facts(self._llm)
             sampling_params = sampling_params_from_request(
