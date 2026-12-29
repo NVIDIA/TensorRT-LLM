@@ -169,6 +169,17 @@ fallback on supported inputs. Finalized calls keep the standard tactic space.
 For `MEGAMOE_DEEPGEMM`, DSpark V4.1 marks draft layers before warmup.
 The backend defaults to zero-skip on GB300 EP8 with the patched DeepGEMM API.
 
+The [DeepSeek-V4.1 tep8 ModelCore](../../modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/modeling.py)
+declares `sm103_decode_pair` to the TRTLLM-Gen NVFP4 runner at load: on SM103
+for its layers with the dynamic EP2 split, and for the EP4 split of its
+low-latency TP16 decode. The runner then sends a six-row unfinalized call on
+the tables of that split to [`sm103_decode_pair`](trtllm_gen/sm103_decode_pair.py),
+which runs the CuTe DSL FC1 `moe_lowm_fc1` and FC2 `moe_lowm_fc2_k128` in
+place of the native SM103 FC1 and FC2. The FC2 launches during the first FC1
+wave and loads its weights before its dependency wait. Its rows equal the
+rows of the cubins bit for bit. Calls during tuning, and a CUDA graph capture
+before the first eager call, keep the native kernels.
+
 With `do_finalize=False`, a registered `unfinalized_combine_fn` consumes the
 unfinalized result before combine. It needs `supports_unfinalized_output()`,
 the dispatched routing weights (`apply_router_weight_on_input=False`) and, if

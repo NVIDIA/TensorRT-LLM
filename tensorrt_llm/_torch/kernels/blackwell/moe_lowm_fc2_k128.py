@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Routed MoE FC2 for decode-sized batches, bit-identical to the trtllm-gen tile-8 FC2 cubins: NVFP4, and with
-``mx`` MXFP4 weights x MXFP8 activations; it runs behind the CuTe FC1 (``moe_lowm_fc1``)."""
+``mx`` MXFP4 weights x MXFP8 activations; it runs behind the CuTe FC1 (``moe_lowm_fc1``). On SM103 the TRTLLM-Gen
+NVFP4 runner's six-row decode pair (``moe/fused_moe/trtllm_gen/sm103_decode_pair``) runs it with the K-64 MMA of the
+sm100f cubins."""
 
 from __future__ import annotations
 
@@ -27,7 +29,12 @@ from cutlass.pipeline import (
 
 from tensorrt_llm._torch.cute_dsl_utils import gmem_ptr
 from tensorrt_llm._torch.kernels.blackwell.moe_decode_front import _st_shared
-from tensorrt_llm._torch.kernels.blackwell.moe_lowm_fc1 import LowMBlockScaledBase, _s2t_copy_bcast
+from tensorrt_llm._torch.kernels.blackwell.moe_lowm_fc1 import (
+    LowMBlockScaledBase,
+    _s2t_copy_bcast,
+    _tcgen05_after_sync,
+    _tcgen05_before_sync,
+)
 from tensorrt_llm._torch.kernels.blackwell.moe_lowm_fc2 import (
     _fence_proxy_async_smem,
     _ld_b32,
@@ -106,9 +113,12 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
         k_valid_exact: Optional[int] = None,
         bounded_epilogue: bool = False,
         fold_flag: bool = False,
+        tmem_fences: bool = False,
     ):
         # behind FC1's routing fold: thread 0 waits for the writer CTA's flag, and the last reader re-arms it
         self.fold_flag = fold_flag
+        # tcgen05 fences around every TMEM accumulator hand-off between the MMA and epilogue warps
+        self.tmem_fences = tmem_fences
         if mma_k not in ((64,) if mx else (64, 128)):
             raise ValueError(f"unsupported MMA K {mma_k}")
         # MMA K: NVFP4 64 (sm100f) or 128 (sm107a 2x-K, which accumulates unlike two K-64 MMAs); mx 64
@@ -771,6 +781,8 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
         acc_st = make_pipeline_state(PipelineUserType.Producer, NUM_ACC)
         for _t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
             cute.arch.mbarrier_wait(acc_empty + acc_st.index, acc_st.phase)
+            if cutlass.const_expr(self.tmem_fences):
+                _tcgen05_after_sync()
             tCtAcc = cute.make_tensor(tmem_ptr + acc_st.index * TILE_N, tCtAcc_fake.layout)
             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
             for kt in cutlass.range_constexpr(self.k_tiles):
@@ -807,6 +819,8 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
             if n_done > _s:
                 _uses = (n_done - 1 - _s) // NUM_ACC + 1
                 cute.arch.mbarrier_wait(acc_empty + _s, (_uses - 1) & 1)
+        if cutlass.const_expr(self.tmem_fences):
+            _tcgen05_after_sync()
         cute.arch.dealloc_tmem(tmem_ptr, self.num_tmem_cols)
 
     @cute.jit
@@ -869,6 +883,8 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
             if cutlass.const_expr(not self.mx):
                 s = _ld_nc_f32(scale_addr + Int64(ey) * 4)
             cute.arch.mbarrier_wait(acc_full + acc_st.index, acc_st.phase)
+            if cutlass.const_expr(self.tmem_fences):
+                _tcgen05_after_sync()
             tAcc = cute.flat_divide(
                 cute.make_tensor(tmem_ptr + acc_st.index * TILE_N, tCtAcc_fake.layout)[
                     ((None, None), 0, 0)
@@ -879,6 +895,8 @@ class MoeLowMFc2Nvfp4(LowMBlockScaledBase):
                 tiled_copy_t2r, thr_copy_t2r.partition_S(tAcc)[(None, None, None, 0, 0)], rAcc
             )
             cute.arch.fence_view_async_tmem_load()
+            if cutlass.const_expr(self.tmem_fences):
+                _tcgen05_before_sync()
             cute.arch.mbarrier_arrive(acc_empty + acc_st.index)
             acc_st.advance()
             col = Int64(mt * TILE_M + hcol)
@@ -944,9 +962,11 @@ def moe_lowm_fc2(
     bounded_epilogue: bool = False,
     fold_flag: Optional[torch.Tensor] = None,
     reserve_sms: int = 0,
+    tmem_fences: bool = False,
 ) -> torch.Tensor:
     """FC2 of the trtllm-gen MoE path, bit for bit the FC2 cubin of tile K ``cubin_k_tile`` (None: the kernel's), on the
-    MoE runner's tensors and routing tables; rows of a tile past its limit are not written."""
+    MoE runner's tensors and routing tables; rows of a tile past its limit are not written. ``tmem_fences`` adds
+    tcgen05 fences around the TMEM accumulator hand-offs."""
     import torch
 
     rows, act_cols = act.shape
@@ -1014,6 +1034,7 @@ def moe_lowm_fc2(
         early_exit,
         bool(bounded_epilogue),
         fold_flag is not None,
+        tmem_fences,
     )
     fn = _COMPILED.get(key)
     if fn is None:
@@ -1035,6 +1056,7 @@ def moe_lowm_fc2(
             k_valid_exact=k_valid,
             bounded_epilogue=bool(bounded_epilogue),
             fold_flag=fold_flag is not None,
+            tmem_fences=tmem_fences,
         )
         fn = cute.compile(kern, *ptrs, *addrs, problem, Int32(grid_ctas), stream)
         _COMPILED[key] = fn

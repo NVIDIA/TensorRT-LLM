@@ -677,10 +677,16 @@ class _Moe(nn.Module):
         )
         # Shared Lamport FC2 buffer that the MoE-finalize boundary polls; set in `_Layer.post_load`, None: none.
         self.lamport_fc2: Optional[torch.Tensor] = None
+        # Six-row runner calls of the dynamic split take the SM103 CuTe FC1 and FC2 pair (the runner's
+        # `sm103_decode_pair`): fixed at load (`post_load`).
+        self.sm103_pair = False
 
-    def post_load(self) -> None:
-        """Fix the folded rows and compile the CuTe pair's kernels now (a CUDA-graph capture cannot), on tables that
-        assign no work and, for the fold, on a flag of their own."""
+    def post_load(self, sm103: bool = False, tp16_ll_decode: bool = False) -> None:
+        """Declare the SM103 pair (`sm103`: the GPU is SM103; `tp16_ll_decode`: the low-latency TP16 decode, whose EP4
+        split takes it), fix the folded rows and compile the SM107 CuTe pair's kernels now (a CUDA-graph capture
+        cannot), on tables that assign no work and, for the fold, on a flag of their own."""
+        size = self.dynamic_rank[1] if self.dynamic_rank is not None else 0
+        self.sm103_pair = (size == 2 and sm103) or (size == 4 and tp16_ll_decode)
         if not self.lowm_rows:
             return
         dev = self.gate_bias.device
@@ -809,6 +815,7 @@ class _Moe(nn.Module):
             # the expert GEMMs' grids bounded by the tables, and the dynamic split over every held expert
             routing_max_ctas=routing_table_max_ctas(n, self.topk, experts, dyn),
             dynamic_experts=experts if dyn is not None else 0,
+            cute_pair=self.sm103_pair,
         )  # fmt: skip
         if finalize:
             return out, topk_w
@@ -1081,7 +1088,7 @@ class _Layer(nn.Module):
         )
         if self._engram_entry:
             engram_gate_collapse_norm.prepare(self.moe.gate_bias.device)
-        self.moe.post_load()
+        self.moe.post_load(sm103, tp16_ll_decode)
         self.attn.post_load(
             dd_cluster16, sm103, sm103_decode=sm103_decode, tp16_ll_decode=tp16_ll_decode
         )

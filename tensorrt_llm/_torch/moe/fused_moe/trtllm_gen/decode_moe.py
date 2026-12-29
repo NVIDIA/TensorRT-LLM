@@ -819,8 +819,17 @@ def _sm103_fc2_default_variant(max_ctas: int) -> int:
     return SM103_FC2_COMPACT_3CTA if max_ctas <= 16 else SM103_FC2_PIPELINED_2CTA
 
 
-def _sm103_fc2_grid_ctas(variant: int, max_ctas: int, hidden: int, device: torch.device) -> int:
+# The six-row FC2 of 5120 x 576 experts over 18 tiles (the dynamic MoE TP4 x EP2 split) runs on at most this many SMs:
+# the others stay free for the shared expert on its own stream, and the persistent CTAs still cover every tile.
+_SM103_FC2_18_TILE_MAX_SMS = 136
+
+
+def _sm103_fc2_grid_ctas(
+    variant: int, max_ctas: int, hidden: int, inter: int, device: torch.device
+) -> int:
     avail_sms = _available_sms(device)
+    if variant == SM103_FC2_PIPELINED_2CTA and (max_ctas, hidden, inter) == (18, 5120, 576):
+        avail_sms = min(avail_sms, _SM103_FC2_18_TILE_MAX_SMS)
     m_tiles = hidden // 128
     max_work = max(1, max_ctas * m_tiles)
     ctas_per_sm = 3 if variant == SM103_FC2_COMPACT_3CTA else 2
@@ -903,7 +912,7 @@ def _launch_sm103_lowm_fc2(
     variant = (
         _sm103_fc2_default_variant(max_ctas) if variant_override is None else int(variant_override)
     )
-    grid_ctas = _sm103_fc2_grid_ctas(variant, max_ctas, hidden, w2_u8.device)
+    grid_ctas = _sm103_fc2_grid_ctas(variant, max_ctas, hidden, inter, w2_u8.device)
     torch.ops.trtllm.sm103_lowm_moe_fc2(
         act_u8,
         act_sf_u8,
@@ -1254,9 +1263,7 @@ def _run_fc2(
             mma_k=SM107_MMA_K if not mx and get_sm_version() == 107 else 0,
         )
     if record:
-        state = _capture_state()
-        _LAST_FC2.ptr = out.data_ptr()
-        _LAST_FC2.node = (state[0], state[1][0]) if state and len(state[1]) == 1 else None
+        record_fc2(out)
     return [out, expert_weights, expanded_idx_to_permuted_idx]
 
 
@@ -1296,7 +1303,7 @@ class _Fc2Record:
     node: Optional[Tuple[int, int]] = None
 
 
-#: The last recorded CuTe FC2 (:func:`run_cute_fc2`).
+#: The last recorded CuTe FC2 (:func:`record_fc2`).
 _LAST_FC2 = _Fc2Record()
 
 
@@ -1322,6 +1329,14 @@ def _node_id(node: object) -> int:
         return int(node)
     except TypeError:
         return int(node.getPtr())
+
+
+def record_fc2(out: torch.Tensor) -> None:
+    """Record a CuTe FC2 launch's output and its CUDA graph dependency for the next fused reduction
+    (:func:`precedes`)."""
+    state = _capture_state()
+    _LAST_FC2.ptr = out.data_ptr()
+    _LAST_FC2.node = (state[0], state[1][0]) if state and len(state[1]) == 1 else None
 
 
 def precedes(fc2: torch.Tensor) -> Tuple[bool, str]:

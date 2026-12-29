@@ -685,6 +685,7 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
     decode_spare_sms = 0
     cute_fc2_rows = 0
     sm103_lowm_moe_rows = 0
+    sm103_decode_pair = False
 
     def __init__(self,
                  num_experts: int,
@@ -704,7 +705,8 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                  decode_early_release_rows: int = 0,
                  decode_spare_sms: int = 0,
                  cute_fc2_rows: int = 0,
-                 sm103_lowm_moe_rows: int = 0):
+                 sm103_lowm_moe_rows: int = 0,
+                 sm103_decode_pair: bool = False):
 
         self.num_experts = num_experts
         self.top_k = top_k
@@ -729,6 +731,9 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         # Declared by the model (MoEDecodeOptions.sm103_lowm_moe_rows): on SM103, un-finalized calls of up to
         # that many rows run native SM103 low-M tcgen05 FC1 and packed-sSFB FC2 kernels where eligible.
         self.sm103_lowm_moe_rows = sm103_lowm_moe_rows
+        # Declared by the model: on SM103, six-row calls of a dynamic EP2 or EP4 split that take the CuTe FC2 run
+        # the paired CuTe FC1 and FC2 instead (sm103_decode_pair.try_sm103_decode_pair).
+        self.sm103_decode_pair = sm103_decode_pair
         self.use_dp = use_dp
 
         self._sm103_native_active = False
@@ -903,6 +908,17 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                 do_finalize=self.do_finalize,
                 output=output)
             if tile_k is not None:
+                if (self.sm103_decode_pair and dynamic_inputs is not None
+                        and routing_tables is not None and lamport_out is None
+                        and prerouted is None
+                        and not AutoTuner.get().is_tuning_mode):
+                    from ..moe.fused_moe.trtllm_gen.sm103_decode_pair import \
+                        try_sm103_decode_pair
+                    pair = try_sm103_decode_pair(args, self.act_type,
+                                                 routing_tables, routing_tiles,
+                                                 routing_max_ctas, tile_k)
+                    if pair is not None:
+                        return pair
                 use_sm103 = (sm103_rows > 0
                              and args.hidden_states.shape[0] <= sm103_rows)
                 fc1_outputs = decode_moe.run_fc1_for_cute_fc2(
@@ -1257,6 +1273,7 @@ def _run_fp4_block_scale_moe(routing_logits: Optional[torch.Tensor],
                              routing_max_ctas: int = 0,
                              cute_fc2_rows: int = 0,
                              sm103_lowm_moe_rows: int = 0,
+                             sm103_decode_pair: bool = False,
                              dynamic_experts: int = 0) -> List[torch.Tensor]:
     """``decode_tuning``: see ``FP4BlockScaleMoERunner.get_tuning_config``.
 
@@ -1283,7 +1300,8 @@ def _run_fp4_block_scale_moe(routing_logits: Optional[torch.Tensor],
     ``routing_max_ctas`` > 0 bounds the CTAs the ``routing_tables`` assign.
 
     ``cute_fc2_rows``: ``MoEDecodeOptions.cute_fc2_rows`` (see
-    ``decode_moe.cute_fc2_opt_in``). ``dynamic_experts`` > 0 (dynamic expert
+    ``decode_moe.cute_fc2_opt_in``). ``sm103_decode_pair``: see
+    ``FP4BlockScaleMoERunner``. ``dynamic_experts`` > 0 (dynamic expert
     parallelism): the per-expert inputs hold that many experts and the
     ``routing_tables`` assign this call's share of them; the tuner and runs
     without the tables see the static slot range ``[local_expert_offset,
@@ -1322,6 +1340,7 @@ def _run_fp4_block_scale_moe(routing_logits: Optional[torch.Tensor],
         decode_spare_sms=decode_spare_sms,
         cute_fc2_rows=cute_fc2_rows,
         sm103_lowm_moe_rows=sm103_lowm_moe_rows,
+        sm103_decode_pair=sm103_decode_pair,
     )
 
     # Prepare dummy topk tensors and hook for AutoTuner profiling
@@ -1471,6 +1490,7 @@ def fp4_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                routing_max_ctas: int = 0,
                                cute_fc2_rows: int = 0,
                                sm103_lowm_moe_rows: int = 0,
+                               sm103_decode_pair: bool = False,
                                dynamic_experts: int = 0) -> List[torch.Tensor]:
     """The TRTLLM-Gen NVFP4 MoE runner (see ``_run_fp4_block_scale_moe``); functional: it writes no argument
     except ``output``, as on every model's path. The decode kernels that write state run in
@@ -1517,6 +1537,7 @@ def fp4_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                     routing_max_ctas=routing_max_ctas,
                                     cute_fc2_rows=cute_fc2_rows,
                                     sm103_lowm_moe_rows=sm103_lowm_moe_rows,
+                                    sm103_decode_pair=sm103_decode_pair,
                                     dynamic_experts=dynamic_experts)
 
 
@@ -1696,6 +1717,7 @@ def _fp4_block_scale_moe_fake(
         routing_max_ctas: int = 0,
         cute_fc2_rows: int = 0,
         sm103_lowm_moe_rows: int = 0,
+        sm103_decode_pair: bool = False,
         dynamic_experts: int = 0) -> List[torch.Tensor]:
     """The fake of both ops, registered for each with the decode op's parameters (their defaults are the plain op's);
     the decode op's state arguments do not shape the outputs."""

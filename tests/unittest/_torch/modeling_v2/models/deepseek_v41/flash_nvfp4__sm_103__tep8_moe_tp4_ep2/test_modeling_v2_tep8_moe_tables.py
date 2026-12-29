@@ -11,7 +11,8 @@ difference is a wrong table, not rounding.
 `dsv4_route_tables` (no quantization) must route as `dsv4_route_nvfp4_quant_tables` and its tables must drive the runner
 to the same rows. With dynamic expert parallelism (384 experts, both EP ranks' calls made on one GPU) every pick is on
 exactly one rank, each rank runs at most ceil(used / 2) experts, and every pick's FC2 row is bit for bit the row of the
-runner over every expert; the CuTe DSL FC2 behind the FC1-only run gives the FC2 cubins' rows bit for bit.
+runner over every expert; the CuTe DSL FC2 behind the FC1-only run gives the FC2 cubins' rows bit for bit, and so does
+the paired SM103 CuTe FC1 and FC2 (`cute_pair`) on six rows of the dynamic EP2 and EP4 splits.
 The boundary's NVFP4 copy (`fp4_quantize(h, g, 16, False, False)`, the family boundary's quantizer) has the same rows
 and scales as the routing launch's own quantization.
 """
@@ -25,7 +26,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # _v41_util
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # _validating
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "moe"))  # _fp4_moe_test_utils
-from _v41_util import DEV, gen_for  # noqa: E402
+from _v41_util import DEV, gen_for, skip_off_arch  # noqa: E402
 from _validating import certifying, validating  # noqa: E402,F401
 
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_nvfp4_quant import (  # noqa: E402
@@ -170,6 +171,9 @@ def _rows_combined(rows, w, perm):
 
 
 _BIG_EXPERTS, _BIG_INTER = 384, 576  # the target's: 384 experts, MoE TP4 of 2304
+# SwiGLU limit on the dequantized FC1 values, taken over the gate scalar as the loader does: it clamps most up
+# values of these inputs and leaves every FC1 block scale nonzero.
+_SWIGLU_LIMIT = 100.0
 
 
 @pytest.fixture(scope="module")
@@ -190,9 +194,11 @@ _CUTE_CELLS = [c for c in fp4_moe_runner_tables.CELLS if c.spec.get("cute_fc2")]
 
 @pytest.mark.parametrize("cell", _CUTE_CELLS, ids=[c.why[:48] for c in _CUTE_CELLS])
 def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
-    """384 experts: the CuTe FC2 behind the FC1-only run, the bounded grid, and the dynamic split."""
+    """384 experts: the CuTe FC2 behind the FC1-only run, the bounded grid, the dynamic split, and the paired CuTe FC1
+    and FC2."""
     from tensorrt_llm._torch.autotuner import autotune
 
+    skip_off_arch(cell)
     certifying(fp4_moe_runner_tables)
     full, scalars = big_layer
     n, dyn = cell.spec["n"], cell.spec.get("dynamic_rank")
@@ -208,13 +214,16 @@ def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
     held = ops["gemm1_weights"].shape[0]
     ids, w, tables = dsv4_route_tables(logits, bias, TOPK, SCALE, H, off, local, TILES, dyn)
     s1, sg, s2 = scalars(held, float(g), 1.0 / 32.0)
-    args = (xq, xsf.reshape(-1).view(torch.float8_e4m3fn), ops["gemm1_weights"], ops["gemm1_weights_scale"], None,
+    # the pair serves the clamped SwiGLU the target runs
+    clamp = _SWIGLU_LIMIT / sg if cell.spec.get("cute_pair") else None
+    args = (xq, xsf.reshape(-1).view(torch.float8_e4m3fn), ops["gemm1_weights"], ops["gemm1_weights_scale"], clamp,
             ops["gemm2_weights"], ops["gemm2_weights_scale"], s1, sg, s2, _BIG_EXPERTS, TOPK, _BIG_INTER, off, local,
             1, False, 0, w, ids, tables, TILES)  # fmt: skip
     kw = dict(
         cute_fc2=True,
         routing_max_ctas=routing_table_max_ctas(n, TOPK, _BIG_EXPERTS, dyn),
         dynamic_experts=_BIG_EXPERTS if dyn is not None else 0,
+        cute_pair=cell.spec.get("cute_pair", False),
     )
     with autotune():
         fp4_moe_runner_tables(*args, **kw)
@@ -226,12 +235,63 @@ def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
     pperm, _ = table_permutation(plain, tables, TILES, n, TOPK)
     ok = perm >= 0
     assert torch.equal(ok, pperm >= 0)
-    assert torch.equal(got[0][perm[ok].long()], plain[0][pperm[ok].long()])
+    rows = plain[0][pperm[ok].long()]
+    assert rows.ne(0).float().mean() > 0.5, "the compared rows are mostly zero: nothing was proved"
+    assert torch.equal(got[0][perm[ok].long()], rows)
     # every local pick's row is the row of the runner routing itself (over every expert when dynamic)
     ref = fp4_moe_runner_tables.reference(*args, **kw)
     rperm, _ = table_permutation(ref, tables, TILES, n, TOPK)
     assert bool((rperm[ok] >= 0).all())
     assert torch.equal(got[0][perm[ok].long()], ref[0][rperm[ok].long()])
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("rank,size", [(0, 2), (1, 2), (3, 4)])
+def test_sm103_six_row_expert_pair(big_layer, monkeypatch, rank, size) -> None:
+    """Six rows of a dynamic EP2 or EP4 rank: every local pick's FC2 row from the declared CuTe pair equals the row of
+    the same call without the pair."""
+    from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe, sm103_decode_pair
+
+    if not decode_moe.sm103_lowm_moe_supported() or not TRTLLM_ENABLE_PDL:
+        pytest.skip("needs the native SM103 expert kernels and PDL")
+    full, scalars = big_layer
+    gen = torch.Generator(device=DEV).manual_seed(1017 + 4 * rank + size)
+    n, dyn, local = 6, (rank, size), _BIG_EXPERTS // size
+    logits, bias, x, g = _route_inputs(n, _BIG_EXPERTS, gen)
+    xq, xsf = torch.ops.trtllm.fp4_quantize(x, g, 16, False, False)
+    ids, w, tables = dsv4_route_tables(logits, bias, TOPK, SCALE, H, local * rank, local, [8], dyn)
+    s1, sg, s2 = scalars(_BIG_EXPERTS, float(g), 1.0 / 32.0)
+    clamp = _SWIGLU_LIMIT / sg
+
+    def run(cute_pair: bool) -> torch.Tensor:
+        return fp4_moe_runner_tables(
+            xq.view(torch.uint8), xsf.reshape(-1).view(torch.float8_e4m3fn),
+            full["gemm1_weights"], full["gemm1_weights_scale"], clamp,
+            full["gemm2_weights"], full["gemm2_weights_scale"], s1, sg, s2,
+            _BIG_EXPERTS, TOPK, _BIG_INTER, local * rank, local, 2, False, 0, w, ids, tables, [8],
+            1, 1, SCALE, cute_fc2=True, routing_max_ctas=routing_table_max_ctas(n, TOPK, _BIG_EXPERTS, dyn),
+            dynamic_experts=_BIG_EXPERTS, cute_pair=cute_pair,
+        )[0]  # fmt: skip
+
+    expected = run(False)
+    pair = sm103_decode_pair.try_sm103_decode_pair
+    calls = []
+
+    def observe(*args) -> list[torch.Tensor] | None:
+        result = pair(*args)
+        calls.append(result is not None)
+        return result
+
+    monkeypatch.setattr(sm103_decode_pair, "try_sm103_decode_pair", observe)
+    actual = run(True)
+    assert calls == [True], "the pair did not take the call: nothing was proved"
+    perm = tables[0, 0, : n * TOPK]
+    picks = perm[perm >= 0].long()
+    assert picks.numel() > 0
+    rows = expected[picks]
+    assert rows.ne(0).float().mean() > 0.5, "the compared rows are mostly zero: nothing was proved"
+    assert torch.equal(actual[picks].view(torch.int16), rows.view(torch.int16))
 
 
 @pytest.mark.parametrize("cell", _RUNNER_CELLS, ids=[c.why[:48] for c in _RUNNER_CELLS])

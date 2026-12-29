@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Routed MoE FC1 (gated SwiGLU, block-scaled output) for decode-sized batches, bit-identical to the trtllm-gen tile-8
-FC1 cubins: NVFP4, and with ``mx`` MXFP4 weights x MXFP8 activations with MXFP8 output."""
+FC1 cubins: NVFP4, and with ``mx`` MXFP4 weights x MXFP8 activations with MXFP8 output. On SM103 the TRTLLM-Gen NVFP4
+runner's six-row decode pair (``moe/fused_moe/trtllm_gen/sm103_decode_pair``) runs it with the K-64 MMA of the sm100f
+cubins."""
 
 from __future__ import annotations
 
@@ -153,6 +155,11 @@ def _max_f32(a, b):
 @dsl_user_op
 def _tcgen05_after_sync(*, loc=None, ip=None) -> None:
     _asm(None, [], "tcgen05.fence::after_thread_sync;", "~{memory}", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _tcgen05_before_sync(*, loc=None, ip=None) -> None:
+    _asm(None, [], "tcgen05.fence::before_thread_sync;", "~{memory}", loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -329,11 +336,14 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
         last_wave_pdl: bool = True,
         route_fold: bool = False,
         fold_n: int = 2,
+        tmem_fences: bool = False,
     ):
         sf_vec = MX_SF_VEC if mx else SF_VEC
         # the routing folded into the prologue (moe_route_fold); fold_n is its dynamic split size (2 or 4 ranks)
         self.route_fold = route_fold
         self.fold_n = fold_n
+        # tcgen05 fences around every TMEM accumulator hand-off between the MMA and epilogue warps
+        self.tmem_fences = tmem_fences
         # mx: the K halves accumulate separately and the epilogue adds them in FP32, as the cubins' split-K
         split_k = 2 if mx else 1
         if (hidden // tile_k) % split_k != 0:
@@ -999,6 +1009,8 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
         n_done = Int32(0)
         for _t in cutlass.range(bidx, num_tiles, gdx, unroll=1):
             cute.arch.mbarrier_wait(acc_empty + acc_st.index, acc_st.phase)
+            if cutlass.const_expr(self.tmem_fences):
+                _tcgen05_after_sync()
             for half in cutlass.range_constexpr(self.split_k):
                 # each K part (split_k 2: the contiguous halves) into its own fresh accumulator
                 tCtAcc = cute.make_tensor(
@@ -1044,6 +1056,8 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
             cute.arch.mbarrier_wait(
                 acc_empty + (u % Int32(NUM_ACC)), (u // Int32(NUM_ACC)) & Int32(1)
             )
+        if cutlass.const_expr(self.tmem_fences):
+            _tcgen05_after_sync()
         cute.arch.dealloc_tmem(tmem_ptr, self.num_tmem_cols)
 
     @cute.jit
@@ -1102,6 +1116,8 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
             col = (tmem_raw & 0xFFFF) + acc_st.index * self.acc_cols
             v = _tmem_ld_16x256b_pair(lane_addr | col, (lane_addr + (16 << 16)) | col)
             cute.arch.fence_view_async_tmem_load()
+            if cutlass.const_expr(self.tmem_fences):
+                _tcgen05_before_sync()
             cute.arch.mbarrier_arrive(acc_empty + acc_st.index)
             acc_st.advance()
             for j in cutlass.range_constexpr(2):
@@ -1195,6 +1211,8 @@ class MoeLowMFc1Nvfp4(LowMBlockScaledBase):
                 )
                 v = tuple(_add_rn(v[i], v2[i]) for i in range(8))  # K half 0 + K half 1
             cute.arch.fence_view_async_tmem_load()
+            if cutlass.const_expr(self.tmem_fences):
+                _tcgen05_before_sync()
             cute.arch.mbarrier_arrive(acc_empty + acc_st.index)
             acc_st.advance()
             hs = []
@@ -1280,9 +1298,11 @@ def moe_lowm_fc1(
     last_wave_pdl: bool = True,
     reserve_sms: Optional[int] = None,
     route_fold=None,
+    tmem_fences: bool = False,
 ) -> torch.Tensor:
     """Gated FC1 of the trtllm-gen MoE path, bit for bit the tile-8 FC1 cubin, on the MoE runner's tensors and routing
-    tables; writes the valid rows of ``h_out`` and their 8x4 scales in ``h_sf_out``."""
+    tables; writes the valid rows of ``h_out`` and their 8x4 scales in ``h_sf_out``. ``tmem_fences`` adds tcgen05
+    fences around the TMEM accumulator hand-offs."""
     import torch
 
     tile_k = (MX_TILE_K if mx else TILE_K) if tile_k is None else tile_k
@@ -1368,6 +1388,7 @@ def moe_lowm_fc1(
         last_wave_pdl,
         route_fold is not None,
         fold_n,
+        tmem_fences,
     )
     fn = _COMPILED.get(key)
     if fn is None:
@@ -1387,6 +1408,7 @@ def moe_lowm_fc1(
             last_wave_pdl,
             route_fold is not None,
             fold_n,
+            tmem_fences,
         )
         fn = cute.compile(kern, *ptrs, *addrs, problem, Int32(grid_ctas), stream)
         _COMPILED[key] = fn

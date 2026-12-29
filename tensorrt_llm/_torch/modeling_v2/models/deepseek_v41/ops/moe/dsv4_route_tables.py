@@ -460,7 +460,9 @@ class Fp4MoeRunnerTables(OpWrapper):
     `dynamic_experts` > 0 (dynamic expert parallelism): the per-expert operands hold all that many experts and the
     tables assign this call's share of them, while the tuner and runs without the tables see the static window
     `[local_expert_offset, local_expert_offset + local_num_experts)` of them. An unfinalized call of the dynamic EP2
-    or EP4 split takes the runner's native SM103 FC1 and FC2 up to `_SM103_LOWM_ROWS` rows (the same bits)."""
+    or EP4 split takes the runner's native SM103 FC1 and FC2 up to `_SM103_LOWM_ROWS` rows (the same bits);
+    `cute_pair` (the engine's `sm103_decode_pair`, fixed at load) runs a six-row call of that split on the paired CuTe
+    DSL FC1 and FC2 instead (`moe_lowm_fc1`, `moe_lowm_fc2_k128`), bit for bit the same rows."""
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
@@ -486,10 +488,34 @@ class Fp4MoeRunnerTables(OpWrapper):
             why="TP16 decode: six rows, bounded grid, dynamic EP rank 2 of 4 of 384 experts",
             spec=dict(n=6, finalize=False, cute_fc2=True, dynamic_rank=(2, 4)),
         ),
+        Cell(
+            why="SM103 tep8 decode, dynamic EP rank 0, six rows: the paired CuTe FC1 and FC2 on 18 tiles",
+            spec=dict(
+                n=6, finalize=False, cute_fc2=True, cute_pair=True, dynamic_rank=0, arch=Arch.SM_103
+            ),
+        ),
+        Cell(
+            why="SM103 tep8 decode, dynamic EP rank 1, six rows: the paired CuTe FC1 and FC2 on 18 tiles",
+            spec=dict(
+                n=6, finalize=False, cute_fc2=True, cute_pair=True, dynamic_rank=1, arch=Arch.SM_103
+            ),
+        ),
+        Cell(
+            why="SM103 TP16 LL decode, dynamic EP rank 3 of 4, six rows: the paired CuTe FC1 and FC2 on 9 tiles",
+            spec=dict(
+                n=6,
+                finalize=False,
+                cute_fc2=True,
+                cute_pair=True,
+                dynamic_rank=(3, 4),
+                arch=Arch.SM_103,
+            ),
+        ),
     )
     note = """
-    Same kernels and tactic as the runner's own routing: the test gates the outputs bit for bit against it (a dynamic
-    run's rows against the runner over every expert, each (token, k) row wherever it is computed).
+    Same tactic as the runner's own routing, on kernels that reproduce its cubins bit for bit: the test gates the
+    outputs bit for bit against it (a dynamic run's rows against the runner over every expert, each (token, k) row
+    wherever it is computed).
     """
 
     def __call__(
@@ -522,6 +548,7 @@ class Fp4MoeRunnerTables(OpWrapper):
         cute_fc2: bool = False,
         routing_max_ctas: int = 0,
         dynamic_experts: int = 0,
+        cute_pair: bool = False,
     ) -> List[torch.Tensor]:
         return torch.ops.trtllm.fp4_block_scale_moe_runner(
             None, None, hidden_states, hidden_states_scale, gemm1_weights, gemm1_weights_scale, None, None, None,
@@ -538,7 +565,7 @@ class Fp4MoeRunnerTables(OpWrapper):
                 and dynamic_experts in (2 * local_num_experts, 4 * local_num_experts)
                 else 0
             ),
-            routing_max_ctas=routing_max_ctas,
+            routing_max_ctas=routing_max_ctas, sm103_decode_pair=cute_pair,
         )  # fmt: skip
 
     def reference(
@@ -571,9 +598,11 @@ class Fp4MoeRunnerTables(OpWrapper):
         cute_fc2: bool = False,
         routing_max_ctas: int = 0,
         dynamic_experts: int = 0,
+        cute_pair: bool = False,
     ) -> List[torch.Tensor]:
         """The catalog runner on the same operands, routing itself (the computation the tables must reproduce): over the
-        static window, or with `dynamic_experts` over every expert (each pick's FC2 row, wherever the split puts it)."""
+        static window, or with `dynamic_experts` over every expert (each pick's FC2 row, wherever the split puts it).
+        `cute_fc2`, `routing_max_ctas` and `cute_pair` change no row."""
         if dynamic_experts:
             local_expert_offset, local_num_experts = 0, dynamic_experts
         return fp4_block_scale_moe_runner(
@@ -616,6 +645,7 @@ class Fp4MoeRunnerTables(OpWrapper):
         cute_fc2: bool = False,
         routing_max_ctas: int = 0,
         dynamic_experts: int = 0,
+        cute_pair: bool = False,
     ) -> None:
         n = hidden_states.shape[0]
         assert topk_ids.shape == topk_weights.shape == (n, top_k) and topk_ids.dtype == torch.int32
