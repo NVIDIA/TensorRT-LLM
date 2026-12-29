@@ -29,7 +29,6 @@ import torch
 from _torch.moe.moe_test_utils import count_separate_staging
 from _torch.moe.quantize_utils import NVFP4QuantizeUtil
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import ModelConfig
@@ -42,6 +41,7 @@ from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
 )
 from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod
 from tensorrt_llm._utils import get_sm_version, mpi_allgather, mpi_rank, mpi_world_size
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig, MoeWarmupPlacementConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
@@ -668,7 +668,7 @@ def test_megamoe_placement(gens: int, draft_len: int) -> None:
         return
     if mpi_world_size() > 1:
         pytest.skip(f"Requires MPI world size {_WORLD_SIZE} or a single process")
-    with MPIPoolExecutor(
+    with create_mpi_pool_executor(
         max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
     ) as executor:
         results = [executor.submit(run) for _ in range(_WORLD_SIZE)]

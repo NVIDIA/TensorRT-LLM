@@ -13,13 +13,15 @@ import numpy as np
 import torch
 
 import tensorrt_llm.bindings
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
                                             MultimodalParams,
-                                            get_multimodal_item_metadata)
+                                            get_multimodal_item_metadata,
+                                            own_storage)
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 from tensorrt_llm.logger import logger
@@ -650,7 +652,8 @@ class PyResult:
                 assert stored is not None
                 if not reusable and context_logits.is_cuda and not stored.is_cuda:
                     # Later chunks on the same stream finish after earlier copies.
-                    self._context_logits_copy_event = torch.cuda.Event()
+                    self._context_logits_copy_event = host_completion_event(
+                        "result")
                     self._context_logits_copy_event.record()
                 context_logits = stored[:, 0]
             self.diff.context_logits_list.append(context_logits)
@@ -690,9 +693,13 @@ class PyResult:
                 mm_embedding_metadata) != len(mm_embedding_lengths):
             raise ValueError(
                 "Embedding metadata must have one entry per multimodal item")
-        split_embeddings = torch.split(mm_embeddings,
-                                       mm_embedding_lengths,
-                                       dim=0)
+        # Each handle carries only its item: a handle to a view of the
+        # forward's whole output would map, and serialize, all of it. Copy
+        # every item before exporting any, so a failed copy exports nothing.
+        split_embeddings = [
+            own_storage(emb)
+            for emb in torch.split(mm_embeddings, mm_embedding_lengths, dim=0)
+        ]
 
         self._mm_embeddings = [
             SharedTensorContainer.from_tensor(emb).dump_to_dict()

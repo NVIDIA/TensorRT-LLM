@@ -76,7 +76,7 @@ def _advance(state, programs):
 def _peer(peers, q):
     """Rank ``q``'s buffer, mapped into this rank. Symmetric buffers are page-aligned; saying so
     lets the stores through it vectorize to 16 B."""
-    return tl.multiple_of(tl.load(peers + q), 16).to(tl.pointer_type(tl.int16))
+    return tl.multiple_of(tl.load(peers + q).to(tl.pointer_type(tl.int16)), 16)
 
 
 @triton.jit

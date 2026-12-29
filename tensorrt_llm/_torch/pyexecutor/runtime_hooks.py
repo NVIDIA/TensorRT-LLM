@@ -325,7 +325,7 @@ class RuntimeHooks:
     # With pack_step_inputs, factory(device) supplies a StepInputPack once per engine.
     # The factory owns its pack options. A subclass that skips the stock initializer
     # must implement begin, stage, flush(in_graph=...) and discard. The runner also
-    # reads open, issue_after_prepare, parallel_scatter, in_graph, early_copy, epoch
+    # reads open, parallel_scatter, in_graph, early_copy, epoch
     # and prologue_op, and can call capture_prologue, quiesce_graph_window and on_graph_replay.
     step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
         default=None, kw_only=True
@@ -571,7 +571,8 @@ class RuntimeHooks:
     # lower tier reserves completion headroom per admitted request.
     disagg_gen_completion_reservation: bool = False
     # Pin the executor thread to this many dedicated physical cores on its GPU's NUMA node (host_stall.py; 0: no pin).
-    # Read at executor loop entry; TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
+    # Read at executor loop entry, and once the model is loaded, where a pin keeps the executor's result host waits
+    # spinning (host_completion.py); TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
     # MV2-EXCEPTION(modelcore): engine executor loop - executor_thread_pin_cores: pins the executor thread to N cores on
     # its GPU's NUMA node; host threading is the executor's.
     executor_thread_pin_cores: int = 0

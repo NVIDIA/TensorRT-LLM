@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT: float
     TRTLLM_DISAGG_COORDINATOR_PORT: Optional[int]
     TRTLLM_DISAGG_COORDINATOR_UDS: bool
+    TRTLLM_DISAGG_LOCAL_GENERATION: bool
     TLLM_FRONTEND_READY_TIMEOUT: float
     TRTLLM_ANTHROPIC_BATCH_CONCURRENCY: Optional[str]
     TRTLLM_ANTHROPIC_BATCH_MAX_RETAINED: Optional[str]
@@ -324,6 +325,16 @@ _DEPLOY: tuple[EnvVar, ...] = (
         description=(
             "Whether the co-located fleet reaches the coordinator over a Unix domain socket (1) "
             "or TCP (any other value)."
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_DISAGG_LOCAL_GENERATION",
+        "deploy",
+        _flag("TRTLLM_DISAGG_LOCAL_GENERATION", "0"),
+        default="0",
+        description=(
+            "Allow context-first workers on the implicit Unix socket fleet to dispatch to "
+            "one static unweighted generation server without coordinator reservations."
         ),
     ),
     EnvVar(
@@ -772,12 +783,12 @@ _INTERNAL: tuple[EnvVar, ...] = (
     EnvVar(
         "TLLM_REMOTE_FRONTEND_ATTACHED",
         "internal",
-        lambda: os.getenv("TLLM_REMOTE_FRONTEND_ATTACHED") is not None,
-        default="unset: process is not a launcher-spawned remote attached frontend",
+        _flag("TLLM_REMOTE_FRONTEND_ATTACHED", "0"),
+        default="0",
         description=(
-            "Set by the multi-frontend launcher when spawning attached frontends against "
-            "TLLM_ENGINE_ENDPOINT so child frontends attach to the shared remote engine "
-            "without using classic IPC attach info."
+            "The multi-frontend launcher sets this to '1' for attached frontends under "
+            "TLLM_ENGINE_ENDPOINT. Child frontends then connect to the remote engine directly "
+            "without classic IPC attach info."
         ),
     ),
     EnvVar(

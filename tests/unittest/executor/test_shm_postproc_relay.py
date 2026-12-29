@@ -1033,12 +1033,13 @@ def test_opt_in_env_validation_worker_lifecycle_and_warnings(
             mp.setattr(wm, "IpcQueue", lambda *_, **__: ipc)
             mp.setattr(wm, "ProcessPoolExecutor", _make_pool)
             mp.setattr(wm, "get_zmq_wire_mode", lambda: "off")
-            wm.worker_main(
-                worker_queues=WorkerCommIpcAddrs(addr, addr, addr),
-                log_level="info",
-                postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=2),
-                worker_cls=lambda **_: (_ for _ in ()).throw(RuntimeError("init fail")),
-            )
+            with pytest.raises(RuntimeError, match="init fail"):
+                wm.worker_main(
+                    worker_queues=WorkerCommIpcAddrs(addr, addr, addr),
+                    log_level="info",
+                    postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=2),
+                    worker_cls=lambda **_: (_ for _ in ()).throw(RuntimeError("init fail")),
+                )
         assert relay_m.call_count == exp_r and fused_m.call_count == exp_f
         if on_val == "1" and cap_val is None and not fail_init:
             assert len(pools_created) == 2 and all(p.max_workers == 1 for p in pools_created)

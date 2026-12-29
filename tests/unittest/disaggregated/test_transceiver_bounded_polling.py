@@ -169,7 +169,7 @@ def _make_transceiver(
     sessions: dict[int, _FakeSession],
     reqs: Optional[dict[int, _FakeRequest]] = None,
 ) -> KvCacheTransceiverV2:
-    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver = _make_bare_transceiver()
     transceiver._send_sessions = sessions
     transceiver._send_reqs = reqs or {rid: _FakeRequest() for rid in sessions}
     transceiver._sender_future_timeout_ms = 123
@@ -199,8 +199,10 @@ def _make_tx_session(
     aux_task: Optional[_FakeTask] = None,
     timeout_s: Optional[float] = 0.25,
     deadline_monotonic_s: Optional[float] = None,
+    request_id: int = 16,
 ) -> TxSession:
     session = object.__new__(TxSession)
+    session.request_id = request_id
     session._logical_outcomes = _LogicalOutcomes()
     session._timeout_s = timeout_s
     session._overall_timeout_s = None
@@ -484,7 +486,7 @@ def test_context_transfer_status_retires_quiesced_cancelled_session() -> None:
 
 @pytest.mark.parametrize("tp_sync", [True, False])
 def test_context_transfer_status_skips_consensus_when_never_sent(tp_sync: bool) -> None:
-    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver = _make_bare_transceiver()
     transceiver._ever_had_send_session = False
     transceiver._mapping = SimpleNamespace(pp_size=1)
     transceiver._ctx_need_tp_sync = tp_sync
@@ -500,7 +502,7 @@ def test_context_transfer_status_skips_consensus_when_never_sent(tp_sync: bool) 
 
 
 def test_gen_transfer_status_enters_consensus_when_sync_required() -> None:
-    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver = _make_bare_transceiver()
     transceiver._init_receive_cancellation_state()
     transceiver._ever_had_recv_session = False
     transceiver._gen_need_sync = True
@@ -526,7 +528,7 @@ def test_gen_transfer_status_enters_consensus_when_sync_required() -> None:
 
 def test_consensus_outcome_uses_single_batched_allgather() -> None:
     # The outcome and quiescence id lists are exchanged with ONE allgather.
-    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver = _make_bare_transceiver()
     calls: list = []
 
     def fake_allgather(payload):
@@ -549,7 +551,7 @@ def test_consensus_outcome_uses_single_batched_allgather() -> None:
 
 @pytest.mark.parametrize("peer_failed,ulysses", [(False, False), (True, False), (True, True)])
 def test_ctx_tp_consensus_does_not_complete_when_peer_times_out(peer_failed, ulysses) -> None:
-    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver = _make_bare_transceiver()
     req = SimpleNamespace(py_kv_transfer_timed_out=False, py_kv_transfer_committed_cause=None)
     transceiver._send_sessions = {}
     transceiver._send_reqs = {21: req}
@@ -635,7 +637,7 @@ def test_ctx_consensus_keeps_failure_evidence_with_cancel(local_failure) -> None
 
 
 def test_ctx_pp_consensus_does_not_complete_when_peer_times_out() -> None:
-    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver = _make_bare_transceiver()
     transceiver._send_sessions = {}
     transceiver._send_reqs = {}
     transceiver._ctx_need_tp_sync = False
@@ -672,7 +674,7 @@ def test_ctx_consensus_fastpath_skips_when_idle(monkeypatch) -> None:
     monkeypatch.setattr(
         "tensorrt_llm._torch.disaggregation.transceiver._CTX_CONSENSUS_FASTPATH", True
     )
-    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver = _make_bare_transceiver()
     transceiver._ever_had_send_session = True
     transceiver._ctx_need_tp_sync = True
     transceiver._ctx_need_pp_sync = False
@@ -1465,8 +1467,9 @@ def test_prepare_context_requests_skips_consensus_when_nothing_waiting() -> None
 
 
 def _make_bare_transceiver() -> KvCacheTransceiverV2:
-    """Bare instance; _poll_sessions_for_interval only needs _collect_done."""
-    return object.__new__(KvCacheTransceiverV2)
+    """Skip transport construction while retaining constructor observation state."""
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    return transceiver
 
 
 class _PollFakeSession:
@@ -1658,7 +1661,7 @@ def _make_gen_ranks(world_size: int, fail_fetch: bool = False, *, manager=None):
     collective = _GenCollective(world_size)
     ranks = []
     for rank in range(world_size):
-        transceiver = object.__new__(KvCacheTransceiverV2)
+        transceiver = _make_bare_transceiver()
         transceiver._init_receive_cancellation_state()
         transceiver._ever_had_recv_session = True
         transceiver._gen_need_sync = True

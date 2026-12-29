@@ -48,7 +48,6 @@ import pytest
 import torch
 import torch.distributed as dist
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
@@ -703,8 +702,10 @@ def test_halo_r_breakable_cuda_graph(tmp_path: Path) -> None:
     # pytest drops captured output on an exit.
     parent_log = open(tmp_path / "pytest_process.log", "a", buffering=1)
     faulthandler.dump_traceback_later(_WORKER_TIMEOUT_S + 240, exit=True, file=parent_log)
+    from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
+
     # Per-layer dynamic EPLB needs the larger launch queues from CUDA initialization on.
-    executor = MPIPoolExecutor(_EP_SIZE, env={"CUDA_SCALE_LAUNCH_QUEUES": "4x"})
+    executor = create_mpi_pool_executor(_EP_SIZE, env={"CUDA_SCALE_LAUNCH_QUEUES": "4x"})
     finished = False
     futures = []
     try:

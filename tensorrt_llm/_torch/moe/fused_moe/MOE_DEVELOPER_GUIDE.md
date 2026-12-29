@@ -166,6 +166,9 @@ candidate with the same synthetic top-k inputs. The winning tile can reuse
 a matching routing table at execution. A cache miss retains the native
 fallback on supported inputs. Finalized calls keep the standard tactic space.
 
+For `MEGAMOE_DEEPGEMM`, DSpark V4.1 marks draft layers before warmup.
+The backend defaults to zero-skip on GB300 EP8 with the patched DeepGEMM API.
+
 With `do_finalize=False`, a registered `unfinalized_combine_fn` consumes the
 unfinalized result before combine. It needs `supports_unfinalized_output()`,
 the dispatched routing weights (`apply_router_weight_on_input=False`) and, if
@@ -309,8 +312,10 @@ Extract a packing rule or launcher when it has a precise tensor contract.
 A weight bundle describes operands; it need not own them. Load-only helpers
 need no op. A kernel the V2 model calls in forward goes through an `OpWrapper`.
 Trace that call: a layout entry, custom-op registration or test does not
-establish model use. Keep private ops with the model or family; use
-`catalog/moe/` for shared contracts.
+establish model use. Keep private ops with the model or family. Use
+`catalog/moe/` for ops that multiple families call directly. Keep ops used
+only by EPLB, such as [`EplbRoute`](../../modeling_v2/eplb/eplb_route.py),
+in `modeling_v2/eplb/` with their callers.
 
 Prefer one kernel per op. A fixed sequence such as FC1 and FC2 can share an
 op if nothing else reads the intermediate. If the shared expert also needs
@@ -515,14 +520,24 @@ Activation is **declared, never class-inspected** (`activation.py`):
 
 | Layer | Type | Written by |
 |-------|------|------------|
-| Carrier | `MoEActivation` = `SwigluActivation` \| `SwigluBiasActivation` \| `SiTuActivation` \| `SimpleActivation` | **Model** via `create_moe(activation=...)` (default plain SwiGLU); `constants()` maps semantic fields to functor `(alpha, beta, limit)` registers |
-| Declaration | `MoEActivationSupport` (`kinds`, `alpha_beta`, `limit`, `clamp_after_silu`) | **Backend** class attribute `activation_support` (`kinds` lists only what the kernel actually executes; override `resolve_activation_support` when a subclass narrows register shapes per kind) |
+| Carrier | `MoEActivation` = `SwigluActivation` \| `SwigluBiasActivation` \| `SiTuActivation` \| `Relu2Activation` \| `SimpleActivation` | **Model** via `create_moe(activation=...)` (default plain SwiGLU). `constants()` maps semantic fields to functor `(alpha, beta, limit)` registers. |
+| Declaration | `MoEActivationSupport` (`kinds`, `alpha_beta`, `limit`, `clamp_after_silu`, `relu2_tanh_clamp`) | **Backend** class attribute `activation_support` (`kinds` lists only what the kernel actually executes; override `resolve_activation_support` when a subclass narrows register shapes per kind) |
 | Adapter | `install_activation_params` → `materialize_activation_params` | Installed by `apply_moe_impl_construction_state()` and `ConfigurableMoE.create_weights` into `act_alpha`, `act_beta`, `act_clamp`, `act_clamp_after_silu` (`PER_EXPERT_TENSOR`, `UNIFORM_SCALAR`, or `UNSUPPORTED`) |
 
+- Use `Relu2Activation()` for plain ReLU2. Use `Relu2Activation(tanh_clamp=16.0)` to apply `16 * tanh(x / 16)` before ReLU2.
+  Only `trtllm.cutedsl.grouped_gemm.nvfp4` declares `relu2_tanh_clamp=True`.
+  Other implementations reject tanh-clamped ReLU2 during backend selection.
 - **`SwigluBias` / `supports_gptoss_style`**: admitted per format on `TRTLLM` and `CUTLASS` (`NVFP4` sets `rejects_gptoss_expert_bias` for 1-D bias while admitting bias-free MiniMax-M3).
 - **`USING_OSS_CUTLASS_MOE_GEMM=OFF`**: `MoEEnvironment.oss_cutlass_moe` becomes `False`; `cutlass/eligibility.check_oss_cutlass_build` rejects post-SiLU clamp, SiTu, Relu2, routed-expert LoRA, `MXFP8` / `W4A8_MXFP4_MXFP8` / `W4A16_MXFP4` / `W4A8_AWQ`, dynamic FC2 scaling, and sets `supports_alltoall = False`.
 
 ### Scheduler / EPLB Constraints
+
+The [loader factory](moe_load_balancer.py) uses [mode selection](../core/moe_load_balancer.py)
+to create one load balancer per model on each rank. All modes share the
+[load balancer lifecycle](../core/eplb/base.py) and [active context](../core/eplb/context.py).
+[Standard EPLB](../core/eplb/standard/) handles both static and online placement.
+The factory, warmup placement, per-layer dynamic EPLB and adaptive EPLB live in `fused_moe/`.
+The factory module also preserves the existing V1 imports.
 
 Selection checks the deployment and the leaf's declared capabilities, including
 `supports_eplb`, `supports_per_layer_dynamic_eplb` and `supports_adaptive_eplb`.
@@ -589,7 +604,7 @@ server, context tokens on any rank suppress counting for the whole step.
 To support adaptive EPLB, implement `transport.AdaptiveEplbBackend` and
 `decode_time_model` in addition to declaring the capability. A V2 model
 launching its own kernels uses
-[`AdaptiveEplbBackendModule`](../../modeling_v2/catalog/moe/eplb.py).
+[`AdaptiveEplbBackendModule`](../../modeling_v2/eplb/adaptive_eplb.py).
 See [adaptive_eplb/](adaptive_eplb/) for policy, calibration, statistics windows
 and replica installs, and the [Adaptive EP Load Balancer guide](../../../../examples/wide_ep/ep_load_balancer/README.md#adaptive-ep-load-balancer)
 for configuration.
@@ -686,8 +701,7 @@ behavior from the call path and assertions. Use the first option that fits.
 
 1. **Extend an existing test.** If only the inputs differ, add a parameter combination.
 2. **Reuse an existing file.** If the logic or assertions differ, add a test
-   function to the file that covers the same component or feature. Do not
-   extend legacy test files such as `test_fused_moe.py`.
+   function to the file that covers the same component or feature.
 3. **Create a new file.** Reuse existing test files, including those added
    in the same PR, whenever possible. Keep related scenarios together.
    Split files only when they cover distinct responsibilities. Use the table
@@ -698,17 +712,17 @@ Choose the test directory by the behavior under test, regardless of GPU count.
 
 | Behavior under test | File |
 |---------------------|------|
-| Selection, identity, rejection and leaf declaration tables | `test_moe_impl_identity.py`. Pin each multi-leaf family's declarations once. Do not repeat them in other tests. |
-| Generated catalog in `moe-perf-guide.md` | `test_moe_impl_catalog.py` |
-| Shared `MoEImplBase` execution contracts, including numerical parity | `test_moe_impl.py`. Existing staged post-load hook and NVFP4 streaming loader tests remain here. |
+| Backend configuration, selection, identity, rejection and leaf declarations.<br>`ConfigurableMoE` construction and quantization checks with a stubbed backend. | `impls/test_moe_impl_identity.py`. Pin each multi-leaf family's declarations once. Do not repeat them in other tests. |
+| Generated catalog in `moe-perf-guide.md` | `impls/test_moe_impl_catalog.py` |
+| Shared `MoEImplBase` execution contracts, including numerical parity | `impls/test_moe_impl.py`. Existing staged post-load hook and NVFP4 streaming loader tests remain here. |
 | Shared weight loading, refit and quantization format tests | `test_moe_weight_loading.py`. Parameterize across implementations and formats that share the same behavior and assertions. |
-| `ConfigurableMoE` integration (Impl × Comm × EPLB) | `test_moe_module.py` |
+| `ConfigurableMoE` integration with real backends (Impl × Comm × EPLB) | `test_moe_module.py` |
 | Communication and routing | Put communication tests in `communication/`. Extend the shared matrix in `communication/test_moe_comm.py` when possible. Register new multi-GPU test files in `getMultiGpuFileChanged()` in `jenkins/L0_MergeRequest.groovy`. Use `test_moe_routing.py` for routing tests. |
-| Implementation-specific weight layouts, state management, dispatch, input staging and tuning | Group impl IDs that share the first three segments. Use `impls/test_<provider>_<technique>_<kernel_name>.py` by default. Split the file if CPU-only changes trigger GPU CI or single-GPU changes trigger multi-GPU CI. Replace the file with an `impls/<provider>_<technique>_<kernel_name>/` package containing `__init__.py`. Create `test_cpu.py`, `test_single_gpu.py` or `test_multi_gpu.py` as needed. |
+| Implementation-specific weight layouts, state management, dispatch, input staging and tuning | Group impl IDs that share the first three segments. Use `impls/test_<provider>_<technique>_<kernel_name>.py` by default. Split the file if CPU-only changes trigger GPU CI or single-GPU changes trigger multi-GPU CI. Replace the file with an `impls/<provider>_<technique>_<kernel_name>/` package containing `__init__.py`. Create `test_cpu.py`, `test_single_gpu.py` or `test_multi_gpu.py` as needed. Use `test_<topic>.py` when a topic requires a separate CI stage. |
 | Standalone kernels and ops | `kernels/<serial\|parallel>/test_<kernel>.py`. Use `parallel/` for tests that can safely share GPU resources. Use `serial/` for tests that require lower concurrency. Default to `parallel/` for CPU-only files. |
 | Independent features, even with one supporting implementation | `features/test_<feature>.py` or `features/<feature>/test_<topic>.py` for multiple topics. This includes four-rank tests for per-layer dynamic EPLB, HALO and warmup placement.<br>Use `features/test_moe_load_balancer.py` for `MoeLoadBalancer` tests. These cover host expert sharing and weight migration, including W4A16 block scales. |
 | Modeling V1 configuration, weight adaptation or component integration | `models/<model>/test_<topic>.py`. Use `models/<model>/` only when the test verifies model-specific behavior. |
-| Test helpers and references | Keep helpers with their callers, e.g. `features/halo_r_reference.py` for HALO planner and relay tests. Share across directories from a common import path. |
+| Test helpers and references | Keep helpers with their callers, e.g. `features/halo_r_reference.py` for HALO planner and relay tests. In impl packages, use `_<topic>.py` by default. Use `test_<topic>_helpers.py` when CBTS needs to identify direct importers. Keep helper files free of tests. |
 
 **CI test selection**
 
@@ -716,6 +730,7 @@ Choose the test directory by the behavior under test, regardless of GPU count.
   [hardware test lists](../../../../tests/integration/test_lists/test-db/).
   Select fast, representative regressions before merge and run broader
   combinations after merge.
+- Register each `kernels/serial/decode/` test file explicitly in its target GPU test lists.
 - For DGX, add a `_PremergeCase` to `_MULTI_GPU_PREMERGE_CASES` when a
   communication, sharding or fused-kernel path needs a representative that
   the current subset misses. Check that it selects the intended case from

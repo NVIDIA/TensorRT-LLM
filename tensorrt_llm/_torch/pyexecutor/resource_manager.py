@@ -3094,6 +3094,7 @@ class KVCacheCompressionManager(BaseResourceManager):
     mappings, or migration lifecycle.
     """
 
+    on_context_chunk_end: Optional[Callable[[List["LlmRequest"]], None]] = None
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
     #: Model codecs that need metadata from local writes can opt out of pages
@@ -3132,11 +3133,29 @@ class KVCacheCompressionManager(BaseResourceManager):
                 "draft KV-cache compression requires KVCacheManagerV2")
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
-        kv_cache_manager.kv_compression_manages_history = (
-            self.config.changes_physical_kv_length)
-        if draft_kv_cache_manager is not None:
-            draft_kv_cache_manager.kv_compression_manages_history = (
-                self.config.changes_physical_kv_length)
+        if self._binding_state != "binding":
+            self._set_history_ownership(self.config.changes_physical_kv_length)
+
+    # A plugin can bind private buffers without retaining a KVCM reference.
+    _binding_state: Optional[Literal["binding", "bound", "detached",
+                                     "failed"]] = None
+    _pending_prefills: Optional[Dict[int, int]] = None
+
+    def _set_history_ownership(self, enabled: bool) -> None:
+        for cache in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if cache is not None:
+                cache.kv_compression_manages_history = enabled
+
+    def unbind_kv_cache_managers(self) -> None:
+        """Release this phase's pools without closing a caller-owned observer."""
+        self._pending_prefills = None
+        if self._binding_state != "binding":
+            self._set_history_ownership(False)
+        self.kv_cache_manager = self.draft_kv_cache_manager = None
+
+    def shutdown(self) -> None:
+        if self._binding_state != "detached":
+            self.unbind_kv_cache_managers()
 
     @property
     def has_independent_draft_kv_cache(self) -> bool:
@@ -3222,7 +3241,7 @@ class KVCacheCompressionManager(BaseResourceManager):
         return f"{self.config.algorithm}-{digest}"
 
     # ================================================================== #
-    # KV-cache lifecycle hooks (5, in temporal order).                   #
+    # KV-cache lifecycle hooks.                                          #
     # Subclasses override what they need; all default to no-op.          #
     # ================================================================== #
 
@@ -3289,6 +3308,17 @@ class KVCacheCompressionManager(BaseResourceManager):
         for req in scheduled_batch.context_requests:
             if req.is_first_context_chunk:
                 self.on_request_init(req)
+        # A replay reuses the request and resets its release flag. Track only
+        # batches with a final hook, without retaining their tensors.
+        final = scheduled_batch.context_requests_last_chunk
+        if final:
+            hook = getattr(self.on_context_step_end, "__func__", None)
+            if hook is not KVCacheCompressionManager.on_context_step_end:
+                if self._pending_prefills is None:
+                    self._pending_prefills = {}
+                batch_id = id(scheduled_batch)
+                for req in final:
+                    self._pending_prefills[req.py_request_id] = batch_id
         self.on_generation_step_begin(scheduled_batch)
 
     def update_resources(
@@ -3297,25 +3327,23 @@ class KVCacheCompressionManager(BaseResourceManager):
         attn_metadata: Optional["AttentionMetadata"] = None,
         kv_cache_dtype_byte_size: Optional[float] = None,
     ) -> None:
-        """Fire :meth:`on_context_step_end` with the requests whose final
-        prefill chunk ran this iteration, then :meth:`on_generation_step_end`.
-
-        Uses the scheduler's ``context_requests_last_chunk`` split (computed at
-        schedule time from ``is_last_context_chunk``) rather than tracking
-        request-state transitions: it is iteration-exact and immune to a
-        short-output request going straight to ``GENERATION_TO_COMPLETE``
-        (which, under the overlap scheduler, never passes through
-        ``GENERATION_IN_PROGRESS``). Signature matches the other resource
-        managers so PyExecutor passes ``attn_metadata`` /
-        ``kv_cache_dtype_byte_size`` through transparently.
-        """
-        if scheduled_batch.context_requests_last_chunk:
-            self.on_context_step_end(
-                scheduled_batch.context_requests_last_chunk)
+        """Deliver live final chunks, then run the generation hook once per step."""
+        pending = self._pending_prefills
+        if pending and scheduled_batch.context_requests_last_chunk:
+            batch_id = id(scheduled_batch)
+            live = []
+            for req in scheduled_batch.context_requests_last_chunk:
+                if pending.get(req.py_request_id) == batch_id:
+                    del pending[req.py_request_id]
+                    live.append(req)
+            if live:
+                self.on_context_step_end(live)
         self.on_generation_step_end(scheduled_batch)
 
     def free_resources(self, request: "LlmRequest") -> None:
         """Fire :meth:`on_request_finish`."""
+        if self._pending_prefills:
+            self._pending_prefills.pop(request.py_request_id, None)
         self.on_request_finish(request)
 
 
