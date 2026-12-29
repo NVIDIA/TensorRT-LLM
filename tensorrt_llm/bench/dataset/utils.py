@@ -1,3 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import json
 import math
 import os
@@ -89,13 +104,12 @@ def gen_random_tokens(ip_lens, tokenizer, random_seed):
 
     input_ids = []
     random.seed(random_seed)
+    eos_id = tokenizer.eos_token_id
     for ip_len in ip_lens:
         start_ids = get_sample_from_population(range(0, tokenizer.vocab_size), ip_len)
-        # Make sure it does not contain EOS token
-        eos_id = tokenizer.encode(tokenizer.eos_token, add_special_tokens=False)
-        while set(eos_id).issubset(start_ids):
-            tmp_id = (eos_id[0] + 1) % tokenizer.vocab_size
-            start_ids = [tmp_id if element == eos_id[0] else element for element in start_ids]
+        if eos_id is not None and eos_id in start_ids:
+            tmp_id = (eos_id + 1) % tokenizer.vocab_size
+            start_ids = [tmp_id if element == eos_id else element for element in start_ids]
         input_ids.append(start_ids)
 
     return input_ids
