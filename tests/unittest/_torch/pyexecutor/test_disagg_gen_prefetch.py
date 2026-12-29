@@ -20,6 +20,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _compute_index_mapper_capacity,
 )
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
+from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankState
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
 from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
@@ -72,9 +74,10 @@ def _executor(max_num_active_requests, prefetch):
 
 
 def _item(rid, request_type):
-    return RequestQueueItem(
-        rid, SimpleNamespace(request_type=request_type, priority=DEFAULT_REQUEST_PRIORITY)
+    request = SimpleNamespace(
+        request_type=request_type, priority=DEFAULT_REQUEST_PRIORITY, input_token_ids=[1]
     )
+    return RequestQueueItem(rid, request)
 
 
 def _pop(ex, items, num_active):
@@ -127,3 +130,18 @@ def test_attention_dp_ranks_widen_their_cap_for_a_generation_only_head(head, ext
     args = ex.adp_router.pop_requests.call_args.args
     assert args[2:] == (2 + 2 * extra, 1 + extra)
     assert ex._adp_prefetch_extra == extra
+
+
+def test_attention_dp_routes_the_prefetch_requests_with_the_widened_cap():
+    """Two full ranks of capacity one, one prefetch slot each: the default router admits and
+    places one more generation-only request on each rank."""
+    ex = _executor(1, prefetch=1)
+    ex.enable_attention_dp, ex.is_warmup = True, False
+    ex.dist.tp_size = 2
+    ex.adp_router = DefaultADPRouter(ex.dist)
+    states = [RankState(rank=rank, num_active_requests=1, num_active_tokens=1) for rank in (0, 1)]
+    queue = FCFSWaitingQueue()
+    queue.add_requests([_item(1, GEN), _item(2, GEN)])
+    popped, placement = ex._pop_from_waiting_queue(queue, 2, all_rank_states=states)
+    routed, expected = ex._route_adp_requests(states, popped, placement)
+    assert sorted(len(items) for items in routed.values()) == [1, 1] and expected == 2

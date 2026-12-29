@@ -12422,6 +12422,14 @@ class PyExecutor:
             return 0
         return prefetch
 
+    def _route_adp_requests(self, all_rank_states, new_requests, placement):
+        """Route this pass's new requests with the cap their pop took."""
+        return self.adp_router.route_requests(all_rank_states,
+                                              new_requests,
+                                              self.max_num_active_requests +
+                                              self._adp_prefetch_extra,
+                                              placement=placement)
+
     def _limit_prefetch_admission(
             self, waiting_queue: WaitingQueue,
             new_requests: List[RequestQueueItem],
@@ -12951,10 +12959,8 @@ class PyExecutor:
                 self.adp_router.gather_prefix_matches(new_requests)
 
             all_ranks_new_requests, self.expected_num_active_requests = \
-                self.adp_router.route_requests(
-                    all_rank_states, new_requests,
-                    self.max_num_active_requests + self._adp_prefetch_extra,
-                    placement=placement)
+                self._route_adp_requests(all_rank_states, new_requests,
+                                         placement)
             self.request_broadcaster.deliver_prompts(all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
 

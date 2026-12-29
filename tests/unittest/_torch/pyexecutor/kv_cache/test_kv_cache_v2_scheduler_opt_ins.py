@@ -124,20 +124,42 @@ def test_context_only_preemption_never_frees_pages_still_in_use(monkeypatch, pro
 
 @pytest.mark.parametrize("opted_in", [True, False])
 def test_a_failed_prepare_preempts_on_a_context_worker(monkeypatch, opted_in):
-    """A context-only first chunk whose prepare fails frees pages, or every slot can wait."""
+    """A context-only first chunk whose prepare fails frees pages, or every slot can wait. The
+    retry gate replays the failure without a prepare call, and the replay preempts too."""
     if opted_in:
         _set_env(monkeypatch, TLLM_V2_CTX_ONLY_PREEMPTION=1)
     mgr = make_kv_cache_manager(
         prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 0,
         has_cache_tier_below_gpu=False,
     )
-    sched = make_scheduler(mgr, max_num_tokens=1000, enable_recompute_pause=False)
+    mgr.impl.cache_tier_list = [0]  # the gate needs page counts
+    mgr.impl.get_storage_statistics.return_value = [SimpleNamespace(available=0, evictable=0)]
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=1000,
+        enable_recompute_pause=False,
+        ctx_chunk_config=(None, 128),
+        ctx_oop_retry_gate=True,
+    )
     requester = make_ctx_request(0, 100)
     requester.is_context_only_request = True
+    reqs = [requester, _started(1, 128, context_only=True)]
 
-    sched.schedule_request([requester, _started(1, 128, context_only=True)], set())
+    def prepares():
+        return sum(c.args[0] is requester for c in mgr.prepare_context.call_args_list)
 
+    sched.set_transfer_probe(lambda req: True)  # pass 1: the only victim is protected
+    sched.schedule_request(reqs, set())
+    assert (_victims(mgr), prepares(), sched._oop_gate_fail[0][3]) == ([], 1, "prepare")
+
+    sched.set_transfer_probe(lambda req: False)  # pass 2: same page counts, a victim is free
+    sched._ctx_scheduled_last = frozenset()
+    out = sched.schedule_request(reqs, set())
+    assert prepares() == 1  # a replay
     assert _victims(mgr) == ([1] if opted_in else [])
+    # Opted in, the replay preempts and ends the pass (STOP); otherwise it skips the request.
+    assert ids(out.context_requests) == ([] if opted_in else [1])
+    assert (0 in sched._oop_gate_fail) is not opted_in
 
 
 @pytest.mark.parametrize(("configured", "expected"), [(None, 120.0), (30.0, 30.0)])

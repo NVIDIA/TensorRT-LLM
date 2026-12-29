@@ -34,14 +34,14 @@ BLOCK_ID = 7
 PY_EXECUTOR = "tensorrt_llm._torch.pyexecutor.py_executor"
 
 
-def _ctx_only_request():
+def _ctx_only_request(streaming=False):
     """A real context-only request that has prefilled one of several chunks."""
     request = LlmRequest(
         request_id=11,
         max_new_tokens=8,
         input_tokens=list(range(64)),
         sampling_config=SamplingConfig(1),
-        is_streaming=False,
+        is_streaming=streaming,
         llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
     )
     request.context_current_position = 16
@@ -146,6 +146,10 @@ def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, cas
     # Retired, or kept and parked, without a free: the save still reads the pages.
     assert executor.active_requests == ([request, other] if unpinned else [other])
     assert (id(request) in executor._held_transfer_failures()) is unpinned
+    if unpinned:  # a later pass that could build the response still emits nothing for it
+        monkeypatch.setattr(executor, "_create_request_response", lambda req, cache, **_: Mock())
+        executor._handle_responses()
+        assert {rid for rid, _ in enqueued} == {12} and executor.active_requests == [request, other]
     executor._do_terminate_request.assert_not_called()
     executor.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
     assert executor.async_transfer_manager.end_transfer(request) is True
@@ -156,6 +160,46 @@ def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, cas
         executor._sweep_transfer_held_failures()
         handle.assert_called_once_with(ANY, requests=[request], charge_budget=False)
         assert "no result" in handle.call_args.args[0] and not executor._held_transfer_failures()
+
+
+@pytest.mark.parametrize("in_flight", [True, False])
+def test_a_failed_response_of_an_unfinished_request(monkeypatch, in_flight):
+    """With a send in flight, the send is cancelled and the failure parked with the state and
+    pages untouched; with none, the request completes with an error response and is retired."""
+    executor, enqueued = _executor()
+    executor.enable_attention_dp = True
+    request = _ctx_only_request(streaming=True)
+    tokens = dict(max_new_tokens=8, input_tokens=[1], sampling_config=SamplingConfig(1))
+    other = LlmRequest(request_id=12, is_streaming=True, **tokens)
+    executor.active_requests = [request, other]
+    cancelled = []
+    executor._disagg_coordinator.request_cancellation = cancelled.append
+    monkeypatch.setattr(executor, "_transfer_owns_request_blocks", lambda req: in_flight)
+    monkeypatch.setattr(executor, "_terminate_requests", terminate := Mock())
+
+    def create(req, cache, **_):
+        if req is request:
+            raise RuntimeError("no result")
+        return Mock()
+
+    monkeypatch.setattr(executor, "_create_request_response", create)
+    state = request.state
+
+    executor._handle_responses()
+
+    assert cancelled == ([request] if in_flight else [])
+    assert [rid for rid, _ in enqueued] == ([] if in_flight else [11]) + [12]
+    terminate.assert_called_once_with([] if in_flight else [request])
+    assert executor.active_requests == ([request, other] if in_flight else [other])
+    executor.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+    if not in_flight:
+        assert request.state == LlmRequestState.GENERATION_COMPLETE and enqueued[0][1].has_error()
+        return
+    assert request.state == state
+    monkeypatch.setattr(executor, "_transfer_owns_request_blocks", lambda req: False)
+    monkeypatch.setattr(executor, "_handle_errors", handle := Mock())
+    executor._sweep_transfer_held_failures()
+    handle.assert_called_once_with(ANY, requests=[request], charge_budget=False)
 
 
 def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
