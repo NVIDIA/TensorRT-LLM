@@ -8659,6 +8659,38 @@ class TestGpuResumePressureGate:
         assert sched._gpu_resume_pressure is False
         assert mgr.can_resume_fresh_cache.call_count == 2
 
+    def test_normal_attempt_cleanup_invalidates_cached_resume_snapshot_in_same_pass(self) -> None:
+        """An ordinary scheduling attempt resets the cached Phase-2 snapshot before later fresh chunks."""
+        can_resume = False
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=True,
+            prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 1,
+        )
+        orig_free = mgr.free_resources.side_effect
+
+        def free_and_recover(req: Mock) -> None:
+            nonlocal can_resume
+            if orig_free is not None:
+                orig_free(req)
+            if req.py_request_id == 1:
+                can_resume = True
+
+        mgr.free_resources.side_effect = free_and_recover
+        mgr.can_resume_fresh_cache.side_effect = lambda: can_resume
+        sched = make_scheduler(mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64))
+        sched._gpu_resume_pressure = True
+
+        fresh0 = make_ctx_request(0, 128)
+        holder1 = make_ctx_request(1, 128, is_first_context_chunk=True)
+        mgr.kv_cache_map[1] = Mock(is_active=True, capacity=64)
+        fresh2 = make_ctx_request(2, 128)
+
+        out = sched.schedule_request([fresh0, holder1, fresh2], set())
+
+        assert ids(out.context_requests) == [2]
+        assert sched._gpu_resume_pressure is False
+        assert mgr.can_resume_fresh_cache.call_count == 2
+
     def test_pipeline_parallel_below_threshold_failure_retries_every_pass(self) -> None:
         """Under pipeline parallelism, below-threshold failures retry on the next pass without backoff."""
         mgr = make_kv_cache_manager(
