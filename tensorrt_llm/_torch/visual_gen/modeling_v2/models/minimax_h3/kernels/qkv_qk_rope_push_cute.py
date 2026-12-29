@@ -97,10 +97,9 @@ if _CUTE_DSL_AVAILABLE:
     import cutlass.utils.blackwell_helpers as sm100_utils
     from cutlass.cute.nvgpu import cpasync, tcgen05
     from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
+    from cutlass.experimental import primitives as prims
     from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
     from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
-
-    from tensorrt_llm._torch.cute_dsl_barrier import SubsetNamedBarrier
 
     from .qkv_qk_rope_cute import (
         _PARTNER_TILES,
@@ -143,7 +142,7 @@ if _CUTE_DSL_AVAILABLE:
         cute.arch.fence_proxy("async.shared", space="cta")
         if is_store_warp:
             cute.arch.cp_async_bulk_wait_group(C_STAGES - 2, read=True)
-        epi_barrier.arrive_and_wait()
+        prims.barrier_cta_sync(epi_barrier.barrier_id, thread_count=epi_barrier.num_threads)
         if is_store_warp:
             target = push_store_target(hpr, kind, head, quarter)
             for i in cutlass.range_constexpr(num_stores):
@@ -632,7 +631,7 @@ if _CUTE_DSL_AVAILABLE:
                     s_parts.append(s_i)
                     g_parts.append(g_i)
 
-                epi_barrier = SubsetNamedBarrier(
+                epi_barrier = pipeline.NamedBarrier(
                     barrier_id=self.epilog_sync_bar_id, num_threads=32 * len(self.epilogue_warp_id)
                 )
                 acc_consumer_state = pipeline.make_pipeline_state(
@@ -859,7 +858,7 @@ if _CUTE_DSL_AVAILABLE:
 
                 if warp_idx == self.epilogue_warp_id[0]:
                     cute.arch.cp_async_bulk_wait_group(0, read=False)
-                epi_barrier.arrive_and_wait()
+                prims.barrier_cta_sync(epi_barrier.barrier_id, thread_count=epi_barrier.num_threads)
                 tmem.relinquish_alloc_permit()
                 tmem.free(tmem_ptr)
 
