@@ -536,12 +536,16 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         if not self._use_cuda_graph:
             self.cleanup()
 
-    def cleanup(self) -> None:
-        """Release captured bucketed text-encoder CUDA graphs and private pool."""
+    def cleanup(self, *, clear_compiled: bool = False) -> None:
+        """Release captured bucketed text-encoder CUDA graphs, private pool, and optional compiled wrappers."""
         self._graphs.clear()
         self._graph_pool = None
         self._graph_stream = None
         self._graph_weight_ptr = None
+        if clear_compiled:
+            self._compiled_tp1_mod = None
+            self._compiled_tp1_fn = None
+            self._compiled_tp1_warmed = False
 
     @classmethod
     def from_pretrained_config(

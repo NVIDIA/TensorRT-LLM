@@ -229,6 +229,15 @@ def cleanup_ulysses_workspaces(group_name: str | None = None) -> None:
         return
     names = list(state.workspaces.keys()) if group_name is None else [group_name]
     if torch.cuda.is_available() and torch.cuda.is_initialized():
+        for ce in list(state.ce_states.values()):
+            if hasattr(ce, "synchronize"):
+                with contextlib.suppress(RuntimeError, OSError):
+                    ce.synchronize()
+            for s_attr in ("ce_stream", "stream", "aux_stream"):
+                st_obj = getattr(ce, s_attr, None)
+                if st_obj is not None and hasattr(st_obj, "synchronize"):
+                    with contextlib.suppress(RuntimeError, OSError):
+                        st_obj.synchronize()
         synced_devices: set[torch.device] = set()
         for name in names:
             ws = state.workspaces.get(name)

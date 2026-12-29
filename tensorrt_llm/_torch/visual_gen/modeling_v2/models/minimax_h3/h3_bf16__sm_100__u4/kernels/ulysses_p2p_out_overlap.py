@@ -121,11 +121,6 @@ _DEFAULT_SPLIT_H0 = DEFAULT_OUT_OVERLAP_SPLIT_H0
 _DEFAULT_MODE = DEFAULT_OUT_OVERLAP_MODE
 
 
-def resolve_local_out_copy_mode() -> str:
-    """Return the deployed Chunk-0 local output copy mode (async 4th-peer CE DMA)."""
-    return "ce_async"
-
-
 def resolve_out_overlap_tail_config(
     *,
     world_size: int = OVERLAP_WORLD_SIZE,
@@ -972,10 +967,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 # =============================================================================
 
 _PERSISTENT_V8_CACHE: dict[tuple[int, int, int, int, int, bool], Any] = {}
-
-
-def _p1_fix_enabled() -> bool:
-    return True
 
 
 def cleanup_ulysses_out_overlap_caches() -> None:
@@ -2035,13 +2026,8 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
     )
     ce = _get_ce_scatter(qkv0.device, world_size=world_size, h_full=eff_full_heads)
     can_ce = ce.available and (rank_offsets_i32 is None or rank_offsets_host is not None)
-    use_p1_fix = _p1_fix_enabled()
-    local_copy_mode = resolve_local_out_copy_mode()
     # All 4 peers (3 remote + local self) launch asynchronously on CE streams concurrently with Chunk-1 FMHA.
-    del local_copy_mode
-    use_async_local_ce = can_ce
-    skip_self_ce = False
-    skip_pad_memset_ce = use_p1_fix or use_async_local_ce
+    skip_pad_memset_ce = True
 
     dst_head_off1 = eff_head_offset + h0
     q0_sl = qkv0[0, :, :s_run, :, :] if s_run < s_pad else qkv0[0]
@@ -2120,7 +2106,6 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
         _splitkv_tail_attn_enabled()
         and mode != "ce4"
         and can_ce
-        and not skip_self_ce
         and batch == 1
         and world_size == 4
         and head_dim == 128
@@ -2319,7 +2304,7 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
             compute_stream,
             chunk_idx=0,
             rank_offsets_host=rank_offsets_host,
-            skip_self=skip_self_ce,
+            skip_self=False,
             skip_pad_memset=skip_pad_memset_ce,
         )
         used_ce_c0 = True
@@ -2448,7 +2433,7 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                 compute_stream,
                 chunk_idx=1,
                 rank_offsets_host=rank_offsets_host,
-                skip_self=skip_self_ce,
+                skip_self=False,
                 skip_pad_memset=skip_pad_memset_ce,
             )
             used_ce_c1 = True
@@ -2470,9 +2455,9 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
 
     # Join all async CE streams onto compute_stream before the collective symm_mem barrier.
     if used_ce_c0:
-        ce.join_stream(compute_stream, chunk_idx=0, skip_self=skip_self_ce)
+        ce.join_stream(compute_stream, chunk_idx=0, skip_self=False)
     if used_ce_c1:
-        ce.join_stream(compute_stream, chunk_idx=1, skip_self=skip_self_ce)
+        ce.join_stream(compute_stream, chunk_idx=1, skip_self=False)
 
     if layer_idx >= 0:
         record_phase_b_end(group_name, layer_idx)

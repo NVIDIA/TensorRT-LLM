@@ -29,7 +29,7 @@ class U4RuntimeState:
         self.workspaces: dict[str, Any] = {}
         self.runtime_token_shards: dict[str, Any] = {}
         self.runtime_valid_seq_len: dict[str, int] = {}
-        self.pending_split_qkv_slots: dict[tuple[str, int], Any] = {}
+        self.pending_split_qkv_slots: dict[str, Any] = {}
         self.runtime_fmha_plans: dict[str, dict[int, Any]] = {}
         self.timing_active: bool = False
         self.timing_recorders: dict[str, Any] = {}

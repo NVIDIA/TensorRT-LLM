@@ -418,6 +418,45 @@ def test_u8_pipeline_cleanup_barriers_before_workspace_clear_and_clears_r5_buffe
     assert pipe._r5_meta_dev is None
     assert not fake_vae.decoder._cached_rope_tables
 
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.kernels import (
+        ulysses_p2p_scatter as u8_scatter,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.ops import (
+        dit_attn_cute as u8_dit_attn,
+    )
+
+    # Standalone cleanup_ulysses_workspaces syncs CE streams and barriers before clearing workspaces
+    st.groups["ulysses"] = grp  # type: ignore[assignment]
+    st.workspaces["ulysses"] = SimpleNamespace(device=torch.device("cpu"))
+    order: list[str] = []
+    st.ce_states[0] = SimpleNamespace(
+        ce_stream=SimpleNamespace(synchronize=lambda: order.append("ce_sync"))
+    )
+    barrier_events.clear()
+
+    def _record_standalone_barrier(*, group=None):
+        order.append("barrier")
+        barrier_events.append((group, "ulysses" in st.workspaces, 0 in st.ce_states))
+
+    with (
+        u8_runtime_state_context(st),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "is_initialized", return_value=True),
+        patch.object(dist, "is_available", return_value=True),
+        patch.object(dist, "is_initialized", return_value=True),
+        patch.object(dist, "barrier", side_effect=_record_standalone_barrier),
+    ):
+        u8_scatter.cleanup_ulysses_workspaces()
+    assert barrier_events == [(grp, True, True)]
+    assert order == ["ce_sync", "barrier"]
+    assert not st.workspaces
+    assert not st.groups
+
+    # H3DitAttnCute.is_valid enforces CUDA BF16 shape contract and matches SM100/SM103 ARCHS
+    q_cpu = torch.zeros(1, 16, 7, 128, dtype=torch.bfloat16)
+    with pytest.raises(AssertionError):
+        u8_dit_attn.h3_dit_attn_cute.is_valid(q_cpu, q_cpu, q_cpu)
+
 
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u8_sm100_cuda_ops_parity_against_reference() -> None:

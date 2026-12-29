@@ -213,12 +213,47 @@ def _device_num_sms(device: torch.device) -> int:
 class H3DitAttnCute(OpWrapper):
     """SM 100 / SM 103 2-CTA CuTe-DSL unmasked BF16 self-attention for MiniMax-H3 DiT."""
 
-    ARCHS = frozenset({Arch.SM_100})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
         Cell("H3 DiT 8-way Ulysses single step", dict(q_len=4096, kv_len=4096, heads=7)),
         Cell("H3 DiT uneven query vs key", dict(q_len=513, kv_len=500, heads=7)),
         Cell("H3 DiT full VGX shape", dict(q_len=37912, kv_len=37912, heads=7)),
     )
+
+    def is_valid(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+        workspace: DitAttnWorkspace | None = None,
+        use_polynomial: bool | None = None,
+        runtime_weight_shift: bool | None = None,
+        early_exit: bool | None = None,
+        adaptive_shift: bool | None = None,
+        fused_norm_partials: torch.Tensor | None = None,
+        rank_m_tiles: torch.Tensor | None = None,
+    ) -> None:
+        """Validate tensor shapes, dtypes, and devices for ``h3_dit_attn_cute``."""
+        del (
+            workspace,
+            runtime_weight_shift,
+            early_exit,
+            adaptive_shift,
+            fused_norm_partials,
+            rank_m_tiles,
+        )
+        assert q.is_cuda and k.device == q.device and v.device == q.device
+        assert q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16 and v.dtype == torch.bfloat16
+        assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4
+        assert q.shape[0] == 1 and k.shape[0] == 1 and v.shape[0] == 1
+        assert q.shape[3] == D and k.shape[3] == D and v.shape[3] == D
+        assert q.shape[2] >= 1 and k.shape[2] == q.shape[2] and v.shape[2] == q.shape[2]
+        assert q.shape[1] >= 1 and k.shape[1] >= 1 and v.shape[1] == k.shape[1]
+        assert use_polynomial is None or isinstance(use_polynomial, bool)
+        if out is not None:
+            assert out.shape == q.shape and out.dtype == q.dtype and out.device == q.device
 
     def __call__(
         self,

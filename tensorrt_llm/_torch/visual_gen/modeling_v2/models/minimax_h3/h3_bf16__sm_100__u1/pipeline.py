@@ -367,6 +367,12 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
     def cleanup(self) -> None:
         rt_state = getattr(self, "_runtime_state", None)
         with u1_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
+            if (
+                self.device.type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
+                torch.cuda.synchronize(self.device)
             self._clear_runtime_caches()
             super().cleanup()
 

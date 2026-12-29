@@ -604,18 +604,6 @@ def compute_optimal_cta_allocation(
     c_base = heads_per_rank * t_head
     c_total = world_size * c_base
 
-    override = None
-    if override is not None:
-        if sum(override) != c_total:
-            logger.warning(
-                f"H3FmhaDelegation: ignoring H3_FMHA_DELEG_CTA_OVERRIDE={override} "
-                f"(sum={sum(override)} != expected {c_total})."
-            )
-        elif any(c != c_base for c in override):
-            return override
-        else:
-            return None
-
     if alloc_mode is not None:
         mode_norm = alloc_mode.strip().lower()
         eff_mode = (
@@ -1877,13 +1865,6 @@ def calibrate_powercap_fmha_rates(
         if cached is not None:
             return cached
 
-    override_times = None
-    if override_times is not None:
-        ensure_u8_runtime_state().calibrated_fmha_times[cache_key] = override_times
-        if rank == 0:
-            logger.info(f"H3FmhaDelegation: using env H3_FMHA_DELEG_CAL_TIMES_MS={override_times}")
-        return override_times
-
     from ...kernels.sdpa_flashinfer_cute import (
         flashinfer_cute_dsl_sdpa,
         flashinfer_cute_dsl_sdpa_available,
@@ -2739,14 +2720,10 @@ def resolve_fmha_delegation_plan(
         return None
 
     key_name = group_name or f"pg_{id(group)}"
-    cta_override = ""
-    cal_override = ""
     warmup_cal_pending = (
         deleg_on
         and fmha_delegation_warmup_cal_enabled()
         and not is_fmha_warmup_calibrated(group, group_name=key_name)
-        and not cal_override
-        and not cta_override
     )
     min_seq = _DEFAULT_MIN_SEQ_LEN
     if valid_seq_len < min_seq:
@@ -2810,8 +2787,6 @@ def resolve_fmha_delegation_plan(
         ce_heads,
         ce_adaptive,
         ce_min_heads,
-        cta_override,
-        cal_override,
     )
     if cache_key in ensure_u8_runtime_state().fmha_plan_cache:
         cached_plan = ensure_u8_runtime_state().fmha_plan_cache[cache_key]
@@ -3028,51 +3003,6 @@ def r5_deleg_min_helper_ctas() -> int:
     return default
 
 
-def parse_r5_head_perm(
-    spec: str | Sequence[int] | None,
-    *,
-    num_heads: int = _DEFAULT_NUM_HEADS,
-    world_size: int = _DEFAULT_WORLD_SIZE,
-) -> tuple[int, ...] | None:
-    """Parse ``H3_R5_HEAD_PERM`` into a verified 56-head bijection or ``None`` (identity/disabled).
-
-    Supported forms:
-      - ``None``, ``""``, ``"0"``, ``"false"``, ``"off"``, ``"none"``, ``"identity"`` -> ``None``.
-      - ``"strided"`` -> mod-``world_size`` interleaving (rank ``r`` owns ``r + world_size * k``;
-        spreads any contiguous 4-head outlier cluster across 4 distinct GPUs).
-      - Comma-separated list of ``num_heads`` distinct ints forming a bijection of ``0..num_heads-1``.
-    """
-    if spec is None:
-        return None
-    if not isinstance(spec, str):
-        perm = tuple(int(x) for x in spec)
-        if len(perm) != num_heads or sorted(perm) != list(range(num_heads)):
-            raise ValueError(f"H3_R5_HEAD_PERM must be a bijection of 0..{num_heads - 1}.")
-        return None if perm == tuple(range(num_heads)) else perm
-
-    norm = spec.strip().lower()
-    if not norm or norm in ("0", "false", "no", "off", "none", "identity"):
-        return None
-    if norm == "strided":
-        if num_heads % world_size != 0:
-            raise ValueError(f"num_heads={num_heads} not divisible by world_size={world_size}.")
-        hpr = num_heads // world_size
-        perm = tuple(r + k * world_size for r in range(world_size) for k in range(hpr))
-        return perm
-    parts = [p.strip() for p in norm.split(",") if p.strip()]
-    if len(parts) != num_heads:
-        raise ValueError(
-            f"H3_R5_HEAD_PERM expected {num_heads} ints or 'strided', got {len(parts)}."
-        )
-    try:
-        perm = tuple(int(p) for p in parts)
-    except ValueError as exc:
-        raise ValueError(f"Invalid H3_R5_HEAD_PERM integer list: {spec!r}") from exc
-    if sorted(perm) != list(range(num_heads)):
-        raise ValueError(f"H3_R5_HEAD_PERM must be a bijection of 0..{num_heads - 1}.")
-    return None if perm == tuple(range(num_heads)) else perm
-
-
 def compute_r5_wave_bounded_cluster_allocation(
     fmha_times_ms: tuple[float, ...],
     *,
@@ -3240,8 +3170,6 @@ def resolve_dit_attn_2cta_delegation_plan(
 
     r5_p2p = r5_ragged_p2p_deleg_enabled()
     n_deleg_ov = 0
-    perm_spec = ""
-    head_perm = parse_r5_head_perm(perm_spec, num_heads=num_heads, world_size=world_size)
 
     if s_main < 0:
         from .dit_attn_tail_p2p_triton import r5_tail_split_main_rows, tail_p2p_triton_available
@@ -3253,7 +3181,7 @@ def resolve_dit_attn_2cta_delegation_plan(
                 heads=num_heads // world_size,
                 num_sms=num_sms,
             )
-            if ((r5_p2p or head_perm is not None) and tail_p2p_triton_available())
+            if (r5_p2p and tail_p2p_triton_available())
             else 0
         )
     else:
@@ -3283,8 +3211,6 @@ def resolve_dit_attn_2cta_delegation_plan(
     r5_min_helper_ctas = (
         r5_deleg_min_helper_ctas() if (r5_p2p and alloc_mode == "linear_wave_cap") else 0
     )
-    cta_override = ""
-    cal_override = ""
     heads_per_rank = num_heads // world_size
     ce_prefix = max(0, heads_per_rank - max(1, int(ce_tail_heads)))
     cache_key = (
@@ -3300,7 +3226,6 @@ def resolve_dit_attn_2cta_delegation_plan(
         num_clusters,
         r5_p2p,
         n_deleg_ov,
-        perm_spec,
         alloc_mode,
         round(wave_beta, 6),
         wave_cap,
@@ -3312,8 +3237,6 @@ def resolve_dit_attn_2cta_delegation_plan(
         r5_min_donor_ctas,
         r5_min_helper_ctas,
         ce_prefix,
-        cta_override,
-        cal_override,
     )
     if cache_key in ensure_u8_runtime_state().fmha_plan_cache:
         cached_res = ensure_u8_runtime_state().fmha_plan_cache[cache_key]
@@ -3324,16 +3247,9 @@ def resolve_dit_attn_2cta_delegation_plan(
         return None
     times_ms = ensure_u8_runtime_state().calibrated_fmha_times.get((key_name, world_size))
     if times_ms is None:
-        override_t = None
-        if override_t is not None:
-            times_ms = override_t
-        elif head_perm is not None and not r5_p2p and not False:
-            # Pure static head-to-rank permutation works on step 0 without clock calibration.
-            times_ms = tuple(1.0 for _ in range(world_size))
-        else:
-            if req_scope is not None and req_key is not None:
-                req_scope[req_key] = None
-            return None
+        if req_scope is not None and req_key is not None:
+            req_scope[req_key] = None
+        return None
 
     # Belt-and-suspenders: ensure warmup Pass-2 detector is collective-locked even if
     # prewarm_fmha_delegation_for_locked_group was bypassed (idempotent once already locked).
@@ -3383,11 +3299,8 @@ def resolve_dit_attn_2cta_delegation_plan(
         cluster_alloc = None
 
     if cluster_alloc is None:
-        if head_perm is not None:
-            cluster_alloc = (c_base,) * world_size
-        else:
-            ensure_u8_runtime_state().fmha_plan_cache[cache_key] = None
-            return None
+        ensure_u8_runtime_state().fmha_plan_cache[cache_key] = None
+        return None
 
     plan = build_fmha_delegation_plan(
         rank=rank,
@@ -3402,13 +3315,12 @@ def resolve_dit_attn_2cta_delegation_plan(
         tile_m=tile_m_2cta,
         wave_beta=wave_beta,
         alloc_mode=alloc_mode,
-        exec_mode="dit_2cta_ragged_p2p" if (r5_p2p or head_perm is not None) else "dit_2cta_ragged",
+        exec_mode="dit_2cta_ragged_p2p" if r5_p2p else "dit_2cta_ragged",
         ce_heads=0,
         q_pad_align=256,
         ce_prefix_tasks=ce_prefix,
         build_2cta_tables=True,
         s_main=eff_s_main,
-        head_perm=head_perm,
     )
     ensure_u8_runtime_state().fmha_plan_cache[cache_key] = plan
     if rank == 0:

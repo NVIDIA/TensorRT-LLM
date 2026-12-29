@@ -410,7 +410,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             if getattr(self, "text_encoder", None) is not None and hasattr(
                 self.text_encoder, "cleanup"
             ):
-                self.text_encoder.cleanup()
+                self.text_encoder.cleanup(clear_compiled=False)
             invalidate_adaln_plan_cache(getattr(self, "transformer", None))
             self._release_h2d_staging_buffers()
             self._release_randn_buffers()
@@ -452,7 +452,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             if getattr(self, "text_encoder", None) is not None and hasattr(
                 self.text_encoder, "cleanup"
             ):
-                self.text_encoder.cleanup()
+                self.text_encoder.cleanup(clear_compiled=True)
             invalidate_adaln_plan_cache(getattr(self, "transformer", None))
             self._release_h2d_staging_buffers()
             self._release_randn_buffers()
@@ -1212,9 +1212,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 rank0_only_out=rank0_only_out,
             ):
                 audio_result_early: torch.Tensor | None = None
-                pre_audio_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
                 audio_done: torch.cuda.Event | None = None
-                audio_concurrent = True
                 audio_launched = False
                 denoise_done: torch.cuda.Event | None = None
                 if group_rank == 0:
@@ -1223,7 +1221,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                     denoise_done.record(primary_stream)
 
                 def _launch_audio_concurrent() -> None:
-                    nonlocal audio_launched, audio_result_early, audio_done, pre_audio_events
+                    nonlocal audio_launched, audio_result_early, audio_done
                     if audio_launched:
                         return
                     audio_launched = True
@@ -1239,27 +1237,17 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                         audio_result_early = audio_raw.contiguous().clone()
                     audio_done = torch.cuda.Event(enable_timing=True)
                     audio_done.record(audio_stream)
-                    pre_audio_events = (denoise_done, audio_done)
                     if isinstance(audio_result_early, torch.Tensor) and audio_result_early.is_cuda:
                         audio_result_early.record_stream(primary_stream)
-
-                if group_rank == 0 and not audio_concurrent:
-                    _launch_audio_concurrent()
-                    assert audio_done is not None
-                    primary_stream.wait_event(audio_done)
 
                 overlap_ctx_early = (
                     self.vae.audio_overlap_context(
                         audio_owner_group_rank,
                         None,
-                        audio_first=not audio_concurrent,
-                        audio_concurrent=audio_concurrent,
-                        pre_audio_events=None if audio_concurrent else pre_audio_events,
-                        audio_launch_cb=(
-                            _launch_audio_concurrent
-                            if (audio_concurrent and group_rank == 0)
-                            else None
-                        ),
+                        audio_first=False,
+                        audio_concurrent=True,
+                        pre_audio_events=None,
+                        audio_launch_cb=_launch_audio_concurrent if group_rank == 0 else None,
                     )
                     if hasattr(self.vae, "audio_overlap_context")
                     else nullcontext(None)
@@ -1267,10 +1255,10 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 try:
                     with rank0_ctx, overlap_ctx_early:
                         video_result = decode_fn(latents)
-                    if audio_concurrent and group_rank == 0 and not audio_launched:
+                    if group_rank == 0 and not audio_launched:
                         _launch_audio_concurrent()
                 finally:
-                    if audio_concurrent and group_rank == 0 and audio_done is not None:
+                    if group_rank == 0 and audio_done is not None:
                         primary_stream.wait_event(audio_done)
                 return video_result, audio_result_early
 

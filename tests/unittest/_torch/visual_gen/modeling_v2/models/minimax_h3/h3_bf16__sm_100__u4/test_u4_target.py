@@ -322,18 +322,28 @@ def test_u4_pipeline_cleanup_barriers_before_workspace_clear_and_sleep_keeps_com
     assert not st.groups
     assert not fake_vae.decoder._cached_rope_tables
 
-    # Standalone cleanup_ulysses_workspaces also barriers before clearing workspaces
+    # Standalone cleanup_ulysses_workspaces syncs CE streams and barriers before clearing workspaces
     st.groups["ulysses"] = grp  # type: ignore[assignment]
-    st.workspaces["ulysses"] = SimpleNamespace(device=torch.device("cpu"), ce_stream=None)
+    st.workspaces["ulysses"] = SimpleNamespace(device=torch.device("cpu"))
+    order: list[str] = []
+    st.ce_scatter_cache[(0, 4, 56)] = SimpleNamespace(synchronize=lambda: order.append("ce_sync"))
     barrier_events.clear()
+
+    def _record_standalone_barrier(*, group=None):
+        order.append("barrier")
+        barrier_events.append((group, "ulysses" in st.workspaces))
+
     with (
         u4_runtime_state_context(st),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "is_initialized", return_value=True),
         patch.object(dist, "is_available", return_value=True),
         patch.object(dist, "is_initialized", return_value=True),
-        patch.object(dist, "barrier", side_effect=_record_barrier),
+        patch.object(dist, "barrier", side_effect=_record_standalone_barrier),
     ):
         cleanup_ulysses_workspaces()
     assert barrier_events == [(grp, True)]
+    assert order[:2] == ["ce_sync", "barrier"]
     assert not st.workspaces
     assert not st.groups
 

@@ -1032,16 +1032,7 @@ def _solve_tile_aware_minimax_units(
         eff_forbidden: frozenset[int] | None = frozenset(int(v) for v in forbidden_m)
         fallback_forbidden: frozenset[int] | None = None
     else:
-        env_forb = None
-        if env_forb is not None:
-            eff_forbidden = env_forb
-            fallback_forbidden = None
-        elif (
-            True
-            and (use_measured_lut is None or bool(use_measured_lut))
-            and seg1_cost_table is None
-            and True
-        ):
+        if (use_measured_lut is None or bool(use_measured_lut)) and seg1_cost_table is None:
             gaps = _active_unmeasured_lut_gaps()
             fallback_forbidden = gaps if gaps else None
             pinned_min_m = _pinned_cublaslt_min_m()
@@ -1711,8 +1702,7 @@ def _maybe_prewarm_asymmetric_gemms(
     ``M_r``.
     """
     if (
-        not True
-        or not m_values
+        not m_values
         or device is None
         or device.type != "cuda"
         or not torch.cuda.is_available()
@@ -1819,9 +1809,6 @@ def calibrate_powercap_gemm_rates(
     warm_s = max(0.05, float(_ASYM_CAL_WARM_S))
     meas_s = max(0.05, float(_ASYM_CAL_MEAS_S))
     tail_s = max(0.0, float(_ASYM_CAL_TAIL_S))
-    raw_warm_iters = ""
-    raw_meas_iters = ""
-    raw_tail_iters = ""
 
     rank = dist.get_rank(group)
     with torch.cuda.device(device), torch.inference_mode():
@@ -1877,39 +1864,22 @@ def calibrate_powercap_gemm_rates(
             torch.mm(op_a, op_b, out=op_c)
         torch.cuda.synchronize(device)
 
-        if raw_warm_iters and raw_meas_iters:
-            warm_iters = max(1, int(raw_warm_iters))
-            meas_iters = max(1, int(raw_meas_iters))
-            tail_iters = max(0, int(raw_tail_iters)) if raw_tail_iters else _ASYM_CAL_TAIL_ITERS
-        else:
-            ev_p0 = torch.cuda.Event(enable_timing=True)
-            ev_p1 = torch.cuda.Event(enable_timing=True)
-            ev_p0.record()
-            for _ in range(pilot_iters):
-                for op_a, op_b, op_c in gemm_ops:
-                    torch.mm(op_a, op_b, out=op_c)
-            ev_p1.record()
-            torch.cuda.synchronize(device)
-            pilot_ms = torch.tensor(
-                [max(float(ev_p0.elapsed_time(ev_p1)), 1e-3)], dtype=torch.float64, device=device
-            )
-            dist.all_reduce(pilot_ms, op=dist.ReduceOp.MAX, group=group)
-            sec_per_iter = max((float(pilot_ms.item()) / 1000.0) / float(pilot_iters), 1e-6)
-            warm_iters = (
-                max(1, int(raw_warm_iters))
-                if raw_warm_iters
-                else max(1, int(round(warm_s / sec_per_iter)))
-            )
-            meas_iters = (
-                max(1, int(raw_meas_iters))
-                if raw_meas_iters
-                else max(1, int(round(meas_s / sec_per_iter)))
-            )
-            tail_iters = (
-                max(0, int(raw_tail_iters))
-                if raw_tail_iters
-                else (max(1, int(round(tail_s / sec_per_iter))) if tail_s > 0.0 else 0)
-            )
+        ev_p0 = torch.cuda.Event(enable_timing=True)
+        ev_p1 = torch.cuda.Event(enable_timing=True)
+        ev_p0.record()
+        for _ in range(pilot_iters):
+            for op_a, op_b, op_c in gemm_ops:
+                torch.mm(op_a, op_b, out=op_c)
+        ev_p1.record()
+        torch.cuda.synchronize(device)
+        pilot_ms = torch.tensor(
+            [max(float(ev_p0.elapsed_time(ev_p1)), 1e-3)], dtype=torch.float64, device=device
+        )
+        dist.all_reduce(pilot_ms, op=dist.ReduceOp.MAX, group=group)
+        sec_per_iter = max((float(pilot_ms.item()) / 1000.0) / float(pilot_iters), 1e-6)
+        warm_iters = max(1, int(round(warm_s / sec_per_iter)))
+        meas_iters = max(1, int(round(meas_s / sec_per_iter)))
+        tail_iters = max(1, int(round(tail_s / sec_per_iter))) if tail_s > 0.0 else 0
 
         dist.barrier(group=group)
 
@@ -2052,7 +2022,6 @@ class H3SequenceSharder:
         need_shard = (
             self.allow_asymmetric
             and get_target_policy().default_asym_shard
-            and None is None
             and (force or not self.is_warmup_calibrated())
         )
         need_fmha = (
@@ -2096,67 +2065,16 @@ class H3SequenceSharder:
         sequence_length: int | None = None,
         force: bool = False,
     ) -> bool:
-        """Arm Request-0 calibration: prefers V7c uniform-work WARMUP cal, else legacy hot cal.
-
-        When ``H3_R5_CLOSED_LOOP_SHARD=1``, also arms lightweight tail-window Seg1 timing
-        on post-warmup requests so residual rank skew is closed in 1-2 requests.
-        """
-        if warmup_cal_enabled():
-            return self.begin_warmup_calibration_request(
-                num_steps=num_steps,
-                shard_rows=shard_rows,
-                device=device,
-                sequence_length=sequence_length,
-                force=force,
-            )
-        self.abort_hot_calibration_request()
-        if (
-            self.size <= 1
-            or not self.allow_asymmetric
-            or self.group is None
-            or not get_target_policy().default_asym_shard
-            or not False
-            or None is not None
-        ):
+        """Arm Request-0 uniform-work warmup calibration when enabled."""
+        if not warmup_cal_enabled():
             return False
-        if not force and (self._in_startup_warmup or self.is_hot_calibrated()):
-            return False
-        if (
-            not force
-            and sequence_length is not None
-            and int(sequence_length) < self.size * _ASYM_MIN_MEAN_ROWS
-        ):
-            return False
-        if (
-            device.type != "cuda"
-            or not torch.cuda.is_available()
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return False
-        min_steps = max(1, _ASYM_HOT_DEFAULT_MIN_STEPS)
-        if not force and int(num_steps) < min_steps:
-            return False
-        if int(num_steps) <= 0:
-            return False
-
-        window_cfg = max(1, _ASYM_HOT_DEFAULT_WINDOW_STEPS)
-        if int(num_steps) == 1:
-            start_step = 0
-        else:
-            window = min(window_cfg, max(1, int(num_steps) // 2))
-            start_step = max(0, int(num_steps) - window)
-
-        rec = _HotCalibrationRecorder(
-            device=device,
-            start_step=start_step,
-            end_step=int(num_steps),
+        return self.begin_warmup_calibration_request(
+            num_steps=num_steps,
             shard_rows=shard_rows,
+            device=device,
             sequence_length=sequence_length,
+            force=force,
         )
-        self._active_hot_recorder = rec
-        self._active_warmup_cal = False
-        set_hot_timing_recorder(rec)
-        return True
 
     def begin_hot_calibration_step(self, step_idx: int) -> None:
         rec = self._active_hot_recorder
@@ -2450,109 +2368,11 @@ class H3SequenceSharder:
         device: torch.device,
         min_samples: int | None = None,
     ) -> tuple[float, ...] | None:
-        """Finalize calibration at end of Request 0 (no-op if WARMUP cal already locked at Step 44)."""
+        """Finalize Request-0 warmup calibration if still armed."""
         if self._active_warmup_cal:
             return self.finalize_warmup_calibration_request(device=device, min_samples=min_samples)
-        rec = self._active_hot_recorder
-        self._active_hot_recorder = None
-        try:
-            set_hot_timing_recorder(None)
-            if rec is None or self.group is None:
-                return None
-            rec.end_step()
-
-            cache_key = self._cache_key()
-            torch.cuda.current_stream(device).synchronize()
-            trim_frac = _ASYM_HOT_DEFAULT_TRIM_FRAC
-            seg1_ms, seg2_ms, n_seg1, n_seg2 = rec.summarize_ms(trim_frac)
-
-            local_stats = torch.tensor(
-                [seg1_ms, seg2_ms, float(n_seg1), float(n_seg2)],
-                dtype=torch.float64,
-                device=device,
-            )
-            gathered = torch.empty((self.size, 4), dtype=torch.float64, device=device)
-            all_gather_single = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
-            all_gather_single(gathered.reshape(-1), local_stats, group=self.group)
-            stats_cpu = gathered.cpu().tolist()
-
-            ensure_u8_runtime_state().hot_calibrated_groups.add(cache_key)
-
-            eff_min_samples = (
-                max(1, _ASYM_HOT_DEFAULT_MIN_SAMPLES)
-                if min_samples is None
-                else max(1, int(min_samples))
-            )
-            seg1_all = [float(row[0]) for row in stats_cpu]
-            seg2_all = [float(row[1]) for row in stats_cpu]
-            n1_all = [int(round(float(row[2]))) for row in stats_cpu]
-            n2_all = [int(round(float(row[3]))) for row in stats_cpu]
-
-            valid_s2 = (
-                all(n >= eff_min_samples for n in n2_all)
-                and all(t > 0.0 and math.isfinite(t) for t in seg2_all)
-                and (max(seg2_all) / min(seg2_all)) <= 2.0
-            )
-            valid_s1 = (
-                rec.shard_rows is not None
-                and len(rec.shard_rows) == self.size
-                and all(n >= eff_min_samples for n in n1_all)
-                and all(t > 0.0 and math.isfinite(t) for t in seg1_all)
-                and (max(seg1_all) / min(seg1_all)) <= 2.0
-            )
-            if not valid_s1:
-                if self.rank == 0:
-                    logger.info(
-                        f"H3AsymShard[{cache_key}]: hot steady-state calibration skipped "
-                        f"(samples={n1_all}, min_samples={eff_min_samples}); retaining startup rates."
-                    )
-                return ensure_u8_runtime_state().calibrated_rates.get(cache_key)
-
-            assert rec.shard_rows is not None
-            hot_rates = infer_hot_rank_rates_from_timings(
-                rec.shard_rows,
-                seg1_all,
-                seg2_all if valid_s2 else None,
-            )
-
-            ema_alpha = max(
-                0.05,
-                min(1.0, _ASYM_HOT_DEFAULT_EMA_ALPHA),
-            )
-            prior = ensure_u8_runtime_state().calibrated_rates.get(cache_key)
-            if ema_alpha < 1.0 and prior is not None and len(prior) == self.size:
-                mean_p = sum(prior) / float(self.size)
-                rel_p = [r / mean_p for r in prior]
-                blended = [
-                    (1.0 - ema_alpha) * p + ema_alpha * h
-                    for p, h in zip(rel_p, hot_rates, strict=True)
-                ]
-                mean_b = sum(blended) / float(self.size)
-                final_rates = tuple(r / mean_b for r in blended)
-            else:
-                final_rates = hot_rates
-
-            ensure_u8_runtime_state().calibrated_rates[cache_key] = final_rates
-            _invalidate_group_partition_cache(cache_key)
-
-            if self.rank == 0:
-                s1_fmt = [round(t, 4) for t in seg1_all]
-                s2_fmt = [round(t, 4) for t in seg2_all] if valid_s2 else []
-                rel_fmt = [round(r, 4) for r in final_rates]
-                prior_fmt = (
-                    [round(r / (sum(prior) / float(self.size)), 4) for r in prior]
-                    if prior is not None and len(prior) == self.size
-                    else []
-                )
-                logger.info(
-                    f"H3AsymShard[{cache_key}]: hot steady-state calibrated "
-                    f"(steps={rec.start_step_idx}..{rec.end_step_idx - 1}, samples={min(n1_all)}, "
-                    f"req0_M={list(rec.shard_rows)}, seg1_ms={s1_fmt}, seg2_ms={s2_fmt}, "
-                    f"cold_rel={prior_fmt} -> hot_rel={rel_fmt})."
-                )
-            return final_rates
-        finally:
-            set_hot_timing_recorder(None)
+        self.abort_hot_calibration_request()
+        return None
 
     def resolve_partition(
         self,
@@ -2572,21 +2392,7 @@ class H3SequenceSharder:
             self._last_shard_rows[sequence_length] = uniform
             return padded, uniform, shard_offsets_from_rows(uniform)
 
-        override = None
-        if override is not None:
-            override_sum = sum(override)
-            if (
-                override_sum >= sequence_length
-                and (override_sum - sequence_length) < _ASYM_ALIGN_ROWS
-            ):
-                padded, shard_rows = override_sum, override
-            else:
-                padded, shard_rows = compute_asymmetric_shard_rows(
-                    sequence_length,
-                    [float(v) for v in override],
-                    allow_uniform_fallback=False,
-                )
-        elif (
+        if (
             sequence_length < self.size * _ASYM_MIN_MEAN_ROWS
             or device is None
             or device.type != "cuda"

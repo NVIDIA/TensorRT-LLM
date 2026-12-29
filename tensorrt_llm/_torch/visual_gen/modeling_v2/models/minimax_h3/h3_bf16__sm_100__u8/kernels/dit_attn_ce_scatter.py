@@ -84,7 +84,6 @@ from .ulysses_p2p_scatter import (
     get_registered_group,
     h3_ulysses_p2p_out,
     h3_ulysses_p2p_out_deleg,
-    h3_ulysses_p2p_out_var_heads,
 )
 
 if _TRITON_AVAILABLE:
@@ -1110,9 +1109,7 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
             hot_fmha_record_end(x.device, exec_ctx)
             return h3_ulysses_p2p_out_deleg(o_rag, ws, deleg_plan, shard_rows, local_rows)
 
-    # --- Uniform / Round-4 Contiguous Whole-Head + Feature 1/2/3 Path ---
-    whole_head_plan = None
-
+    # --- Uniform / Round-4 Path ---
     exec_ctx = record_fmha_execution(
         group_name=group_name,
         world_size=WORLD_SIZE,
@@ -1123,13 +1120,8 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
     use_fused_norm_v2 = r4_fused_qk_norm_v2_enabled()
     fused_partials = None
     rank_m_tiles = None
-    global_head_offset: int | None = None
-    r4_eligible = (whole_head_plan is not None or use_fused_norm_v2) and _QKV_CUTE_AVAILABLE
-    hc_tuple = (
-        whole_head_plan.head_counts
-        if whole_head_plan is not None
-        else (HEADS_PER_RANK,) * WORLD_SIZE
-    )
+    r4_eligible = use_fused_norm_v2 and _QKV_CUTE_AVAILABLE
+    hc_tuple = (HEADS_PER_RANK,) * WORLD_SIZE
     if r4_eligible:
         max_h_r4 = max(int(c) for c in hc_tuple)
         max_payload_r4 = 3 * 1 * max_h_r4 * total_seq * HEAD_DIM * 2
@@ -1160,8 +1152,6 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
             rt_state.r4_ws_preflight_cache[pre_cache_key] = local_ws_ok
         if not local_ws_ok:
             r4_eligible = False
-            whole_head_plan = None
-            global_head_offset = None
             use_fused_norm_v2 = False
     if r4_eligible:
         try:
@@ -1179,17 +1169,11 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
                 s_total=total_seq,
                 shard_rows_spec=shard_rows_spec,
             )
-            if whole_head_plan is not None:
-                ws_rank_chk = _get_workspace(group_name, x.device)
-                if ws_rank_chk is not None:
-                    global_head_offset = whole_head_plan.rank_offset(ws_rank_chk.rank)
         except R4P2PPreflightUnavailableError as exc:
             logger.warning(
                 f"H3Round4 qkv_qk_rope_p2p_cute_r4 preflight unavailable before slot reservation ({exc}); "
                 "falling back cleanly to stock QKV+collective."
             )
-            whole_head_plan = None
-            global_head_offset = None
             fused_partials = None
             rank_m_tiles = None
             qkv = qkv_qk_rope_p2p_cute(
@@ -1249,7 +1233,7 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
                 local_rows=local_rows,
                 world_size=WORLD_SIZE,
                 shard_rows=shard_rows,
-                global_head_offset=global_head_offset,
+                global_head_offset=None,
                 full_heads=NUM_HEADS,
                 fused_norm_partials=fused_partials,
                 rank_m_tiles=rank_m_tiles,
@@ -1278,7 +1262,7 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
                 local_rows=local_rows,
                 world_size=WORLD_SIZE,
                 shard_rows=shard_rows,
-                global_head_offset=global_head_offset,
+                global_head_offset=None,
                 full_heads=NUM_HEADS,
                 fused_norm_partials=fused_partials,
                 rank_m_tiles=rank_m_tiles,
@@ -1298,21 +1282,6 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
             rank_m_tiles=rank_m_tiles,
         )
         hot_fmha_record_end(x.device, exec_ctx)
-        if whole_head_plan is not None and global_head_offset is not None:
-            max_peer_rows = max(shard_rows) if shard_rows else 0
-            ws_out = _get_workspace(
-                group_name, x.device, req_out_bytes=max_peer_rows * NUM_HEADS * HEAD_DIM * 2
-            )
-            if ws_out is not None:
-                return h3_ulysses_p2p_out_var_heads(
-                    out,
-                    ws_out,
-                    shard_rows,
-                    local_rows,
-                    global_head_offset=global_head_offset,
-                    full_heads=NUM_HEADS,
-                    heads_first=False,
-                )
         return h3_ulysses_p2p_out(
             out,
             group_name,
@@ -1343,21 +1312,6 @@ def h3_ulysses_qkv_dit_attn_out_p2p(
             .contiguous()
         )
     hot_fmha_record_end(x.device, exec_ctx)
-    if whole_head_plan is not None and global_head_offset is not None:
-        max_peer_rows = max(shard_rows) if shard_rows else 0
-        ws_out = _get_workspace(
-            group_name, x.device, req_out_bytes=max_peer_rows * NUM_HEADS * HEAD_DIM * 2
-        )
-        if ws_out is not None:
-            return h3_ulysses_p2p_out_var_heads(
-                out,
-                ws_out,
-                shard_rows,
-                local_rows,
-                global_head_offset=global_head_offset,
-                full_heads=NUM_HEADS,
-                heads_first=False,
-            )
     return h3_ulysses_p2p_out(
         out,
         group_name,

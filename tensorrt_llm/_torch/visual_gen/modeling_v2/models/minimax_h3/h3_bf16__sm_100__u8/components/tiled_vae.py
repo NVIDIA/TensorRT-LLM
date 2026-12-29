@@ -1057,9 +1057,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
 
         del hot_sm_clock_mhz
         rate_source_req = "measured"
-        use_nvml_clocks = False
         vid_ms = live_vid_ms
-        sync_samples_ms: list[float] = []
         fixed_overhead_ms = _env_vae_fixed_overhead_ms()
         local_ms_per_tile = max(vid_ms - fixed_overhead_ms, 1e-3) / max(1, n_local)
         local_hot_clk_mhz = 0.0
@@ -1092,13 +1090,12 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         stats_cpu = gathered_stats.cpu().tolist()
 
         ms_per_tile_meas = [float(row[0]) for row in stats_cpu]
-        hot_clks_all = [float(row[4]) for row in stats_cpu]
         mem_caps_all = [int(row[5]) for row in stats_cpu]
         per_rank_mem_caps = mem_caps_all if any(c > 0 for c in mem_caps_all) else None
 
         eff_ms_per_tile, rate_mode = _compute_effective_ms_per_tile(
             ms_per_tile_meas,
-            hot_clks_all if use_nvml_clocks else None,
+            None,
             rate_source=rate_source_req,
         )
         rank0_only_calib = bool(calib.get("rank0_only", False))
@@ -1186,29 +1183,14 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         if rank == 0:
             meas_str = ", ".join(f"{t:.3f}" for t in ms_per_tile_meas)
             max_extra_str = "unconstrained" if env_max_extra is None else str(env_max_extra)
-            if rate_mode == "measured":
-                logger.info(
-                    f"MiniMax-H3 Video VAE silicon-aware tile rebalance (measured, "
-                    f"sync_waves={len(sync_samples_ms)}, fixed={fixed_overhead_ms:.2f}ms, "
-                    f"max_extra={max_extra_str}): "
-                    f"ms/tile=[{meas_str}] audio={owner_audio_ms:.2f}ms ag={pure_ag_ms:.2f}ms "
-                    f"stitch0={owner_stitch_ms:.2f}ms | counts {list(baseline_counts)} -> "
-                    f"{list(optimal_counts)} (pred {base_cost_ms:.2f}ms -> {opt_cost_ms:.2f}ms, "
-                    f"delta {opt_cost_ms - base_cost_ms:.2f}ms)"
-                )
-            else:
-                eff_str = ", ".join(f"{t:.3f}" for t in eff_ms_per_tile)
-                clk_str = ", ".join(f"{c:.0f}" for c in hot_clks_all)
-                logger.info(
-                    f"MiniMax-H3 Video VAE clock-aware tile rebalance ({rate_mode}, "
-                    f"sync_waves={len(sync_samples_ms)}, fixed={fixed_overhead_ms:.2f}ms, "
-                    f"max_extra={max_extra_str}): "
-                    f"meas_ms/tile=[{meas_str}] clks_mhz=[{clk_str}] eff_ms/tile=[{eff_str}] "
-                    f"audio={owner_audio_ms:.2f}ms ag={pure_ag_ms:.2f}ms stitch0={owner_stitch_ms:.2f}ms | "
-                    f"counts {list(baseline_counts)} -> {list(optimal_counts)} "
-                    f"(pred {base_cost_ms:.2f}ms -> {opt_cost_ms:.2f}ms, "
-                    f"delta {opt_cost_ms - base_cost_ms:.2f}ms)"
-                )
+            logger.info(
+                f"MiniMax-H3 Video VAE silicon-aware tile rebalance ({rate_mode}, "
+                f"fixed={fixed_overhead_ms:.2f}ms, max_extra={max_extra_str}): "
+                f"ms/tile=[{meas_str}] audio={owner_audio_ms:.2f}ms ag={pure_ag_ms:.2f}ms "
+                f"stitch0={owner_stitch_ms:.2f}ms | counts {list(baseline_counts)} -> "
+                f"{list(optimal_counts)} (pred {base_cost_ms:.2f}ms -> {opt_cost_ms:.2f}ms, "
+                f"delta {opt_cost_ms - base_cost_ms:.2f}ms)"
+            )
         return optimal_counts
 
     def _decode(self, z: torch.Tensor) -> torch.Tensor | None:
