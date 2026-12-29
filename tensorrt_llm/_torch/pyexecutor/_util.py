@@ -2872,8 +2872,28 @@ class KvCacheCreator:
         # When disaggregated completion reservation clamps max_seq_len at
         # startup, _clamp_max_seq_len_to_completion_pool requires
         # (cap_blocks - int(enable_block_reuse)) * tokens_per_block - headroom > 0.
+        # Under explicit GUARANTEED_NO_EVICT, the completion ledger applies the
+        # resume watermark to whole physical slots: floor(float32(resume_util) * slots) >= 1.
+        guaranteed_no_evict = False
         try:
-            if (getattr(self, "_is_disagg", False)
+            sched_cfg = getattr(getattr(self, "_llm_args", None),
+                                "scheduler_config", None)
+            if isinstance(sched_cfg, SchedulerConfig):
+                guaranteed_no_evict = _honours_guaranteed_no_evict(sched_cfg)
+        except Exception:
+            guaranteed_no_evict = False
+
+        resume_util = getattr(cfg, "max_util_for_resume", None)
+        if guaranteed_no_evict and isinstance(
+                resume_util, (int, float)) and 0 < resume_util <= 1:
+            # Find the smallest integer slot count whose whole-slot watermark
+            # floor(float32(resume_util) * slots) leaves at least 1 admissible block.
+            resume_util_f32 = float(np.float32(resume_util))
+            while math.floor(resume_util_f32 * min_blocks) < 1:
+                min_blocks += 1
+
+        try:
+            if (not guaranteed_no_evict and getattr(self, "_is_disagg", False)
                     and getattr(self, "_max_beam_width", 1) == 1 and getattr(
                         getattr(self, "_mapping", None), "pp_size", 1) == 1
                     and getattr(cfg, "host_cache_size", None) in (None, 0)
@@ -2908,7 +2928,6 @@ class KvCacheCreator:
         page_bytes = kv_cost.slope * tokens_per_block
         target_usable = (kv_cost.intercept + min_blocks * page_bytes
                          if page_bytes > 0 else max(1, kv_cost.intercept + 1))
-        resume_util = getattr(cfg, "max_util_for_resume", None)
         if isinstance(resume_util, (int, float)) and 0 < resume_util <= 1:
             min_bytes = int(math.ceil(target_usable / resume_util))
             while int(min_bytes * resume_util) < target_usable:
@@ -2988,12 +3007,9 @@ class KvCacheCreator:
             self._cache_transceiver_config)
         effective_bounce_reserve = 0
         if bounce_reserve > 0:
-            budget_without_bounce = int(free_mem * fraction)
             min_usable_bytes = self._min_usable_kv_budget_bytes()
-            required_budget = (min_usable_bytes if budget_without_bounce
-                               >= min_usable_bytes else 1)
             budget_with_bounce = int((free_mem - bounce_reserve) * fraction)
-            if bounce_reserve < free_mem and budget_with_bounce >= required_budget:
+            if bounce_reserve < free_mem and budget_with_bounce >= min_usable_bytes:
                 effective_bounce_reserve = bounce_reserve
                 logger.info(
                     f"Helix CP: reserving {bounce_reserve / GB:.2f} GiB for "
@@ -3003,7 +3019,7 @@ class KvCacheCreator:
                     "Helix CP: skipping optional NIXL bounce reserve "
                     f"({bounce_reserve / GB:.2f} GiB) because it would leave "
                     f"insufficient KV cache budget ({budget_with_bounce} B < "
-                    f"{required_budget} B, free_mem={free_mem / GB:.2f} GiB); "
+                    f"{min_usable_bytes} B, free_mem={free_mem / GB:.2f} GiB); "
                     "the transfer agent falls back to standard per-descriptor "
                     "NIXL when the bounce arena does not fit.")
         budget_bytes = int((free_mem - effective_bounce_reserve) * fraction)
@@ -3296,16 +3312,12 @@ class KvCacheCreator:
             # worker.
             remaining_without_bounce = (total_gpu_memory - peak_memory +
                                         allocated_bytes)
-            budget_without_bounce = (int(remaining_without_bounce * fraction) -
-                                     drafter_reserve - indexer_workspace_memory)
             remaining_with_bounce = remaining_without_bounce - bounce_reserve
             budget_after_mandatory = (int(remaining_with_bounce * fraction) -
                                       drafter_reserve -
                                       indexer_workspace_memory)
             min_usable_bytes = self._min_usable_kv_budget_bytes(
                 self._kv_cache_config)
-            required_budget = (min_usable_bytes if budget_without_bounce
-                               >= min_usable_bytes else 1)
             mla_reserve_with_bounce = 0.0
             mla_fits = budget_after_mandatory > ctx_mla_floor
             if mla_fits and kv_cost_for_floor is not None and w_bytes_per_token > 0 and kv_len_cap:
@@ -3324,7 +3336,7 @@ class KvCacheCreator:
                     mla_fits = False
             post_mla_budget = int(budget_after_mandatory -
                                   mla_reserve_with_bounce)
-            if mla_fits and post_mla_budget >= required_budget:
+            if mla_fits and post_mla_budget >= min_usable_bytes:
                 peak_memory += bounce_reserve
                 logger.info(
                     f"Reserving {bounce_reserve / GB:.2f} GiB for the NIXL "
