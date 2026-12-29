@@ -262,6 +262,11 @@ def test_measured_lend_counts_each_egm_segment(tmp_path):
         shd.plan_shares(0, 0, [0, 1], 0, 4), node, measured=shd.MeasuredAuto(), probes=probes
     )
     segments = []
+    donor._meminfo, meminfo = (lambda _node: {}), donor._meminfo
+    assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 0  # no socket room: no setup
+    assert "memory is unreadable" in segments[0]["failures"][0]["error"]
+    assert not donor._registrations
+    donor._meminfo, segments = meminfo, []
     assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 10 * GIB
     assert donor._auto_lent == 10 * GIB and segments[0]["bytes"] == 10 * GIB
     assert donor._auto_lend_egm_locked(0, 3 * GIB, segments) == 3 * GIB
@@ -1066,9 +1071,9 @@ def test_an_error_after_a_measured_segment_registers_publishes_the_stop_with_it(
     assert unit["lent"] == 8 * GIB and unit["egm_uncharged"] is True
 
 
-@pytest.mark.parametrize("failed_writes", [0, 1])
+@pytest.mark.parametrize(("failed_writes", "auto"), [(0, False), (1, False), (0, True)])
 def test_a_fixed_donors_uncharged_segment_stops_a_measured_donor_of_the_job(
-    logs, tmp_path, monkeypatch, failed_writes
+    logs, tmp_path, monkeypatch, failed_writes, auto
 ):
     monkeypatch.delenv("SLURM_JOB_ID", raising=False)
     # A publication the registry refuses is retried until it lands.
@@ -1085,11 +1090,16 @@ def test_a_fixed_donors_uncharged_segment_stops_a_measured_donor_of_the_job(
     node = Node()
     owner_driver = Driver(node, {0: 10**15, 1: 10**15}, charge=0.25)
     owner = make_donor(
-        [shd.DonorShare(0, 8 * GIB, 0)], node, owner_driver, node_lock=str(tmp_path / "node.lock")
+        [shd.DonorShare(0, 8 * GIB, 0)],
+        node,
+        owner_driver,
+        node_lock=str(tmp_path / "node.lock"),
+        **({"late_auto": _late_auto()} if auto else {}),
     )
     owner.start_startup()
     owner.wait_startup()
-    assert owner._egm_stop is None  # the fixed donor lends on
+    # A fixed donor lends on; an AUTO one stops and publishes alike.
+    assert owner._egm_stop == ("egm_uncharged" if auto else None)
     path = str(tmp_path / shd.REGISTRY_NAME.format(uid=os.getuid()))
     for _ in range(500):
         if owner._fixed_unpublished is None:

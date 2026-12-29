@@ -1198,14 +1198,15 @@ def _read_meminfo(path: str) -> Dict[str, int]:
 def node_used_nonfile(path: str = "/proc/meminfo") -> Optional[int]:
     """Node memory in use that reclaim cannot free, or None when unreadable.
 
-    It is the total less free memory, buffers and page cache, plus the shared
-    memory that the page cache includes.
+    It is the total less free memory, buffers and the page cache reclaim can
+    free: shared memory and mlocked pages (``Unevictable``) stay counted, as in
+    `node_obtainable_bytes`.
     """
     info = _read_meminfo(path)
     if not all(k in info for k in ("MemTotal", "MemFree", "Cached", "Shmem")):
         return None
-    used = info["MemTotal"] - info["MemFree"] - info.get("Buffers", 0) - info["Cached"]
-    return max(0, used + info["Shmem"])
+    cache = max(0, info["Cached"] - info["Shmem"] - info.get("Unevictable", 0))
+    return max(0, info["MemTotal"] - info["MemFree"] - info.get("Buffers", 0) - cache)
 
 
 def node_gpu_count(
@@ -1375,6 +1376,16 @@ class NodeRegistry:
         except OSError:
             return ""
 
+    @staticmethod
+    def _start_time(pid: int) -> Optional[str]:
+        """The process's start time (``/proc/<pid>/stat`` field 22), which tells a
+        reused PID apart; None when unreadable."""
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as handle:
+                return handle.read().rsplit(b")", 1)[1].split()[19].decode()
+        except (OSError, IndexError, UnicodeDecodeError):
+            return None
+
     def _all_live(self) -> Dict[str, Dict[str, Any]]:
         """Every job's entries, without those that are provably gone.
 
@@ -1405,6 +1416,10 @@ class NodeRegistry:
                     continue
                 except PermissionError:
                     pass
+                start = self._start_time(unit["pid"])
+                if unit.get("start") is not None and start is not None and start != unit["start"]:
+                    self._owner_alive(unit.get("live"))  # the PID was reused: gone
+                    continue
             else:
                 # A process this namespace cannot see, of any job (a killed
                 # container leaves its entry): kept while its owner refreshes it.
@@ -1432,6 +1447,7 @@ class NodeRegistry:
             "job": self.job,
             "pid": os.getpid(),
             "ns": self._pid_namespace(),
+            "start": self._start_time(os.getpid()),
             "ts": time.time(),
             "live": self._hold_live(key),
         }
@@ -1870,6 +1886,7 @@ class StoreHostDonor:
         self._job_memory = job_memory if job_memory is not None else _default_job_memory
         self._node_lock_path = "" if node_lock is _DEFAULT_LOCK else node_lock
         self.measured = measured
+        self._measured_lending = False  # set while a measured pass allocates
         self._probes = replace(probes) if probes is not None else MeasuredProbes()
         if self._probes.registry_path == "":
             lock = node_lock_path()[0] if self._node_lock_path == "" else self._node_lock_path
@@ -1994,6 +2011,10 @@ class StoreHostDonor:
         kept = NODE_HEADROOM_BYTES + (self._socket_margin() + spare if auto else 0)
         info = self._meminfo(node)
         obtainable = node_obtainable_bytes(info)
+        if self._measured_lending and obtainable is None:  # a node budget is no socket room
+            raise _NoRoom(
+                f"{LOG_TAG}: NUMA node {node} memory is unreadable; holding a measured lend"
+            )
         if auto and obtainable is None:
             # An optional AUTO allocation needs the socket's room established.
             raise _NoRoom(
@@ -2429,6 +2450,8 @@ class StoreHostDonor:
                     # into it twice.
                     self._egm_stop = "egm_uncharged"
                     self._mark_uncharged()
+                    if self.measured is None:  # an AUTO donor: other servers' measured donors
+                        self._publish_fixed_uncharged(job_after_info.get("path"))
                     log = logger.error
                 log(
                     f"{EGM_TAG}_UNCHARGED "
@@ -3322,7 +3345,7 @@ class StoreHostDonor:
             logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
 
     def _publish_fixed_uncharged(self, cgroup_path: Optional[str]) -> None:
-        """Publish a fixed-size donor's uncharged segment to the job's measured
+        """Publish a fixed-size or AUTO donor's uncharged segment to the job's measured
         donors on the node, whose cgroup reading misses it (node lock held).
         Weight 0: it moves no budget, it only stops their lending."""
         registry = self._auto_registry()
@@ -3567,26 +3590,34 @@ class StoreHostDonor:
             # transfer buffer: both come out of the decided amount.
             size = each if base is not None else each - self.local_buffer_size
             obtainable = node_obtainable_bytes(self._meminfo(node))
-            if obtainable is not None:
-                spare = obtainable - NODE_HEADROOM_BYTES
-                size = min(size, spare if base is not None else spare - self.local_buffer_size)
+            if obtainable is None:  # a node budget is no room on this socket: retried
+                unreadable = {"numa_node": node, "error": "NUMA memory unreadable"}
+                segments.append({"numa_node": node, "bytes": 0, "failures": [unreadable]})
+                continue
+            spare = obtainable - NODE_HEADROOM_BYTES
+            size = min(size, spare if base is not None else spare - self.local_buffer_size)
             size = max(0, size) // m.granularity * m.granularity
             if size < m.granularity:
                 segments.append({"numa_node": node, "bytes": 0, "obtainable": obtainable})
                 continue
             reg = _Registration(f"late_auto{self._auto_passes}", DonorShare(node, 0, size), size)
+            segment: Dict[str, Any] = {"numa_node": node}
+            self._measured_lending = True
             try:
                 if base is not None:
                     self._mount_on_locked(base, reg)
                 else:
                     self._open_client_locked(reg)
+            except _NoRoom as error:  # refused at the final check: recorded, retried
+                segment["failures"] = [{"numa_node": node, "error": str(error)}]
             finally:
+                self._measured_lending = False
                 registered = reg in self._registrations
                 if registered:
                     self._auto_lent += reg.bytes
                     lent += reg.bytes
                     self._auto_put()
-            segments.append({"numa_node": node, "bytes": reg.bytes if registered else 0})
+            segments.append({**segment, "bytes": reg.bytes if registered else 0})
         return lent, segments
 
     def _auto_lend_egm_locked(self, node: int, size: int, segments: List[Dict[str, Any]]) -> int:
@@ -3601,7 +3632,13 @@ class StoreHostDonor:
             self._auto_lent += nbytes
             self._auto_put()
 
-        summary = self._lend_egm_locked(f"late_auto{self._auto_passes}", node, size, on_lent=count)
+        self._measured_lending = True
+        try:
+            summary = self._lend_egm_locked(
+                f"late_auto{self._auto_passes}", node, size, on_lent=count
+            )
+        finally:
+            self._measured_lending = False
         segments.extend(summary["segments"])
         if summary["lent"] < summary["planned"]:
             short = summary["planned"] - summary["lent"]
