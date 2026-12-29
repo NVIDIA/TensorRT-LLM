@@ -567,9 +567,52 @@ def test_prefetch_one_file_resumes_reads_after_partial_populate(tmp_path, monkey
     assert sum(reported) == len(payload)
 
 
-def test_prefetch_one_file_missing_file_is_noop():
-    # Missing files must be silently skipped (no exception).
-    HfWeightLoader()._prefetch_one_file("/nonexistent/model.safetensors")
+def test_prefetch_one_file_raises_when_the_file_cannot_be_read():
+    # The caller records the error, so a file that was not read does not
+    # count as prefetched.
+    with pytest.raises(FileNotFoundError):
+        HfWeightLoader()._prefetch_one_file("/nonexistent/model.safetensors")
+
+
+def test_prefetch_status_is_native_when_a_file_cannot_be_read(tmp_path, monkeypatch):
+    # A file can become unreadable after the prefetch reads its size. The I/O
+    # status must then report effective=native and give the read error.
+    monkeypatch.delenv("TRTLLM_HF_WEIGHT_CACHE", raising=False)
+    monkeypatch.delenv("TLLM_OVERRIDE_LAYER_NUM", raising=False)
+    monkeypatch.setattr(wl, "ENABLE_MULTI_DEVICE", False)
+    # CPU-only CI has no CUDA device from which local_mpi_rank can derive a rank.
+    monkeypatch.setattr(wl, "local_mpi_rank", lambda: 0)
+    monkeypatch.setattr(wl, "local_mpi_size", lambda: 1)
+
+    checkpoint_dir = tmp_path / "foo"
+    checkpoint_dir.mkdir()
+    shard = checkpoint_dir / "model.safetensors"
+    shard.write_bytes(b"\0" * 4096)
+
+    def remove_the_shard_after_the_size_check():
+        shard.unlink()
+        return 1 << 40  # plenty of host memory
+
+    loader = HfWeightLoader()
+    with (
+        mock.patch.object(
+            loader,
+            "_map_safetensors_files",
+            return_value=ConsumableWeightsDict({"foo.weight": object()}),
+        ),
+        mock.patch.object(
+            HfWeightLoader,
+            "_get_local_available_host_memory",
+            side_effect=remove_the_shard_after_the_size_check,
+        ),
+    ):
+        loader.load_weights(str(checkpoint_dir), mapping=Mapping())
+
+    status = loader.last_checkpoint_io_status
+    assert status.selected == "prefetch"
+    assert status.effective == "native"
+    assert "reading the checkpoint files failed" in status.fallback_reason
+    assert str(shard) in status.fallback_reason
 
 
 def test_prefetch_one_file_logs_partial_populate_once(tmp_path, monkeypatch):

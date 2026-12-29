@@ -1577,41 +1577,43 @@ class HfWeightLoader(BaseWeightLoader):
             self,
             file_name: str,
             report_progress: Callable[[int], None] | None = None) -> None:
-        if os.path.exists(file_name):
-            logger.info(f"Prefetching {file_name} to memory...")
-            populated = populate_file_pages(file_name,
-                                            _PREFETCH_CHUNK_SIZE_BYTES,
-                                            report_progress)
-            # Chunked reads resume from wherever population stopped: from
-            # zero when MADV_POPULATE_READ is unsupported, reading nothing
-            # when population already covered the whole file.
-            read_back = self._read_file_in_chunks(file_name, populated,
-                                                  report_progress)
-            # Gate the fallback log on bytes actually read so a fully
-            # populated (or empty) file never logs, and name the cause:
-            # a partial populate would otherwise silently pay for both a
-            # populate and a chunked read of the remainder on every file.
-            should_log = False
-            if read_back > 0:
-                with _PREFETCH_FALLBACK_LOG_LOCK:
-                    should_log = not _PREFETCH_FALLBACK_LOGGED.is_set()
-                    if should_log:
-                        _PREFETCH_FALLBACK_LOGGED.set()
-            if should_log:
-                if populated == 0:
-                    logger.info(
-                        "madvise(MADV_POPULATE_READ) did not populate "
-                        f"{file_name} (kernel < 5.14, filesystem without "
-                        "mmap support, or open/mmap failure; enable debug "
-                        "logging for the errno); prefetching via chunked "
-                        "reads.")
-                else:
-                    logger.info(
-                        "madvise(MADV_POPULATE_READ) stopped after "
-                        f"{populated} bytes of {file_name} (enable debug "
-                        "logging for the errno); finishing affected files "
-                        "via chunked reads.")
-            logger.info(f"Finished prefetching {file_name}.")
+        """Read one file into the page cache.
+
+        Raises:
+            OSError: the file cannot be opened or read. The caller records
+                the error, so the I/O status does not report a prefetch.
+        """
+        logger.info(f"Prefetching {file_name} to memory...")
+        populated = populate_file_pages(file_name, _PREFETCH_CHUNK_SIZE_BYTES,
+                                        report_progress)
+        # Chunked reads resume from wherever population stopped: from
+        # zero when MADV_POPULATE_READ is unsupported, reading nothing
+        # when population already covered the whole file.
+        read_back = self._read_file_in_chunks(file_name, populated,
+                                              report_progress)
+        # Gate the fallback log on bytes actually read so a fully
+        # populated (or empty) file never logs, and name the cause:
+        # a partial populate would otherwise silently pay for both a
+        # populate and a chunked read of the remainder on every file.
+        should_log = False
+        if read_back > 0:
+            with _PREFETCH_FALLBACK_LOG_LOCK:
+                should_log = not _PREFETCH_FALLBACK_LOGGED.is_set()
+                if should_log:
+                    _PREFETCH_FALLBACK_LOGGED.set()
+        if should_log:
+            if populated == 0:
+                logger.info("madvise(MADV_POPULATE_READ) did not populate "
+                            f"{file_name} (kernel < 5.14, filesystem without "
+                            "mmap support, or open/mmap failure; enable debug "
+                            "logging for the errno); prefetching via chunked "
+                            "reads.")
+            else:
+                logger.info("madvise(MADV_POPULATE_READ) stopped after "
+                            f"{populated} bytes of {file_name} (enable debug "
+                            "logging for the errno); finishing affected files "
+                            "via chunked reads.")
+        logger.info(f"Finished prefetching {file_name}.")
 
     @staticmethod
     def _read_file_in_chunks(
@@ -1646,6 +1648,8 @@ class HfWeightLoader(BaseWeightLoader):
         """
         Prefetch safetensors files to memory so that the weight loading will be much faster.
         When multiple ranks run in parallel, each rank will prefetch some files.
+        If this rank cannot read one of its files, it reads its other files
+        and then raises the ``OSError``.
         """
         # Find out the files to prefetch for the current rank.
         # Each rank loads files with indices local_rank, local_rank + local_mpi_size, local_rank + 2*local_mpi_size, etc.
@@ -1685,7 +1689,7 @@ class HfWeightLoader(BaseWeightLoader):
             try:
                 total_size += os.path.getsize(file_name)
             except OSError:
-                pass  # Missing files are tolerated, as in _prefetch_one_file.
+                pass  # _prefetch_one_file raises the error of this file.
         progress_lock = threading.Lock()
         prefetched_size = 0
         last_log_time = time.monotonic()
