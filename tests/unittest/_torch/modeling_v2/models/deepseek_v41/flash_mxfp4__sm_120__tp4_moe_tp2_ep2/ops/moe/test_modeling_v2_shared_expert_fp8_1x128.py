@@ -97,7 +97,9 @@ def test_loaded_pieces_decode_to_the_checkpoint_slices():
             118, 124, (rows // 32, groups), generator=gen, device=DEV, dtype=torch.uint8
         )
         e = e.repeat_interleave(cols // 32 // groups, dim=1)
-        ckpt[f"{w}.weight"], ckpt[f"{w}.scale"] = q.cpu(), e.cpu().view(torch.float8_e8m0fnu)
+        # Exercise both raw exponent bytes and typed UE8M0 in the real target loader.
+        dtype = torch.float8_e8m0fnu if w == "w3" else torch.uint8
+        ckpt[f"{w}.weight"], ckpt[f"{w}.scale"] = q.cpu(), e.cpu().view(dtype)
         s = torch.exp2(e.float() - 127.0).repeat_interleave(32, 0).repeat_interleave(32, 1)
         dense[w] = q.float() * s
     for rank in range(tp):

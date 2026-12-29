@@ -1552,29 +1552,24 @@ def test_shared_tp_invalid_refit(target):
 
 @pytest.mark.cpu_only
 def test_shared_sm120_row_scales():
-    from types import SimpleNamespace
-
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.moe_weights import (
-        load_shared_expert,
+    """Check the SM120 row conversion without loading a target-specific CUDA library."""
+    from tensorrt_llm._torch.modules.shared_expert_scales import (
+        dequant_shared_block32,
+        requantize_shared_rows128,
     )
 
-    se = SimpleNamespace(
-        part=128,
-        part_p=128,
-        w13=torch.empty(256, 128, dtype=torch.float8_e4m3fn),
-        w13_s=torch.empty(256, 1),
-        w2=torch.empty(128, 128, dtype=torch.float8_e4m3fn),
-        w2_s=torch.empty(128, 1),
-    )
-    ck = _shared_checkpoint(128, 512)
-    ck["w1.scale"].fill_(127)
+    weight = torch.full((64, 256), 2.0).to(torch.float8_e4m3fn)
+    codes = torch.zeros((2, 8), dtype=torch.uint8)
+    codes[0, :4] = 127
+    codes[1, 4:] = 126
+    expected = torch.tensor([[2.0, 2.0**-126], [2.0**-126, 1.0]]).repeat_interleave(32, 0)
     for dtype in (torch.uint8, torch.float8_e8m0fnu):
-        for name in ("w1", "w3", "w2"):
-            ck[name + ".scale"] = ck[name + ".scale"].view(dtype)
-        load_shared_expert(se, ck, "", "cpu", 4, 0)
-        assert (se.w13[:128].float() * se.w13_s[:128] == 2.0).all()
-        assert (se.w13[128:].float() * se.w13_s[128:] == 2.0**-126).all()
-        assert (se.w2.float() * se.w2_s == 2.0**-126).all()
+        dense = dequant_shared_block32(weight, codes.view(dtype))
+        q, scales = requantize_shared_rows128(dense)
+        assert scales.shape == (64, 2)
+        assert torch.equal(
+            q.float() * scales.repeat_interleave(128, 1), expected.repeat_interleave(128, 1)
+        )
 
 
 @_skip_no_cuda
