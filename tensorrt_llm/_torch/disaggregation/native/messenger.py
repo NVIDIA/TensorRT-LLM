@@ -357,9 +357,11 @@ class ZMQMessenger(MessengerInterface):
         with self._lock:
             if self._closed:
                 return
-            self._stop_event.set()
+            if not self._stop_event.is_set():
+                self._stop_event.set()
+                if self._listener_thread:
+                    self._internal_socket.send(b"STOP")
             if self._listener_thread:
-                self._internal_socket.send(b"STOP")
                 self._listener_thread.join(timeout)
                 if self._listener_thread.is_alive():
                     raise RuntimeError("Listener thread did not terminate within timeout")

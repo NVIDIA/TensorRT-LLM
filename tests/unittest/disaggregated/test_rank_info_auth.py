@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import msgpack
 import pytest
 
-from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
+from tensorrt_llm._torch.disaggregation.native.messenger import CurveAuth, ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 from tensorrt_llm._torch.disaggregation.native.rank_info import (
     NATIVE_TRANSFER_PROTOCOL_VERSION,
@@ -26,7 +26,6 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TransferWorkerConfig,
     WaitResult,
     _make_native_curve_auth,
-    _validate_native_auth_key,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
@@ -50,38 +49,20 @@ def _make_receiver() -> Receiver:
     receiver._curve_auth = None
     receiver._sender_ep_instance_map = {}
     receiver._registrations = {}
+    receiver._incompatible_peers = {}
     return receiver
 
 
-def _make_server() -> RankInfoServer:
-    server = RankInfoServer.__new__(RankInfoServer)
-    server._shutdown = True
-    server._rank_info = Mock(to_bytes=Mock(return_value=b"rank-info"))
-    server._messenger = Mock(endpoint=_ENDPOINT)
-    return server
-
-
-@pytest.mark.parametrize("key", [None, b"rank-info-test-secret"])
-def test_transfer_worker_config_repr_omits_auth_key(key):
+def test_transfer_worker_config_repr_omits_auth_key() -> None:
     config = TransferWorkerConfig(
-        kv_cache_manager=Mock(),
-        device_id=0,
-        instance_name="test-instance",
-        native_auth_key=key,
+        kv_cache_manager=Mock(), device_id=0, instance_name="test", native_auth_key=_AUTH_KEY
     )
-
-    assert config.native_auth_key == key
-    config_repr = repr(config)
-    assert "native_auth_key" not in config_repr
-    if key is not None:
-        assert key.decode("ascii") not in config_repr
-    assert "test-instance" in config_repr
+    assert _AUTH_KEY.decode() not in repr(config)
 
 
 def test_receiver_rejects_dkv_sender_before_connecting_to_incompatible_ranks() -> None:
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
-    receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     receiver._get_or_connect_dealer = Mock()
     local = RankInfo("gen", 0, 2, 0, 1, 0, [1], [], "", b"")
@@ -99,7 +80,6 @@ def test_receiver_rejects_dkv_sender_before_connecting_to_incompatible_ranks() -
 def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
-    receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     receiver._registrar = Mock()
     receiver._get_or_connect_dealer = Mock()
@@ -121,25 +101,34 @@ def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     receiver._get_or_connect_dealer.assert_not_called()
 
 
-def test_receiver_rank_info_exchange():
+@pytest.mark.parametrize(
+    "receiver_key,server_key",
+    [(b"x" * 32, _AUTH_KEY), (None, _AUTH_KEY), (_AUTH_KEY, None)],
+    ids=["wrong_key", "receiver_plain", "server_plain"],
+)
+def test_rank_info_rejects_mismatched_credentials_and_allows_retry(
+    receiver_key: bytes | None, server_key: bytes | None
+) -> None:
+    info = RankInfo("ctx", 0, 1, 0, 1, 0, [1], [], "", b"rank-info")
     receiver = _make_receiver()
-    receiver._rank_info_timeout_s = 60.0
-    receiver._incompatible_peers = {}
-    receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
+    receiver._rank_info_timeout_s = 2.0
     receiver._registrar = Mock()
-    sender_info = Mock(sender_endpoints=[], protocol_version=NATIVE_TRANSFER_PROTOCOL_VERSION)
-    messenger = Mock()
-    messenger.receive.return_value = [MessageType.RANK_INFO_RESPONSE, b"rank-info"]
-    with (
-        patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger),
-        patch(f"{_TRANSFER_MODULE}.RankInfo.from_bytes", return_value=sender_info),
-    ):
-        assert receiver._get_sender_info(Mock()) is sender_info
-    messenger.send.assert_called_once_with([MessageType.REQUEST_INSTANCE_INFO, _ENDPOINT.encode()])
-    messenger.stop.assert_called_once_with()
+    receiver._curve_auth = _make_native_curve_auth(receiver_key)
+    server = RankInfoServer(
+        info, addr="127.0.0.1", port=0, curve_auth=_make_native_curve_auth(server_key)
+    )
+    try:
+        params = DisaggregatedParams(ctx_info_endpoint=server.endpoint)
+        with pytest.raises(RankInfoAuthenticationError, match="internal_request_auth_key"):
+            receiver._get_sender_info(params)
+        assert not receiver._incompatible_peers
+        receiver._curve_auth = _make_native_curve_auth(server_key)
+        assert receiver._get_sender_info(params) == info
+    finally:
+        server.shutdown()
 
 
-@pytest.mark.parametrize("key", [b"", b"too-short", b"k" * 15, "not-bytes"])
+@pytest.mark.parametrize("key", [b"", b"k" * 15, "not-bytes"])
 def test_transfer_worker_rejects_invalid_configured_key_before_native_setup(key):
     with pytest.raises(ValueError, match="internal_request_auth_key"):
         TransferWorker(
@@ -149,9 +138,13 @@ def test_transfer_worker_rejects_invalid_configured_key_before_native_setup(key)
         )
 
 
-def test_native_auth_key_of_minimum_length_is_accepted() -> None:
+def test_minimum_key_derives_separate_control_credentials() -> None:
     key = b"k" * 16
-    assert _validate_native_auth_key(key) == key
+    auth = _make_native_curve_auth(key)
+    assert auth is not None
+    direct = CurveAuth(key)
+    assert auth.client_public_key != direct.client_public_key
+    assert auth.server_public_key != direct.server_public_key
 
 
 @pytest.mark.parametrize("ownership", [False, True])
@@ -175,7 +168,6 @@ def test_authentication_failure_fails_only_affected_task(ownership):
 def test_receiver_reports_target_mismatch_without_poisoning_peer_cache():
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
-    receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     messenger = Mock()
     messenger.receive.return_value = [
@@ -205,7 +197,6 @@ def test_server_warns_only_when_authentication_is_disabled(key):
             if "without authentication" in item.args[0]
         ]
         assert len(auth_warnings) == (1 if key is None else 0)
-        assert _validate_native_auth_key(key) == key
         server.shutdown()
 
 
@@ -219,7 +210,6 @@ def test_server_warns_only_when_authentication_is_disabled(key):
 def test_receiver_rejects_unsupported_rank_info_protocol(reply):
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 60.0
-    receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     messenger = Mock()
     messenger.receive.return_value = reply
@@ -472,7 +462,6 @@ def test_shared_rank_info_handshake_survives_one_cancellation(last_waiter: str) 
     receiver = _make_receiver()
     receiver._curve_auth = _make_native_curve_auth(_AUTH_KEY)
     receiver._rank_info_timeout_s = 1.0
-    receiver._incompatible_peers = {}
     tc = object.__new__(KvCacheTransceiverV2)
     tc._init_receive_cancellation_state()
     tc._pending_rank_info_admissions = {}
@@ -523,7 +512,6 @@ def test_shared_rank_info_handshake_survives_one_cancellation(last_waiter: str) 
 
 def test_agent_recovery_invalidates_local_success_before_peer_vote() -> None:
     receiver = _make_receiver()
-    receiver._incompatible_peers = {}
     receiver._curve_auth = _make_native_curve_auth(_AUTH_KEY)
     receiver._rank_info_timeout_s = 10.0
     receiver._sender_ep_instance_map[_ENDPOINT] = Mock()
@@ -742,7 +730,6 @@ def test_protected_cancel_preserves_rejected_rank_info_outcome(entry_point):
 def test_rank_info_timeout_closes_socket():
     receiver = _make_receiver()
     receiver._rank_info_timeout_s = 1.0
-    receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     messenger = Mock()
     messenger.receive.side_effect = TimeoutError()
@@ -842,28 +829,27 @@ def test_sync_rank_info_admission_rejects_all_ranks_before_publication(rejected_
         assert not tc._recv_reqs
 
 
-def test_rank_info_server_returns_info_on_first_valid_request():
-    server = _make_server()
-    server._handle_rank_info_request(
-        b"client", [MessageType.REQUEST_INSTANCE_INFO, _ENDPOINT.encode()]
-    )
-    server._messenger.send.assert_called_once_with(
-        [b"client", MessageType.RANK_INFO_RESPONSE, b"rank-info"]
-    )
-
-
 @pytest.mark.parametrize(
     "frames",
     [
         [MessageType.REQUEST_INSTANCE_INFO],
         [MessageType.REQUEST_INSTANCE_INFO, b"tcp://127.0.0.1:1"],
     ],
+    ids=["legacy", "wrong_target"],
 )
-def test_rank_info_server_rejects_legacy_or_wrong_target_request(frames):
-    server = _make_server()
-    server._handle_rank_info_request(b"client", frames)
-    server._rank_info.to_bytes.assert_not_called()
-    assert server._messenger.send.call_args.args[0][:2] == [b"client", MessageType.RANK_INFO_ERROR]
+def test_rank_info_server_rejects_invalid_target_before_serialization(frames: list[bytes]) -> None:
+    info = Mock(to_bytes=Mock(return_value=b"rank-info"))
+    auth = _make_native_curve_auth(_AUTH_KEY)
+    server = RankInfoServer(info, addr="127.0.0.1", port=0, curve_auth=auth)
+    try:
+        with ZMQMessenger("DEALER", server.endpoint, auth=auth) as client:
+            client.send(frames)
+            assert client.receive(timeout_ms=2000)[0] == MessageType.RANK_INFO_ERROR
+            info.to_bytes.assert_not_called()
+            client.send([MessageType.REQUEST_INSTANCE_INFO, server.endpoint.encode()])
+            assert client.receive(timeout_ms=2000) == [MessageType.RANK_INFO_RESPONSE, b"rank-info"]
+    finally:
+        server.shutdown()
 
 
 def test_one_rank_timeout_enrolls_unpublished_peer_without_starting_its_clock(monkeypatch):

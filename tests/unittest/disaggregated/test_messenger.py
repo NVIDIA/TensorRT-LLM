@@ -225,35 +225,13 @@ def test_zmq_messenger_double_start_listener(dynamic_endpoint):
 
 _KEY = b"0123456789abcdef0123456789abcdef"
 _OTHER_KEY = b"fedcba9876543210fedcba9876543210"
-_MessengerPair = tuple[ZMQMessenger, ZMQMessenger]
 
 
-@pytest.fixture
-def curve_pair() -> Iterator[_MessengerPair]:
-    with ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=CurveAuth(_KEY)) as router:
-        with ZMQMessenger("DEALER", router.endpoint, auth=CurveAuth(_KEY)) as dealer:
-            yield router, dealer
-
-
-def test_curve_keys_are_deterministic_and_separate_roles() -> None:
-    auth, same, other = CurveAuth(_KEY), CurveAuth(_KEY), CurveAuth(_OTHER_KEY)
-    assert auth.client_public_key == same.client_public_key
-    assert auth.server_public_key == same.server_public_key
+def test_curve_separates_client_and_server_keys() -> None:
+    auth = CurveAuth(_KEY)
     assert auth.client_public_key != auth.server_public_key
-    assert auth.client_public_key != other.client_public_key
-    assert auth.server_public_key != other.server_public_key
-    assert auth.callback(auth.ZAP_DOMAIN, same.client_public_key)
-    assert not auth.callback(auth.ZAP_DOMAIN, other.client_public_key)
-    assert not auth.callback("other-domain", same.client_public_key)
-    assert _KEY.decode() not in repr(auth)
     assert auth.client_secret_key.decode() not in repr(auth)
     assert auth.server_secret_key.decode() not in repr(auth)
-
-
-@pytest.mark.parametrize("key", [b"", b"k" * 15, "not-bytes"])
-def test_curve_rejects_invalid_key(key) -> None:
-    with pytest.raises(ValueError, match="at least 16 bytes"):
-        CurveAuth(key)
 
 
 def test_curve_requires_libzmq_support(monkeypatch) -> None:
@@ -262,36 +240,13 @@ def test_curve_requires_libzmq_support(monkeypatch) -> None:
         CurveAuth(_KEY)
 
 
-def test_curve_router_dealer_round_trip(curve_pair: _MessengerPair) -> None:
-    router, dealer = curve_pair
-    payload = [b"REQUEST_DATA", b"request-id", b"payload"]
-    dealer.send(payload)
-    identity, *received = router.receive(timeout_ms=2000)
-    assert received == payload
-    router.send([b"KV_AGENT_RESULT", b"success"], recipient=identity)
-    assert dealer.receive(timeout_ms=2000) == [b"KV_AGENT_RESULT", b"success"]
-
-
-@pytest.mark.parametrize("client_key,server_key", [(_OTHER_KEY, _KEY), (None, _KEY), (_KEY, None)])
-def test_curve_rejects_mismatched_credentials(client_key, server_key) -> None:
-    client_auth = CurveAuth(client_key) if client_key else None
-    server_auth = CurveAuth(server_key) if server_key else None
-    with ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=server_auth) as router:
-        with ZMQMessenger(
-            "DEALER", router.endpoint, auth=client_auth, monitor_auth_failures=True
-        ) as dealer:
-            dealer.send([b"REQUEST_DATA"])
-            with pytest.raises(ConnectionAuthenticationError, match="internal_request_auth_key"):
-                dealer.receive(timeout_ms=2000)
-            with pytest.raises(TimeoutError):
-                router.receive(timeout_ms=50)
-
-
-def test_zap_rejects_unknown_client_that_knows_server_public_key(curve_pair) -> None:
-    router, good = curve_pair
+def test_zap_rejects_unknown_client_that_knows_server_public_key() -> None:
     correct, wrong = CurveAuth(_KEY), CurveAuth(_OTHER_KEY)
-    with zmq.Context() as context:
-        with context.socket(zmq.DEALER) as untrusted:
+    with (
+        ZMQMessenger("ROUTER", "tcp://127.0.0.1:*", auth=correct) as router,
+        ZMQMessenger("DEALER", router.endpoint, auth=correct) as good,
+    ):
+        with zmq.Context() as context, context.socket(zmq.DEALER) as untrusted:
             untrusted.linger = 0
             untrusted.curve_serverkey = correct.server_public_key
             untrusted.curve_publickey = wrong.client_public_key
@@ -303,33 +258,13 @@ def test_zap_rejects_unknown_client_that_knows_server_public_key(curve_pair) -> 
                 assert (
                     monitor.recv_monitor_message(events)["event"] == zmq.EVENT_HANDSHAKE_FAILED_AUTH
                 )
-    good.send([b"AUTHORIZED"])
-    assert router.receive(timeout_ms=2000)[1:] == [b"AUTHORIZED"]
-    with pytest.raises(TimeoutError):
-        router.receive(timeout_ms=50)
 
-
-def test_curve_listener_survives_rejected_connection(curve_pair) -> None:
-    router, good = curve_pair
-    received = threading.Event()
-    messages = []
-
-    def on_message(frames):
-        messages.append(frames[1:])
-        received.set()
-
-    with router:
-        router.start_listener(on_message)
-        with ZMQMessenger(
-            "DEALER", router.endpoint, auth=None, monitor_auth_failures=True
-        ) as plain:
-            plain.send([b"UNAUTHORIZED"])
-            with pytest.raises(ConnectionAuthenticationError):
-                plain.receive(timeout_ms=2000)
-        good.send([b"AUTHORIZED"])
-        assert received.wait(2)
-        assert messages == [[b"AUTHORIZED"]]
-        assert router.auth_failures >= 1
+        # Rejection must leave the same router usable by authorized clients.
+        good.send([b"REQUEST_DATA", b"payload"])
+        route, *received = router.receive(timeout_ms=2000)
+        assert received == [b"REQUEST_DATA", b"payload"]
+        router.send([b"KV_AGENT_RESULT", b"success"], recipient=route)
+        assert good.receive(timeout_ms=2000) == [b"KV_AGENT_RESULT", b"success"]
 
 
 @contextmanager

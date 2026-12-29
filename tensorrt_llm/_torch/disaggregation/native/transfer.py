@@ -146,7 +146,7 @@ _FALLBACK_TX_WAIT_SLICE_S = 1.0
 # an overall deadline. KvCacheTransceiverV2 requires a configured transfer
 # timeout before it creates either sender or receiver sessions.
 _FALLBACK_TX_OVERALL_TIMEOUT_S = 60.0
-_NATIVE_SUBKEY_CONTEXT = b"trtllm-native-auth-subkey-v1\0"
+_NATIVE_CURVE_CONTEXT = b"trtllm-native-auth-subkey-v1\0control-plane-curve-v1"
 # Consecutive failed metadata loads for one peer before the local agent is rebuilt.
 _PEER_LOAD_ATTEMPTS_BEFORE_RECOVERY = 3
 _PEER_DISCONNECT_BACKOFF_INITIAL_S = 1.0
@@ -166,19 +166,12 @@ def _validate_native_auth_key(key: Optional[bytes]) -> Optional[bytes]:
     return key
 
 
-def _derive_native_auth_key(master_key: bytes, purpose: bytes) -> bytes:
-    """Derive the key for one use of internal_request_auth_key.
-
-    Native CURVE credentials use purpose-specific derivation to isolate
-    them from other uses of the master key.
-    """
-    return hmac.digest(master_key, _NATIVE_SUBKEY_CONTEXT + purpose, "sha256")
-
-
 def _make_native_curve_auth(master_key: Optional[bytes]) -> Optional[CurveAuth]:
-    if master_key is None:
+    """Keep native CURVE credentials separate from other uses of the shared key."""
+    key = _validate_native_auth_key(master_key)
+    if key is None:
         return None
-    return CurveAuth(_derive_native_auth_key(master_key, b"control-plane-curve-v1"))
+    return CurveAuth(hmac.digest(key, _NATIVE_CURVE_CONTEXT, "sha256"))
 
 
 class RankInfoAuthenticationError(PermissionError):
@@ -4996,6 +4989,7 @@ class RankInfoRegistration:
 class Receiver(ReceiverBase):
     # Set once this rank's KV pool fabric export is attached to its RankInfo (or not wanted).
     _fabric_export_done = True
+    _shutdown_requested = False
 
     def __init__(
         self,
@@ -5086,7 +5080,9 @@ class Receiver(ReceiverBase):
                 for rid, entry in self._sessions.items()
             ):
                 raise RuntimeError("Receiver refuses shutdown while transfer ownership is active")
-            self._shutdown = True
+            # Fence new sessions even if the listener takes more than one stop attempt.
+            self._shutdown_requested = True
+        self._messenger.stop()
         for registration in list(self._registrations.values()):
             registration.close()
         for dealer in self._dealers.values():
@@ -5095,7 +5091,7 @@ class Receiver(ReceiverBase):
             except Exception as e:
                 logger.warning(f"Failed to stop dealer during Receiver shutdown: {e}")
         self._dealers.clear()
-        self._messenger.stop()
+        self._shutdown = True
 
     def clear_session(self, unique_rid: int):
         with self._sessions_lock:
@@ -5133,7 +5129,7 @@ class Receiver(ReceiverBase):
         cancelled_by_peer = False
         try:
             with self._sessions_lock:
-                if self._shutdown:
+                if self._shutdown or self._shutdown_requested:
                     raise RuntimeError("cannot create an RxSession after Receiver shutdown")
                 sender = self._live_recovery_sender()
                 with sender._admission_lock if sender is not None else nullcontext():
@@ -7016,9 +7012,9 @@ class RankInfoServer:
     def shutdown(self):
         if self._shutdown:
             return
-        self._shutdown = True
         logger.debug("RankInfoServer.shutdown() called")
         self._messenger.stop()
+        self._shutdown = True
 
     def _start_listener(self):
         def handle_message(messages: list[bytes]) -> bool:
@@ -7174,8 +7170,7 @@ class TransferWorker:
                         "deadline retirement requires finite positive transfer timeouts"
                     )
             self._retirement_watchdog = RetirementWatchdog(self._on_quiescence_fatal)
-        master_key = _validate_native_auth_key(config.native_auth_key)
-        self._curve_auth = _make_native_curve_auth(master_key)
+        self._curve_auth = _make_native_curve_auth(config.native_auth_key)
         kvm = config.kv_cache_manager
         self._aux_buffer = _make_aux_buffer(
             kvm, config.max_concurrent_sessions, config.max_draft_len

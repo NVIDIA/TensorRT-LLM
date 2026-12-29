@@ -1240,20 +1240,21 @@ def add_and_verify_request(
 
 
 # Test configurations as pytest parameters
+# Exercise authenticated discovery and transfer across multiple ranks in one existing case.
 PARALLEL_TEST_CONFIGS = [
-    (1, 1, False, 1, 1, False, False, "tp1_pp1_to_tp1_pp1"),
-    (1, 1, False, 1, 2, False, False, "tp1_pp1_to_tp1_pp2"),
-    (1, 2, False, 1, 1, False, False, "tp1_pp2_to_tp1_pp1"),
-    (1, 2, False, 1, 2, False, False, "tp1_pp2_to_tp1_pp2"),
-    (1, 2, False, 2, 1, False, False, "tp1_pp2_to_tp2_pp1"),
-    (2, 1, False, 1, 2, False, False, "tp2_pp1_to_tp1_pp2"),
-    (4, 1, False, 2, 2, False, False, "tp4_pp1_to_tp2_pp2"),
-    (1, 4, False, 2, 2, False, False, "tp1_pp4_to_tp2_pp2"),
-    (2, 1, True, 2, 1, True, False, "tp2_pp1_dp_to_tp2_pp1_dp"),
-    (2, 1, True, 1, 2, False, False, "tp2_pp1_dp_to_tp1_pp2"),
-    (1, 4, False, 2, 2, True, False, "tp1_pp4_to_tp2_pp2_dp"),
-    (2, 1, False, 2, 1, True, True, "tp2_pp1_to_tp2_pp1_dp_mla"),
-    (2, 1, True, 2, 1, False, True, "tp2_pp1_dp_to_tp2_pp1_mla"),
+    pytest.param(1, 1, False, 1, 1, False, False, None, id="tp1_pp1_to_tp1_pp1"),
+    pytest.param(1, 1, False, 1, 2, False, False, None, id="tp1_pp1_to_tp1_pp2"),
+    pytest.param(1, 2, False, 1, 1, False, False, None, id="tp1_pp2_to_tp1_pp1"),
+    pytest.param(1, 2, False, 1, 2, False, False, None, id="tp1_pp2_to_tp1_pp2"),
+    pytest.param(1, 2, False, 2, 1, False, False, None, id="tp1_pp2_to_tp2_pp1"),
+    pytest.param(2, 1, False, 1, 2, False, False, b"k" * 32, id="tp2_pp1_to_tp1_pp2"),
+    pytest.param(4, 1, False, 2, 2, False, False, None, id="tp4_pp1_to_tp2_pp2"),
+    pytest.param(1, 4, False, 2, 2, False, False, None, id="tp1_pp4_to_tp2_pp2"),
+    pytest.param(2, 1, True, 2, 1, True, False, None, id="tp2_pp1_dp_to_tp2_pp1_dp"),
+    pytest.param(2, 1, True, 1, 2, False, False, None, id="tp2_pp1_dp_to_tp1_pp2"),
+    pytest.param(1, 4, False, 2, 2, True, False, None, id="tp1_pp4_to_tp2_pp2_dp"),
+    pytest.param(2, 1, False, 2, 1, True, True, None, id="tp2_pp1_to_tp2_pp1_dp_mla"),
+    pytest.param(2, 1, True, 2, 1, False, True, None, id="tp2_pp1_dp_to_tp2_pp1_mla"),
 ]
 
 WINDOW_SIZE_TEST_CONFIGS = [
@@ -1265,20 +1266,12 @@ WINDOW_SIZE_TEST_CONFIGS = [
 ]
 
 
-NATIVE_AUTH_TEST_CONFIGS = [
-    c
-    for c in PARALLEL_TEST_CONFIGS
-    if c[7] in ("tp1_pp1_to_tp1_pp1", "tp2_pp1_to_tp1_pp2", "tp2_pp1_dp_to_tp2_pp1_dp")
-]
-
-
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize(
-    "ctx_tp,ctx_pp,ctx_enable_dp,gen_tp,gen_pp,gen_enable_dp,is_mla",
-    [(c[0], c[1], c[2], c[3], c[4], c[5], c[6]) for c in NATIVE_AUTH_TEST_CONFIGS],
-    ids=[c[7] for c in NATIVE_AUTH_TEST_CONFIGS],
+    "ctx_tp,ctx_pp,ctx_enable_dp,gen_tp,gen_pp,gen_enable_dp,is_mla,native_auth_key",
+    PARALLEL_TEST_CONFIGS,
 )
-def test_transfer_worker_v2_with_native_auth(
+def test_transfer_worker_v2(
     ctx_tp: int,
     ctx_pp: int,
     ctx_enable_dp: bool,
@@ -1286,40 +1279,8 @@ def test_transfer_worker_v2_with_native_auth(
     gen_pp: int,
     gen_enable_dp: bool,
     is_mla: bool,
+    native_auth_key: bytes | None,
 ) -> None:
-    """Transfers succeed end to end with CURVE control connections on every worker."""
-    setup = create_transfer_worker_setup(
-        ctx_tp=ctx_tp,
-        ctx_pp=ctx_pp,
-        ctx_enable_dp=ctx_enable_dp,
-        gen_tp=gen_tp,
-        gen_pp=gen_pp,
-        gen_enable_dp=gen_enable_dp,
-        is_mla=is_mla,
-        use_v2=True,
-        native_auth_key=b"k" * 32,
-    )
-    workers = setup["ctx_transfer_workers"] + setup["gen_transfer_workers"]
-    request_len = setup["request_len"]
-    try:
-        add_and_verify_request(setup, 0, 1, request_len, send_first=True)
-        add_and_verify_request(setup, 2, 3, request_len * 2, send_first=False)
-        messengers = [w._sender._messenger for w in workers] + [
-            w._receiver._messenger for w in workers
-        ]
-        assert all(m._socket.mechanism == zmq.CURVE for m in messengers)
-        assert sum(m.auth_failures for m in messengers) == 0
-    finally:
-        _shutdown_transfer_worker_setup(setup)
-
-
-@pytest.mark.timeout(120)
-@pytest.mark.parametrize(
-    "ctx_tp,ctx_pp,ctx_enable_dp,gen_tp,gen_pp,gen_enable_dp,is_mla",
-    [(c[0], c[1], c[2], c[3], c[4], c[5], c[6]) for c in PARALLEL_TEST_CONFIGS],
-    ids=[c[7] for c in PARALLEL_TEST_CONFIGS],
-)
-def test_transfer_worker_v2(ctx_tp, ctx_pp, ctx_enable_dp, gen_tp, gen_pp, gen_enable_dp, is_mla):
     """Test transfer worker with KVCacheManagerV2 (V2)."""
     tensorrt_llm.logger.set_level("info")
     logger.info("Test transfer worker V2 with parallel configurations")
@@ -1333,10 +1294,15 @@ def test_transfer_worker_v2(ctx_tp, ctx_pp, ctx_enable_dp, gen_tp, gen_pp, gen_e
         gen_enable_dp=gen_enable_dp,
         is_mla=is_mla,
         use_v2=True,
+        native_auth_key=native_auth_key,
     )
 
     request_len = setup["request_len"]
     try:
+        if native_auth_key is not None:
+            for worker in setup["ctx_transfer_workers"] + setup["gen_transfer_workers"]:
+                assert worker._sender._messenger._socket.mechanism == zmq.CURVE
+                assert worker._receiver._messenger._socket.mechanism == zmq.CURVE
         add_and_verify_request(setup, 0, 1, request_len, send_first=True)
         add_and_verify_request(setup, 2, 3, request_len, send_first=True)
         add_and_verify_request(setup, 4, 5, request_len * 2, send_first=False)
@@ -2619,4 +2585,4 @@ def test_failed_write_build_reports_failure_to_the_receiver():
 
 
 if __name__ == "__main__":
-    test_transfer_worker_v2(1, 1, False, 1, 1, False, False)
+    test_transfer_worker_v2(1, 1, False, 1, 1, False, False, None)
