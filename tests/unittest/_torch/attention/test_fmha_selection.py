@@ -1634,6 +1634,14 @@ def test_per_backend_perf_table_bilinear_interpolation_and_async_grids(
     assert trace_128k.selected == "flashinfer_like"
     assert trace_128k.selection_tier == "perf_gate_default"
 
+    # Missing/unknown KV length (kv_len <= 0): skip perf-table prediction and fall back directly.
+    assert cute_table.predict(sig, 16, 0) is None
+    m16_no_kv = _make_metadata(num_contexts=0, num_generations=16, kv_lens=None)
+    trace_no_kv = manager.explain_selection(attn, q16, None, None, m16_no_kv, fwd)
+    assert trace_no_kv.selected == "flashinfer_like"
+    assert trace_no_kv.selection_tier == "perf_gate_default"
+    assert trace_no_kv.scores_us == {}
+
 
 def test_per_backend_perf_table_dir_incremental_update_and_legacy_v1_load(
     tmp_path: Path,

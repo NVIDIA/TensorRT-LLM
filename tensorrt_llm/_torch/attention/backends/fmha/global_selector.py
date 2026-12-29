@@ -666,53 +666,16 @@ class BackendPerfTable:
 
         target_b = int(batch_size)
         target_kv = int(kv_len)
+        if target_b <= 0 or target_kv <= 0:
+            return None
+
         exact = samples.get((target_b, target_kv))
         if exact is not None:
             return LatencyPrediction(latency_us=exact, mode="exact")
-        if target_b <= 0:
-            return None
-
-        # Unknown / wildcard KV length (e.g., context prefill without kv_len metadata).
-        if target_kv <= 0:
-            zero_kv_pts = [(b, lat) for (b, kv), lat in samples.items() if b > 0 and kv == 0]
-            if zero_kv_pts:
-                res = _predict_1d(
-                    zero_kv_pts,
-                    target_b,
-                    max_ratio=max_batch_ratio,
-                    allow_extrapolation=allow_extrapolation,
-                )
-                return LatencyPrediction(res[0], res[1]) if res is not None else None
-            if not allow_extrapolation:
-                return None
-            # Fall back to smallest measured KV per batch size when target KV is unknown.
-            collapsed: dict[int, tuple[int, float]] = {}
-            for (b, kv), lat in samples.items():
-                if b <= 0:
-                    continue
-                if b not in collapsed or kv < collapsed[b][0]:
-                    collapsed[b] = (kv, lat)
-            pts = [(b, lat) for b, (_, lat) in collapsed.items()]
-            res = _predict_1d(
-                pts,
-                target_b,
-                max_ratio=max_batch_ratio,
-                allow_extrapolation=True,
-            )
-            return LatencyPrediction(res[0], "extrapolated") if res is not None else None
 
         pos_samples = {(b, kv): lat for (b, kv), lat in samples.items() if b > 0 and kv > 0}
         if not pos_samples:
-            if not allow_extrapolation:
-                return None
-            zero_kv_pts = [(b, lat) for (b, kv), lat in samples.items() if b > 0 and kv == 0]
-            res = _predict_1d(
-                zero_kv_pts,
-                target_b,
-                max_ratio=max_batch_ratio,
-                allow_extrapolation=True,
-            )
-            return LatencyPrediction(res[0], "extrapolated") if res is not None else None
+            return None
 
         pred_kv_then_b = self._predict_2d_kv_then_b(
             pos_samples,
