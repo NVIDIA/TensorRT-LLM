@@ -273,25 +273,38 @@ def test_gdn_postprocess_boundary_and_native_fallback(monkeypatch: pytest.Monkey
 
     projection.forward = consume
     module.out_proj = projection
-    expected = rms_norm_gated_token_major(x, z, weight, 1e-6).view(769, 6144)
-    expected_quant, expected_sf = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(expected, False)
     marker = object()
-    actual = module._postprocess_gdn_output(x, z, all_reduce_params=marker)
-    assert seen[-1] is marker
-    assert isinstance(actual, tuple)
-    assert torch.equal(actual[0].view(torch.uint8), expected_quant.view(torch.uint8))
-    assert torch.equal(actual[1], expected_sf)
     # A merged QKVZ+b+a projection appends two 48-element slices per token.
     _, merged_z, _ = _inputs(769, 16480)
-    assert merged_z.stride() == (16480, 128, 1) and merged_z.storage_offset() == 10240
-    merged_expected = rms_norm_gated_token_major(x, merged_z, weight, 1e-6).view(769, 6144)
-    for disabled in ("0", "1"):
-        monkeypatch.setenv(_DISABLE, disabled)
+    for gate, stride in ((z, 16384), (merged_z, 16480)):
+        assert gate.stride() == (stride, 128, 1) and gate.storage_offset() == 10240
+        reference = rms_norm_gated_token_major(x, gate, weight, 1e-6).view(769, 6144)
+        for rows in (767, 768, 769):
+            actual = module._postprocess_gdn_output(
+                x[: rows * 48], gate[:rows], all_reduce_params=marker
+            )
+            assert seen[-1] is marker
+            if rows < 768:
+                torch.testing.assert_close(actual, reference[:rows], atol=0, rtol=0)
+                continue
+            quant, scales = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(
+                reference[:rows], False
+            )
+            assert isinstance(actual, tuple)
+            assert torch.equal(actual[0].view(torch.uint8), quant.view(torch.uint8))
+            assert torch.equal(actual[1], scales)
+        monkeypatch.setenv(_DISABLE, "1")
         torch.testing.assert_close(
-            module._postprocess_gdn_output(x, merged_z), merged_expected, atol=0, rtol=0
+            module._postprocess_gdn_output(x, gate), reference, atol=0, rtol=0
         )
-    torch.testing.assert_close(module._postprocess_gdn_output(x, z), expected, atol=0, rtol=0)
-    monkeypatch.delenv(_DISABLE)
+        monkeypatch.delenv(_DISABLE)
+
+    _, other_z, _ = _inputs(769, 16496)
+    other_expected = rms_norm_gated_token_major(x, other_z, weight, 1e-6).view(769, 6144)
+    torch.testing.assert_close(
+        module._postprocess_gdn_output(x, other_z), other_expected, atol=0, rtol=0
+    )
+    expected = rms_norm_gated_token_major(x, z, weight, 1e-6).view(769, 6144)
     projection.use_cute_dsl_blockscaling_mm = True
     torch.testing.assert_close(module._postprocess_gdn_output(x, z), expected, atol=0, rtol=0)
     projection.use_cute_dsl_blockscaling_mm = False

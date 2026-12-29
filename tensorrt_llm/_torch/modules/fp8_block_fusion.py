@@ -41,7 +41,9 @@ HIDDEN_SIZE = 5120
 INTERMEDIATE_SIZE = 17408
 OUTPUT_GATE_SHAPE = (24, 256)
 GDN_SHAPE = (48, 128)
-GDN_TOKEN_STRIDE = 16384
+GDN_MIN_TOKENS = 768
+# QKVZ alone or QKVZ followed by 48 b and 48 a values.
+GDN_GATE_STRIDES = ((16384, 128, 1), (16480, 128, 1))
 
 
 def qwen_eager_fusion_disabled() -> bool:
@@ -139,8 +141,12 @@ def can_fuse_output_gate(
 def can_fuse_gdn_norm(
     norm: RMSNormGated, projection: Linear, attn_out: torch.Tensor, z: torch.Tensor
 ) -> bool:
-    """Check the strided gate view into packed QKVZ and the 48-head projection."""
-    heads, head_dim = GDN_SHAPE
+    """Check the gate view in a separate or merged QKVZ projection."""
+    if z.ndim != 3:
+        return False
+    tokens, heads, head_dim = z.shape
+    if tokens < GDN_MIN_TOKENS or (heads, head_dim) != GDN_SHAPE:
+        return False
     width = heads * head_dim
     return (
         norm.fp8_scale is None
@@ -152,12 +158,12 @@ def can_fuse_gdn_norm(
         and norm.weight.device == attn_out.device
         and z.dtype == torch.bfloat16
         and z.device == attn_out.device
-        and z.ndim == 3
-        and z.shape[1:] == GDN_SHAPE
-        and z.stride() == (GDN_TOKEN_STRIDE, head_dim, 1)
-        and attn_out.shape == (z.shape[0] * heads, head_dim)
+        and z.stride() in GDN_GATE_STRIDES
+        and attn_out.shape == (tokens * heads, head_dim)
         and attn_out.is_contiguous()
         and projection.weight.shape == (HIDDEN_SIZE, width)
-        and can_fuse_fp8_block_input(projection, attn_out.view(-1, width), min_tokens=768)
+        and can_fuse_fp8_block_input(
+            projection, attn_out.view(-1, width), min_tokens=GDN_MIN_TOKENS
+        )
         and not qwen_eager_fusion_disabled()
     )
