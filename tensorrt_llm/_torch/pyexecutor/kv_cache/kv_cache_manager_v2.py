@@ -10825,29 +10825,29 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def _release_failed_disagg_init(self, req: LlmRequest) -> bool:
-        """Free a failed disagg generation init's pages.
+        """Free a failed disagg generation init's pages under a completion ledger.
 
         Without a cache tier below GPU a suspended cache cannot leave the GPU, so
         a generation-init request whose admission failed after matching a reused
         prefix (or after a partial resize) keeps those pages while it waits, out
         of every completion bound. Admitted generation requests then cannot grow
         and the V2 scheduler declares a deadlock. Freeing them lets the next
-        attempt match again. Outside GUARANTEED_NO_EVICT the request is also
-        rewound, since `_settle_context_cursor` moved its cursor onto the prefix
-        this frees. Under GUARANTEED_NO_EVICT, whose ledger counted those pages
-        as free, the request also holds newer arrivals behind it, as a bound
-        that does not fit does.
+        attempt match again. Under the disaggregated completion reservation the
+        request is also rewound, since `_settle_context_cursor` moved its cursor
+        onto the prefix this frees. Under GUARANTEED_NO_EVICT, whose ledger
+        counted those pages as free, the request also holds newer arrivals behind
+        it, as a bound that does not fit does.
 
         Returns:
-            True when the cache was released or a ledger holds the request
-            back; False when a tier below GPU can take the suspended pages.
+            True when a ledger applies: the cache was released, or the ledger
+            holds the request back.
         """
         if self._reserves_completion:
             if req.py_request_id in self.kv_cache_map:
                 self.free_resources(req)
             self._wait_for_completion_headroom(req)
             return True
-        if not self._reserves_disagg_completion and (self.can_evict or self.is_draft):
+        if not self._reserves_disagg_completion:
             return False
         if req.py_request_id in self.kv_cache_map:
             self.drop_context_allocation(req)
