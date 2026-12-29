@@ -822,8 +822,11 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
 
     # The job script exports what the helper and slurm_install.sh read, with no condition.
     # llmTarfile is the URL that --exists resolved on the agent, for the older slurm_install.sh
-    # inside a package built before the helper existed.
-    exports = [line.strip() for line in body_lines if re.search(r"\bexport \w+=", line)]
+    # inside a package built before the helper existed. renderSlurmLaunchPrefix renders the start
+    # of the job script.
+    assert "def scriptLaunchPrefix = renderSlurmLaunchPrefix(" in body
+    prefix = _groovy_function_body(lines, "renderSlurmLaunchPrefix")
+    exports = [line.strip() for line in prefix.splitlines() if re.search(r"\bexport \w+=", line)]
     for name, value in (
         ("llmTarArtifactPath", "$llmTarArtifactPath"),
         ("ARTIFACTORY_NETRC", "$artifactoryNetrcPathNode"),

@@ -3082,86 +3082,44 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     "--container-env=$containerEnv"
                 ]
 
-                def exemptionComment = ""
-                if (SlurmConfig.needsIdleGpuExemption(cluster)) {
-                    exemptionComment = "--comment='${SlurmConfig.IDLE_GPU_EXEMPTION_PAYLOAD}'"
-                }
                 def clusterExcludes = placementContext?.excludedSlurmNodeListsByCluster?.get(partition.clusterName)
                 if (clusterExcludes) {
                     echo "[INFRA-RETRY] ${stageName}: requesting SLURM retry placement exclusion: ${trtllm_utils.buildSlurmExcludeArg(clusterExcludes)}"
                 }
                 def submitPartition = SlurmConfig.withSlurmPlacementArgs(pipeline, remote, partition, clusterExcludes)
 
-                def envExportStatements = (
-                    envVarNames.collect { varName ->
-                        // Original OCI/base reference; derived .sqsh identity is not captured.
-                        def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? targetDockerImage : env."${varName}"
-                        "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
-                    } + extraExportMap.collect { k, v -> "export ${k}=\"${escapeShellDoubleQuoted(v)}\"" }
-                ).join('\n')
-                if (kernelCache) {
-                    envExportStatements += "\n${kernelCache.exports}"
-                }
-
-                def scriptLaunchPrefix = """#!/bin/bash
-                    #SBATCH ${exemptionComment}
-                    #SBATCH --output=${slurmJobLogPath}
-                    ${taskArgs.collect { "#SBATCH $it" }.join('\n')}
-                    #SBATCH ${submitPartition.additionalArgs}
-                    ${partition?.time ? "#SBATCH --time=${partition.time}" : "#SBATCH --time=${SlurmConfig.DEFAULT_TIMEOUT_SHORT}"}
-                    ${(partition?.name && partition.name != "unspecified") ? "#SBATCH --partition=${partition.name}" : ""}
-
-                    # SBATCH directives must appear before any executable commands.
-                    set -xEeuo pipefail
-                    trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
-
-                    echo "Starting Slurm job \$SLURM_JOB_ID on \$SLURM_NODELIST"
-                    export jobWorkspace=$jobWorkspace
-                    # Inherited SSH markers can make fresh bash -c processes skip
-                    # BASH_ENV and use startup files that re-enable the image profiler.
-                    unset SSH_CLIENT SSH2_CLIENT
-                    export BASH_ENV="$scriptProfilerEnvPathNode"
-                    export tarName=$tarName
-                    export llmTarArtifactPath=$llmTarArtifactPath
-                    export cppTestTarArtifactPath="$cppTestTarArtifactPath"
-                    export ARTIFACTORY_NETRC=$artifactoryNetrcPathNode
-                    export ARTIFACTORY_CREDENTIAL_ID=$LLM_ARTIFACTS_CREDENTIALS_ID
-                    export llmTarfile=$llmTarfile
-                    export llmSrcNode=$llmSrcNode
-                    export stageName=$stageName
-                    ${infraDryRun ? "export infraDryRun=true" : ""}
-                    ${modelExpress ? "export MODEL_EXPRESS_VERSION=${MODEL_EXPRESS_VERSION}" : ""}
-                    export resourcePathNode=$resourcePathNode
-                    export pytestCommand="$pytestCommand"
-                    export coverageConfigFile="$coverageConfigFile"
-                    export useRunTests=$useRunTests
-                    export testListPathNode="$testListPathNode"
-                    export testSplits="$splits"
-                    export testGroup="$splitId"
-                    export failSignaturesList="$failSignaturesList"
-                    export pytestTargets="$pytestTargets"
-                    # Keep xtrace off around the token exports so they are not echoed into the Slurm job log.
-                    set +x
-                    export HF_TOKEN=$HF_TOKEN
-                    export GITHUB_CLONE_TOKEN=$GITHUB_CLONE_TOKEN
-                    set -x
-                    if [ -f "${s3SecretKeyPathNode}" ]; then
-                        set +x
-                        export S3_SECRET_KEY="\$(cat "${s3SecretKeyPathNode}")"
-                        set -x
-                    fi
-                    export NVIDIA_IMEX_CHANNELS=\${NVIDIA_IMEX_CHANNELS:-0}
-                    export NVIDIA_VISIBLE_DEVICES=\${NVIDIA_VISIBLE_DEVICES:-\$(seq -s, 0 \$((\$(nvidia-smi --query-gpu=count -i 0 --format=csv,noheader)-1)))}
-                    # Keep xtrace off here too: the exported pipeline env includes OpenSearch credentials.
-                    set +x
-                    ${envExportStatements}
-                    set -x
-
-                    echo "Env NVIDIA_IMEX_CHANNELS: \$NVIDIA_IMEX_CHANNELS"
-                    echo "Env NVIDIA_VISIBLE_DEVICES: \$NVIDIA_VISIBLE_DEVICES"
-
-                    ${srunPrologue}
-                """.replaceAll("(?m)^\\s*", "")
+                def scriptLaunchPrefix = renderSlurmLaunchPrefix(
+                    cluster: cluster,
+                    envVarNames: envVarNames,
+                    extraExportMap: extraExportMap,
+                    targetDockerImage: targetDockerImage,
+                    kernelCache: kernelCache,
+                    slurmJobLogPath: slurmJobLogPath,
+                    taskArgs: taskArgs,
+                    submitPartition: submitPartition,
+                    partition: partition,
+                    jobWorkspace: jobWorkspace,
+                    scriptProfilerEnvPathNode: scriptProfilerEnvPathNode,
+                    tarName: tarName,
+                    llmTarArtifactPath: llmTarArtifactPath,
+                    cppTestTarArtifactPath: cppTestTarArtifactPath,
+                    artifactoryNetrcPathNode: artifactoryNetrcPathNode,
+                    llmTarfile: llmTarfile,
+                    llmSrcNode: llmSrcNode,
+                    stageName: stageName,
+                    infraDryRun: infraDryRun,
+                    modelExpress: modelExpress,
+                    resourcePathNode: resourcePathNode,
+                    pytestCommand: pytestCommand,
+                    coverageConfigFile: coverageConfigFile,
+                    useRunTests: useRunTests,
+                    testListPathNode: testListPathNode,
+                    splits: splits,
+                    splitId: splitId,
+                    failSignaturesList: failSignaturesList,
+                    pytestTargets: pytestTargets,
+                    s3SecretKeyPathNode: s3SecretKeyPathNode,
+                    srunPrologue: srunPrologue)
 
                 if (!isInfraDryRun() && (disaggMultiNodeMode || aggMultiNodeMode)) {
                     def scriptLaunchPrefixPathLocal = Utils.createTempLocation(pipeline, "./slurm_launch_prefix.sh")
@@ -3939,6 +3897,121 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
         }
         }
     }
+}
+
+// Renders the start of the Slurm launch script of runLLMTestlistWithSbatch: the SBATCH directives, the
+// shell options and the exports of the job. The launch map holds the values of that function under
+// their names. As a separate method, it keeps the CPS code of that function below the JVM limit of
+// 64 KB for each method.
+def renderSlurmLaunchPrefix(Map launch)
+{
+    def cluster = launch.cluster
+    def envVarNames = launch.envVarNames
+    def extraExportMap = launch.extraExportMap
+    def targetDockerImage = launch.targetDockerImage
+    def kernelCache = launch.kernelCache
+    def slurmJobLogPath = launch.slurmJobLogPath
+    def taskArgs = launch.taskArgs
+    def submitPartition = launch.submitPartition
+    def partition = launch.partition
+    def jobWorkspace = launch.jobWorkspace
+    def scriptProfilerEnvPathNode = launch.scriptProfilerEnvPathNode
+    def tarName = launch.tarName
+    def llmTarArtifactPath = launch.llmTarArtifactPath
+    def cppTestTarArtifactPath = launch.cppTestTarArtifactPath
+    def artifactoryNetrcPathNode = launch.artifactoryNetrcPathNode
+    def llmTarfile = launch.llmTarfile
+    def llmSrcNode = launch.llmSrcNode
+    def stageName = launch.stageName
+    def infraDryRun = launch.infraDryRun
+    def modelExpress = launch.modelExpress
+    def resourcePathNode = launch.resourcePathNode
+    def pytestCommand = launch.pytestCommand
+    def coverageConfigFile = launch.coverageConfigFile
+    def useRunTests = launch.useRunTests
+    def testListPathNode = launch.testListPathNode
+    def splits = launch.splits
+    def splitId = launch.splitId
+    def failSignaturesList = launch.failSignaturesList
+    def pytestTargets = launch.pytestTargets
+    def s3SecretKeyPathNode = launch.s3SecretKeyPathNode
+    def srunPrologue = launch.srunPrologue
+
+    def exemptionComment = ""
+    if (SlurmConfig.needsIdleGpuExemption(cluster)) {
+        exemptionComment = "--comment='${SlurmConfig.IDLE_GPU_EXEMPTION_PAYLOAD}'"
+    }
+
+    def envExportStatements = (
+        envVarNames.collect { varName ->
+            // Original OCI/base reference; derived .sqsh identity is not captured.
+            def value = varName == 'TRTLLM_CI_RUNTIME_IMAGE' ? targetDockerImage : env."${varName}"
+            "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
+        } + extraExportMap.collect { k, v -> "export ${k}=\"${escapeShellDoubleQuoted(v)}\"" }
+    ).join('\n')
+    if (kernelCache) {
+        envExportStatements += "\n${kernelCache.exports}"
+    }
+
+    return """#!/bin/bash
+        #SBATCH ${exemptionComment}
+        #SBATCH --output=${slurmJobLogPath}
+        ${taskArgs.collect { "#SBATCH $it" }.join('\n')}
+        #SBATCH ${submitPartition.additionalArgs}
+        ${partition?.time ? "#SBATCH --time=${partition.time}" : "#SBATCH --time=${SlurmConfig.DEFAULT_TIMEOUT_SHORT}"}
+        ${(partition?.name && partition.name != "unspecified") ? "#SBATCH --partition=${partition.name}" : ""}
+
+        # SBATCH directives must appear before any executable commands.
+        set -xEeuo pipefail
+        trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
+
+        echo "Starting Slurm job \$SLURM_JOB_ID on \$SLURM_NODELIST"
+        export jobWorkspace=$jobWorkspace
+        # Inherited SSH markers can make fresh bash -c processes skip
+        # BASH_ENV and use startup files that re-enable the image profiler.
+        unset SSH_CLIENT SSH2_CLIENT
+        export BASH_ENV="$scriptProfilerEnvPathNode"
+        export tarName=$tarName
+        export llmTarArtifactPath=$llmTarArtifactPath
+        export cppTestTarArtifactPath="$cppTestTarArtifactPath"
+        export ARTIFACTORY_NETRC=$artifactoryNetrcPathNode
+        export ARTIFACTORY_CREDENTIAL_ID=$LLM_ARTIFACTS_CREDENTIALS_ID
+        export llmTarfile=$llmTarfile
+        export llmSrcNode=$llmSrcNode
+        export stageName=$stageName
+        ${infraDryRun ? "export infraDryRun=true" : ""}
+        ${modelExpress ? "export MODEL_EXPRESS_VERSION=${MODEL_EXPRESS_VERSION}" : ""}
+        export resourcePathNode=$resourcePathNode
+        export pytestCommand="$pytestCommand"
+        export coverageConfigFile="$coverageConfigFile"
+        export useRunTests=$useRunTests
+        export testListPathNode="$testListPathNode"
+        export testSplits="$splits"
+        export testGroup="$splitId"
+        export failSignaturesList="$failSignaturesList"
+        export pytestTargets="$pytestTargets"
+        # Keep xtrace off around the token exports so they are not echoed into the Slurm job log.
+        set +x
+        export HF_TOKEN=$HF_TOKEN
+        export GITHUB_CLONE_TOKEN=$GITHUB_CLONE_TOKEN
+        set -x
+        if [ -f "${s3SecretKeyPathNode}" ]; then
+            set +x
+            export S3_SECRET_KEY="\$(cat "${s3SecretKeyPathNode}")"
+            set -x
+        fi
+        export NVIDIA_IMEX_CHANNELS=\${NVIDIA_IMEX_CHANNELS:-0}
+        export NVIDIA_VISIBLE_DEVICES=\${NVIDIA_VISIBLE_DEVICES:-\$(seq -s, 0 \$((\$(nvidia-smi --query-gpu=count -i 0 --format=csv,noheader)-1)))}
+        # Keep xtrace off here too: the exported pipeline env includes OpenSearch credentials.
+        set +x
+        ${envExportStatements}
+        set -x
+
+        echo "Env NVIDIA_IMEX_CHANNELS: \$NVIDIA_IMEX_CHANNELS"
+        echo "Env NVIDIA_VISIBLE_DEVICES: \$NVIDIA_VISIBLE_DEVICES"
+
+        ${srunPrologue}
+    """.replaceAll("(?m)^\\s*", "")
 }
 
 // Preserve the original split when explicit shards can run alongside CBTS siblings.
