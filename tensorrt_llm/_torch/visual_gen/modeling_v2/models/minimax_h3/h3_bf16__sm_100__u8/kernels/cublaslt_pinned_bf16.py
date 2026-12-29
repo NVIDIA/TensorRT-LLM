@@ -1131,17 +1131,7 @@ def build_plan_for_spec(
 
 
 # ---------------------------------------------------------------------------
-# Heuristic & Exhaustive Algorithm Enumeration
-# ---------------------------------------------------------------------------
-@dataclass
-
-# ---------------------------------------------------------------------------
-# Diagnostic: probe CUBLASLT_POINTER_MODE_ALPHA_DEVICE_VECTOR_BETA_HOST (beta=1)
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Pinned tactic lookup table (JSON config + runtime overrides)
+# Pinned tactic lookup table (JSON config)
 # ---------------------------------------------------------------------------
 def _resolve_config_path() -> Path | None:
     return get_target_policy().cublaslt_pin_config_path
