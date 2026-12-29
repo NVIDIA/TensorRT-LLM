@@ -2036,7 +2036,11 @@ def test_multistep_nonfinite_logits_fail_before_response(failed_step):
     first = SampleStateSpec(
         requests=[request],
         device=Mock(),
-        host=Mock(new_tokens_lens=[1], nonfinite_request_flags=torch.tensor([failed_step == 0])),
+        host=Mock(
+            new_tokens_lens=[1],
+            nonfinite_request_flags=torch.tensor([failed_step == 0]),
+            nonfinite_slot_flags=None,
+        ),
         runtime_draft_len=5,
     )
     # Each packed follow-up ends with the flag from that verify step.

@@ -648,6 +648,11 @@ class RuntimeHooks:
     # Copy the one-model speculative sampler's per-slot store to the host on the sampler's D2H side
     # stream, so those copies overlap the next step's input staging instead of preceding it.
     sampler_d2h_side_stream: bool = False
+    # The one-model speculative sampler keeps a forward's int32 non-finite request flags
+    # (NONFINITE_REQUEST_FLAGS_KEY) in its per-slot store: the side-stream store update moves them,
+    # and the host reads them from the store's one copy. The flags stay valid until that update ran,
+    # as the other outputs it moves do.
+    sampler_store_nonfinite_flags: bool = False
     # Time the iteration log's device step with one timing event per iteration boundary, recorded on a side
     # stream that waits for the current stream, instead of an end and a start event back to back on the
     # current stream (the same instant, with no GPU work between them). The reported step times are unchanged.

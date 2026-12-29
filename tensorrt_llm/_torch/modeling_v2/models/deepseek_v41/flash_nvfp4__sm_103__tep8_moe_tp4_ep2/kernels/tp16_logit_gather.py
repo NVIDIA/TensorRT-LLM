@@ -7,6 +7,9 @@ Each shape has two slots and a device counter. Each 32-bit packet carries one BF
 reuses slot e only after it received every sender's e+1 packets, and each sender finishes reading slot e before it
 publishes e+1, which also protects the local multicast loopback. Every call rewrites its whole shape, and the previous
 occupant of a slot has another tag, also at wraparound. All ranks issue the same calls in the same order.
+
+With row flags (`Tp16LogitGather.enable_row_flags`), each six-row call also publishes the rank's int32 flag as one
+packet group of the slot's flag area, and the reader writes the OR of the 16 flags; the same slots and tags apply.
 """
 
 from __future__ import annotations
@@ -25,10 +28,13 @@ VOCAB = 129280
 RANKS = 16
 WIDTH = VOCAB // RANKS  # one rank's vocabulary shard
 ROWS = (5, 6)  # the draft head's rows, the verification head's
+_FLAG_ROWS = 6  # the verification head's calls carry the row flags
+_FLAGS = 22 * VOCAB  # the flag area's first word, after both shapes' two slots
 _BYTES = 12 * 1024**2
 _SOURCE = r"""
 constexpr int kVocabulary = 129280;
-constexpr int kShard = kVocabulary / 16;
+constexpr int kRanks = 16;
+constexpr int kShard = kVocabulary / kRanks;
 static_assert(kShard == 8080 && kShard % 16 == 0);
 __device__ __forceinline__ void publish(unsigned* dst, unsigned a, unsigned b, unsigned c, unsigned d)
 {
@@ -46,8 +52,8 @@ __device__ __forceinline__ void finish(unsigned* state, unsigned epoch)
     }
 }
 extern "C" __global__ void __launch_bounds__(128, 1)
-publishTp16Logits(unsigned short const* logits, unsigned* multicast, unsigned const* state,
-    int rows, int offset, int stride)
+publishTp16Logits(unsigned short const* logits, unsigned* multicast, unsigned const* state, unsigned const* flag,
+    unsigned* flags, int rows, int offset, int stride)
 {
     unsigned const epoch = state[0];
     unsigned const tag = epoch << 16;
@@ -60,10 +66,16 @@ publishTp16Logits(unsigned short const* logits, unsigned* multicast, unsigned co
         unsigned* dst = multicast + (epoch & 1) * rows * kVocabulary + row * kVocabulary + offset + col;
         publish(dst, tag | src[0], tag | src[1], tag | src[2], tag | src[3]);
     }
+    if (flag != nullptr && i == 0)
+    {
+        unsigned* dst = flags + ((epoch & 1) * kRanks + offset / kShard) * 4;
+        publish(dst, tag | (flag[0] != 0u ? 1u : 0u), tag, tag, tag);
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(256, 1)
-readTp16Logits(unsigned const* local, unsigned short* logits, unsigned* state, int rows)
+readTp16Logits(unsigned const* local, unsigned short* logits, unsigned* state, unsigned const* flags, int* any,
+    int rows)
 {
     unsigned const epoch = state[0];
     unsigned const tag = epoch << 16;
@@ -83,6 +95,30 @@ readTp16Logits(unsigned const* local, unsigned short* logits, unsigned* state, i
             }
         } while ((((a ^ tag) | (b ^ tag) | (c ^ tag) | (d ^ tag)) >> 16) != 0u);
         reinterpret_cast<uint2*>(logits)[i] = make_uint2((a & 65535) | (b << 16), (c & 65535) | (d << 16));
+    }
+    if (flags != nullptr && blockIdx.x == 0 && threadIdx.x < 32)
+    {
+        // Lane r waits for rank r's flag of this epoch; the warp ORs them.
+        unsigned a = 0, b, c, d;
+        if (threadIdx.x < kRanks)
+        {
+            unsigned const* src = flags + ((epoch & 1) * kRanks + threadIdx.x) * 4;
+            unsigned n = 0;
+            do
+            {
+                asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "l"(src) : "memory");
+                if (++n == (1u << 27))
+                {
+                    asm volatile("trap;" ::: "memory");
+                }
+            } while ((((a ^ tag) | (b ^ tag) | (c ^ tag) | (d ^ tag)) >> 16) != 0u);
+        }
+        unsigned const set = __ballot_sync(0xffffffffu, (a & 65535u) != 0u);
+        if (threadIdx.x == 0)
+        {
+            *any = set != 0u ? 1 : 0;
+        }
     }
 
     finish(state, epoch);
@@ -128,12 +164,10 @@ def _compile(device: int):
     )
 
 
-def _launch(fn, grid: int, threads: int, tensors: tuple, dimensions: tuple) -> None:
+def _launch(fn, grid: int, threads: int, pointers: tuple, dimensions: tuple) -> None:
     from cuda.bindings import driver
 
-    values = [ctypes.c_uint64(x.data_ptr()) for x in tensors] + [
-        ctypes.c_int32(i) for i in dimensions
-    ]
+    values = [ctypes.c_uint64(p) for p in pointers] + [ctypes.c_int32(i) for i in dimensions]
     args = (ctypes.c_void_p * len(values))(*(ctypes.addressof(v) for v in values))
     stream = driver.CUstream(torch.cuda.current_stream().cuda_stream)
     _check(
@@ -170,24 +204,52 @@ class Tp16LogitGather:
         for rows, base in ((5, 0), (6, 10 * VOCAB)):
             state = torch.tensor([1, 0], dtype=torch.int32, device=self.device)
             self.slots[rows] = (local[base:], multicast[base:], state)
+        self._flag_area = (local[_FLAGS:], multicast[_FLAGS:])
+        # (flag, any) once enable_row_flags ran
+        self.row_flags: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         local.zero_()
         torch.cuda.synchronize()
+
+    def enable_row_flags(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(flag, any)`, int32 `[1]` each: from now on every six-row gather also publishes `flag[0]` (non-zero: set)
+        and writes the OR of the 16 ranks' flags into `any[0]`. Every rank enables it between the same two calls."""
+        if self.row_flags is None:
+            self.row_flags = tuple(
+                torch.zeros(1, dtype=torch.int32, device=self.device) for _ in range(2)
+            )
+        return self.row_flags
+
+    def _flags(self, rows: int) -> tuple[int, int, int]:
+        """(flag, multicast flag area, local flag area) addresses of a call of `rows`, zeros without flags."""
+        if rows != _FLAG_ROWS or self.row_flags is None:
+            return 0, 0, 0
+        local, multicast = self._flag_area
+        return self.row_flags[0].data_ptr(), multicast.data_ptr(), local.data_ptr()
 
     def _publish(self, x: torch.Tensor) -> None:
         rows = x.shape[0]
         _, dst, state = self.slots[rows]
+        flag, flags, _ = self._flags(rows)
         _launch(
             self._send,
             (rows * WIDTH + 511) // 512,
             128,
-            (x, dst, state),
+            (x.data_ptr(), dst.data_ptr(), state.data_ptr(), flag, flags),
             (rows, self.offset, WIDTH),
         )
 
     def _receive(self, out: torch.Tensor) -> None:
         rows = out.shape[0]
         src, _, state = self.slots[rows]
-        _launch(self._read, 152, 256, (src, out, state), (rows,))
+        _, _, flags = self._flags(rows)
+        any_ptr = self.row_flags[1].data_ptr() if flags else 0
+        _launch(
+            self._read,
+            152,
+            256,
+            (src.data_ptr(), out.data_ptr(), state.data_ptr(), flags, any_ptr),
+            (rows,),
+        )
 
     def gather(self, shard: torch.Tensor) -> torch.Tensor:
         """The `[rows, VOCAB]` logits of every rank's contiguous `[rows, WIDTH]` BF16 shard."""

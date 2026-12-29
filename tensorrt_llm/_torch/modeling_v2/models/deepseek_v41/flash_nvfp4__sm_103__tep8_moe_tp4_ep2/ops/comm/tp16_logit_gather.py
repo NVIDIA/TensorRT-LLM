@@ -31,7 +31,8 @@ class Tp16LogitGatherOp(OpWrapper):
     A collective: every rank of the group issues the same calls in the same order; the two shapes keep their own slots
     and counters. The gather rejects any other shard shape, dtype or alignment. It moves bits: the test compares bit
     for bit, eager and in CUDA-graph replays. The reference needs the other ranks' shards; the test attaches them as
-    `gather.reference_inputs` (rank order).
+    `gather.reference_inputs` (rank order). A gather with row flags (`Tp16LogitGather.enable_row_flags`) also ORs
+    the ranks' flags on each six-row call; the low-latency decode's non-finite flag test covers that end to end.
     """
 
     def __call__(self, gather, shard: torch.Tensor) -> torch.Tensor:

@@ -289,6 +289,7 @@ from .ops.residual.hc_embed_collapse_norm import (
     hc_embed_collapse_norm_capable,
     hc_embed_collapse_norm_takes,
 )
+from .ops.spec.verify_row_flag import verify_row_flag
 
 _BLOCK = 32  # FP8 block edge of the checkpoint's dense weights
 _HC_POST_MULT = 2.0  # post-mix scale of the Hyper-Connections (`post = 2 * sigmoid(.)`)
@@ -2893,6 +2894,43 @@ def _configure_peer_logits(
     return peer
 
 
+class _VerifyRowFlags:
+    """The TP16 low-latency decode's non-finite flag of a step's verify rows: one kernel on its own stream beside the
+    head's projection (`verify_row_flag`), OR-ed over the 16 ranks by the head's six-row multicast gather
+    (`Tp16LogitGather.enable_row_flags`). The speculative worker takes it as the step's request flag
+    (`SpecWorkerBase.enable_carried_nonfinite_flags`) instead of checking the rows and all-gathering the flags."""
+
+    def __init__(self, gather: Tp16LogitGather, rows_shape: tuple[int, int]) -> None:
+        self.flag, self.any = gather.enable_row_flags()
+        self.rows_shape = rows_shape
+        self.stream = torch.cuda.Stream(device=self.flag.device)
+
+    def stage(self, rows: torch.Tensor) -> None:
+        """Flag the contiguous verify rows on this stream, after the current stream's work so far."""
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            verify_row_flag(rows, self.flag)
+
+    def join(self) -> None:
+        """The current stream waits for the flag before the gather publishes it."""
+        torch.cuda.current_stream().wait_stream(self.stream)
+
+    def __call__(
+        self, hidden_states: torch.Tensor, attn_metadata, spec_metadata
+    ) -> Optional[torch.Tensor]:
+        """The step's int32 request flag where its verify rows were the head's input: a generation-only step whose six
+        hidden states are verified in order. None otherwise: the worker checks the rows itself."""
+        if (
+            attn_metadata.num_contexts == 0
+            and spec_metadata.skip_verify_row_gather
+            and hidden_states.shape == self.rows_shape
+            and hidden_states.dtype == torch.bfloat16
+            and spec_metadata.gather_ids.shape[0] == self.rows_shape[0]
+        ):
+            return self.any
+        return None
+
+
 class _ReplicaLogits:
     """The TP16 low-latency head (`speculative/head16`): each rank projects its replica's half of its TP8 vocabulary
     shard, and the 16 halves are gathered in vocabulary order by the multicast logit gather where every rank took it,
@@ -2901,16 +2939,24 @@ class _ReplicaLogits:
     def __init__(self, workspace, first: int, rows: int, shapes: tuple[tuple[int, ...], ...]):
         self.workspace, self.first, self.rows, self.shapes = workspace, first, rows, shapes
         self.multicast: Optional[Tp16LogitGather] = None
+        # The verify rows' non-finite flag, carried by the multicast gather of the six-row shape
+        self.row_flags: Optional[_VerifyRowFlags] = None
 
     def __call__(self, x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
         if x.shape not in self.shapes or x.dtype != torch.bfloat16 or x.device != weight.device:
             return None
+        x = x.contiguous()
+        row_flags = self.row_flags if x.shape == self.shapes[0] else None
+        if row_flags is not None:
+            row_flags.stage(x)
         # The half reads the live parameter, so a refit's in-place update reaches it.
-        shard = torch.nn.functional.linear(x.contiguous(), weight.narrow(0, self.first, self.rows))
+        shard = torch.nn.functional.linear(x, weight.narrow(0, self.first, self.rows))
         flat = shard.view(-1, self.rows)
         if self.multicast is None:
             logits = engram_ll_allgather(self.workspace, flat)
         else:
+            if row_flags is not None:
+                row_flags.join()
             logits = tp16_logit_gather(self.multicast, flat)
         if torch.cuda.is_current_stream_capturing():
             logger.info_once(
@@ -3036,7 +3082,9 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         low-latency decode also drops the sampler tail's no-op launches, writes the one-hot draft-probability rows
         without a host sync, and stages the first decode step of a received request on the steady path (all bitwise
         the stock results). An SM103 generation server of one request per step writes the padding one-hot draft rows
-        of a joining request by fills (`padding_onehot_fills`, the same rows)."""
+        of a joining request by fills (`padding_onehot_fills`, the same rows). Where the TP16 head's gather carries
+        the non-finite verify-row flag (set at load), the sampler keeps that flag in its store
+        (`sampler_store_nonfinite_flags`)."""
         spec_config = getattr(self, "spec_config", None)
         hooks = dataclasses.replace(step_hooks(spec_config), **decode_host_hooks(spec_config))
         if self._ll_decode:
@@ -3048,6 +3096,8 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
             )
         if self._sm103 and self._single_request_generation:
             hooks = dataclasses.replace(hooks, padding_onehot_fills=True)
+        if self._replica_logits is not None and self._replica_logits.row_flags is not None:
+            hooks = dataclasses.replace(hooks, sampler_store_nonfinite_flags=True)
         if _tp_replicas(getattr(self, "model", None)) > 1:
             hooks = dataclasses.replace(hooks, merge_tuned_tactics_across_ranks=True)
         return dataclasses.replace(hooks, disagg_gen_compact_votes=self._sm103)
@@ -3148,6 +3198,20 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
             if self._tp16_replicas and self._peer_logits is not None:
                 self._replica_logits = _configure_replica_logits(self.model_config, self.lm_head)
                 self.lm_head.enable_logits_projection_op(self._replica_logits)
+            replica_logits = self._replica_logits
+            if (
+                replica_logits is not None
+                and replica_logits.multicast is not None
+                and worker is not None
+            ):
+                # Every rank of the 16 enables the flags between the same two gathers.
+                replica_logits.row_flags = _VerifyRowFlags(
+                    replica_logits.multicast, replica_logits.shapes[0]
+                )
+                worker.enable_carried_nonfinite_flags(replica_logits.row_flags)
+                logger.info(
+                    "DeepSeek-V4.1 tep8: the TP16 LM head's multicast gather carries the non-finite verify-row flag"
+                )
 
 
 class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2Images(DeepseekV41ImageModel):

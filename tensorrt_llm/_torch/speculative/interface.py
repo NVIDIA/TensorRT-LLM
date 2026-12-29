@@ -2621,6 +2621,10 @@ class SpecWorkerBase(nn.Module, ABC):
                                            Optional[torch.Tensor]]] = None
     # Side stream of a non-finite check run beside the worker's passes; None checks on the main stream.
     _nonfinite_stream: Optional[torch.cuda.Stream] = None
+    # Per-worker target-installed source of a step's non-finite request flags computed with its verify head
+    # (enable_carried_nonfinite_flags); None checks the rows here.
+    _carried_nonfinite_flags: Optional[Callable[[torch.Tensor, object, object],
+                                                Optional[torch.Tensor]]] = None
     # Keep a block sampler's int32 tokens as int32 when no d2t map applies
     # (skips an int32 -> int64 -> int32 round trip); False keeps the widening.
     _block_tokens_keep_int32: bool = False
@@ -2850,6 +2854,8 @@ class SpecWorkerBase(nn.Module, ABC):
         The rows are the worker's input, so a non-finite value that the LM
         head creates from finite rows is missed. So is one from a further
         norm or collapse before the head (DeepSeek-V4, Qwen4-Exp, Step3.7, ...).
+        A target whose verify head already flagged the rows hands the flags
+        over instead (``enable_carried_nonfinite_flags``).
         """
         attn_metadata = kwargs.get("attn_metadata")
         spec_metadata = kwargs.get("spec_metadata")
@@ -2869,7 +2875,10 @@ class SpecWorkerBase(nn.Module, ABC):
         # Not every worker has one (SAWorker); those run on the engine's.
         mapping = getattr(self, "mapping", None) or getattr(
             attn_metadata, "mapping", None)
-        side = self._nonfinite_side_stream(hidden_states)
+        carried = self._carried_flags(hidden_states, attn_metadata,
+                                      spec_metadata)
+        side = (self._nonfinite_side_stream(hidden_states)
+                if carried is None else None)
         main = torch.cuda.current_stream() if side is not None else None
         nonfinite = None
         try:
@@ -2886,7 +2895,7 @@ class SpecWorkerBase(nn.Module, ABC):
                     # A skipped step, or flags the exchange declines: the stock all-gather keeps the main stream.
                     main.wait_stream(side)
                     side = None
-            if side is None:
+            if side is None and carried is None:
                 nonfinite = _nonfinite_row_flags(hidden_states, attn_metadata,
                                                  spec_metadata, mapping,
                                                  self._nonfinite_flags_op)
@@ -2910,7 +2919,9 @@ class SpecWorkerBase(nn.Module, ABC):
                     logits = gathered
                 publish_target_logprobs(outputs, logits, spec_metadata,
                                         num_contexts)
-                if nonfinite is not None:
+                if carried is not None:
+                    outputs[NONFINITE_REQUEST_FLAGS_KEY] = carried
+                elif nonfinite is not None:
                     with (torch.cuda.stream(side)
                           if side is not None else nullcontext()):
                         _publish_nonfinite_request_flags(
@@ -2925,6 +2936,15 @@ class SpecWorkerBase(nn.Module, ABC):
                 # The flags, and the side stream's reads of hidden_states, precede the step's later work.
                 main.wait_stream(side)
         return outputs
+
+    def _carried_flags(self, hidden_states: object, attn_metadata: object,
+                       spec_metadata: object) -> Optional[torch.Tensor]:
+        """The step's request flags from the target's verify head (``enable_carried_nonfinite_flags``), or None."""
+        source = self._carried_nonfinite_flags
+        if (source is None or not isinstance(hidden_states, torch.Tensor)
+                or attn_metadata is None or spec_metadata is None):
+            return None
+        return source(hidden_states, attn_metadata, spec_metadata)
 
     def _nonfinite_side_stream(
             self, hidden_states: object) -> Optional[torch.cuda.Stream]:
@@ -3973,6 +3993,14 @@ class SpecWorkerBase(nn.Module, ABC):
         self._nonfinite_flags_op = op
         self._nonfinite_stream = torch.cuda.Stream() if beside_passes else None
         return op is not None
+
+    # MV2-EXCEPTION(op): the DeepSeek-V4.1 tep8 target hands over the flags its TP16 verify head gathers; no other seam
+    # exists.
+    def enable_carried_nonfinite_flags(self, source) -> None:
+        """Take a step's non-finite request flags from ``source(hidden_states, attn_metadata, spec_metadata)``: int32
+        ``[B]``, the verify rows' flags OR-ed over the TP group (a buffer valid until the next step), or None to check
+        the rows here."""
+        self._carried_nonfinite_flags = source
 
     # MV2-EXCEPTION(op): SpecWorkerBase.enable_draft_logits_gather_op - the M3.1 TP2 / TP8 targets hand their worker the
     # family draft-logits all-gather op at load; the stock all-gather call has no protected seam. None keeps the stock

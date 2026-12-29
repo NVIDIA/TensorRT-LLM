@@ -27,7 +27,7 @@ the caller then does that work itself.
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Optional
 
 import torch
 
@@ -109,7 +109,8 @@ class SlotScatter:
 
     ``store[..., slots[r]] = outputs[row_begin + r]`` for every row ``r``, each row padded with zeros or cut to its
     store's width. A row's ``new_tokens`` at or past its ``new_tokens_lens`` are stored as zeros: the forward writes
-    only column 0 of a context row, and readers of the store stop at that length.
+    only column 0 of a context row, and readers of the store stop at that length. Given ``flags``, the rows' int32
+    flags go to ``store_flags`` by slot as well.
     """
 
     _kernel: ClassVar[Any] = None
@@ -124,6 +125,8 @@ class SlotScatter:
         store_next_new_tokens: torch.Tensor,
         store_lens: torch.Tensor,
         store_next_draft: torch.Tensor,
+        flags: Optional[torch.Tensor] = None,
+        store_flags: Optional[torch.Tensor] = None,
     ) -> bool:
         """Launch the store update on the current stream.
 
@@ -138,6 +141,8 @@ class SlotScatter:
             store_next_new_tokens: int32 [width, num_slots, 1].
             store_lens: int32 [num_slots].
             store_next_draft: int32 [num_slots, width].
+            flags: int32 [rows_total] per-row flags to store, or None.
+            store_flags: int32 [num_slots], with ``flags``.
 
         Returns:
             False, launching nothing, when an argument is outside what the kernel covers (a non-int32 tensor, a
@@ -175,6 +180,15 @@ class SlotScatter:
             and store_next_draft.shape[0] == num_slots
         ):
             return False
+        if flags is not None and not (
+            store_flags is not None
+            and _is_i32(flags)
+            and _is_i32(store_flags)
+            and flags.dim() == store_flags.dim() == 1
+            and flags.shape[0] >= row_begin + rows
+            and store_flags.shape[0] == num_slots
+        ):
+            return False
         columns = max(
             store_new_tokens.shape[0], store_next_new_tokens.shape[0], store_next_draft.shape[1], 1
         )
@@ -188,6 +202,8 @@ class SlotScatter:
             store_next_new_tokens.data_ptr(),
             store_lens.data_ptr(),
             store_next_draft.data_ptr(),
+            flags.data_ptr() if flags is not None else 0,
+            store_flags.data_ptr() if flags is not None else 0,
             rows,
             row_begin,
             columns,

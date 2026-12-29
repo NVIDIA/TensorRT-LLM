@@ -487,6 +487,9 @@ class SampleStateTensorsSpec(SampleStateTensors):
     # None when the forward published no flags. The flags ride on the host tensors, so every pipeline
     # stage fails the same requests.
     nonfinite_request_flags: Optional[torch.Tensor] = None
+    # The store's non-finite flag of every slot (SpecSampler.enable_store_nonfinite_flags) when this step's
+    # store update moved the flags there instead; each request reads its own slot's.
+    nonfinite_slot_flags: Optional[np.ndarray] = None
 
 
 @dataclass(kw_only=True)
@@ -675,6 +678,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         next_new_tokens: torch.Tensor
         next_draft_tokens: torch.Tensor
         new_tokens_lens: torch.Tensor
+        # One int32 non-finite flag per slot at the end of ``host_read`` (allocate's nonfinite_flags), else None.
+        nonfinite_flags: Optional[torch.Tensor] = None
 
         @classmethod
         def allocate(
@@ -685,11 +690,13 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             draft_len: int,
             beam_width: int,
             device: str = "cuda",
+            nonfinite_flags: bool = False,
         ) -> "SpecSampler.Store":
             """A store for ``num_slots`` slots."""
             new_tokens_shape = (accepted_len, num_slots, beam_width)
             host_read = int_tensor(
-                (math.prod(new_tokens_shape) + num_slots * (1 + draft_len),), device=device
+                (math.prod(new_tokens_shape) + num_slots * (1 + draft_len + int(nonfinite_flags)),),
+                device=device,
             )
             new_tokens, new_tokens_lens, next_draft_tokens = cls._host_read_views(
                 host_read, new_tokens_shape, (num_slots, draft_len)
@@ -700,6 +707,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 next_new_tokens=int_tensor((draft_len + 1, num_slots, beam_width), device=device),
                 next_draft_tokens=next_draft_tokens,
                 new_tokens_lens=new_tokens_lens,
+                nonfinite_flags=host_read[-num_slots:] if nonfinite_flags else None,
             )
 
         @staticmethod
@@ -710,10 +718,11 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             lens_start = math.prod(new_tokens_shape)
             drafts_start = lens_start + next_draft_tokens_shape[0]
+            drafts_end = drafts_start + math.prod(next_draft_tokens_shape)
             return (
                 host_read[:lens_start].view(new_tokens_shape),
                 host_read[lens_start:drafts_start],
-                host_read[drafts_start:].view(next_draft_tokens_shape),
+                host_read[drafts_start:drafts_end].view(next_draft_tokens_shape),
             )
 
         def views_of(self, host_read: torch.Tensor) -> SampleStateTensorsSpec:
@@ -844,6 +853,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         forward_stored_rows: bool,
         store_copies_done: Optional[torch.cuda.Event] = None,
         flags_snapshot: Optional[torch.Tensor] = None,
+        flags_in_store: bool = False,
     ) -> tuple[SampleStateTensorsSpec, Optional[torch.cuda.Event]]:
         """Host copies of the step's stored outputs, and the side-stream event to await them by (or None).
 
@@ -858,7 +868,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         ``store_copies_done``, that event is recorded on the side stream after the copies and the forward waits
         on it before it writes the store.
 
-        With the copies on the side stream, ``flags_snapshot`` (``_side_stream_flags_snapshot``) is copied with them.
+        With the copies on the side stream, ``flags_snapshot`` (``_side_stream_flags_snapshot``) is copied with them;
+        ``flags_in_store``: the store update moved the flags into the store's copy instead.
         """
         verify_lens = self._copy_to_host(o_verify_lens) if o_verify_lens is not None else None
         fold_awaits_copies = self.d2h_side_stream_copies and store_copies_done is not None
@@ -874,6 +885,9 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         host = self.store.views_of(host_read)
         host.verify_lens = verify_lens
         host.nonfinite_request_flags = host_flags
+        if flags_in_store:
+            # A numpy view of the copy: the host tests the flags without a tensor op.
+            host.nonfinite_slot_flags = host_read.numpy()[-self.store.nonfinite_flags.numel() :]
         self._store_copies_done = copier.event
         if store_copies_done is not None and copier.event is not None:
             # The fold's forward waits on it before every store write, whoever stored this step's rows.
@@ -938,6 +952,17 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
     def enable_lean_request_loops(self) -> None:
         """Let update_requests take _update_requests_lean (RuntimeHooks.lean_request_loops)."""
         self._lean_update = True
+
+    def enable_store_nonfinite_flags(self) -> None:
+        """Keep the forward's int32 non-finite request flags in the store (RuntimeHooks.sampler_store_nonfinite_flags):
+        the side-stream store update moves them, and the host reads them from the store's copy. Before any step."""
+        self.store = self.Store.allocate(
+            num_slots=self.store.new_tokens_lens.numel(),
+            accepted_len=self.max_accepted_path_len,
+            draft_len=self.draft_len,
+            beam_width=self.max_beam_width,
+            nonfinite_flags=True,
+        )
 
     def update_requests(
         self,
@@ -1128,6 +1153,17 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         Returns that list. Their tokens are not applied; the executor fails them. Dummy requests are
         padding with no client and are left alone.
         """
+        slot_flags = state.host.nonfinite_slot_flags
+        if slot_flags is not None:
+            # The store keeps every slot's last flag; this step's requests read their own slots'.
+            state.nonfinite_requests.extend(
+                request
+                for request in state.requests
+                if slot_flags[request.py_seq_slot]
+                and not request.is_dummy
+                and request.state != LlmRequestState.GENERATION_COMPLETE
+            )
+            return state.nonfinite_requests
         flags = state.host.nonfinite_request_flags
         # None when the check is off: sample_async copies no flags then.
         if flags is None or not bool(flags.any()):
@@ -1280,10 +1316,15 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         )
 
     def _scatter_on_side_stream(
-        self, outputs: dict[str, torch.Tensor], num_skip: int, slots: list[int]
+        self,
+        outputs: dict[str, torch.Tensor],
+        num_skip: int,
+        slots: list[int],
+        flags: Optional[torch.Tensor] = None,
     ) -> bool:
-        """Update the stores from the outputs on the D2H side stream; False, writing nothing, if
-        the store update kernel does not take the step."""
+        """Update the stores from the outputs on the D2H side stream, and the stored non-finite flags from
+        ``flags`` (int32, by output row); False, writing nothing, if the store update kernel does not take
+        the step."""
         side = self._d2h_side_stream
         # The update reads the outputs this step's forward wrote on the current stream.
         side.wait_stream(current_cuda_stream())
@@ -1301,6 +1342,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 self.store.next_new_tokens,
                 self.store.new_tokens_lens,
                 self.store.next_draft_tokens,
+                flags=flags,
+                store_flags=self.store.nonfinite_flags if flags is not None else None,
             )
         if scattered:
             for name in ("new_tokens", "next_new_tokens", "new_tokens_lens", "next_draft_tokens"):
@@ -1417,22 +1460,36 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         runtime_draft_len = outputs["next_draft_tokens"].shape[1]
         slots = slot_ids if slot_ids is not None else [r.py_seq_slot for r in sampling_requests]
         step_fold = self.spec_step_fold
-        nonfinite = outputs.get(NONFINITE_REQUEST_FLAGS_KEY)
-        if nonfinite is not None and self.fail_nonfinite_logits:
-            nonfinite = nonfinite[num_skip : num_skip + num_sampling_requests]
-        else:
-            nonfinite = None
-        flags_snapshot = None
-        stores_ready, rows = None, None
-        scattered = False
-        if (
+        side_scatter = (
             self.stores_on_side_stream
             and step_fold is None
             and self._store_scatter is not None
             and o_verify_lens is None
             and not self._async_worker_active()
+        )
+        nonfinite = outputs.get(NONFINITE_REQUEST_FLAGS_KEY)
+        # The forward's int32 flags the side-stream store update moves into the store, by output row.
+        store_flags = None
+        if nonfinite is None or not self.fail_nonfinite_logits:
+            nonfinite = None
+        elif (
+            side_scatter
+            and self.store.nonfinite_flags is not None
+            and nonfinite.dtype == torch.int32
         ):
-            scattered = self._scatter_on_side_stream(outputs, num_skip, slots)
+            store_flags, nonfinite = nonfinite, None
+        else:
+            nonfinite = nonfinite[num_skip : num_skip + num_sampling_requests]
+        flags_snapshot = None
+        stores_ready, rows = None, None
+        scattered = False
+        if side_scatter:
+            scattered = self._scatter_on_side_stream(outputs, num_skip, slots, store_flags)
+            if not scattered and store_flags is not None:
+                nonfinite, store_flags = (
+                    store_flags[num_skip : num_skip + num_sampling_requests],
+                    None,
+                )
             if scattered:
                 if nonfinite is not None:
                     # Before stores_ready, which the next replay waits for before it rewrites the flags.
@@ -1485,7 +1542,11 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
 
         store_copies_done = getattr(step_fold, "store_copies_done", None) if step_fold else None
         host_tensors, side_stream_event = self._copy_outputs_to_host(
-            o_verify_lens, forward_stored_rows, store_copies_done, flags_snapshot
+            o_verify_lens,
+            forward_stored_rows,
+            store_copies_done,
+            flags_snapshot,
+            store_flags is not None,
         )
         # [rows, width] scores ride on the host tensors, which every pipeline stage receives.
         host_tensors.log_probs, host_tensors.unscored_request_ids = (

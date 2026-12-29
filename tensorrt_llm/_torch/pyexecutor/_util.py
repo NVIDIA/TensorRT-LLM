@@ -6983,6 +6983,9 @@ def instantiate_sampler(
             logprobs_reason = model_target_logprobs_unsupported_reason(
                 engine.model)
             sampler.bind_model_logprobs_check(lambda: logprobs_reason)
+            # Before a step fold binds the store, which this reallocates.
+            if runtime_hooks.sampler_store_nonfinite_flags:
+                sampler.enable_store_nonfinite_flags()
             if runtime_hooks.spec_step_fold is not None:
                 sampler.bind_spec_step_fold(runtime_hooks.spec_step_fold)
             sampler.d2h_side_stream_copies = runtime_hooks.sampler_d2h_side_stream

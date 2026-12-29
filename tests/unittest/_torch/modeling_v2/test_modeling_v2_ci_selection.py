@@ -498,6 +498,10 @@ _NO_CI_STAGE = {
         "unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/"
         "ops/comm/test_modeling_v2_tep8_tp16_logit_gather.py"
     ): "16 ranks over four trays on sm_103 (MNNVL multicast gather); no CI stage runs 16 ranks",
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/"
+        "test_modeling_v2_tep8_tp16_nonfinite_flag.py"
+    ): "16 ranks over four trays on sm_103 (TP16 verify-row flag); no CI stage runs 16 ranks",
 }
 
 
