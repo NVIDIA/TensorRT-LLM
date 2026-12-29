@@ -2609,7 +2609,9 @@ class ServerConfig:
                 self.name += f"_spec{self.cache_transceiver_backend}"
 
         # speculative_config
-        speculative_config = server_config_data.get("speculative_config", {})
+        speculative_config = server_config_data.get("speculative_config")
+        if speculative_config is None:
+            speculative_config = {}
         self.spec_decoding_type = speculative_config.get("decoding_type", "")
         # MTP user config migrated from num_nextn_predict_layers to max_draft_len.
         # Keep both DB field names populated for perf/baseline compatibility while
