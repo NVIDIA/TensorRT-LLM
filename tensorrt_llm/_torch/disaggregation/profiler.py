@@ -20,8 +20,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from tensorrt_llm import _profiler
-from tensorrt_llm._torch.disaggregation.base.transfer import get_wire_request_id
-from tensorrt_llm._torch.disaggregation.diagnostics import get_request_id_scope
+from tensorrt_llm._torch.disaggregation.diagnostics import get_request_id, get_request_id_scope
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     BindKvCacheTransceiver,
     CtxTransferStatus,
@@ -146,8 +145,11 @@ class KvTransferProfiler:
                 req,
                 (id(req), direction),
                 request_id,
-                get_wire_request_id(params, request_id),
-                get_request_id_scope(params),
+                get_request_id(req),
+                get_request_id_scope(
+                    params,
+                    id_allocated_locally=getattr(req, "py_disagg_id_allocated_locally", False),
+                ),
                 status_id,
                 direction,
                 req.state,

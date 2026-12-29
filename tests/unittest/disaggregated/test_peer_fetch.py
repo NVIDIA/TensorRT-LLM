@@ -16,8 +16,10 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+from profiler_test_utils import decode_profiler_metadata, mock_profiler, select_regions
 
 from tensorrt_llm import DisaggregatedParams
+from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import get_unique_rid
 from tensorrt_llm._torch.disaggregation.native.extent import (
@@ -35,6 +37,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TransferWorker,
     _LogicalOutcomes,
 )
+from tensorrt_llm._torch.disaggregation.profiler import KvTransferProfiler
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType, SamplingConfig
 from tensorrt_llm.bindings import LlmRequestState
@@ -373,16 +376,22 @@ def _zero_gen_transceiver(worker, profile):
         ("fp4-ownership", DisaggScheduleStyle.GENERATION_FIRST, 0),
     ],
 )
-def test_zero_gen_receives_keep_local_and_peer_ids(profile, style, supplied_id):
+def test_zero_gen_receives_keep_local_and_peer_ids(profile, style, supplied_id, monkeypatch):
     from test_task_handle import _wired_receiver
 
     receiver = _wired_receiver()
     worker = _NativeRecordingWorker(receiver)
     transceiver = _zero_gen_transceiver(worker, profile)
+    events = []
+    select_regions(monkeypatch, "kv")
+    mock_profiler(monkeypatch, lambda name, args: events.append((name, args)))
+    profiler = KvTransferProfiler(transceiver, "NIXL", 0)
+    requests = []
 
     for local_id, source_id in ((8, 101), (9, 202)):
         request = _zero_gen_request(local_id, source_id, style, supplied_id)
-        transceiver.request_and_receive_async(request)
+        requests.append(request)
+        profiler.submit(request, "recv", transceiver.request_and_receive_async)
         assert request.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
 
     assert set(transceiver._recv_sessions) == {8, 9}
@@ -394,6 +403,22 @@ def test_zero_gen_receives_keep_local_and_peer_ids(profile, style, supplied_id):
         (call.args[0]._unique_rid, call.args[0]._params.ctx_request_id)
         for call in receiver.dispatch_task.call_args_list
     ] == [(101, 101), (202, 202)]
+    assert len(events) == len(requests)
+    with monkeypatch.context() as observation:
+        emitted = MagicMock()
+        observation.setattr(disagg_diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+        observation.setattr(disagg_diagnostics, "emit_event", emitted)
+        for request, source_id, (_, args) in zip(requests, (101, 202), events):
+            session = receiver._get_session(source_id)
+            fields = decode_profiler_metadata(args)[1]
+            assert fields["kv.transfer_id"] == session.disagg_request_id
+            assert fields["kv.request_id_scope"] == "process"
+            assert disagg_diagnostics.get_request_id_scope(session._base_args.params) == "process"
+            emitted.reset_mock()
+            disagg_diagnostics.emit_request_event("gen_receive_start", request, side="gen")
+            emitted.assert_called_once()
+            assert emitted.call_args.kwargs["request_id"] == session.disagg_request_id
+            assert emitted.call_args.kwargs["request_id_scope"] == "process"
 
 
 @pytest.mark.parametrize(

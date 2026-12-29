@@ -1825,12 +1825,14 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             if req is not None:
                 rid = disagg_diagnostics.get_request_id(req)
                 request_id_scope = disagg_diagnostics.get_request_id_scope(
-                    req.py_disaggregated_params
+                    req.py_disaggregated_params,
+                    id_allocated_locally=getattr(req, "py_disagg_id_allocated_locally", False),
                 )
             elif session is not None:
                 rid = session.disagg_request_id
                 request_id_scope = disagg_diagnostics.get_request_id_scope(
-                    session._base_args.params
+                    session._base_args.params,
+                    id_allocated_locally=getattr(session, "_id_allocated_locally", False),
                 )
             disagg_diagnostics.emit_event(
                 f"{side}_transfer_settled",

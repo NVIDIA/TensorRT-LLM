@@ -21,6 +21,7 @@ from coordinator_harness import CoordinatorHarness as _Harness
 from coordinator_harness import TransferRequest as _Request
 from fake_dist import FakeDistGroup
 
+from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
 from tensorrt_llm._torch.disaggregation import transceiver as transceiver_module
 from tensorrt_llm._torch.disaggregation.base.transfer import (
     SessionStatus,
@@ -65,12 +66,13 @@ pytestmark = pytest.mark.cpu_only
 # -- sending -----------------------------------------------------------------
 
 
-def _context_request_with_queue(supplied_id, num_return_sequences=1):
+def _context_request_with_queue(supplied_id, num_return_sequences=1, ctx_id=None):
     h = _Harness()
     queue = ExecutorRequestQueue(h.dist, 8, False, 0)
     params = DisaggregatedParams(
         request_type="context_only",
         disagg_request_id=supplied_id,
+        ctx_request_id=ctx_id,
         schedule_style=DisaggScheduleStyle.CONTEXT_FIRST,
     )
     native = Request(
@@ -114,9 +116,15 @@ def _production_transfer_executor(h, transceiver, queue) -> PyExecutor:
     return executor
 
 
-@pytest.mark.parametrize("supplied_id", [0, None, 42], ids=["zero", "unset", "explicit"])
-def test_single_context_id_reaches_send_completion_and_retirement(monkeypatch, supplied_id) -> None:
-    h, queue, params, request = _context_request_with_queue(supplied_id)
+@pytest.mark.parametrize(
+    ("supplied_id", "ctx_id"),
+    [(0, None), (None, None), (42, None), (42, 42)],
+    ids=["zero", "unset", "explicit", "explicit-with-context-alias"],
+)
+def test_single_context_id_reaches_send_completion_and_retirement(
+    monkeypatch, supplied_id, ctx_id
+) -> None:
+    h, queue, params, request = _context_request_with_queue(supplied_id, ctx_id=ctx_id)
     request.context_current_position = request.prompt_len
     request.finish_by_reason(FinishReason.LENGTH)
     assert request.is_finished_due_to_length
@@ -160,6 +168,15 @@ def test_single_context_id_reaches_send_completion_and_retirement(monkeypatch, s
     executor._response_channel.register([request.py_request_id], Mock())
     executor.disagg.send_completed_context([request])
     send_keys = set(transceiver._send_sessions)
+    with monkeypatch.context() as observation:
+        emitted = Mock()
+        observation.setattr(disagg_diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
+        observation.setattr(disagg_diagnostics, "emit_event", emitted)
+        disagg_diagnostics.emit_request_event("ctx_send_ready", request, side="ctx")
+        emitted.assert_called_once()
+        fields = emitted.call_args.kwargs
+        assert fields["request_id"] in send_keys
+        assert fields["request_id_scope"] == ("process" if supplied_id in (None, 0) else "run")
     assert h.transfers.requests_in_transfer()
     for session in sessions:
         session.is_completed.return_value = True

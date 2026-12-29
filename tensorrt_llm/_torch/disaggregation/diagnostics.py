@@ -86,16 +86,25 @@ def capture_timestamp() -> DiagnosticTimestamp:
     return time.monotonic_ns(), time.time_ns()
 
 
-def get_request_id_scope(params: DisaggregatedParams | None) -> str:
-    """Only explicit disaggregated IDs support cross-worker correlation."""
-    return "run" if params is not None and params.disagg_request_id is not None else "process"
+def get_request_id_scope(
+    params: DisaggregatedParams | None, *, id_allocated_locally: bool = False
+) -> str:
+    """Only a positive caller-supplied ID can identify a transfer across workers."""
+    rid = None if params is None else params.disagg_request_id
+    if rid in (None, 0) or id_allocated_locally:
+        return "process"
+    return "run"
 
 
-def get_request_id(request: LlmRequest) -> int | None:
+def get_request_id(request: LlmRequest) -> int:
     """Match the native session identity for diagnostics, not local table lookup."""
-    from .base.transfer import get_wire_request_id
+    from .base.transfer import get_wire_request_id, uses_local_zero_gen_id
 
-    return get_wire_request_id(request.py_disaggregated_params, request.py_request_id)
+    params = request.py_disaggregated_params
+    if uses_local_zero_gen_id(request):
+        assert params is not None and params.ctx_request_id is not None
+        return params.ctx_request_id
+    return get_wire_request_id(params, request.py_request_id)
 
 
 def emit_request_event(
@@ -126,7 +135,10 @@ def emit_request_event(
             event,
             side=side,
             request_id=get_request_id(request),
-            request_id_scope=get_request_id_scope(request.py_disaggregated_params),
+            request_id_scope=get_request_id_scope(
+                request.py_disaggregated_params,
+                id_allocated_locally=getattr(request, "py_disagg_id_allocated_locally", False),
+            ),
             local_request_id=request.py_request_id,
             rank=rank,
             rank_info=rank_info,

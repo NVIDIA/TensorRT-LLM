@@ -81,6 +81,7 @@ def _request(
         py_disaggregated_params=SimpleNamespace(
             disagg_request_id=transfer_id, ctx_request_id=ctx_id
         ),
+        is_generation_only_request=False,
         prompt_len=128,
         state=None,
         py_kv_send_session_retired=False,
@@ -2761,7 +2762,7 @@ def test_profile_transfer_id_matches_native_session_wire_id(
         assert cls.disagg_request_id.fget(session) == want
     fields = decode_profiler_metadata(events[0][1])[1]
     assert fields["kv.transfer_id"] == want
-    assert fields["kv.request_id_scope"] == ("run" if disagg_id is not None else "process")
+    assert fields["kv.request_id_scope"] == ("run" if disagg_id not in (None, 0) else "process")
     assert "kv.instance" not in fields
     assert "kv.transfer_bytes" not in fields
     backend.finish_send(req)

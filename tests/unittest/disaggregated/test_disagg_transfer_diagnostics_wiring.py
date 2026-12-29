@@ -1087,19 +1087,33 @@ def test_fallback_identity_matches_session_without_changing_local_table_keys(
 
 @pytest.mark.parametrize("enforce_physical_ownership", [False, True])
 @pytest.mark.parametrize(
-    ("disagg_request_id", "ctx_request_id", "expected_id", "expected_scope"),
-    [(7007, 7, 7007, "run"), (None, 7, 7, "process")],
+    (
+        "disagg_request_id",
+        "ctx_request_id",
+        "expected_id",
+        "expected_scope",
+        "side",
+        "id_allocated_locally",
+    ),
+    [
+        (7007, 7, 7007, "run", "gen", False),
+        (None, 7, 7, "process", "gen", False),
+        (7007, None, 7007, "process", "ctx", True),
+    ],
 )
 def test_session_only_settlement_uses_session_identity_and_scope(
     monkeypatch: pytest.MonkeyPatch,
     enforce_physical_ownership: bool,
     disagg_request_id: int | None,
-    ctx_request_id: int,
+    ctx_request_id: int | None,
     expected_id: int,
     expected_scope: str,
+    side: str,
+    id_allocated_locally: bool,
 ) -> None:
     session = SimpleNamespace(
         disagg_request_id=expected_id,
+        _id_allocated_locally=id_allocated_locally,
         _enforce_physical_ownership=enforce_physical_ownership,
         resources_drained=Mock(side_effect=AssertionError("diagnostics polled physical drain")),
         _base_args=SimpleNamespace(
@@ -1114,10 +1128,10 @@ def test_session_only_settlement_uses_session_identity_and_scope(
     monkeypatch.setattr(diagnostics, "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED", True)
     monkeypatch.setattr(diagnostics, "emit_event", emit_event)
 
-    _diagnostic_transceiver()._emit_transfer_settled("gen", 41, None, session, "completed")
+    _diagnostic_transceiver()._emit_transfer_settled(side, 41, None, session, "completed")
 
     emit_event.assert_called_once()
-    assert emit_event.call_args.args == ("gen_transfer_settled",)
+    assert emit_event.call_args.args == (f"{side}_transfer_settled",)
     fields = emit_event.call_args.kwargs
     assert fields["request_id"] == expected_id
     assert fields["request_id_scope"] == expected_scope

@@ -1196,6 +1196,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.py_request_id = self.request_id
         self.py_arrival_seq = next(_ARRIVAL_SEQ)
         self.py_request_id_release_notified = False
+        self.py_disagg_id_allocated_locally = False
         self.py_llm_request_type = self.llm_request_type
         self.py_min_length = self.sampling_config.min_tokens
         # Whether the sampler's in-graph fast tier can sample this request;
@@ -2369,7 +2370,10 @@ def executor_request_to_llm_request(
             and disagg_params.disagg_request_id in (None, 0)):
         # A family with children keeps its per-sequence keys and claims.
         disagg_params = copy(disagg_params)
+        # The send task still needs its admitted key; trace provenance stays on
+        # this executor-owned request rather than on public handoff parameters.
         disagg_params.disagg_request_id = req_id
+        llm_request.py_disagg_id_allocated_locally = True
     llm_request.py_disaggregated_params = disagg_params
     llm_request.py_conversation_params = inputs.conversation_params
     # Published by the attention-DP router before this conversion, if at all.

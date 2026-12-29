@@ -826,6 +826,7 @@ class SendTaskBase(_LogicalTask):
         self._exception: Optional[Exception] = None
         self.lock = threading.Lock()
         self._params = params
+        self._id_allocated_locally = False
         self._unique_rid: Optional[int] = params.disagg_request_id
         self._perf_timer = PerfTimer() if perf_log_manager.enabled else None
         self._physical_owner = SendOperationOwner()
@@ -1470,7 +1471,10 @@ class Sender(SenderBase):
                 event,
                 side="ctx",
                 request_id=write_meta.unique_rid,
-                request_id_scope=disagg_diagnostics.get_request_id_scope(write_meta.task._params),
+                request_id_scope=disagg_diagnostics.get_request_id_scope(
+                    write_meta.task._params,
+                    id_allocated_locally=getattr(write_meta.task, "_id_allocated_locally", False),
+                ),
                 rank_info=self._registrar.self_rank_info,
                 slice_id=write_meta.slice_id,
                 peer_rank=write_meta.peer_rank,
@@ -3618,7 +3622,10 @@ class Sender(SenderBase):
                     side="ctx",
                     request_id=info.unique_rid,
                     request_id_scope=(
-                        disagg_diagnostics.get_request_id_scope(session._base_args.params)
+                        disagg_diagnostics.get_request_id_scope(
+                            session._base_args.params,
+                            id_allocated_locally=getattr(session, "_id_allocated_locally", False),
+                        )
                         if session is not None
                         else "unknown"
                     ),
@@ -4024,8 +4031,10 @@ class TxSession(TxSessionBase):
         *,
         retirement_watchdog: Optional[RetirementWatchdog] = None,
         prompt_embeds_digest: Optional[bytes],
+        id_allocated_locally: bool = False,
     ):
         super().__init__(sender, SessionArgsBase(params, prompt_len=prompt_len))
+        self._id_allocated_locally = id_allocated_locally
         self._timeout_s = timeout_s
         self._overall_timeout_s = overall_timeout_s
         # Compared with every generation_first REQUEST_DATA before any write to it.
@@ -4195,7 +4204,10 @@ class TxSession(TxSessionBase):
                 event,
                 side="ctx",
                 request_id=self.disagg_request_id,
-                request_id_scope=disagg_diagnostics.get_request_id_scope(self._base_args.params),
+                request_id_scope=disagg_diagnostics.get_request_id_scope(
+                    self._base_args.params,
+                    id_allocated_locally=self._id_allocated_locally,
+                ),
                 local_request_id=self.request_id,
                 rank_info=self._sender._registrar.self_rank_info,
                 timeout_owner="native_tx_session",
@@ -4228,6 +4240,7 @@ class TxSession(TxSessionBase):
                 slice_id,
                 prompt_len=self._base_args.prompt_len,
             )
+            task._id_allocated_locally = self._id_allocated_locally
             task._unique_rid = self.disagg_request_id
             task._enforce_physical_ownership = self._enforce_physical_ownership
             task.bind_logical_outcomes(self._logical_outcomes)
@@ -7285,6 +7298,7 @@ class TransferWorker:
                 if params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
                 else None
             ),
+            id_allocated_locally=getattr(request, "py_disagg_id_allocated_locally", False),
         )
 
     def create_receive_retirement(self, request_id: int) -> RetirementDeadline:
@@ -7332,7 +7346,8 @@ class TransferWorker:
         params = request.py_disaggregated_params
         assert params is not None
         if uses_local_zero_gen_id(request):
-            params = replace(params, disagg_request_id=params.ctx_request_id)
+            # The receiver uses the CTX source ID, which remains process-scoped.
+            params = replace(params, disagg_request_id=None)
         return RxSession(
             request_id=request.py_request_id,
             params=params,
