@@ -77,11 +77,19 @@ class _ClusterBarriers:
     @dsl_user_op
     def wait(self, index, phase, *, loc=None, ip=None):
         self.wait_for_phase(index, phase)
+        # Only shared data needs the cluster acquire. The TCGen05 fence orders TMEM access.
+        prims.fence_sync_restrict(prims.MemOrder.ACQUIRE, loc=loc, ip=ip)
         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC, loc=loc, ip=ip)
 
     @cute.jit
     def wait_for_phase(self, index, phase):
-        while not self.try_wait(index, phase):
+        while not prims.mbarrier_wait_parity(
+            self.get_barrier(index),
+            phase,
+            prims.MBarrierWait.TRY,
+            scope=prims.MBarrierScope.CLUSTER,
+            order=prims.MemOrder.RELAXED,
+        ):
             pass
 
 
