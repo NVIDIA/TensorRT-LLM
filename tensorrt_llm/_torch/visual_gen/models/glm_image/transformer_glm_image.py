@@ -29,6 +29,7 @@ from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMod
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization import DynamicLinearWeightLoader
+from tensorrt_llm._torch.visual_gen.utils import Modality, modality_tags
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 
@@ -459,7 +460,14 @@ class GlmImageAttention(Attention):
             mix_attn_mask[:, :text_seq_length] = text_attn_mask.bool().to(query.device)
             attention_mask = mix_attn_mask
 
-        hidden_states = self._attn_impl(query, key, value, key_padding_mask=attention_mask)
+        token_tags = modality_tags(
+            (Modality.TEXT, text_seq_length),
+            (Modality.VISUAL, image_seq_length),
+            device=query.device,
+        )
+        hidden_states = self._attn_impl(
+            query, key, value, key_padding_mask=attention_mask, token_tags=token_tags
+        )
 
         hidden_states = hidden_states.to(query.dtype)
 

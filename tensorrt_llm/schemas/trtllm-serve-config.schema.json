@@ -3767,6 +3767,82 @@
       "title": "EncodeExtraInputSpec",
       "type": "object"
     },
+    "EngramFabricConfig": {
+      "additionalProperties": false,
+      "description": "Share DeepSeek-V4.1 host Engram tables across one NVLink domain.",
+      "properties": {
+        "directory": {
+          "description": "Absolute path to a private shared directory for this launch.",
+          "pattern": "^(?:/(?:\\.{0,2}[^./$\\x00]|\\.\\.\\.)[^/$\\x00]*)+/?$",
+          "title": "Directory",
+          "type": "string"
+        },
+        "discovery_timeout_s": {
+          "default": 60.0,
+          "description": "Maximum polling time per context table in seconds. Zero checks once.",
+          "maximum": 3600,
+          "minimum": 0,
+          "title": "Discovery Timeout S",
+          "type": "number"
+        },
+        "num_export_shards": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Generation shard count. Context workers use their Engram exchange size.",
+          "title": "Num Export Shards"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "enum": [
+                "gen_export",
+                "ctx_import"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Infer the direction from the server role. Set it explicitly outside serving.",
+          "title": "Role"
+        }
+      },
+      "required": [
+        "directory"
+      ],
+      "title": "EngramFabricConfig",
+      "type": "object"
+    },
+    "EngramRuntimeConfig": {
+      "additionalProperties": false,
+      "description": "Runtime settings for the Engram module.",
+      "properties": {
+        "fabric_sharing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EngramFabricConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Share host Engram tables over MNNVL. Disabled by default."
+        }
+      },
+      "title": "EngramRuntimeConfig",
+      "type": "object"
+    },
     "ExecutorRuntimeConfig": {
       "additionalProperties": false,
       "description": "Configure executor I/O scheduling and streaming response delivery.",
@@ -5948,7 +6024,7 @@
         },
         "megamoe_fuse_shared_expert": {
           "default": false,
-          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is ignored otherwise.",
+          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Fusion requires MEGAMOE_CUTEDSL on SM100 or SM103, attention DP and moe_tensor_parallel_size 1. The built-in implementation supports BF16 and 16e2m1xbf16 combine. DeepSeek-V4.1 Modeling V2 requires BF16 combine for fusion. Set modeling_v2 to \"off\" to select the built-in implementation. Fusion can increase latency at some batch sizes. See the MoE performance guide for other restrictions.",
           "status": "prototype",
           "title": "Megamoe Fuse Shared Expert",
           "type": "boolean"
@@ -10971,6 +11047,19 @@
       "description": "Maximum number of encoder tokens. For encoder-decoder models, this limits the total encoder tokens of the requests encoded in one iteration: encoder requests beyond it wait for later iterations, and a request whose encoder tokens alone exceed it is rejected. It also limits encoder CUDA graph total-token buckets. For multimodal models, it limits encoder attention tokens scheduled in one iteration and is shared across all encoded modalities. It falls back to `max_num_tokens` when unset. Because an atomic multimodal item cannot be split, the effective budget is raised to the model's largest atomic item when necessary.",
       "status": "prototype",
       "title": "Encoder Max Num Tokens"
+    },
+    "engram_config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EngramRuntimeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Runtime settings for DeepSeek-V4.1 Engram tables.",
+      "status": "prototype"
     },
     "env_overrides": {
       "anyOf": [

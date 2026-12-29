@@ -307,14 +307,16 @@ class _BatchedSamplingResult:
     # Next tokens for all requests:
     next_tokens_cuda_int: torch.Tensor
 
-    # Processed logprobs for single-beam token rows, ordered consistently with
-    # processed_logprobs_reqs_indices after excluding beam-search requests.
-    # Raw logprobs are selected directly from logits; beam search uses its own history.
-    logprobs_cuda: torch.Tensor | None = None
+    # Selected processed logprobs ``(sampled_vals, sampled_ranks, topk_vals, topk_indices)``
+    # for single-beam token rows, ordered consistently with processed_logprobs_reqs_indices
+    # after excluding beam-search requests. Computed without retaining a full-vocab buffer.
+    processed_logprobs_selected: (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+    ) = None
 
     # Requests requesting processed logprobs (incl. beam-search requests), same ordering as req_indices.
     processed_logprobs_reqs_indices: list[int] = field(default_factory=list)
-    # Index of first unused row of logprobs_cuda
+    # Number of single-beam processed logprobs rows in processed_logprobs_selected.
     processed_logprobs_end: int = 0
 
     # Requests requesting raw logprobs (incl. beam-search requests), ordered consistently with original

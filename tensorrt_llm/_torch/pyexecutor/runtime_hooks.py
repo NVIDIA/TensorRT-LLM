@@ -325,7 +325,7 @@ class RuntimeHooks:
     # With pack_step_inputs, factory(device) supplies a StepInputPack once per engine.
     # The factory owns its pack options. A subclass that skips the stock initializer
     # must implement begin, stage, flush(in_graph=...) and discard. The runner also
-    # reads open, issue_after_prepare, parallel_scatter, in_graph, early_copy, epoch
+    # reads open, parallel_scatter, in_graph, early_copy, epoch
     # and prologue_op, and can call capture_prologue, quiesce_graph_window and on_graph_replay.
     step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
         default=None, kw_only=True
@@ -461,6 +461,15 @@ class RuntimeHooks:
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None
+    # Prefer a cached prefix over the soft request quota when routing prefill work.
+    prefer_cached_prefix: bool = field(default=False, kw_only=True)
+    # Let runnable requests use the slots and tokens of requests waiting for an active prefix.
+    lend_prefix_wait_budget: bool = field(default=False, kw_only=True)
+    # Keep the last two committed sliding windows on each continuing prefix.
+    retain_prefix_windows: bool = field(default=False, kw_only=True)
+    # The prefill kernels accept KV-block boundaries within a scheduler chunk unit.
+    # MV2-EXCEPTION(modelcore): the V2 scheduler assigns the chunk before the model sees its rows.
+    block_aligned_context_chunks: bool = field(default=False, kw_only=True)
     # A subclass of the KV cache manager class the engine resolves for the model's own KV cache; the
     # engine builds this subclass instead (KvCacheCreator rejects a class that is not a subclass). A
     # separate draft model's KV cache manager is resolved from the draft model and does not use it.
@@ -557,6 +566,9 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_cache_gil_fast_path: probe_reuse / no-alloc resize run with
     # the GIL held when the manager lock is free; the manager's locking is engine-owned.
     kv_cache_gil_fast_path: bool = False
+    # The V2 manager owns the page tables and bounds copies by the live and previously active blocks.
+    # MV2-EXCEPTION(modelcore): engine KV cache manager - limit_per_layer_block_offsets
+    limit_per_layer_block_offsets: bool = field(default=False, kw_only=True)
     # Generation-only requests a disaggregated generation worker admits beyond max_batch_size so their KV lands while
     # the batch decodes (disagg_gen_prefetch.py; where it applies). Read by the engine before any pool is sized;
     # TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS overrides it.
@@ -571,7 +583,8 @@ class RuntimeHooks:
     # lower tier reserves completion headroom per admitted request.
     disagg_gen_completion_reservation: bool = False
     # Pin the executor thread to this many dedicated physical cores on its GPU's NUMA node (host_stall.py; 0: no pin).
-    # Read at executor loop entry; TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
+    # Read at executor loop entry, and once the model is loaded, where a pin keeps the executor's result host waits
+    # spinning (host_completion.py); TRTLLM_EXECUTOR_THREAD_PIN_CORES overrides it either way.
     # MV2-EXCEPTION(modelcore): engine executor loop - executor_thread_pin_cores: pins the executor thread to N cores on
     # its GPU's NUMA node; host threading is the executor's.
     executor_thread_pin_cores: int = 0

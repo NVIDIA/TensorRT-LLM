@@ -330,7 +330,7 @@ def test_disagg_prealloc_credit_consumption_revert_fallback_and_exclusions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+        torch.cuda, "Event", lambda **flags: types.SimpleNamespace(record=lambda _stream=None: None)
     )
     mgr = _make_stub_manager(
         tpb=32, max_seq_len=512, max_draft_len=5, disagg_gen_prealloc_tokens=96
@@ -530,7 +530,7 @@ def test_disagg_prealloc_respects_max_new_tokens_and_completion_reservation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+        torch.cuda, "Event", lambda **flags: types.SimpleNamespace(record=lambda _stream=None: None)
     )
 
     # Without completion reservation, preallocation stops at base_target + max(0, max_new_tokens - 1)
@@ -631,7 +631,7 @@ def test_disagg_prealloc_gated_off_for_pp_keeps_stages_aligned(
 ) -> None:
     """Under PP=2 with heterogeneous stages, gating preallocation off keeps admission aligned."""
     monkeypatch.setattr(
-        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+        torch.cuda, "Event", lambda **flags: types.SimpleNamespace(record=lambda _stream=None: None)
     )
 
     def _make_stage(
@@ -726,7 +726,7 @@ def test_disagg_prealloc_preserves_k31_decode_headroom_across_passes(
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2_mod
 
     monkeypatch.setattr(
-        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+        torch.cuda, "Event", lambda **flags: types.SimpleNamespace(record=lambda _stream=None: None)
     )
     warnings: list[str] = []
     monkeypatch.setattr(kv2_mod.logger, "warning", lambda msg, *a, **kw: warnings.append(str(msg)))
@@ -867,7 +867,7 @@ def test_disagg_prealloc_bounds_credit_by_remaining_gen_writes_for_tight_fill(
 ) -> None:
     """Bounding preallocation by max_new_tokens - 1 avoids spilling an unused page on tight fills."""
     monkeypatch.setattr(
-        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+        torch.cuda, "Event", lambda **flags: types.SimpleNamespace(record=lambda _stream=None: None)
     )
     tpb = 32
     total_pages = 11
@@ -933,7 +933,7 @@ def test_disagg_prealloc_async_receive_gpu_only_resume_threshold(
     from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
 
     monkeypatch.setattr(
-        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+        torch.cuda, "Event", lambda **flags: types.SimpleNamespace(record=lambda _stream=None: None)
     )
     tpb = 64
     total_pages = 128
@@ -1140,7 +1140,7 @@ def test_disagg_prealloc_reclaims_across_multi_receiver_lazy_floor_and_resume_th
 ) -> None:
     """On-demand reclaim covers multi-receiver credit, lazy floors, and 0.95 resume checks."""
     monkeypatch.setattr(
-        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+        torch.cuda, "Event", lambda **flags: types.SimpleNamespace(record=lambda _stream=None: None)
     )
     tpb = 64
     total_pages = 128
@@ -1358,7 +1358,7 @@ def test_disagg_prealloc_reclaim_syncs_fresh_page_fill_snapshot(
 
     monkeypatch.setattr(torch.cuda, "current_stream", Mock(return_value=Mock()))
     monkeypatch.setattr(
-        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+        torch.cuda, "Event", lambda **flags: types.SimpleNamespace(record=lambda _stream=None: None)
     )
     fill_mock = Mock(wraps=kv_cache_v2_module._fill_kv_pages)
     monkeypatch.setattr(kv_cache_v2_module, "_fill_kv_pages", fill_mock)
@@ -1524,7 +1524,7 @@ def test_swa_lazy_sync_combined_with_disagg_prealloc_and_gating(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        torch.cuda, "Event", lambda: types.SimpleNamespace(record=lambda _stream=None: None)
+        torch.cuda, "Event", lambda **flags: types.SimpleNamespace(record=lambda _stream=None: None)
     )
     mgr = _make_stub_manager(
         tpb=32,

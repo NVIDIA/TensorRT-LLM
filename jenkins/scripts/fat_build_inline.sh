@@ -94,6 +94,7 @@ cat > "$WORK_DIR/install.sh" <<'INSTALL_EOF'
 set -euo pipefail
 LLM_TAR_ARTIFACT_PATH="$1"
 TAR_NAME="$2"
+UV_VERSION="0.13.13"
 mkdir -p /opt/trtllm-fat
 cd /opt/trtllm-fat
 tar -zxf "/work/$TAR_NAME"
@@ -104,22 +105,41 @@ echo "[fat_build] Installing apt deps..."
 apt-get install -y libffi-dev
 echo "[fat_build] pip site-packages location:"
 python3 -c "import site; print(site.getsitepackages())"
-echo "[fat_build] Installing requirements-dev.txt..."
-pip3 install --no-user --retries 10 -r TensorRT-LLM/src/requirements-dev.txt
+echo "[fat_build] Installing uv..."
+pip3 install --no-user --no-cache-dir --retries 10 "uv==${UV_VERSION}"
+uv --version
+uv_base_args=(
+    --system
+    --break-system-packages
+    --no-cache
+    --compile-bytecode
+    --link-mode=copy
+)
+uv_dep_args=(
+    "${uv_base_args[@]}"
+    --index-strategy unsafe-best-match
+)
+if [ -n "${PIP_INDEX_URL:-}" ]; then
+    uv_dep_args+=(--default-index "$PIP_INDEX_URL")
+fi
+if [ -n "${PIP_CONSTRAINT:-}" ] && [ -s "$PIP_CONSTRAINT" ]; then
+    uv_dep_args+=(-c "$PIP_CONSTRAINT")
+fi
 # Keep this list in sync with the non-fat-sqsh install paths (slurm_install.sh and
 # the !isFatSqsh branch in L0_Test.groovy); anything they install must be baked in
 # here too, or fat-sqsh jobs run against a smaller environment than everyone else.
-echo "[fat_build] Installing requirements-grpc-smg.txt..."
-pip3 install --no-user --retries 10 -r TensorRT-LLM/src/requirements-grpc-smg.txt
+# Pre-install opencv-python-headless so the media-deps fixture skips a pip round trip.
+echo "[fat_build] Installing Python dependencies with uv..."
+UV_HTTP_RETRIES=10 UV_HTTP_TIMEOUT="${PIP_DEFAULT_TIMEOUT:-100}" \
+    uv pip install "${uv_dep_args[@]}" \
+    -r TensorRT-LLM/src/requirements-dev.txt \
+    -r TensorRT-LLM/src/requirements-grpc-smg.txt \
+    opencv-python-headless \
+    "ray[default]==2.55.1"
 echo "[fat_build] Installing trtllm wheel..."
-pip3 install --no-user --retries 10 --force-reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl
-# Baked in even though the non-fat paths let the test fixtures install it on
-# demand: the media-deps fixture returns early when cv2 already imports, so
-# pre-installing here costs the GPU job nothing and saves it a pip round trip.
-echo "[fat_build] Installing opencv-python-headless..."
-pip3 install --no-user --retries 10 opencv-python-headless
-echo "[fat_build] Installing ray (required for --run-ray test jobs)..."
-pip3 install --no-user --retries 10 "ray[default]==2.55.1"
+uv pip install "${uv_base_args[@]}" --reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl
+# Delete the installed wheel before export so the fat sqsh does not store two copies.
+rm -f TensorRT-LLM/tensorrt_llm-*.whl
 echo "[fat_build] Installed TensorRT-LLM version:"
 pip3 show tensorrt-llm || true
 echo "$LLM_TAR_ARTIFACT_PATH" > /opt/trtllm-fat/trtllm_installed.txt

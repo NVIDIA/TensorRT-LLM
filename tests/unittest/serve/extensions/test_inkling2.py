@@ -25,8 +25,8 @@ import os
 import pytest
 from test_common.llm_data import llm_models_root
 
-from tensorrt_llm.serve.anthropic_adapter import convert_anthropic_request
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve.api.anthropic.adapter import convert_anthropic_request
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, ResponsesRequest
 from tensorrt_llm.serve.render import RenderResources, render_chat
 from tensorrt_llm.serve.responses_utils import reasoning_chat_template_kwargs

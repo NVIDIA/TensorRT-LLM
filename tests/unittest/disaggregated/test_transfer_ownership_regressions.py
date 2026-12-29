@@ -20,11 +20,13 @@ import queue
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import DEFAULT, Mock
 
 import numpy as np
 import pytest
+import torch
+from profiler_test_utils import capture_cpu_event_names, mock_kv_transport, select_kv
 
 import tensorrt_llm._torch.disaggregation.native.transfer as transfer_mod
 import tensorrt_llm._torch.disaggregation.transceiver as transceiver_mod
@@ -41,6 +43,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     RxSession,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+from tensorrt_llm._torch.disaggregation.profiler import KvTransferProfiler
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
@@ -1016,6 +1019,21 @@ def _legacy_cancel_transceiver(rid: int, session: RxSession) -> tuple[KvCacheTra
     return transceiver, request
 
 
+def _profile_legacy_receive(
+    monkeypatch: pytest.MonkeyPatch, owner: KvCacheTransceiverV2, rid: int
+) -> None:
+    """Open the fixture's session on submission so the profiler sees the first admission."""
+    session = owner._recv_sessions.pop(rid)
+
+    def admit(req: object) -> None:
+        owner._recv_sessions[rid] = session
+        session.receive(_sole_piece())
+
+    mock_kv_transport(monkeypatch, owner, "request_and_receive_async", admit)
+    select_kv(monkeypatch)
+    owner._kv_profiler = KvTransferProfiler(owner, "NIXL", 0)
+
+
 def _report_writer(session: RxSession, peer_rank: int, status: AgentResult) -> None:
     session.process_kv_agent_result(
         peer_rank=peer_rank,
@@ -1063,6 +1081,53 @@ def test_cancel_request_keeps_a_committed_legacy_receive_outcome(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "committed_cause", [None, "error", "timeout"], ids=["clean-cancel", "writer-failed", "timeout"]
+)
+def test_profiled_direct_legacy_receive_cancel(
+    monkeypatch: pytest.MonkeyPatch, committed_cause: str | None
+) -> None:
+    """Direct cancellation traces the committed receive outcome once, after writer release."""
+    rid = 84
+    session = RxSession(
+        request_id=rid,
+        params=DisaggregatedParams(disagg_request_id=rid),
+        receiver=_LegacyReceiverProbe(),
+        timeout_s=0.05,
+        prompt_embeds_digest=None,
+    )
+    owner, _ = _legacy_cancel_transceiver(rid, session)
+    req = owner._recv_reqs[rid]
+    req.prompt_len = 1
+    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    _profile_legacy_receive(monkeypatch, owner, rid)
+
+    with capture_cpu_event_names("trtllm::kv_transfer_", "test::") as names:
+        owner.request_and_receive_async(req)
+        if committed_cause is not None:
+            _publish_report_tokens(session, ranks=range(1))
+            if committed_cause == "timeout":
+                owner._ever_had_recv_session = True
+                owner._gen_need_sync = False
+                owner._gen_allgather = Mock(side_effect=AssertionError("unexpected collective"))
+                assert session.mark_transferring(0)
+                assert owner.check_gen_transfer_status(None) == ([], [], [])
+                assert session.timed_out and owner.has_inflight_transfer(req)
+            _report_writer(session, 0, AgentResult.FAILED)
+            assert session.status is SessionStatus.ERROR
+        with torch.profiler.record_function("test::direct_cancel"):
+            assert owner.cancel_request(req) is True
+        assert session.status is SessionStatus.CANCELLED
+        assert req.py_kv_transfer_committed_cause == committed_cause
+        assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        assert owner._recv_sessions == owner._recv_reqs == {}
+        assert owner.cancel_request(req) is True
+
+    terminal = "kv_transfer_failed" if committed_cause is not None else "kv_transfer_cancelled"
+    assert names == ["trtllm::kv_transfer_submit", "test::direct_cancel", f"trtllm::{terminal}"]
+
+
+@pytest.mark.cpu_only
 def test_poll_reports_a_failure_committed_before_a_deferred_legacy_cancel() -> None:
     """A cancel that cannot retire yet must not hide the failure from the next poll."""
     rid = 85
@@ -1102,6 +1167,50 @@ def test_poll_reports_a_failure_committed_before_a_deferred_legacy_cancel() -> N
     assert status.error_request_ids == []
     assert status.backend_failed_request_ids == (rid,)
     assert transceiver._recv_sessions == transceiver._recv_reqs == {}
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("first_report", "terminal"),
+    [(AgentResult.FAILED, "kv_transfer_failed"), (AgentResult.SUCCESS, "kv_transfer_cancelled")],
+)
+def test_profiled_gen_poll_preserves_two_writer_cancellation(
+    monkeypatch: pytest.MonkeyPatch, first_report: AgentResult, terminal: str
+) -> None:
+    """A cancelled receive reports its committed outcome only after both writers drain."""
+    rid = 85
+    receiver = _LegacyReceiverProbe(expected_writers=2)
+    monkeypatch.setattr(receiver, "_registrar", Mock(), raising=False)
+    session = _make_rx_session(receiver, rid)
+    owner, _ = _legacy_cancel_transceiver(rid, session)
+    req = owner._recv_reqs[rid]
+    req.request_id = 9  # The backend reports the local transfer handle, 85.
+    req.prompt_len = 1
+    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    owner._ever_had_recv_session = True
+    owner._gen_need_sync = False
+    owner._gen_allgather = Mock(side_effect=AssertionError("unexpected collective"))
+    _profile_legacy_receive(monkeypatch, owner, rid)
+
+    with capture_cpu_event_names("trtllm::kv_transfer_", "test::") as names:
+        owner.request_and_receive_async(req)
+        _publish_report_tokens(session, ranks=range(2))
+        assert session.mark_transferring(0)
+        _report_writer(session, 0, first_report)
+        assert owner.cancel_request(req) is False
+        assert owner.check_gen_transfer_status(0).cancelled_requests == []
+        with torch.profiler.record_function("test::last_writer"):
+            _report_writer(session, 1, AgentResult.SUCCESS)
+        status = owner.check_gen_transfer_status(0)
+        assert status.cancelled_requests == [req]
+        assert status.completed_request_ids == status.error_request_ids == []
+        assert status.backend_failed_request_ids == (
+            (rid,) if first_report == AgentResult.FAILED else ()
+        )
+        assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        assert owner.check_gen_transfer_status(0).cancelled_requests == []
+
+    assert names == ["trtllm::kv_transfer_submit", "test::last_writer", f"trtllm::{terminal}"]
 
 
 @pytest.mark.cpu_only
@@ -2998,8 +3107,24 @@ def test_terminal_sender_settles_known_unsubmitted_aux_peer_once(owned: bool) ->
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("session_still_registered", [True, False])
+@pytest.mark.parametrize(
+    ("need_aux", "aux_unclaimed", "context_first", "include_aux"),
+    [
+        (True, True, False, True),
+        # An in-flight auxiliary write reports for this peer itself.
+        (True, False, False, False),
+        # A context_first sender owes a generation_first receiver this failure,
+        # and a context_first receiver none.
+        (False, False, False, True),
+        (False, False, True, False),
+    ],
+)
 def test_late_request_data_to_terminal_sender_settles_aux(
     session_still_registered: bool,
+    need_aux: bool,
+    aux_unclaimed: bool,
+    context_first: bool,
+    include_aux: bool,
 ) -> None:
     rid = 105
     info = transfer_mod.RecvReqInfo(
@@ -3008,6 +3133,7 @@ def test_late_request_data_to_terminal_sender_settles_aux(
         instance_rank=2,
         block_ids_per_layer_groups=[],
         unique_rid=rid,
+        context_first=context_first,
     )
     sender = _make_owned_sender()
     sender._save_peer_req_info = Mock()
@@ -3017,8 +3143,12 @@ def test_late_request_data_to_terminal_sender_settles_aux(
         _closed=False,
         kv_tasks=[],
         has_failed=Mock(return_value=True),
-        _claim_unsubmitted_aux_failures_locked=Mock(return_value=[info]),
+        _claim_unsubmitted_aux_failures_locked=Mock(return_value=[info] if aux_unclaimed else []),
+        _need_aux=need_aux,
+        _reported_aux_peer_ranks=set(),
     )
+    for name in ("_claim_mismatched_aux_locked", "_claim_aux_terminal_result_locked"):
+        setattr(session, name, MethodType(getattr(transfer_mod.TxSession, name), session))
     sender._get_session = Mock(side_effect=[session, session if session_still_registered else None])
 
     sender._respond_with_kv(
@@ -3031,7 +3161,11 @@ def test_late_request_data_to_terminal_sender_settles_aux(
     else:
         sender._save_peer_req_info.assert_not_called()
     session._claim_unsubmitted_aux_failures_locked.assert_called_once_with((info,))
-    sender._send_failed_result_to_receiver.assert_called_once_with(info, include_aux=True)
+    sender._send_failed_result_to_receiver.assert_called_once_with(info, include_aux=include_aux)
+    claimed = not need_aux and not context_first
+    assert session._reported_aux_peer_ranks == ({info.instance_rank} if claimed else set())
+    # A publication whose report an in-flight write owns stays unclaimed.
+    assert session._claim_mismatched_aux_locked(info, None) is None
 
 
 def _make_sender_with_cleared_session(rid: int) -> transfer_mod.Sender:
@@ -3443,7 +3577,7 @@ def test_recovery_gen_cancellation_preserves_tp_retirement_vote(monkeypatch) -> 
         )
 
     for rank, (receiver, _, gen, _) in enumerate(ranks):
-        receiver.send_cancel_to_senders = Mock()
+        receiver.send_cancel_to_senders = Mock(return_value=set())
         gen._agent_recovery = gen._gen_need_sync = True
         gen._gen_allgather = lambda value, rank=rank: allgather(rank, value)
 
@@ -4295,6 +4429,8 @@ def test_owned_kv_build_failure_settles_every_published_peer(monkeypatch) -> Non
             block_ids_per_layer_groups=[],
             unique_rid=rid,
             slice_id=rank,
+            # An unset sender style schedules as context_first, so its peers must too.
+            context_first=True,
         )
         for rank in (1, 2)
     }

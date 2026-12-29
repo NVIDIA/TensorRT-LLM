@@ -7,10 +7,7 @@ from typing import Optional, Union
 
 from fastapi.responses import JSONResponse, Response
 
-from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
-                                         is_context_length_exceeded_message)
-from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
-from tensorrt_llm.serve.openai_protocol import ErrorResponse
+from tensorrt_llm.serve._base.errors import error_body
 
 
 class BaseServing:
@@ -27,16 +24,6 @@ class BaseServing:
             err_type: str = "BadRequestError",
             status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
             error_code: Optional[Union[int, str]] = None) -> Response:
-        message = sanitize_opaque_state_text(message)
-        # Over-length prompts are detected from the message text: this takes
-        # only a message, and no exception type marks that one refusal (a
-        # RequestRejectedError does not say why the request was rejected).
-        code: Union[int, str] = (error_code if error_code is not None else
-                                 status_code.value)
-        if error_code is None and is_context_length_exceeded_message(message):
-            code = CONTEXT_LENGTH_EXCEEDED_CODE
-        error_response = ErrorResponse(message=message,
-                                       type=err_type,
-                                       code=code)
+        error_response = error_body(message, err_type, status_code, error_code)
         return JSONResponse(content=error_response.model_dump(),
                             status_code=status_code.value)

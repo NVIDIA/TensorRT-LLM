@@ -67,6 +67,7 @@ class MultimodalEncoder(_TorchLLM):
             self.tokenizer,
             checkpoint_format,
             trust_remote_code=trust_remote_code,
+            enable_tokenization_cache=self.args.enable_tokenization_cache,
             **input_processor_kwargs)
         self._tokenizer = self.input_processor.tokenizer
 

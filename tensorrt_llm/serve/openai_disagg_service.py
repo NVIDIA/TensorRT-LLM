@@ -29,7 +29,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import envs
-from tensorrt_llm.serve.anthropic_protocol import (
+from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
 )
@@ -433,6 +433,16 @@ class OpenAIDisaggregatedService(OpenAIService):
                             # bounds its wait by the context servers' KV transfer timeout, which
                             # runs from here. Stamped again below to include this wait.
                             self._stamp_orig_elapsed(gen_req, arrival_time)
+                        if (
+                            ctx_response is not None
+                            and self._output_length_priority is None
+                            and isinstance(self._gen_router, CoordinatorDelegatingRouter)
+                        ):
+                            local = self._gen_router.local_generation_server(ctx_server)
+                            if local is not None:
+                                return await self._gen_client.send_request(
+                                    gen_req, server=local, hooks=hooks, req_id=disagg_request_id
+                                )
                         gen_placement_started_at = time.monotonic()
                         gen_server, gen_route_info = await self._gen_router.get_next_server(
                             gen_req, exclude_server=ctx_server, req_id=disagg_request_id

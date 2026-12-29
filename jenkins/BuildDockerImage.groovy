@@ -95,9 +95,9 @@ ENABLE_USE_WHEEL_FROM_BUILD_STAGE = params.useWheelFromBuildStage ?: false
 
 WAIT_TIME_FOR_BUILD_STAGE = 60  // minutes
 
-BUILD_JOBS = "32"
-BUILD_JOBS_RELEASE_X86_64 = "32"
-BUILD_JOBS_RELEASE_SBSA = "32"
+BUILD_JOBS = "16"
+BUILD_JOBS_RELEASE_X86_64 = "16"
+BUILD_JOBS_RELEASE_SBSA = "16"
 
 CCACHE_DIR="/mnt/sw-tensorrt-pvc/scratch.trt_ccache/llm_ccache"
 
@@ -134,6 +134,7 @@ def globalVars = [
     (BOLT_PROFILE_BRANCH): "",
     // Release scripts repository as [url: ..., commit: ...], resolved by L0_MergeRequest.
     (TRTLLM_RELEASE_REPO): null,
+    "LLM_DOCKER_IMAGE": null,
 ]
 
 @Field
@@ -174,6 +175,9 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageNa
                     imagePullPolicy: Always"""
         break
     case "build":
+        // The release images can build the wheel from source, which needs more CPU and memory.
+        def buildCoresRequest = build_wheel ? 16 : 12
+        def buildMemoryRequest = build_wheel ? "72Gi" : "24Gi"
         // Use a customized docker:dind image with essential dependencies
         containerConfig = """
                   - name: docker
@@ -183,8 +187,8 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageNa
                     tty: true
                     resources:
                       requests:
-                        cpu: 16
-                        memory: 72Gi
+                        cpu: ${buildCoresRequest}
+                        memory: ${buildMemoryRequest}
                         ephemeral-storage: 200Gi
                       limits:
                         cpu: 16
@@ -225,12 +229,12 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageNa
                     args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
                         cpu: '2'
-                        memory: 10Gi
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                 volumeMounts:
                     - name: sw-tensorrt-pvc
@@ -1162,6 +1166,9 @@ pipeline {
                             'enableFailFast': false,
                             'globalVars': globalVarsJson,
                         ]
+                        if (globalVars["LLM_DOCKER_IMAGE"]) {
+                            parameters['dockerImage'] = globalVars["LLM_DOCKER_IMAGE"]
+                        }
 
                         echo "Trigger BuildDockerImageSanityTest job, params: ${parameters}"
 

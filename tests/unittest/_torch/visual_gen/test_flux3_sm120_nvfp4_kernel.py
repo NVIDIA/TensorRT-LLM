@@ -76,7 +76,8 @@ def _packed_reference(values, inverse_scale):
 @pytest.mark.parametrize(
     "mode,shape",
     [
-        ("linear", (256, 256, 256)),
+        # Four K tiles force TMA to refill the first of the three shared stages.
+        ("linear", (256, 256, 512)),
         ("linear", (200, 256, 256)),
         ("qkv", (256, 768, 512)),
         ("qkv", (200, 768, 512)),
