@@ -19782,29 +19782,29 @@ def _dp_head_shard_build(shell, device):
         )
         return None
     counts = frozenset().union(*want.values())
-    group, error, bad = None, "", []
+    from tensorrt_llm._errors import RuntimeInitError
+
+    # Only a coordinated refusal can safely enter the full TP fallback vote.
+    group = GroupShardedVerify.create(
+        core.mapping, weight, size, max_rows, None if domain else PeerTransport.IPC
+    )
     try:
-        # Collective over this rank's group only. Its answer is the same on the group's members,
-        # but under `node` another group may answer otherwise (its peer buffers failed), so the
-        # whole attention-DP group agrees below before any rank returns.
-        group = GroupShardedVerify.create(
-            core.mapping, weight, size, max_rows, None if domain else PeerTransport.IPC
-        )
-        if group is None:
-            error = (
-                f"no group of {size} ranks ({DP_HEAD_SHARD_GROUP_ENV}="
-                f"{'domain' if domain else 'node'}) over this mapping"
-            )
-        else:
-            bad = _dp_head_shard_check(group, lm_head, counts)
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-    except Exception as e:  # noqa: BLE001 -- every rank agrees below
-        error = f"{type(e).__name__}: {e}"
-    reports = Distributed.get(core.mapping).tp_allgather((error, bad))
-    errors = [e for e, _ in reports if e]
-    refused = frozenset().union(*(frozenset(b) for _, b in reports))
+        bad = _dp_head_shard_check(group, lm_head, counts) if group is not None else []
+        if group is not None and device.type == "cuda":
+            torch.cuda.synchronize(device)
+        error = "" if group is not None else f"no group of {size} ranks"
+        reports = Distributed.get(core.mapping).tp_allgather((error, bad))
+        errors = [e for e, _ in reports if e]
+        refused = frozenset().union(*(frozenset(b) for _, b in reports))
+    except BaseException as exc:
+        if group is not None:
+            group.buffers.quarantine()
+        if not isinstance(exc, Exception):
+            raise
+        raise RuntimeInitError("Failed to validate sharded head buffers") from exc
     if errors:
+        if group is not None:
+            group.buffers.abort()
         logger.warning(
             f"{DP_HEAD_SHARD_ENV} is set but ignored on every rank: {errors[0]}; the heads are "
             "unchanged"
@@ -19825,7 +19825,10 @@ def _dp_head_shard_build(shell, device):
         f"{sorted(shard.verify_rows)}, draft rows {sorted(shard.draft_rows)}, not bitwise on some "
         f"rank (full head kept): {sorted(refused)}"
     )
-    return shard if (shard.verify_rows or shard.draft_rows) else None
+    if not shard.verify_rows and not shard.draft_rows:
+        group.buffers.abort()
+        return None
+    return shard
 
 
 class MTPLayer:

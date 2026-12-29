@@ -50,7 +50,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..modules.fla.op import gdc_wait_with_memory_clobber
-from .peer_buffers import PeerBuffers, PeerTransport, _raise_setup_error, _retain, _synchronize
+from .peer_buffers import PeerBuffers, PeerTransport, _PeerVote
 
 # Fewest rows (keys) per rank and launch a TPKeyExchange is built for.
 _MIN_MAX_ROWS = 512
@@ -525,17 +525,17 @@ class _PeerBuffers:
         nbytes: int,
         transport: PeerTransport,
         keepalive: Any,
+        vote: _PeerVote,
     ):
+        self.owner = PeerBuffers(local_ptr, peer_ptrs, nbytes, transport, keepalive, vote)
         self.local_ptr = local_ptr
-        self.peer_ptrs = list(peer_ptrs)
+        self.peer_ptrs = self.owner.peer_ptrs
         self.nbytes = nbytes
         self.transport = transport.name
-        self._keepalive = keepalive
 
     def close(self) -> None:
-        """Release the memory now (every rank must be done with the buffers)."""
-        keep, self._keepalive = self._keepalive, None
-        del keep
+        """Release the memory locally after every rank has finished using it."""
+        self.owner = None
 
     @classmethod
     def create(cls, mapping: Mapping, nbytes: int, fill: int = 0) -> Optional["_PeerBuffers"]:
@@ -550,26 +550,27 @@ class _PeerBuffers:
         # The first communicator split includes the parent ranks, even when
         # some pipeline stages cannot use a peer transport.
         comm = TpMnnvlMemory.get_comm(mapping)
+        vote = _PeerVote(comm)
+        from pynvml import NVMLError
+
+        from tensorrt_llm._errors import RuntimeInitError
+
         multi_node = mapping.is_multi_node()
         probe_error = None
         try:
             supported = MnnvlMemory.supports_mnnvl() if multi_node else can_access_peer(mapping)
-        except RuntimeError as error:
-            logger.warning(f"[ll_exchange] peer probe failed: {error}")
+        except RuntimeInitError as error:
+            probe_error, supported = error, False
+        except (RuntimeError, NVMLError):
             supported = False
         except BaseException as error:
-            probe_error = error
-            supported = None
-        choice = (supported, multi_node, nbytes, fill)
-        votes = comm.allgather(choice)
-        if any(vote[0] is None for vote in votes):
-            _raise_setup_error("Low-latency peer probe failed on a TP rank", probe_error)
-        if not supported or any(vote != choice for vote in votes):
+            probe_error, supported = error, False
+        if not vote.agree((supported, multi_node, nbytes, fill), probe_error) or not supported:
             return None
         if multi_node:
-            return cls.create_mnnvl(mapping, nbytes, fill, comm)
+            return PeerBuffers._create_mnnvl(mapping, nbytes, cls, fill=fill, vote=vote)
         return PeerBuffers._create_ipc(
-            mapping, nbytes, cls, fill=fill, label="TP peer exchange buffers"
+            mapping, nbytes, cls, fill=fill, label="TP peer exchange buffers", vote=vote
         )
 
     @classmethod
@@ -577,37 +578,7 @@ class _PeerBuffers:
         cls, mapping: Mapping, nbytes: int, fill: int, comm: Any
     ) -> Optional["_PeerBuffers"]:
         """Allocate peer buffers once the caller has confirmed MNNVL support on all TP ranks."""
-        return PeerBuffers._create_mnnvl(mapping, nbytes, cls, fill=fill, comm=comm)
-
-    def setup_failures(self, mapping: Mapping, error: BaseException | None) -> list[str]:
-        """Agree on local workspace construction before any rank caches the exchange."""
-        from .communicator import Distributed
-        from .mnnvl_memory import TpMnnvlMemory
-
-        try:
-            comm = TpMnnvlMemory.get_comm(mapping)
-            sync = _synchronize()
-            safe = sync is None and (error is None or isinstance(error, Exception))
-            votes = comm.allgather((safe, None if error is None else str(error)))
-            if not all(done for done, _ in votes):
-                _raise_setup_error("Peer workspace synchronization failed", sync or error)
-            failures = [
-                f"rank {rank}: {reason}"
-                for rank, (_, reason) in enumerate(votes)
-                if reason is not None
-            ]
-            # Complete local vote decoding before a peer can launch a kernel.
-            comm.barrier()
-        except BaseException:
-            _retain(self._keepalive)
-            raise
-        if failures:
-            if self.transport == "IPC":
-                PeerBuffers._rollback_ipc(Distributed.get(mapping), self._keepalive)
-            else:
-                PeerBuffers._rollback_mnnvl(comm, self._keepalive)
-            self._keepalive = None
-        return failures
+        return PeerBuffers._create_mnnvl(mapping, nbytes, cls, fill=fill, vote=_PeerVote(comm))
 
 
 class TPKeyExchange:
@@ -707,9 +678,9 @@ class TPKeyExchange:
             )
         except BaseException as exc:
             error = exc
-        failures = buffers.setup_failures(mapping, error)
-        if failures:
-            logger.warning(f"[TPKeyExchange] setup failed: {failures}")
+        refused = buffers.owner.confirm(error)
+        if refused is not None:
+            logger.warning(f"[TPKeyExchange] setup failed on rank {refused}")
             return None
         return exchange
 
@@ -1549,9 +1520,9 @@ class TPGroupExchange:
             )
         except BaseException as exc:
             error = exc
-        failures = buffers.setup_failures(mapping, error)
-        if failures:
-            logger.warning(f"[TPGroupExchange] setup failed: {failures}")
+        refused = buffers.owner.confirm(error)
+        if refused is not None:
+            logger.warning(f"[TPGroupExchange] setup failed on rank {refused}")
             return None
         return exchange
 
@@ -1914,7 +1885,10 @@ def get_tp_group_exchange(
         ex = TPGroupExchange.create(
             mapping, group_size, max_bytes, max_merge_rows, num_channels, gather_head_dim
         )
-        _GROUP_EXCHANGES[key] = ex
+        if ex is None:
+            _GROUP_EXCHANGES[key] = None
+        else:
+            ex._buffers.owner.publish(_GROUP_EXCHANGES, key, ex)
         logger.info(
             f"[TPGroupExchange] tp_size={mapping.tp_size} group_size={group_size} rank={mapping.tp_rank}: "
             f"{'LL exchange over ' + ex.transport if ex is not None else 'unavailable'}"
@@ -1942,7 +1916,10 @@ def create_tp_key_exchange(
         ex = TPKeyExchange.create(
             mapping, max_rows, fast_gumbel=fast_gumbel, argmax_row_split=argmax_row_split
         )
-        _EXCHANGES[key] = ex
+        if ex is None:
+            _EXCHANGES[key] = None
+        else:
+            ex._buffers.owner.publish(_EXCHANGES, key, ex)
         logger.info(
             f"[TPKeyExchange] tp_size={mapping.tp_size} rank={mapping.tp_rank}: "
             f"{'LL exchange over ' + ex.transport if ex is not None else 'unavailable (NCCL)'}"

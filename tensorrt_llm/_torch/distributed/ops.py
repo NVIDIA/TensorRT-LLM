@@ -1566,7 +1566,11 @@ class AllReduce(nn.Module):
                         except Tp2Unavailable as error:
                             logger.warning(
                                 f"[TP2 all-reduce] unavailable: {error}")
-                        AllReduce.tp2_fused_norm_kernels[key] = kernel
+                        if kernel is None:
+                            AllReduce.tp2_fused_norm_kernels[key] = None
+                        else:
+                            kernel._bufs.owner.publish(
+                                AllReduce.tp2_fused_norm_kernels, key, kernel)
                     self.tp2_allreduce = AllReduce.tp2_fused_norm_kernels[key]
 
     def supports_moe_fold(self, num_tokens: int, hidden_size: int) -> bool:

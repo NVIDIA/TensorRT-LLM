@@ -990,7 +990,10 @@ def test_group_exchange_is_cached_per_gather_head_dim(monkeypatch):
     def create(cls, mapping, group_size, max_bytes, max_merge_rows, num_channels, gather_head_dim):
         created.append(gather_head_dim)
         return SimpleNamespace(
-            transport="ipc", gather_head_dim=gather_head_dim, num_channels=num_channels
+            _buffers=SimpleNamespace(owner=SimpleNamespace(publish=dict.__setitem__)),
+            transport="ipc",
+            gather_head_dim=gather_head_dim,
+            num_channels=num_channels,
         )
 
     monkeypatch.setattr(

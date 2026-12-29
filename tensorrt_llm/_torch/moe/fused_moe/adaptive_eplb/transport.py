@@ -19,7 +19,12 @@ from typing import TYPE_CHECKING, Protocol
 
 import torch
 
-from tensorrt_llm._torch.distributed.mnnvl_memory import EpMnnvlMemory, MnnvlMemory
+from tensorrt_llm._torch.distributed.mnnvl_memory import (
+    EpMnnvlMemory,
+    MnnvlMemory,
+    _describe,
+    _transport_failed,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import pad_up
 
@@ -152,7 +157,6 @@ class PeerSlotTransport:
         self._layouts: dict[int, LayerBlockLayout] = {}
         self._plane_rows: dict[int, dict[str, torch.Tensor]] = {}
         self._addresses: dict[int, tuple[tuple[tuple[int, ...], int], ...]] = {}
-        self._pending_reservation: Callable[[], None] | None = None
 
     def add_layer(self, layer: int, layout: LayerBlockLayout) -> MnnvlMemory:
         """Allocate one layer's block on every rank and map them all; collective over EP.
@@ -172,20 +176,16 @@ class PeerSlotTransport:
         has one, and ``ValueError`` when a rank lays the block out differently.
         """
         signature = layout.signature()
-        try:
-            views = self._comm.allgather((signature, failure))
-            failed = [f"rank {r}: {error}" for r, (_, error) in enumerate(views) if error]
-            if failed:
-                raise RuntimeError(f"adaptive EPLB weight migration failed: {'; '.join(failed)}")
-            differ = [r for r, (theirs, _) in enumerate(views) if theirs != signature]
-            if differ:
-                raise ValueError(
-                    f"layer {layer}: ranks {differ} lay out the block differently from rank "
-                    f"{self.ep_rank}, which has {signature}"
-                )
-        except BaseException:
-            self.rollback_reservation()
-            raise
+        views = self._comm.allgather((signature, failure))
+        failed = [f"rank {r}: {error}" for r, (_, error) in enumerate(views) if error]
+        if failed:
+            raise RuntimeError(f"adaptive EPLB weight migration failed: {'; '.join(failed)}")
+        differ = [r for r, (theirs, _) in enumerate(views) if theirs != signature]
+        if differ:
+            raise ValueError(
+                f"layer {layer}: ranks {differ} lay out the block differently from rank "
+                f"{self.ep_rank}, which has {signature}"
+            )
 
     def map_layer(self, layer: int, layout: LayerBlockLayout) -> MnnvlMemory:
         """Allocate ``layer``'s block (:meth:`agree_layout` first) on every rank and map them all.
@@ -193,12 +193,7 @@ class PeerSlotTransport:
         Collective over EP until the ranks' handles are exchanged; a failure after that, in mapping
         the peers' handles, raises on this rank alone, for the caller to vote.
         """
-        try:
-            block = self._memory(self._mapping, layout.nbytes)
-        except BaseException:
-            self.rollback_reservation()
-            raise
-        self._pending_reservation = None
+        block = self._memory(self._mapping, layout.nbytes)
         self._blocks.append(block)
         rows_by_rank = block.as_torch_strided_tensor(torch.uint8)
         table = {}
@@ -212,62 +207,6 @@ class PeerSlotTransport:
         self._addresses[layer] = tuple(addresses)
         self._layouts[layer] = layout
         return block
-
-    def rollback_reservation(self) -> None:
-        """Free an address reservation made by :meth:`reserve_layer` before a block claimed it."""
-        pending = getattr(self, "_pending_reservation", None)
-        self._pending_reservation = None
-        if pending is not None:
-            pending()
-
-    def reserve_layer(self, layout: LayerBlockLayout) -> None:
-        """Reserve the address range ``layout``'s block maps into as ``open_mnnvl_memory`` would
-        (which then reserves none), before the layout exchange that votes its failure."""
-        self.rollback_reservation()
-        memory = self._memory
-        if not hasattr(memory, "new_mnnvl_memory_address"):  # a memory without address ranges
-            return
-        memory.initialize()
-        size = pad_up(layout.nbytes, memory.get_allocation_granularity(torch.cuda.current_device()))
-        if memory._address_window_fits(size, self.ep_size):
-            return
-        attrs = (
-            "current_start_address",
-            "current_rank_stride",
-            "current_mem_offset",
-            "current_address_comm_size",
-        )
-        prev = (
-            tuple(getattr(memory, k) for k in attrs)
-            if all(hasattr(memory, k) for k in attrs)
-            else None
-        )
-        memory.new_mnnvl_memory_address(self._mapping, size)
-        if prev is None:
-            return
-        reserved = int(memory.current_start_address)
-        span = int(self.ep_size * memory.current_rank_stride)
-
-        def rollback() -> None:
-            refs = getattr(memory, "address_refcnt", {})
-            if not reserved or refs.get(reserved):
-                return
-            from tensorrt_llm._torch.distributed import mnnvl_memory as mnnvl
-
-            # The previous window's last owner may have exited during setup.
-            if (
-                memory.current_start_address == reserved
-                and prev[0] != reserved
-                and refs.get(prev[0])
-            ):
-                for k, v in zip(attrs, prev):
-                    setattr(memory, k, v)
-            try:
-                mnnvl._free_address_window(memory, reserved, span)
-            except Exception as error:  # noqa: BLE001 - cleanup must not mask start-up error
-                logger.warning(f"cuMemAddressFree failed rolling back MNNVL reservation: {error}")
-
-        self._pending_reservation = rollback
 
     def allgather(self, value: object) -> list[object]:
         """Every rank's ``value``, by rank; collective over the EP group."""
@@ -522,12 +461,17 @@ def migrate_backend_weights(
     """Move every layer's slot planes into a block of ``transport``; collective over EP. Unclaimed
     MNNVL address reservations roll back on failure; returns the bytes moved on this rank."""
     plans: dict[int, LayerBlockLayout] = {}
+    interrupt = None
     if failure is None:
         try:
             plans = {layer: _plan_layer(layer, backends[layer]) for layer in sorted(backends)}
-        except Exception as exc:  # noqa: BLE001 - the vote carries any error to every rank
-            failure = f"{type(exc).__name__}: {exc}"
+        except BaseException as exc:
+            failure = _describe(exc)
+            if not isinstance(exc, Exception):
+                interrupt = exc
     errors = transport.allgather(failure)
+    if interrupt is not None:
+        raise interrupt
     failed = [f"rank {rank}: {message}" for rank, message in enumerate(errors) if message]
     if failed:
         what = "adaptive EPLB weight migration failed checking the backend planes"
@@ -535,30 +479,38 @@ def migrate_backend_weights(
     moved = 0
     try:
         if device.type == "cuda":
-            torch.cuda.synchronize(device)  # the checkpoint load may still be writing the planes
-    except Exception as exc:  # noqa: BLE001 - voted at the first layer's layout exchange
-        failure = f"{type(exc).__name__}: {exc}"
-    try:
-        for layer, layout in plans.items():
-            if failure is None:  # reserve address range before handle exchange
-                try:
-                    transport.reserve_layer(layout)
-                except Exception as exc:  # noqa: BLE001 - voted at the layout exchange
-                    failure = f"layer {layer}: {type(exc).__name__}: {exc}"
+            torch.cuda.synchronize(device)
+    except BaseException as exc:
+        failure = _describe(exc)
+        if not isinstance(exc, Exception):
+            interrupt = exc
+    for layer, layout in plans.items():
+        # The allocator now votes reservation failures. Never reserve a
+        # window before the EP ranks have agreed on this layer's layout.
+        try:
             transport.agree_layout(layer, layout, failure)
-            try:
-                moved += _migrate_layer(layer, backends[layer], layout, transport)
-            except Exception as exc:  # noqa: BLE001 - voted at the next collective
-                transport.rollback_reservation()
-                failure = f"layer {layer}: {type(exc).__name__}: {exc}"
-    finally:
-        transport.rollback_reservation()
+        except RuntimeError as error:
+            if interrupt is not None:
+                raise interrupt from error
+            raise
+        try:
+            moved += _migrate_layer(layer, backends[layer], layout, transport)
+        except BaseException as exc:
+            if _transport_failed(exc):
+                raise
+            failure = f"layer {layer}: {_describe(exc)}"
+            if not isinstance(exc, Exception):
+                interrupt = exc
     try:
         if failure is None and device.type == "cuda":
-            torch.cuda.synchronize(device)  # every copy into this rank's blocks is done
-    except Exception as exc:  # noqa: BLE001 - voted below
-        failure = f"{type(exc).__name__}: {exc}"
+            torch.cuda.synchronize(device)
+    except BaseException as exc:
+        failure = _describe(exc)
+        if not isinstance(exc, Exception):
+            interrupt = exc
     errors = transport.allgather(failure)
+    if interrupt is not None:
+        raise interrupt
     failed = [f"rank {rank}: {message}" for rank, message in enumerate(errors) if message]
     if failed:
         raise RuntimeError(f"adaptive EPLB weight migration failed: {'; '.join(failed)}")

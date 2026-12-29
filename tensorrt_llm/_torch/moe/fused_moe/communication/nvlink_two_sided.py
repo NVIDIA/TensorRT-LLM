@@ -88,11 +88,11 @@ class MnnvlMoe:
                         MnnvlMoe.moe_mapping.moe_ep_size,
                     )
                 torch.cuda.synchronize()
-            except Exception as error:
-                local_error = f"{type(error).__name__}: {error}"
+            except BaseException as error:
+                local_error = error
             readiness_errors = _checkpoint_allgather(
                 comm,
-                local_error,
+                None if local_error is None else type(local_error).__name__,
                 operation="two-sided frontend readiness",
             )
             failed_ranks = [
@@ -100,14 +100,20 @@ class MnnvlMoe:
                 for rank, error in enumerate(readiness_errors)
                 if error is not None
             ]
+            if local_error is not None:
+                raise local_error
             if failed_ranks:
                 raise RuntimeError(
                     "Native two-sided MoE restore failed on one or more ranks:\n"
                     + "\n".join(failed_ranks)
                 )
-        except Exception:
+        except BaseException:
             for workspace in restored_workspaces:
-                workspace._checkpoint_restore_failed()
+                try:
+                    workspace._checkpoint_restore_failed()
+                except BaseException:
+                    # Preserve the original failure and finish unwinding the other workspace.
+                    workspace.checkpoint_fail_closed()
             raise
         for workspace in restored_workspaces:
             workspace._checkpoint_restore_complete()

@@ -876,6 +876,8 @@ def _tp2_setup_failure(tp, error_type=RuntimeError):
         Tp2AllReduceNorm(mapping, H, 4096)
         return "constructed"
     except Tp2Unavailable as error:
+        if rank == 1:
+            assert isinstance(error.__cause__, error_type)
         return str(error) if reached_table else "did not reach pointer table"
     finally:
         torch.tensor = real
@@ -889,4 +891,4 @@ def test_tp2_setup_failure_on_one_rank(mpi_pool_executor, error_type):
     if torch.cuda.device_count() < 2:
         pytest.skip("needs 2 GPUs")
     outcomes = list(mpi_pool_executor.map(_tp2_setup_failure, [2] * 2, [error_type] * 2))
-    assert all("rank 1: injected pointer-table failure" in o for o in outcomes), outcomes
+    assert all("workspace setup failed on rank 1" in o for o in outcomes), outcomes

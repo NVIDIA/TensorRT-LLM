@@ -112,7 +112,9 @@ class MnnvlProvider:
                 size = record.aligned_size  # the one local cuMemCreate
                 if record.state in resident_states:
                     resident += size
-                elif record.state is states.BROKEN:
+                elif record.state is states.BROKEN and getattr(
+                    record, "local_backing_uncertain", True
+                ):
                     # A teardown that raised. The handles may or may not
                     # survive; reporting 0 would assert something we do not
                     # know.

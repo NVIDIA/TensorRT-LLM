@@ -261,7 +261,7 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
         restored = self._memory.checkpoint_restore(comm)
         if restored is False:
             return
-        local_error: Exception | None = None
+        local_error: BaseException | None = None
         try:
             try:
                 refreshed_metainfo = initialize_frontend()
@@ -277,7 +277,7 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
                 self._start_watchdog()
                 for client in list(self._clients):
                     client._mnnvl_checkpoint_reset()
-            except Exception as error:
+            except BaseException as error:
                 local_error = error
 
             unready_ranks = _collect_unready_ranks(
@@ -294,7 +294,7 @@ class _MnnvlAlltoAllWorkspaceLifecycle:
                     f"{unready_ranks}; refusing to publish the restored workspace"
                 )
             self._memory._checkpoint_restore_complete()
-        except Exception:
+        except BaseException:
             self._memory._checkpoint_restore_failed()
             self._stop_watchdog()
             raise

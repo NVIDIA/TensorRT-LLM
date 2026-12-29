@@ -95,10 +95,10 @@ class Tp2AllReduceNorm:
             self._norm_weight_views = {}
         except BaseException as exc:
             error = exc
-        causes = bufs.setup_failures(mapping, error)
-        if causes:
+        refused = bufs.owner.confirm(error)
+        if refused is not None:
             raise Tp2Unavailable(
-                f"TP2 all-reduce workspace setup failed ({'; '.join(causes)})"
+                f"TP2 all-reduce workspace setup failed on rank {refused}"
             ) from error
         logger.info(
             f"[TP2 all-reduce] workspace {size >> 20} MiB for {max_tokens} tokens, H {hidden}"

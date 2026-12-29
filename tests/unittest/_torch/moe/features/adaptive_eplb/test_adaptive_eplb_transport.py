@@ -332,12 +332,16 @@ class _Pair:
 
         class Memory:
             get_comm = classmethod(lambda cls, mapping: comm)
-            initialize = staticmethod(lambda: None)
-            get_allocation_granularity = staticmethod(lambda device: 1)
-            _address_window_fits = staticmethod(lambda size, ranks: False)
-            new_mnnvl_memory_address = staticmethod(lambda mapping, size: pair.check("reserve"))
 
             def __init__(self, mapping, nbytes):
+                if pair.fault and pair.fault[0] == "reserve":
+                    error = None
+                    try:
+                        pair.check("reserve")
+                    except RuntimeError as exc:
+                        error = str(exc)
+                    if any(comm.allgather(error)):
+                        raise RuntimeError("reserve")
                 pair.check("map")
                 self.block = torch.zeros(2, nbytes, dtype=torch.uint8)
                 pair.blocks[rank] += 1
@@ -379,7 +383,7 @@ CUDA_LIKE = SimpleNamespace(type="cuda")
         (("sf", 4), "rank 1: layer 0: RuntimeError: sf", 3, [1, 1]),
         (("map", 3), "rank 1: layer 2: RuntimeError: map", 5, [3, 2]),
         (("fence", 2), "rank 1: RuntimeError: fence", 5, [3, 3]),
-        (("reserve", 2), "rank 1: layer 1: RuntimeError: reserve", 3, [1, 1]),
+        (("reserve", 2), "rank 1: layer 1: RuntimeError: reserve", 6, [1, 1]),
         (("fence", 1), "rank 1: RuntimeError: fence", 2, [0, 0]),
         (None, None, 5, [3, 3]),
     ],
@@ -450,80 +454,20 @@ def test_a_copy_stream_that_cannot_be_made_on_one_rank_stops_every_rank_before_a
     assert results == ["ok", "ok"] and streams == ["stream", "stream"]
 
 
-def test_unclaimed_address_reservation_rolls_back_and_claimed_block_stays(monkeypatch):
-    from tensorrt_llm._torch.distributed import mnnvl_memory as mnnvl
+@pytest.mark.parametrize("layers", [1, 2])
+def test_no_migration_vote_after_allocator_transport_failure(layers):
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlCollectiveError
 
-    freed = []
-    monkeypatch.setattr(tr.torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(mnnvl.cuda, "CUdeviceptr", lambda addr: addr)
-    monkeypatch.setattr(
-        mnnvl.cuda,
-        "cuMemAddressFree",
-        lambda ptr, span: freed.append((ptr, span)) or mnnvl.cuda.CUresult.CUDA_SUCCESS,
-    )
+    comm = _Comm()
+    transport, _ = _transport(comm)
 
-    def make_memory(comm, *, fail_open=False):
-        class Memory:
-            current_start_address, current_rank_stride = 0x1000, 1024
-            current_mem_offset, current_address_comm_size = 0, EP_SIZE // 2
-            address_refcnt = {0x1000: 1}
-            get_comm = classmethod(lambda cls, mapping: comm)
-            initialize = staticmethod(lambda: None)
-            get_allocation_granularity = staticmethod(lambda dev: 64)
-            _address_window_fits = classmethod(tr.MnnvlMemory._address_window_fits.__func__)
+    def fail(*args):
+        raise MnnvlCollectiveError("handle exchange")
 
-            @classmethod
-            def new_mnnvl_memory_address(cls, mapping, size):
-                cls.current_start_address, cls.current_rank_stride = 0x8000, 512
-                cls.current_mem_offset, cls.current_address_comm_size = 0, EP_SIZE
-
-            def __init__(self, mapping, nbytes):
-                if fail_open:
-                    raise RuntimeError("map failed before refcnt")
-                Memory.address_refcnt[Memory.current_start_address] = 1
-                self.block = torch.zeros(EP_SIZE, nbytes, dtype=torch.uint8)
-
-            as_torch_strided_tensor = lambda self, dtype: self.block.view(dtype)  # noqa: E731
-
-        return Memory
-
-    # 1. Peer failure at agree_layout rolls back the unclaimed reservation and restores prior state.
-    mem = make_memory(_Comm({1: lambda v: [v, (v[0], "peer boom"), v, v]}))
-    tp = PeerSlotTransport(None, memory=mem, copy_batch=_copy_batch)
-    tp.reserve_layer(_layout())
-    assert mem.current_start_address == 0x8000 and not freed
-    with pytest.raises(RuntimeError, match="peer boom"):
-        tp.agree_layout(0, _layout())
-    assert freed == [(0x8000, EP_SIZE * 512)]
-    assert (
-        mem.current_start_address,
-        mem.current_rank_stride,
-        mem.current_mem_offset,
-        mem.current_address_comm_size,
-    ) == (
-        0x1000,
-        1024,
-        0,
-        EP_SIZE // 2,
-    )
-    # 2. Failure inside map_layer before a block claims address_refcnt also rolls back once.
-    freed.clear()
-    mem2 = make_memory(_Comm(), fail_open=True)
-    tp2 = PeerSlotTransport(None, memory=mem2, copy_batch=_copy_batch)
-    tp2.reserve_layer(_layout())
-    tp2.agree_layout(0, _layout())
-    with pytest.raises(RuntimeError, match="map failed before refcnt"):
-        tp2.map_layer(0, _layout())
-    assert freed == [(0x8000, EP_SIZE * 512)] and mem2.current_start_address == 0x1000
-    # 3. Once map_layer claims the block (address_refcnt > 0), rollback_reservation frees nothing.
-    freed.clear()
-    mem3 = make_memory(_Comm())
-    tp3 = PeerSlotTransport(None, memory=mem3, copy_batch=_copy_batch)
-    tp3.reserve_layer(_layout())
-    tp3.agree_layout(0, _layout())
-    tp3.map_layer(0, _layout())
-    tp3.rollback_reservation()
-    assert not freed and mem3.current_start_address == 0x8000
+    transport.map_layer = fail
+    with pytest.raises(MnnvlCollectiveError, match="handle exchange"):
+        migrate_backend_weights(_backends(range(layers)), transport, CPU)
+    assert comm.calls == 2  # backend and first layout only
 
 
 def test_shared_calibration_module_uses_bf16_and_votes_probes_only():

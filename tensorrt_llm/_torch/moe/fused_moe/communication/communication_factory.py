@@ -238,7 +238,7 @@ class CommunicationFactory:
             )
             logger.info("Selected communication strategy: NVLinkOneSided")
             return strategy
-        except NVLinkOneSidedConfigError:
+        except (NVLinkOneSidedConfigError, RuntimeInitError):
             # An invalid setting, raised on every rank alike: fail instead of silently
             # selecting another strategy.
             raise
@@ -264,6 +264,8 @@ class CommunicationFactory:
             )
             logger.info("Selected communication strategy: NVLinkTwoSided")
             return strategy
+        except RuntimeInitError:
+            raise
         except Exception as e:
             logger.info(f"NVLinkTwoSided not available: {e}")
 

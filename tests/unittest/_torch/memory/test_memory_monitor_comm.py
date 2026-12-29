@@ -19,7 +19,7 @@ the owning objects is checked against stand-ins shaped like them.
 """
 
 import threading
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -319,6 +319,7 @@ class _Cudart:
     def __init__(self):
         self.freed = []
         self.closed = []
+        self.gathered = False
 
     def cudaMalloc(self, size):
         return 0, 0x1000
@@ -356,6 +357,9 @@ class _Cudart:
         "vote",
         "import",
         "peer_import",
+        "unknown",
+        "peer_unknown",
+        "retain_oom",
         "rollback",
         "sync",
         "peer_sync",
@@ -381,27 +385,53 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     mapping = SimpleNamespace(tp_size=3 if failure else 2, gpus_per_node=8, tp_rank=0)
 
-    def gather(values, *, prefer_cpu):
-        assert prefer_cpu
-        rows = torch.tensor(values, dtype=torch.int64).repeat(mapping.tp_size, 1).numpy()
-        if failure == "vote":
-            votes = MagicMock()
-            votes.__getitem__.side_effect = MemoryError("vote")
-            return votes
-        if failure == "size" and len(values) > 2:
-            rows[1, 1] = MB
-        if failure == "peer_import" and len(values) == 2:
-            rows[1, 0] = 0
-        if failure == "peer_sync" and len(values) > 2:
-            rows[1, 0] = 0
-        return rows
+    opened = False
 
-    group = SimpleNamespace(tp_allgather_int64=gather, tp_barrier=Mock())
-    monkeypatch.setattr(communicator.Distributed, "get", lambda mapping: group)
+    def gather(fields, rows):
+        assert fields.dtype.name == "int64"
+        cudart.gathered = True
+        rows[:] = fields
+        if failure == "vote":
+            raise MemoryError("vote")
+        if failure == "size":
+            rows[1, 0] = MB
+
+    def decide(send, status, *, op):
+        nonlocal opened
+        from mpi4py import MPI
+
+        assert send is MPI.IN_PLACE and op == MPI.MIN
+        if failure == "peer_sync" and cudart.freed == [] and cudart.gathered:
+            status[0] = -1
+        if (
+            hasattr(cudart, "handle")
+            if failure != "peer_import"
+            else cudart.cudaIpcOpenMemHandle.call_count == 2
+        ) and not opened:
+            opened = True
+            if failure == "peer_import":
+                status[0] = 1
+            elif failure == "peer_unknown":
+                status[0] = -1
+
+    group = SimpleNamespace(
+        Allgather=gather, Allreduce=decide, Get_rank=lambda: 0, Get_size=lambda: mapping.tp_size
+    )
+    monkeypatch.setattr(
+        communicator.Distributed, "get", lambda mapping: SimpleNamespace(tp_comm=group)
+    )
     if failure == "device":
         cudart.cudaGetDevice = Mock(side_effect=RuntimeError("device"))
     elif failure in ("import", "rollback"):
-        cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), RuntimeError("open")])
+        cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), (1, 0)])
+
+        def check(status):
+            if status:
+                raise RuntimeError("open")
+
+        monkeypatch.setattr(ipc_utils, "_raise_if_error", check)
+    elif failure in ("unknown", "retain_oom"):
+        cudart.cudaIpcOpenMemHandle = Mock(side_effect=MemoryError("open"))
     elif failure == "interrupt":
         # Interrupt after the second open returns and before its pointer is recorded.
         second_open = object()
@@ -421,17 +451,17 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
         from tensorrt_llm._torch.distributed import ll_exchange, mnnvl_memory
 
         mapping.is_multi_node = lambda: False
-        group.allgather = lambda value: [value] * mapping.tp_size
         monkeypatch.setattr(_utils, "mpi_disabled", lambda: False)
         monkeypatch.setattr(ipc_utils, "can_access_peer", lambda _: True)
         monkeypatch.setattr(mnnvl_memory.TpMnnvlMemory, "get_comm", lambda _: group)
         cudart.cudaMemset = Mock(return_value=(0,))
+        cudart.handle = handle
         cudart.cudaIpcOpenMemHandle = Mock(side_effect=[(0, 0x2000), (0, 0x3000)])
         assert ll_exchange._PeerBuffers.create(mapping, 3 * MB, fill=0xFF) is None
         assert cudart.cudaMemset.call_args.args[1] == 0xFF
         assert sorted(cudart.closed_at_free) == [0x2000, 0x3000]
         assert cudart.freed == [0x1000]
-        group.tp_barrier.assert_not_called()
+        assert opened
         return
     if failure in ("sync", "peer_sync"):
         with pytest.raises(RuntimeError, match="synchronization"):
@@ -446,10 +476,27 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
         assert cudart.closed == [0x2000] and not cudart.freed
         assert len(retained) == 1 and not retained[0].open_ipc
         return
-    if failure in ("vote", "rollback"):
+    if failure == "vote":
+        with pytest.raises(RuntimeError, match="gather") as exc:
+            PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
+        assert isinstance(exc.value.__cause__, MemoryError)
+        assert cudart.freed == [0x1000] and not hasattr(cudart, "handle")
+        return
+    if failure == "retain_oom":
+        monkeypatch.setattr(
+            peer_buffers, "_retained_allocations", Mock(append=Mock(side_effect=MemoryError))
+        )
+        with pytest.raises(RuntimeError, match="rollback"):
+            PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
+        import gc
+
+        gc.collect()
+        assert not cudart.freed
+        return
+    if failure in ("unknown", "peer_unknown", "rollback"):
         if failure == "rollback":
             cudart.cudaIpcCloseMemHandle = Mock(side_effect=RuntimeError("close"))
-        with pytest.raises(MemoryError if failure == "vote" else RuntimeError, match=failure):
+        with pytest.raises(RuntimeError, match="rollback"):
             PeerBuffers.create(mapping, 3 * MB, PeerTransport.IPC)
         assert not cudart.freed and retained[0].local_ptr == 0x1000
         assert not retained[0].open_ipc
@@ -465,7 +512,7 @@ def test_peer_buffers_track_and_release_ipc_allocations(monkeypatch, failure):
         return
 
     assert buffers is not None
-    group.tp_barrier.assert_called_once_with()
+    assert opened
     assert buffers.peer_ptrs == [0x1000, 0x2000] and cudart.handle == handle
     # Rounded up to the 2 MiB IPC alignment, on the device that allocated it.
     assert IpcMemory.live_allocations(3) == {"TP peer buffers": (1, 4 * MB)}
@@ -504,26 +551,32 @@ def test_peer_buffers_finish_zeroing_before_fallback(
     if failure == "close":
         owner.close.side_effect = RuntimeError("close")
 
-    def gather(status: bool | tuple[bool, bool]) -> list[bool] | list[tuple[bool, bool]]:
+    def reduce_status(flags):
+        if not sync.called:
+            return
         sync.assert_called_once()
-        if isinstance(status, tuple):
-            owner.close.assert_not_called()
-            return [status, (True, failure is None)]
-        owner.close.assert_called_once()
-        return [status, True]
+        if owner.close.called:
+            return
+        if failure in ("peer", "close"):
+            flags[0] = 1
+        elif failure == "peer_sync":
+            flags[0] = -1
 
-    comm = Mock(spec=["allgather", "barrier"])
-    comm.allgather.side_effect = gather
     if mpi:
         from mpi4py import MPI
 
         def reduce_flags(send, flags, *, op):
-            sync.assert_called_once()
             assert send is MPI.IN_PLACE and op == MPI.MIN
-            flags[0] &= int(failure != "peer_sync")
-            flags[1] &= int(failure is None)
+            reduce_status(flags)
 
-        comm.Allreduce = Mock(side_effect=reduce_flags)
+        comm = SimpleNamespace(Get_rank=lambda: 0, Get_size=lambda: 2, Allreduce=reduce_flags)
+    else:
+        comm = mnnvl_memory.ProcessGroupComm(Mock())
+        monkeypatch.setattr(comm, "Get_rank", lambda: 0)
+        monkeypatch.setattr(comm, "Get_size", lambda: 2)
+        monkeypatch.setattr(
+            torch.distributed, "all_reduce", lambda flags, **kw: reduce_status(flags)
+        )
     allocator = Mock(return_value=owner)
     allocator.get_comm.return_value = comm
     monkeypatch.setattr(mnnvl_memory, "TpMnnvlMemory", allocator)
@@ -531,11 +584,7 @@ def test_peer_buffers_finish_zeroing_before_fallback(
     if failure is None:
         buffers = PeerBuffers.create(mapping, 8, PeerTransport.MNNVL)
         assert buffers is not None and buffers.peer_ptrs == [1024, 1032]
-        if mpi:
-            comm.Allreduce.assert_called_once()
-            comm.barrier.assert_not_called()
-        else:
-            comm.barrier.assert_called_once_with()
+        sync.assert_called_once()
         owner.close.assert_not_called()
         assert not retained
         return
@@ -549,8 +598,6 @@ def test_peer_buffers_finish_zeroing_before_fallback(
         ):
             PeerBuffers.create(mapping, 8, PeerTransport.MNNVL)
         assert retained == [owner]
-    assert comm.allgather.call_count == int(not mpi) + int(failure in ("peer", "close"))
-    comm.barrier.assert_not_called()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
