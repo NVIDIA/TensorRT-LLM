@@ -5051,6 +5051,93 @@ def test_supervised_worker_exit_and_live_lanes_teardown(session, monkeypatch):
     worker_bridge.reset_worker_wire_state()
 
 
+@pytest.mark.parametrize("outcome", ["healthy", "death", "closed", "poll_error", "busy"])
+def test_mpi_remote_shutdown_checks_socket_after_ack(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    import weakref
+
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient, RemoteWorkerDeath
+
+    class StartupArgs:
+        pass
+
+    remote = object.__new__(RemoteMpiCommSessionClient)
+    remote.addr = "unused"
+    remote._is_shutdown = False
+    remote._io_lock = threading.Lock()
+    remote._pending_responses = []
+    remote.queue = Mock()
+    remote.queue.socket.closed = False
+    remote.queue._prepare_data = lambda _: b"task"
+    controller = EngineController(
+        mpi_session=remote, shutdown_timeout_s=0.2 if outcome == "busy" else 2
+    )
+    owner = Mock(hmac_key=controller.config.owner_hmac_key)
+    owner.get.return_value = SimpleNamespace(
+        data=pack_raw_frame(ChannelTag.SHUTDOWN_SENTINEL, 1, b"", owner.hmac_key)
+    )
+    monkeypatch.setattr(controller_mod, "IpcQueue", Mock(side_effect=[Mock(), owner]))
+    monkeypatch.setattr(controller_mod, "send_shutdown_sentinel", Mock(return_value=True))
+    monkeypatch.setattr(controller, "_wait_ready", Mock())
+    monkeypatch.setattr(controller, "_notify_frontends_worker_death", Mock())
+    polled = threading.Event()
+    replies: list[object] = [[42]]
+    if outcome == "death":
+        replies.append(RemoteWorkerDeath("RuntimeError", "late rank failure"))
+
+    def poll(timeout: float) -> bool:
+        assert threading.current_thread() is controller._submit_thread
+        if not controller._owner_ack_received:
+            polled.set()
+            # This poll missed the frame that became readable with the ACK.
+            if outcome != "busy":
+                assert controller._remote_stop.wait(5)
+            return False
+        if outcome == "poll_error":
+            raise zmq.ZMQError("cannot poll")
+        return bool(replies)
+
+    remote.queue.poll.side_effect = poll
+    remote.queue.get.side_effect = lambda **kwargs: replies.pop(0)
+    args = StartupArgs()
+    ref = weakref.ref(args)
+    controller.start(llm_args=args)
+    try:
+        del args
+        if outcome == "busy":
+            with remote._io_lock:
+                controller.shutdown()
+        else:
+            assert polled.wait(5)
+            if outcome == "healthy":
+                assert ref() is None
+            if outcome == "closed":
+                remote.queue.socket = None
+            controller.shutdown()
+    finally:
+        controller.shutdown()
+        controller._submit_thread.join(2)
+    assert not controller._submit_thread.is_alive()
+    assert controller._owner_ack_received
+    if outcome in ("healthy", "death"):
+        assert remote.poll() == [42]
+    if outcome == "healthy":
+        assert controller.failure is None
+        assert not remote._is_abandoned()
+    else:
+        assert remote._is_abandoned()
+        if outcome == "death":
+            assert "late rank failure" in str(controller.failure)
+            assert "late rank failure" in str(remote.check_worker_error())
+        elif outcome == "busy":
+            assert isinstance(controller.failure, TimeoutError)
+        elif outcome == "closed":
+            assert isinstance(controller.failure, RuntimeError)
+        else:
+            assert isinstance(controller.failure, zmq.ZMQError)
+
+
 @pytest.mark.parametrize("late", [False, True])
 def test_mpi_certified_rejection_after_cancellation(monkeypatch, late: bool) -> None:
     from concurrent.futures import ThreadPoolExecutor

@@ -137,6 +137,8 @@ class EngineController:
         self._submit_done = False
         self._remote_error: BaseException | None = None
         self._remote_stop = threading.Event()
+        self._remote_done = threading.Event()
+        self._remote_deadline: float | None = None
         self._teardown_started_while_submitting = False
         self._session_teardown_lock = threading.Lock()
         self._owner_ack_received = False
@@ -292,11 +294,7 @@ class EngineController:
                         with self._session_teardown_lock:
                             self._abort_session(session, late_reason)
                     elif isinstance(session, RemoteMpiCommSessionClient):
-                        # Keep health polling on the PAIR socket's sending thread.
-                        while not self._remote_stop.wait(0.05):
-                            if (error := session.peek_worker_error()) is not None:
-                                self._remote_error = error
-                                break
+                        self._watch_remote(session)
 
                 submit_thread = threading.Thread(
                     target=_run_submit, name="engine_mpi_submit", daemon=True
@@ -332,6 +330,24 @@ class EngineController:
             self._teardown()
             log_startup_error(exc, "Supervised engine initialization failed")
             raise
+
+        if isinstance(session, RemoteMpiCommSessionClient):
+            # The socket owner keeps the submit closure alive after READY.
+            del worker_kwargs, modules
+
+    def _watch_remote(self, session: RemoteMpiCommSessionClient) -> None:
+        """Keep health checks on the thread that sent the PAIR request."""
+        try:
+            while not self._remote_stop.wait(0.05):
+                if (error := session.peek_worker_error()) is not None:
+                    self._remote_error = error
+                    return
+            if self._remote_deadline is not None:
+                session._check_shutdown_health(self._remote_deadline)
+        except BaseException as exc:
+            self._remote_error = exc
+        finally:
+            self._remote_done.set()
 
     def _check_startup(self, deadline: float | None) -> float:
         if self._stop.is_set():
@@ -650,6 +666,15 @@ class EngineController:
                 if self._owner_ack_received and not pending:
                     for future in self.mpi_futures:
                         future.result(timeout=0)
+                    if isinstance(self.mpi_session, RemoteMpiCommSessionClient):
+                        # The ACK covers rank zero. Check for readable peer errors
+                        # without waiting for all remote ranks to finish.
+                        self._remote_deadline = deadline
+                        self._remote_stop.set()
+                        if not self._remote_done.wait(max(0, deadline - time.monotonic())):
+                            raise TimeoutError("Remote MPI health scan timed out")
+                        if self._remote_error is not None:
+                            raise self._remote_error
                     return
             remaining = deadline - time.monotonic()
             if remaining <= 0:

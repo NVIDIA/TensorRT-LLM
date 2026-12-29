@@ -3,13 +3,15 @@
 
 """Control-loop and owner-teardown regressions; real MPI coverage is separate."""
 
+import asyncio
+import pickle
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 import zmq
@@ -629,16 +631,89 @@ def test_death_send_latency_does_not_use_the_stop_grace(monkeypatch: pytest.Monk
     server._shutdown_session.assert_called_once_with(pytest.approx(0.05))
 
 
-def test_retry_after_synchronous_refusal() -> None:
+def _remote_client() -> mpi.RemoteMpiCommSessionClient:
+    client = object.__new__(mpi.RemoteMpiCommSessionClient)
+    client.addr = "unused"
+    client._is_shutdown = False
+    client._io_lock = threading.Lock()
+    client._exchange_lock = threading.RLock()
+    client._pending_responses = []
+    client.queue = Mock()
+    return client
+
+
+def test_remote_interrupt_before_socket_entry_preserves_client() -> None:
+    client = _remote_client()
+    lock = client._io_lock
+    client._io_lock = MagicMock()
+    client._io_lock.__enter__.side_effect = KeyboardInterrupt("waiting for socket")
+    with pytest.raises(KeyboardInterrupt) as interrupted:
+        client.submit_sync(abs, -1)
+    assert mpi.is_pre_dispatch_failure(interrupted.value, client)
+    assert not client._is_abandoned()
+    client.queue.send_raw.assert_not_called()
+
+    client._io_lock = lock
+    client.queue.get.return_value = [2]
+    assert client.submit_sync(abs, -2) == [2]
+    client.queue.send_raw.assert_called_once()
+
+    # A reused exception cannot certify a later, ambiguous send.
+    client.queue.send_raw.side_effect = interrupted.value
+    with pytest.raises(KeyboardInterrupt) as ambiguous:
+        client.submit_sync(abs, -3)
+    assert not mpi.is_pre_dispatch_failure(ambiguous.value)
+    assert client._is_abandoned()
+
+
+@pytest.mark.parametrize("reader", ["caller", "monitor", "shutdown"])
+def test_remote_undecodable_reply_retires_exchange(reader: str) -> None:
+    client = _remote_client()
+    error = ModuleNotFoundError("rank-only result")
+    client.queue.get.side_effect = error
+    client.queue.poll.side_effect = lambda _: not client.queue.get.called
+    if reader != "caller":
+        poll = client.poll
+
+        def read_buffered() -> object:
+            if reader == "monitor":
+                assert client.peek_worker_error() is None
+            with pytest.raises(ModuleNotFoundError) as scan:
+                client._check_shutdown_health(time.monotonic() + 2)
+            assert scan.value is error
+            return poll()
+
+        client.poll = read_buffered
+    with pytest.raises(ModuleNotFoundError) as failed:
+        client.submit_sync(abs, -1)
+    assert failed.value is error
+    with pytest.raises(RuntimeError, match="abandoned"):
+        client.submit_sync(abs, -2)
+    client.queue.send_raw.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "cancel", [None, asyncio.CancelledError, CancelledError], ids=["refusal", "asyncio", "future"]
+)
+def test_retry_after_synchronous_refusal(cancel: type[BaseException] | None) -> None:
+    class LocalString(str):
+        pass
+
+    class StartupError(RuntimeError):
+        def __str__(self) -> str:
+            return LocalString("cannot start")
+
+    StartupError.__name__ = LocalString("StartupError")
     dispatcher = mpi._Rank0Dispatcher()
     pool = Mock()
     pool.submit.return_value = _future(7)
-    dispatcher.executor.ensure_started = Mock(side_effect=[RuntimeError("cannot start"), None])
+    failure = StartupError() if cancel is None else cancel("cancelled")
+    dispatcher.executor.ensure_started = Mock(side_effect=[failure, None])
     dispatcher.executor.submit = Mock(return_value=_future(8))
     queue = _Queue([mpi.RemoteTask(_task, (), {}, True)] * 2)
 
     def stop(queue: _Queue) -> None:
-        if len(queue.sent) == 2:
+        if len(queue.sent) == (2 if cancel is None else 1):
             queue.messages.append(None)
 
     queue.on_poll = stop
@@ -651,16 +726,43 @@ def test_retry_after_synchronous_refusal() -> None:
     session._shutting_down = False
     server.session = session
     try:
+        if cancel is not None:
+            expected = asyncio.CancelledError if cancel is asyncio.CancelledError else RuntimeError
+            with pytest.raises(expected):
+                server.serve()
+            assert queue.sent == [mpi.RemoteWorkerDeath("CancelledError", "cancelled")]
+            pool.submit.assert_not_called()
+            return
         server.serve()
         refusal, results = queue.sent
         assert isinstance(refusal, mpi._RemoteRefusal)
-        assert refusal.reason.message == "cannot start"
+        assert pickle.loads(pickle.dumps(refusal)).reason == ("StartupError", "cannot start")
         assert sorted(results) == [7, 8]
         pool.submit.assert_called_once()
         assert not dispatcher.abandoned
     finally:
         session.shutdown(wait=False)
         dispatcher.executor.shutdown()
+
+
+def test_remote_error_formatting_preserves_each_available_field() -> None:
+    class BadMessage(Exception):
+        def __str__(self) -> str:
+            raise asyncio.CancelledError
+
+    class BadName(type):
+        @property
+        def __name__(cls) -> str:
+            raise asyncio.CancelledError
+
+    class StartupError(Exception, metaclass=BadName):
+        pass
+
+    assert mpi.RemoteWorkerDeath.from_exception(BadMessage()) == (
+        "BadMessage",
+        "Could not format remote exception",
+    )
+    assert mpi.RemoteWorkerDeath.from_exception(StartupError("detail")) == ("Exception", "detail")
 
 
 @pytest.mark.parametrize("peer_pending", [True, False])
@@ -716,12 +818,56 @@ def test_owner_distinguishes_manager_failure_from_normal_exit(
     session.submit(abs, -1)
     if not pending:
         work.set_result(1)
+    pool._pool.failed = pending
+    pool._pool.disconnected = not pending
     pool._pool.thread.is_alive.return_value = False
     session.shutdown()
     if pending:
         terminate.assert_called_once_with((identity,))
     else:
         terminate.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["expired", "timeout", "error", "start"])
+def test_server_checks_disconnect_after_failed_shutdown(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    pool = Mock()
+    pool._pool.disconnected = True
+    pool._pool.thread.is_alive.return_value = False
+    monkeypatch.setattr(mpi, "create_mpi_pool_executor", Mock(return_value=pool))
+    monkeypatch.setattr("tensorrt_llm.executor.ipc.ZeroMqQueue", Mock())
+    terminate = Mock()
+    monkeypatch.setattr(mpi, "_terminate_pool_workers", terminate)
+    server = mpi.RemoteMpiCommSessionServer(hmac_key=b"test", n_workers=1)
+    session = server.session
+    assert isinstance(session, mpi.MpiPoolSession)
+    assert session._owned_by_server
+    session._worker_identities = ((123, b"start"),)
+    release, done = threading.Event(), threading.Event()
+
+    def shutdown(wait: bool) -> None:
+        if wait and stage == "error":
+            raise RuntimeError("shutdown failed after disconnect")
+        if wait and stage == "timeout":
+            assert release.wait(3)
+        done.set()
+
+    pool.shutdown.side_effect = shutdown
+    try:
+        if stage == "start":
+            monkeypatch.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError("start")))
+            with pytest.raises(RuntimeError, match="start"):
+                server._shutdown_session(1)
+        else:
+            server._shutdown_session({"expired": 0, "timeout": 0.1, "error": 1}[stage])
+        assert session._is_abandoned()
+    finally:
+        release.set()
+    if stage == "timeout":
+        assert done.wait(2)
+    pool.shutdown.assert_called_once_with(wait=stage in ("error", "timeout"))
+    terminate.assert_not_called()
 
 
 @pytest.mark.parametrize("disconnected", [True, False])
