@@ -74,7 +74,7 @@ import base64
 import io
 
 buffer = io.BytesIO()
-torch.save(rows, buffer)  # rows from the Python example above
+torch.save(rows.contiguous().clone(), buffer)  # rows from the Python example above
 payload = base64.b64encode(buffer.getvalue()).decode("ascii")
 ```
 
