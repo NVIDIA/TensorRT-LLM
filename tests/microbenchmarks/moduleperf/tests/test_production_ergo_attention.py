@@ -59,7 +59,8 @@ def test_recipe_is_discovered_as_v2_module():
     assert recipe.RECIPE.impl == "v2_module"
     assert recipe.RECIPE.model_core == "ergo"
     assert recipe.RECIPE.weight_semantics == "production_loader_synthetic"
-    assert "ErgoMxfp4DefaultModelingV2._Target.forward" in recipe.RECIPE.weight_layout_source
+    assert "ergo/weights.py:MODEL_WEIGHTS.load" in recipe.RECIPE.weight_layout_source
+    assert "core.py:PlainDecodeTarget.forward" in recipe.RECIPE.weight_layout_source
 
 
 def test_rows_cover_sliding_tp4_decode():
@@ -151,6 +152,14 @@ def test_stage_probes_match_recipe_stages_and_production_symbols():
             assert root == "handle.state.target" and attr == "_tp_sum"
         else:
             assert attr in _module_symbols(root), f"{probe.target} missing from production source"
+
+
+def test_production_module_symbols_exist():
+    assert "MODEL_WEIGHTS" in _module_symbols(recipe._WEIGHTS)
+    core_symbols = _module_symbols(recipe._CORE)
+    assert "PlainDecodeTarget" in core_symbols
+    assert "LayerTarget" in core_symbols
+    assert "ModelingV2ErgoMxfp4Sm103Default" in _module_symbols(recipe._MODELING)
 
 
 def test_chain_calls_the_production_forward():
