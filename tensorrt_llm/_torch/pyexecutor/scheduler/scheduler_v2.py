@@ -281,6 +281,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _lockstep_remote_managers: tuple = ()
     _schedule_generation_prefix: Callable | None = None
 
+    _block_aligned_context_chunks = False
     _ctx_decoder_held = False
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
@@ -334,6 +335,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_demotion_probe: bool = False,
         native_generation_admission: bool = False,
         connector_admission: Optional[KvCacheConnectorAdmissionConfig] = None,
+        block_aligned_context_chunks: bool = False,
+        lend_prefix_wait_budget: bool = False,
     ) -> None:
         """Build the scheduler.
 
@@ -409,6 +412,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 offer needs. Its `max_uncharged_parks` sets how many parking
                 first chunks per pass the scheduler admits with a 0-token
                 charge. Needs context chunking.
+            block_aligned_context_chunks: Allow a partial chunk to end on a KV block
+                boundary while keeping the minimum scheduling budget of one chunk unit.
+            lend_prefix_wait_budget: Let other requests use the slot and tokens reserved
+                for a starved request that must wait for a prefix throughout this pass.
         """
         self.remote_tail_phase: RemoteTailPhase | None = None
         self._remote_tail_context_ids: frozenset[int] = frozenset()
@@ -600,6 +607,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_enabled = True
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
+            self._block_aligned_context_chunks = (
+                block_aligned_context_chunks
+                and self.chunking_policy != ContextChunkingPolicy.FORCE_CHUNK
+                and 0 < self.tokens_per_block < self.chunk_unit_size
+            )
 
         self._ctx_req_chunk_cap = (
             context_chunk_cap.max_tokens_per_request
@@ -717,6 +729,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             context_scheduling_policy == ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST
         )
         self._ctx_starvation_iterations = context_starvation_iterations
+        self._lend_prefix_wait_budget = lend_prefix_wait_budget
         if context_starvation_iterations is not None and not (
             self._ctx_shortest_first and self.chunking_enabled and max_num_tokens is not None
         ):
@@ -1851,20 +1864,32 @@ class KVCacheV2Scheduler(RequestScheduler):
                 held_cap = budget.remaining_tokens - effective_cap
                 budget.hold(held_cap, 0)
                 self._adp_cap_held_tokens = held_cap
-        # Starved requests are scheduled after the others, but their first shares
-        # and request slots are held back while the others fill the budget.
-        starved_shares = self._starved_ctx_shares(starved_ctx, budget)
-        budget.hold(sum(starved_shares), len(starved_ctx))
+        # A request that waits for a prefix from an earlier pass cannot run in this pass.
+        # Keep the reservation if the owner is new. Admission can still fail for that owner.
+        prior_waiter_ids: set[int] = {
+            req_id for req_id, owner_id in prefix_waits.items() if owner_id is None
+        }
+        starved_candidates = starved_ctx
+        # Only lend the budget where an allocation failure cannot preempt the prefix owner.
+        if (
+            starved_ctx
+            and prior_waiter_ids
+            and self._lend_prefix_wait_budget
+            and self.kv_cache_manager.has_cache_tier_below_gpu
+            and not self.has_cp_helix
+        ):
+            starved_candidates = [
+                req for req in starved_ctx if req.py_request_id not in prior_waiter_ids
+            ]
+        # Reserve each remaining share before filling the budget in shortest-first order.
+        starved_shares = self._starved_ctx_shares(starved_candidates, budget)
+        budget.hold(sum(starved_shares), len(starved_candidates))
         held = 0
         ctx_stopped = False
         num_ctx_candidates = len(pending_ctx) + len(starved_ctx)
         self._ctx_chunk_cap_this_pass = self._ctx_chunk_cap_for_pass(num_ctx_candidates)
-        # Requests already taken off eligible_left (a DEFER may visit one again). A prefix wait
-        # with no owner in this pass waits the whole pass, so it is never counted: an earlier
-        # request then sizes its share without it, whatever the order.
-        uncounted_ids: set[int] = {
-            req_id for req_id, owner_id in prefix_waits.items() if owner_id is None
-        }
+        # Track requests already excluded from eligible_left. DEFER can revisit a request.
+        uncounted_ids = prior_waiter_ids
         eligible_left = (
             sum(
                 self._may_take_ctx_chunk(req, defer_remote_tail_context, exclusive_remote_mode)
@@ -1887,12 +1912,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 uncounted_ids.add(req.py_request_id)
                 eligible_left -= 1
 
-        for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_ctx)):
+        for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_candidates)):
             if starved_pass:
-                if not starved_ctx:
+                if not ctx_requests:
                     break
                 held = sum(starved_shares)
-                budget.release(held, len(starved_ctx))
+                budget.release(held, len(ctx_requests))
                 if ctx_stopped:
                     break
             # A DEFER re-appends its request to the tail of this pass, so the
@@ -1913,7 +1938,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # the invariant below.
                     owner_id = prefix_waits[req.py_request_id]
                     if owner_id is None or any(r.py_request_id == owner_id for r in scheduled_ctx):
-                        # It takes no share of the budget this pass.
+                        # A waiting request can still have a reservation for this pass.
                         uncount(req)
                         continue
                 # A radix probe cannot affect admission once the chunk token budget
@@ -3188,12 +3213,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size = min(chunk_size, sizing_budget)
         oop_gate_budget_chunk = chunk_size
 
-        # Round down to chunk_unit_size boundary only when not hitting the end
-        # or a checkpoint.
+        # Preserve prompt ends and checkpoint boundaries. Models that support finer
+        # splits still need a full chunk unit of budget to start a nonterminal chunk.
         if chunk_size < budget_context_remaining and not (
             force_chunk and _is_forced_context_chunk_boundary(req, chunk_size)
         ):
-            chunk_size = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
+            unit = self.chunk_unit_size
+            if self._block_aligned_context_chunks and chunk_size >= unit:
+                unit = self.tokens_per_block
+            chunk_size = (chunk_size // unit) * unit
 
         if pregrown > 0:
             if chunk_size < pregrown:

@@ -25,7 +25,7 @@ import torch
 import tensorrt_llm._torch.speculative as speculative
 from tensorrt_llm._torch.configs import ErgoConfig
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2.models.ergo.ergo_mxfp4__sm_103__default import modeling
+from tensorrt_llm._torch.modeling_v2.models.ergo import core as modeling
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -67,9 +67,9 @@ def _model_config(layout: dict, rank: int = 0) -> ModelConfig:
     return ModelConfig(pretrained_config=_config(), mapping=Mapping(**dict(layout, rank=rank)))
 
 
-def _core(layout: dict, rank: int = 0) -> modeling.ErgoMxfp4DefaultModelingV2:
+def _core(layout: dict, rank: int = 0) -> modeling.ErgoDecoder:
     """The ModelCore of rank `rank` of `layout`, its weights declared and left unset."""
-    return modeling.ErgoMxfp4DefaultModelingV2(_model_config(layout, rank))
+    return modeling.ErgoDecoder(_model_config(layout, rank))
 
 
 # --- rows of a generation request
@@ -122,6 +122,20 @@ def test_generation_rows_that_do_not_divide_over_the_requests_are_refused():
 def test_several_rows_a_request_without_speculative_decoding_are_refused():
     with pytest.raises(AssertionError, match="without speculative decoding"):
         modeling._rows_per_generation(_step(contexts=(12,), generations=(9, 9)), None)
+
+
+def test_target_setup_reports_peer_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+
+    comm = MagicMock()
+    comm.allgather.return_value = [None, "MemoryError: workspace", None, None]
+    monkeypatch.setattr(TpMnnvlMemory, "get_comm", lambda mapping: comm)
+    core = MagicMock(model_config=_model_config(_TEP4))
+    core.w["final_norm"].is_cuda = True
+    with pytest.raises(RuntimeError, match="rank 1: MemoryError: workspace"):
+        with modeling._TargetSetup(core):
+            pass
+    comm.allgather.assert_called_once_with(None)
 
 
 # --- the row counts of the ranks under attention DP
@@ -251,7 +265,7 @@ def _moe_feed_forward(core, tokens: int, dp_sizes: list[int] | None):
 
     Returns the input rows and the routed and shared rows the residual join is given.
     """
-    core.post_load_weights()
+    core.prepare_targets()
     target = core._prefill
     x = _rows(tokens, core.rank)
     routed, shared = target._moe_feed_forward(
@@ -361,7 +375,7 @@ def _drafter_config_as_built(monkeypatch, **declared) -> tuple:
     spec_config = SimpleNamespace(
         spec_dec_mode=SimpleNamespace(is_dspark=lambda: True),
         draft_is_embedded_in_target=False,
-        speculative_model="/tmp/dummy_drafter",
+        speculative_model="dummy_drafter",
     )
     # The parts of the shell the method reads; the shell's constructor needs the LM head.
     shell = SimpleNamespace(
@@ -371,7 +385,7 @@ def _drafter_config_as_built(monkeypatch, **declared) -> tuple:
         epilogue=[],
         _enable_vocab_parallel_argmax=lambda *args: None,
     )
-    modeling.ModelingV2ErgoMxfp4Sm103Default._build_dspark(shell, _model_config(_TEP4), spec_config)
+    modeling.ErgoModel._build_dspark(shell, _model_config(_TEP4), spec_config)
     assert len(built) == 1, "the drafter is built once"
     return built[0]
 

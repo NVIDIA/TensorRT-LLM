@@ -57,19 +57,14 @@ index 4d6887d..c65fdaf 100644
 +    MegaMoEDispatchOptions,
      SymmBuffer,
 diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
-index 9abdfd8..140fb98 100644
+index 9abdfd8..2362dc5 100644
 --- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
 +++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
-@@ -39,7 +39,7 @@ template <
-     float kSiTUBeta,
-     float kSiTULinearBeta,
+@@ -41,2 +41,3 @@ template <
      typename weight_dtype_t,
--    bool kHasShared = (kNumSharedExperts > 0),
-+    bool kZeroSkip = false, bool kHasShared = (kNumSharedExperts > 0),
-     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
-     uint32_t L1_SHAPE_K = kHidden,
-     uint32_t L2_SHAPE_N = kHidden,
-@@ -367,25 +367,30 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
++    bool kZeroSkip = false,
+     bool kHasShared = (kNumSharedExperts > 0),
+@@ -367,25 +368,30 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
  
 -        // Count experts' tokens
 -        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
@@ -121,7 +116,7 @@ index 9abdfd8..140fb98 100644
 -            *sym_buffer.map(dst_ptr, dst_rank_idx) = token_topk_idx;
 -        });
  
-@@ -409,3 +414,5 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+@@ -409,3 +415,5 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                  const auto dst_local_expert_idx = i % kNumExpertsPerRank;
 -                const auto expert_status = *workspace.get_expert_send_count_ptr(i);
 +                // The grid sync accounts for all CTAs, including those that skipped zero counts.

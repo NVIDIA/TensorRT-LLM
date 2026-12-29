@@ -343,8 +343,9 @@ __launch_bounds__(1024, 1) __global__ void ep2EngramLookupDirectP2pKernel(uint8_
 //   mode == 1: wait + auto_ack
 //   mode == 2: release only
 // ============================================================================
-__launch_bounds__(32, 1) __global__ void ep2P2pWaitKernel(uint8_t* __restrict__ localBase,
-    uint8_t* __restrict__ peerBase, int64_t slotBytes, int32_t spinNs, int32_t mode, int64_t expectedEpoch)
+__launch_bounds__(32, 1) __global__
+    void ep2P2pWaitKernel(uint8_t* __restrict__ localBase, uint8_t* __restrict__ peerBase, int64_t slotBytes,
+        int32_t spinNs, int32_t mode, int64_t expectedEpoch, uint64_t timeoutNs)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
     __trap();
@@ -393,7 +394,7 @@ __launch_bounds__(32, 1) __global__ void ep2P2pWaitKernel(uint8_t* __restrict__ 
                 uint64_t const startNs = detail::globalTimerNs();
                 while (static_cast<int32_t>(detail::ldRlxSysU32(myFlag) - epoch) < 0)
                 {
-                    if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                    if (detail::globalTimerNs() - startNs > timeoutNs)
                     {
                         __trap();
                     }
@@ -433,7 +434,7 @@ __launch_bounds__(32, 1) __global__ void ep2P2pWaitKernel(uint8_t* __restrict__ 
 __launch_bounds__(256, 4) __global__ void ep2P2pPushKernel(uint8_t const* __restrict__ remoteSrc, int64_t remoteBytes,
     uint8_t const* __restrict__ localSrc, uint8_t* __restrict__ localDst, int64_t localBytes,
     uint8_t* __restrict__ localBase, uint8_t* __restrict__ peerBase, int64_t slotBytes, uint32_t* __restrict__ state,
-    int32_t spinNs)
+    int32_t spinNs, uint64_t timeoutNs)
 {
 #if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
     __trap();
@@ -455,7 +456,7 @@ __launch_bounds__(256, 4) __global__ void ep2P2pPushKernel(uint8_t const* __rest
                     uint64_t const startNs = detail::globalTimerNs();
                     while (static_cast<int32_t>(detail::ldRlxSysU32(myAck) - need) < 0)
                     {
-                        if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                        if (detail::globalTimerNs() - startNs > timeoutNs)
                         {
                             __trap();
                         }
@@ -472,7 +473,7 @@ __launch_bounds__(256, 4) __global__ void ep2P2pPushKernel(uint8_t const* __rest
                     uint64_t const startNs = detail::globalTimerNs();
                     while (detail::ldRlxGpuU32(creditClearedPtr) != epoch)
                     {
-                        if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                        if (detail::globalTimerNs() - startNs > timeoutNs)
                         {
                             __trap();
                         }
@@ -590,7 +591,7 @@ void runEp2P2pWait(Ep2P2pWaitParams const& params, cudaStream_t stream)
 {
     TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 EP=2 P2P wait requires SM103");
     ep2P2pWaitKernel<<<1, 32, 0, stream>>>(params.localBase, params.peerBase, params.slotBytes, params.spinNs,
-        params.autoAck ? 1 : 0, params.expectedEpoch);
+        params.autoAck ? 1 : 0, params.expectedEpoch, detail::kEngramSpinTimeoutNs);
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -598,7 +599,7 @@ void runEp2P2pRelease(Ep2P2pReleaseParams const& params, cudaStream_t stream)
 {
     TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 EP=2 P2P release requires SM103");
     ep2P2pWaitKernel<<<1, 32, 0, stream>>>(
-        params.localBase, params.peerBase, params.slotBytes, 0, 2, params.expectedEpoch);
+        params.localBase, params.peerBase, params.slotBytes, 0, 2, params.expectedEpoch, detail::kEngramSpinTimeoutNs);
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -620,13 +621,14 @@ void runEp2P2pExchangeV256(Ep2P2pExchangeParams const& params, cudaStream_t stre
         }
     }
 
+    uint64_t const timeoutNs = params.timeoutNs == 0 ? detail::kEngramSpinTimeoutNs : params.timeoutNs;
     ep2P2pPushKernel<<<nPush, 256, 0, stream>>>(params.remoteSrc, params.remoteBytes, params.localSrc, params.localDst,
-        params.localBytes, params.localBase, params.peerBase, params.slotBytes, params.state, params.spinNs);
+        params.localBytes, params.localBase, params.peerBase, params.slotBytes, params.state, params.spinNs, timeoutNs);
     TLLM_CUDA_CHECK(cudaGetLastError());
 
     bool const hasUnpack = (params.recvBytes > 0 && params.recvDst != nullptr);
     ep2P2pWaitKernel<<<1, 32, 0, stream>>>(
-        params.localBase, params.peerBase, params.slotBytes, params.spinNs, hasUnpack ? 0 : 1, -1);
+        params.localBase, params.peerBase, params.slotBytes, params.spinNs, hasUnpack ? 0 : 1, -1, timeoutNs);
     TLLM_CUDA_CHECK(cudaGetLastError());
 
     if (hasUnpack)
