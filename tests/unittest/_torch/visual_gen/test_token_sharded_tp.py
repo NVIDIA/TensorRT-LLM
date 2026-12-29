@@ -1681,30 +1681,30 @@ def test_mlp_adapter_defers_down_bias(gather_mode, reduce_scatter_mode, input_ki
         SharedTokenShardedInput,
     )
 
-    cls = type("TokenShardedTestMLP", (TokenShardedMLP, MLP), {})
-    mlp = cls.__new__(cls)
-    nn.Module.__init__(mlp)
-    mlp.up_proj = nn.Linear(2, 2, bias=False)
-    mlp.down_proj = nn.Linear(2, 2, bias=True)
+    mlp = MLP(
+        hidden_size=2,
+        intermediate_size=2,
+        bias=True,
+        activation=torch.relu,
+        dtype=torch.float32,
+        reduce_output=False,
+    )
+    _as_tp(mlp.up_proj, TensorParallelMode.COLUMN)
+    _as_tp(mlp.down_proj, TensorParallelMode.ROW)
     with torch.no_grad():
         mlp.up_proj.weight.copy_(torch.eye(2))
+        mlp.up_proj.bias.zero_()
         mlp.down_proj.weight.copy_(2 * torch.eye(2))
         mlp.down_proj.bias.fill_(3)
-    mlp.activation = torch.relu
-    mlp._use_fp8_gelu_fusion = mlp._use_fused_gelu = mlp._use_fused_relu2_quant = False
-    monkeypatch.setattr(mlp, "_unquantized_gelu_fusion_eligible", lambda x: False)
     monkeypatch.setattr(token_sharded_modules, "fp8_block_scale_prequant_ok", lambda p: True)
-    monkeypatch.setattr(
-        mlp.down_proj,
-        "forward_without_bias",
-        lambda act: torch.nn.functional.linear(act, mlp.down_proj.weight),
-        raising=False,
-    )
     local = torch.tensor([[-2.0, 1.0]])
     gathered = torch.cat([local, local])
     fused = []
     tp = SimpleNamespace(
         plan=object(),
+        tp_size=2,
+        note_consumer=lambda consumer: None,
+        note_row_consumer=lambda consumer: None,
         effective_reduce_scatter_mode=reduce_scatter_mode,
         gather_input=lambda consumer, x, **kwargs: gathered,
         uses_ce_gather=lambda consumer, x, lora: gather_mode == "copy_engine" and not lora,
@@ -1714,7 +1714,7 @@ def test_mlp_adapter_defers_down_bias(gather_mode, reduce_scatter_mode, input_ki
         reduce_scatter=lambda partial: partial[:1],
         local_view=lambda partial: partial,
     )
-    mlp._token_sharded_tp = tp
+    token_sharded_modules._convert(mlp, "mlp", tp, "mlp")
     x = local
     if input_kind != "local":
         outputs = (mlp.up_proj(gathered),) if input_kind == "shared_output" else ()

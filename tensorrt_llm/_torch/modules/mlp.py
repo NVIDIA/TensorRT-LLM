@@ -229,7 +229,7 @@ class MLP(nn.Module):
                 raise ValueError("defer_down_bias is not supported with LoRA.")
             return self.forward_lora(x, lora_params=lora_params)
 
-        down_proj = (self.down_proj.forward_without_bias
+        down_proj = (self._down_proj_without_bias
                      if defer_down_bias else self.down_proj)
 
         if self._use_fp8_gelu_fusion and isinstance(x, torch.Tensor):
@@ -269,6 +269,11 @@ class MLP(nn.Module):
         else:
             x_act = self._act_from_up(self.up_proj(x))
         return down_proj(x_act)
+
+    def _down_proj_without_bias(
+            self, x: Union[torch.Tensor, Fp4QuantizedTensor]) -> torch.Tensor:
+        """Apply the down projection with bias deferred to the caller."""
+        return self.down_proj.forward_without_bias(x)
 
     def _act_from_up(
             self,

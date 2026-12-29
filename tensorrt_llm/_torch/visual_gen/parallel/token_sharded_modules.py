@@ -35,6 +35,7 @@ from collections.abc import Mapping
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
+import torch
 import torch.nn as nn
 
 from tensorrt_llm.logger import logger
@@ -43,6 +44,7 @@ from ...distributed.ops import AllReduce
 from ...modules.gated_mlp import GatedMLP
 from ...modules.linear import Linear, TensorParallelMode
 from ...modules.mlp import MLP
+from ...utils import Fp4QuantizedTensor
 from ..attention.attention import Attention, QKVMode
 from ..modules.rms_norm import RMSNormTPAware
 from .token_sharded_shared_input import SharedTokenShardedInput
@@ -191,8 +193,8 @@ class TokenShardedMLP(TokenShardedAdapter):
     An explicit shared input bypasses the adapter's gather. A plain MLP retains the same
     down-projection dispatch on the shared up-projection result or gathered activation;
     a GatedMLP runs its activation/down-projection tail and the NCCL reduce-scatter.
-    Deferred down-projection bias uses ``forward_without_bias`` and the NCCL reduce-scatter
-    so the caller can add the bias once.
+    With deferred down-projection bias, NCCL reduce-scatters bias-free partial outputs so
+    the caller can add the bias once.
     """
 
     @classmethod
@@ -242,8 +244,12 @@ class TokenShardedMLP(TokenShardedAdapter):
             return tp.local_view(tp.reduce_scatter(partial))
         if not defer_down_bias and tp.uses_ce_reduce_scatter(self.down_proj, x_act, lora_active):
             return tp.local_view(tp.ce_gemm_reduce_scatter(self.down_proj, x_act))
-        down_proj = self.down_proj.forward_without_bias if defer_down_bias else self.down_proj
+        down_proj = self._down_proj_without_bias if defer_down_bias else self.down_proj
         return tp.local_view(tp.reduce_scatter(down_proj(x_act)))
+
+    def _down_proj_without_bias(self, x: torch.Tensor | Fp4QuantizedTensor) -> torch.Tensor:
+        """Apply the local row projection before the token reduce-scatter."""
+        return self.down_proj.apply_linear(x, bias=None)
 
     def _lora_active(self, args: tuple, kwargs: dict) -> bool:
         """Whether the wrapped ``forward`` takes its LoRA path for this call.
