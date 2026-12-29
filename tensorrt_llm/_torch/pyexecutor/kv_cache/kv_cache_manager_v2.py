@@ -2587,6 +2587,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # GUARANTEED_NO_EVICT ledger state, declared on the class for the same reason.
     _reserves_completion: bool = False
     _expects_completion_reservation: bool = False
+    # Set by KvCacheCreator on an estimation build whose final build derives attention windows.
+    final_derives_attention_windows: bool = False
     _completion_capacity: int | None = None
     _completion_waiter_seq: int | None = None
     # Ledger blocks kept free for the attention DP pad dummy; 0 without attention DP.
@@ -9386,9 +9388,7 @@ class KVCacheManagerV2(BaseResourceManager):
     @property
     def expects_completion_reservation(self) -> bool:
         """In an estimation build, whether the serving build will reserve completion."""
-        return self._expects_completion_reservation and not getattr(
-            self, "final_derives_attention_windows", False
-        )
+        return self._expects_completion_reservation and not self.final_derives_attention_windows
 
     def _completion_reservation_blocker(self) -> str | None:
         """Why this layout cannot reserve completion capacity, or None when it can."""

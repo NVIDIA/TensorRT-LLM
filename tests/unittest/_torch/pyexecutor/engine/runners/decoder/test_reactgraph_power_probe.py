@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for ReactGraph estimation-time NVML power probe and PR1+PR2 integration."""
+"""Unit tests for the ReactGraph estimation-time NVML power probe and its interaction with the KV cache admit limit."""
 
 from __future__ import annotations
 
@@ -2492,7 +2492,7 @@ class TestReactGraphPowerProbe(unittest.TestCase):
 
     def test_expects_completion_reservation_cleared_when_final_derives_windows(self) -> None:
         prop = KVCacheManagerV2.expects_completion_reservation.fget
-        stub = NS(_expects_completion_reservation=True)
+        stub = NS(_expects_completion_reservation=True, final_derives_attention_windows=False)
         self.assertTrue(prop(stub))
         stub.final_derives_attention_windows = True
         self.assertFalse(prop(stub))

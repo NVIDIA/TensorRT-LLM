@@ -677,9 +677,8 @@ def _measure_window(
     """Heat up for ``_HEATUP_S``, then measure one power window with group-reduced signals.
 
     Returns the group TGP fraction (``pct``), clock-capped fraction
-    (``capped``), least-busy rank's window utilization (``util``) and
-    post-window snapshot utilization (``snapshot_util``), and the group
-    boundedness signals (``group``). A missing signal is ``None``.
+    (``capped``), least-busy rank's window utilization (``util``), and the
+    group boundedness signals (``group``). A missing signal is ``None``.
     """
     # Slowest rank sets the pass duration so every rank derives the same pass counts. The first
     # pass carries lazy-init cost, so the window is derived from the warm passes.
@@ -759,7 +758,6 @@ def _measure_window(
         # Any capped rank gates the step; the least-busy rank sets utilization.
         "capped": _reduce(power_search.capped_fraction(pre_snap, post_snap, elapsed), ReduceOp.MAX),
         "util": _reduce(local_util, ReduceOp.MIN),
-        "snapshot_util": _reduce(_util_fraction(post_snap), ReduceOp.MIN),
     }
     window["group"] = power_search.reduce_signals(
         power_search.window_signals(
