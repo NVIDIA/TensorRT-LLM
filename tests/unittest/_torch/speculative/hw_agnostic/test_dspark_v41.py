@@ -79,7 +79,7 @@ def test_split_head_requires_agreed_group_counts_within_capacity(rows, counts, s
     [
         ("NCCL", [True, True], "1", (1,), None, False),
         ("AUTO", [True, False], "1", (1,), None, False),
-        ("AUTO", [True, True], None, (1,), None, False),
+        ("AUTO", [True, True], None, (1,), None, True),
         ("AUTO", [True, True], "1", (2, 4), None, False),
         ("AUTO", [True, True], "1", (1,), object(), False),
         ("AUTO", [True, True], "True", (1,), None, True),

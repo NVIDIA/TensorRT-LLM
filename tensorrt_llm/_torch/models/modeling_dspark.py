@@ -1142,16 +1142,16 @@ def dspark_attention_forward_batched(
 
 # Row cap of the small-M kernels the TP path uses (one row per draft position).
 _TP_ATTN_ROW_LIMIT = 64
-# The stage-0 token table trades KV-cache capacity for lower batch-one draft latency: on by default on SM107, off
-# elsewhere; "1" / "0" override it.
+# The stage-0 token table trades KV-cache capacity for lower batch-one draft latency: on by default on SM107 and for
+# a draft that serves one request at a time, off elsewhere; "1" / "0" override it.
 _STAGE0_TABLE_ENV = "TRTLLM_DSPARK_STAGE0_TABLE"
 
 
-def _stage0_table_enabled() -> bool:
-    """`TRTLLM_DSPARK_STAGE0_TABLE`, read at load (`_prepare_tp_attention`); unset: the device's default."""
+def _stage0_table_enabled(serves_batch_one_only: bool) -> bool:
+    """`TRTLLM_DSPARK_STAGE0_TABLE`, read at load; unset: SM107 or a batch-one-only draft."""
     value = os.environ.get(_STAGE0_TABLE_ENV, "").strip().lower()
     if not value:
-        return get_sm_version() == 107
+        return get_sm_version() == 107 or serves_batch_one_only
     if value in ("1", "true", "on"):
         return True
     if value in ("0", "false", "off"):
@@ -3188,7 +3188,7 @@ class DSv4DSparkDraftModel(nn.Module):
             and self._stage0_ready is None
             and not self._stage0_disabled_for_refit
             and has_fused_allreduce
-            and _stage0_table_enabled()
+            and _stage0_table_enabled(self.serves_batch_one_only)
             and is_sm_100f(get_sm_version())
             and self.captures_batch_one_graph
             and type(self.mtp_layers[-1].markov_head) in (type(None), VanillaMarkov)
