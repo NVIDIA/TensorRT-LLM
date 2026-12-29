@@ -244,6 +244,23 @@ l0_gb300_multi_nodes_perf_sanity_ctx5_node1_gpu2_gen1_node2_gpu8_deepseek_v41_fl
   tests:
   # deepseek-v41-flash-fp4 agentx con7000 (high-throughput Pareto point: 5P1D DEP2 -> DEP8, gen modeling_v2)
   - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v41-flash-fp4-dspark_agentx_con7000_ctx5_dep2_gen1_dep8_eplb384_dspark3_ccb-NIXL] TIMEOUT (180)
+l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu1_gen1_node1_gpu1_qwen4_agentx:
+- condition:
+    ranges:
+      # 1 ctx worker with 1 node and 1 GPU (TP1)
+      # 1 gen worker with 1 node and 1 GPU (TP1)
+      system_gpu_count:
+        gte: 8
+        lte: 8
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # qwen4-35b-a3b-nvfp4 agentx con352 (high-throughput Pareto point: 1P1D TP1 -> TP1, modeling_v2)
+  - perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_qwen4-35b-a3b-nvfp4_agentx_con352_ctx1_tp1_gen1_tp1_eplb0_mtp3_ccb-NIXL] TIMEOUT (180)
 l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu4_gen4_node2_gpu8:
 - condition:
     ranges:

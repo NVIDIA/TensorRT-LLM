@@ -12,7 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU fixtures and simulated VMM allocations for MegaMoE uGPU tests."""
+"""CPU fixtures and simulated VMM allocations for MegaMoE uGPU tests.
+
+This module contains no tests. The ``test_`` prefix lets CBTS find direct importers.
+"""
 
 from types import SimpleNamespace
 from unittest.mock import Mock

@@ -20,9 +20,8 @@ Each engine step is the native runtime's batch of one or more requests (up to th
 
 Both return FP32 softcapped logits ``[rows, 151936]`` in request order; the engine's
 TorchSampler selects tokens from them. The KV cache is the engine's ``KVCacheManagerV2``; the
-component validates its layers, windows and the step's metadata before any kernel runs. Eager
-execution only: the expert provider synchronizes with the host, so CUDA graphs and the overlap
-scheduler are not supported.
+component validates its layers, windows and the step's metadata before any kernel runs.
+Decode CUDA graphs and overlap use admitted token ids and device-corrected KV lengths.
 
 With a DFlash speculative config (``routing.route`` admits only the DFlash 2 drafter on the
 TRTLLM draft-attention backend) the target composes the native one-model pieces rather than a
@@ -50,9 +49,11 @@ import torch
 from torch import nn
 
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from .._tp4.component_bf16 import capturing
 from .layout import (
     EMBED,
     HEAD,
@@ -166,9 +167,15 @@ class _Target:
         **kwargs: object,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         kind = "batched" if attn_metadata.num_seqs > 1 else "single-request"
-        trace = None if kind in self.traced else []
+        trace = None if kind in self.traced or capturing() else []
         out = self.model(
-            input_ids, position_ids, attn_metadata, logit_rows=logit_rows, trace=trace, **kwargs
+            input_ids,
+            position_ids,
+            attn_metadata,
+            logit_rows=logit_rows,
+            trace=trace,
+            ids_admitted=True,
+            **kwargs,
         )
         if trace is not None:
             self.traced.add(kind)
@@ -245,6 +252,11 @@ class VerifyTarget(_Target):
             extra_kv_tokens=extra_kv_tokens,
             block_output=spec_metadata.maybe_capture_hidden_states,
             gather_ids=spec_metadata.gather_ids,
+            skip_verify_row_gather=(
+                spec_metadata.skip_verify_row_gather
+                and attn_metadata.num_contexts == 0
+                and spec_metadata.num_generations * rows_per_generation == input_ids.numel()
+            ),
             return_hidden=True,
         )
 
@@ -269,6 +281,8 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
 
     # A non-speculative prefill requesting context logits projects every packed token.
     returns_full_context_logits = True
+    # The decoder writes consecutive gather indices for generation-only DFlash steps.
+    runtime_hooks = RuntimeHooks(skip_verify_row_gather=True)
 
     @staticmethod
     def requires_kv_cache_manager_v2(pretrained_config: PretrainedConfig | None = None) -> bool:
@@ -285,8 +299,9 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             checkpoint_config,
             mapping,
             torch.device("cuda", torch.cuda.current_device()),
-            max_tokens=MAX_NUM_TOKENS,
+            max_tokens=min(model_config.max_num_tokens, MAX_NUM_TOKENS),
         )
+        self.model.require_grouped_experts = model_config.use_cuda_graph
         self._prefill = PrefillTarget(self.model)
         self._decode = DecodeTarget(self.model)
         self.load_record: Optional[dict] = None
@@ -303,7 +318,7 @@ class ModelingV2BeamFullModelNvfp4Sm103Tp4(nn.Module):
             self._build_dflash(model_config, checkpoint_config)
         logger.info(
             f"[modeling_v2] {type(self).__name__}: {NUM_LAYERS} layers, rank {mapping.rank} of "
-            f"{mapping.world_size}, max {MAX_NUM_TOKENS} tokens per call, speculative decoding "
+            f"{mapping.world_size}, max {self.model.max_tokens} tokens per call, speculative decoding "
             f"{'DFlash' if self.spec_worker is not None else 'off'}, KV cache "
             f"{'FP8' if self.kv_cache_quant_algo == QuantAlgo.FP8 else 'BF16'}"
         )

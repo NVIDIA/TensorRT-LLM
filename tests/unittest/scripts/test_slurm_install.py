@@ -796,10 +796,12 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
     openers = _enclosing_blocks(body_lines, netrc_writes[0])
     assert 'stage("Initialize Test") {' in openers
     within_stage = openers[: openers.index('stage("Initialize Test") {')]
-    assert [opener for opener in within_stage if opener.startswith("if")] == []
+    assert [opener for opener in within_stage if opener.startswith("if")] == [
+        "if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
+    ]
     assert (
-        'jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]'
-        in body
+        "jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode,"
+        ' mode: "600", resendOnFailover: true]]' in body
     )
 
     # Before the netrc reaches the job workspace, the attempt's job is registered for the off-pod
@@ -873,6 +875,12 @@ def _upload_entries(code: str) -> dict[str, list[str]]:
 
 
 def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
+    lines = _l0_test_code_lines()
+    body = _groovy_function_body(lines, "runLLMTestlistWithSbatch")
+    before_failover, replay = body.split("CloudManager.withSlurmFrontendFailover(", 1)
+    assert "def uploadedBatches = [fatBuilder: false, job: false]" in before_failover
+    assert "String testListPathLocal = null" in before_failover
+    assert "boolean hasCbtsTestList = false" in before_failover
     stage_lines = _sbatch_initialize_test_lines()
     stage = "\n".join(stage_lines)
 
@@ -881,14 +889,14 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     assert "sshUserCmd(" not in stage
     uploads = [i for i, line in enumerate(stage_lines) if "uploadToSlurmWorkspace(" in line]
     assert len(uploads) == 2
-    assert (
-        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, fatBuilderFiles)"
-        in (stage_lines[uploads[0]])
-    )
-    assert (
-        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles)"
-        in (stage_lines[uploads[1]])
-    )
+    # An interrupted upload must leave its own batch eligible for a full retry.
+    for upload, batch in zip(uploads, ("fatBuilder", "job"), strict=True):
+        flag = f"uploadedBatches.{batch}"
+        assert stage_lines[upload].strip() == (
+            f"uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, {batch}Files, {flag})"
+        )
+        assert stage_lines[upload + 1].strip() == f"{flag} = true"
+        assert replay.count(f"{flag} =") == 1
 
     def first(text: str) -> int:
         return next(i for i, line in enumerate(stage_lines) if text in line)
@@ -907,11 +915,37 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     assert not [line for line in stage_lines[uploads[1] :] if "jobFiles +=" in line]
     assert _enclosing_blocks(stage_lines, uploads[0])[:2] == [
         "try {",
-        "if (cluster.fatBuilderArgs != null) {",
+        "if (useFatBuilder) {",
     ]
 
+    # The upload can finish before sbatch runs. Recheck the BOLT pin even on replay.
+    assert replay.index("boltedTarArtifactPath(") < replay.index("if (!uploadedBatches.job)")
+
+    # A failover must not change the local inputs to the launch script or the TOT waive check.
+    for operation in (
+        'fetchBuildArtifact(pipeline, llmTarArtifactPath, "${llmPath}/${tarName}")',
+        "tar -zxf",
+        "renderTestDB(",
+        'fileExists("${testListPathLocal}.cbts")',
+        "mergeWaivesTxt(",
+        "reusePassedTestResults(",
+    ):
+        assert stage.count(operation) == 1
+        assert "if (!uploadedBatches.job) {" in _enclosing_blocks(stage_lines, first(operation))
+    assert "def expectedTestLists = [testListPathLocal]" in replay
+
     entries = _upload_entries(stage)
-    # A test list that a still-active job may be reading is replaced by a rename.
+    # Both batches can supply the builder's netrc. Check every occurrence, not just one.
+    resent = {
+        "artifactoryNetrcPathNode",
+        "fatArtifactoryNetrcPathNode",
+        '"${mxEnrootConfigDirNode}/.credentials"',
+    }
+    assert resent <= entries.keys()
+    for remote, found in entries.items():
+        assert all(("resendOnFailover: true" in e) == (remote in resent) for e in found), remote
+
+    # Publish test lists only after the full batch has unpacked.
     atomic = {
         remote for remote, found in entries.items() if any("atomic: true" in e for e in found)
     }
@@ -923,7 +957,7 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     # The main registry file has an early upload and a no-builder upload.
     assert all("atomic: true" in entry for remote in atomic for entry in entries[remote])
     # The final name becomes visible only after tar has unpacked the complete file.
-    helper = _groovy_function_body(_l0_test_code_lines(), "slurmUploadScripts")
+    helper = _groovy_function_body(lines, "slurmUploadScripts")
     assert 'String staged = file.atomic ? "${relative}.tmp" : relative' in helper
     assert (
         "renames << \"mv -f '${workspace}/${relative}.tmp' '${workspace}/${relative}'\"" in helper
@@ -983,7 +1017,7 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
         'if (!(fatEarlySubmit.result in ["submitted", "own"])) {'
     )
     assert _enclosing_blocks(stage_lines, fat_netrc_writes[1])[0] == (
-        'if (cluster.fatBuilderArgs != null && fatEarlySubmit.result in ["waiting", "failed"]) {'
+        'if (useFatBuilder && fatEarlySubmit.result in ["waiting", "failed"]) {'
     )
 
     # The local copies exist only for the upload.
@@ -1962,3 +1996,55 @@ def test_slurm_env_setup_overrides_single_node_ib_ucx(
         assert vals["UCX_TLS"] == "all"
         assert vals["UCX_NET_DEVICES"] == net_devices
         assert vals["UCX_IB_TRAFFIC_CLASS"] == "41"
+
+
+@pytest.mark.parametrize(
+    "initial_ld_mode",
+    ["unset", "prefix-collision", "trailing-colon"],
+)
+def test_slurm_env_setup_handles_unset_ld_library_path_and_bundled_ucx(
+    tmp_path: Path, initial_ld_mode: str
+) -> None:
+    site_dir = tmp_path / "site"
+    libs_dir = site_dir / "tensorrt_llm" / "libs"
+    ucx_dir = libs_dir / "ucx"
+    ucx_dir.mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "pip3", f'#!/bin/bash\necho "Location: {site_dir}"\n')
+    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    expected_extra: str | None = None
+    if initial_ld_mode == "prefix-collision":
+        expected_extra = str(libs_dir / "ucx-extra")
+        env["LD_LIBRARY_PATH"] = expected_extra
+    elif initial_ld_mode == "trailing-colon":
+        expected_extra = str(tmp_path / "existing")
+        env["LD_LIBRARY_PATH"] = f"{expected_extra}:"
+    env["PATH"] = os.pathsep.join((str(bin_dir), env.get("PATH", os.defpath)))
+    env["UCX_TLS"] = "tcp"
+    env_setup = REPO_ROOT / "jenkins" / "scripts" / "slurm_env_setup.sh"
+    proc = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f'source "{env_setup}" && slurm_setup_runtime_env >/dev/null '
+            "&& slurm_setup_runtime_env >/dev/null "
+            '&& printf "LD_LIBRARY_PATH=%s\\nUCX_TLS=%s\\n" "$LD_LIBRARY_PATH" "${UCX_TLS:-}"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    values = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
+    parts = values["LD_LIBRARY_PATH"].split(":")
+    assert "" not in parts
+    assert parts.count(str(ucx_dir)) == 1
+    assert parts.count(str(libs_dir)) == 1
+    assert parts[0] == str(ucx_dir)
+    if expected_extra is not None:
+        assert expected_extra in parts
+    assert values["UCX_TLS"] == ""

@@ -28,7 +28,7 @@ from tensorrt_llm._torch.moe.fused_moe.moe_resolution import moe_impl_request
 
 pytestmark = pytest.mark.cpu_only
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
+_REPO_ROOT = Path(__file__).resolve().parents[5]
 _GUIDE = _REPO_ROOT / "docs/source/developer-guide/moe-perf-guide.md"
 
 
