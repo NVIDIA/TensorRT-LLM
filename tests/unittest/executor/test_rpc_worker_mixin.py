@@ -247,7 +247,7 @@ def test_fatal_submit_waits_for_rejection_and_ends_response_stream(
     worker.rank = 0
     worker._rpc_shutdown_state = "running"
     worker.engine = engine = MagicMock()
-    monkeypatch.setattr(BaseWorker, "_enqueue_request", lambda *args: 42)
+    monkeypatch.setattr(BaseWorker, "_enqueue_request", lambda *args, enqueue_guard=None: 42)
     publishing, closing = Event(), Event()
     errors = worker._await_response_helper.temp_error_responses
     put = errors.put

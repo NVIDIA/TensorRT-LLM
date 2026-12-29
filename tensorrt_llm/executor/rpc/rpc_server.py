@@ -143,6 +143,12 @@ class RPCServer:
         # and the outcome of its reply determine when the rank task can exit.
         self._control_methods = getattr(instance, "_rpc_control_methods", {})
         self._functions.update(self._control_methods)
+        # A separate receiver cannot start shutdown when synchronous polls
+        # occupy the last worker in the ordinary (or loop default) executor.
+        self._control_executor = None
+        if self._control_methods:
+            self._control_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="rpc_server_control")
         self._requests: asyncio.Queue[_QueuedRequest] | None = None
         self._stream_disposers = getattr(instance, "_rpc_stream_disposers", {})
         self._request_disposers = getattr(instance, "_rpc_request_disposers",
@@ -212,18 +218,30 @@ class RPCServer:
         if not is_remote_call:
             self._stop_event.set()
 
-        event = self._shutdown_event
-        if event and self._loop and not event.is_set():
-            self._loop.call_soon_threadsafe(event.set)
-            if not is_remote_call and self._main_task and not self._main_task.done(
-            ):
-                self._loop.call_soon_threadsafe(self._main_task.cancel)
+        event, loop = self._shutdown_event, self._loop
+        if event is not None and loop is not None:
+
+            def stop() -> None:
+                if not event.is_set():
+                    event.set()
+                # A remote stop may still be waiting to send its reply.
+                if not is_remote_call and self._main_task is not None:
+                    self._main_task.cancel()
+
+            try:
+                loop.call_soon_threadsafe(stop)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
 
         if is_remote_call:
             return
         if self._server_thread:
             self._server_thread.join()
             self._server_thread = None
+        if self._control_executor:
+            self._control_executor.shutdown(wait=False)
+            self._control_executor = None
         if self._executor:
             self._executor.shutdown(wait=False)
             self._executor = None
@@ -558,8 +576,12 @@ class RPCServer:
             if inspect.iscoroutinefunction(func):
                 operation = invoke_async()
             else:
+                pool = self._executor
+                if control or (self._control_methods
+                               and req.method_name == "_rpc_shutdown"):
+                    pool = self._control_executor
                 operation = asyncio.get_running_loop().run_in_executor(
-                    self._executor, invoke)
+                    pool, invoke)
 
             if control:
                 result = await operation
@@ -659,7 +681,7 @@ class RPCServer:
                 return
         send = self._client_socket.put_async(response,
                                              routing_id=req.routing_id)
-        if req.method_name in self._control_methods:
+        if req.method_name in self._control_methods or req.method_name == "_rpc_shutdown":
             await asyncio.wait_for(send, timeout=self._CONTROL_SEND_TIMEOUT)
         else:
             await send
@@ -724,6 +746,8 @@ class RPCServer:
                 logger.error(f"Server error: {e}")
                 logger.error(traceback.format_exc())
             finally:
+                # A late local stop must not interrupt the bounded reply drain.
+                self._main_task = None
                 # Cancel all worker tasks
                 for task in self._worker_tasks:
                     if not task.done():

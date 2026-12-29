@@ -453,6 +453,23 @@ def test_cpu_layout_and_lease_survive_legacy_rollback(monkeypatch: pytest.Monkey
     assert released == [handle]
 
 
+def test_strict_rejection_releases_typed_and_native_cuda_alias_once(monkeypatch):
+    released = []
+    monkeypatch.setattr(SharedTensorContainer, "release_dict", staticmethod(released.append))
+    handle = _cuda_handle()
+    mm = pb.request_pb2.MultimodalInput(mode=pb.request_pb2.MULTIMODAL_MODE_EMBEDDINGS)
+    typed = mm.embedding_items.add().handle
+    typed.CopyFrom(encode_external_tensor_handle(handle))
+    typed.request_export_index = 1
+    other = dict(handle, ref_counter_offset=handle["ref_counter_offset"] + 1)
+    dp = DisaggregatedParams(multimodal_embedding_handles=[dict(handle), other])
+    with pytest.raises(StrictProtoWireError, match="protocol v1.3"):
+        proxy_send_request(
+            _Queue(), _request(cast(MultimodalParams, mm), dp), mode="strict", peer_protocol_minor=2
+        )
+    assert sorted(h["ref_counter_offset"] for h in released) == [4, 5]
+
+
 def test_prebuilt_cpu_drop_accounts_for_copies_and_distinct_exports(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -558,10 +575,10 @@ def test_batched_auto_drop_does_not_replay_or_leak_cpu_exports(monkeypatch, mode
         assert str(errors.get_nowait()) == "lost worker"
         assert get_global_wire_stats()["pickle_fallbacks"] == 1
         reset_global_wire_stats()
+    ids = [h["trtllm_export_id"] for h in released]
+    assert sorted(ids) == sorted([first["trtllm_export_id"], second["trtllm_export_id"]])
     send.call_args.kwargs["on_drop"]()
-    assert sorted(h["trtllm_export_id"] for h in released) == sorted(
-        [first["trtllm_export_id"], second["trtllm_export_id"]]
-    )
+    assert [h["trtllm_export_id"] for h in released] == ids
 
 
 def test_process_local_descriptor_round_trip() -> None:

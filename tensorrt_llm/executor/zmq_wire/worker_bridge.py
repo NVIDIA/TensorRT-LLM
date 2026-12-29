@@ -1516,7 +1516,7 @@ def _release_wire_exports(message: ProtoMessage) -> None:
         key = tensor_export_key(tensor_handle)
         # Request indices are scoped to one submission. A response frame
         # can contain rows for several unrelated requests.
-        if key[0] in ("cpu", "untagged_cpu") or (request and key[0] == "index"):
+        if key[0] in ("cpu", "untagged_cpu", "cuda") or (request and key[0] == "index"):
             if key in released_exports:
                 continue
             released_exports.add(key)

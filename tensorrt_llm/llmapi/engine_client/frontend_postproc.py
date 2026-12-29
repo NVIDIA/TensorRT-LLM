@@ -226,6 +226,9 @@ class _Shard:
         self.queue: SimpleQueue[tuple[Response, GenerationResult] | _DiscardRecord | None] = (
             SimpleQueue()
         )
+        # A failed queue write cannot transfer ownership to the caller.
+        # Retain only the small discard command until the shard next runs.
+        self.deferred_discards: deque[_DiscardRecord] = deque()
         self._on_exit = on_exit
         # A formatter is user code and may never return. Its thread must also
         # allow the process to exit after the frontend has shut down.
@@ -233,12 +236,22 @@ class _Shard:
             target=self._run, args=(process,), name=f"frontend_postproc_{index}", daemon=True
         )
 
+    def _discard(self, item: _DiscardRecord) -> None:
+        _clear_completion_state(self.completion_state, item.client_id)
+        self.processor.end_record(item.client_id, item.reason)
+
     def _run(self, process: Callable[["_Shard", Response, GenerationResult], None]) -> None:
         try:
-            while (item := self.queue.get()) is not None:
+            while True:
+                item = self.queue.get()
+                # Producers append under the admission lock. This is the only
+                # consumer, and only this thread may run formatter callbacks.
+                while self.deferred_discards:
+                    self._discard(self.deferred_discards.popleft())
+                if item is None:
+                    break
                 if isinstance(item, _DiscardRecord):
-                    _clear_completion_state(self.completion_state, item.client_id)
-                    self.processor.end_record(item.client_id, item.reason)
+                    self._discard(item)
                 else:
                     process(self, *item)
                 # An idle shard must not keep the last consumer alive.
@@ -424,9 +437,13 @@ class FrontendPostprocPool:
     @staticmethod
     def _discard_record_locked(shard: _Shard, client_id: int, reason: str) -> None:
         try:
-            shard.queue.put(_DiscardRecord(client_id, reason))
-        except Exception as exc:  # noqa: BLE001 - shard exit will close the record
-            logger.error(f"Failed to discard postprocessing record for request {client_id}: {exc}")
+            item = _DiscardRecord(client_id, reason)
+            try:
+                shard.queue.put(item)
+            except Exception:  # noqa: BLE001 - recover on the shard's next dequeue
+                shard.deferred_discards.append(item)
+        except Exception as exc:  # noqa: BLE001 - preserve terminal delivery even under OOM
+            logger.error(f"Failed to defer postprocessing discard for request {client_id}: {exc}")
 
     def discard(self, result: GenerationResult, retire: Retire) -> bool:
         """Claim terminal state for a failed submission and drop any shard state."""

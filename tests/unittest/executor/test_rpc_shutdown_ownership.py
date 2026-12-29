@@ -9,7 +9,7 @@ import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -395,6 +395,7 @@ def test_formatted_stop_cancels_before_publication():
     worker = SimpleNamespace(abort_request=Mock(side_effect=[None, OSError("retry")]))
     batch = [PostprocWorker.Output(i, "", True, should_abort=True) for i in (1, 2)]
     RpcWorkerMixin._cancel_formatted_stops(worker, batch)
+    assert worker.abort_request.call_args_list == [call(1), call(2)]
     assert batch[0].abort_sent and not batch[1].abort_sent
 
 

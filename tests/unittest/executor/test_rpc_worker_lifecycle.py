@@ -629,3 +629,77 @@ def test_capacity_and_transport_stop_during_collective_prepare(
             assert states == ["ready"]
             client.commit_shutdown().remote(timeout=3)
             comm.bcast.assert_called_once_with("commit", root=0)
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_local_stop_interrupts_blocked_remote_shutdown_reply(monkeypatch, registered):
+    blocked = threading.Event()
+
+    async def send(req, response):
+        blocked.set()
+        await asyncio.sleep(5)
+
+    with RPCServer(RpcWorker() if registered else object(), num_workers=1) as server:
+        server._CONTROL_SEND_TIMEOUT = 0.1
+        monkeypatch.setattr(server, "_put_response", send)
+        server.bind(get_unique_ipc_addr())
+        server.start()
+        with RPCClient(server.address, hmac_key=server.hmac_key) as client:
+            client._rpc_shutdown().remote_future(timeout=6)
+            assert blocked.wait(3)
+            assert server._shutdown_event.is_set()
+            closer = threading.Thread(target=server.shutdown, daemon=True)
+            closer.start()
+            closer.join(2)
+            assert not closer.is_alive()
+            assert server._server_thread is None
+
+
+@pytest.mark.parametrize("explicit_pool", [False, True])
+def test_control_starts_while_sync_handlers_occupy_pool(monkeypatch, explicit_pool):
+    worker = RpcWorker()
+    worker.engine = SimpleNamespace(device_id=3)
+    active, release, closing = (threading.Event() for _ in range(3))
+    device = threading.local()
+    monkeypatch.setattr(rpc_worker.torch.cuda, "set_device", lambda n: setattr(device, "id", n))
+
+    def block():
+        active.set()
+        assert release.wait(5)
+
+    def close():
+        assert device.id == 3
+        closing.set()
+
+    monkeypatch.setattr(worker, "shutdown", close)
+    with RPCServer(worker, num_workers=1, async_run_task=explicit_pool) as server:
+        server.register_function(block)
+        server.bind(get_unique_ipc_addr())
+        server.start()
+        if not explicit_pool:
+            server._loop.call_soon_threadsafe(
+                server._loop.set_default_executor, ThreadPoolExecutor(max_workers=1)
+            )
+        with RPCClient(server.address, hmac_key=server.hmac_key) as client:
+            busy = client.block().remote_future(timeout=6)
+            try:
+                assert active.wait(3)
+                shutdown = client._control_future("shutdown", timeout=5)
+                assert closing.wait(2)
+                assert shutdown.result(timeout=2) is None
+            finally:
+                release.set()
+            busy.result(timeout=2)
+
+
+def test_rpc_worker_forwards_context_admission_guard(monkeypatch):
+    from contextlib import nullcontext
+
+    worker = RpcWorker()
+    worker._rpc_shutdown_state = "running"
+    guard = nullcontext()
+    enqueue = Mock(return_value=11)
+    monkeypatch.setattr(BaseWorker, "_enqueue_request", enqueue, raising=False)
+    request = GenerationRequest([1], SamplingParams())
+    assert worker._enqueue_request(request, enqueue_guard=guard) == 11
+    enqueue.assert_called_once_with(request, None, enqueue_guard=guard)

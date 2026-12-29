@@ -917,7 +917,14 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self._worker_exit = find()
                 if self._worker_exit is not None and self._worker_exit.rank == 0:
                     self._rank0_process_dead = True
-            if final:
+            if final and not self._monitor_closed:
+                # The monitor's unfiltered query always returns the first exit.
+                # A later leader exit also permits reclaiming response storage.
+                if (self._worker_exit is not None
+                        and not self._rank0_process_dead and find is not None
+                        and self.mpi_futures
+                        and not _worker_tasks_returned(self.mpi_futures)):
+                    self._rank0_process_dead = find(rank=0) is not None
                 self._monitor_closed = True
             return self._worker_exit
 

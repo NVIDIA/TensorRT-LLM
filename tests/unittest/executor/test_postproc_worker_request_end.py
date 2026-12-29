@@ -790,9 +790,9 @@ def test_shard_rejection_ends_partial_request(
         later = GenerationResult(GenerationRequest([1], SamplingParams()).set_id(8))
         pool.submit(_inline_response(8, is_final=True), later, lambda *_: None)
         later.result(timeout=2)
-        assert (7 in shard.processor._records) is reject_discard
-        assert ((7, 0) in shard.completion_state) is reject_discard
-        assert hook.ended == ([] if reject_discard else [(7, "error")])
+        assert 7 not in shard.processor._records
+        assert (7, 0) not in shard.completion_state
+        assert hook.ended == [(7, "error")]
     finally:
         pool.shutdown()
     assert not hook.state and not shard.processor._records

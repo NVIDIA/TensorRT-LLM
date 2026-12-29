@@ -514,6 +514,15 @@ def tensor_export_key(handle: object) -> tuple:
                 _to_base64(desc.manager_handle),
                 _to_base64(desc.storage_handle),
             )
+        if handle.HasField("cuda_ipc"):
+            # Match native_export_key even when a prebuilt frame has its own index.
+            cuda = handle.cuda_ipc
+            return (
+                "cuda",
+                _to_base64(cuda.storage_handle),
+                _to_base64(cuda.ref_counter_handle),
+                cuda.ref_counter_offset,
+            )
         if handle.HasField("request_export_index"):
             return ("index", handle.request_export_index)
     return native_export_key(handle)

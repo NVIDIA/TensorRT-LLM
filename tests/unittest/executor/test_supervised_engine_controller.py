@@ -5140,8 +5140,6 @@ def test_mpi_remote_shutdown_checks_socket_after_ack(
 
 @pytest.mark.parametrize("late", [False, True])
 def test_mpi_certified_rejection_after_cancellation(monkeypatch, late: bool) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
 
     entered, release = threading.Event(), threading.Event()
@@ -5177,19 +5175,29 @@ def test_mpi_certified_rejection_after_cancellation(monkeypatch, late: bool) -> 
         run_teardown(close, deadline)
 
     monkeypatch.setattr(controller, "_run_session_teardown", before_close)
+    startup: Future = Future()
+
+    def start() -> None:
+        try:
+            startup.set_result(controller.start())
+        except BaseException as error:
+            startup.set_exception(error)
+
+    caller = threading.Thread(target=start, daemon=True)
     try:
-        with ThreadPoolExecutor(1) as caller:
-            startup = caller.submit(controller.start)
-            try:
-                assert entered.wait(2)
-                controller.shutdown()
-                with pytest.raises(RuntimeError, match="cancelled"):
-                    startup.result(2)
-                if late:
-                    assert not swept
-            finally:
-                release.set()
-            controller._submit_thread.join(2)
+        caller.start()
+        try:
+            assert entered.wait(2)
+            controller.shutdown()
+            with pytest.raises(RuntimeError, match="cancelled"):
+                startup.result(2)
+            if late:
+                assert not swept
+        finally:
+            release.set()
+            caller.join(2)
+            assert not caller.is_alive()
+        controller._submit_thread.join(2)
         assert not controller._submit_thread.is_alive()
         remote.queue.send_raw.assert_not_called()
         remote.shutdown.assert_called_once_with(wait=False)

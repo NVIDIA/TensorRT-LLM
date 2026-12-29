@@ -646,7 +646,9 @@ def test_collective_shutdown_drains_worker_stream_before_commit(
     worker.rank = 0
     worker._rpc_collective_shutdown = True
     worker._rpc_shutdown_state = "running"
-    worker.engine = engine = Mock(shutdown_all_ranks=True, shutdown_event=threading.Event())
+    worker.engine = engine = Mock(
+        device_id=None, shutdown_all_ranks=True, shutdown_event=threading.Event()
+    )
     worker._await_response_helper = Mock()
     final = ErrorResponse(1, "engine stopped", 1)
 
@@ -735,6 +737,21 @@ def test_rank_local_send_precedes_borrowed_manager_failure(collective_proxy):
         with pytest.raises(RuntimeError, match="lost manager"):
             close.result(timeout=5)
     session.release_exit_joins.assert_called_once()
+    session.shutdown.assert_not_called()
+
+
+def test_invalid_external_session_preserves_diagnostic_and_closes_client(monkeypatch):
+    from tensorrt_llm.llmapi.engine_client import rpc_proxy, rpc_proxy_mixin
+
+    monkeypatch.setattr(rpc_proxy, "get_spawn_proxy_process_env", lambda: False)
+    client = Mock()
+    monkeypatch.setattr(rpc_proxy_mixin, "RPCClient", lambda *a, **kw: client)
+    session = Mock(n_workers=1)
+    with pytest.raises(ValueError, match="world_size=2"):
+        GenerationExecutorRpcProxy({}, model_world_size=2, mpi_session=session)
+    client.close.assert_called_once()
+    session.submit.assert_not_called()
+    session.release_exit_joins.assert_not_called()
     session.shutdown.assert_not_called()
 
 

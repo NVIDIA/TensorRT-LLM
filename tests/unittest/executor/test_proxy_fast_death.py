@@ -1275,6 +1275,31 @@ def test_rank_exit_with_completed_tasks_retires_before_notification() -> None:
     pool.shutdown.assert_called_once_with(wait=False)
 
 
+def test_late_leader_exit_sweeps_response_shm_after_peer_failure(monkeypatch):
+    from tensorrt_llm.contracts.engine.v1 import wire_codec
+
+    session = _local_pool()
+    proxy = _started_borrower(session)
+    monitor = proxy._worker_process_monitor
+    first = WorkerProcessIdentity(1, 1234, 5678, "local", 1)
+    leader = WorkerProcessIdentity(0, 1233, 5678, "local", 1)
+    monitor.find_dead_worker.return_value = first
+    assert proxy._check_mpi_workers()
+    for future in proxy.mpi_futures:
+        future.set_exception(RuntimeError("worker died"))
+    proxy._serve_engine_wire_mode = "strict"
+    proxy._worker_response_shm_token = "response"
+    monitor.find_dead_worker.side_effect = lambda rank=None: leader if rank == 0 else first
+    sweep = Mock()
+    monkeypatch.setattr(wire_codec, "sweep_shm_token", sweep)
+    proxy.shutdown()
+    assert proxy._worker_exit is first
+    assert proxy._rank0_process_dead
+    sweep.assert_called_once_with("response")
+    monitor.close.assert_called_once_with()
+    session.shutdown()
+
+
 def test_rank_exit_survives_concurrent_monitor_close(monkeypatch: pytest.MonkeyPatch) -> None:
     session = _local_pool()
     proxy = _started_borrower(session)
@@ -1334,9 +1359,10 @@ def test_retirement_stops_wait_but_preserves_unread_input(
     monitor.is_monitoring_rank.return_value = monitor_leader
     exited, closed = threading.Event(), threading.Event()
 
-    def observed_exit(rank: int | None = None) -> WorkerProcessIdentity:
+    def observed_exit(rank: int | None = None) -> WorkerProcessIdentity | None:
         if rank == 0:
-            assert exited.wait(5)
+            if not exited.is_set():
+                return None
             return WorkerProcessIdentity(0, 1233, 5678, "local", 1)
         return WorkerProcessIdentity(1, 1234, 5678, "local", 1)
 

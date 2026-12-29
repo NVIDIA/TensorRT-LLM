@@ -5,6 +5,7 @@ import sys
 from array import array
 from collections.abc import AsyncGenerator, Callable
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from datetime import timedelta
 from pathlib import Path
 from queue import Queue
@@ -118,7 +119,7 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         setup = self._setup_rank_zero if self._setup_result is None else self._await_setup
         return {
             "setup_engine": setup,
-            "shutdown": self.shutdown,
+            "shutdown": self._shutdown_from_rpc,
             "commit_shutdown": self.commit_shutdown,
         }
 
@@ -321,14 +322,27 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
             if not self._active_calls and self._rpc_shutdown_state != "running":
                 self._engine_condition.notify_all()
 
-    def _enqueue_request(self,
-                         request: GenerationRequest,
-                         result_wait_queue=None) -> int:
+    def _shutdown_from_rpc(self) -> None:
+        # Lifecycle controls run outside the loop's CUDA-initialized pool.
+        device = getattr(getattr(self, "engine", None), "device_id", None)
+        if device is not None:
+            torch.cuda.set_device(device)
+        self.shutdown()
+
+    def _enqueue_request(
+            self,
+            request: GenerationRequest,
+            result_wait_queue=None,
+            *,
+            enqueue_guard: Optional[AbstractContextManager[None]] = None
+    ) -> int:
         # Reject inside BaseWorker.submit so it still releases request handles.
         with self._engine_condition:
             if self._rpc_shutdown_state != "running":
                 raise RequestError("RPC worker is shutting down")
-        return super()._enqueue_request(request, result_wait_queue)
+        return super()._enqueue_request(request,
+                                        result_wait_queue,
+                                        enqueue_guard=enqueue_guard)
 
     def shutdown(self) -> None:
         # A fatal background error calls shutdown from inside submit. Publish
