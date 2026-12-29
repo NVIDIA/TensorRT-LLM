@@ -1145,15 +1145,21 @@ def _read_meminfo(path: str) -> Dict[str, int]:
 def node_used_nonfile(path: str = "/proc/meminfo") -> Optional[int]:
     """Node memory in use that reclaim cannot free, or None when unreadable.
 
-    It is the total less free memory, buffers and the page cache reclaim can
-    free: shared memory and mlocked pages (``Unevictable``) stay counted, as in
-    `node_obtainable_bytes`.
+    It is the total less free memory and the page cache and buffers reclaim can
+    free: the file LRUs, which hold neither shared memory nor mlocked pages, so
+    locked anonymous memory is not counted twice. Without them, ``Cached`` less
+    ``Shmem`` and ``Unevictable``, as in `node_obtainable_bytes`.
     """
     info = _read_meminfo(path)
     if not all(k in info for k in ("MemTotal", "MemFree", "Cached", "Shmem")):
         return None
-    cache = max(0, info["Cached"] - info["Shmem"] - info.get("Unevictable", 0))
-    return max(0, info["MemTotal"] - info["MemFree"] - info.get("Buffers", 0) - cache)
+    if "Active(file)" in info and "Inactive(file)" in info:
+        cache = info["Active(file)"] + info["Inactive(file)"]
+    else:
+        cache = info.get("Buffers", 0) + max(
+            0, info["Cached"] - info["Shmem"] - info.get("Unevictable", 0)
+        )
+    return max(0, info["MemTotal"] - info["MemFree"] - cache)
 
 
 def node_gpu_count(

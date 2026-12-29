@@ -6,6 +6,8 @@ import dataclasses
 import fcntl
 import json
 import os
+import select
+import signal
 import threading
 from types import SimpleNamespace
 
@@ -209,6 +211,12 @@ def test_slope_job_end_and_node_probes(tmp_path):
     assert shd.node_used_nonfile(str(tmp_path / "meminfo")) == 101 * GIB
     with open(tmp_path / "meminfo", "a") as handle:  # 8 GiB of the cache is mlocked
         handle.write(f"Unevictable: {8 * GIB // 1024} kB\n")
+    assert shd.node_used_nonfile(str(tmp_path / "meminfo")) == 109 * GIB
+    with open(tmp_path / "meminfo", "a") as handle:  # the file LRUs: 1 GiB is reclaimable
+        handle.write(f"Active(file): {GIB // 1024} kB\nInactive(file): 0 kB\n")
+    assert shd.node_used_nonfile(str(tmp_path / "meminfo")) == 109 * GIB
+    with open(tmp_path / "meminfo", "a") as handle:  # 8 GiB of resident anon is mlocked
+        handle.write(f"Unevictable: {16 * GIB // 1024} kB\n")
     assert shd.node_used_nonfile(str(tmp_path / "meminfo")) == 109 * GIB
     assert node.job_memory()["nonfile"] == 100 * GIB
 
@@ -592,10 +600,12 @@ def test_a_measured_lend_needs_its_sockets_memory(tmp_path, logs):
     donor._meminfo, meminfo = (lambda _node: {}), donor._meminfo
     held = donor._auto_pass()  # a node budget is no room on the socket: retried
     assert held["amount"] == 0 and held["lend_failed"] and donor._auto_lent == 0
-    donor._measured_lending = True  # nor at the final check, read again before the allocation
-    with pytest.raises(shd._NoRoom, match="unreadable"):
-        donor._check_headroom(0, GIB)
-    donor._measured_lending = False
+    readings = iter([meminfo(0)])  # the fit reads memory, the final check none
+    donor._meminfo, usage = (lambda node: next(readings, {})), node.usage
+    with donor._node_serialized():
+        lent, (segment,) = donor._auto_lend_locked(64 * GIB)
+    assert lent == segment["bytes"] == donor._auto_lent == 0 and node.usage == usage
+    assert "unreadable" in segment["failures"][0]["error"] and not donor._measured_lending
     donor._meminfo = meminfo
     for _ in range(9):  # the first pass is over: a lend needs a slope again
         donor._auto_sample()
@@ -630,6 +640,7 @@ def test_a_reused_pid_and_a_forked_child_do_not_keep_an_entry(tmp_path):
     try:
         os.close(read_end)
         os.close(ready_write)  # a child that exits early ends the read
+        assert select.select([ready_read], [], [], 60)[0], "the child never got ready"
         assert os.read(ready_read, 1) == b"1"
         assert "owner" in registry.units()
         os.close(shd.NodeRegistry._held.pop(registry._live_path(unit["live"])))
@@ -637,4 +648,5 @@ def test_a_reused_pid_and_a_forked_child_do_not_keep_an_entry(tmp_path):
     finally:
         for fd in (write_end, ready_read):
             os.close(fd)
+        os.kill(child, signal.SIGKILL)  # ends a child that hangs; reaped below either way
         os.waitpid(child, 0)
