@@ -6513,6 +6513,14 @@ def create_py_executor_resources(
         kv_connector_config = getattr(llm_args, "kv_connector_config", None)
         admission = (kv_connector_config.admission_query
                      if kv_connector_config is not None else None)
+        ctx_cost_policy = model_hooks.context_chunk_cost_policy
+        if ctx_cost_policy is not None and not (is_disagg and
+                                                mapping.enable_attention_dp):
+            logger.info(
+                "Ignoring RuntimeHooks.context_chunk_cost_policy: requires "
+                f"disaggregated attention-DP (is_disagg={is_disagg}, "
+                f"enable_attention_dp={mapping.enable_attention_dp}).")
+            ctx_cost_policy = None
         scheduler = KVCacheV2Scheduler(
             max_batch_size=max_batch_size,
             max_num_tokens=max_num_tokens,
@@ -6548,8 +6556,7 @@ def create_py_executor_resources(
                 if scheduler_config is not None else None),
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
-            context_chunk_cost_policy=(model_hooks.context_chunk_cost_policy
-                                       if is_disagg else None),
+            context_chunk_cost_policy=ctx_cost_policy,
             store_lease_touch=model_hooks.store_lease_touch,
             enable_context_only_preemption=model_hooks.ctx_only_preemption,
             # Least-progress victims where context-only preemption applies

@@ -240,10 +240,25 @@ class DFlashRuntimePolicy:
 
 
 class ContextChunkCostPass(Protocol):
-    """Per-iteration context chunk cost tracker used by ``KVCacheV2Scheduler``."""
+    """Per-iteration context chunk cost tracker used by ``KVCacheV2Scheduler``.
+
+    Call contract enforced by ``KVCacheV2Scheduler``:
+
+    - ``hold`` and ``release`` mirror ``BudgetTracker.hold`` and ``BudgetTracker.release`` for
+      token holds in the pass (starvation shares and any per-pass token cap hold).
+    - ``has_budget(chunk_unit_size)`` returning ``False`` stops further context scheduling for the
+      pass, except when the scheduler's liveness floor applies (the first charged context chunk of
+      a pass, or a starved request holding a reserved share).
+    - ``max_chunk_tokens(position, reserved_tokens=...)`` returns the cost-capped chunk length at
+      cached start ``position``; a result ``<= 0`` skips the request unless a scheduler liveness
+      floor applies. ``reserved_tokens`` is the token budget still reserved for later requests in
+      the pass (for example, remaining Pass-2 starved shares).
+    - ``commit(position, chunk_tokens)`` runs only after a context-only chunk is scheduled with a
+      positive token charge (never on DEFER, SKIP, STOP, or 0-token asynchronous connector parks).
+    """
 
     def hold(self, num_tokens: int) -> None:
-        """Reserve cost corresponding to *num_tokens* held for later requests in the pass."""
+        """Reserve cost corresponding to *num_tokens* held in the pass."""
 
     def release(self, num_tokens: int) -> None:
         """Release cost previously reserved by ``hold``."""
@@ -251,11 +266,11 @@ class ContextChunkCostPass(Protocol):
     def has_budget(self, chunk_unit_size: int) -> bool:
         """Whether enough cost budget remains to attempt another context chunk."""
 
-    def max_chunk_tokens(self, req: Any, *, reserved_tokens: int = 0) -> int:
-        """Return the maximum chunk size in tokens for *req* under the remaining cost budget."""
+    def max_chunk_tokens(self, position: int, *, reserved_tokens: int = 0) -> int:
+        """Return the maximum chunk size in tokens at cached start *position*."""
 
-    def commit(self, req: Any, chunk_tokens: int) -> None:
-        """Record a committed context chunk of *chunk_tokens* tokens for *req*."""
+    def commit(self, position: int, chunk_tokens: int) -> None:
+        """Record a committed chunk of *chunk_tokens* tokens starting at *position*."""
 
 
 class ContextChunkCostPolicy(Protocol):
@@ -266,100 +281,115 @@ class ContextChunkCostPolicy(Protocol):
 
 
 class _QuadraticKvCostPass:
-    """Per-iteration tracker enforcing ``U * (1 + (C + 0.5 * U) / kv_ref_tokens) <= max_effective_tokens``."""
+    """Per-iteration tracker capping summed effective-token cost plus holds in a pass.
+
+    Each committed chunk of length ``U`` at cached start ``C`` adds
+    ``U * (1 + (C + 0.5 * U) / kv_ref_tokens)`` effective tokens against ``max_effective_tokens``.
+    """
 
     __slots__ = (
         "max_num_tokens",
-        "kv_cost_cap",
+        "max_effective_tokens",
         "kv_ref_tokens",
         "min_first_chunk_tokens",
-        "kv_cost_used",
-        "kv_cost_held",
+        "effective_tokens_used",
+        "effective_tokens_held",
         "ctx_requests_committed",
     )
 
     def __init__(
         self,
         *,
-        max_num_tokens: Optional[int],
+        max_num_tokens: int,
         max_effective_tokens: float,
         kv_ref_tokens: float,
         min_first_chunk_tokens: int,
     ) -> None:
         self.max_num_tokens = max_num_tokens
-        self.kv_cost_cap = max_effective_tokens
+        self.max_effective_tokens = max_effective_tokens
         self.kv_ref_tokens = kv_ref_tokens
         self.min_first_chunk_tokens = min_first_chunk_tokens
-        self.kv_cost_used = 0.0
-        self.kv_cost_held = 0.0
+        self.effective_tokens_used = 0.0
+        self.effective_tokens_held = 0.0
         self.ctx_requests_committed = 0
 
     @property
-    def remaining_kv_cost(self) -> float:
-        return self.kv_cost_cap - self.kv_cost_used - self.kv_cost_held
+    def remaining_effective_tokens(self) -> float:
+        return self.max_effective_tokens - self.effective_tokens_used - self.effective_tokens_held
 
     def _proportional_cost(self, num_tokens: int) -> float:
-        if not self.max_num_tokens:
-            return 0.0
-        return self.kv_cost_cap * (num_tokens / self.max_num_tokens)
+        return self.max_effective_tokens * (num_tokens / self.max_num_tokens)
 
     def hold(self, num_tokens: int) -> None:
-        self.kv_cost_held += self._proportional_cost(num_tokens)
+        self.effective_tokens_held += self._proportional_cost(num_tokens)
 
     def release(self, num_tokens: int) -> None:
-        self.kv_cost_held = max(0.0, self.kv_cost_held - self._proportional_cost(num_tokens))
+        self.effective_tokens_held = max(
+            0.0, self.effective_tokens_held - self._proportional_cost(num_tokens)
+        )
 
     def has_budget(self, chunk_unit_size: int) -> bool:
-        return self.ctx_requests_committed == 0 or self.remaining_kv_cost >= chunk_unit_size
+        return (
+            self.ctx_requests_committed == 0 or self.remaining_effective_tokens >= chunk_unit_size
+        )
 
-    def max_chunk_tokens(self, req: Any, *, reserved_tokens: int = 0) -> int:
+    def max_chunk_tokens(self, position: int, *, reserved_tokens: int = 0) -> int:
         min_floor = self.min_first_chunk_tokens if self.ctx_requests_committed == 0 else 0
-        rem = self.remaining_kv_cost
+        rem = self.remaining_effective_tokens
         if reserved_tokens > 0:
             rem -= self._proportional_cost(reserved_tokens)
         if rem <= 0.0:
             return min_floor
         c_ref = self.kv_ref_tokens
-        lin = 1.0 + req.context_current_position / c_ref
+        lin = 1.0 + position / c_ref
         return max(min_floor, int(2.0 * rem / (lin + math.sqrt(lin * lin + 2.0 * rem / c_ref))))
 
-    def commit(self, req: Any, chunk_tokens: int) -> None:
+    def commit(self, position: int, chunk_tokens: int) -> None:
         self.ctx_requests_committed += 1
         if chunk_tokens > 0:
-            self.kv_cost_used += chunk_tokens * (
-                1.0 + (req.context_current_position + 0.5 * chunk_tokens) / self.kv_ref_tokens
+            self.effective_tokens_used += chunk_tokens * (
+                1.0 + (position + 0.5 * chunk_tokens) / self.kv_ref_tokens
             )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class QuadraticKvCostBudget:
     """Quadratic KV-weighted context chunk cost policy for disaggregated attention-DP workers.
 
-    Limits chunk ``U`` at cached position ``C`` by
-    ``U * (1 + (C + 0.5 * U) / kv_ref_tokens) <= max_effective_tokens``, while preserving a
-    ``min_first_chunk_tokens`` forward-progress floor for the first context chunk in a pass.
+    Derives the per-pass effective-token budget from the server's ``U_max = max_num_tokens`` as
+    ``max_effective_tokens = U_max * (1 + (c_clamp_tokens + 0.5 * U_max) / kv_ref_tokens)`` and
+    caps the pass's summed effective-token cost plus proportional holds:
+    ``sum(U * (1 + (C + 0.5 * U) / kv_ref_tokens)) + effective_tokens_held <= max_effective_tokens``.
+    A single request alone in a pass stays unclamped at ``U_max`` for ``C <= c_clamp_tokens``.
+
+    The scheduler guarantees at least one ``chunk_unit_size`` liveness floor for the first charged
+    context chunk of a pass and for any starved Pass-2 request holding a positive share (reserved
+    at proportional cost); ``min_first_chunk_tokens`` supplies a larger policy floor for the first
+    context chunk. A pass may exceed ``max_effective_tokens`` by those floors or by bidirectional
+    multimodal chunk snap-up. Positions reflect ``prepare_context``-settled prefixes (local reuse
+    and prefix-reservation connectors); non-reservation synchronous KV-connector loads that shift
+    the chunk window later in ``prepare_resources`` are not re-priced.
 
     Parameter calibration:
 
     - ``kv_ref_tokens`` (``k1 / k2``): Fit prefill step time as
       ``T(U, C) ~= k1 * U + k2 * U * (C + 0.5 * U)``. Set ``kv_ref_tokens`` to the average KV
       length where quadratic attention time equals linear FFN, MoE, and projection time.
-    - ``max_effective_tokens``: Choose the prefix length ``C_clamp`` where chunks begin to shrink
-      below ``U_max = max_num_tokens``. Compute
-      ``max_effective_tokens = U_max * (1 + (C_clamp + 0.5 * U_max) / kv_ref_tokens)``.
-      Requests with ``C <= C_clamp`` stay unclamped at ``U_max``.
-    - ``min_first_chunk_tokens``: Set a multiple of ``chunk_unit_size`` (default 1024) so the
-      first context request always advances at large ``C``.
+    - ``c_clamp_tokens``: Choose the cached prefix length ``C_clamp`` where a lone chunk begins
+      to shrink below ``max_num_tokens``. Derived per server so cold prompts stay unclamped
+      across ``max_num_tokens`` configurations.
+    - ``min_first_chunk_tokens``: Optional larger floor (default 1024, a multiple of
+      ``chunk_unit_size``) for the first context chunk in a pass at large ``C``.
     """
 
-    max_effective_tokens: float
+    c_clamp_tokens: float
     kv_ref_tokens: float
     min_first_chunk_tokens: int = 1024
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.max_effective_tokens) or self.max_effective_tokens <= 0:
+        if not math.isfinite(self.c_clamp_tokens) or self.c_clamp_tokens < 0:
             raise ValueError(
-                f"max_effective_tokens must be finite and positive, got {self.max_effective_tokens}"
+                f"c_clamp_tokens must be finite and non-negative, got {self.c_clamp_tokens}"
             )
         if not math.isfinite(self.kv_ref_tokens) or self.kv_ref_tokens <= 0:
             raise ValueError(f"kv_ref_tokens must be finite and positive, got {self.kv_ref_tokens}")
@@ -368,10 +398,15 @@ class QuadraticKvCostBudget:
                 f"min_first_chunk_tokens must be non-negative, got {self.min_first_chunk_tokens}"
             )
 
-    def begin_pass(self, max_num_tokens: Optional[int]) -> _QuadraticKvCostPass:
+    def begin_pass(self, max_num_tokens: Optional[int]) -> Optional[_QuadraticKvCostPass]:
+        if max_num_tokens is None or max_num_tokens <= 0:
+            return None
+        max_effective_tokens = max_num_tokens * (
+            1.0 + (self.c_clamp_tokens + 0.5 * max_num_tokens) / self.kv_ref_tokens
+        )
         return _QuadraticKvCostPass(
             max_num_tokens=max_num_tokens,
-            max_effective_tokens=float(self.max_effective_tokens),
+            max_effective_tokens=max_effective_tokens,
             kv_ref_tokens=float(self.kv_ref_tokens),
             min_first_chunk_tokens=int(self.min_first_chunk_tokens),
         )
@@ -597,8 +632,10 @@ class RuntimeHooks:
     # remainder, and a request ordered as short whose first preparation shows a long remainder is
     # retried after the rest of the iteration. Without demotion it does nothing.
     exact_context_demotion: bool = False
-    # Optional per-iteration context chunk cost policy for disaggregated V2 scheduling
-    # (e.g., ``QuadraticKvCostBudget``). None disables it.
+    # Optional per-iteration context chunk cost policy (e.g., ``QuadraticKvCostBudget``).
+    # Active only on disaggregated attention-DP workers for context-only requests when chunked
+    # prefill is enabled and the chunking policy is not FORCE_CHUNK; prices prefixes settled in
+    # ``prepare_context`` (not post-sizing synchronous connector shifts). None disables it.
     context_chunk_cost_policy: Optional[ContextChunkCostPolicy] = None
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
