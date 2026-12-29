@@ -10,7 +10,7 @@ CANCELLED response while the pages stay pinned until the save ends.
 """
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -31,16 +31,17 @@ from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 pytestmark = pytest.mark.cpu_only
 
 BLOCK_ID = 7
+PY_EXECUTOR = "tensorrt_llm._torch.pyexecutor.py_executor"
 
 
-def _ctx_only_request():
+def _ctx_only_request(streaming=False):
     """A real context-only request that has prefilled one of several chunks."""
     request = LlmRequest(
         request_id=11,
         max_new_tokens=8,
         input_tokens=list(range(64)),
         sampling_config=SamplingConfig(1),
-        is_streaming=False,
+        is_streaming=streaming,
         llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
     )
     request.context_current_position = 16
@@ -104,6 +105,104 @@ def _executor():
     return executor, enqueued
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["local", "no_attention_dp", "cp", "pp", "group", "child", "device", "fatal", "unpinned"],
+)
+def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, case):
+    executor, enqueued = _executor()
+    request = _ctx_only_request()
+    tokens = dict(max_new_tokens=8, input_tokens=[1], sampling_config=SamplingConfig(1))
+    other = LlmRequest(request_id=12, is_streaming=True, **tokens)
+    executor.active_requests = [request, other]
+    executor.canceled_req_ids = [request.py_request_id]
+    executor._handle_canceled_requests()
+
+    def create(req, cache, **_):
+        if req is request:
+            raise RuntimeError("no result" + (": illegal memory access" if case == "fatal" else ""))
+        return Mock()
+
+    monkeypatch.setattr(executor, "_create_request_response", create)
+    executor.enable_attention_dp = case != "no_attention_dp"
+    executor.dist.cp_size, executor.dist.pp_size = int(case == "cp") + 1, int(case == "pp") + 1
+    request.child_requests = [Mock()] if case == "group" else []
+    monkeypatch.setattr(LlmRequest, "is_child", property(lambda req: case == "child"))
+    if case == "device":
+        monkeypatch.setattr(f"{PY_EXECUTOR}.torch.AcceleratorError", RuntimeError, raising=False)
+    if case in ("no_attention_dp", "cp", "pp", "group", "child", "device", "fatal"):
+        # A request its peers share, one of a sequence group, or a device
+        # error (which poisons every later step) cannot be retired by one rank.
+        with pytest.raises(RuntimeError, match="no result"):
+            executor._handle_responses()
+        assert enqueued == []
+        return
+    unpinned = case == "unpinned"
+    monkeypatch.setattr(executor, "_transfer_owns_request_blocks", lambda req: unpinned)
+
+    executor._handle_responses()
+
+    assert [rid for rid, _ in enqueued] == ([] if unpinned else [request.py_request_id]) + [12]
+    assert unpinned or enqueued[0][1].has_error()
+    # Retired, or kept and parked, without a free: the save still reads the pages.
+    assert executor.active_requests == ([request, other] if unpinned else [other])
+    assert (id(request) in executor._held_transfer_failures()) is unpinned
+    if unpinned:  # a later pass that could build the response still emits nothing for it
+        monkeypatch.setattr(executor, "_create_request_response", lambda req, cache, **_: Mock())
+        executor._handle_responses()
+        assert {rid for rid, _ in enqueued} == {12} and executor.active_requests == [request, other]
+    executor._do_terminate_request.assert_not_called()
+    executor.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+    assert executor.async_transfer_manager.end_transfer(request) is True
+    executor.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(BLOCK_ID)
+    if unpinned:  # once the transfer lets go, the sweep applies the parked failure
+        monkeypatch.setattr(executor, "_transfer_owns_request_blocks", lambda req: False)
+        monkeypatch.setattr(executor, "_handle_errors", handle := Mock())
+        executor._sweep_transfer_held_failures()
+        handle.assert_called_once_with(ANY, requests=[request], charge_budget=False)
+        assert "no result" in handle.call_args.args[0] and not executor._held_transfer_failures()
+
+
+@pytest.mark.parametrize("in_flight", [True, False])
+def test_a_failed_response_of_an_unfinished_request(monkeypatch, in_flight):
+    """With a send in flight, the send is cancelled and the failure parked with the state and
+    pages untouched; with none, the request completes with an error response and is retired."""
+    executor, enqueued = _executor()
+    executor.enable_attention_dp = True
+    request = _ctx_only_request(streaming=True)
+    tokens = dict(max_new_tokens=8, input_tokens=[1], sampling_config=SamplingConfig(1))
+    other = LlmRequest(request_id=12, is_streaming=True, **tokens)
+    executor.active_requests = [request, other]
+    cancelled = []
+    executor._disagg_coordinator.request_cancellation = cancelled.append
+    monkeypatch.setattr(executor, "_transfer_owns_request_blocks", lambda req: in_flight)
+    monkeypatch.setattr(executor, "_terminate_requests", terminate := Mock())
+
+    def create(req, cache, **_):
+        if req is request:
+            raise RuntimeError("no result")
+        return Mock()
+
+    monkeypatch.setattr(executor, "_create_request_response", create)
+    state = request.state
+
+    executor._handle_responses()
+
+    assert cancelled == ([request] if in_flight else [])
+    assert [rid for rid, _ in enqueued] == ([] if in_flight else [11]) + [12]
+    terminate.assert_called_once_with([] if in_flight else [request])
+    assert executor.active_requests == ([request, other] if in_flight else [other])
+    executor.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+    if not in_flight:
+        assert request.state == LlmRequestState.GENERATION_COMPLETE and enqueued[0][1].has_error()
+        return
+    assert request.state == state
+    monkeypatch.setattr(executor, "_transfer_owns_request_blocks", lambda req: False)
+    monkeypatch.setattr(executor, "_handle_errors", handle := Mock())
+    executor._sweep_transfer_held_failures()
+    handle.assert_called_once_with(ANY, requests=[request], charge_budget=False)
+
+
 def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
     executor, enqueued = _executor()
     request = _ctx_only_request()
@@ -131,3 +230,30 @@ def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():
     assert executor.async_transfer_manager.end_transfer(request) is True
     executor.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(BLOCK_ID)
     assert request.state == LlmRequestState.DISAGG_CONTEXT_COMPLETE
+
+
+@pytest.mark.parametrize(
+    ("enabled", "attention_dp", "overlap", "fatal", "waits"),
+    [
+        (True, False, True, False, True),
+        (True, True, True, False, False),
+        (True, False, False, False, False),
+        (False, False, True, False, False),
+        (True, False, True, True, False),  # a wedged device must not block the teardown
+    ],
+)
+def test_release_waits_for_the_device_only_when_enabled_under_overlap_without_attention_dp(
+    monkeypatch, enabled, attention_dp, overlap, fatal, waits
+):
+    executor = object.__new__(PyExecutor)
+    executor._fatal_error = RuntimeError("fatal") if fatal else None
+    executor._wait_device_on_release = enabled
+    executor.enable_attention_dp = attention_dp
+    executor.disable_overlap_scheduler = not overlap
+    synchronize = Mock()
+    cuda = "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda"
+    monkeypatch.setattr(f"{cuda}.is_available", lambda: True)
+    monkeypatch.setattr(f"{cuda}.is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(f"{cuda}.synchronize", synchronize)
+    executor._wait_device_before_release(SimpleNamespace(is_dummy_request=False))
+    assert synchronize.called is waits

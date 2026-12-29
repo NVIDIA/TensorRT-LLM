@@ -6876,6 +6876,14 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
                 "context_scheduling_policy='shortest_uncached_first'")
         return self
 
+    context_srpt_max_wait_s: Optional[_PositiveFiniteFloat] = Field(
+        default=None,
+        status="prototype",
+        description="With shortest-uncached-first aging on and ranks that "
+        "schedule their own requests (attention DP), the seconds a context "
+        "request waits before it goes ahead of the shortest-first order. None "
+        "uses 120 s. KV cache manager V2 scheduler only; ignored otherwise.")
+
     context_chunk_cap: Optional[ContextChunkCapConfig] = Field(
         default=None,
         status="prototype",
@@ -10500,6 +10508,28 @@ class TorchLlmArgs(BaseLlmArgs):
         "iteration log likewise prints only on every Nth iteration, and a "
         "printed line's num_fetched counts the requests fetched since the "
         "previous line.",
+        status="prototype")
+
+    iter_perf_stats_gpu_mem_refresh_iters: int = Field(
+        default=0,
+        ge=-1,
+        description=
+        "How the gpuMemUsage of the iteration statistics is refreshed. 0 reads "
+        "the device at most once every 2 seconds. N > 0 reads it on the "
+        "iterations that are a multiple of N, so that attention-DP ranks read "
+        "it on the same iteration; use a multiple of iter_perf_stats_interval. "
+        "-1 never reads it and reports 0.",
+        status="prototype")
+
+    wait_device_before_request_release: bool = Field(
+        default=False,
+        description=
+        "Under the overlap scheduler without attention DP, wait for the device "
+        "before a finished request's KV cache, sampler and drafter state are "
+        "freed, because the next step may still be running on the GPU. Turn it "
+        "on when a tensor-parallel rank stalls in an all-reduce after requests "
+        "finish. It costs one device synchronization per finished request; the "
+        "tokens are unchanged.",
         status="prototype")
 
     print_iter_log: bool = Field(

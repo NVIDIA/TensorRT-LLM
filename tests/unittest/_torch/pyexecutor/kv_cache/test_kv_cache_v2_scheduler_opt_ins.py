@@ -122,6 +122,60 @@ def test_context_only_preemption_never_frees_pages_still_in_use(monkeypatch, pro
         mgr.preempt_request.assert_not_called()
 
 
+@pytest.mark.parametrize(("opted_in", "held"), [(True, False), (False, False), (True, True)])
+def test_a_failed_prepare_preempts_on_a_context_worker(monkeypatch, opted_in, held):
+    """A context-only first chunk whose prepare fails frees pages, or every slot can wait. The
+    retry gate replays the failure without a prepare call, and the replay preempts too, unless
+    completion admission holds the request back, as an attempt would."""
+    if opted_in:
+        _set_env(monkeypatch, TLLM_V2_CTX_ONLY_PREEMPTION=1)
+    mgr = make_kv_cache_manager(
+        prepare_context_fn=lambda req, reuse_limit=None: req.py_request_id != 0,
+        has_cache_tier_below_gpu=False,
+    )
+    mgr.impl.cache_tier_list = [0]  # the gate needs page counts
+    mgr.impl.get_storage_statistics.return_value = [SimpleNamespace(available=0, evictable=0)]
+    sched = make_scheduler(
+        mgr,
+        max_num_tokens=1000,
+        enable_recompute_pause=False,
+        ctx_chunk_config=(None, 128),
+        ctx_oop_retry_gate=True,
+    )
+    requester = make_ctx_request(0, 100)
+    requester.is_context_only_request = True
+    reqs = [requester, _started(1, 128, context_only=True)]
+
+    def prepares():
+        return sum(c.args[0] is requester for c in mgr.prepare_context.call_args_list)
+
+    sched.set_transfer_probe(lambda req: True)  # pass 1: the only victim is protected
+    sched.schedule_request(reqs, set())
+    assert (_victims(mgr), prepares(), sched._oop_gate_fail[0][3]) == ([], 1, "prepare")
+
+    sched.set_transfer_probe(lambda req: False)  # pass 2: same page counts, a victim is free
+    sched._ctx_scheduled_last = frozenset()
+    mgr.completion_admission_blocked.side_effect = lambda req: held and req is requester
+    out = sched.schedule_request(reqs, set())
+    preempts = opted_in and not held
+    assert prepares() == 1  # a replay
+    assert _victims(mgr) == ([1] if preempts else [])
+    # A replay that preempts ends the pass (STOP); otherwise it skips the request.
+    assert ids(out.context_requests) == ([] if preempts else [1])
+    assert (0 in sched._oop_gate_fail) is not preempts
+
+
+@pytest.mark.parametrize(("configured", "expected"), [(None, 120.0), (30.0, 30.0)])
+def test_srpt_max_wait_seconds_come_from_the_scheduler_config(configured, expected):
+    sched = make_scheduler(
+        make_kv_cache_manager(),
+        context_scheduling_policy=SRPT,
+        srpt_aging=True,
+        srpt_max_wait_s=configured,
+    )
+    assert sched._ctx_srpt_max_wait_s == expected
+
+
 # ---- context fill and store-aware ranking ----
 
 
