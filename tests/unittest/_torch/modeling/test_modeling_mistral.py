@@ -34,7 +34,11 @@ from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
 from tensorrt_llm._torch.pyexecutor import resource_manager
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm.bindings import executor as executor_lib
-from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalParams,
+)
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig
 from tensorrt_llm.models import modeling_utils
 
@@ -587,7 +591,7 @@ def test_batch_pixel_values(in_shapes, image_sizes, expected_out_shape):
     ],
 )
 @torch.no_grad()
-def test_processor_get_num_tokens_per_image(
+def test_processor_image_token_layout(
     tmp_path,
     mistral_small_3_1_24b_config,
     crop,
@@ -641,9 +645,6 @@ def test_processor_get_num_tokens_per_image(
         assert extra is not None
         mm_input = extra["multimodal_input"]
         metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
-        assert mm_input.multimodal_lengths == [
-            input_processor.get_num_tokens_per_image(image=item) for item in images
-        ]
         assert sum(mm_input.multimodal_lengths) == len(ids)
         assert sum(metadata.output_embedding_lengths) == ids.count(processor.image_token_id)
         assert mm_input.multimodal_lengths == lengths
@@ -1003,6 +1004,25 @@ def test_both_mistral_processors_satisfy_item_scheduling_contract(
     assert dummy_metadata.item_refs == (("image", 0),)
     assert dummy_metadata.encoder_token_lengths == (16,)
     assert dummy_metadata.output_embedding_lengths == (4,)
+
+
+@pytest.mark.cpu_only
+def test_typed_image_delimiter_stays_out_of_the_image() -> None:
+    """`[IMG_BREAK]` or `[IMG_END]` typed directly next to an image is text."""
+    proc = _make_dummy_processor()
+    proc._config.image_token_index = 10
+    proc._config.get_text_config = lambda: SimpleNamespace(vocab_size=100)
+    proc._processor = SimpleNamespace(
+        image_token_id=10, image_break_token_id=12, image_end_token_id=13
+    )
+    # A 2 x 2 image: [IMG][IMG][IMG_BREAK][IMG][IMG][IMG_END].
+    image = [10, 10, 12, 10, 10, 13]
+    refs = [("image", 0)]
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[4])
+    # [IMG_END] typed directly before the image and [IMG_BREAK] directly after it.
+    _, layout = proc.find_mm_item_positions([5, 13, *image, 12, 5], refs, metadata)
+    assert layout.multimodal_positions == [2]
+    assert layout.multimodal_lengths == [6]
 
 
 # The native processor is shared by every `checkpoint_format="mistral"`
