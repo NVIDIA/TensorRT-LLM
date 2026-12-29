@@ -527,20 +527,23 @@ def test_decode_rejects_wrong_uuid_count(preprocess: bool) -> None:
     llm._executor.generate_async.assert_not_called()
 
 
-@pytest.mark.parametrize("postproc", [False, True])
-def test_encoder_reply_preserves_digest_and_handles(postproc):
+@pytest.mark.parametrize("postproc", ["direct", "worker", "frontend"])
+def test_encoder_reply_preserves_digest_and_handles(postproc: str) -> None:
     from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
                                                             LlmResult)
     from tensorrt_llm.executor.base_worker import _send_rsp_to_postproc
 
-    mm_input = MultimodalInput([[7] * 8], [1], [1])
-    request = GenerationRequest([3, 7],
+    mm_input = MultimodalInput([[7] * 8, [8] * 8], [1, 5], [2, 1],
+                               multimodal_item_run_cu_offsets=[0, 2, 3],
+                               multimodal_run_positions=[1, 3, 5],
+                               multimodal_run_lengths=[1, 1, 1])
+    request = GenerationRequest([3, 7, 4, 7, 5, 8],
                                 SamplingParams(max_tokens=1),
                                 multimodal_params=MultimodalParams(mm_input))
     request.set_id(0)
     result = GenerationResult(request)
     mm_input.multimodal_hashes[0][0] = -1
-    handles = [{"tensor_size": [1, 16]}]
+    handles = [{"tensor_size": [2, 16]}, {"tensor_size": [1, 16]}]
     py_result = SimpleNamespace(**dict.fromkeys(LlmResult.py_result_properties))
     py_result.mm_embedding_handles = handles
     response = LlmResponse(0,
@@ -548,7 +551,19 @@ def test_encoder_reply_preserves_digest_and_handles(postproc):
                                             py_result,
                                             is_final=True),
                            client_id=0)
-    if postproc:
+    if postproc == "frontend":
+        from tensorrt_llm.executor.utils import PostprocWorkerConfig
+        from tensorrt_llm.llmapi.engine_client.frontend_postproc import \
+            FrontendPostprocPool
+
+        pool = FrontendPostprocPool(
+            PostprocWorkerConfig(num_postprocess_workers=1))
+        try:
+            pool.submit(response, result, lambda *_: None)
+            result.result(timeout=5)
+        finally:
+            pool.shutdown()
+    elif postproc == "worker":
         batches = [[]]
         worker = SimpleNamespace(
             _results={0: result},
@@ -569,7 +584,7 @@ def test_encoder_reply_preserves_digest_and_handles(postproc):
         result._handle_response(response)
     assert result.outputs[0].disaggregated_params is result.disaggregated_params
     assert result.disaggregated_params is not None
-    assert result.disaggregated_params.multimodal_hashes == [[7] * 8]
+    assert result.disaggregated_params.multimodal_hashes == [[7] * 8, [8] * 8]
     assert result.disaggregated_params.multimodal_embedding_handles == handles
 
 
