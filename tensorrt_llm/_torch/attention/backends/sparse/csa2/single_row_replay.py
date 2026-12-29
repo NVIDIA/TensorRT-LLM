@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -19,6 +19,20 @@ from . import kernel
 
 if TYPE_CHECKING:
     from .cache_manager import CSA2CacheManager
+
+
+class JoinTail(NamedTuple):
+    """The work a one-row joining step does after converting its tables: the copy of the converted tables into its
+    metadata's consumer tables and its query, source and replay starts."""
+
+    key: tuple
+    table: torch.Tensor
+    columns: int
+    query_base: torch.Tensor
+    source_base: torch.Tensor
+    replay_starts: torch.Tensor
+    start: int
+    replay_start: int
 
 
 def _eligible(device: torch.device, site: device_copy.CopySiteEnum) -> bool:
@@ -49,6 +63,8 @@ class _Slot:
         self.done = torch.cuda.Event()
         self.started = False
         self.graph = torch.cuda.CUDAGraph()
+        # (key, graph, pinned start words, their int64 view, tail): the conversion followed by a JoinTail.
+        self.tail = None
 
     def capture(
         self,
@@ -73,6 +89,39 @@ class _Slot:
             finally:
                 self.graph.capture_end()
 
+    def capture_tail(
+        self,
+        manager: CSA2CacheManager,
+        swa: torch.Tensor,
+        capture: torch.cuda.Stream,
+        site: device_copy.CopySiteEnum,
+        tail: JoinTail,
+    ) -> None:
+        words = torch.zeros(2, dtype=torch.int64, device="cpu", pin_memory=prefer_pinned())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(capture), device_copy.active(None):
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                device_copy.copy(site, self.device, self.host)
+                kernel.convert_page_tables(
+                    self.device,
+                    manager._device_row_iota[:1],
+                    manager._device_batch_page_params,
+                    manager._batch_page_tables,
+                    BAD_PAGE_INDEX,
+                    low_out=swa,
+                )
+                kernel.copy_tables_(tail.table, 1, tail.columns)
+                start = words[:1].view(torch.int32)[:1]
+                tail.query_base.copy_(start, non_blocking=True)
+                tail.source_base.copy_(start, non_blocking=True)
+                tail.replay_starts.copy_(words[1:], non_blocking=True)
+            finally:
+                graph.capture_end()
+        if self.tail is not None:
+            self.tail[1].reset()
+        self.tail = (tail.key, graph, words, words.numpy(), tail)
+
     def available(self) -> bool:
         return not self.started or self.done.query()
 
@@ -86,11 +135,28 @@ class _Slot:
         self.done.record(stream)
         self.started = True
 
+    def replay_tail(
+        self, src: np.ndarray, width: int, stream: torch.cuda.Stream, tail: JoinTail
+    ) -> None:
+        self.row[:, :width] = src
+        if width < self.width:
+            self.row[:, width : self.width] = BAD_PAGE_INDEX
+        self.width = width
+        words = self.tail[3]
+        words.view(np.int32)[0] = tail.start
+        words[1] = tail.replay_start
+        self.tail[1].replay()
+        self.done.record(stream)
+        self.started = True
+
     def close(self) -> None:
         with torch.cuda.device(self.device.device):
             if self.started:
                 self.done.synchronize()
             self.graph.reset()
+            if self.tail is not None:
+                self.tail[1].reset()
+                self.tail = None
 
 
 def _binding(manager: CSA2CacheManager, swa: torch.Tensor) -> tuple:
@@ -125,6 +191,8 @@ class SingleRowReplay:
         self._references: tuple[torch.Tensor, ...] = ()
         self.replays = 0
         self.publications = 0
+        # The JoinTail the last replay also did, or None.
+        self.tail_done = None
 
     def close(self) -> None:
         """Drain uploads and destroy graphs before releasing any captured storage."""
@@ -147,8 +215,10 @@ class SingleRowReplay:
             and _eligible(manager._batch_page_tables.device, self._site)
         )
 
-    def after_publication(self, manager: CSA2CacheManager) -> None:
-        """Bind only a validated generation graph after an eager scalar launch compiled the kernel."""
+    def after_publication(self, manager: CSA2CacheManager, tail: JoinTail | None = None) -> None:
+        """Bind only a validated generation graph after an eager scalar launch compiled the kernel.
+
+        With ``tail`` (its copy launched eagerly this step), also bind the conversion followed by it."""
         self.publications += 1
         if self.publications == 1:
             logger.info("CSA2 published a full owner row on SM103")
@@ -160,6 +230,14 @@ class SingleRowReplay:
         binding = _binding(manager, swa)
         if self._binding == binding:
             self._pending = None
+            if tail is not None:
+                capture = None
+                for slot in self._slots:
+                    # A slot's previous tail graph is released only once its last replay ran.
+                    if slot.tail is not None and (slot.tail[0] == tail.key or not slot.available()):
+                        continue
+                    capture = capture or torch.cuda.Stream(device=swa.device)
+                    slot.capture_tail(manager, swa, capture, self._site, tail)
             return
         # Alternating graph views use the eager path for the second binding.
         # Rebind only when a different view persists and the old uploads are complete.
@@ -197,8 +275,12 @@ class SingleRowReplay:
         width: int,
         written: int,
         stream: torch.cuda.Stream,
+        tail: JoinTail | None = None,
     ) -> bool:
-        """Decline before submission on a new view, another copy path or an occupied slot."""
+        """Decline before submission on a new view, another copy path or an occupied slot.
+
+        With ``tail`` and a slot that holds its graph, the replay also does the tail's copy and starts."""
+        self.tail_done = None
         if (
             self._binding is None
             or manager._swa_publication_token is None
@@ -214,7 +296,12 @@ class SingleRowReplay:
         slot = self._slots[self._cursor]
         if not slot.available():
             return False
-        slot.replay(host[: manager._batch_page_pool_count, row, 0, :width], width, stream)
+        src = host[: manager._batch_page_pool_count, row, 0, :width]
+        if tail is not None and slot.tail is not None and slot.tail[0] == tail.key:
+            slot.replay_tail(src, width, stream, tail)
+            self.tail_done = tail
+        else:
+            slot.replay(src, width, stream)
         self._cursor = 1 - self._cursor
         self.replays += 1
         return True

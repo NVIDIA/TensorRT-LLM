@@ -17,6 +17,7 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2 import (
     cache_manager,
     host_prep,
     kernel,
+    single_row_replay,
     sm103_support,
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
@@ -1683,3 +1684,170 @@ def test_dynamic_batch_owner_copy_after_intervening_conversion() -> None:
         for request in active:
             manager.free_resources(request)
         manager.shutdown()
+
+
+def _generation_admit(manager, request_id, prompt_len):
+    """A generation server's admission: the transferred cache holds the prompt, no context ran here."""
+    request = LlmRequest(
+        request_id=request_id,
+        max_new_tokens=4096,
+        input_tokens=list(range(prompt_len)),
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    assert manager.prepare_context(request)
+    assert manager.resize_context(request, request.prompt_len)
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [request]
+    request.move_to_next_context_chunk()
+    manager.update_context_resources(batch)
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.py_draft_tokens = [0] * DRAFT_LEN
+    return request
+
+
+class _GenerationServer:
+    """A one-request generation server's decode graph, prepared as the engine's steady and admission steps do."""
+
+    def __init__(self, lean_joins, copier=None):
+        self.manager = _manager(
+            False, True, False, draft_stages=1, max_batch_size=1, single_request_generation=True
+        )
+        # The reference server keeps the general host work for a request that joins.
+        self.manager._lean_joins = lean_joins
+        self.manager.keep_growth_blocks()
+        self.graph = _Graph(_metadata(self.manager), 1)
+        self.request = None
+        self.seeded = False
+        self.copier = copier
+
+    def admit(self, request_id, prompt_len, context):
+        if self.request is not None:
+            self.manager.free_resources(self.request)
+        self.request = (_admit if context else _generation_admit)(
+            self.manager, request_id, prompt_len
+        )
+        return self.step(admitted=True)
+
+    def step(self, admitted=False):
+        metadata, request = self.graph.metadata, self.request
+        assert self.manager.try_allocate_generation(request)
+        start = request.max_beam_num_tokens + DRAFT_LEN
+        with _decode_prepare(self.copier):
+            if not self.seeded:
+                # The first graph prepare is a full one: it seeds the steady path.
+                _prepare(metadata, [request], [start])
+                self.seeded = True
+            else:
+                kv_lens = [start + DRAFT_LEN + 1]
+                metadata.request_ids = [request.py_request_id]
+                metadata.prompt_lens = [request.py_prompt_len]
+                metadata.num_contexts = 0
+                metadata.kv_cache_params = KVCacheParams(
+                    use_cache=True, num_cached_tokens_per_seq=[start]
+                )
+                metadata.kv_lens_cuda[:1].copy_(torch.tensor(kv_lens, dtype=torch.int32))
+                assert metadata.supports_steady_decode_step
+                with metadata.defer_cuda_graph_decode_outputs():
+                    metadata.prepare_steady_decode_step(
+                        kv_lens, [request.py_prompt_len] if admitted else None
+                    )
+                metadata.on_update_kv_lens()
+        observed = self.graph.run()
+        manager = self.manager
+        owner = manager.layout.kv_source_layer_ids[0]
+        observed.update(
+            query_base=metadata._csa2_query_base.clone(),
+            source_base=metadata._csa2_source_geometry[owner][0].clone(),
+            replay_starts=metadata.csa2_replay_start_positions.clone(),
+            batch_tables=manager._batch_page_tables.clone(),
+            batch_rows=torch.from_numpy(manager._batch_rows.copy()),
+            table_live=torch.from_numpy(manager._table_live.copy()),
+            swa_table_live=torch.from_numpy(manager._swa_table_live.copy()),
+        )
+        snapshot = metadata._csa2_steady_snapshot
+        observed["snapshot"] = torch.tensor(
+            [*snapshot[0], *snapshot[1], *snapshot[2]]
+            + [int(v) for values in snapshot[3:] for v in values]
+        )
+        plan = metadata._csa2_steady_refresh
+        observed["copied"] = torch.tensor([-1 if plan is None or plan[7] is None else plan[7]])
+        observed["bounds"] = torch.tensor(
+            sorted(int(v) for e in manager._block_offsets_live._entries.values() for v in e.live)
+        )
+        return observed
+
+    def accept(self, count):
+        _accept(self.manager, [self.request], [count])
+
+    def close(self):
+        if self.request is not None:
+            self.manager.free_resources(self.request)
+        self.manager.shutdown()
+
+
+@requires_delta_tables
+@pytest.mark.parametrize(
+    "replay, copy_plan",
+    [(True, False), (True, True), (False, False)],
+    ids=["row_replay", "row_replay_copy_plan", "copy_check"],
+)
+@torch.inference_mode()
+def test_lean_joins_match_base(monkeypatch, replay, copy_plan):
+    """A one-request generation server's admissions and later steady steps (page crossings included) leave every
+    forward input, table and bound exactly as the general host work does, the lean server also under a decode copy
+    plan."""
+    sm103 = sm103_support.is_sm103_device(torch.device("cuda", torch.cuda.current_device()))
+    if replay and not sm103:
+        pytest.skip("The row replay is an SM103 form")
+    # The conftest's copy checks turn the generation server's row replay off.
+    monkeypatch.setattr(device_copy, "CHECK_MODE", not replay)
+    calls = {"replaced": 0, "joined": 0, "tail": 0}
+    replaced = CSA2CacheManager._replaced_single_row
+    joined = CSA2TrtllmMetadata._upload_joined_starts
+    tail = single_row_replay._Slot.replay_tail
+
+    def count_replaced(self, *args):
+        result = replaced(self, *args)
+        calls["replaced"] += result is not None
+        return result
+
+    def count_joined(self, *args):
+        calls["joined"] += 1
+        return joined(self, *args)
+
+    def count_tail(self, *args):
+        calls["tail"] += 1
+        return tail(self, *args)
+
+    monkeypatch.setattr(CSA2CacheManager, "_replaced_single_row", count_replaced)
+    monkeypatch.setattr(CSA2TrtllmMetadata, "_upload_joined_starts", count_joined)
+    monkeypatch.setattr(single_row_replay._Slot, "replay_tail", count_tail)
+    rng = random.Random(7)
+    device = torch.device("cuda", torch.cuda.current_device())
+    copier = device_copy.DeviceCopier(_DECODE_COPY_PLAN, device) if copy_plan else None
+    servers = [_GenerationServer(False), _GenerationServer(True, copier)]
+    try:
+        step = 0
+        for request_id in range(1, 17):
+            prompt = rng.randrange(BLOCK - 8, 6 * BLOCK + 60)
+            context = rng.random() < 0.2
+            base, fast = (server.admit(request_id, prompt, context) for server in servers)
+            _assert_identical(fast, base, f"admission {request_id}")
+            for _ in range(rng.randrange(3, 45)):
+                count = rng.randrange(DRAFT_LEN + 1)
+                for server in servers:
+                    server.accept(count)
+                base, fast = (server.step() for server in servers)
+                step += 1
+                _assert_identical(fast, base, step)
+        if replay:
+            assert all(server.manager._row_replay.replays for server in servers)
+            # Most admissions convert, copy and write their starts in one replayed graph.
+            assert calls["tail"] >= 8, calls
+        assert calls["joined"] >= 8, calls
+        # SM103 derives the replaced row's conversion inputs directly.
+        assert calls["replaced"] >= 8 if sm103 else not calls["replaced"], calls
+    finally:
+        for server in servers:
+            server.close()

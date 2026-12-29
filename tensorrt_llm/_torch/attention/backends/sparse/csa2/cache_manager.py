@@ -185,7 +185,7 @@ if TYPE_CHECKING:
 
     from .....pyexecutor.llm_request import LlmRequest
     from ..dsa.throwaway_topk import ThrowawayPrefillTopK
-    from .single_row_replay import SingleRowReplay
+    from .single_row_replay import JoinTail, SingleRowReplay
 
 
 def _get_replay_capture_window(
@@ -374,6 +374,11 @@ class CSA2CacheManager(KVCacheManagerV2):
     _single_request_generation = False
     _single_row_page_tables = False
     _row_replay: SingleRowReplay | None = None
+    _lean_joins = False
+    # The native page-check plan of the last (swa_specs, owners) objects of a lean join.
+    _lean_join_plan: tuple | None = None
+    # The JoinTail of the steady step being prepared (join_tail_scope).
+    _step_join_tail: JoinTail | None = None
 
     # Page-table conversions since take_page_table_stats, and the full builds' host time (s).
     _num_page_table_reuses = 0
@@ -1274,6 +1279,15 @@ class CSA2CacheManager(KVCacheManagerV2):
             self._page_index_converters[key] = self.impl.get_page_index_converter(layer_id, role)
         return self._page_index_converters[key]
 
+    @contextmanager
+    def join_tail_scope(self, tail: JoinTail | None):
+        """Hand ``tail`` to the row replay of the conversion of the steady step prepared in this scope."""
+        self._step_join_tail = tail
+        try:
+            yield
+        finally:
+            self._step_join_tail = None
+
     @property
     def swa_publication_token(self):
         """The token of the open publication scope, or None."""
@@ -1342,6 +1356,37 @@ class CSA2CacheManager(KVCacheManagerV2):
             rows[i] = lookup(request_ids[i])
         return rows, replaced
 
+    def _replaced_single_row(self, request_ids, swa_out, page_versions):
+        """``(rows, caches, page versions, changed rows)`` of a one-row generation batch whose cache
+        replaced the one of the previous conversion into the same ``swa_out`` view, as the general
+        path derives them, or None."""
+        previous = self._batch_conversion_inputs
+        if (
+            swa_out is None
+            or previous is None
+            or not self._single_row_page_tables
+            or previous[3] is not None
+            or len(previous[1]) != 1
+        ):
+            return None
+        cache = self.kv_cache_map[request_ids[0]]
+        if cache is previous[1][0] or (self.enable_swa_scratch_reuse and cache.has_scratch_slots):
+            return None
+        destination = previous[4]
+        if (
+            destination is None
+            or destination.shape[1] != 1
+            or swa_out.data_ptr() != destination.data_ptr()
+            or swa_out.stride() != destination.stride()
+            or swa_out.shape != destination.shape
+        ):
+            return None
+        rows = np.empty(1, dtype=np.int32)
+        rows[0] = self.index_mapper.get_index(request_ids[0])
+        if page_versions is None:
+            page_versions = [cache.page_storage_version]
+        return rows, [cache], page_versions, np.zeros(1, dtype=np.intp)
+
     def compute_batch_page_tables(
         self, request_ids, num_contexts, swa_out=None, page_versions=None, swa_live=None
     ) -> np.ndarray | None:
@@ -1380,8 +1425,14 @@ class CSA2CacheManager(KVCacheManagerV2):
             swa_out.fill_(BAD_PAGE_INDEX)
             swa_live = np.zeros(count, dtype=np.int64)
             self._batch_conversion_inputs = None
+        replaced_row = (
+            self._replaced_single_row(request_ids, swa_out, page_versions)
+            if self._lean_joins and count == 1 and not num_contexts and not reset_swa
+            else None
+        )
         if (
-            self._unchanged_page_exit
+            replaced_row is None
+            and self._unchanged_page_exit
             and count
             and not num_contexts
             and swa_out is not None
@@ -1396,32 +1447,38 @@ class CSA2CacheManager(KVCacheManagerV2):
                 # copy_batch_block_offsets can still clear a destination with no live rows.
                 self._record_page_table_use(stream)
             return np.zeros(0, dtype=np.int64)
-        caches = [self.kv_cache_map[request_id] for request_id in request_ids]
-        replaced = None
-        if self._use_delta_tables and self.max_beam_width == 1 and not num_contexts:
-            self._batch_rows, replaced = self._fast_copy_index(request_ids, caches)
-        else:
-            rows = self.index_mapper.get_copy_index(list(request_ids), num_contexts, 1)
-            self._batch_rows = rows.numpy().copy()
-        scratch = self._scratch_descriptors(caches)
-        if scratch is not None:
-            self._batch_scratch = scratch[0]
-        if page_versions is None:
-            page_versions = [cache.page_storage_version for cache in caches]
-        batch_caches = (tuple(request_ids), caches, page_versions)
-        inputs = None
-        if not num_contexts:
+        if replaced_row is not None:
+            self._batch_rows, caches, page_versions, changed = replaced_row
+            scratch = None
+            batch_caches = (tuple(request_ids), caches, page_versions)
             inputs = (self._batch_rows, caches, list(page_versions), scratch, swa_out)
-            if _same_conversion_inputs(inputs, self._batch_conversion_inputs):
-                self._batch_caches = batch_caches
-                self._num_page_table_reuses += 1
-                return None
-        changed = _changed_rows(
-            inputs,
-            self._batch_conversion_inputs,
-            allow_length_change=self._use_delta_tables,
-            replaced=replaced,
-        )
+        else:
+            caches = [self.kv_cache_map[request_id] for request_id in request_ids]
+            replaced = None
+            if self._use_delta_tables and self.max_beam_width == 1 and not num_contexts:
+                self._batch_rows, replaced = self._fast_copy_index(request_ids, caches)
+            else:
+                rows = self.index_mapper.get_copy_index(list(request_ids), num_contexts, 1)
+                self._batch_rows = rows.numpy().copy()
+            scratch = self._scratch_descriptors(caches)
+            if scratch is not None:
+                self._batch_scratch = scratch[0]
+            if page_versions is None:
+                page_versions = [cache.page_storage_version for cache in caches]
+            batch_caches = (tuple(request_ids), caches, page_versions)
+            inputs = None
+            if not num_contexts:
+                inputs = (self._batch_rows, caches, list(page_versions), scratch, swa_out)
+                if _same_conversion_inputs(inputs, self._batch_conversion_inputs):
+                    self._batch_caches = batch_caches
+                    self._num_page_table_reuses += 1
+                    return None
+            changed = _changed_rows(
+                inputs,
+                self._batch_conversion_inputs,
+                allow_length_change=self._use_delta_tables,
+                replaced=replaced,
+            )
         limit = max(1, count // (4 if self._use_delta_tables else 8))
         if changed is not None and len(changed) > limit:
             changed = None
@@ -1641,7 +1698,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             row = int(self._batch_rows[0])
             replay = self._row_replay
             if replay is not None and replay.replay(
-                self, swa_out, host, row, width, written, stream
+                self, swa_out, host, row, width, written, stream, self._step_join_tail
             ):
                 self._changed_rows_read.record(stream)
                 if replay.replays == 1:
@@ -1931,6 +1988,42 @@ class CSA2CacheManager(KVCacheManagerV2):
         base = self._host_block_offsets_np()
         if base is None:
             return False
+        last = self._lean_join_plan
+        if last is not None and last[0] is swa_specs and last[1] is owners:
+            # The spec and owner sequences of the previous call (held here) keep its plan.
+            plan = last[2]
+        else:
+            plan = self._step_page_plan(swa_specs, owners)
+            if self._lean_joins:
+                self._lean_join_plan = (swa_specs, owners, plan)
+        ratios, group_pools, group_of = plan
+        selected_rows = (
+            self._batch_rows
+            if rows is None
+            else np.ascontiguousarray(self._batch_rows[rows], dtype=np.int64)
+        )
+        return (
+            host_prep.page_check(
+                starts,
+                lengths,
+                floors,
+                allocated_until,
+                owner_starts,
+                owner_ends,
+                ratios,
+                group_pools,
+                group_of,
+                selected_rows,
+                base,
+                page_count,
+                self.tokens_per_block,
+                BAD_PAGE_INDEX,
+            )
+            == 1
+        )
+
+    def _step_page_plan(self, swa_specs, owners) -> tuple:
+        """``(ratios, group pools, group of each pool)`` of the native page check of these specs."""
         plans = self.__dict__.get("_batch_step_page_plans")
         if plans is None:
             plans = self._batch_step_page_plans = {}
@@ -1965,31 +2058,7 @@ class CSA2CacheManager(KVCacheManagerV2):
                 np.ascontiguousarray(np.concatenate(pool_parts), dtype=np.int64),
                 np.ascontiguousarray(np.concatenate(group_parts), dtype=np.int64),
             )
-        ratios, group_pools, group_of = plan
-        selected_rows = (
-            self._batch_rows
-            if rows is None
-            else np.ascontiguousarray(self._batch_rows[rows], dtype=np.int64)
-        )
-        return (
-            host_prep.page_check(
-                starts,
-                lengths,
-                floors,
-                allocated_until,
-                owner_starts,
-                owner_ends,
-                ratios,
-                group_pools,
-                group_of,
-                selected_rows,
-                base,
-                page_count,
-                self.tokens_per_block,
-                BAD_PAGE_INDEX,
-            )
-            == 1
-        )
+        return plan
 
     def batch_pages_allocated(self, specs, rows, columns, width: int) -> np.ndarray:
         """Whether each batch ``(rows, columns)`` page of ``specs`` is mapped, as bool ``[specs, n]``.
@@ -2189,6 +2258,9 @@ class CSA2CacheManager(KVCacheManagerV2):
             raise ValueError("CSA2 page tables must cover max_seq_len")
         device = torch.device("cuda", torch.cuda.current_device())
         self._use_delta_tables = _delta_tables(device)
+        # A one-request SM103 generation server: lean host work for the first step of a request that joins its one row.
+        self._lean_joins = self._single_request_generation and sm103_support.is_sm103_device(device)
+        self._lean_join_plan = None
         # A one-request generation server on SM103 converts its one live row over a scalar bound.
         self._single_row_page_tables = (
             self._single_request_generation

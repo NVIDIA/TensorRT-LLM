@@ -147,6 +147,12 @@ class PageTableBounds:
     def forget(self, target: torch.Tensor) -> None:
         self._entries.pop(self._key(target), None)
 
+    def forget_all(self, targets: Sequence[torch.Tensor]) -> None:
+        entries = self._entries
+        if entries:
+            for target in targets:
+                entries.pop(self._key(target), None)
+
     def prune(self) -> None:
         for key in [key for key, entry in self._entries.items() if entry.target() is None]:
             del self._entries[key]
