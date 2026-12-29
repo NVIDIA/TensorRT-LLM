@@ -22,17 +22,12 @@ from pathlib import Path
 
 def with_aiperf(command: list[str]) -> list[str]:
     """Run the client in isolation so its dependencies cannot change the server environment."""
-    # Read the mirror URL in the child. It can contain credentials, so keep it out of argv.
     return [
         "env",
         "-u",
         "PYTHONPATH",
         "-u",
         "BASH_ENV",
-        "sh",
-        "-c",
-        'if [ -n "$PIP_INDEX_URL" ]; then export UV_DEFAULT_INDEX="$PIP_INDEX_URL"; fi\nexec "$@"',
-        "aiperf",
         "uv",
         "run",
         "--no-project",

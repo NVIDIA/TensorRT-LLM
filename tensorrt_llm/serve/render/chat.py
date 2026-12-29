@@ -39,11 +39,13 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 import numpy as np
 from pydantic import ValidationError
 
+from tensorrt_llm._tokenizer_metadata import tokenizer_backend
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.inputs.utils import (
     apply_chat_template,
     async_apply_chat_template,
     gather_or_cancel,
+    is_hf_mistral_tokenizer,
     renders_from_loaded_media,
     uses_tokenizer_native_renderer,
 )
@@ -157,7 +159,7 @@ def _prompt_is_native_ids(
         forced_prefix is None
         and (
             (not add_special_tokens and truncate_prompt_tokens is None)
-            or getattr(res.tokenizer, "is_hub_tokenizer", False) is True
+            or is_hf_mistral_tokenizer(res.tokenizer)
         )
         and uses_tokenizer_native_renderer(
             res.tokenizer, res.processor, chat_template or res.default_chat_template
@@ -278,10 +280,12 @@ def _finish(
             token_ids = rendered
         else:
             token_ids = list(rendered)
-        if add_special_tokens and getattr(res.tokenizer, "is_hub_tokenizer", False) is True:
-            token_ids = res.tokenizer.transformers_tokenizer.build_inputs_with_special_tokens(
-                token_ids
-            )
+        if add_special_tokens and is_hf_mistral_tokenizer(res.tokenizer):
+            tokenizer = tokenizer_backend(res.tokenizer)
+            if truncate_prompt_tokens is not None:
+                budget = truncate_prompt_tokens - tokenizer.num_special_tokens_to_add()
+                token_ids = token_ids[-budget:] if budget > 0 else []
+            token_ids = tokenizer.build_inputs_with_special_tokens(token_ids)
         if truncate_prompt_tokens is not None:
             token_ids = token_ids[-truncate_prompt_tokens:]
         return RenderedPrompt(
@@ -481,6 +485,7 @@ def _parse_text_conversation(
             res.multimodal_server_config,
             request_media_io_kwargs=getattr(request, "media_io_kwargs", None),
             model_type_override=res.model_type,
+            tokenizer=res.tokenizer,
             resolve_media=False,
         )
     except ValidationError as error:
@@ -495,6 +500,7 @@ def _parse_text_conversation(
             res.multimodal_server_config,
             request_media_io_kwargs=getattr(request, "media_io_kwargs", None),
             model_type_override=res.model_type,
+            tokenizer=res.tokenizer,
             resolve_media=False,
         )
 

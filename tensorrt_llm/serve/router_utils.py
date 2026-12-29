@@ -46,6 +46,7 @@ from tensorrt_llm.serve.chat_tokenization import (
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     CompletionRequest,
+    DisaggScheduleStyle,
     ResponsesRequest,
 )
 from tensorrt_llm.serve.render import (
@@ -172,6 +173,11 @@ class WriteBackDecision:
     allowed: bool
     mismatched: dict[str, str] = field(default_factory=dict)  # server -> reason
     needs_prompt_text: list[str] = field(default_factory=list)  # reasoning parser reads the prompt
+
+
+def _generation_first(request: OpenAIRequest) -> bool:
+    params = request.disaggregated_params
+    return params is not None and params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
 
 
 class BlockHashMixin:
@@ -529,6 +535,9 @@ class BlockHashMixin:
             # The router has no tokenizer for Harmony to fall back to; the worker answers it.
             logger.debug(f"Router could not convert the messages ({error}); routing on no ids.")
             return []
+        if _generation_first(request):
+            # Both workers render the original messages after the service verifies placement.
+            return rendered.token_ids
         # A forwarded request is an ordinary chat request carrying prompt_token_ids, so the
         # worker cannot see the rendered text and decides nothing from it: usage adjustments
         # (kimi_k3) and reasoning modes read off the prompt are lost. Ids whose serving
@@ -598,7 +607,14 @@ class BlockHashMixin:
 
         tokenizer = self._get_tokenizer(request.model)
         token_lists = [tokenizer(prompt)["input_ids"] for prompt in prompts]
-        if self._write_back_decision(request.model, completion=True).allowed:
+        # Worker-side text options and echo cannot be reconstructed from placement IDs.
+        if (
+            not _generation_first(request)
+            and not request.echo
+            and request.add_special_tokens
+            and request.truncate_prompt_tokens is None
+            and self._write_back_decision(request.model, completion=True).allowed
+        ):
             request.prompt = token_lists if len(token_lists) > 1 else token_lists[0]
         return token_lists
 

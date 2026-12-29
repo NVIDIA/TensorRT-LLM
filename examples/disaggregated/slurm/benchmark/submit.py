@@ -400,6 +400,24 @@ def convert_envs_to_str(env_vars: Dict[str, str]) -> str:
     return ','.join([f"{key}='{value}'" for key, value in env_vars.items()])
 
 
+def _aiperf_index_environment(env: dict[str, str]) -> dict[str, str]:
+    """Move package index settings out of the client command and into the job environment."""
+    indexes = {}
+    keys = {
+        "UV_INDEX", "UV_DEFAULT_INDEX", "UV_EXTRA_INDEX_URL", "PIP_INDEX_URL",
+        "PIP_EXTRA_INDEX_URL"
+    }
+    for key in list(env):
+        if key in keys or key.startswith("UV_INDEX_"):
+            if not key.isascii() or not key.isidentifier():
+                raise ValueError("Invalid package index variable name")
+            indexes[key] = str(env.pop(key))
+    # An image's UV_DEFAULT_INDEX takes precedence over uv's older alias.
+    if "UV_INDEX_URL" in indexes:
+        indexes.setdefault("UV_DEFAULT_INDEX", indexes.pop("UV_INDEX_URL"))
+    return indexes
+
+
 def replace_env_in_file(log_dir, file_path, env_var):
     with open(file_path, 'r', encoding='utf-8') as f:
         config_content = f.read()
@@ -966,12 +984,21 @@ def submit_job(config, log_dir, dry_run):
         "--no-container-mount-home --mpi=pmix --overlap -N 1 -n 1",
     ]
     # Append benchmark commands
+    job_env = os.environ.copy()
     if benchmark_config.get('enable_benchmark', True):
-        env_var = config['benchmark'].get('env_var', {})
-        benchmark_prefix = client_slurm_prefix + [
-            f"--export \"{convert_envs_to_str(env_var)}\""
-        ]
-        if benchmark_config.get('use_aiperf', False):
+        env_var = dict(config['benchmark'].get('env_var', {}))
+        use_aiperf = benchmark_config.get('use_aiperf', False)
+        indexes = _aiperf_index_environment(env_var) if use_aiperf else {}
+        exports = ','.join(
+            filter(None, [convert_envs_to_str(env_var), *indexes]))
+        benchmark_prefix = client_slurm_prefix + [f'--export "{exports}"']
+        if indexes:
+            # Only the client srun sees these values under the names that pip and uv read.
+            for key, value in indexes.items():
+                job_env[f"AIPERF_{key}"] = value
+                benchmark_prefix.insert(0, f'{key}="$AIPERF_{key}"')
+            benchmark_prefix.append(f"--container-env={','.join(indexes)}")
+        if use_aiperf:
             benchmark_cmd = [
                 f"bash {os.path.join(script_dir, 'run_benchmark_aiperf.sh')}",
                 f"'{env_config['model_path']}' '{benchmark_config['dataset_file']}' {benchmark_config['multi_round']} {gen_num} '{benchmark_config['concurrency_list']}' {benchmark_config['streaming']} '{log_dir}' {disagg_server_hostname} {disagg_server_port} {ucx_warmup_requests}",
@@ -1101,7 +1128,7 @@ def submit_job(config, log_dir, dry_run):
     else:
         # Submit the job
         try:
-            subprocess.run(cmd, check=True)
+            subprocess.run(cmd, check=True, env=job_env)
         except subprocess.CalledProcessError as e:
             print(f"Error submitting job: {e}", file=sys.stderr)
             sys.exit(1)

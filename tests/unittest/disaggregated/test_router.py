@@ -19,7 +19,7 @@ import pytest
 from llmapi.apps.render_helpers import use_harmony_vocab
 from utils.llm_data import llm_datasets_root, llm_models_root
 
-from tensorrt_llm.llmapi.disagg_utils import RouterConfig
+from tensorrt_llm.llmapi.disagg_utils import RouterConfig, ServerRole
 from tensorrt_llm.runtime.kv_cache_hash import (hash_v1_block_key,
                                                 truncate_sha256_hash_to_int64)
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
@@ -1229,6 +1229,90 @@ async def test_kv_cache_aware_router_discards_routed_blocks_on_failure(servers):
 
     assert await _kv_state(router, server).matched_tokens(
         info["block_hashes"], hash_algo=info["hash_algo"]) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role,delegated", [(ServerRole.GENERATION, False),
+                                            (ServerRole.GENERATION, True),
+                                            (ServerRole.CONTEXT, False)])
+async def test_cache_credit_requires_matching_ids(monkeypatch, role, delegated):
+    """Routing estimates can differ from the prompt a worker receives."""
+    owner = KvCacheAwareRouter(server_role=role,
+                               servers=["gen"],
+                               use_tokens=True,
+                               tokens_per_block=2)
+    monkeypatch.setattr(owner, "_poll_server_on_finish", mock.Mock())
+    state = _kv_state(owner, "gen")
+    if delegated:
+        frontend = KvCacheAwareRouter(server_role=ServerRole.GENERATION,
+                                      servers=["gen"],
+                                      tokens_per_block=2)
+        router = CoordinatorDelegatingRouter("http://coordinator", frontend,
+                                             "generation")
+
+        async def select(payload):
+            server, info, _ = await owner.get_next_server_by_key(
+                payload["routing_key"], req_id=payload["req_id"])
+            return {"server": server, "info": info}
+
+        monkeypatch.setattr(router, "_post_select", select)
+        monkeypatch.setattr(router, "_ensure_finish_workers", mock.Mock())
+    else:
+        frontend = router = owner
+    estimate = [1, 2, 3, 4, 5]
+    tokenize = mock.Mock(return_value=[estimate])
+    monkeypatch.setattr(frontend, "_tokenize", tokenize)
+    prompts = ["raw text", [4, 5], [5, 4, 3, 2, 1], estimate]
+    for req_id, prompt in enumerate(prompts):
+        req = CompletionRequest(model="m", prompt="raw text")
+        _, info = await router.get_next_server(req, req_id=req_id)
+        assert info["match_length"] == 0
+        assert info["num_tokens"] == len(estimate)
+        if not delegated:
+            assert state.num_active_tokens() == len("raw text")
+        req.prompt = prompt
+        await router.finish_request(req, req_id=req_id)
+        if isinstance(router, CoordinatorDelegatingRouter):
+            key, success = router._finish_queue.get_nowait()[:2]
+            assert key == req_id
+            await owner.finish_request_by_id(key, success=success)
+        assert state.num_active_tokens() == state.num_active_requests() == 0
+        matched = await state.matched_tokens(info["block_hashes"])
+        assert matched == (4 if prompt == estimate else 0)
+    assert tokenize.call_count == len(prompts)
+
+
+@pytest.mark.asyncio
+async def test_generation_refund_uses_original_worker_and_charge(monkeypatch):
+    router = KvCacheAwareRouter(server_role=ServerRole.GENERATION,
+                                servers=["gen"],
+                                use_tokens=True,
+                                tokens_per_block=2)
+    monkeypatch.setattr(router, "_poll_server_on_finish", mock.Mock())
+    state = _kv_state(router, "gen")
+    request = CompletionRequest(model="m", prompt=[1, 2, 3])
+    with mock.patch.object(router,
+                           "_stash_routed_blocks",
+                           side_effect=ValueError("bad hash")):
+        with pytest.raises(ValueError, match="bad hash"):
+            await router.get_next_server(request)
+    assert state.num_active_tokens() == state.num_active_requests() == 0
+    await router.get_next_server(request)
+    assert state.num_active_tokens() == 3
+    request.prompt = "a longer text"
+    await router.finish_request(request, success=False)
+    await router.finish_request(request, success=False)
+    assert state.num_active_tokens() == state.num_active_requests() == 0
+    request.prompt = [1, 2, 3]
+    _, info = await router.get_next_server(request)
+    await router.mirror_servers([])
+    await router.mirror_servers(["gen"])
+    replacement = _kv_state(router, "gen")
+    assert replacement is not state
+    await router.finish_request(request)
+    for worker in (state, replacement):
+        assert worker.num_active_tokens() == worker.num_active_requests() == 0
+        assert await worker.matched_tokens(info["block_hashes"]) == 0
 
 
 @pytest.mark.asyncio

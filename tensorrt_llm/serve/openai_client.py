@@ -104,7 +104,7 @@ _COMPLETED_RESPONSES_STATUSES = frozenset(("completed", "incomplete"))
 
 
 class _TurnEndScan:
-    """How a stream's turn ended, for a router that sizes turns.
+    """Track a stream's terminal status for turn sizing and KV cache updates.
 
     `status` is "error" once an in-band error event starts, which a chat or completions worker sends
     before [DONE]. For a Responses stream it is the status in the terminal event's payload, once the
@@ -897,8 +897,12 @@ class OpenAIHttpClient(OpenAIClient):
         # start counts as a line start.
         tail = b"\n"
         keep = len(_SSE_DONE_TAIL) - 1
-        # Only a router that sizes turns reads how the turn ended.
-        turn_scan = _TurnEndScan() if self._sizes_turns() else None
+        track_blocks = (
+            self._role == ServerRole.GENERATION
+            and isinstance(request, CompletionRequest)
+            and getattr(self._router, "tracks_routed_blocks", False) is True
+        )
+        turn_scan = _TurnEndScan() if self._sizes_turns() or track_blocks else None
         try:
             renew_task = self._take_or_start_reservation_renewal(
                 request, req_id, started_at=placement_started_at
@@ -928,8 +932,13 @@ class OpenAIHttpClient(OpenAIClient):
                 # and cancellation. Individual HTTP attempts must not release it.
                 if not success:
                     self._metrics_collector.error_requests.inc()
+                # An in-band error can precede [DONE] on a successful HTTP stream.
+                cache_error = track_blocks and turn_scan is not None and turn_scan.status == "error"
                 await self._finish_request(
-                    request, success=success, req_id=req_id, turn_completed=turn_completed
+                    request,
+                    success=success and not cache_error,
+                    req_id=req_id,
+                    turn_completed=turn_completed,
                 )
 
     async def _post_with_retry(

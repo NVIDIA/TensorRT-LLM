@@ -701,6 +701,32 @@ class TestOpenAIHttpClient:
         )
 
     @pytest.mark.asyncio
+    async def test_kv_worker_error_before_done_does_not_credit_blocks(
+        self, mock_session, monkeypatch
+    ):
+        router = KvCacheAwareRouter(
+            server_role=ServerRole.GENERATION, servers=["gen"], tokens_per_block=2
+        )
+        monkeypatch.setattr(router, "_poll_server_on_finish", Mock())
+        metrics = MagicMock()
+        monkeypatch.setattr("tensorrt_llm.serve.openai_client.ClientMetricsCollector", metrics)
+        client = OpenAIHttpClient(router, ServerRole.GENERATION, session=mock_session)
+        req = CompletionRequest(model="m", prompt=[1, 2, 3], stream=True)
+        server, info = await router.get_next_server(req)
+
+        async def generate(*args):
+            yield _CHAT_ERROR[:10]
+            yield _CHAT_ERROR[10:] + _DONE
+
+        monkeypatch.setattr(client, "_post_with_retry", generate)
+        stream = await client.send_request(req, server=server)
+        assert b"".join([chunk async for chunk in stream]) == _CHAT_ERROR + _DONE
+        metrics.return_value.error_requests.inc.assert_not_called()
+        state = router._server_state[server]
+        assert state.num_active_requests() == 0
+        assert await state.matched_tokens(info["block_hashes"]) == 0
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("sizes_turns", [True, False], ids=["sizing_router", "other_router"])
     @pytest.mark.parametrize("case", _FINISH_CASES, ids=[case.id for case in _FINISH_CASES])
     async def test_finish_semantics_matrix(

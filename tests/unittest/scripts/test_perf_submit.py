@@ -18,6 +18,7 @@ import importlib.util
 import json
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 from pytest_split.algorithms import LeastDurationAlgorithm
@@ -148,6 +149,23 @@ def test_example_worker_environment_exports_positive_concurrency(example_submit_
     )
 
     assert worker_environment["TLLM_BENCHMARK_REQ_QUEUES_SIZE"] == "4301"
+
+
+def test_example_aiperf_index_stays_out_of_commands(
+    example_submit_module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config = example_submit_module.load_config(EXAMPLE_SUBMIT_PATH.with_name("config.yaml"))
+    index = "https://user:secret@mirror.test/simple"
+    config["benchmark"].update(use_aiperf=True, env_var={"UV_INDEX_URL": index})
+    submit = Mock()
+    monkeypatch.setattr(example_submit_module.subprocess, "run", submit)
+
+    example_submit_module.submit_job(config, str(tmp_path / "job"), dry_run=False)
+
+    command = (tmp_path / "job/client_cmds_base.sh").read_text()
+    assert "secret" not in command and "secret" not in str(submit.call_args.args)
+    assert "--container-env=UV_DEFAULT_INDEX" in command
+    assert submit.call_args.kwargs["env"]["AIPERF_UV_DEFAULT_INDEX"] == index
 
 
 def test_ci_submit_selects_same_least_duration_shard_as_pytest_split(

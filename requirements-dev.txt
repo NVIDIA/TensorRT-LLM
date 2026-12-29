@@ -82,7 +82,7 @@ opentelemetry-api>=1.26.0
 opentelemetry-exporter-otlp>=1.26.0
 rapidfuzz==3.14.5
 # The benchmark client requires Hub 1.x. Run it in a separate environment.
-uv>=0.8.17; python_version < "3.14"
+uv>=0.8.17
 # Use the same Uvicorn HTTP parser for server benchmarks.
 httptools>=0.8.0; python_version < "3.14"
 nanobind>=2.9.0

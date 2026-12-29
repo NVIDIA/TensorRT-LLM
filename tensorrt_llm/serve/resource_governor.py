@@ -175,6 +175,7 @@ class ResourceGovernor:
             messages,
             self.model_config,
             self.multimodal_server_config,
+            tokenizer=self.tokenizer,
             processor=self.input_processor,
         )
         rendered, _ = await render_conversation_with_media(

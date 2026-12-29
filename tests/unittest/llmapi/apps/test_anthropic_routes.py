@@ -1376,6 +1376,24 @@ def test_count_tokens_honours_the_server_chat_template(tmp_path):
     )
 
 
+def test_count_tokens_rejects_unsupported_mistral_server_template(tmp_path):
+    from test_common.mistral_tekken import load_tekken
+
+    resources = SimpleNamespace(
+        tokenizer=load_tekken("bundled").transformers_tokenizer,
+        chat_template="{{ bos_token }}{{ messages[0].content }}",
+    )
+    with isolated_serve_env(tmp_path) as env:
+        client = _count_tokens_client(env, resources)
+        response = client.post(
+            "/v1/messages/count_tokens",
+            json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}]},
+        )
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert "control tokens" in response.json()["error"]["message"]
+
+
 def test_count_tokens_rejects_a_malformed_request(tmp_path):
     with isolated_serve_env(tmp_path) as env:
         client = _count_tokens_client(env, _count_resources())

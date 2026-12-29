@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Adopted from
 # https://github.com/vllm-project/vllm/blob/200bbf92e8861e2458a6f90bca73f40cc3b1ad1f/benchmarks/backend_request_func.py
 # SPDX-License-Identifier: Apache-2.0
@@ -449,15 +450,17 @@ def get_tokenizer(
             trust_remote_code=trust_remote_code,
             **kwargs,
         )
+    from tensorrt_llm._tokenizer_metadata import tokenizer_backend
     from tensorrt_llm.tokenizer import TransformersTokenizer
 
     # The server's loader, so prompts are tokenized as the server tokenizes
     # them, including checkpoints AutoTokenizer alone cannot load.
-    return TransformersTokenizer.from_pretrained(
+    wrapper = TransformersTokenizer.from_pretrained(
         pretrained_model_name_or_path,
         trust_remote_code=trust_remote_code,
         **kwargs,
-    ).tokenizer
+    )
+    return tokenizer_backend(wrapper)
 
 
 ASYNC_REQUEST_FUNCS = {

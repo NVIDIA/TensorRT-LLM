@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from tensorrt_llm._tokenizer_metadata import tokenizer_backend
@@ -108,6 +109,13 @@ def _tokenizer_digest(tokenizer: Any) -> Dict[str, Any]:
     info["truncation_side"] = getattr(inner, "truncation_side", None)
     if getattr(tokenizer, "is_hub_tokenizer", False) is True:
         # Tekken file identity excludes the HF wrapper's encoding and truncation settings.
+        try:
+            identity = getattr(tokenizer, "encoding_identity", None)
+            if identity is not None:
+                info["encoding"] = identity
+        except OSError:
+            # A pinned snapshot can disappear after the worker loads it.
+            pass
         info["complete"] = False
         return info
     get_vocab = getattr(inner, "get_vocab", None)
@@ -231,8 +239,13 @@ def compute_fingerprint(res: "RenderResources") -> Dict[str, Any]:
                 "tokenizer": _tokenizer_digest(res.tokenizer),
             }
         )
+    # A plain completion uses the tokenizer without applying a chat template.
+    text_digest = None
+    if not res.use_harmony:
+        text_digest = _sha256({k: v for k, v in compared.items() if k != "templates"})
     return {
         "digest": _sha256(compared),
+        "text_digest": text_digest,
         "compared": compared,
         # Informational only: does not change the prompt token ids.
         "info": {"tool_parser": res.tool_parser, "reasoning_parser": res.reasoning_parser},
@@ -267,6 +280,35 @@ def fingerprints_match(local: Optional[Dict[str, Any]], remote: Optional[Dict[st
     return fingerprint_mismatch(local, remote) is None
 
 
+def handoff_fingerprints_match(
+    context: dict | None, workers: Iterable[dict | None], *, completion: bool
+) -> bool:
+    """Verify every worker that can encode a generation-first request."""
+    if not context or not _identity_complete(context):
+        return False
+    digest = context.get("digest")
+    if not digest or (completion and context["compared"].get("use_harmony")):
+        return False
+    text_digest = context.get("text_digest") if completion else None
+    for worker in workers:
+        if not worker:
+            return False
+        compared = worker.get("compared") or {}
+        if compared.get("use_harmony"):
+            if completion:
+                return False
+        elif (compared.get("tokenizer") or {}).get("complete") is not True:
+            return False
+        # Older workers publish only the full digest. Require an exact match in that case.
+        worker_digest = worker.get("digest")
+        if not worker_digest or (
+            worker_digest != digest
+            and (not text_digest or worker.get("text_digest") != text_digest)
+        ):
+            return False
+    return True
+
+
 def fingerprint_summary(fingerprint: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """The part of a fingerprint :func:`fingerprints_match` reads, small enough to publish.
 
@@ -278,6 +320,7 @@ def fingerprint_summary(fingerprint: Optional[Dict[str, Any]]) -> Optional[Dict[
     compared = fingerprint.get("compared") or {}
     return {
         "digest": fingerprint.get("digest"),
+        **({"text_digest": fingerprint["text_digest"]} if fingerprint.get("text_digest") else {}),
         "compared": {
             "use_harmony": bool(compared.get("use_harmony")),
             "tokenizer": {"complete": bool((compared.get("tokenizer") or {}).get("complete"))},

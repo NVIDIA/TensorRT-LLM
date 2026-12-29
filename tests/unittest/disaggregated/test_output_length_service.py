@@ -416,7 +416,7 @@ async def test_generation_first_stream_releases_the_context_server_without_a_sea
     service._ctx_client = AsyncMock()
     service._gen_client = AsyncMock()
     service._gen_client.send_request.side_effect = NoGenerationSeatError("no seat within 60 s")
-    request = CompletionRequest(model="m", prompt="hi", stream=True)
+    request = CompletionRequest(model="m", prompt=[1, 2], stream=True)
     with pytest.raises(NoGenerationSeatError):
         await service._send_disagg_request_gen_first(request)
     assert ctx_router._get_server_load("ctx:1") == 0 and ctx_router._req_routing_table == {}

@@ -476,9 +476,13 @@ class DisaggCoordinatorService(DisaggCoordinator):
             for key in ("match_length", "num_tokens", ROUTING_CONTENT_REQUIRED)
             if key in info
         }
-        disaggregated_params = info.get("server_info", {}).get("disaggregated_params")
+        server_info = info.get("server_info", {})
+        disaggregated_params = server_info.get("disaggregated_params")
         if disaggregated_params is not None:
             compact["server_info"] = {"disaggregated_params": disaggregated_params}
+        fingerprint = fingerprint_summary(server_info.get("render_fingerprint"))
+        if fingerprint is not None:
+            compact.setdefault("server_info", {})["render_fingerprint"] = fingerprint
         return compact
 
     async def get_disagg_request_id(self) -> int:

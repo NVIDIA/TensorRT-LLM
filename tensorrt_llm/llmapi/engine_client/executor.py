@@ -20,7 +20,7 @@ from typing import (TYPE_CHECKING, AsyncIterable, Dict, Generator, List,
 import numpy as np
 import torch
 
-from tensorrt_llm._tokenizer_metadata import hub_tokenizer_dir
+from tensorrt_llm._tokenizer_metadata import native_tokenizer_dir
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints import KvHintsInput
@@ -690,7 +690,7 @@ class GenerationExecutor(ABC):
 
             # Reuse a failed lookup too. The tokenizer object can name a different source.
             unresolved = args.get("unresolved_tokenizer")
-            source = hub_tokenizer_dir(tokenizer) or tokenizer_source(
+            source = native_tokenizer_dir(tokenizer) or tokenizer_source(
                 unresolved or args.get("tokenizer_dir"))
             if source is None:
                 source = tokenizer_source(getattr(llm_args, "tokenizer", None))

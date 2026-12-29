@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, Dict
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 import transformers
@@ -577,13 +578,22 @@ def test_batch_pixel_values(in_shapes, image_sizes, expected_out_shape):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("height, width", [(37, 91), (128, 256), (512, 512)])
+@pytest.mark.parametrize(
+    "crop, shapes, lengths, embedding_lengths",
+    [
+        pytest.param(True, [(112, 112)], [6], (4,), id="pil-crop"),
+        pytest.param(False, [(112, 112)], [20], (16,), id="fast"),
+        pytest.param(False, [(56, 112), (3, 91)], [10, 8], (8, 4), id="adjacent-numpy"),
+    ],
+)
 @torch.no_grad()
 def test_processor_get_num_tokens_per_image(
     tmp_path,
     mistral_small_3_1_24b_config,
-    height,
-    width,
+    crop,
+    shapes,
+    lengths,
+    embedding_lengths,
 ):
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
@@ -596,8 +606,15 @@ def test_processor_get_num_tokens_per_image(
         unk_token="[UNK]",
         additional_special_tokens=["[IMG]", "[IMG_BREAK]", "[IMG_END]"],
     )
+    image_processor = (
+        transformers.PixtralImageProcessorPil(
+            do_center_crop=True, crop_size={"height": 56, "width": 56}
+        )
+        if crop
+        else transformers.PixtralImageProcessor(size={"longest_edge": 140})
+    )
     processor = transformers.PixtralProcessor(
-        image_processor=transformers.PixtralImageProcessor(size={"longest_edge": 140}),
+        image_processor=image_processor,
         tokenizer=tokenizer,
         patch_size=_PATCH_SIZE,
         spatial_merge_size=config.spatial_merge_size,
@@ -609,17 +626,28 @@ def test_processor_get_num_tokens_per_image(
     process = create_input_processor_with_hash(input_processor)
 
     def encode(color):
-        image = Image.new("RGB", (width, height), color)
-        ids, extra = process(
-            {"prompt": "[IMG]", "multi_modal_data": {"image": [image]}},
-            tensorrt_llm.SamplingParams(),
-        )
+        images = [Image.new("RGB", (width, height), color) for height, width in shapes]
+        if len(images) > 1:
+            images = [np.array(image) for image in images]
+        with mock.patch.object(
+            processor.image_processor, "preprocess", wraps=processor.image_processor.preprocess
+        ) as preprocess:
+            ids, extra = process(
+                {"prompt": "[IMG]" * len(images), "multi_modal_data": {"image": images}},
+                tensorrt_llm.SamplingParams(),
+            )
+        preprocess.assert_called_once()
         assert input_processor.multimodal_hashing_supported
         assert extra is not None
         mm_input = extra["multimodal_input"]
         metadata = extra["multimodal_data"][MULTIMODAL_ENCODER_ITEM_METADATA_KEY]
-        assert mm_input.multimodal_lengths == [len(ids)]
-        assert metadata.output_embedding_lengths == (ids.count(processor.image_token_id),)
+        assert mm_input.multimodal_lengths == [
+            input_processor.get_num_tokens_per_image(image=item) for item in images
+        ]
+        assert sum(mm_input.multimodal_lengths) == len(ids)
+        assert sum(metadata.output_embedding_lengths) == ids.count(processor.image_token_id)
+        assert mm_input.multimodal_lengths == lengths
+        assert metadata.output_embedding_lengths == embedding_lengths
         return ids, mm_input.multimodal_hashes
 
     ids, hashes = encode("red")

@@ -28,7 +28,7 @@ import traceback
 from collections.abc import AsyncGenerator
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from tensorrt_llm._tokenizer_metadata import tokenizer_backend
+from tensorrt_llm._tokenizer_metadata import tokenizer_metadata_source
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor.request import LoRARequest, PromptAdapterRequest
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
@@ -211,14 +211,13 @@ class GrpcRequestManager:
                 if hasattr(self.llm.args, "model"):
                     config["model_path"] = str(self.llm.args.model)
 
-            model = getattr(self.llm, "_hf_model_config", None)
-            for source in (model, getattr(model, "text_config", None)):
-                vocab_size = getattr(source, "vocab_size", None)
-                if isinstance(vocab_size, int) and vocab_size > 0:
-                    config["vocab_size"] = vocab_size
-                    break
+            from tensorrt_llm._torch.pyexecutor.config_utils import resolve_vocab_size
+
+            vocab_size = resolve_vocab_size(getattr(self.llm, "_hf_model_config", None))
+            if isinstance(vocab_size, int) and vocab_size > 0:
+                config["vocab_size"] = vocab_size
             else:
-                tokenizer = tokenizer_backend(getattr(self.llm, "tokenizer", None))
+                tokenizer = tokenizer_metadata_source(getattr(self.llm, "tokenizer", None))
                 try:
                     config["vocab_size"] = int(getattr(tokenizer, "vocab_size", 0) or 0)
                 except NotImplementedError:

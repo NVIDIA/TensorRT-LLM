@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import base64
 import json
 import re
 import time
@@ -52,7 +53,7 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.openai_service import OpenAIService
 from tensorrt_llm.serve.output_length_predictor import RECORD_FLUSH_S, OutputLengthPriority
-from tensorrt_llm.serve.render.fingerprint import fingerprints_match
+from tensorrt_llm.serve.render.fingerprint import handoff_fingerprints_match
 from tensorrt_llm.serve.responses_utils import (
     ResponseHooks,
     UCompletionResponseOrGenerator,
@@ -249,15 +250,24 @@ class OpenAIDisaggregatedService(OpenAIService):
             # index prompt[0] on an empty list.
             if isinstance(request.prompt, list) and len(request.prompt) == 0:
                 raise ValueError("Disaggregated server does not support empty prompt list")
-            # Check if it's a list and contains integers
-            if type(request.prompt) is list and len(request.prompt) == 1:
+            # Unwrap a batch of one prompt. A single token must stay in its list.
+            if (
+                isinstance(request.prompt, list)
+                and len(request.prompt) == 1
+                and not isinstance(request.prompt[0], int)
+            ):
                 request.prompt = request.prompt[0]
-            elif not isinstance(request.prompt, list) or not all(
-                isinstance(x, int) for x in request.prompt
+            if not isinstance(request.prompt, str) and (
+                not isinstance(request.prompt, list)
+                or not request.prompt
+                or not all(isinstance(x, int) for x in request.prompt)
             ):
                 raise ValueError(
                     "Disaggregated server currently only supports single string prompt or list of integers in request"
                 )
+
+        if request.echo and not isinstance(request.prompt, str):
+            raise HTTPException(status_code=400, detail="echo requires a text prompt.")
 
         return await self._send_disagg_request(request, hooks)
 
@@ -475,7 +485,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                         )
                     finally:
                         await self._gen_router.finish_request(
-                            gen_reservation_req, req_id=gen_reservation_id
+                            gen_reservation_req, success=False, req_id=gen_reservation_id
                         )
                     gen_renew_task = None
                 if hooks:
@@ -740,6 +750,56 @@ class OpenAIDisaggregatedService(OpenAIService):
                         )
             return ctx_response
 
+    async def _reserve_matching_generation(
+        self,
+        request: CompletionRequest | ChatCompletionRequest,
+        req_id: int,
+        ctx_server: str,
+        ctx_info: dict,
+    ) -> str:
+        """Verify the workers that will independently encode the same prompt."""
+        completion = isinstance(request, CompletionRequest)
+        rejection = HTTPException(
+            status_code=400,
+            detail="Cannot verify text tokenization across context and generation workers. "
+            "Send prompt token IDs or use context-first scheduling.",
+        )
+        context = self._ctx_router.render_fingerprint(ctx_server)
+        ctx_metadata = ctx_info.get("server_info") or {}
+        if "render_fingerprint" in ctx_metadata or isinstance(
+            self._ctx_router, CoordinatorDelegatingRouter
+        ):
+            if not handoff_fingerprints_match(
+                context, [ctx_metadata.get("render_fingerprint")], completion=completion
+            ):
+                raise rejection
+        targets = self._gen_router.render_fingerprints()
+        if not targets or not handoff_fingerprints_match(
+            context, targets.values(), completion=completion
+        ):
+            raise rejection
+
+        # A delegate can select a new worker between two frontend membership updates.
+        server, info = await self._gen_router.get_next_server(request, req_id=req_id)
+        try:
+            metadata = info.get("server_info") or {}
+            if "render_fingerprint" in metadata or isinstance(
+                self._gen_router, CoordinatorDelegatingRouter
+            ):
+                selected = metadata.get("render_fingerprint")
+            else:
+                selected = self._gen_router.render_fingerprint(server)
+            if not handoff_fingerprints_match(
+                context,
+                [selected, self._ctx_router.render_fingerprint(ctx_server)],
+                completion=completion,
+            ):
+                raise rejection
+        except (Exception, asyncio.CancelledError):
+            await self._gen_router.finish_request(request, success=False, req_id=req_id)
+            raise
+        return server
+
     async def _send_disagg_request_gen_first(
         self, request: UCompletionRequest, hooks: Optional[ResponseHooks] = None
     ) -> UCompletionResponseOrGenerator:
@@ -759,6 +819,19 @@ class OpenAIDisaggregatedService(OpenAIService):
             # arrival->here = pre-ctx wait in the orchestrator/fleet.
             if hooks:
                 hooks.on_ctx_dispatch(request)
+            if (
+                isinstance(request, ChatCompletionRequest)
+                and request.prompt_token_ids is None
+                and request.prompt_token_ids_b64 is not None
+            ):
+                try:
+                    encoded = base64.b64decode(request.prompt_token_ids_b64, validate=True)
+                    if not encoded or len(encoded) % 4:
+                        raise ValueError("Expected one or more int32 token IDs.")
+                except ValueError as error:
+                    raise HTTPException(
+                        status_code=400, detail="Invalid prompt_token_ids_b64."
+                    ) from error
             ctx_req = self._get_ctx_request(request, disagg_request_id)
             ctx_server, ctx_server_info = await self._ctx_router.get_next_server(
                 ctx_req, req_id=disagg_request_id
@@ -768,21 +841,6 @@ class OpenAIDisaggregatedService(OpenAIService):
             # keeping GEN streaming, affinity and disaggregation settings separate.
             if isinstance(ctx_req, CompletionRequest):
                 assert isinstance(request, CompletionRequest)
-                if isinstance(ctx_req.prompt, str):
-                    # Generation starts before context can return its IDs.
-                    context = self._ctx_router.render_fingerprints().get(ctx_server)
-                    targets = self._gen_router.render_fingerprints()
-                    if (
-                        not context
-                        or (context.get("compared") or {}).get("use_harmony")
-                        or not targets
-                        or not all(fingerprints_match(context, fp) for fp in targets.values())
-                    ):
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Cannot verify text tokenization across context and generation "
-                            "workers. Send prompt token IDs or use context-first scheduling.",
-                        )
                 request.prompt = ctx_req.prompt
             elif ctx_req is not None:
                 assert isinstance(request, (ChatCompletionRequest, ResponsesRequest))
@@ -795,6 +853,19 @@ class OpenAIDisaggregatedService(OpenAIService):
                 ctx_server_info=ctx_server_info,
             )
             self._strip_gen_subagent_affinity(gen_req)
+            if need_ctx and (
+                (isinstance(gen_req, CompletionRequest) and isinstance(gen_req.prompt, str))
+                or (
+                    isinstance(gen_req, ChatCompletionRequest)
+                    and gen_req.prompt_token_ids is None
+                    and not gen_req.prompt_token_ids_b64
+                )
+            ):
+                if not ctx_server:
+                    raise HTTPException(status_code=400, detail="Missing context worker.")
+                gen_server = await self._reserve_matching_generation(
+                    gen_req, disagg_request_id, ctx_server, ctx_server_info or {}
+                )
         except (Exception, asyncio.CancelledError):
             if ctx_req is not None:
                 await self._ctx_router.finish_request(

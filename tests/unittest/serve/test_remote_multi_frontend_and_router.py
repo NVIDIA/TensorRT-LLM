@@ -415,6 +415,10 @@ async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error()
         },
         "http://ctx1:8000": {"disaggregated_params": {"encoded_opaque_state": "ticket-old"}},
     }
+    old = {"digest": "a", "compared": {"tokenizer": {"complete": True}}}
+    new = dict(old, digest="b")
+    for info in router._server_info.values():
+        info["render_fingerprint"] = old
     seen_timeouts: list[float | None] = []
 
     async def _fake_fetch(server: str, timeout: float | None) -> object:
@@ -422,7 +426,10 @@ async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error()
         assert not router._lock.locked()
         seen_timeouts.append(timeout)
         if server == "http://ctx0:8000":
-            return {"disaggregated_params": {"encoded_opaque_state": "ticket-v2"}}
+            return {
+                "disaggregated_params": {"encoded_opaque_state": "ticket-v2"},
+                "render_fingerprint": new,
+            }
         raise RuntimeError("transient error")
 
     router._fetch_server_info = AsyncMock(side_effect=_fake_fetch)
@@ -431,6 +438,10 @@ async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error()
     assert router.server_infos()["http://ctx0:8000"]["disaggregated_params"] == {
         "encoded_opaque_state": "ticket-v2"
     }
+    assert router.render_fingerprints() == {"http://ctx0:8000": new, "http://ctx1:8000": old}
+    router._fetch_server_info = AsyncMock(return_value={"render_fingerprint": "malformed"})
+    await router.refresh_server_infos()
+    assert router.render_fingerprints() == {"http://ctx0:8000": new, "http://ctx1:8000": old}
     # Missing kv_transfer_timeout_ms preserves the cached timeout.
     assert router.server_infos()["http://ctx0:8000"]["kv_transfer_timeout_ms"] == 30000
     # Failed refresh preserves the last known snapshot.
@@ -448,6 +459,8 @@ async def test_router_refresh_server_infos_updates_ticket_and_retains_on_error()
         "encoded_opaque_state": "ticket-v2"
     }
     assert router.server_infos()["http://ctx0:8000"]["kv_transfer_timeout_ms"] == 15000
+
+    assert router.render_fingerprints() == {"http://ctx0:8000": None, "http://ctx1:8000": None}
 
     # Non-dict JSON payloads are ignored rather than corrupting _server_info.
     router._fetch_server_info = AsyncMock(return_value=["not-a-dict"])

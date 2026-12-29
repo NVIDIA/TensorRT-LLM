@@ -99,6 +99,9 @@ def _make_service(schedule_style: str) -> OpenAIDisaggregatedService:
     fingerprint = {"digest": "shared", "compared": {"tokenizer": {"complete": True}}}
     ctx_router.render_fingerprints.return_value = {"ctx:9000": fingerprint}
     gen_router.render_fingerprints.return_value = {"gen:9001": fingerprint}
+    ctx_router.render_fingerprint.side_effect = ctx_router.render_fingerprints.return_value.get
+    gen_router.render_fingerprint.side_effect = gen_router.render_fingerprints.return_value.get
+    gen_router.get_next_server.return_value = ("gen:9001", {"server_info": {}})
     cluster._ctx_router = ctx_router
     cluster._gen_router = gen_router
     service = OpenAIDisaggregatedService(config, cluster, client_factory=_client_factory)
@@ -1517,6 +1520,128 @@ async def test_gen_first_requires_matching_text_tokenizers(generation_first_stre
     service._ctx_router.finish_request.assert_awaited_once()
     service._ctx_client.send_request.assert_not_called()
     service._gen_client.send_request.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gen_first_keeps_text_options_on_both_workers(
+    generation_first_stream_service, monkeypatch
+):
+    from tensorrt_llm.inputs.tokenization import tokenize_prompt
+    from tensorrt_llm.serve.render import fingerprint
+
+    class Tokenizer:
+        def __call__(self, text):
+            return {"input_ids": [1, 2, 3, 4, 5]}
+
+        def encode(self, text, *, add_special_tokens, truncation, max_length):
+            assert text == "hello" and truncation and not add_special_tokens
+            return self(text)["input_ids"][-max_length:]
+
+    service = generation_first_stream_service
+    resources = SimpleNamespace(
+        model_type="test",
+        extension=None,
+        use_harmony=False,
+        tokenizer=Tokenizer(),
+        input_processor=None,
+        custom_tokenizer=None,
+        tool_parser=None,
+        reasoning_parser=None,
+    )
+    monkeypatch.setattr(fingerprint, "_tokenizer_digest", lambda _: {"complete": True})
+    monkeypatch.setattr(fingerprint, "_resolved_templates", lambda res: res.template)
+    for router, server in [(service._ctx_router, "ctx:9000"), (service._gen_router, "gen:9001")]:
+        resources.template = server
+        fp = fingerprint.compute_fingerprint(resources)
+        router.render_fingerprints.return_value[server] = fingerprint.fingerprint_summary(fp)
+
+    kv = KvCacheAwareRouter(server_role=ServerRole.GENERATION, servers=[])
+    monkeypatch.setattr(kv, "_get_tokenizer", lambda _: resources.tokenizer)
+    monkeypatch.setattr(kv, "_write_back_decision", lambda *a, **kw: SimpleNamespace(allowed=True))
+
+    async def select(request, **kwargs):
+        assert kv._tokenize(request) == [[1, 2, 3, 4, 5]]
+        return "gen:9001", {"server_info": {"render_fingerprint": fp}}
+
+    service._gen_router.get_next_server.side_effect = select
+    request = CompletionRequest(
+        model="m", prompt="hello", echo=True, add_special_tokens=False, truncate_prompt_tokens=2
+    )
+    await service._send_disagg_request(request)
+    for client, server in [(service._ctx_client, "ctx:9000"), (service._gen_client, "gen:9001")]:
+        sent = client.send_request.await_args
+        assert sent.kwargs["server"] == server
+        wire = sent.args[0]
+        assert wire.prompt == "hello" and wire.echo
+        assert tokenize_prompt(
+            resources.tokenizer,
+            wire.prompt,
+            add_special_tokens=wire.add_special_tokens,
+            truncate_prompt_tokens=wire.truncate_prompt_tokens,
+        ) == [4, 5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [False, True])
+async def test_gen_first_rechecks_delegated_selection(generation_first_stream_service, missing):
+    from tensorrt_llm.serve.router import CoordinatorDelegatingRouter
+
+    service = generation_first_stream_service
+    changed = {"digest": "changed", "compared": {"tokenizer": {"complete": True}}}
+    info = DisaggCoordinatorService._compact_route_info(
+        {"server_info": {"render_fingerprint": None if missing else changed}}
+    )
+    delegated = AsyncMock(spec=CoordinatorDelegatingRouter)
+    delegated.render_fingerprints = service._gen_router.render_fingerprints
+    delegated.get_next_server.return_value = ("gen:9001" if missing else "new-gen:9002", info)
+    service._gen_router = delegated
+    request = CompletionRequest(model="m", prompt="hello")
+    with pytest.raises(HTTPException, match="Cannot verify text tokenization") as error:
+        await service._send_disagg_request(request)
+    assert error.value.status_code == 400
+    for router in (service._ctx_router, service._gen_router):
+        router.finish_request.assert_awaited_once_with(mock.ANY, success=False, req_id=42)
+    service._ctx_client.send_request.assert_not_called()
+    service._gen_client.send_request.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_buffer", [False, True])
+async def test_gen_first_chat_rejects_unverified_history(
+    generation_first_stream_service, invalid_buffer
+):
+    service = generation_first_stream_service
+    ctx = service._ctx_router.render_fingerprints.return_value["ctx:9000"]
+    ctx["text_digest"] = "same"
+    service._gen_router.render_fingerprints.return_value["gen:9001"] = dict(
+        ctx, digest="different-template"
+    )
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        prompt_token_ids_b64="AQ==" if invalid_buffer else None,
+    )
+    with pytest.raises(HTTPException) as error:
+        await service._send_disagg_request(request)
+    assert error.value.status_code == 400
+    if invalid_buffer:
+        service._ctx_router.get_next_server.assert_not_called()
+    else:
+        service._ctx_router.finish_request.assert_awaited_once()
+    service._gen_router.get_next_server.assert_not_called()
+    service._ctx_client.send_request.assert_not_called()
+    service._gen_client.send_request.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gen_first_preserves_single_token_prompt(generation_first_stream_service):
+    service = generation_first_stream_service
+    service.is_ready = AsyncMock(return_value=True)
+    await service.openai_completion(CompletionRequest(model="m", prompt=[11]))
+    for client in (service._ctx_client, service._gen_client):
+        assert client.send_request.await_args.args[0].prompt == [11]
+    with pytest.raises(HTTPException, match="echo requires a text prompt"):
+        await service.openai_completion(CompletionRequest(model="m", prompt=[11], echo=True))
 
 
 @pytest.mark.asyncio

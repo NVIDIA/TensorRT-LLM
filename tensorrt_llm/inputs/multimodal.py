@@ -1740,6 +1740,19 @@ def find_mm_token_lengths(
                 f"Input processor {type(input_processor).__name__} does not have 'get_num_tokens_per_{modality}' method required for multimodal hashing."
             )
 
+        if modality == "image" and hasattr(type(input_processor),
+                                           "get_num_tokens_per_image_size"):
+            image_data = (multimodal_data or {}).get("image")
+            if isinstance(image_data, _Mapping) and "image_sizes" in image_data:
+                sizes = image_data["image_sizes"]
+                if len(sizes) != len(items):
+                    raise ValueError("Expected one image size per image")
+                num_mm_tokens[modality] = [
+                    input_processor.get_num_tokens_per_image_size(*size)
+                    for size in sizes
+                ]
+                continue
+
         video_grid_thw_for_items = None
         if modality == "video" and video_grid_thw is not None:
             if len(items) == 1:

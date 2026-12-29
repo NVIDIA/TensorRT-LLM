@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
+from tensorrt_llm.inputs.utils import ChatRejectedError
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._base.chat_backend import ChatBackend
 from tensorrt_llm.serve._base.errors import (DialectNeutralError,
@@ -240,6 +241,10 @@ class AnthropicCountTokensServing:
                 return max(0, len(rendered.token_ids) - excluded)
 
             input_tokens = await asyncio.to_thread(_count)
+        except ChatRejectedError as error:
+            return anthropic_error_response(
+                sanitize_opaque_state_text(str(error)), "invalid_request_error",
+                400)
         except Exception:
             logger.error("count_tokens failed to render the prompt:\n"
                          f"{traceback.format_exc()}")

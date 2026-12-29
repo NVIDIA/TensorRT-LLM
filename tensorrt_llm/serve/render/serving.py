@@ -18,16 +18,8 @@ One :class:`ServingRender` backs both ways of exposing rendering over HTTP: the
 routes mounted on a normal ``trtllm-serve`` worker and the standalone CPU-only
 renderer process.
 
-Supported integration. The render routes are *routing-only rendering* for a consumer
-such as the Dynamo EPP: it reads ``token_ids`` to compute KV-cache block hashes, forwards
-the original request unchanged, and leaves the worker to render it. Such a consumer does
-not use ``schema_version``. When the renderer's ``render_fingerprint`` differs from a
-worker's (both on ``GET /server_info``, compared once when the worker is admitted), the ids
-are an estimate and routing quality, not correctness, is what is at stake. A consumer that
-wants the worker to execute the ids without rendering uses the worker's existing token-in
-routes (``/v1/completions`` with token ids as the prompt, ``/v1/chat/completions`` with
-``prompt_token_ids``); there is no separate execution endpoint here. A named ``tool_choice``
-is the exception, as the ``request`` it echoes shows: the worker renders that request itself.
+See :class:`RenderedRequest` for the response contract. Use the token IDs for
+placement. Send each returned request unchanged to the inference worker.
 """
 
 from __future__ import annotations

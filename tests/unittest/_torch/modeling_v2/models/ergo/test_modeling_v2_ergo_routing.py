@@ -14,11 +14,11 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.configs import ErgoConfig
+from tensorrt_llm._torch.configs.ergo import get_ergo_rope_theta
 from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, modeling_v2_resolve
-from tensorrt_llm._utils import get_hf_rope_theta
 from tensorrt_llm.llmapi.llm_args import (
     ColdPageQuantizationCompressionConfig,
     DSparkDecodingConfig,
@@ -167,9 +167,13 @@ def test_native_ergo_config_preserves_the_route_and_window() -> None:
     release = _ergo_config()
     native = HFErgoConfig.from_dict(release.to_dict())
     restored = ErgoConfig.from_dict(native.to_dict())
-    for config in (release, restored):
+    zero = _ergo_config(local_attention_window=0)
+    zero.local_attention_window = 256
+    assert _qualified(modeling_v2_resolve(_model_config(zero), _llm_args())) == _TARGET
+    assert get_layer_attention_window(zero, 0) == 256
+    for config in (release, native, restored):
         assert _qualified(modeling_v2_resolve(_model_config(config), _llm_args())) == _TARGET
-        assert get_hf_rope_theta(config) == 1000000.0
+        assert get_ergo_rope_theta(config) == 1000000.0
         assert config.local_attention_window == get_layer_attention_window(config, 0) == 512
         assert get_layer_attention_window(config, 3) is None
         config.local_attention_window = 256
@@ -577,6 +581,11 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
         ),
         (dict(rope_theta=None), r"rope_theta None \(a positive rope_theta"),
         (dict(rope_parameters=dict(full_attention=dict(rope_type="default"))), "no RoPE"),
+        (dict(partial_rotary_factor=0.5), "no scaling"),
+        (
+            dict(rope_parameters=dict(sliding_attention=dict(partial_rotary_factor=0.5))),
+            "no scaling",
+        ),
         (dict(local_attention_window=0), "local_attention_window"),
         (dict(global_attention_every_n_layers=2), "global_attention_every_n_layers"),
         (dict(layer_types=["full_attention"] * 64), "layer_types"),
@@ -604,6 +613,8 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
         "linear-rope-for-a-layer-type",
         "no-rope-base",
         "full-layer-rope",
+        "partial-rotation",
+        "partial-sliding-rotation",
         "empty-window",
         "wrong-global-interval",
         "wrong-layer-types",
@@ -633,7 +644,7 @@ def test_a_rope_field_that_scales_nothing_matches(config_kwargs, theta):
     """The route takes the config, and the base the ModelCore reads from it is the declared one."""
     config = _model_config(_ergo_config(**config_kwargs))
     assert _qualified(modeling_v2_resolve(config, _llm_args())) == _TARGET
-    assert get_hf_rope_theta(config.pretrained_config) == theta
+    assert get_ergo_rope_theta(config.pretrained_config) == theta
 
 
 @pytest.mark.parametrize(

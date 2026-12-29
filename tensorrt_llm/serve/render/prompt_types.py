@@ -102,21 +102,10 @@ class ReasoningParserKwargs(BaseModel):
 
 
 class RenderedRequest(BaseModel):
-    """What a render route returns: the prompt token ids plus what a consumer needs to use them.
+    """Use the rendered token IDs for placement and send ``request`` unchanged to the worker.
 
-    Check the renderer and worker fingerprints from ``GET /server_info`` when a worker joins.
-    Equal digests alone do not establish that the worker would encode the same IDs.
-    Both fingerprints must identify the complete encoding for the request.
-    A Harmony chat fingerprint cannot verify plain text completions.
-    Routing consumers can always use ``token_ids`` as an estimate and forward the original request.
-
-    To have a worker execute the ids without rendering, use its existing token-in routes
-    rather than a dedicated endpoint: ``POST /v1/completions`` with ``token_ids`` as the
-    prompt, or ``POST /v1/chat/completions`` with the original body plus ``prompt_token_ids``
-    (the mechanism the router's write-back already uses), and only for a worker whose
-    ``render_fingerprint`` matches. A request with a named ``tool_choice`` is the exception: the
-    worker appends a forced tool-call prefix to the prompt it renders and rejects it together
-    with ``prompt_token_ids``, so send ``request`` as it is and let the worker render it.
+    Send one request for each completion prompt. Equal digests alone do not verify
+    the encoding or preserve text echo and named tool selection.
     """
 
     model_config = ConfigDict(extra="forbid")

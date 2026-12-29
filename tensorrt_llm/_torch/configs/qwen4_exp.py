@@ -68,6 +68,24 @@ def _flatten_qwen4_exp_rope(fields: dict[str, object]) -> None:
             fields["rope_scaling"] = rope_scaling
 
 
+def split_qwen4_exp_overrides(model_kwargs: dict, *, composite: bool) -> tuple[dict, dict]:
+    """Apply the complete layer schedule before Transformers validates its length."""
+    remaining = dict(model_kwargs)
+    text = dict(remaining.pop("text_config", None) or {})
+    schedule = {}
+    for name in ("num_hidden_layers", "layer_types", "full_attention_interval"):
+        if name in remaining:
+            schedule[name] = remaining.pop(name)
+        if name in text:
+            schedule[name] = text.pop(name)
+    if text:
+        if composite:
+            remaining["text_config"] = text
+        else:
+            remaining.update(text)
+    return schedule, remaining
+
+
 def normalize_qwen4_exp_layer_types(fields: dict[str, object]) -> None:
     """Map QSA layer names to the label the Qwen3Next runtime uses."""
     layer_types = fields.get("layer_types")
@@ -114,7 +132,9 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
                 kwargs["intermediate_size"] = top_k * moe_inter + shared
         kwargs.pop("model_type", None)
         super().__init__(**kwargs)
-        self.partial_rotary_factor = (self.rope_parameters or {}).get("partial_rotary_factor")
+        self.partial_rotary_factor = (self.rope_parameters or {}).get(
+            "partial_rotary_factor", getattr(self, "partial_rotary_factor", None)
+        )
 
 
 class Qwen4ExpVisionConfig(PretrainedConfig):

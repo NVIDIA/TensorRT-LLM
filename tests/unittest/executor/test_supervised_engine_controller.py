@@ -1001,7 +1001,7 @@ def test_fingerprint_parity_and_eos_union(tmp_path, monkeypatch):
     (tmp_path / "generation_config.json").write_text('{"eos_token_id":[2,7]}')
     files = {
         "tokenizer.json": '{"model":{"vocab":{"a":0}},"added_tokens":[{"content":"b","id":1}]}',
-        "tokenizer_config.json": '{"bos_token":"a","eos_token":"b"}',
+        "tokenizer_config.json": '{"bos_token":"a","eos_token":"b","pad_token":"a"}',
         "generation_config.json": '{"eos_token_id":[5,1]}',
     }
     tokenizer = SimpleNamespace(vocab_size=2, bos_token_id=0, eos_token_id=1)
@@ -1043,6 +1043,8 @@ def test_fingerprint_parity_and_eos_union(tmp_path, monkeypatch):
     assert restored.tokenizer == expected.to_proto()
     assert restored.model.vocab_size == 32
     assert restored.model.bos_token_id == 0
+    assert restored.model.HasField("pad_token_id")
+    assert restored.model.pad_token_id == 0
     assert list(restored.model.eos_token_ids) == [9, 2, 7, 1]
 
 

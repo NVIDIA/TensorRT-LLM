@@ -38,7 +38,7 @@ from starlette.routing import Mount
 from transformers import AutoProcessor
 
 from tensorrt_llm._startup import _StartupTimer
-from tensorrt_llm._tokenizer_metadata import tokenizer_backend
+from tensorrt_llm._tokenizer_metadata import tokenizer_metadata_source
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.checkpoint_format import CheckpointFormat
@@ -1473,12 +1473,15 @@ class OpenAIServer:
                 and spec_config.spec_dec_mode.use_one_engine())
 
     def _logit_bias_vocab_size(self) -> int:
-        for config in (self.model_config,
-                       getattr(self.model_config, "text_config", None)):
-            vocab_size = getattr(config, "vocab_size", None)
-            if vocab_size is not None:
-                return int(vocab_size)
-        return int(tokenizer_backend(self.tokenizer).vocab_size)
+        from tensorrt_llm._torch.pyexecutor.config_utils import \
+            resolve_vocab_size
+
+        for config in (getattr(self.generator, "_hf_model_config",
+                               None), self.model_config):
+            vocab_size = resolve_vocab_size(config)
+            if isinstance(vocab_size, int) and vocab_size > 0:
+                return vocab_size
+        return int(tokenizer_metadata_source(self.tokenizer).vocab_size)
 
     def _validate_internal_disagg_request(
             self, request, raw_request: Optional[Request]) -> None:
@@ -3047,6 +3050,7 @@ class OpenAIServer:
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    tokenizer=self.tokenizer,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
                     resolve_media=resolve_media,
@@ -3062,6 +3066,7 @@ class OpenAIServer:
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    tokenizer=self.tokenizer,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
                     resolve_media=resolve_media,
@@ -3116,7 +3121,8 @@ class OpenAIServer:
                         injected_chat_template_kwargs=request.
                         injected_chat_template_kwargs,
                         forced_prefix=forced_tool_begin_prefix,
-                        prefer_native_ids=prefer_native_ids_for_chat(
+                        prefer_native_ids=not prompt_embeds_parts
+                        and prefer_native_ids_for_chat(
                             conversation,
                             render_resources.input_processor,
                             disaggregated_params=disaggregated_params,
@@ -3432,6 +3438,7 @@ class OpenAIServer:
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    tokenizer=self.tokenizer,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
                 )
@@ -3444,6 +3451,7 @@ class OpenAIServer:
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    tokenizer=self.tokenizer,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
                 )

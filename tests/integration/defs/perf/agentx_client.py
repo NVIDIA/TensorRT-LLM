@@ -155,8 +155,6 @@ def _client_env() -> dict[str, str]:
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
     env.pop("BASH_ENV", None)
-    if index := env.get("PIP_INDEX_URL"):
-        env["UV_DEFAULT_INDEX"] = index
     return env
 
 

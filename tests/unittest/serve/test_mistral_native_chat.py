@@ -230,8 +230,10 @@ def test_chat_parsing(model_type):
 
 
 def test_cached_tekken_text_chat():
+    from tensorrt_llm.inputs.utils import rendered_hf_chat_template_source
     from tensorrt_llm.serve.render.chat import render_conversation
     from tensorrt_llm.serve.render.prompt_embeds import resource_continuation
+    from tensorrt_llm.tokenizer import TransformersTokenizer
 
     tokenizer = load_tekken("bundled")
     tokenizer._hub_reload_spec = (
@@ -242,16 +244,19 @@ def test_cached_tekken_text_chat():
     )
     backend = tokenizer.transformers_tokenizer
     resources = SimpleNamespace(
-        model_type="mistral",
+        model_type="mixtral",
         tokenizer=tokenizer,
         processor=None,
         default_chat_template=None,
         input_processor=None,
     )
 
-    async def render(messages, **kwargs):
+    async def render(messages, *, embeds=None, **kwargs):
         conversation, media, counts, _ = parse_chat_messages_coroutines(
-            messages, _config("mistral")
+            messages,
+            _config(resources.model_type),
+            tokenizer=resources.tokenizer,
+            prompt_embeds_parts=embeds,
         )
         await media
         return await render_conversation(
@@ -259,30 +264,118 @@ def test_cached_tekken_text_chat():
             conversation=conversation,
             mm_placeholder_counts=counts,
             add_generation_prompt=True,
-            prefer_native_ids=True,
+            prefer_native_ids=not embeds,
             **kwargs,
         )
 
-    messages = [
-        {"role": "developer", "content": "Be concise."},
-        {"role": "user", "content": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}]},
-    ]
-    expected = backend.apply_chat_template(
-        [{"role": "system", "content": "Be concise."}, messages[1]],
-        return_dict=False,
-        add_generation_prompt=True,
+    user = {
+        "role": "user",
+        "content": [{"type": "text", "text": "h"}, {"type": "text", "text": "i"}],
+    }
+    developer = {"role": "developer", "content": "Be concise."}
+    assistant = {"role": "assistant", "content": "OK."}
+    hi = [{"role": "user", "content": "hi"}]
+    block_template = "Note:{% for m in messages %}{% for part in m.content %}[{{ part.text }}]{% endfor %}{% endfor %}"
+    for resources.tokenizer in (tokenizer, TransformersTokenizer(backend), backend):
+        for messages in ([user], [developer, user], [*_HI, developer, user]):
+            expected = backend.apply_chat_template(messages, return_dict=False)
+            assert asyncio.run(render(messages)).token_ids == expected
+            assert (
+                asyncio.run(render(messages, truncate_prompt_tokens=2)).token_ids == expected[-2:]
+            )
+            special = asyncio.run(render(messages, add_special_tokens=True))
+            assert special.token_ids == backend.build_inputs_with_special_tokens(expected)
+        for limit, ids in [(1, [1]), (3, [1, 8101, 4])]:
+            result = asyncio.run(
+                render(
+                    hi,
+                    truncate_prompt_tokens=limit,
+                    add_special_tokens=True,
+                    chat_template_kwargs={"return_tensors": "np"},
+                )
+            )
+            assert result.token_ids == ids
+        with pytest.raises(ChatRejectedError):
+            asyncio.run(render([*_HI, assistant, developer, user]))
+        with pytest.raises(ChatRejectedError):
+            asyncio.run(render([*_HI, {"role": "tool", "content": "oops", "tool_call_id": "abc"}]))
+        assert asyncio.run(render([user], chat_template=block_template)).text == "Note:[h][i]"
+        assert (
+            asyncio.run(render([developer, user], chat_template=block_template)).text
+            == "Note:[Be concise.][h][i]"
+        )
+        assert resource_continuation(resources)(" hi") == backend.encode(
+            " hi", add_special_tokens=False
+        )
+
+    resources.tokenizer = tokenizer
+    template = "{{ bos_token }}{{ messages[0].content }}{{ eos_token }}"
+    assert (
+        rendered_hf_chat_template_source(
+            tokenizer=tokenizer, processor=None, chat_template=template
+        )
+        == template
     )
-    assert asyncio.run(render(messages)).token_ids == expected
-    assert asyncio.run(render(messages, truncate_prompt_tokens=2)).token_ids == expected[-2:]
-    special = asyncio.run(render(messages, add_special_tokens=True))
-    assert special.token_ids == backend.build_inputs_with_special_tokens(expected)
-    template = "{{ bos_token }}{{ messages[0].content }}"
-    assert asyncio.run(render(_HI, chat_template=template)).text == backend.bos_token + "Hi."
-    assert resource_continuation(resources)(" hi") == backend.encode(
-        " hi", add_special_tokens=False
+    for unsupported in (template, "[INST]{{ messages[0].content }}[/INST]"):
+        with pytest.raises(ChatRejectedError, match="control tokens"):
+            asyncio.run(render(_HI, chat_template=unsupported))
+    with pytest.raises(ChatRejectedError, match="chat_template_kwargs"):
+        asyncio.run(render(_HI, chat_template_kwargs={"chat_template": template}))
+
+    conditional = (
+        "{% for m in messages %}{% if m.role != 'developer' or bos_token != '<s>' %}"
+        "{{ m.role }}:{{ m.content }}|{% endif %}{% endfor %}"
     )
+    for options, role in (({}, "system"), ({"bos_token": ""}, "developer")):
+        result = asyncio.run(
+            render([developer, *_HI], chat_template=conditional, chat_template_kwargs=options)
+        )
+        assert result.text == f"{role}:Be concise.|user:Hi.|"
+
+    call = {
+        "role": "assistant",
+        "content": [],
+        "tool_calls": [
+            {"type": "function", "id": "abcdefghi", "function": {"name": "f", "arguments": "{}"}}
+        ],
+    }
+    reply = {"role": "tool", "tool_call_id": "abcdefghi", "content": "ok"}
+    history = [user, call, reply]
+    assert asyncio.run(render(history)).token_ids == backend.apply_chat_template(
+        history, return_dict=False
+    )
+    call["content"] = [{"type": "text", "text": ""}]
     with pytest.raises(ChatRejectedError):
-        asyncio.run(render([*_HI, {"role": "tool", "content": "oops", "tool_call_id": "abc"}]))
+        asyncio.run(render(history))
+
+    call["content"] = user["content"]
+    mixed = (
+        "{% for m in messages %}{% if m.tool_calls %}{{ m.content|trim }}"
+        "{% else %}{{ m.content|map(attribute='text')|join(sep) }}{% endif %};{% endfor %}"
+    )
+    result = asyncio.run(
+        render(
+            [*history, {**user, "role": "assistant"}],
+            chat_template=mixed,
+            chat_template_kwargs={"sep": "|"},
+        )
+    )
+    assert result.text == "h|i;h\ni;ok;h|i;"
+
+    user["content"].insert(1, {"type": "text", "text": ""})
+    assert asyncio.run(render([user], chat_template=block_template)).text == "Note:[h][][i]"
+    user["content"].insert(2, {"type": "prompt_embeds", "data": "xyz"})
+    for template in (None, block_template):
+        embeds = []
+        result = asyncio.run(
+            render([user], embeds=embeds, chat_template=template, add_special_tokens=True)
+        )
+        assert len(embeds) == 1 and result.text.count(embeds[0].marker) == 1
+
+    backend._mode = type(backend.mode).finetuning
+    for limit, ids in [(1, [2]), (3, [1, 4, 2])]:
+        result = asyncio.run(render(hi, truncate_prompt_tokens=limit, add_special_tokens=True))
+        assert result.token_ids == ids
 
 
 @pytest.fixture(scope="module")

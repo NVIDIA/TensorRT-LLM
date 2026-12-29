@@ -84,6 +84,7 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.configs.ergo import get_ergo_rope_theta
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import step_contract_enabled
@@ -102,7 +103,7 @@ from tensorrt_llm._torch.models.modeling_speculative import (
     get_draft_model,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
-from tensorrt_llm._utils import get_hf_rope_theta, mpi_disabled
+from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -391,9 +392,7 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
             "normalized"
         )
 
-        # Where Transformers 5 keeps it: `rope_theta`, or `rope_parameters` once the config holds
-        # a rope dict. `route()` declines a config that declares none.
-        self.theta = get_hf_rope_theta(cfg)
+        self.theta = get_ergo_rope_theta(cfg)
         self.window = int(cfg.local_attention_window)
         every = int(cfg.global_attention_every_n_layers)
         self.is_local = [(i + 1) % every != 0 for i in range(cfg.num_hidden_layers)]

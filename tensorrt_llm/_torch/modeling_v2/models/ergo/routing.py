@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 
-from tensorrt_llm._utils import get_hf_rope_theta
+from tensorrt_llm._torch.configs.ergo import get_ergo_rope_theta
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes, tp_reaches_across_nodes
@@ -260,9 +260,7 @@ def route(
     layer_types = getattr(pretrained_config, "layer_types", None)
     dense = getattr(pretrained_config, "num_dense_blocks", None)
     mlp_types = getattr(pretrained_config, "mlp_layer_types", None)
-    # The base the ModelCore rotates the positions by, read as it reads it: Transformers 5
-    # keeps it in `rope_parameters` once the config holds a rope dict. 0 stands for unset.
-    rope_theta = get_hf_rope_theta(pretrained_config, default=0.0)
+    rope_theta = get_ergo_rope_theta(pretrained_config)
     # It rotates by that base alone, so a scaling in either field would run unscaled.
     ropes = {
         name: rope
@@ -270,6 +268,10 @@ def route(
         if (rope := getattr(pretrained_config, name, None)) is not None
     }
     rope_unscaled = all(_rope_is_unscaled(rope, rope_theta) for rope in ropes.values())
+    partial = getattr(pretrained_config, "partial_rotary_factor", None)
+    if partial is not None and partial != 1:
+        ropes["partial_rotary_factor"] = partial
+        rope_unscaled = False
     expert_quant = _expert_quant_method(pretrained_config)
     # The architecture options the ModelCore implements, at the values the checkpoint leaves
     # unset: no scale on the global-attention layers, experts routed the DeepSeek way, each

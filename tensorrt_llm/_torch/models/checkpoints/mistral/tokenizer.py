@@ -198,15 +198,6 @@ class MistralTokenizer(TransformersTokenizer):
         if not isinstance(self.tokenizer, (Tekkenizer, SentencePieceTokenizer)):
             raise TypeError(f"Unsupported tokenizer: {type(self.tokenizer)}")
 
-        # Reverse order to ensure that the lowest token id is kept. The vocab keys each id
-        # by its piece as written (convert_ids_to_tokens may return bytes for streaming).
-        self._vocab_dict = {
-            self.tokenizer.id_to_piece(i): i
-            for i in range(self.transformers_tokenizer.vocab_size - 1, -1, -1)
-        }
-        # Sort the dict for convenience
-        self._vocab_dict = dict(sorted(self._vocab_dict.items(), key=lambda x: x[1]))
-
         # Cache special tokens for faster access.
         self._special_token_ids = self._get_special_token_ids()
         self._special_token_ids_set = set(self._special_token_ids)
@@ -689,8 +680,61 @@ class MistralTokenizer(TransformersTokenizer):
         return self.transformers_tokenizer.vocab_size
 
     @property
-    def clean_up_tokenization_spaces(self):
-        return False
+    def clean_up_tokenization_spaces(self) -> bool:
+        return self.is_hub_tokenizer and self.transformers_tokenizer.clean_up_tokenization_spaces
+
+    def trtllm_decode_incrementally(
+        self,
+        token_ids: list[int],
+        prev_text: str | None = None,
+        states: dict | None = None,
+        *,
+        flush: bool = False,
+        skip_special_tokens: bool = False,
+        clean_up_tokenization_spaces: bool | None = None,
+        spaces_between_special_tokens: bool = True,
+        hold_trailing_whitespace: bool = False,
+    ) -> tuple[str, dict]:
+        if not self.is_hub_tokenizer:
+            return super().trtllm_decode_incrementally(
+                token_ids,
+                prev_text,
+                states,
+                flush=flush,
+                skip_special_tokens=skip_special_tokens,
+                clean_up_tokenization_spaces=clean_up_tokenization_spaces,
+                spaces_between_special_tokens=spaces_between_special_tokens,
+                hold_trailing_whitespace=hold_trailing_whitespace,
+            )
+
+        # A skipped control token still separates two UTF-8 byte runs in Tekken.
+        pending = (states or {}).get("pending_ids", [])
+        pending.extend(token_ids)
+        if skip_special_tokens and not prev_text:
+            # Only the start of the full response can have a Voxtral language prefix.
+            text = self.decode(
+                pending, skip_special_tokens=True, clean_up_tokenization_spaces=False
+            )
+            if not flush and (
+                "lang:".startswith(text) or (text.startswith("lang:") and len(text) < 7)
+            ):
+                return "", {"pending_ids": pending}
+        else:
+            policy = SpecialTokenPolicy.IGNORE if skip_special_tokens else SpecialTokenPolicy.KEEP
+            text = self.mistral.decode(pending, special_token_policy=policy)
+        cleanup = clean_up_tokenization_spaces
+        if cleanup is None:
+            cleanup = self.clean_up_tokenization_spaces
+        # HF cleanup can remove the space before punctuation or a contraction.
+        if not flush and (
+            text.endswith("�")
+            or (hold_trailing_whitespace and text and text[-1].isspace())
+            or (cleanup and text.endswith((" ", " '", " 'r", " 'v", " n", " n'")))
+        ):
+            return prev_text or "", {"pending_ids": pending}
+        if cleanup:
+            text = self.clean_up_tokenization(text)
+        return (prev_text or "") + text, {}
 
     def hf_decode_incrementally(
         self,

@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from tensorrt_llm._tokenizer_metadata import tokenizer_backend
+from tensorrt_llm._tokenizer_metadata import native_tokenizer_dir, tokenizer_metadata_source
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.logger import logger
 
@@ -96,6 +96,16 @@ def _tokenizer_metadata(root: Path | None) -> dict[str, object]:
     return metadata
 
 
+def _load_tekken_backend(path: Path):
+    from transformers.tokenization_mistral_common import MistralCommonBackend
+
+    try:
+        return MistralCommonBackend(tokenizer_path=path)
+    except (AttributeError, KeyError, TypeError) as exc:
+        # The native parser indexes the JSON fields before it validates their types.
+        raise ValueError(f"Invalid Tekken metadata in {path}: {exc}") from exc
+
+
 def populate_worker_model_metadata(
     worker: object,
     model: object,
@@ -178,7 +188,10 @@ def populate_worker_model_metadata(
         tokenizer = getattr(worker, "tokenizer", None)
     if tokenizer is None and not isinstance(source, (str, Path)):
         tokenizer = source
-    if tokenizer is None:
+    files_only = tokenizer is None
+    native_dir = native_tokenizer_dir(tokenizer)
+    tok_root = native_dir or tok_root
+    if files_only:
         metadata = _tokenizer_metadata(tok_root)
         tokenizer = SimpleNamespace(
             vocab_size=metadata.get("vocab_size", 0),
@@ -192,12 +205,15 @@ def populate_worker_model_metadata(
             ),
             pad_token_id=metadata.get("pad_token_id"),
         )
-    hf = tokenizer_backend(tokenizer)
-    if not caps.model.vocab_size:
-        try:
-            caps.model.vocab_size = _positive_int(getattr(hf, "vocab_size", None))
-        except NotImplementedError:
-            pass
+    hf = tokenizer_metadata_source(tokenizer)
+    ids = {
+        name: getattr(hf, name, None) for name in ("bos_token_id", "eos_token_id", "pad_token_id")
+    }
+    if native_dir is not None and any(value is None for value in ids.values()):
+        metadata = _tokenizer_metadata(native_dir)
+        for name, value in ids.items():
+            if value is None:
+                ids[name] = metadata.get(name)
     for name in ("bos_token_id", "pad_token_id"):
         if caps.model.HasField(name):
             continue
@@ -205,7 +221,7 @@ def populate_worker_model_metadata(
             generation.get(name),
             config.get(name),
             getattr(pretrained, name, None),
-            getattr(hf, name, None),
+            ids[name],
         ):
             if type(value) is int and 0 <= value < (1 << 31):
                 setattr(caps.model, name, value)
@@ -216,13 +232,21 @@ def populate_worker_model_metadata(
             config.get("eos_token_id"),
             getattr(pretrained, "eos_token_id", None),
             generation.get("eos_token_id"),
-            getattr(hf, "eos_token_id", None),
+            ids["eos_token_id"],
         ):
             values = src if isinstance(src, (list, tuple)) else [src]
             eos_ids.extend(value for value in values if type(value) is int)
         caps.model.eos_token_ids.extend(dict.fromkeys(eos_ids))
     if not preserve_existing and not caps.HasField("tokenizer"):
         try:
+            if (
+                files_only
+                and tok_root is not None
+                and (tok_root / "tekken.json").is_file()
+                and not (tok_root / "tokenizer.json").is_file()
+            ):
+                # Infer native vocabulary only for the fingerprint. Preserve model stop IDs.
+                tokenizer = _load_tekken_backend(tok_root / "tekken.json")
             fingerprint = compute_local_tokenizer_fingerprint(
                 tokenizer, root, tokenizer_dir=tok_root
             )

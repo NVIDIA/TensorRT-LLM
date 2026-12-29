@@ -900,13 +900,56 @@ def is_kimi_k3_multimodal_config(config_dict: dict) -> bool:
 
 
 def is_qwen4_exp_multimodal_config(config_dict: dict) -> bool:
-    """Return whether a checkpoint contains the composite vision model."""
+    """Check the requested architecture before using the towers Transformers can supply."""
     text_config = config_dict.get("text_config")
     vision_config = config_dict.get("vision_config")
+    architectures = config_dict.get("architectures") or []
+    if architectures and architectures[0] in ("Qwen4ExpForCausalLM",
+                                              "Qwen4MoeForCausalLM"):
+        return False
     return (config_dict.get("model_type") in ("qwen4_exp", "qwen4_moe")
             and config_dict.get("language_model_only") is not True
             and isinstance(text_config, dict) and bool(text_config)
             and isinstance(vision_config, dict) and bool(vision_config))
+
+
+def _load_qwen4_exp_config(config_dict: dict,
+                           model_kwargs: dict) -> transformers.PretrainedConfig:
+    from tensorrt_llm._torch.configs import Qwen4ExpConfig, Qwen4ExpTextConfig
+    from tensorrt_llm._torch.configs.qwen4_exp import split_qwen4_exp_overrides
+
+    composite = is_qwen4_exp_multimodal_config({**config_dict, **model_kwargs})
+    if not composite and "num_hidden_layers" in config_dict:
+        text = dict(config_dict)
+    else:
+        text = dict(config_dict.get("text_config") or config_dict)
+    text.pop("text_config", None)
+    text.pop("vision_config", None)
+    dtype = _resolve_composite_torch_dtype(config_dict, text)
+    schedule, _ = split_qwen4_exp_overrides(model_kwargs, composite=composite)
+    if ("full_attention_interval" in schedule
+            or schedule.get("num_hidden_layers")
+            not in (None, text.get("num_hidden_layers"))):
+        text.pop("layer_types", None)
+    text.update(schedule)
+    text["architectures"] = ["Qwen4ExpForCausalLM"]
+    text["dtype"] = dtype
+    quant = _normalize_qwen4_exp_quantization_config(config_dict, text)
+    if quant is not None:
+        text["quantization_config"] = quant
+    if not composite:
+        return Qwen4ExpTextConfig.from_dict(text)
+
+    parent = dict(config_dict, text_config=text, dtype=dtype)
+    # A saved parent can still carry a copy of the previous text schedule.
+    for name in ("num_hidden_layers", "layer_types", "full_attention_interval"):
+        parent.pop(name, None)
+    parent["architectures"] = ["Qwen4ExpForConditionalGeneration"]
+    if quant is not None:
+        parent["quantization_config"] = dict(quant)
+    config = Qwen4ExpConfig.from_dict(parent)
+    config.num_attention_heads = config.text_config.num_attention_heads
+    return config
 
 
 def _normalize_qwen4_exp_quantization_config(
@@ -917,18 +960,13 @@ def _normalize_qwen4_exp_quantization_config(
     if not isinstance(quantization_config, dict):
         return None
 
-    from tensorrt_llm._torch.configs.qwen4_exp import \
-        normalize_qwen4_exp_layer_types
     from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen35ConfigCompat
 
     normalized = dict(quantization_config)
     modules = normalized.get("modules_to_not_convert")
     if isinstance(modules, list):
-        normalize_qwen4_exp_layer_types(text_config)
-        modules = Qwen35ConfigCompat._normalize_exclude_modules(modules)
-        modules = Qwen35ConfigCompat._add_qkvz_bf16_workaround(
-            text_config, modules)
-        normalized["modules_to_not_convert"] = sorted(set(modules))
+        normalized["modules_to_not_convert"] = (
+            Qwen35ConfigCompat._normalize_exclude_modules(modules))
     return normalized
 
 
@@ -1321,34 +1359,9 @@ def load_pretrained_config(model_name_or_path: str,
         text_dict = dict(config_dict.get("text_config") or config_dict)
         model_config = KimiLinearConfig.from_dict(text_dict)
         model_config.architectures = ["KimiLinearForCausalLM"]
-    elif is_qwen4_exp_multimodal_config(config_dict):
-        # Preserve the composite config for the VLM wrapper. The text-only
-        # branch below deliberately flattens the nested text config.
-        from tensorrt_llm._torch.configs import Qwen4ExpConfig
-        normalized_config = dict(config_dict)
-        text_dict = dict(config_dict["text_config"])
-        quantization_config = _normalize_qwen4_exp_quantization_config(
-            config_dict, text_dict)
-        if quantization_config is not None:
-            text_dict["quantization_config"] = dict(quantization_config)
-            normalized_config["text_config"] = text_dict
-            normalized_config["quantization_config"] = dict(quantization_config)
-        resolved_dtype = _resolve_composite_torch_dtype(config_dict, text_dict)
-        model_config = Qwen4ExpConfig.from_dict(normalized_config, **kwargs)
-        model_config.architectures = ["Qwen4ExpForConditionalGeneration"]
-        model_config.text_config.architectures = ["Qwen4ExpForCausalLM"]
-        model_config.text_config.torch_dtype = resolved_dtype
-        model_config.torch_dtype = resolved_dtype
     elif model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe",
                         "qwen4_moe_text"):
-        from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
-        text_dict = dict(config_dict.get("text_config") or config_dict)
-        quantization_config = _normalize_qwen4_exp_quantization_config(
-            config_dict, text_dict)
-        if quantization_config is not None:
-            text_dict["quantization_config"] = quantization_config
-        model_config = Qwen4ExpTextConfig.from_dict(text_dict)
-        model_config.architectures = ["Qwen4ExpForCausalLM"]
+        model_config = _load_qwen4_exp_config(config_dict, model_kwargs)
     elif model_type in ("apertus1p5", "apertus1p5_text"):
         # Apertus 1.5 runs text-only on the Apertus decoder; its image and
         # audio tokenizers are not supported.

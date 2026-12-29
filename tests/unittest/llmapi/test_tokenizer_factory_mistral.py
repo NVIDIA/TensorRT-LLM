@@ -407,6 +407,28 @@ def test_transformers_tokenizer_cold_hub_cache_skips_tekken_download(
             server_state["fail_once"].clear()
 
 
+def test_explicit_tekken_uses_only_the_requested_subfolder(tmp_path, local_hub_server):
+    repo_id, requests, state = local_hub_server
+    nested = json.loads(state["files"]["tekken.json"])
+    nested["config"]["default_vocab_size"] = 65536
+    state["files"]["nested/tekken.json"] = json.dumps(nested).encode()
+    options = dict(cache_dir=tmp_path, subfolder="nested", revision=state["commit_sha"])
+    online = tokenizer_factory(repo_id, mistral_format=True, force_download=True, **options)
+    offline = tokenizer_factory(repo_id, tokenizer_type="mistral", local_files_only=True, **options)
+    assert type(online) is type(offline) is MistralTokenizer
+    assert online.vocab_size == offline.vocab_size == 65536
+    assert online.encode(HF_TOKENIZER_TEXT) == offline.encode(HF_TOKENIZER_TEXT)
+    assert (
+        online.decode(
+            online.encode(PROMPT), skip_special_tokens=True, spaces_between_special_tokens=False
+        )
+        == PROMPT
+    )
+    assert [path for method, path in requests if method == "GET"] == [
+        f"/{repo_id}/resolve/{state['commit_sha']}/nested/tekken.json"
+    ]
+
+
 def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
     tmp_path_factory,
     local_hub_server,
@@ -640,10 +662,12 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         # - preserves mode='finetuning' and runtime-mutated model_max_length / truncation_side.
         driver_cache, _ = _make_hub_snapshot(
             "hf_mistral_driver_cache",
+            subfolder="nested",
             copy_names=("tekken.json", "tokenizer.json", "tokenizer_config.json"),
         )
         worker_cache, _ = _make_hub_snapshot(
             "hf_mistral_worker_cache",
+            subfolder="nested",
             copy_names=("config.json", "tekken.json", "tokenizer.json", "tokenizer_config.json"),
         )
         advanced_sha = "3333333333333333333333333333333333333333"
@@ -661,6 +685,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
             driver_tok = tokenizer_factory(
                 repo_id,
                 cache_dir=str(driver_cache),
+                subfolder="nested",
                 config=locked_cfg,
                 mistral_format=True,
                 token=secret_marker,
@@ -839,6 +864,23 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
             assert len(strict_calls) == 1
             assert strict_calls[0]["model"] == "org/strict-legacy"
             assert strict_calls[0]["subfolder"] == "nested"
+            (strict_snap / "tokenizer_config.json").write_text(
+                json.dumps(
+                    {
+                        "tokenizer_class": "_StrictLegacyTokenizer",
+                        "auto_map": {"AutoTokenizer": ["unused.NeverLoad", None]},
+                    }
+                )
+            )
+            registered = TransformersTokenizer.from_pretrained(
+                str(strict_snap.parent),
+                subfolder="nested",
+                config=PreTrainedConfig(),
+                trust_remote_code=True,
+            )
+            assert type(registered.tokenizer) is strict_cls
+            assert registered.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+            assert len(strict_calls) == 2
         finally:
             TOKENIZER_MAPPING._extra_content.pop(_StrictLegacyConfig, None)
             REGISTERED_TOKENIZER_CLASSES.pop("_StrictLegacyTokenizer", None)
@@ -952,6 +994,10 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
             "class CustomRevTokenizer(LlamaTokenizer):\n"
             "    REV_TAG = 'from-sub-root'\n"
             "    def __init__(self, **kwargs):\n"
+            "        assert kwargs['tokenizer_file']\n"
+            "        if kwargs.pop('merge_ab', False):\n"
+            "            kwargs['vocab']['ab'] = 6\n"
+            "            kwargs['merges'].append(('a', 'b'))\n"
             "        super().__init__(**kwargs)\n"
             "        self.pretokenizer = type(self.backend_tokenizer.pre_tokenizer).__name__\n"
             "        assert self.pretokenizer == 'ByteLevel'\n"
@@ -1022,6 +1068,41 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                 importlib.invalidate_caches()
 
         with _isolated_hf_modules_cache():
+            # The dynamic loader must fetch relative imports from the same directory.
+            server_state["files"] = {
+                "nested/tokenizer.json": orig_files["tokenizer.json"],
+                "nested/tokenizer_config.json": json.dumps(
+                    {"auto_map": {"AutoTokenizer": ["custom.NestedTokenizer", None]}}
+                ).encode(),
+                "nested/custom.py": (
+                    b"from transformers import PreTrainedTokenizerFast\n"
+                    b"from .helper import TAG\n"
+                    b"class NestedTokenizer(PreTrainedTokenizerFast):\n"
+                    b"    REV_TAG = TAG\n"
+                ),
+                "nested/helper.py": b"TAG = 'nested'\n",
+            }
+            options = dict(
+                subfolder="nested",
+                config=MistralConfig(),
+                revision=orig_sha,
+                cache_dir=tmp_path_factory.mktemp("nested_code"),
+                trust_remote_code=True,
+            )
+            try:
+                nested = tokenizer_factory(repo_id, **options)
+                assert nested.tokenizer.REV_TAG == "nested"
+                assert nested.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+                offline = tokenizer_factory(repo_id, local_files_only=True, **options)
+                assert offline.tokenizer.REV_TAG == "nested"
+                server_state["files"]["custom.py"] = b"from .layer_types import TAG\n"
+                with pytest.raises(ImportError, match="layer_types"):
+                    load_hf_tokenizer(
+                        repo_id, **dict(options, cache_dir=tmp_path_factory.mktemp("root_code"))
+                    )
+            finally:
+                server_state["files"] = orig_files
+
             for rev, extra_kw, expected_tag in (
                 ("pinned", {}, "from-pinned"),
                 ("sub_coloc", {"subfolder": "nested"}, "from-sub-coloc"),
@@ -1053,6 +1134,22 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                         assert loaded.tokenizer.pretokenizer == "ByteLevel"
                         assert loaded.encode("A b", add_special_tokens=False) == [3, 4, 5]
                         assert loaded.decode([3, 4, 5]) == "a b"
+            alternate = tmp_path_factory.mktemp("hf_alternate_byte_level") / "tokenizer.json"
+            custom_backend = Tokenizer(models.BPE(vocab={**vocab, "a": 5, "b": 3}, merges=[]))
+            custom_backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+            custom_backend.save(str(alternate))
+            custom_tok = tokenizer_factory(
+                custom_repo,
+                cache_dir=str(custom_cache),
+                revision="sub_root",
+                subfolder="nested",
+                config=MistralConfig(),
+                tokenizer_file=str(alternate),
+                merge_ab=True,
+                local_files_only=True,
+            )
+            assert custom_tok.encode("a b", add_special_tokens=False) == [5, 4, 3]
+            assert custom_tok.encode("ab", add_special_tokens=False) == [6]
             export = tmp_path_factory.mktemp("hf_export_byte_level")
             loaded.save_pretrained(str(export))
             restored = tokenizer_factory(str(export), config=MistralConfig())
@@ -1143,6 +1240,24 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                 "org/bert-with-tekken", cache_dir=str(bert_cache), local_files_only=True
             )
             assert bert_tok.encode(HF_TOKENIZER_TEXT) == [2, 5, 6, 7, 8, 9, 3]
+
+        # A cached negative config lookup must preserve the named HF provider.
+        (bert_snap / "config.json").unlink()
+        missing = bert_snap.parents[1] / ".no_exist" / orig_sha
+        missing.mkdir(parents=True)
+        (missing / "config.json").touch()
+        for name in ("BertTokenizer", "RobertaTokenizer"):
+            (bert_snap / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": name}))
+            if name == "BertTokenizer":
+                tok = tokenizer_factory(
+                    "org/bert-with-tekken", cache_dir=str(bert_cache), local_files_only=True
+                )
+                assert tok.encode(HF_TOKENIZER_TEXT) == [2, 5, 6, 7, 8, 9, 3]
+                (bert_snap / "vocab.txt").unlink()
+            with pytest.raises(RuntimeError, match="Incomplete tokenizer cache"):
+                tokenizer_factory(
+                    "org/bert-with-tekken", cache_dir=str(bert_cache), local_files_only=True
+                )
 
         # HF_HUB_OFFLINE=1 with a corrupt tekken.json must not switch load_hf_tokenizer to HF on retry.
         corrupt_cache, corrupt_snap = _make_hub_snapshot(

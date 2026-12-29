@@ -128,6 +128,7 @@ def test_probe_timeout_attempts_one_recovery(
     monkeypatch.setenv("PYTHONPATH", "/server")
     monkeypatch.setenv("BASH_ENV", "/server/setup.sh")
     monkeypatch.setenv("PIP_INDEX_URL", "https://mirror.test/simple")
+    monkeypatch.setenv("UV_INDEX_URL", "https://uv.test/simple")
     monkeypatch.delenv("UV_DEFAULT_INDEX", raising=False)
     monkeypatch.setenv("AGENTX_FORCE_REINSTALL", "1")
     monkeypatch.setenv("AGENTX_AIPERF_REF", "file:///tmp/aiperf.whl")
@@ -154,7 +155,8 @@ def test_probe_timeout_attempts_one_recovery(
     for call in install.call_args_list + run.call_args_list:
         env = call.kwargs["env"]
         assert "PYTHONPATH" not in env and "BASH_ENV" not in env
-        assert env["UV_DEFAULT_INDEX"] == "https://mirror.test/simple"
+        assert env["UV_INDEX_URL"] == "https://uv.test/simple"
+        assert "UV_DEFAULT_INDEX" not in env
     expected_timeouts = 1 if recovered_after_install else 2
     assert capfd.readouterr().out.count("import probe timed out after 120s") == expected_timeouts
 
