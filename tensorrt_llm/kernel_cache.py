@@ -38,8 +38,8 @@ starts afresh only the units of its caches.
   that ``load`` may replace again. After it copies FlashInfer builds, it gives the installed files
   that they compile an old mtime (:func:`settle_ninja_sources`). A process then gives the
   FlashInfer builds of its workspace that are older than the install an older mtime still, so that
-  ninja rebuilds them, unless a load after the install made the workspace's directory
-  (:func:`expire_old_builds`).
+  ninja rebuilds them, unless a load for the same installed files, after their install, made the
+  workspace's directory (:func:`expire_old_builds`).
 * ``store`` adds the units of the directory that the pool lacks, in a record of the job's own, and
   lists the units of the pool that the job read, which loads do not read. It does not add again a
   unit that the load copied and that a prune or a quarantine removed since, also when a library
@@ -98,7 +98,7 @@ import sysconfig
 import threading
 import time
 import traceback
-from collections.abc import Callable, Collection, Mapping, MutableMapping
+from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, TypeVar
 
@@ -133,6 +133,9 @@ GRACE_SECONDS = 24 * 3600
 PRUNED = ".pruned-"
 #: Marks a kernel cache directory that ``load`` made, which a later ``load`` may replace.
 MARKER = ".trtllm_kernel_cache.json"
+#: Key of :data:`MARKER` that gives, for each distribution of :attr:`Cache.ninja_sources`, the
+#: digest of the installed files that the load was for (:func:`_distribution_files`).
+MARKER_SOURCES = "ninja_sources"
 #: Lists, by type, the digest of each unit that ``load`` copied (:func:`_unit_digest`), in the
 #: kernel cache directory beside :data:`MARKER`.
 COPIED_UNITS = ".trtllm_kernel_cache_copied.json"
@@ -226,6 +229,8 @@ CACHES = (
     Cache("DG_JIT_CACHE_DIR", "deep_gemm", source_tree="deep_gemm/include"),
 )
 _CACHE_BY_ENV = {cache.env: cache for cache in CACHES}
+#: The distributions of :attr:`Cache.ninja_sources`.
+_NINJA_SOURCES = tuple(sorted({name for cache in CACHES for name in cache.ninja_sources}))
 
 #: Cache variables of ``TRTLLM_CACHE_DIR`` (``tensorrt_llm._bootstrap``) that the kernel cache
 #: directory does not hold, with the reason.
@@ -475,18 +480,25 @@ def _distribution_versions() -> dict[str, str]:
     return versions
 
 
+def _files_digest(rows: Iterable[tuple[str, str]]) -> str:
+    """A digest of ``(path in RECORD, recorded hash)`` rows, or ``"none"`` without rows."""
+    ordered = sorted(rows)
+    if not ordered:
+        return "none"
+    digest = hashlib.sha256()
+    for recorded_name, recorded in ordered:
+        digest.update(f"{recorded_name}\0{recorded}\n".encode())
+    return digest.hexdigest()[:16]
+
+
 def _distribution_files(name: str) -> str:
     """A digest of the files that the RECORD of distribution ``name`` lists with a hash.
 
     The digest is ``"none"`` when the distribution is not installed or has no RECORD.
     """
-    rows = sorted((recorded_name, recorded) for _, recorded_name, recorded in _record_rows(name))
-    if not rows:
-        return "none"
-    digest = hashlib.sha256()
-    for recorded_name, recorded in rows:
-        digest.update(f"{recorded_name}\0{recorded}\n".encode())
-    return digest.hexdigest()[:16]
+    return _files_digest(
+        (recorded_name, recorded) for _, recorded_name, recorded in _record_rows(name)
+    )
 
 
 def _check_owned(path: Path, info: os.stat_result | None = None) -> os.stat_result:
@@ -722,11 +734,26 @@ def settle_ninja_sources() -> tuple[int, int]:
     return settled, changed
 
 
-def _install_state(name: str) -> tuple[int, bool] | None:
-    """The mtime of the RECORD of distribution ``name``, and whether its files are settled.
+@dataclasses.dataclass(frozen=True)
+class _InstallState:
+    """The install of a distribution, as :func:`_install_state` reads it.
 
-    The install writes the RECORD. Some of the files that the RECORD lists with a hash are checked
-    for :data:`SOURCE_MTIME`, which :func:`settle_ninja_sources` gives them all.
+    Attributes:
+        installed: The mtime of its RECORD, which the install writes.
+        settled: Whether :func:`settle_ninja_sources` settled its files.
+        files: ``(path in RECORD, recorded hash)`` of each file that its RECORD lists with a hash.
+    """
+
+    installed: int
+    settled: bool
+    files: tuple[tuple[str, str], ...]
+
+
+def _install_state(name: str) -> _InstallState | None:
+    """The install of distribution ``name``, or None when its RECORD cannot be read.
+
+    Some of the files that the RECORD lists with a hash are checked for :data:`SOURCE_MTIME`, which
+    :func:`settle_ninja_sources` gives them all.
     """
     try:
         distribution = importlib.metadata.distribution(name)
@@ -734,16 +761,17 @@ def _install_state(name: str) -> tuple[int, bool] | None:
     except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
         return None
     record = None
+    files = []
     hashed = []
     for row in csv.reader(text.splitlines()):
         if not row:
             continue
         if row[0].endswith(".dist-info/RECORD"):
             record = row[0]
-        elif (
-            len(row) >= 2 and row[1].startswith("sha256=") and not row[0].endswith((".py", ".pyc"))
-        ):
-            hashed.append(row[0])
+        elif len(row) >= 2 and row[1].startswith("sha256="):
+            files.append((row[0], row[1]))
+            if not row[0].endswith((".py", ".pyc")):
+                hashed.append(row[0])
     if record is None:
         return None
     settled = False
@@ -759,7 +787,7 @@ def _install_state(name: str) -> tuple[int, bool] | None:
                 break
     except OSError:
         return None
-    return installed, settled
+    return _InstallState(installed, settled, tuple(files))
 
 
 def expire_old_builds(environ: Mapping[str, str] | None = None) -> int:
@@ -772,9 +800,10 @@ def expire_old_builds(environ: Mapping[str, str] | None = None) -> int:
     the FlashInfer workspace of ``environ`` that is older than the RECORD of a distribution of
     :attr:`Cache.ninja_sources` an mtime before :data:`SOURCE_MTIME`. Ninja then rebuilds it, as it
     does without settled files; other workspaces and the installed files do not change. The
-    workspace is ``$FLASHINFER_WORKSPACE_BASE``, or the home directory without it. A workspace in a
-    directory that a load made after the install keeps its builds: they are the load's copies, or
-    builds after it.
+    workspace is ``$FLASHINFER_WORKSPACE_BASE``, or the home directory without it. The nearest
+    directory with a :data:`MARKER`, the workspace or a parent, decides whether the workspace keeps
+    its builds. It keeps them when a load made that directory after the install, for the same
+    installed files (:data:`MARKER_SOURCES`). They are then the load's copies, or builds after it.
 
     Returns:
         How many builds got the older mtime.
@@ -786,11 +815,11 @@ def expire_old_builds(environ: Mapping[str, str] | None = None) -> int:
     builds = base / ".cache" / "flashinfer"
     if not os.path.isdir(builds):
         return 0
-    names = sorted({name for cache in CACHES for name in cache.ninja_sources})
-    states = [state for state in map(_install_state, names) if state is not None]
-    if not any(settled for _, settled in states):
+    states = {name: _install_state(name) for name in _NINJA_SOURCES}
+    found = [state for state in states.values() if state is not None]
+    if not any(state.settled for state in found):
         return 0
-    installed = max(mtime for mtime, _ in states)
+    installed = max(state.installed for state in found)
     for directory in (base, *base.parents):
         try:
             if not _exists(directory / MARKER):
@@ -799,7 +828,13 @@ def expire_old_builds(environ: Mapping[str, str] | None = None) -> int:
             continue
         marker = _read_marker(directory)
         if marker is not None and marker["loaded_at_ns"] >= installed:
-            return 0
+            sources = {
+                name: "none" if state is None else _files_digest(state.files)
+                for name, state in states.items()
+            }
+            if marker.get(MARKER_SOURCES) == sources:
+                return 0
+        break
     settled_ns = SOURCE_MTIME * 10**9
     expired = 0
     failed = []
@@ -1180,8 +1215,10 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
     from.
 
     The marker of ``dest`` lists, by type, the objects that were missing or damaged
-    (``bad_objects``), which :func:`publish_units` writes again or removes. :data:`COPIED_UNITS`
-    in ``dest`` lists the digest of each unit that the load copied.
+    (``bad_objects``), which :func:`publish_units` writes again or removes. After a load that
+    copied units, it also gives the installed files that the ninja builds are for
+    (:data:`MARKER_SOURCES`). :data:`COPIED_UNITS` in ``dest`` lists the digest of each unit that
+    the load copied.
 
     Returns:
         ``"warm:<name>"``, where ``<name>`` is the newest run that added units of these types, or
@@ -1238,7 +1275,8 @@ def load_pool(store: Path, dest: Path, timeout: float, reserve_bytes: int) -> tu
         free = shutil.disk_usage(dest.parent).free
         if free < total + reserve_bytes:
             raise StoreError(f"{free} bytes free for units of {total} bytes")
-        marker = _make_cache_dir(partial, {"store": str(store)})
+        sources = {name: versions[f"{name}-files"] for name in _NINJA_SOURCES}
+        marker = _make_cache_dir(partial, {"store": str(store), MARKER_SOURCES: sources})
         for _, base, files, _, _ in plan:
             for name in files:
                 (base / _relative(name)).parent.mkdir(parents=True, exist_ok=True)

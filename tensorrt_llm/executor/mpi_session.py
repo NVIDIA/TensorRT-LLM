@@ -277,6 +277,11 @@ def _mpi_pool_worker_options(
     elif explicit_workspace_override:
         # The override is user-owned, including in any further nested pool.
         env.pop(_FLASHINFER_WORKSPACE_MANAGED_ENV, None)
+    elif kernel_cache_root and env.get(
+            _FLASHINFER_WORKSPACE_ENV) == unified_root:
+        # Without workspaces per worker, the workspace of TRTLLM_CACHE_DIR also
+        # follows TRTLLM_KERNEL_CACHE_DIR, as in trtllm-llmapi-launch.
+        env[_FLASHINFER_WORKSPACE_ENV] = kernel_cache_root
     return env, python_args
 
 

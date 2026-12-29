@@ -457,9 +457,10 @@ when `FLASHINFER_WORKSPACE_BASE` names a directory outside `--dir`. After that
 change, each process that imports TensorRT-LLM examines its FlashInfer
 workspace, also without `TRTLLM_KERNEL_CACHE_DIR`. Each build there that is
 older than the `RECORD` of FlashInfer or TVM FFI gets an mtime before
-2000-01-01. Ninja then builds it again. The builds in a directory that `load`
-made after the install stay current: they are the copies of that load, or newer
-builds. Other workspaces and the installed files keep their mtimes.
+2000-01-01. Ninja then builds it again. A directory that `load` made after the
+install, for the same files of FlashInfer and TVM FFI, keeps its builds. They
+are the copies of that load, or newer builds. The nearest directory that `load`
+made decides. Other workspaces and the installed files keep their mtimes.
 `store` adds the units that the pool lacks, each file once by its SHA-256, and
 lists which units of the pool the job read, apart from the records that `load`
 reads. It does not add again a unit that the job loaded and that a prune or a
@@ -626,7 +627,8 @@ the slots are then under the `flashinfer` directory of `TRTLLM_KERNEL_CACHE_DIR`
 or in that workspace without it. The value that `TRTLLM_CACHE_DIR` gives,
 `$TRTLLM_CACHE_DIR/flashinfer`, is not explicit either: with
 `TRTLLM_KERNEL_CACHE_DIR` set, the slots are under its `flashinfer` directory.
-A cache variable in the environment overrides of an MPI pool is explicit, also
+Without slots (`TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`), the processes then
+use that directory. A cache variable in the environment overrides of an MPI pool is explicit, also
 when it has that value. An explicitly configured `FLASHINFER_CUBIN_DIR` is propagated
 unchanged to every rank and is the way to share downloaded artifacts between
 ranks; populate it before the multi-rank launch, either by installing the
