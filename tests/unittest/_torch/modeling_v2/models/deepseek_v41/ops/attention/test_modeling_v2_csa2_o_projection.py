@@ -116,3 +116,46 @@ def test_fp8_in_cells(cell, certifying):  # noqa: F811
     assert got.shape == ref.shape == (m, s["n"]) and got.dtype == torch.bfloat16
     print(f"csa2_o_projection_fp8_in rel RMS {cell.why}: {_rel(got, ref):.4f}")
     assert _rel(got, ref) < 3e-2, _rel(got, ref)
+
+
+def test_sm103_o_projection_tuning(monkeypatch):
+    """Only a tuned decode pair may select two tiles. Capture reuses the winner."""
+    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+    from tensorrt_llm._torch.modules import low_m_gemm
+
+    if not low_m_gemm.sm103_dense_available(torch.device("cuda", torch.cuda.current_device())):
+        pytest.skip("requires an SM103 build and device")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    gen = torch.Generator(device=DEV).manual_seed(45)
+    args, scales = _inputs(dict(m=6, g=1, r=1024, d=4096, n=5120), gen)
+    tiles = []
+    project = low_m_gemm.fp8_grouped_lowm
+
+    def record(*args, **kwargs):
+        tiles.append(kwargs.get("n_tiles", 1))
+        return project(*args, **kwargs)
+
+    def run():
+        return csa2_o_projection(*args, wo_b_scale=scales)
+
+    monkeypatch.setattr(low_m_gemm, "fp8_grouped_lowm", record)
+    AutoTuner.get().clear_cache()
+    with flashinfer_mxfp8_decode_graph_capture():
+        ref = run()
+        assert tiles == [1]
+        tiles.clear()
+        with autotune():
+            run()
+        assert set(tiles) == {1, 2}
+        assert torch.equal(run(), ref)
+        winner = tiles[-1]
+        tiles.clear()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = run()
+        assert tiles == [winner]
+        args[0].normal_(generator=gen)
+        graph.replay()
+        monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+        assert torch.equal(out, run())
+        assert tiles[-1] == 1

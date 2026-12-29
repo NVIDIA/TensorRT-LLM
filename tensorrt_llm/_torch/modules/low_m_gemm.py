@@ -1085,8 +1085,8 @@ def sm103_router_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
     )
 
 
-def sm103_o_a_two_tiles(rows: int, weight: torch.Tensor) -> bool:
-    """Use two N tiles only for the six-row TP8 O-A projection."""
+def sm103_o_a_two_tiles_supported(rows: int, weight: torch.Tensor) -> bool:
+    """Offer two N tiles only for the six-row TP8 O-A projection."""
     return (
         rows == 6
         and weight.shape == (1, 1024, 4096)

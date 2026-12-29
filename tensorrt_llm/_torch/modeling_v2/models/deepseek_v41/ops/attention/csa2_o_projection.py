@@ -26,6 +26,12 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
+from tensorrt_llm._torch.autotuner import (
+    AutoTuner,
+    OptimizationProfile,
+    TunableRunner,
+    TuningConfig,
+)
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from .csa2_mxfp8_linear import SMALL_M_ROWS, _dequant, _lowm_fits, _quantized_gemm
@@ -70,6 +76,36 @@ def requantize_block128(weight: torch.Tensor):
     )
     expanded = scale.repeat_interleave(_BLOCK, 0).repeat_interleave(_BLOCK, 1)
     return (w / expanded)[:r, :c].to(torch.float8_e4m3fn).contiguous(), scale.contiguous()
+
+
+class _LowMProjectionRunner(TunableRunner):
+    """Time the low-M pair together so the O-A schedule accounts for PDL overlap with O-B."""
+
+    primes_cached_tactics = True
+    tuning_config = TuningConfig(cold_l2_flush_bytes=256 << 20)
+
+    def get_valid_tactics(
+        self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
+    ) -> list[int]:
+        return [1, 2]
+
+    def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1, **kwargs) -> torch.Tensor:
+        from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm, mxfp8_lowm_linear
+
+        att, pos, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale = inputs
+        g, r, d = wo_a.shape
+        latent = fp8_grouped_lowm(
+            att,
+            wo_a.view(g * r, d),
+            wo_a_scale.view(g * r // _BLOCK, d // _BLOCK),
+            r,
+            inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
+            n_tiles=2 if tactic == 2 else 1,
+        )
+        return mxfp8_lowm_linear(latent, wo_b, wo_b_scale)
+
+
+_LOW_M_PAIR = _LowMProjectionRunner()
 
 
 class Csa2OProjection(OpWrapper):
@@ -194,19 +230,20 @@ class Csa2OProjection(OpWrapper):
             and _lowm_fits(m, g * r, d, wo_a)
             and _lowm_fits(m, wo_b.shape[0], g * r, wo_b)
         ):
-            from tensorrt_llm._torch.modules.low_m_gemm import (
-                fp8_grouped_lowm,
-                mxfp8_lowm_linear,
-                sm103_o_a_two_tiles,
-            )
+            from tensorrt_llm._torch.modules.low_m_gemm import sm103_o_a_two_tiles_supported
 
-            latent = fp8_grouped_lowm(
-                att if att.is_contiguous() else att.contiguous(), wo_a.view(g * r, d),
-                wo_a_scale.view(g * r // _BLOCK, d // _BLOCK), r,
-                inverse_rope=(pos, cos_sin.view(-1, 2, 32), _HEAD_DIM),
-                n_tiles=2 if sm103_o_a_two_tiles(m, wo_a) else 1,
-            )  # fmt: skip
-            y = mxfp8_lowm_linear(latent, wo_b, wo_b_scale)
+            inputs = [att.contiguous(), pos, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale]
+            runner = _LOW_M_PAIR
+            tactic = -1
+            if wo_b.shape == (5120, 1024) and sm103_o_a_two_tiles_supported(m, wo_a):
+                _, tactic = AutoTuner.get().choose_one(
+                    "trtllm::dsv41_sm103_o_projection",
+                    [runner],
+                    runner.tuning_config,
+                    inputs,
+                    lookup_only=torch.cuda.is_current_stream_capturing(),
+                )
+            y = runner(inputs, tactic=tactic)
             return y if out is None else out.copy_(y)
         if m <= SMALL_M_ROWS:
             data, scales = inverse_rope_block128_small_m(

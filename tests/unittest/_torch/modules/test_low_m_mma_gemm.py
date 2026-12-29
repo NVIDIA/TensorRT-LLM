@@ -518,7 +518,7 @@ def test_sm103_low_m_dispatch(monkeypatch):
     from tensorrt_llm._torch.custom_ops.torch_custom_ops import Sm103RouterGemmRunner
     from tensorrt_llm._torch.modules.low_m_gemm import (
         sm103_dense_available,
-        sm103_o_a_two_tiles,
+        sm103_o_a_two_tiles_supported,
         sm103_router_supported,
     )
 
@@ -537,8 +537,8 @@ def test_sm103_low_m_dispatch(monkeypatch):
         assert (1 in runner.get_valid_tactics([x[:rows], weight], OptimizationProfile())) == (
             rows in (2, 6)
         )
-        assert sm103_o_a_two_tiles(rows, wo_a) == (rows == 6)
-    assert not sm103_o_a_two_tiles(6, wo_a.expand(2, -1, -1))
+        assert sm103_o_a_two_tiles_supported(rows, wo_a) == (rows == 6)
+    assert not sm103_o_a_two_tiles_supported(6, wo_a.expand(2, -1, -1))
     assert not sm103_router_supported(x[:, :-1], weight)
     misaligned = x.new_empty((6 * 5120 + 8,))[8:].view_as(x)
     assert not sm103_router_supported(misaligned, weight)
@@ -551,7 +551,7 @@ def test_sm103_low_m_dispatch(monkeypatch):
         rtol=1e-3,
     )
     monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
-    assert not sm103_o_a_two_tiles(6, wo_a)
+    assert not sm103_o_a_two_tiles_supported(6, wo_a)
     assert 1 not in runner.get_valid_tactics([x, weight], OptimizationProfile())
     # A cached native winner must fall back when PDL is disabled.
     monkeypatch.setattr(
