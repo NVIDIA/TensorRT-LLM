@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import gc
-import multiprocessing
 import os
 import pickle  # nosec B403
 import socket
@@ -55,7 +54,8 @@ from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
                     RequestError, RequestRejectedError, SupervisedWorkerConfig,
-                    WorkerCommIpcAddrs, _check_collective_rpc_guard)
+                    WorkerCommIpcAddrs, _check_collective_rpc_guard,
+                    _postproc_pool_context)
 from .worker_process_monitor import capture_worker_process_identity
 from .zmq_wire.transport import StrictProtoWireError, get_zmq_wire_mode
 
@@ -639,19 +639,6 @@ def _maybe_disable_worker_gc() -> None:
         if "TORCH_DYNAMO_RUN_GC_AFTER_COMPILE" not in os.environ:
             import torch._dynamo.config
             torch._dynamo.config.run_gc_after_compile = False
-
-
-def _postproc_pool_context() -> Optional[multiprocessing.context.BaseContext]:
-    """Return the multiprocessing context of the postprocess worker pool.
-
-    A postprocess worker must be a forked copy of this process. With another
-    start method, each worker is a new interpreter that imports the package
-    again in the environment of an MPI rank. On a platform that has no
-    ``fork`` start method, return ``None``, which selects the default context.
-    """
-    if "fork" in multiprocessing.get_all_start_methods():
-        return multiprocessing.get_context("fork")
-    return None
 
 
 def _terminate_postproc_pools(pools: Sequence[ProcessPoolExecutor]) -> None:

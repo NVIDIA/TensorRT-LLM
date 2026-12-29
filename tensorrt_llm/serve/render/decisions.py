@@ -104,7 +104,9 @@ class LargePromptEncodeGate:
 
         fut.add_done_callback(_on_done)
         try:
-            return await asyncio.shield(fut)
+            # WAR for CPython gh-156321: shield reports handled exceptions.
+            await asyncio.wait((fut,))
+            return fut.result()
         except asyncio.CancelledError:
             cancelled.set()
             if fut.done() and not fut.cancelled():

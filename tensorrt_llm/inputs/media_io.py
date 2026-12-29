@@ -2177,8 +2177,9 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
         tracker = BaseMediaIO._work_tracker.get()
         if tracker is not None:
             tracker(future)
-            # Cancelling the waiter must not report completion before the thread exits.
-            return await asyncio.shield(future)
+            # WAR for CPython gh-156321: shield reports handled exceptions.
+            await asyncio.wait((future,))
+            return future.result()
         return await future
 
 

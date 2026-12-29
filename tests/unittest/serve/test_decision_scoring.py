@@ -884,7 +884,9 @@ async def test_prompt_token_limit_short_circuits_before_label_discovery(serve_en
 
 
 @pytest.mark.asyncio
-async def test_large_prompt_encode_gate_releases_on_worker_exit():
+async def test_large_prompt_encode_gate_releases_on_worker_exit(monkeypatch):
+    reports = []
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", reports.append)
     gate = LargePromptEncodeGate(max_concurrent=2, min_chars=10)
     small = await gate.run("short", lambda x: x + "!", "ok")
     assert small == "ok!"
@@ -899,6 +901,8 @@ async def test_large_prompt_encode_gate_releases_on_worker_exit():
     def block_worker(entered: threading.Event, release: threading.Event, tag: str) -> str:
         entered.set()
         assert release.wait(timeout=5.0)
+        if tag == "w1":
+            raise ValueError("late encode failure")
         return tag
 
     t1 = asyncio.create_task(gate.run(large_text, block_worker, entered_1, release_1, "w1"))
@@ -927,3 +931,4 @@ async def test_large_prompt_encode_gate_releases_on_worker_exit():
 
     release_2.set()
     assert await asyncio.wait_for(t2, timeout=5.0) == "w2"
+    assert reports == []

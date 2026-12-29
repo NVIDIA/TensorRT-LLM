@@ -45,7 +45,9 @@ def test_server_rejects_invalid_media_admission_environment(monkeypatch, value):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decode", [False, True])
 @pytest.mark.parametrize("fails", [False, True])
-async def test_cancelled_worker_retains_admission_until_thread_finishes(decode, fails):
+async def test_cancelled_worker_retains_admission_until_thread_finishes(decode, fails, monkeypatch):
+    reports = []
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", reports.append)
     admission = asyncio.Semaphore(1)
     await admission.acquire()
     lease = _PreparationLease(admission)
@@ -86,6 +88,7 @@ async def test_cancelled_worker_retains_admission_until_thread_finishes(decode, 
         admission.release()
         lease.close()
         assert admission._value == 1
+        assert reports == []
 
 
 def _fixture():
