@@ -79,8 +79,8 @@ class ErgoConfig(PretrainedConfig):
 
     def __init__(self, **kwargs: Any) -> None:
         local = kwargs.pop("local_attention_window", None)
-        if local is not None:
-            kwargs.setdefault("sliding_window", local)
+        if local is not None and kwargs.get("sliding_window") is None:
+            kwargs["sliding_window"] = local
         super().__init__(**normalize_ergo_rope(kwargs))
         if local is not None and local != self.sliding_window:
             self.__dict__["local_attention_window"] = local

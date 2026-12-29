@@ -497,6 +497,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/ergo/test_modeling_v2_ergo_config.py
   - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/test_modeling_v2_ergo_weight_table.py
   - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__default/test_modeling_v2_ergo_steps.py
+  - unittest/_torch/modeling_v2/models/ergo/ergo_mxfp4__sm_103__dep16/test_modeling_v2_ergo_admission.py
   - unittest/_torch/modeling_v2/models/ergo/ops/comm/test_modeling_v2_ergo_mnnvl_sum.py
   # The Kimi K3 SM107 targets' cpu_only cases: CuTe DSL hint tables, the FP4 MLA
   # decode plan geometry, each target's constants and model defaults, the routing
