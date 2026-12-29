@@ -42,6 +42,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BufferConfig,
     BufferId,
     CacheTierConfig,
+    GpuCacheTierConfig,
     HostMemBackingConfig,
     KVCacheManagerConfig,
     LayerId,
@@ -448,7 +449,7 @@ def test_apply_host_mem_backing_sets_strict_policy_only_when_resolved() -> None:
     )
     base = KVCacheManagerConfig(
         tokens_per_block=_TOKENS_PER_BLOCK,
-        cache_tiers=[],
+        cache_tiers=[GpuCacheTierConfig(quota=1 << 20)],
         layers=[],
         host_mem_backing=HostMemBackingConfig(),
     )
