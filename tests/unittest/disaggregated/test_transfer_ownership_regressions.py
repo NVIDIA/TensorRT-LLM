@@ -5921,6 +5921,45 @@ def test_bounce_registration_fast_path_sends_routed_ack_without_reload(monkeypat
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("tagged", [False, True])
+def test_retired_bounce_aux_skips_duplicate_but_replays_on_cancel(tagged):
+    rid = 142
+    sender, ctx = _make_bounce_ctx(rid, aux=True)
+    info = sender._get_req_info(rid)[0]
+    info.sleep_aware = tagged
+    meta = _bounce_aux_write_meta(ctx.send_aux(), rid)
+    meta.requires_destination_drain = True
+    meta.sleep_aware = tagged
+    ctx._kv_settled_peer_ranks.add(0)
+    dealer = Mock()
+    sender._get_result_dealer = Mock(return_value=dealer)
+    assert ctx.close()
+    tasks = sender._send_task_queues[0]
+    original = tasks.get_nowait()
+    assert original[1][0] == MessageType.AUX_AGENT_RESULT
+
+    sender._deliver_aux_to_agent(meta)
+    assert meta.task.is_done
+    dealer.send.assert_not_called()
+    assert tasks.empty()
+
+    cancel = [MessageType.CANCEL_SESSION, str(rid).encode(), b"gen", b"0"]
+    if tagged:
+        sender._registrar.self_rank_info = SimpleNamespace(instance_name="ctx", instance_rank=0)
+        cancel.extend([b"ctx", _KV_RESULT_REPORT_TOKEN])
+    sender._handle_cancel_session(cancel)
+    assert isinstance(tasks.get_nowait(), transfer_mod._SessionQuiescence)
+    assert tasks.get_nowait() == original
+    assert tasks.empty()
+
+    # A different publication still needs the missing-session fallback.
+    meta.kv_result_report_token = b"another-token-01"
+    sender._deliver_aux_to_agent(meta)
+    dealer.send.assert_called_once()
+    assert dealer.send.call_args.args[0][4] == meta.kv_result_report_token
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("drained_failure,aux", [(False, False), (True, False), (True, True)])
 def test_lost_bounce_result_lets_retirement_settle_the_peer(monkeypatch, drained_failure, aux):
     rid = 141

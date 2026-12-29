@@ -2919,12 +2919,34 @@ class Sender(SenderBase):
             f"slice_id={write_meta.slice_id}, agent_result={agent_result}"
         )
 
+    def _has_retired_aux_result(self, meta: WriteMeta) -> bool:
+        token = meta.kv_result_report_token
+        key = (
+            meta.unique_rid,
+            meta.peer_rank,
+            token if meta.sleep_aware else None,
+            MessageType.AUX_AGENT_RESULT,
+        )
+        with self._sessions_lock:
+            saved = self._expired_bounce_requests.get(key)
+        # Legacy cancellation keys omit the token, but the AUX frame always carries it.
+        return saved is not None and saved[1][4] == token
+
     @nvtx_range("_deliver_aux_to_agent")
     def _deliver_aux_to_agent(self, write_meta: WriteMeta):
         owned = self._owns_task(write_meta.task)
         session = self._get_session(write_meta.unique_rid)
         if session is None:
             msg = f"_deliver_aux_to_agent: TxSession {write_meta.unique_rid} not found or already GC'd"
+            if (
+                not owned
+                and write_meta.requires_destination_drain
+                and self._has_retired_aux_result(write_meta)
+            ):
+                # Retirement already queued the result. Only cancellation needs to replay it.
+                if not write_meta.task.is_done:
+                    write_meta.task.fail(RuntimeError(msg))
+                return
             logger.error(msg)
             if owned:
                 write_meta.task.retire_unsubmitted_physical_operation(write_meta.peer_rank)
