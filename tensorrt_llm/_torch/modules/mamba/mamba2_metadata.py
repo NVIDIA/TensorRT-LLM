@@ -328,14 +328,14 @@ class Mamba2Metadata:
         self._cu_seqlens_long = torch.zeros(max_batch_size + 1,
                                             dtype=torch.long,
                                             device="cuda")
-        # Shared persistent decode output buffer for inplace-only KDA decode
+        # Shared persistent decode output buffer for inplace-only recurrent decode
         # kernels, keyed by (num_heads, head_dim, dtype). Layers run serially,
-        # so one max_batch_size-row buffer serves every KDA layer of the engine
+        # so one max_batch_size-row buffer serves every recurrent layer of the engine
         # while keeping a stable pointer for CUDA graph capture/replay.
-        self._kda_decode_out_buffers: dict[tuple[int, int, torch.dtype],
-                                           torch.Tensor] = {}
+        self._shared_decode_out_buffers: dict[tuple[int, int, torch.dtype],
+                                              torch.Tensor] = {}
 
-    def get_kda_decode_output_buffer(
+    def get_shared_decode_output_buffer(
         self,
         num_rows: int,
         num_heads: int,
@@ -344,15 +344,15 @@ class Mamba2Metadata:
         dtype: torch.dtype,
         device: torch.device,
     ) -> Optional[torch.Tensor]:
-        """Return a shared ``[>= num_rows, 1, num_heads, head_dim]`` KDA decode buffer.
+        """Return a shared ``[>= num_rows, 1, num_heads, head_dim]`` recurrent decode buffer.
 
         Sized once to ``max(self.max_batch_size, num_rows)`` (never the full
-        recurrent state pool slot count) so every KDA layer in this engine
+        recurrent state pool slot count) so every recurrent layer in this engine
         shares one batch-sized buffer with a stable address across CUDA graph
         captures. Returns ``None`` if first touched during stream capture.
         """
         key = (num_heads, head_dim, dtype)
-        buf = self._kda_decode_out_buffers.get(key)
+        buf = self._shared_decode_out_buffers.get(key)
         if buf is None:
             if torch.cuda.is_current_stream_capturing():
                 return None
@@ -365,10 +365,10 @@ class Mamba2Metadata:
                 dtype=dtype,
                 device=device,
             )
-            self._kda_decode_out_buffers[key] = buf
+            self._shared_decode_out_buffers[key] = buf
         else:
             assert buf.shape[0] >= num_rows, (
-                f"KDA decode output buffer holds {buf.shape[0]} rows "
+                f"Shared decode output buffer holds {buf.shape[0]} rows "
                 f"but the decode batch is {num_rows}; reallocating would corrupt "
                 f"previously captured CUDA graphs")
         return buf

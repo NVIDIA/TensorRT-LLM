@@ -651,12 +651,12 @@ def test_kda_decode_shares_batch_sized_o_dense_across_layers(monkeypatch) -> Non
     with monkeypatch.context() as mp:
         mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
         assert (
-            metadata.get_kda_decode_output_buffer(
+            metadata.get_shared_decode_output_buffer(
                 batch_size, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16, device=torch.device("cuda")
             )
             is None
         )
-        assert not metadata._kda_decode_out_buffers
+        assert not metadata._shared_decode_out_buffers
 
     hidden = torch.randn(batch_size, HIDDEN_SIZE, dtype=torch.bfloat16, device="cuda") * 0.05
     conv_pool = torch.zeros(
@@ -692,7 +692,7 @@ def test_kda_decode_shares_batch_sized_o_dense_across_layers(monkeypatch) -> Non
     )
 
     with pytest.raises(AssertionError, match="reallocating would corrupt"):
-        metadata.get_kda_decode_output_buffer(
+        metadata.get_shared_decode_output_buffer(
             max_batch_size + 1,
             NUM_HEADS,
             HEAD_DIM,

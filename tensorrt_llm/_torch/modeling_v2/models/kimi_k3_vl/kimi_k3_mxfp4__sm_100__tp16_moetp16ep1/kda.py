@@ -500,7 +500,7 @@ class K3DecodeKDA(nn.Module):
         if output is not None:
             kda_out = output.view(rows, 1, heads, hd)
         else:
-            get_shared = getattr(mamba_metadata, "get_kda_decode_output_buffer", None)
+            get_shared = getattr(mamba_metadata, "get_shared_decode_output_buffer", None)
             if callable(get_shared):
                 shared = get_shared(rows, heads, hd, dtype=torch.bfloat16, device=x2d.device)
                 if shared is None:
