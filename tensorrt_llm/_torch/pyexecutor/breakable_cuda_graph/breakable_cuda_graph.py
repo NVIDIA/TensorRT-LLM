@@ -7,7 +7,7 @@ import itertools
 import logging
 import sys
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from typing import Any, Callable, Hashable, Optional
 
@@ -16,6 +16,7 @@ from cuda.bindings import runtime as rt
 
 from tensorrt_llm._utils import CUASSERT
 
+from ...nccl_utils import NcclGraphCommunicators, preparing_nccl_communicators
 from ...nccl_window_graph import (
     abandon_nccl_window_graph_owner,
     defer_capture_gc,
@@ -196,6 +197,7 @@ class _GraphedBreak:
         graph_fn: Callable[[], Any],
         graph_key: Callable[[], Optional[Hashable]],
     ) -> None:
+        self._nccl_graph_comms = preparing_nccl_communicators()
         self._eager_fn = eager_fn
         self._graph_fn = graph_fn
         self._graph_key = graph_key
@@ -209,25 +211,30 @@ class _GraphedBreak:
         elif key is not None and capture_pool is not None:
             # Run the key's launches once eagerly (JIT compilation, autotuning),
             # then capture them; the eager run is this replay's execution.
-            self._graph_fn()
-            graph = torch.cuda.CUDAGraph()
-            try:
-                with nccl_window_graph_owner(capture_pool), defer_capture_gc():
-                    graph.capture_begin(pool=capture_pool)
-                    try:
-                        self._graph_fn()
-                    finally:
-                        graph.capture_end()
-            except BaseException:
-                graph.reset()
-                raise
+            comms = self._nccl_graph_comms
+            with comms.prepare() if comms is not None else nullcontext():
+                self._graph_fn()
+                graph = torch.cuda.CUDAGraph()
+                try:
+                    with nccl_window_graph_owner(capture_pool), defer_capture_gc():
+                        with comms.capturing() if comms is not None else nullcontext():
+                            graph.capture_begin(pool=capture_pool)
+                            try:
+                                self._graph_fn()
+                            finally:
+                                graph.capture_end()
+                    if comms is not None:
+                        comms.retain(graph)
+                except BaseException:
+                    NcclGraphCommunicators.reset(graph)
+                    raise
             self.graphs[key] = graph
         else:
             self._eager_fn()
 
     def reset(self) -> None:
         for graph in self.graphs.values():
-            graph.reset()
+            NcclGraphCommunicators.reset(graph)
         self.graphs.clear()
 
 

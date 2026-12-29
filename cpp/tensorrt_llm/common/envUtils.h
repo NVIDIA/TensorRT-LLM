@@ -45,8 +45,8 @@ enum class NcclGraphPolicy
 };
 
 inline constexpr bool kNcclGraphSyncSupported = false;
-inline constexpr bool kNcclGraphSplitSupported = false;
-inline constexpr char kDefaultNcclGraphPolicy[] = "auto";
+inline constexpr bool kNcclGraphSplitSupported = true;
+inline constexpr char kDefaultNcclGraphPolicy[] = "split";
 
 //! Read TRTLLM_NCCL_GRAPH_POLICY once; reject unsupported or conflicting values.
 NcclGraphPolicy getEnvNcclGraphPolicy();

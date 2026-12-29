@@ -17,6 +17,7 @@
 #include "tensorrt_llm/common/ncclUtils.h"
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/opUtils.h"
 #include "tensorrt_llm/runtime/cudaStream.h"
@@ -332,6 +333,34 @@ protected:
     int mRank;
     std::shared_ptr<ncclComm_t> mComm;
 };
+
+TEST_F(NcclCommResourceManagerTest, GraphChildrenKeepTunedParentIdentity)
+{
+    if (tensorrt_llm::common::getEnvNcclGraphPolicy() != tensorrt_llm::common::NcclGraphPolicy::kSplit)
+    {
+        GTEST_SKIP() << "Requires TRTLLM_NCCL_GRAPH_POLICY=split";
+    }
+    std::set<int> group;
+    for (int rank = 0; rank < mWorldSize; ++rank)
+    {
+        group.insert(rank);
+    }
+    constexpr int kTunedCtas = 64;
+    auto tunedParent = getComm(group, kTunedCtas);
+    auto const owner = nccl_util::createNcclGraphCommOwner();
+    nccl_util::pushNcclGraphWarmup(owner);
+    auto const ordinaryChild = *nccl_util::getExecutionComm(mComm, group, nullptr);
+    auto const tunedChild = *nccl_util::getExecutionComm(tunedParent, group, nullptr, kTunedCtas);
+    EXPECT_NE(ordinaryChild, *mComm);
+    EXPECT_NE(tunedChild, *tunedParent);
+    EXPECT_NE(ordinaryChild, tunedChild);
+    EXPECT_EQ(ordinaryChild, *nccl_util::getExecutionComm(mComm, group, nullptr));
+    EXPECT_EQ(tunedChild, *nccl_util::getExecutionComm(tunedParent, group, nullptr, kTunedCtas));
+    nccl_util::popNcclGraphCommOwner();
+    EXPECT_EQ(*mComm, *nccl_util::getExecutionComm(mComm, group, nullptr));
+    EXPECT_EQ(*tunedParent, *nccl_util::getExecutionComm(tunedParent, group, nullptr, kTunedCtas));
+    EXPECT_TRUE(nccl_util::releaseNcclGraphCommOwner(owner));
+}
 
 TEST_F(NcclCommResourceManagerTest, ResourceRegistration)
 {

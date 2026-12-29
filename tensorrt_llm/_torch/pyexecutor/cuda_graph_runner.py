@@ -32,6 +32,7 @@ from ..memory_buffer_utils import (Buffers, get_memory_buffers, release_guard,
                                    retire_memory_buffers_for_pool)
 from ..modules.multi_stream_utils import with_multi_stream
 from ..moe.expert_statistic import ExpertStatistic
+from ..nccl_utils import NcclGraphCommunicators
 from ..nccl_window_graph import (abandon_nccl_window_graph_owner,
                                  nccl_window_graph_capture,
                                  release_nccl_window_graph_owner)
@@ -481,6 +482,8 @@ class CUDAGraphRunner:
         self._mrope_dummy_rows: Optional[Tuple[int, int, int]] = None
 
         self.steady_graphs = SteadyGraphs()
+        self._nccl_graph_comms = NcclGraphCommunicators(
+            enabled=config.mapping.world_size > 1)
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
         # Graphs captured with a step-input pack's prologue, and that pack (step_inputs.capture_prologue).
         self._step_input_prologue_keys: Dict[KeyType, Any] = {}
@@ -1503,6 +1506,24 @@ class CUDAGraphRunner:
         record_tensor_ptrs: bool = False,
         allow_steady: bool = False,
     ) -> Any:
+        """Prepare isolated communicators and retain them through graph retirement."""
+        with self._nccl_graph_comms.prepare():
+            return self._capture(key, forward_fn, initial_inputs,
+                                 enable_spec_decode, postprocess_fn,
+                                 capture_scope, record_tensor_ptrs, allow_steady)
+
+    def _capture(
+        self,
+        key: KeyType,
+        forward_fn: Callable,
+        initial_inputs: Dict[str, Any],
+        enable_spec_decode: bool = False,
+        postprocess_fn: Optional[Callable] = None,
+        capture_scope: Callable[
+            [], contextlib.AbstractContextManager] = contextlib.nullcontext,
+        record_tensor_ptrs: bool = False,
+        allow_steady: bool = False,
+    ) -> Any:
         """Warm up and/or capture the forward pass for a graph key.
 
         ``capture_scope`` encloses the graph capture but not the warmup
@@ -1638,7 +1659,8 @@ class CUDAGraphRunner:
 
                 qsa_scope = prims_ts_core.capture_prims_ts_graph_resources(
                     qsa_resources)
-            with capture_scope(), nccl_window_graph_capture(
+            with self._nccl_graph_comms.capturing(), capture_scope(
+            ), nccl_window_graph_capture(
                     graph,
                     graph_pool,
                     stream=capture_stream if capture_stream is not None else
@@ -1673,6 +1695,7 @@ class CUDAGraphRunner:
                     abandon_nccl_window_graph_owner(graph_pool)
                 raise
 
+        self._nccl_graph_comms.retain(graph)
         self.graphs[key] = graph
         if keep_steady and key not in self._hostfunc_graph_keys:
             self.steady_graphs.captures[id(attn_metadata)] = graph
@@ -2610,6 +2633,7 @@ class CUDAGraphRunner:
 
     def retire_graphs(self, matches: Callable[[KeyType], bool]) -> None:
         """Retire selected captures after their last replay has completed."""
+        self._nccl_graph_comms.synchronize()
         if self._multistep_chain_key is not None and matches(
                 self._multistep_chain_key):
             self._close_multistep_chain()
@@ -2624,7 +2648,7 @@ class CUDAGraphRunner:
                 continue
             if (steady := getattr(self, "steady_graphs", None)) is not None:
                 steady.clear(self.graphs[key])
-            self.graphs[key].reset()
+            self._nccl_graph_comms.reset(self.graphs[key])
             del self.graphs[key]
             self.graph_outputs.pop(key, None)
             metadata = self.graph_metadata.get(key)
@@ -2678,9 +2702,10 @@ class CUDAGraphRunner:
             torch.cuda.synchronize(device)
         if (steady := getattr(self, "steady_graphs", None)) is not None:
             steady.clear()
+        self._nccl_graph_comms.synchronize()
         self._drop_retired_block_offset_copies(self.graph_metadata)
         for graph in self.graphs.values():
-            graph.reset()
+            self._nccl_graph_comms.reset(graph)
         self.graphs.clear()
         self.graph_outputs.clear()
         with release_guard():
@@ -2703,6 +2728,8 @@ class CUDAGraphRunner:
                 release_nccl_window_graph_owner(graph_pool)
             else:
                 retire_memory_buffers_for_pool(graph_pool)
+        if release_nccl_window_owners:
+            self._nccl_graph_comms.release()
         torch.cuda.empty_cache()
 
 
@@ -3149,6 +3176,7 @@ class EncoderCUDAGraphRunner:
         for key in sorted(self.capture_keys):
             self._capture_keys_by_batch_size.setdefault(key[0], []).append(key)
 
+        self._nccl_graph_comms = NcclGraphCommunicators()
         self.graphs: Dict[EncoderKeyType, torch.cuda.CUDAGraph] = {}
         self.graph_outputs: Dict[EncoderKeyType, Callable[[],
                                                           Optional[Any]]] = {}
@@ -4014,6 +4042,16 @@ class EncoderCUDAGraphRunner:
         forward_fn: Callable[[Dict[str, Any]], Any],
         inputs: Dict[str, Any],
     ) -> Any:
+        """Prepare isolated communicators and capture an encoder graph."""
+        with self._nccl_graph_comms.prepare():
+            return self._capture(key, forward_fn, inputs)
+
+    def _capture(
+        self,
+        key: EncoderKeyType,
+        forward_fn: Callable[[Dict[str, Any]], Any],
+        inputs: Dict[str, Any],
+    ) -> Any:
         """Warm up and/or capture the forward pass for a graph key."""
         capture_inputs, capture_h2d = (self._prepare_feature_capture(
             key, inputs) if self.feature_mode else self._prepare_token_capture(
@@ -4048,10 +4086,11 @@ class EncoderCUDAGraphRunner:
             created_pool = self.memory_pool is None
             graph_pool = (torch.cuda.graph_pool_handle()
                           if created_pool else self.memory_pool)
-            with nccl_window_graph_capture(graph,
-                                           graph_pool,
-                                           stream=self._get_capture_stream(),
-                                           capture_error_mode="thread_local"):
+            with self._nccl_graph_comms.capturing(), nccl_window_graph_capture(
+                    graph,
+                    graph_pool,
+                    stream=self._get_capture_stream(),
+                    capture_error_mode="thread_local"):
                 with discard_nccl_window_tensor_outputs(capture_inputs):
                     if capture_h2d is not None:
                         capture_h2d()
@@ -4063,10 +4102,11 @@ class EncoderCUDAGraphRunner:
                     "Encoder CUDA graph does not support nested tensor outputs. "
                     "Disable encoder CUDA graphs for models with ragged outputs."
                 )
+            self._nccl_graph_comms.retain(graph)
             graph_output = make_weak_ref(output)
             adopted_pool = graph.pool()
         except BaseException:
-            graph.reset()
+            self._nccl_graph_comms.reset(graph)
             if created_pool and not self.graphs:
                 abandon_nccl_window_graph_owner(graph_pool)
             raise
@@ -4260,9 +4300,10 @@ class EncoderCUDAGraphRunner:
 
     def clear(self, *, release_nccl_window_owners: bool = True):
         graph_pool = self.memory_pool
+        self._nccl_graph_comms.synchronize()
         CUDAGraphRunner._drop_retired_block_offset_copies(self.graph_metadata)
         for graph in self.graphs.values():
-            graph.reset()
+            self._nccl_graph_comms.reset(graph)
         self.graphs.clear()
         self.graph_outputs.clear()
         with release_guard():
@@ -4278,4 +4319,6 @@ class EncoderCUDAGraphRunner:
                 release_nccl_window_graph_owner(graph_pool)
             else:
                 retire_memory_buffers_for_pool(graph_pool)
+        if release_nccl_window_owners:
+            self._nccl_graph_comms.release()
         torch.cuda.empty_cache()

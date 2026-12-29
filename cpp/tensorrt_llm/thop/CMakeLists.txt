@@ -256,6 +256,7 @@ add_th_common_family(
   th_common_distributed
   SOURCES
   allgatherOp.cpp
+  ncclUtilsOp.cpp
   allreduceOp.cpp
   alltoallOp.cpp
   asyncUlyssesOp.cpp

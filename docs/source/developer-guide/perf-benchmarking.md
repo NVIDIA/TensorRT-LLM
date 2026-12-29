@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 (perf-benchmarking)=
 
 # TensorRT LLM Benchmarking
@@ -31,6 +34,7 @@ The following guidance will mostly focus on benchmarks using `trtllm-bench` CLI.
     - [GPU Clock Management](#gpu-clock-management)
     - [Set power limits](#set-power-limits)
     - [Boost settings](#boost-settings)
+    - [NCCL graph policy](#nccl-graph-policy)
   - [Throughput Benchmarking](#throughput-benchmarking)
     - [Limitations and Caveats](#limitations-and-caveats)
       - [Validated Networks for Benchmarking](#validated-networks-for-benchmarking)
@@ -85,6 +89,42 @@ If supported, enable the boost slider using one of the available levels for maxi
 ```shell
 sudo nvidia-smi boost-slider --vboost <max_boost_slider>
 ```
+
+### NCCL graph policy
+
+For multi-rank PyTorch inference, select the policy before starting workers:
+
+```shell
+export TRTLLM_NCCL_GRAPH_POLICY=split # Default: independent eager/graph communicators
+# For an independent control run:
+export TRTLLM_NCCL_GRAPH_POLICY=auto  # Preserve NCCL's default graph configuration
+```
+
+`split` uses mode 1 with independent communicators for eager and captured work.
+Preparation warms up the child communicators, and graph wrappers retain native
+shared ownership through their final replay and reset. Preparation and retirement
+can synchronize; serving eager/graph transitions and steady replay add no host
+completion waits. Tuned reduce-scatter communicators keep separate graph children.
+
+Use `auto` to disable isolation and delegate graph mixing protection to NCCL.
+This build supports `split` and `auto`; `sync` requires the separate transition
+synchronization implementation and is rejected by this build. This policy is
+independent of the all-reduce strategy named `AUTO`.
+
+Leave `NCCL_COMM_SPLIT_SHARE_RESOURCES` unset or set it to `0` when using `split`.
+The policy validates this override through the same effective configuration
+lookup as graph mixing overrides before caching the selected policy.
+
+Use the same value on every rank and restart all workers to change it. The
+policy is cached process-wide and does not change with serving concurrency.
+Remove `NCCL_GRAPH_MIXING_SUPPORT` from the environment and NCCL configuration
+files; `auto` with an explicit value of `1` is also accepted. Configuration
+validation reads `NCCL_CONF_FILE` (or the default user configuration) and
+`/etc/nccl.conf`, with process environment values taking precedence.
+
+Compare both policies on the intended request lengths and concurrency. Lower
+time per output token (TPOT) is better; higher output token throughput is better.
+An improvement in TPOT does not imply an improvement in throughput.
 
 ## Throughput Benchmarking
 

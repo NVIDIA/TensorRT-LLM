@@ -127,6 +127,16 @@ public:
         }
         std::vector<torch::Tensor> output_list;
         output_list.reserve(input_list.size());
+        if (input_list.empty())
+        {
+            return {};
+        }
+        auto const streamForComm = at::cuda::getCurrentCUDAStream(input_list[0].get_device());
+        auto const comm = common::nccl_util::getExecutionComm(mNcclComm, mGroup, streamForComm);
+        constexpr int kPrefillCtas = 64;
+        auto const prefillComm = mPrefillNcclComm
+            ? common::nccl_util::getExecutionComm(mPrefillNcclComm, mGroup, streamForComm, kPrefillCtas)
+            : nullptr;
         ncclGroupStart();
         for (auto const& input : input_list)
         {
@@ -145,10 +155,10 @@ public:
             if (use_nccl_reducescatter)
             {
                 auto const ncclType = (*getDtypeMap())[type];
-                auto const& communicator = mPrefillNcclComm != nullptr
+                auto const& communicator = prefillComm != nullptr
                         && common::nccl_util::isTunedReduceScatterMessage(ncclType, output.nbytes())
-                    ? mPrefillNcclComm
-                    : mNcclComm;
+                    ? prefillComm
+                    : comm;
                 ncclReduceScatter(input.data_ptr(), output.mutable_data_ptr(), output.numel(), ncclType, ncclSum,
                     *communicator, stream);
             }
@@ -162,7 +172,7 @@ public:
                     auto split_size = sizes.value()[root];
                     ncclReduce(input.index({torch::indexing::Slice(split_offset, torch::indexing::None)}).data_ptr(),
                         output.mutable_data_ptr(), numel_base * split_size, (*getDtypeMap())[type], ncclSum, root,
-                        *mNcclComm, stream);
+                        *comm, stream);
                     split_offset += split_size;
                 }
             }
