@@ -1015,7 +1015,7 @@ index 859734e2..7d94eef1 100644
  #include <functional>
  #include <iostream>
  #include <memory>
-@@ -137,6 +138,13 @@ class NvlinkTransport : public Transport {
+@@ -137,6 +138,16 @@ class NvlinkTransport : public Transport {
      int relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
                                      uint64_t target_id);
  
@@ -1023,13 +1023,30 @@ index 859734e2..7d94eef1 100644
 +    // so a failed relocation leaves nothing pending, and against one
 +    // descriptor per target: if a descriptor refresh or a re-mapping of a
 +    // region it uses happens meanwhile, the whole batch is resolved again.
++    // On success pins[i] holds a reference on the mapping request i uses
++    // (nullptr for a local target); the caller hands it to the slice.
 +    Status relocateRequests(const std::vector<const TransferRequest*>& requests,
-+                            std::vector<uint64_t>& dest_addrs);
++                            std::vector<uint64_t>& dest_addrs,
++                            std::vector<void*>& pins);
 +
      const char* getName() const override { return policy_->protocol(); }
  
     private:
-@@ -148,11 +156,38 @@ class NvlinkTransport : public Transport {
+@@ -144,15 +155,60 @@ class NvlinkTransport : public Transport {
+ 
+     std::atomic_bool running_;
+ 
++    // References on an opened mapping: one held by the mapping itself and one
++    // per slice whose copy uses it (dropped when the slice is freed, unless
++    // its copy was attempted and did not complete: it may still run). A retired
++    // mapping is closed once only its own reference is left.
++    struct MappingPin {
++        std::atomic<int64_t> refs{1};
++    };
++    static void releasePin(MappingPin* pin);
++    static void releaseSlicePin(Slice* slice);
++
+     struct OpenedShmEntry {
          void* shm_addr;
          uint64_t length;
          int device_id{-1};
@@ -1040,13 +1057,15 @@ index 859734e2..7d94eef1 100644
 +        CUmemGenericAllocationHandle fabric_handle{};
 +        bool owns_fabric_handle{false};
 +        uint64_t installed_seq{0};  // remap_seq_ when it was installed
++        MappingPin* pin{nullptr};
      };
  
 +    static const TransferMetadata::BufferDesc* findRemoteRegion(
 +        const std::shared_ptr<SegmentDesc>& desc, uint64_t addr,
 +        uint64_t length);
 +    // Maps `entry` of segment `target_id` (reusing a current mapping),
-+    // rebases dest_addr onto it and reports the mapping's base in *mapping.
++    // rebases dest_addr onto it and reports the mapping's installed_seq (one
++    // per installation, so an address reused later differs) in *mapping.
 +    // If the region is mapped for a different registration, it is replaced
 +    // only when that mapping was installed at or before replace_up_to (the
 +    // remap sequence read before `entry`'s descriptor was fetched);
@@ -1054,33 +1073,64 @@ index 859734e2..7d94eef1 100644
 +    static constexpr int kMappingDiffers = 1;
 +    int mapRemoteRegion(const TransferMetadata::BufferDesc& entry,
 +                        uint64_t& dest_addr, uint64_t target_id,
-+                        uint64_t replace_up_to, void** mapping = nullptr);
++                        uint64_t replace_up_to, uint64_t* mapping = nullptr);
 +    void closeRemoteMapping(const OpenedShmEntry& entry);
++    // Moves retired mappings no slice uses any more into *idle.
++    void takeIdleRetiredLocked(std::vector<OpenedShmEntry>* idle);
++    // Closes retired mappings no slice uses any more (outside remap_lock_).
++    void closeIdleRetired();
 +
      std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
          remap_entries_;
 +    // Mappings replaced by a re-registration at the same address. A transfer
-+    // issued before the replacement may still use one, so they are closed only
-+    // when the transport is destroyed. Guarded by remap_lock_.
++    // issued before the replacement may still use one, so each is closed once
++    // the last slice using it is freed (closeIdleRetired, at the next
++    // submission) or when the transport is destroyed. Guarded by remap_lock_.
 +    std::vector<OpenedShmEntry> retired_remap_entries_;
++    std::atomic<size_t> retired_count_{0};
      RWSpinlock remap_lock_;
 +    std::atomic<uint64_t> remap_seq_{0};  // last installed_seq
      bool use_fabric_mem_;
      std::shared_ptr<GpuIpcTransportPolicy> policy_;
  
+diff --git a/mooncake-transfer-engine/include/transport/transport.h b/mooncake-transfer-engine/include/transport/transport.h
+index 818fcbcc..380d9cca 100644
+--- a/mooncake-transfer-engine/include/transport/transport.h
++++ b/mooncake-transfer-engine/include/transport/transport.h
+@@ -245,6 +245,9 @@ class Transport {
+                 void *cuda_stream;  // cudaStream_t, used by async NVLink
+                                     // transport
+                 int cuda_device;    // device that owns cuda_stream
++                // NVLink: the remote mapping the copy uses, released when the
++                // slice is freed (NvlinkTransport::MappingPin).
++                void *mapping_pin;
+             } local;
+             struct {
+                 void *event;  // cudaEvent_t
 diff --git a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 index 1804f9a4..f22549a8 100644
 --- a/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
 +++ b/mooncake-transfer-engine/src/transport/nvlink_transport/nvlink_transport.cpp
-@@ -28,6 +28,7 @@
+@@ -28,6 +28,8 @@
  #include <limits>
  #include <map>
  #include <memory>
++#include <optional>
 +#include <stdexcept>
  #include <unordered_set>
  #include <vector>
  
-@@ -681,22 +682,12 @@ NvlinkTransport::NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
+@@ -264,6 +266,9 @@ static void submitBatchMemcpy(const std::vector<Slice *> &slices,
+     if (slices.empty()) return;
+ 
+     const size_t count = slices.size();
++    // A copy is attempted on `stream` from here on; a failed one may still
++    // have been accepted, so it keeps its mapping pinned (releaseSlicePin).
++    for (auto *slice : slices) slice->local.cuda_stream = (void *)stream;
+ 
+     // A vendor policy may provide a lower-CPU batch primitive.  MUSA uses
+     // muMemoryTransferBatchAsync here; CUDA keeps the existing runtime paths
+@@ -681,22 +686,22 @@ NvlinkTransport::NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
  // }
  
  NvlinkTransport::~NvlinkTransport() {
@@ -1102,12 +1152,22 @@ index 1804f9a4..f22549a8 100644
 +        retired_remap_entries_.push_back(entry.second);
      }
      remap_entries_.clear();
-+    for (auto &entry : retired_remap_entries_) closeRemoteMapping(entry);
++    std::vector<OpenedShmEntry> idle;
++    takeIdleRetiredLocked(&idle);
++    if (!retired_remap_entries_.empty()) {
++        LOG(WARNING) << "NvlinkTransport: keeping " << retired_remap_entries_.size()
++                     << " mapping(s) open that unfinished slices still use";
++    }
++    for (auto &entry : retired_remap_entries_) releasePin(entry.pin);
 +    retired_remap_entries_.clear();
++    for (auto &entry : idle) {
++        closeRemoteMapping(entry);
++        releasePin(entry.pin);
++    }
  #if MOONCAKE_NVLINK_HOST_NUMA_ENABLED
      std::lock_guard<std::mutex> lock(register_mutex_);
      for (auto it = host_numa_registration_handles_.begin();
-@@ -768,9 +759,6 @@ Status NvlinkTransport::submitTransfer(
+@@ -768,9 +773,6 @@ Status NvlinkTransport::submitTransfer(
              std::to_string(batch_id));
      }
  
@@ -1117,7 +1177,7 @@ index 1804f9a4..f22549a8 100644
      // Synchronize with the caller's GPU work (e.g., PyTorch gather operations)
      // that produced the source data. We use cudaEventSynchronize (CPU-blocking)
      // instead of cudaStreamWaitEvent to avoid expensive cross-device event
-@@ -792,20 +780,26 @@ Status NvlinkTransport::submitTransfer(
+@@ -792,24 +794,34 @@ Status NvlinkTransport::submitTransfer(
                                 std::string(cudaGetErrorString(sync_err)));
      }
  
@@ -1128,7 +1188,8 @@ index 1804f9a4..f22549a8 100644
 +    requests.reserve(entries.size());
 +    for (auto &request : entries) requests.push_back(&request);
 +    std::vector<uint64_t> dest_addrs;
-+    Status relocated = relocateRequests(requests, dest_addrs);
++    std::vector<void *> pins;
++    Status relocated = relocateRequests(requests, dest_addrs, pins);
 +    if (!relocated.ok()) return relocated;
 +
      std::vector<void *> dsts, srcs;
@@ -1152,7 +1213,14 @@ index 1804f9a4..f22549a8 100644
          task.total_bytes = request.length;
          Slice *slice = getSliceCache().allocate();
          slice->source_addr = (char *)request.source;
-@@ -909,39 +903,67 @@ Status NvlinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
+         slice->local.dest_addr = (char *)dest_addr;
++        slice->local.mapping_pin = pins[index];
++        slice->local.cuda_stream = nullptr;  // set once a copy is attempted
++        if (pins[index]) slice->cleanup_callback = releaseSlicePin;
+         slice->length = request.length;
+         slice->opcode = request.opcode;
+         slice->task = &task;
+@@ -909,43 +921,75 @@ Status NvlinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
  
  Status NvlinkTransport::submitTransferTask(
      const std::vector<TransferTask *> &task_list) {
@@ -1210,7 +1278,8 @@ index 1804f9a4..f22549a8 100644
 +        requests.push_back(task->request);
      }
 +    std::vector<uint64_t> dest_addrs;
-+    Status relocated = relocateRequests(requests, dest_addrs);
++    std::vector<void *> pins;
++    Status relocated = relocateRequests(requests, dest_addrs, pins);
 +    if (!relocated.ok()) return fail_tasks(relocated);
  
 -    // Phase 1: Prepare slices and collect memcpy parameters
@@ -1233,14 +1302,22 @@ index 1804f9a4..f22549a8 100644
          task.total_bytes = request.length;
          Slice *slice = getSliceCache().allocate();
          slice->source_addr = (char *)request.source;
-@@ -1316,119 +1338,310 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+         slice->local.dest_addr = (char *)dest_addr;
++        slice->local.mapping_pin = pins[index];
++        slice->local.cuda_stream = nullptr;  // set once a copy is attempted
++        if (pins[index]) slice->cleanup_callback = releaseSlicePin;
+         slice->length = request.length;
+         slice->opcode = request.opcode;
+         slice->task = &task;
+@@ -1316,119 +1360,377 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
  #endif
  }
  
 +Status NvlinkTransport::relocateRequests(
 +    const std::vector<const TransferRequest *> &requests,
-+    std::vector<uint64_t> &dest_addrs) {
++    std::vector<uint64_t> &dest_addrs, std::vector<void *> &pins) {
 +    constexpr int kMaxAttempts = 4;
++    if (retired_count_.load(std::memory_order_relaxed) > 0) closeIdleRetired();
 +    // Targets this submission force-refreshed: the descriptor fetched, and
 +    // the remap sequence read before the fetch began. A mapping installed at
 +    // or before that sequence is no newer than the fetched view.
@@ -1259,11 +1336,14 @@ index 1804f9a4..f22549a8 100644
 +        // target resolves against the same registration view.
 +        std::unordered_map<uint64_t, std::shared_ptr<SegmentDesc>> views;
 +        // The mapping each region of the batch resolved to.
-+        std::unordered_map<std::pair<uint64_t, uint64_t>, void *, PairHash>
++        std::unordered_map<std::pair<uint64_t, uint64_t>, uint64_t, PairHash>
 +            used;
 +        bool consistent = true;
 +        dest_addrs.clear();
 +        dest_addrs.reserve(requests.size());
++        // The mapped region of each request (target, region address).
++        std::vector<std::optional<std::pair<uint64_t, uint64_t>>> keys(
++            requests.size());
 +        for (const auto *request : requests) {
 +            uint64_t dest_addr = request->target_offset;
 +            if (request->target_id != LOCAL_SEGMENT_ID) {
@@ -1298,7 +1378,7 @@ index 1804f9a4..f22549a8 100644
 +                    view = fresh;
 +                }
 +                auto fit = fetched.find(request->target_id);
-+                void *mapping = nullptr;
++                uint64_t mapping = 0;
 +                int rc = mapRemoteRegion(
 +                    *region, dest_addr, request->target_id,
 +                    fit != fetched.end() ? fit->second.first : 0, &mapping);
@@ -1314,6 +1394,8 @@ index 1804f9a4..f22549a8 100644
 +                if (rc) {
 +                    return Status::Memory("device memory not registered");
 +                }
++                keys[dest_addrs.size()] =
++                    std::make_pair(request->target_id, region->addr);
 +                auto [it, inserted] = used.emplace(
 +                    std::make_pair(request->target_id, region->addr), mapping);
 +                consistent = consistent && (inserted || it->second == mapping);
@@ -1322,16 +1404,26 @@ index 1804f9a4..f22549a8 100644
 +        }
 +        if (consistent) {
 +            // A region re-mapped by another submission meanwhile (a
-+            // re-registration) makes the batch resolve again. Replaced
-+            // mappings stay open until destruction, so an address is never
-+            // reused for another mapping while the transport lives.
++            // re-registration) makes the batch resolve again. Each request
++            // pins its mapping under the same lock, so a replacement after
++            // this point retires it and keeps it open until the slices using
++            // it are freed.
 +            RWSpinlock::ReadGuard guard(remap_lock_);
 +            for (const auto &[key, mapping] : used) {
 +                auto it = remap_entries_.find(key);
 +                if (it == remap_entries_.end() ||
-+                    it->second.shm_addr != mapping) {
++                    it->second.installed_seq != mapping) {
 +                    consistent = false;
 +                    break;
++                }
++            }
++            if (consistent) {
++                pins.assign(requests.size(), nullptr);
++                for (size_t i = 0; i < keys.size(); ++i) {
++                    if (!keys[i]) continue;
++                    MappingPin *pin = remap_entries_.find(*keys[i])->second.pin;
++                    if (pin) pin->refs.fetch_add(1, std::memory_order_relaxed);
++                    pins[i] = pin;
 +                }
 +            }
 +        }
@@ -1388,6 +1480,49 @@ index 1804f9a4..f22549a8 100644
 +                           /*replace_up_to=*/UINT64_MAX);
 +}
 +
++void NvlinkTransport::releasePin(MappingPin *pin) {
++    if (pin && pin->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
++        delete pin;
++    }
++}
++
++void NvlinkTransport::releaseSlicePin(Slice *slice) {
++    // An attempted copy that did not complete (an ambiguous submission or
++    // stream query error) may still run: keep the pin. One never attempted
++    // (stream setup failed) has nothing in flight.
++    if (slice->status == Slice::SUCCESS || !slice->local.cuda_stream) {
++        releasePin(static_cast<MappingPin *>(slice->local.mapping_pin));
++    }
++    slice->local.mapping_pin = nullptr;
++}
++
++void NvlinkTransport::takeIdleRetiredLocked(std::vector<OpenedShmEntry> *idle) {
++    // A retired mapping takes no new pin (pins are taken only on current
++    // mappings, under the shared lock), so one left with only its own
++    // reference stays unused.
++    auto &retired = retired_remap_entries_;
++    auto busy_end = std::partition(
++        retired.begin(), retired.end(), [](const OpenedShmEntry &entry) {
++            return entry.pin &&
++                   entry.pin->refs.load(std::memory_order_acquire) > 1;
++        });
++    idle->insert(idle->end(), busy_end, retired.end());
++    retired.erase(busy_end, retired.end());
++    retired_count_.store(retired.size(), std::memory_order_relaxed);
++}
++
++void NvlinkTransport::closeIdleRetired() {
++    std::vector<OpenedShmEntry> idle;
++    {
++        RWSpinlock::WriteGuard guard(remap_lock_);
++        takeIdleRetiredLocked(&idle);
++    }
++    for (auto &entry : idle) {
++        closeRemoteMapping(entry);
++        releasePin(entry.pin);
++    }
++}
++
 +void NvlinkTransport::closeRemoteMapping(const OpenedShmEntry &entry) {
 +    if (entry.owns_fabric_handle) {
 +        cuMemUnmap((CUdeviceptr)entry.shm_addr, entry.length);
@@ -1410,12 +1545,13 @@ index 1804f9a4..f22549a8 100644
 +
 +int NvlinkTransport::mapRemoteRegion(const TransferMetadata::BufferDesc &entry,
 +                                     uint64_t &dest_addr, uint64_t target_id,
-+                                     uint64_t replace_up_to, void **mapping) {
++                                     uint64_t replace_up_to, uint64_t *mapping) {
 +    // A mapping opened for an earlier registration at the same address maps
 +    // that registration's memory. When the segment now registers another
 +    // handle or length there, the new registration is mapped in its place.
 +    // The old mapping is retired, not closed: a transfer issued before may
-+    // still use it; ~NvlinkTransport closes it. A re-registration is seen
++    // still use it; it is closed once the slices using it are freed. A
++    // re-registration is seen
 +    // when a range misses the cached descriptor and forces a refresh; with
 +    // the metadata cache on, a request inside the cached extent keeps the
 +    // cached registration until then (the metadata cache contract).
@@ -1428,8 +1564,8 @@ index 1804f9a4..f22549a8 100644
 +    if (auto it = remap_entries_.find(key);
 +        it != remap_entries_.end() && !stale_mapping(it->second)) {
 +        void *shm_addr = it->second.shm_addr;
++        if (mapping) *mapping = it->second.installed_seq;
 +        remap_lock_.unlockShared();
-+        if (mapping) *mapping = shm_addr;
 +        dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
 +        return 0;
 +    }
@@ -1449,8 +1585,15 @@ index 1804f9a4..f22549a8 100644
 +                     << " bytes); mapping the new registration";
 +    }
 +    // The current mapping is retired only once the new one is open.
++    // Allocated before any CUDA resource is opened; owned by the new mapping.
++    auto pin = std::make_unique<MappingPin>();
 +    auto install = [&](OpenedShmEntry &opened) {
-+        if (replacing) retired_remap_entries_.push_back(current->second);
++        opened.pin = pin.release();
++        if (replacing) {
++            retired_remap_entries_.push_back(current->second);
++            retired_count_.store(retired_remap_entries_.size(),
++                                 std::memory_order_relaxed);
++        }
 +        opened.installed_seq = ++remap_seq_;
 +        remap_entries_[key] = opened;
 +    };
@@ -1640,7 +1783,7 @@ index 1804f9a4..f22549a8 100644
 -               << (void *)(dest_addr + length) << " not found!";
 -    return ERR_INVALID_ARGUMENT;
 +    void *shm_addr = remap_entries_[key].shm_addr;
-+    if (mapping) *mapping = shm_addr;
++    if (mapping) *mapping = remap_entries_[key].installed_seq;
 +    dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
 +    return 0;
  }
@@ -1663,7 +1806,15 @@ diff --git a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp b/mooncake
 index 8ff0c4e5..d5e09826 100644
 --- a/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
 +++ b/mooncake-transfer-engine/tests/nvlink_transport_test.cpp
-@@ -39,6 +39,35 @@ class NvlinkTransportTestPeer {
+@@ -8,6 +8,7 @@
+ #include <condition_variable>
+ #include <future>
+ 
++#include "config.h"
+ #include "cuda_alike.h"
+ #include "transfer_engine.h"
+ #include "transfer_metadata.h"
+@@ -39,6 +40,84 @@ class NvlinkTransportTestPeer {
      using RemoveLocalMemoryBufferOp =
          NvlinkTransport::RemoveLocalMemoryBufferOp;
      using UpdateLocalSegmentDescOp = NvlinkTransport::UpdateLocalSegmentDescOp;
@@ -1693,13 +1844,62 @@ index 8ff0c4e5..d5e09826 100644
 +        return it == transport.remap_entries_.end() ? "" : it->second.shm_name;
 +    }
 +    static void DropMappings(NvlinkTransport& transport) {
++        for (auto& [_, entry] : transport.remap_entries_) {
++            NvlinkTransport::releasePin(entry.pin);
++        }
++        for (auto& entry : transport.retired_remap_entries_) {
++            NvlinkTransport::releasePin(entry.pin);
++        }
 +        transport.remap_entries_.clear();
 +        transport.retired_remap_entries_.clear();
++    }
++    // Gives a fake mapping a pin; closing it then only fails CUDA calls on a
++    // null address and handle (owns_fabric_handle).
++    static void PinMapping(NvlinkTransport& transport, uint64_t target_id,
++                           uint64_t addr) {
++        auto& entry = transport.remap_entries_[{target_id, addr}];
++        entry.pin = new NvlinkTransport::MappingPin();
++        entry.owns_fabric_handle = true;
++    }
++    static size_t RetiredCount(NvlinkTransport& transport) {
++        return transport.retired_remap_entries_.size();
++    }
++    static Status Relocate(NvlinkTransport& transport,
++                           const std::vector<const Transport::TransferRequest*>&
++                               requests,
++                           std::vector<uint64_t>& dest_addrs,
++                           std::vector<void*>& pins) {
++        return transport.relocateRequests(requests, dest_addrs, pins);
++    }
++    static void* MappingPinOf(NvlinkTransport& transport, uint64_t target_id,
++                              uint64_t addr) {
++        return transport.remap_entries_[{target_id, addr}].pin;
++    }
++    static int64_t PinRefs(void* pin) {
++        return static_cast<NvlinkTransport::MappingPin*>(pin)->refs.load();
++    }
++    // Retires the mapping as a re-registration would.
++    static void Retire(NvlinkTransport& transport, uint64_t target_id,
++                       uint64_t addr) {
++        auto it = transport.remap_entries_.find({target_id, addr});
++        transport.retired_remap_entries_.push_back(it->second);
++        transport.retired_count_ = transport.retired_remap_entries_.size();
++        transport.remap_entries_.erase(it);
++    }
++    // Frees a finished slice that holds `pin`, as freeing its task does.
++    static void FreeSliceWithPin(void* pin, bool succeeded) {
++        auto* slice = NvlinkTransport::getSliceCache().allocate();
++        slice->status = succeeded ? Transport::Slice::SUCCESS
++                                  : Transport::Slice::FAILED;
++        slice->local.mapping_pin = pin;
++        slice->local.cuda_stream = reinterpret_cast<void*>(1);  // was posted
++        slice->cleanup_callback = NvlinkTransport::releaseSlicePin;
++        NvlinkTransport::getSliceCache().deallocate(slice);
 +    }
  
      static std::unique_ptr<NvlinkHostNumaAllocation> MakeOwnedRange(
          void* base, size_t length, const DriverApi& api, bool mapped = false) {
-@@ -959,6 +988,99 @@ TEST(NvlinkHostNumaRegistrationTest,
+@@ -959,6 +1038,169 @@ TEST(NvlinkHostNumaRegistrationTest,
      EXPECT_TRUE(ob->Release().ok());
  }
  
@@ -1793,6 +1993,76 @@ index 8ff0c4e5..d5e09826 100644
 +    EXPECT_EQ(
 +        NvlinkTransportTestPeer::MapRegion(transport, region("aa"), kPeerId, 4),
 +        NvlinkTransportTestPeer::kMappingDiffers);
++    NvlinkTransportTestPeer::DropMappings(transport);
++}
++
++TEST(NvlinkRelocationTest, RetiredMappingClosesOnceItsSlicesAreFreed) {
++    int devices = 0;
++    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
++        GTEST_SKIP() << "needs a CUDA device";
++    }
++    // The fake peer exists only in the metadata cache.
++    struct ScopedMetacache {
++        bool old = globalConfig().metacache;
++        ScopedMetacache() { globalConfig().metacache = true; }
++        ~ScopedMetacache() { globalConfig().metacache = old; }
++    } metacache;
++    NvlinkTransport transport;
++    auto metadata = NvlinkTransportTestPeer::Configure(transport);
++    auto peer = std::make_shared<TransferMetadata::SegmentDesc>();
++    peer->name = "127.0.0.1:1";
++    peer->protocol = "nvlink";
++    constexpr SegmentID kPeerId = 1;
++    std::vector<Transport::TransferRequest> requests(3);
++    for (uint64_t r = 0; r < 2; ++r) {  // regions A (0x10000) and B (0x20000)
++        TransferMetadata::BufferDesc buffer;
++        buffer.addr = 0x10000 * (r + 1);
++        buffer.length = 0x1000;
++        buffer.shm_name = r ? "bb" : "aa";
++        peer->buffers.push_back(buffer);
++        // Current (fake, never opened) mappings, each with its pin.
++        NvlinkTransportTestPeer::InstallMapping(transport, kPeerId, buffer,
++                                                r + 1);
++        NvlinkTransportTestPeer::PinMapping(transport, kPeerId, buffer.addr);
++    }
++    const std::string peer_name = peer->name;
++    ASSERT_EQ(metadata->addLocalSegment(kPeerId, peer_name, std::move(peer)),
++              0);
++    // Two requests use region A, one region B.
++    for (size_t i = 0; i < requests.size(); ++i) {
++        requests[i].opcode = Transport::TransferRequest::WRITE;
++        requests[i].target_id = kPeerId;
++        requests[i].target_offset = (i < 2 ? 0x10000 : 0x20000) + 0x10 * i;
++        requests[i].length = 0x10;
++    }
++    std::vector<uint64_t> dest_addrs;
++    std::vector<void*> pins;
++    ASSERT_TRUE(NvlinkTransportTestPeer::Relocate(
++                    transport, {&requests[0], &requests[1], &requests[2]},
++                    dest_addrs, pins)
++                    .ok());
++    // Each request pins the mapping it resolved to.
++    ASSERT_EQ(pins.size(), 3U);
++    EXPECT_EQ(pins[0], pins[1]);
++    EXPECT_EQ(NvlinkTransportTestPeer::PinRefs(pins[0]), 3);
++    EXPECT_EQ(NvlinkTransportTestPeer::PinRefs(pins[2]), 2);
++    // Re-registrations retire both. A retired mapping stays open while a
++    // slice uses it, and the next submission closes it once its slices are
++    // freed; a failed slice's copy may still run, so it keeps its mapping.
++    NvlinkTransportTestPeer::Retire(transport, kPeerId, 0x10000);
++    NvlinkTransportTestPeer::Retire(transport, kPeerId, 0x20000);
++    auto sweep = [&] {
++        std::vector<uint64_t> d;
++        std::vector<void*> p;
++        EXPECT_TRUE(NvlinkTransportTestPeer::Relocate(transport, {}, d, p).ok());
++        return NvlinkTransportTestPeer::RetiredCount(transport);
++    };
++    EXPECT_EQ(sweep(), 2U);
++    NvlinkTransportTestPeer::FreeSliceWithPin(pins[0], true);
++    NvlinkTransportTestPeer::FreeSliceWithPin(pins[2], false);
++    EXPECT_EQ(sweep(), 2U);
++    NvlinkTransportTestPeer::FreeSliceWithPin(pins[1], true);
++    EXPECT_EQ(sweep(), 1U);  // A closed; B kept for its failed slice
 +    NvlinkTransportTestPeer::DropMappings(transport);
 +}
 +
