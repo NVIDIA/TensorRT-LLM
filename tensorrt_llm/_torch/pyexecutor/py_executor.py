@@ -6674,7 +6674,6 @@ class PyExecutor:
           from a non-main thread.
         """
         import gc
-        import sys
 
         from tensorrt_llm._torch.virtual_memory import (materialize_with_tag,
                                                         release_with_tag)
@@ -6712,9 +6711,7 @@ class PyExecutor:
                 has_mnnvl_resources = False
                 rebuilding_v2_kv = False
                 try:
-                    # Decode tags inside the try so KeyError / ValueError from
-                    # a malformed message still results in an error ACK being
-                    # sent via the finally below, rather than deadlocking rank-0.
+                    # Report malformed tags in the error ACK.
                     tags = [ExecutorMemoryType(t) for t in msg["tags"]]
                     target_action = msg.get("target_action", action)
                     # Wait for the executor loop to drain all active requests and
@@ -6818,53 +6815,39 @@ class PyExecutor:
                     error_msg = (f"rank {self.dist.rank} '{action}' failed: "
                                  f"{exc}\n{traceback.format_exc()}")
                     logger.error(f"Sleep/wakeup listener: {error_msg}")
-                finally:
-                    # Always ACK so rank-0 does not deadlock; carry error
-                    # details so rank-0 can raise after all ranks respond.
-                    # If a BaseException bypassed the message boundary, detect
-                    # it via sys.exc_info()
-                    # so the ACK correctly reflects failure rather than falsely
-                    # reporting status=ok while the thread is unwinding.
-                    if error_msg is None and sys.exc_info()[0] is not None:
-                        exc = sys.exc_info()[1]
-                        error_msg = (
-                            f"rank {self.dist.rank} '{action}' failed with "
-                            f"uncaught {type(exc).__name__}: {exc!r}\n"
-                            f"{traceback.format_exc()}")
-                        logger.error(f"Sleep/wakeup listener: {error_msg}")
-                    # Unblock the executor loop that is waiting in
-                    # _handle_control_request().  Clear control_request_barrier
-                    # first so that it is clean for the next sleep/wakeup cycle
-                    # before the executor loop resumes and could potentially
-                    # set it again.  Only then signal control_action_done.
-                    if release_control_request:
-                        self.control_request_barrier.clear()
-                        self.control_action_done.set()
-                    # Send the ACK to rank-0 only after the executor loop on
-                    # this rank has been unblocked.  This prevents rank-0 from
-                    # exiting control_action() and broadcasting new requests
-                    # before our executor loop has cleared its control barrier
-                    # and is ready to participate in the next collective.
-                    ack_error = None if abort_acknowledged else error_msg
-                    ack = {
-                        "status": "ok" if ack_error is None else "error",
-                        "error": ack_error,
-                        "op_id": op_id,
-                        "phase": action,
-                        "has_mnnvl_resources": has_mnnvl_resources,
-                    }
-                    if abort_acknowledged:
-                        ack["reason"] = error_msg
-                    if rebuilding_v2_kv:
-                        ack["rebuilding_v2_kv"] = True
-                    self._sleep_wakeup_comm.send(
-                        ack,
-                        dest=0,
-                        tag=_SleepWakeupTag.ACK,
-                    )
-        except (OSError, RuntimeError):
+
+                # Only completed actions and ordinary errors reach the ACK.
+                # Cancellation must stop this rank before releasing the barrier.
+                # Clear the barrier before the executor can set it again.
+                if release_control_request:
+                    self.control_request_barrier.clear()
+                    self.control_action_done.set()
+                # The ACK lets rank zero resume request broadcasts.
+                ack_error = None if abort_acknowledged else error_msg
+                ack = {
+                    "status": "ok" if ack_error is None else "error",
+                    "error": ack_error,
+                    "op_id": op_id,
+                    "phase": action,
+                    "has_mnnvl_resources": has_mnnvl_resources,
+                }
+                if abort_acknowledged:
+                    ack["reason"] = error_msg
+                if rebuilding_v2_kv:
+                    ack["rebuilding_v2_kv"] = True
+                self._sleep_wakeup_comm.send(
+                    ack,
+                    dest=0,
+                    tag=_SleepWakeupTag.ACK,
+                )
+        except BaseException:
             # A failed listener cannot notify a leader waiting without a
             # deadline for healthy materialization. Terminate the MPI job.
+            try:
+                self.executor_request_queue.fail_sleep_wakeup_transition()
+            except BaseException:
+                # Preserve the listener failure if termination returns.
+                pass
             propagate_hard_kill(diagnostics=False,
                                 communicator=self._sleep_wakeup_comm)
             raise

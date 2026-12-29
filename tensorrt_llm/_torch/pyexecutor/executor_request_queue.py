@@ -256,7 +256,7 @@ class ExecutorRequestQueue:
                 self._admission_failure_reason = "checkpoint"
             self._checkpoint_validation_token = None
 
-    def _transition_admission_state(
+    def _check_admission_transition(
         self,
         expected: RequestAdmissionState,
         target: RequestAdmissionState,
@@ -266,6 +266,13 @@ class ExecutorRequestQueue:
                 "Invalid executor admission transition: "
                 f"{self.admission_state.value} -> {target.value}; "
                 f"expected {expected.value}")
+
+    def _transition_admission_state(
+        self,
+        expected: RequestAdmissionState,
+        target: RequestAdmissionState,
+    ) -> None:
+        self._check_admission_transition(expected, target)
         self.admission_state = target
 
     def begin_sleep_transition(self, tags: Iterable[str]) -> None:
@@ -284,23 +291,25 @@ class ExecutorRequestQueue:
     def complete_sleep_transition(self) -> None:
         """Publish PARKED only after every rank has completed sleep."""
         with self.enqueue_lock:
-            self._transition_admission_state(
+            self._check_admission_transition(
                 RequestAdmissionState.PARKING,
                 RequestAdmissionState.PARKED,
             )
             self._parked_tags = self._pending_sleep_tags
             self._pending_sleep_tags = frozenset()
+            self.admission_state = RequestAdmissionState.PARKED
 
     def abort_sleep_transition(self) -> None:
         """Reopen admission after a recoverable pre-mutation sleep failure."""
         with self.enqueue_lock:
             if self.admission_state is RequestAdmissionState.FAILED:
                 return
-            self._transition_admission_state(
+            self._check_admission_transition(
                 RequestAdmissionState.PARKING,
                 RequestAdmissionState.RUNNING,
             )
             self._pending_sleep_tags = frozenset()
+            self.admission_state = RequestAdmissionState.RUNNING
 
     def begin_wakeup_transition(self, tags: Iterable[str]) -> None:
         """Keep admission closed while parked resources are restored."""
@@ -319,21 +328,24 @@ class ExecutorRequestQueue:
             target = RequestAdmissionState.PARKED
             if not remaining_tags:
                 target = RequestAdmissionState.RUNNING
-            self._transition_admission_state(RequestAdmissionState.WAKING,
+            self._check_admission_transition(RequestAdmissionState.WAKING,
                                              target)
+            # Keep admission closed if tag publication is interrupted.
             self._parked_tags = remaining_tags
             self._pending_wakeup_tags = frozenset()
+            self.admission_state = target
 
     def abort_wakeup_transition(self) -> None:
         """Return to PARKED after a recoverable pre-mutation wakeup failure."""
         with self.enqueue_lock:
             if self.admission_state is RequestAdmissionState.FAILED:
                 return
-            self._transition_admission_state(
+            self._check_admission_transition(
                 RequestAdmissionState.WAKING,
                 RequestAdmissionState.PARKED,
             )
             self._pending_wakeup_tags = frozenset()
+            self.admission_state = RequestAdmissionState.PARKED
 
     def fail_sleep_wakeup_transition(self) -> None:
         """Permanently close admission after sleep/wakeup may have mutated state."""

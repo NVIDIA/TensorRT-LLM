@@ -630,6 +630,116 @@ def _make_proto_worker(recv_responses, world_size=3):
     return w, recv_calls
 
 
+class TestSleepWakeupCancellation:
+    @pytest.mark.parametrize(
+        ("method", "stage"),
+        [
+            ("sleep", "released"),
+            ("sleep", "exit"),
+            ("wakeup", "ack"),
+            ("wakeup", "publish"),
+            ("sleep", "latch"),
+            ("sleep", "prepare"),
+            ("sleep", "abort_rejected"),
+            ("sleep", "rollback"),
+        ],
+    )
+    def test_public_transition(self, method: str, stage: str) -> None:
+        """Only a confirmed abort can return a distributed worker to service."""
+        import threading
+
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+            ExecutorRequestQueue,
+            RequestAdmissionState,
+        )
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+        from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
+
+        replies = [{"status": "ok"}, {"status": "error"}] if stage == "abort_rejected" else []
+        worker, received = _make_proto_worker(replies, world_size=2)
+        comm = worker.engine._sleep_wakeup_comm
+        engine = object.__new__(PyExecutor)
+        worker.engine = engine
+        engine.dist = Mock(rank=0)
+        engine.executor_request_queue = queue = ExecutorRequestQueue(engine.dist, 1, False, 0)
+        engine._sleep_wakeup_lock = threading.Lock()
+        engine._control_action_lock = threading.Lock()
+        engine._sleep_wakeup_comm = comm
+        engine.control_request_barrier = threading.Event()
+        engine.control_request_barrier.set()
+        engine.control_action_done = threading.Event()
+        engine.validate_sleep_tags = Mock()
+        engine.validate_sleep_config = Mock()
+        engine.validate_memory_release = Mock()
+        engine.invalidate_v1_prefix_cache_for_sleep = Mock()
+        engine._has_mnnvl_checkpoint_resources = Mock(return_value=False)
+        engine._sleeping_memory_tags = Mock()
+        engine._sleeping_memory_tags.update.side_effect = MemoryError()
+        worker._set_fatal_error = Mock(side_effect=MemoryError())
+        if method == "wakeup":
+            queue.begin_sleep_transition(["kv_cache"])
+            queue.complete_sleep_transition()
+
+        interrupt = KeyboardInterrupt()
+        cause = RuntimeError("interrupted operation")
+        interrupt.__cause__ = cause
+        if stage == "ack":
+            comm.iprobe = Mock(side_effect=[True, interrupt])
+        elif stage == "exit":
+            engine.control_action_done.set = Mock(side_effect=interrupt)
+        elif stage == "publish":
+            queue.complete_wakeup_transition = Mock(side_effect=interrupt)
+        elif stage == "latch":
+            queue.fail_sleep_wakeup_transition = Mock(side_effect=MemoryError())
+
+        states = []
+        with (
+            patch("torch.cuda.synchronize") as sync,
+            patch("torch.cuda.empty_cache"),
+            patch("gc.collect"),
+            patch("tensorrt_llm._torch.virtual_memory.release_with_tag") as release,
+            patch("tensorrt_llm._torch.virtual_memory.materialize_with_tag"),
+            patch(
+                "tensorrt_llm._torch.pyexecutor.hang_detector.propagate_hard_kill",
+                side_effect=lambda **kw: states.append(queue.get_admission_state()),
+            ) as kill,
+        ):
+            if stage in ("prepare", "abort_rejected"):
+                sync.side_effect = interrupt
+            elif stage in ("released", "latch"):
+                sync.side_effect = [None, interrupt]
+            elif stage == "rollback":
+                release.side_effect = MemoryReleaseAbortedError("recovered")
+            expected = RuntimeError if stage == "rollback" else KeyboardInterrupt
+            with pytest.raises(expected) as caught:
+                getattr(worker, method)(["kv_cache"])
+
+        if stage != "rollback":
+            assert caught.value is interrupt and interrupt.__cause__ is cause
+        if stage in ("prepare", "rollback"):
+            assert queue.can_enqueue_request()
+            assert comm.phase_by_source == {1: "abort"}
+            assert received == [1, 1]
+            kill.assert_not_called()
+            return
+
+        kill.assert_called_once_with(diagnostics=False)
+        worker._set_fatal_error.assert_not_called()
+        engine._sleeping_memory_tags.update.assert_not_called()
+        expected_state = (
+            RequestAdmissionState.PARKING if stage == "latch" else RequestAdmissionState.FAILED
+        )
+        assert states == [expected_state]
+        assert queue.get_admission_state() is expected_state
+        if stage == "abort_rejected":
+            assert comm.phase_by_source == {1: "abort"}
+            assert received == [1, 1]
+        if stage in ("released", "latch"):
+            release.assert_called_once()
+            assert comm.phase_by_source == {1: "prepare"}
+            assert received == [1]
+
+
 class TestMultiRankAckErrorPropagation:
     """Peer ACK errors must surface in the RuntimeError raised by _multi_rank_sleep_wakeup().
 
@@ -1637,8 +1747,8 @@ class TestMultiRankSendFailureRecovery:
 class TestListenerUncaughtExceptionSendsErrorAck:
     """Control failures produce error ACKs without killing the listener."""
 
-    @pytest.mark.parametrize("ack_failure", [False, True])
-    def test_materialized_peer_stays_parked_until_mnnvl_commit(self, ack_failure):
+    @pytest.mark.parametrize("fault", [None, "materialize_ack", "commit", "commit_ack"])
+    def test_materialized_peer_stays_parked_until_mnnvl_commit(self, fault: str | None) -> None:
         import threading
 
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
@@ -1661,12 +1771,18 @@ class TestListenerUncaughtExceptionSendsErrorAck:
 
         def send_ack(ack, **kwargs):
             states.append((ack["phase"], ack["status"], executor.control_action_done.is_set()))
-            if ack_failure:
+            if fault == "materialize_ack":
                 raise OSError("MPI send failed")
+            if fault == "commit_ack" and ack["phase"] == "commit":
+                raise MemoryError("ACK allocation failed")
 
         comm.send.side_effect = send_ack
         executor._sleep_wakeup_comm = comm
         executor._run_mnnvl_checkpoint_resources = Mock()
+        executor.executor_request_queue = Mock()
+        interrupt = SystemExit()
+        if fault == "commit":
+            executor._run_mnnvl_checkpoint_resources.side_effect = interrupt
         with (
             patch("torch.cuda.set_device"),
             patch("tensorrt_llm._torch.pyexecutor.py_executor.CUASSERT"),
@@ -1676,7 +1792,22 @@ class TestListenerUncaughtExceptionSendsErrorAck:
             patch("tensorrt_llm._torch.virtual_memory.materialize_with_tag") as materialize,
             patch("torch.cuda.synchronize"),
         ):
-            if ack_failure:
+            if fault == "commit":
+                with pytest.raises(SystemExit) as caught:
+                    executor._sleep_wakeup_listener_loop()
+                assert caught.value is interrupt
+                assert states == [("materialize", "ok", False)]
+                assert not executor.control_action_done.is_set()
+                executor.executor_request_queue.fail_sleep_wakeup_transition.assert_called_once()
+                terminate.assert_called_once_with(diagnostics=False, communicator=comm)
+                return
+            if fault == "commit_ack":
+                with pytest.raises(MemoryError, match="ACK allocation failed"):
+                    executor._sleep_wakeup_listener_loop()
+                terminate.assert_called_once_with(diagnostics=False, communicator=comm)
+                assert states[-1] == ("commit", "ok", True)
+                return
+            if fault == "materialize_ack":
                 with pytest.raises(OSError, match="MPI send failed"):
                     executor._sleep_wakeup_listener_loop()
                 terminate.assert_called_once_with(diagnostics=False, communicator=comm)
@@ -1741,7 +1872,7 @@ class TestListenerUncaughtExceptionSendsErrorAck:
         ):
             executor._sleep_wakeup_listener_loop()
 
-        assert sent_acks, "finally block must send an ACK even for uncaught exceptions"
+        assert sent_acks, "The listener must report ordinary failures."
         assert sent_acks[0]["status"] == "error", (
             f"ACK status must be 'error' after MemoryError; got {sent_acks[0]!r}"
         )
@@ -1772,7 +1903,7 @@ class TestListenerAbortAndShutdown:
             def recv(self, source, tag):
                 self.recv_count += 1
                 if self.recv_count > 1:
-                    raise StopIteration
+                    return {"action": _SleepWakeupAction.SHUTDOWN}
                 return {
                     "action": _SleepWakeupAction.PREPARE,
                     "target_action": _SleepWakeupAction.SLEEP,
@@ -1815,10 +1946,7 @@ class TestListenerAbortAndShutdown:
             ),
             patch("tensorrt_llm._torch.virtual_memory.release_with_tag") as release,
         ):
-            try:
-                executor._sleep_wakeup_listener_loop()
-            except StopIteration:
-                pass
+            executor._sleep_wakeup_listener_loop()
 
         release.assert_not_called()
         assert executor.validate_sleep_config.call_count == int(
@@ -1829,6 +1957,7 @@ class TestListenerAbortAndShutdown:
         )
         assert executor.control_request_barrier.is_set()
         assert not executor.control_action_done.is_set()
+        assert sent_acks.pop()["phase"] == _SleepWakeupAction.SHUTDOWN
         if failure_stage is not None:
             assert len(sent_acks) == 1
             assert sent_acks[0]["status"] == "error"
@@ -1864,7 +1993,7 @@ class TestListenerAbortAndShutdown:
             def recv(self, source, tag):
                 self.recv_count += 1
                 if self.recv_count > 1:
-                    raise StopIteration
+                    return {"action": _SleepWakeupAction.SHUTDOWN}
                 return {
                     "action": _SleepWakeupAction.ABORT,
                     "tags": [],
@@ -1891,10 +2020,7 @@ class TestListenerAbortAndShutdown:
             patch("tensorrt_llm._torch.pyexecutor.py_executor.set_thread_local_mpi_comm"),
             patch("torch.cuda.synchronize"),
         ):
-            try:
-                executor._sleep_wakeup_listener_loop()
-            except StopIteration:
-                pass
+            executor._sleep_wakeup_listener_loop()
 
         assert executor.control_action_done.is_set()
         assert not executor.control_request_barrier.is_set()
@@ -1926,7 +2052,7 @@ class TestListenerAbortAndShutdown:
             def recv(self, source, tag):
                 self.recv_count += 1
                 if self.recv_count > 1:
-                    raise StopIteration
+                    return {"action": _SleepWakeupAction.SHUTDOWN}
                 return {
                     "action": _SleepWakeupAction.ABORT,
                     "tags": [],
@@ -1985,14 +2111,12 @@ class TestListenerAbortAndShutdown:
                     handled = pool.submit(executor._handle_control_request)
                     try:
                         assert publishing.wait(5)
-                        with pytest.raises(StopIteration):
-                            executor._sleep_wakeup_listener_loop()
+                        executor._sleep_wakeup_listener_loop()
                         handled.result(timeout=5)
                     finally:
                         executor.control_action_done.set()
             else:
-                with pytest.raises(StopIteration):
-                    executor._sleep_wakeup_listener_loop()
+                executor._sleep_wakeup_listener_loop()
                 assert not executor.control_request_barrier.is_set()
                 executor._handle_control_request()
 

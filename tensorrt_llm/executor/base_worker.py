@@ -144,6 +144,31 @@ def _speculative_prompt_embeds_unsupported_reason(
     return None
 
 
+@dataclasses.dataclass
+class _SleepWakeupGuard:
+    """Track uncertain rank state until the worker publishes admission."""
+
+    engine: "PyExecutor"
+    can_abort: bool = True
+    stopped: bool = False
+
+    def stop(self) -> None:
+        """Close admission before termination. Keep cancellation if the kill returns."""
+        if self.stopped:
+            return
+        from tensorrt_llm._torch.pyexecutor.hang_detector import \
+            propagate_hard_kill
+
+        self.stopped = True
+        try:
+            # Bypass executor bookkeeping, which can itself run out of memory.
+            self.engine.executor_request_queue.fail_sleep_wakeup_transition()
+        except BaseException:
+            # The launcher must stop every rank even if the queue is unavailable.
+            pass
+        propagate_hard_kill(diagnostics=False)
+
+
 class BaseWorker(GenerationExecutor):
 
     # Why speculative decoding refuses prompt_embeds; setup_engine replaces it
@@ -1208,6 +1233,8 @@ class BaseWorker(GenerationExecutor):
         self,
         action: Literal["sleep", "wakeup"],
         tags: list[ExecutorMemoryType],
+        *,
+        guard: _SleepWakeupGuard | None = None,
     ) -> None:
         """Coordinate a sleep or wakeup operation across all MPI ranks.
 
@@ -1237,6 +1264,7 @@ class BaseWorker(GenerationExecutor):
             action: ``"sleep"`` or ``"wakeup"``.
             tags: Parsed :class:`~tensorrt_llm.llmapi.llm_args.ExecutorMemoryType`
                 values; forwarded verbatim to each rank's VMM call.
+            guard: Tracks whether the caller can still restore admission.
         """
         from tensorrt_llm._torch.pyexecutor.py_executor import (
             _SLEEP_WAKEUP_ACK_TIMEOUT_S, _recv_sleep_wakeup_ack_until,
@@ -1259,6 +1287,8 @@ class BaseWorker(GenerationExecutor):
             raise ValueError(
                 "_multi_rank_sleep_wakeup requires world_size greater than 1")
 
+        if guard is None:
+            guard = _SleepWakeupGuard(self.engine)
         tag_strings = [t.value for t in tags]
         op_id = uuid.uuid4().hex
         target_action = _SleepWakeupAction(action)
@@ -1286,8 +1316,7 @@ class BaseWorker(GenerationExecutor):
                 control_id=op_id):
             prepared_ranks = []
             errors = []
-            local_error = None
-            interrupted = False
+            finish_protocol = False
             abort_sent = False
             commit_ranks = []
             commit_sent_early = False
@@ -1400,6 +1429,8 @@ class BaseWorker(GenerationExecutor):
                     drain_acks(abort_ranks, _SleepWakeupAction.ABORT)
                 return sent_ranks
 
+            # Once peers can park, only a confirmed ABORT permits recovery.
+            guard.can_abort = False
             try:
                 # Phase 1: prepare peers.  A prepared peer has reached the
                 # control barrier and synchronized CUDA, but has not modified
@@ -1479,7 +1510,12 @@ class BaseWorker(GenerationExecutor):
                         if run_mnnvl is not None:
                             run_mnnvl(target_action, tags)
                         self._invalidate_v1_prefix_cache_for_sleep(tags)
-                        release_with_tag(*tags, resource=self.engine)
+                        try:
+                            release_with_tag(*tags, resource=self.engine)
+                        except MemoryReleaseAbortedError as exc:
+                            if not has_mnnvl_resources and not exc.reuse_state_changed:
+                                local_commit_started = False
+                            raise
                         torch.cuda.synchronize()
                         gc.collect()
                         torch.cuda.empty_cache()
@@ -1493,41 +1529,47 @@ class BaseWorker(GenerationExecutor):
                         if run_mnnvl is not None:
                             run_mnnvl(target_action, tags)
             except Exception as exc:
-                if isinstance(
-                        exc, MemoryReleaseAbortedError
-                ) and not has_mnnvl_resources and not exc.reuse_state_changed:
-                    local_commit_started = False
                 local_error = (f"rank 0 '{action}' failed: {exc}\n"
                                f"{traceback.format_exc()}")
+                errors.append(local_error)
                 logger.error(f"_multi_rank_sleep_wakeup: {local_error}")
+                finish_protocol = True
             except BaseException:
-                # Peers can acknowledge COMMIT even if rank zero lost confirmation.
-                if commit_sent_early or local_commit_started:
-                    interrupted = True
-                    local_error = f"rank 0 '{action}' interrupted"
-                raise
-            finally:
-                if local_error:
-                    errors.append(local_error)
-
-                if commit_sent_early:
-                    drain_acks(commit_ranks, _SleepWakeupAction.COMMIT)
-
-                if (errors and prepared_ranks and not abort_sent
-                        and not commit_sent_early and not materialize_started):
-                    abort_ranks = send_abort("\n".join(errors))
+                if not (commit_sent_early or local_commit_started
+                        or abort_sent):
+                    abort_ranks = send_abort("rank 0 cancelled before commit")
                     drain_acks(abort_ranks, _SleepWakeupAction.ABORT)
-                elif not errors and not commit_sent_early:
-                    commit_ranks = send_commits()
-                    drain_acks(commit_ranks, _SleepWakeupAction.COMMIT)
+                    guard.can_abort = not abort_incomplete
+                if not guard.can_abort:
+                    guard.stop()
+                raise
+            else:
+                finish_protocol = True
+            finally:
+                # Never send COMMIT or wait for another ACK during cancellation.
+                if finish_protocol:
+                    if commit_sent_early:
+                        drain_acks(commit_ranks, _SleepWakeupAction.COMMIT)
 
-                if errors:
-                    operation_error = RuntimeError(
-                        f"{action}() failed on {len(errors)} rank(s):\n" +
-                        "\n".join(errors))
-                    if commit_sent_early or local_commit_started or abort_incomplete:
-                        self._fail_stop_divergent_sleep_wakeup(operation_error)
-                    if not interrupted:
+                    if (errors and prepared_ranks and not abort_sent
+                            and not commit_sent_early
+                            and not materialize_started):
+                        abort_ranks = send_abort("\n".join(errors))
+                        drain_acks(abort_ranks, _SleepWakeupAction.ABORT)
+                    elif not errors and not commit_sent_early:
+                        commit_ranks = send_commits()
+                        drain_acks(commit_ranks, _SleepWakeupAction.COMMIT)
+
+                    if errors:
+                        operation_error = RuntimeError(
+                            f"{action}() failed on {len(errors)} rank(s):\n" +
+                            "\n".join(errors))
+                        if commit_sent_early or local_commit_started or abort_incomplete:
+                            self._fail_stop_divergent_sleep_wakeup(
+                                operation_error)
+                            guard.stopped = True
+                        else:
+                            guard.can_abort = True
                         raise operation_error
 
     def _fail_stop_divergent_sleep_wakeup(self, error: RuntimeError) -> None:
@@ -1681,9 +1723,6 @@ class BaseWorker(GenerationExecutor):
         """
         self._check_sleep_wakeup_preconditions("sleep")
 
-        from tensorrt_llm._torch.virtual_memory import (
-            MemoryReleaseAbortedError, release_with_tag)
-
         tags = [ExecutorMemoryType(tag) for tag in sleep_tags]
         tags = self._prepare_sleep_tags(tags)
         if not tags:
@@ -1691,34 +1730,7 @@ class BaseWorker(GenerationExecutor):
         self._validate_sleep_tags(tags)
         self._validate_sleep_config(tags)
         logger.info(f"Sleep: {tags}")
-        self.engine.begin_sleep_transition(tags)
-        local_mutation_started = False
-        try:
-            if self.llm_args.parallel_config.world_size > 1:
-                self._multi_rank_sleep_wakeup("sleep", tags)
-            else:
-                with self.engine._sleep_wakeup_lock, self.engine.control_action(
-                ):
-                    torch.cuda.synchronize()
-                    self._validate_sleep_config(tags)
-                    self._validate_memory_release(tags)
-                    local_mutation_started = True
-                    self._invalidate_v1_prefix_cache_for_sleep(tags)
-                    release_with_tag(*tags, resource=self.engine)
-                    torch.cuda.synchronize()
-                    gc.collect()
-                    torch.cuda.empty_cache()
-        except Exception as error:
-            if local_mutation_started and not isinstance(
-                    error, MemoryReleaseAbortedError):
-                self.engine.fail_sleep_wakeup_transition()
-            self.engine.abort_sleep_transition()
-            raise
-        try:
-            self.engine.complete_sleep_transition()
-        except Exception:
-            self.engine.fail_sleep_wakeup_transition()
-            raise
+        self._run_sleep_wakeup("sleep", tags)
 
     def wakeup(self, wakeup_tags: list[str]) -> None:
         """Materialize GPU memory for the specified memory type tags.
@@ -1745,34 +1757,66 @@ class BaseWorker(GenerationExecutor):
         """
         self._check_sleep_wakeup_preconditions("wakeup")
 
-        from tensorrt_llm._torch.virtual_memory import materialize_with_tag
-
         tags = [ExecutorMemoryType(tag) for tag in wakeup_tags]
         tags = self._prepare_wakeup_tags(tags)
         if not tags:
             return
         logger.info(f"Wakeup: {tags}")
-        self.engine.begin_wakeup_transition(tags)
-        local_mutation_started = False
+        self._run_sleep_wakeup("wakeup", tags)
+
+    def _run_sleep_wakeup(self, action: Literal["sleep", "wakeup"],
+                          tags: list[ExecutorMemoryType]) -> None:
+        """Keep cancellation handling active through control exit and queue publication."""
+        from tensorrt_llm._torch.virtual_memory import (
+            MemoryReleaseAbortedError, materialize_with_tag, release_with_tag)
+
+        engine = self.engine
+        guard = _SleepWakeupGuard(engine)
+        distributed = self.llm_args.parallel_config.world_size > 1
+        if action == "sleep":
+            complete = engine.complete_sleep_transition
+            abort = engine.abort_sleep_transition
+            engine.begin_sleep_transition(tags)
+        else:
+            complete = engine.complete_wakeup_transition
+            abort = engine.abort_wakeup_transition
+            engine.begin_wakeup_transition(tags)
         try:
-            if self.llm_args.parallel_config.world_size > 1:
-                self._multi_rank_sleep_wakeup("wakeup", tags)
+            if distributed:
+                self._multi_rank_sleep_wakeup(action, tags, guard=guard)
             else:
-                with self.engine._sleep_wakeup_lock, self.engine.control_action(
-                ):
+                with engine._sleep_wakeup_lock, engine.control_action():
                     torch.cuda.synchronize()
-                    local_mutation_started = True
-                    materialize_with_tag(*tags, resource=self.engine)
-                    torch.cuda.synchronize()
+                    if action == "sleep":
+                        self._validate_sleep_config(tags)
+                        self._validate_memory_release(tags)
+                        guard.can_abort = False
+                        self._invalidate_v1_prefix_cache_for_sleep(tags)
+                        try:
+                            release_with_tag(*tags, resource=engine)
+                        except MemoryReleaseAbortedError:
+                            guard.can_abort = True
+                            raise
+                        torch.cuda.synchronize()
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                    else:
+                        guard.can_abort = False
+                        materialize_with_tag(*tags, resource=engine)
+                        torch.cuda.synchronize()
+            complete()
         except Exception:
-            if local_mutation_started:
-                self.engine.fail_sleep_wakeup_transition()
-            self.engine.abort_wakeup_transition()
+            if guard.stopped:
+                raise
+            if not guard.can_abort:
+                engine.fail_sleep_wakeup_transition()
+            abort()
             raise
-        try:
-            self.engine.complete_wakeup_transition()
-        except Exception:
-            self.engine.fail_sleep_wakeup_transition()
+        except BaseException:
+            if guard.can_abort:
+                abort()
+            else:
+                guard.stop()
             raise
 
     def shutdown(self):

@@ -624,11 +624,19 @@ def test_interrupted_wakeup_stops_workers_after_local_mutation(
     early_commit: bool,
 ) -> None:
     from tensorrt_llm._torch import virtual_memory
+    from tensorrt_llm._torch.pyexecutor import hang_detector
     from tensorrt_llm.executor.base_worker import BaseWorker
 
-    worker = Mock(rank=0)
-    worker.llm_args.parallel_config.world_size = 2
-    engine = worker.engine
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker.rank = 0
+    worker._backend = "pytorch"
+    worker._fatal_error = None
+    worker.llm_args = Mock(sleep_config=object(), parallel_config=Mock(world_size=2))
+    worker.engine = engine = Mock()
+    del engine.get_memory_status
+    kill = Mock()
+    monkeypatch.setattr(hang_detector, "propagate_hard_kill", kill)
     engine._sleep_wakeup_lock = nullcontext()
     engine.control_action.return_value = nullcontext()
     engine._has_mnnvl_checkpoint_resources.return_value = early_commit
@@ -655,11 +663,14 @@ def test_interrupted_wakeup_stops_workers_after_local_mutation(
     monkeypatch.setattr(virtual_memory, "materialize_with_tag", materialize)
 
     with pytest.raises(KeyboardInterrupt) as caught:
-        BaseWorker._multi_rank_sleep_wakeup(worker, "wakeup", [])
+        worker.wakeup(["kv_cache"])
 
     assert caught.value is interrupt and caught.value.__cause__ is cause
-    assert comm.recv.return_value["phase"] == ("commit" if early_commit else "abort")
-    worker._fail_stop_divergent_sleep_wakeup.assert_called_once()
+    assert comm.recv.return_value["phase"] == ("commit" if early_commit else "prepare")
+    assert comm.recv.call_count == (2 if early_commit else 1)
+    engine.executor_request_queue.fail_sleep_wakeup_transition.assert_called_once_with()
+    engine.abort_wakeup_transition.assert_not_called()
+    kill.assert_called_once_with(diagnostics=False)
 
 
 def test_two_sided_checkpoint_prepare_rejects_active_shared_owner(

@@ -288,6 +288,24 @@ def test_sleep_wakeup_admission_state_rejects_direct_enqueue(executor_queue):
     assert executor_queue.can_enqueue_request()
 
 
+def test_interrupted_wakeup_cannot_admit_before_failure_latch(
+        executor_queue: ExecutorRequestQueue) -> None:
+    """Keep the queue closed if clearing pending tags fails under the lock."""
+    executor_queue.begin_sleep_transition(["kv_cache"])
+    executor_queue.complete_sleep_transition()
+    executor_queue.begin_wakeup_transition(["kv_cache"])
+
+    with patch(
+            "tensorrt_llm._torch.pyexecutor.executor_request_queue.frozenset",
+            create=True,
+            side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        executor_queue.complete_wakeup_transition()
+
+    # An enqueue can acquire the lock before the worker handles cancellation.
+    with pytest.raises(RuntimeError, match="admission is waking"):
+        executor_queue.enqueue_request(Mock())
+
+
 def test_wakeup_allows_extra_tags_and_reopens_after_parked_tags(executor_queue):
     executor_queue.begin_sleep_transition(["model"])
     executor_queue.complete_sleep_transition()
