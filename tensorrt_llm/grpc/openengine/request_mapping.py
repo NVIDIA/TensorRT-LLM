@@ -24,7 +24,7 @@ from tensorrt_llm.inputs.media_io import (
     _decoded_video_bytes,
 )
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
-from tensorrt_llm.inputs.multimodal_data import AudioData, ImageData
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, AudioData, ImageData
 from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY, BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
@@ -35,6 +35,7 @@ from .capabilities import (
     resolve_media_capabilities,
     supported_guides,
 )
+from .disagg import _parse_strict_int
 from .errors import MediaUnavailableError, UnsupportedFeatureError
 
 # Cap on the number of stop conditions. Each one costs a KMP automaton per
@@ -180,8 +181,8 @@ class _PreparedInput:
     inputs: str | dict[str, list[int]]
     media: tuple[tuple[generation_pb2.MediaItem, _MediaHandler], ...]
     capabilities: MediaCapabilities | None
-    video_defaults: dict[str, Any] | None = None
-    video_kwargs: dict[str, Any] | None = None
+    media_defaults: dict[str, dict[str, Any]] | None = None
+    media_kwargs: dict[str, dict[str, Any]] | None = None
 
 
 def conversation_affinity_enabled(llm: Any) -> bool:
@@ -450,34 +451,40 @@ def _base_input_from_request(
     raise ValueError("exactly one of prompt or token_ids must be set")
 
 
-def _video_options(options: Any, *, from_server: bool = False) -> dict[str, Any]:
-    """Only video has caller-configurable loader arguments on this route."""
+def _media_options(options: Any, *, from_server: bool = False) -> dict[str, dict[str, Any]]:
+    """Validate modality objects and restore integer video options from Struct numbers."""
     if options is None:
         return {}
     if not isinstance(options, Mapping):
         raise ValueError("media_io_kwargs must be an object")
     _validate_media_io_kwargs(options, from_server=from_server)
+    result = {}
     for modality, values in options.items():
-        if modality not in ("image", "audio", "video") or not isinstance(values, Mapping):
+        if modality not in MEDIA_MODALITIES:
+            raise ValueError(
+                f"Unknown media_io_kwargs modality {modality!r}, expected {MEDIA_MODALITIES}"
+            )
+        if not isinstance(values, Mapping):
             raise ValueError(f"Invalid media_io_kwargs.{modality}, expected a modality object")
-        if modality != "video" and values:
-            raise ValueError(f"media_io_kwargs.{modality} has no supported options")
+        result[modality] = dict(values.items())
 
-    video = dict(options["video"].items()) if "video" in options else {}
+    video = result.get("video", {})
     for key, value in video.items():
-        # Struct stores all JSON numbers as doubles. Frame counts must reach
-        # the sampler as integers, while frame rates may be fractional.
         if key in ("num_frames", "max_decoded_frame_bytes"):
-            if isinstance(value, float) and value.is_integer():
-                value = video[key] = int(value)
-            if type(value) is int and (key == "num_frames" or value > 0):
-                continue
-        elif key == "fps" and type(value) in (int, float) and math.isfinite(value):
+            video[key] = _parse_strict_int(
+                value,
+                f"media_io_kwargs.video.{key}",
+                minimum=1 if key == "max_decoded_frame_bytes" else None,
+            )
+            continue
+        elif key == "fps" and (
+            type(value) is int or (type(value) is float and math.isfinite(value))
+        ):
             continue
         elif key in ("extract_audio", "enable_fast_seek") and isinstance(value, bool):
             continue
         raise ValueError(f"Invalid or unsupported media_io_kwargs.video.{key}")
-    return video
+    return result
 
 
 def _media_io_for_model(
@@ -573,8 +580,10 @@ async def _load_media_item(
 
 
 def _image_loader_factory(
-    llm: Any, _budget: _DecodedMediaBudget, _prepared: _PreparedInput
+    llm: Any, _budget: _DecodedMediaBudget, prepared: _PreparedInput
 ) -> _MediaLoader:
+    if (prepared.media_defaults or {}).get("image") or (prepared.media_kwargs or {}).get("image"):
+        raise ValueError("media_io_kwargs.image has no supported options for image input")
     # The image is identified by its encoded bytes, as on the HTTP chat route.
     image_io = _media_io_for_model(llm, "image", ImageMediaIO).sourced()
 
@@ -588,12 +597,14 @@ def _video_loader_factory(
     llm: Any, budget: _DecodedMediaBudget, prepared: _PreparedInput
 ) -> _MediaLoader:
     # The NumPy loader counts twice the retained RGB bytes at peak.
-    options = dict(prepared.video_kwargs or {})
+    options = dict((prepared.media_kwargs or {}).get("video", {}))
     options["max_decoded_frame_bytes"] = min(
         budget._peak_limit, options.get("max_decoded_frame_bytes", budget._peak_limit)
     )
     options["decoded_memory_reserver"] = budget.reserve
-    video_io = _media_io_for_model(llm, "video", VideoMediaIO, options, prepared.video_defaults)
+    video_io = _media_io_for_model(
+        llm, "video", VideoMediaIO, options, (prepared.media_defaults or {}).get("video")
+    )
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
         return await _load_media_item(item, video_io, index, "video")
@@ -602,10 +613,12 @@ def _video_loader_factory(
 
 
 def _audio_loader_factory(
-    llm: Any, budget: _DecodedMediaBudget, _prepared: _PreparedInput
+    llm: Any, budget: _DecodedMediaBudget, prepared: _PreparedInput
 ) -> _MediaLoader:
+    options = dict((prepared.media_kwargs or {}).get("audio", {}))
+    options["decoded_memory_reserver"] = budget.reserve
     audio_io = _media_io_for_model(
-        llm, "audio", AudioMediaIO, {"decoded_memory_reserver": budget.reserve}
+        llm, "audio", AudioMediaIO, options, (prepared.media_defaults or {}).get("audio")
     )
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
@@ -697,20 +710,16 @@ def _prepare_input_from_request(
     request: generation_pb2.GenerateRequest | encoding_pb2.EncodeRequest,
     llm: Any,
     media_capabilities: MediaCapabilities | None = None,
-    video_defaults: dict[str, Any] | None = None,
+    media_defaults: dict[str, dict[str, Any]] | None = None,
 ) -> _PreparedInput:
     """Validate request media without starting any fetch or decode work."""
-    video_kwargs = None
-    if isinstance(request, generation_pb2.GenerateRequest):
-        if "media_io_kwargs" in request.extra.fields:
-            video_kwargs = _video_options(request.extra["media_io_kwargs"])
-        # A prepared decode can reuse media without invoking a loader.
-        if (
-            video_kwargs
-            and request.kv.HasField("session")
-            and any(item.modality == generation_pb2.MODALITY_VIDEO for item in request.media)
-        ):
-            raise ValueError("media_io_kwargs.video cannot be applied to a KV session")
+    media_kwargs = None
+    if (
+        isinstance(request, generation_pb2.GenerateRequest)
+        and not request.kv.HasField("session")
+        and "media_io_kwargs" in request.extra.fields
+    ):
+        media_kwargs = _media_options(request.extra["media_io_kwargs"])
     inputs = _base_input_from_request(request, llm)
     if not request.media:
         return _PreparedInput(inputs, (), None)
@@ -744,7 +753,7 @@ def _prepare_input_from_request(
     for index, (item, handler) in enumerate(media):
         handler.validate(item, index)
 
-    return _PreparedInput(inputs, media, capabilities, video_defaults, video_kwargs)
+    return _PreparedInput(inputs, media, capabilities, media_defaults, media_kwargs)
 
 
 def _count_token_sequences(

@@ -51,6 +51,7 @@ from .encoder_transfer import EncoderTransferServicer
 from .encoding import OpenEngineEncoderServicer
 from .kv_events import KvEventsUnavailableError, _format_host_port, events_config
 from .metrics import MetricsDirectory, OpenEngineMetrics
+from .request_mapping import _media_options
 from .servicer import OpenEngineInferenceServicer
 
 __all__ = ["OpenEngineServer", "launch_server"]
@@ -398,6 +399,7 @@ def launch_server(
     # Never write into the caller's mapping; the nested serve() below edits
     # this copy.
     llm_args = dict(llm_args)
+    media_io_kwargs = _media_options(media_io_kwargs, from_server=True)
     _warn_if_python_protobuf()
 
     async def serve() -> None:

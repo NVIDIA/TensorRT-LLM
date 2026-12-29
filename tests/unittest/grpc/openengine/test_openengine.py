@@ -114,13 +114,30 @@ async def test_remote_openengine_allows_routing_load_and_warns_on_empty_startup_
         engine_dead=False,
         check_health=lambda: True,
     )
-    server = OpenEngineServer("127.0.0.1", 0, llm, "test-model")
+    options = {"video": {"num_frames": 6}}
+    server = OpenEngineServer("127.0.0.1", 0, llm, "test-model", media_io_kwargs=options)
     try:
+        assert server._inference._media_defaults == options
         await server.start()
         assert load_calls == 1
         assert any("empty KV-cache load snapshot" in msg for msg in warnings)
     finally:
         await server.stop()
+
+
+def test_launch_rejects_invalid_video_options_before_model_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tensorrt_llm.grpc.openengine.server as oe_server
+
+    monkeypatch.setattr(oe_server, "PyTorchLLM", lambda **kwargs: pytest.fail("model load"))
+    with pytest.raises(ValueError, match="media_io_kwargs.video.num_frames"):
+        oe_server.launch_server(
+            "127.0.0.1",
+            0,
+            {"backend": "pytorch", "model": "test-model"},
+            media_io_kwargs={"video": {"num_frames": 1.5}},
+        )
 
 
 @pytest.mark.parametrize("fail_stop", [False, True])
