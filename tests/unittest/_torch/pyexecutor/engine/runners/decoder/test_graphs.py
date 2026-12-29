@@ -119,6 +119,27 @@ def test_context_promotion_follows_the_cache_capability(promotes: bool) -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("keeps_recurrent_state", [False, True])
+def test_context_promotion_skips_recurrent_caches(keeps_recurrent_state: bool) -> None:
+    """A recurrent cache keeps final contexts as contexts, even if the model has no flag."""
+    graphs = decoder_graphs(decoder_config(), model=torch.nn.Identity())
+    graphs.cuda_graph_runner.enabled = True
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [_make_request_stub(10, prompt_len=1)]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        SimpleNamespace(context_swa_layer_limit=None, keeps_recurrent_state=keeps_recurrent_state),
+        enable_spec_decode=False,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    assert promoted_ids == (frozenset() if keeps_recurrent_state else frozenset({10}))
+    assert (graph_batch is batch) is keeps_recurrent_state
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("model_kind", ["plain", "qwen3-next", "qwen3.5-vl", "qwen4-exp"])
 def test_zero_draft_context_promotion_preserves_gdn_state_reset(model_kind: str) -> None:
     from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5VLModel
@@ -161,17 +182,21 @@ def test_zero_draft_context_promotion_preserves_gdn_state_reset(model_kind: str)
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("prompt_len", [1, 4], ids=["fresh", "cached"])
 @pytest.mark.parametrize("zero_draft_spec", [False, True], ids=["no-spec", "zero-draft-mtp"])
 @pytest.mark.parametrize(
     "model_kind",
     ["plain", "nemotron-h", "kimi-linear", "kimi-k3-vl", "glm5-next", "glm5-next-vl"],
 )
 def test_context_promotion_preserves_recurrent_state_reset(
-    model_kind: str, zero_draft_spec: bool
+    model_kind: str, zero_draft_spec: bool, prompt_len: int
 ) -> None:
-    """Only the context forward of these models starts a fresh slot from zero Mamba2 or KDA
-    state, so a one-token prompt stays a context row instead of decoding from the slot's
-    previous state. The plain model is the control: its one-token prompt is promoted."""
+    """These models reset a fresh slot's Mamba2 or KDA state only in the context forward.
+
+    A final one-token context row therefore stays a context row. With three cached tokens, a
+    zero-draft KDA MTP replay step would otherwise store a stale prompt-end snapshot. The plain
+    model is the control: its row is promoted.
+    """
     from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextForCausalLM
     from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextVLM
     from tensorrt_llm._torch.models.modeling_kimi_k3_vl import KimiK3ForConditionalGeneration
@@ -205,7 +230,7 @@ def test_context_promotion_preserves_recurrent_state_reset(
     graphs = decoder_graphs(decoder_config(spec_config=spec_config), model=model)
     graphs.cuda_graph_runner.enabled = True
     batch = ScheduledRequests()
-    batch.context_requests_last_chunk = [_make_request_stub(10, prompt_len=1)]
+    batch.context_requests_last_chunk = [_make_request_stub(10, prompt_len=prompt_len)]
     batch.generation_requests = [_make_request_stub(11)]
 
     graph_batch, promoted_ids = graphs.promote_final_contexts(

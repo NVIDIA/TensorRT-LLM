@@ -801,9 +801,9 @@ class NemotronHForCausalLM(SpecDecOneEngineForCausalLM[NemotronHModel,
     supports_prompt_embeds = True
 
     mamba_metadata_cls = ReplayMamba2Metadata
-    # The context path resets the Mamba2 state for a fresh request: a prefill
-    # row without cached tokens starts from zero conv and SSM state, while a
-    # decode row reads its slot as it is.
+    # Only the context forward resets a fresh slot's Mamba2 state. A prefill row
+    # with no cached tokens starts from zero conv and SSM state. A decode row
+    # reads the slot as it is.
     resets_recurrent_state_in_context = True
 
     def __init__(

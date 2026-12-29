@@ -2869,9 +2869,9 @@ class KimiLinearForCausalLM(
     supports_prompt_embeds = True
 
     mamba_metadata_cls = KimiK3MambaMetadata
-    # The context path resets the KDA state for a fresh request: a prefill row
-    # without cached tokens starts from zero conv and recurrent state, while a
-    # decode row reads its slot as it is.
+    # Only the context forward resets a fresh slot's KDA state. A prefill row
+    # with no cached tokens starts from zero conv and recurrent state. A decode
+    # row reads the slot as it is.
     resets_recurrent_state_in_context = True
     # Set from the environment in __init__; loaders that build the model without
     # it (modeling_v2 targets, checkpoint tests) inherit the defaults.
