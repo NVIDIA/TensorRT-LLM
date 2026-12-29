@@ -39,6 +39,11 @@ def test_name_based_skip_needs_the_recorded_layout_to_match():
 
 def test_layout_check_refuses_unreadable_or_missing_records():
     body = _between(L0_TEST, "boolean stageLayoutAllowsReuse", "def loadRecordedStageLayouts")
+    # A CBTS-narrowed stage is never skipped by name, whatever its recorded count.
+    assert "if (cbtsStageConfigs.containsKey(stageName)) {\n        return false" in body
+    assert body.index("cbtsStageConfigs.containsKey(stageName)") < body.index(
+        "if (current == null)"
+    )
     # A stage that belongs to no sharded family keeps skipping by name.
     assert "if (current == null) {\n        return true" in body
     # An unreadable or absent record, or any earlier run with another count, refuses the skip.

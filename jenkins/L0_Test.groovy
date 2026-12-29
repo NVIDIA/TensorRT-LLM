@@ -4162,9 +4162,14 @@ def resolveStageSplitCounts(List specs, Collection launchedStages) {
 // Tells whether stageName may be skipped because an earlier run passed it. A stage of a sharded
 // family holds different tests when its shard count changes, so the earlier pass counts only when
 // every earlier run that launched the stage used the current shard count.
+// A stage that CBTS narrowed is never skipped by name. Its tests depend on the CBTS selection and on
+// the split mode of the run, so the same name and shard count can hold different tests.
 // currentCounts is the result of resolveStageSplitCounts. recordedCounts maps a stage name to the
 // shard counts of the earlier runs, and is null when they could not be read.
 boolean stageLayoutAllowsReuse(String stageName, Map currentCounts, Map recordedCounts) {
+    if (cbtsStageConfigs.containsKey(stageName)) {
+        return false
+    }
     def current = currentCounts[stageName]
     if (current == null) {
         return true
@@ -8455,7 +8460,10 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         stage(key) {
             def reuseByName = key in testFilter[REUSE_STAGE_LIST]
             if (reuseByName && !stageLayoutAllowsReuse(key, stageLayoutCounts, recordedStageLayouts)) {
-                echo "Stage ${key} passed in an earlier run, but not with its current shard layout. " +
+                def reason = cbtsStageConfigs.containsKey(key)
+                    ? "its shards in that run can hold other tests"
+                    : "not with its current shard layout"
+                echo "Stage ${key} passed in an earlier run, but ${reason}. " +
                     "It runs again, and its passed tests are reused one by one."
                 reuseByName = false
             }
