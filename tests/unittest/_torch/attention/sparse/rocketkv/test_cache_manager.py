@@ -283,3 +283,94 @@ def test_rocket_llm_args_accept_supported_config(tmp_path, kv_cache_kwargs: dict
     )
 
     assert llm_args.sparse_attention_config.algorithm == "rocket"
+
+
+@pytest.mark.parametrize("first_token_committed", [False, True], ids=["in_flight", "committed"])
+def test_v1_kt_rows_stay_in_sync_with_kv_tokens(first_token_committed: bool) -> None:
+    """V1 KT row and block counts track KV length across both commit orders."""
+    from tensorrt_llm._torch.attention.backends.sparse.rocket import cache_manager as module
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+    from tensorrt_llm._torch.pyexecutor.resource_manager import BlockManager
+
+    def make_manager(prompt_budget: int) -> tuple[object, dict[int, int]]:
+        manager = module.RocketKVCacheManager.__new__(module.RocketKVCacheManager)
+        manager.page_size = 4
+        manager.prompt_budget = prompt_budget
+        manager.kt_tokens_per_block = 8  # 32-token KV blocks / page_size 4
+        manager.kt_cache_manager = BlockManager(num_blocks=8, tokens_per_block=8)
+        kv_tokens: dict[int, int] = {}
+        manager.get_num_tokens = lambda req: kv_tokens[req.py_request_id]
+
+        def rewind_kv(req, rewind_len: int) -> None:
+            kv_tokens[req.py_request_id] -= rewind_len
+
+        manager.rewind_kv_cache = rewind_kv
+        return manager, kv_tokens
+
+    def make_req(req_id: int, prompt_len: int) -> SimpleNamespace:
+        req = SimpleNamespace(
+            py_request_id=req_id,
+            prompt_len=prompt_len,
+            max_beam_num_tokens=prompt_len,
+            state=LlmRequestState.GENERATION_IN_PROGRESS,
+        )
+        req.get_num_tokens = lambda beam_idx=0: req.max_beam_num_tokens
+        return req
+
+    def make_super_prepare(kv_tokens: dict[int, int]):
+        def _super_prepare(self, scheduled_batch) -> None:
+            for req in scheduled_batch.context_requests:
+                kv_tokens[req.py_request_id] = req.prompt_len
+            for req in scheduled_batch.generation_requests:
+                kv_tokens[req.py_request_id] += 1
+
+        return _super_prepare
+
+    # (a) Prompt length divisible by page_size and within prompt_budget.
+    manager_a, kv_a = make_manager(prompt_budget=64)
+    req_a = make_req(1, prompt_len=32)
+    ctx_a = SimpleNamespace(context_requests=[req_a], generation_requests=[])
+    gen_a = SimpleNamespace(context_requests=[], generation_requests=[req_a])
+    with patch.object(module.KVCacheManager, "prepare_resources", make_super_prepare(kv_a)):
+        manager_a.prepare_resources(ctx_a)
+        assert manager_a.kt_cache_manager.num_sequences[1] == 8
+        assert len(manager_a.kt_cache_manager.block_ids[1]) == 1
+        if first_token_committed:
+            req_a.max_beam_num_tokens = 33
+            manager_a.update_resources(ctx_a)
+            manager_a.prepare_resources(gen_a)
+        else:
+            manager_a.prepare_resources(gen_a)
+            req_a.max_beam_num_tokens = 33
+            manager_a.update_resources(ctx_a)
+    assert kv_a[1] == 33
+    assert manager_a.kt_cache_manager.num_sequences[1] == 9
+    assert len(manager_a.kt_cache_manager.block_ids[1]) == 2
+
+    # (b) Prompt longer than a non-page-aligned prompt_budget (64 vs 33).
+    manager_b, kv_b = make_manager(prompt_budget=33)
+    req_b = make_req(2, prompt_len=64)
+    ctx_b = SimpleNamespace(context_requests=[req_b], generation_requests=[])
+    gen_b = SimpleNamespace(context_requests=[], generation_requests=[req_b])
+    with patch.object(module.KVCacheManager, "prepare_resources", make_super_prepare(kv_b)):
+        manager_b.prepare_resources(ctx_b)
+        initial_blocks = list(manager_b.kt_cache_manager.block_ids[2])
+        assert manager_b.kt_cache_manager.num_sequences[2] == 16
+        assert len(initial_blocks) == 2
+        if first_token_committed:
+            req_b.max_beam_num_tokens = 65
+            manager_b.update_resources(ctx_b)
+            assert kv_b[2] == 33
+            assert manager_b.kt_cache_manager.num_sequences[2] == 9
+            assert manager_b.kt_cache_manager.block_ids[2] == initial_blocks
+            manager_b.prepare_resources(gen_b)
+        else:
+            manager_b.prepare_resources(gen_b)
+            req_b.max_beam_num_tokens = 65
+            manager_b.update_resources(ctx_b)
+            assert kv_b[2] == 34
+            assert manager_b.kt_cache_manager.num_sequences[2] == 9
+            assert manager_b.kt_cache_manager.block_ids[2] == initial_blocks
+    assert kv_b[2] == 34
+    assert manager_b.kt_cache_manager.num_sequences[2] == 9
+    assert manager_b.kt_cache_manager.block_ids[2] == initial_blocks

@@ -23,7 +23,7 @@ class MtpEmbedEhNormFp8(OpWrapper):
     Pass the checkpoint's FP8 ``input_scale`` divisor (not its reciprocal).
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="strided hidden rows with non-power-of-two width (H=1536, FP8 output)",

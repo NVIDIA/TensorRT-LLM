@@ -258,9 +258,9 @@ def gdp_gated_rmsnorm(
     if eps is None or eps < 0.0:
         raise ValueError("gdp_gated_rmsnorm eps must be a finite float >= 0")
     capability = torch.cuda.get_device_capability(x.device)
-    if capability not in ((10, 0), (10, 3)):
+    if capability not in ((10, 0), (10, 3), (10, 7)):
         raise ValueError(
-            f"gdp_gated_rmsnorm: B200/B300 required (sm_100a / sm_103a), got compute capability "
+            f"gdp_gated_rmsnorm: B200/B300/VR200 required (sm_100a / sm_103a), got compute capability "
             f"{capability}"
         )
     if rows == 0:

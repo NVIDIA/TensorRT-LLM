@@ -1,5 +1,6 @@
 # Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
 import copy
+import json
 import math
 import re
 from dataclasses import dataclass, replace
@@ -55,8 +56,10 @@ from ...inputs import (
     register_input_processor,
     support_multimodal_disaggregated,
 )
+from ...inputs.tokenization import MediaTokenizer
 from ...logger import logger
 from ...sampling_params import SamplingParams
+from ...tokenizer import TransformersTokenizer
 from ..attention.backends import AttentionMetadata
 from ..model_config import ModelConfig
 from ..peft.lora.config import LoraConfig
@@ -1174,9 +1177,59 @@ class NemotronHMultimodalEncoder(NemotronHVisionEncoder):
         ]
 
 
+class _NemotronMediaTokenizer(MediaTokenizer):
+    _markers = ("<img>", "</img>")
+    _media_markers = _markers
+
+    def __init__(self, tokenizer: transformers.PreTrainedTokenizerFast) -> None:
+        added = tokenizer.get_added_vocab()
+        self._markers += tuple(
+            m for m in ("<SPECIAL_11>", "<|im_start|>", "<so_start>", "<so_end>") if m in added
+        )
+        super().__init__(tokenizer)
+
+    @staticmethod
+    def _supports(processor: object) -> bool:
+        return type(getattr(processor, "tokenizer", None)) is transformers.PreTrainedTokenizerFast
+
+    @staticmethod
+    def _supports_output(tokenizer: transformers.PreTrainedTokenizerFast) -> bool:
+        from tokenizers.processors import ByteLevel, TemplateProcessing
+
+        # Unpadded encode disables special tokens. The template must keep the input exactly once.
+        post = tokenizer.backend_tokenizer.post_processor
+        if isinstance(post, TemplateProcessing):
+            single = json.loads(post.__getstate__())["single"]
+            return [s["Sequence"]["id"] for s in single if "Sequence" in s] == ["A"]
+        return post is None or isinstance(post, ByteLevel)
+
+    def _try_encode(self, prompt: str, kwargs: dict[str, Any]) -> None:
+        # This processor uses encode() directly. Forward all batched calls.
+        return None
+
+    def encode(self, /, *args: Any, **kwargs: Any) -> Any:
+        if (
+            len(args) == 1
+            and type(args[0]) is str
+            and len(args[0]) >= self._min_chars
+            and kwargs.get("add_special_tokens") is False
+            and type(kwargs.get("return_tensors")) is str
+            and kwargs["return_tensors"] == "pt"
+            and len(kwargs) == 2
+            and ("<img>" in args[0] or "<so_start>" in args[0])
+        ):
+            ids = self._cache.encode(self._plain, args[0])
+            return transformers.BatchEncoding({"input_ids": [ids]}, tensor_type="pt")["input_ids"]
+        self._warn_declined(args[0] if args else kwargs.get("text"), kwargs)
+        return self._tokenizer.encode(*args, **kwargs)
+
+
 class NemotronHMultimodalInputProcessor(
     BaseMultimodalInputProcessor, BaseMultimodalDummyInputsBuilder
 ):
+    supports_tokenization_cache = True
+    media_tokenizer = _NemotronMediaTokenizer
+    _media_encoder: _NemotronMediaTokenizer | None = None
     supports_token_id_mm_expansion: ClassVar[bool] = True
 
     @property
@@ -1278,6 +1331,15 @@ class NemotronHMultimodalInputProcessor(
                 model_path, trust_remote_code=trust_remote_code, use_fast=self.use_fast
             )
         )
+        if self._tokenization_cache_requested:
+            # Keep the caller's tokenizer for streaming and guided decoding.
+            raw = self._tokenizer
+            if type(raw) is TransformersTokenizer:
+                raw = raw.tokenizer
+            owner = SimpleNamespace(tokenizer=raw)
+            self._init_media_tokenization_cache(owner)
+            if isinstance(owner.tokenizer, _NemotronMediaTokenizer):
+                self._media_encoder = owner.tokenizer
         self._processor = transformers.AutoImageProcessor.from_pretrained(
             model_path, trust_remote_code=trust_remote_code, use_fast=self.use_fast
         )
@@ -2575,7 +2637,8 @@ class NemotronHMultimodalInputProcessor(
             audio_data, prompt = self._process_audio(prompt, audios)
             multimodal_data["audio"] = audio_data
 
-        input_ids = self.tokenizer.encode(prompt, add_special_tokens=False, return_tensors="pt")
+        encoder = self.tokenizer if self._media_encoder is None else self._media_encoder
+        input_ids = encoder.encode(prompt, add_special_tokens=False, return_tensors="pt")
         if not multimodal_data:
             return input_ids[0].to(torch.int32).tolist(), {}
 

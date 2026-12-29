@@ -196,6 +196,9 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
     in `gemma4_unified_processing.py` so all modalities keep working.
     """
 
+    supports_tokenization_cache = False
+    media_tokenizer = None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # AutoProcessor may fail outright (None) or fall back to a bare tokenizer
