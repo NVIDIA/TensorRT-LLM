@@ -268,3 +268,76 @@ def test_deterministic_fold_is_the_separate_finalize(width, keys, pattern, r_cap
         graph.replay()
         torch.cuda.synchronize()
         assert all(torch.equal(o, out) for o in outs)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 103, reason="SM103 owner scan"
+)
+@pytest.mark.parametrize("width,native,selected", [(204800, 4, 4), (409600, 8, 2)])
+def test_deterministic_six_row_owner_scan(monkeypatch, width, native, selected):
+    """Check warm and cold owner launches on tied rows without changing the default route."""
+    keys, page, k = 173056, 64, 512
+    scores = _fold_row(width, keys, k, "few_above").repeat(6, 1).cuda()
+    valid = torch.ones((6, width // page), dtype=torch.bool, device="cuda")
+    valid[:, 2::19] = False
+    scores.masked_fill_(~valid.repeat_interleave(page, 1), float("-inf"))
+    visible = torch.arange(keys - 5, keys + 1, dtype=torch.int32, device="cuda")
+    reference = torch.empty((6, k), dtype=torch.int32, device="cuda")
+    candidate = torch.empty_like(reference)
+    cold = torch.empty_like(reference)
+    dev = ss._device()
+    compile_cluster = dev.get_compiled__clus
+    launches = []
+    miss = False
+
+    def select(tpl, **kwargs):
+        if kwargs.get("fin_k") != k:
+            return compile_cluster(tpl, **kwargs)
+        if tpl[1] == 2:
+            assert kwargs["fused_merge"] and kwargs["det"] and kwargs["pdl"]
+            if miss:
+                assert kwargs["cached_only"]
+                return None
+        compiled = compile_cluster(tpl, **kwargs)
+        assert compiled is not None
+
+        def launch(*args):
+            launches.append(tpl[1])
+            return compiled(*args)
+
+        return launch
+
+    monkeypatch.setattr(dev, "get_compiled__clus", select)
+
+    def run(out, short):
+        fd = dict(valid=valid, visible=visible, width=width, page=page, done=False)
+        if short:
+            fd["short_scan"] = True
+        ss.run_varlen(
+            scores,
+            visible,
+            out,
+            max_seq_len=width,
+            wide_cta_rows=True,
+            deterministic=True,
+            pdl=True,
+            r_cap=8,
+            finalize=fd,
+        )
+        assert fd["done"]
+
+    run(reference, False)
+    run(candidate, True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        miss = True
+        run(cold, True)
+        miss = False
+        run(candidate, True)
+        run(reference, False)
+    assert launches == [native, selected, native, selected, native]
+    for shift in (0, 113):
+        visible.sub_(shift)
+        graph.replay()
+        assert torch.equal(candidate, reference)
+        assert torch.equal(cold, reference)

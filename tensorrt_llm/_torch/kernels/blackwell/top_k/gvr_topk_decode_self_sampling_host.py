@@ -4597,6 +4597,9 @@ def run_varlen(
     The cluster kernel sets ``finalize["done"]`` when it runs this operation. A
     deterministic launch takes ``pdl`` only with the fold (``_det_fold_options``); under CUDA
     graph capture its fold must already be compiled (it never falls back to the unfolded launch).
+    ``finalize["short_scan"]``: an SM103 deterministic folded launch of six rows (k 512, 64-row
+    pages, over 65,536 columns) scans two vectors per thread with a fused histogram merge where
+    that form is compiled; the same picks.
 
     ``remap`` uses ``req_id``, ``block_table``, ``block_size``, ``stride_factor`` and ``layer_id``
     to convert local token indices to global KV-pool indices. It excludes ``values`` and
@@ -4864,6 +4867,37 @@ def run_varlen(
                 fin_page=int(finalize["page"]),
                 cached_only=_is_capturing(),
             )
+            if (
+                fn is not None
+                and det
+                and fold_pdl
+                and num_rows == 6
+                and k == 512
+                and finalize.get("short_scan", False)
+                and nn == cr == 1
+                and n_env > 65536
+                and int(finalize["page"]) == 64
+                and tpl == (1024, 8, 1, 256, 8)
+                and _unpack_device_profile(profile)[1] == 103
+            ):
+                # The route cache serves other callers too. Keep its tuple and options unchanged.
+                # A graph can take the shorter scan only if warmup compiled the folded launch.
+                short = _device().get_compiled__clus(
+                    (1024, 2, 1, 256, 8),
+                    **dict(compile_kwargs, fused_merge=True),
+                    fin_k=k,
+                    fin_page=64,
+                    cached_only=_is_capturing(),
+                )
+                if short is not None:
+                    fn = short
+                    if _is_capturing():
+                        from tensorrt_llm.logger import logger
+
+                        logger.info_once(
+                            "GVR captured deterministic six-row owner scan on SM103",
+                            key="sm103_gvr_owner_scan",
+                        )
             if fn is None and det:
                 # the deterministic fold never falls back to the unfolded launch + a separate finalize
                 raise RuntimeError(

@@ -626,7 +626,9 @@ class Csa2IndexerTopkDecode(OpWrapper):
     `full_logits_required` refuses a call that kernel does not take, `full_logits_evict_first` / `_holes` /
     `_early_loads` pick its load forms, and `reindex_pdl_hoist` promises the select's inputs are final at launch.
     `reindex_warp_counts` (the caller's load-time choice): a consumer's SM103 one-launch select of six rows counts its
-    keys with warp votes (`consume_candidates`' `warp_counts`); the same picks.
+    keys with warp votes (`consume_candidates`' `warp_counts`); the same picks. `short_owner_scan` (the caller's
+    load-time choice): the deterministic folded selection of one request's six rows (32 heads, top-512, ratio 1 or 2)
+    takes the shorter SM103 owner scan of the self-sampling engine where it is compiled; the same picks.
 
     `deterministic` (identical attention replicas): the GVR engine's deterministic build and, where an exact radix
     kernel would select, `stable_topk_`, so two replicas holding the same scores pick the same keys.
@@ -757,6 +759,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         full_logits_holes: Optional[torch.Tensor] = None,
         full_logits_early_loads: bool = False,
         reindex_warp_counts: bool = False,
+        short_owner_scan: bool = False,
     ) -> tuple:
         from tensorrt_llm import deep_gemm  # noqa: F401  (availability)
 
@@ -965,6 +968,16 @@ class Csa2IndexerTopkDecode(OpWrapper):
                 launch = dict(pdl=_pdl(), r_cap=_GVR_ROW_CTAS)
                 if valid is not None and paged_finalize_sorts(width) and k % 2 == 0 and k <= 1024:
                     fold = dict(valid=valid, visible=clen_i32, width=width, page=64, done=False)
+                    if (
+                        short_owner_scan
+                        and deterministic
+                        and launch["pdl"]
+                        and ratio in (1, 2)
+                        and n == rpr == 6
+                        and heads == 32
+                        and topk == 512
+                    ):
+                        fold["short_scan"] = True
                     launch["finalize"] = fold
                     if deterministic and n <= _GVR_FOLD_MAX_ROWS:
                         launch["r_cap"] = _GVR_FOLD_ROW_CTAS
@@ -1049,6 +1062,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         full_logits_holes: Optional[torch.Tensor] = None,
         full_logits_early_loads: bool = False,
         reindex_warp_counts: bool = False,
+        short_owner_scan: bool = False,
     ):
         """The dense per-request oracle `csa2_indexer_topk` (segments rebuilt from `rid` on the host).
 
@@ -1117,6 +1131,7 @@ class Csa2IndexerTopkDecode(OpWrapper):
         full_logits_holes: Optional[torch.Tensor] = None,
         full_logits_early_loads: bool = False,
         reindex_warp_counts: bool = False,
+        short_owner_scan: bool = False,
     ) -> None:
         _is_valid_queries(
             q, w, pos, rid, index_pool, table, ratio, topk, bf16_weights=cand_in is not None
