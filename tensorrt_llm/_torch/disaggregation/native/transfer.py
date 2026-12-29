@@ -7618,10 +7618,27 @@ class RxSession(RxSessionBase):
             receiver_identity=(rank.instance_name, rank.instance_rank),
             live_session=self,
         )
-        self._cancelled_sender_endpoints.update(sent)
+        self._record_cancel_send(targets, sent)
         tracker.cancels.update_live(rid, targets, sent)
 
+    _CANCEL_BACKOFF_MS = 10
     _next_cancel_retry = 0.0
+    _next_unsent_retry = math.inf
+
+    def _record_cancel_send(self, targets: set[str], sent: set[str]) -> None:
+        if sent:
+            self._cancelled_sender_endpoints.update(sent)
+        if targets == sent:
+            self._next_unsent_retry = math.inf
+        elif self._next_unsent_retry == math.inf:
+            # Retry once on the next poll before backing off a full socket.
+            self._next_unsent_retry = 0.0
+        else:
+            # Give each request a fixed millisecond in the retry interval.
+            # Late polls then cannot synchronize a batch of stalled receives.
+            now_ms = int(time.monotonic() * 1000)
+            delay_ms = 1 + (self.disagg_request_id - now_ms) % self._CANCEL_BACKOFF_MS
+            self._next_unsent_retry = (now_ms + delay_ms) / 1000
 
     def _retry_unsettled_writers_locked(self) -> None:
         """A queued cancel can lose its quiescence ACK or terminal bounce result."""
@@ -7655,6 +7672,12 @@ class RxSession(RxSessionBase):
             sender_endpoints: Explicit targets or the session's published writers.
             nonblocking: Do not wait for publication serialization or socket capacity.
         """
+        if nonblocking and sender_endpoints is None:
+            # Skip locks and endpoint copies between retries. Explicit targets
+            # and the first notification still serialize with publication.
+            now = time.monotonic()
+            if now < self._next_cancel_retry and now < self._next_unsent_retry:
+                return
         if not self._publication_lock.acquire(blocking=not nonblocking):
             return
         try:
@@ -7681,8 +7704,7 @@ class RxSession(RxSessionBase):
                 sent = self._receiver.send_cancel_to_senders(
                     self.disagg_request_id, sender_endpoints
                 )
-            if sent:
-                self._cancelled_sender_endpoints.update(sent)
+            self._record_cancel_send(sender_endpoints, sent)
         finally:
             self._publication_lock.release()
 

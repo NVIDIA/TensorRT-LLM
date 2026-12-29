@@ -646,7 +646,7 @@ def test_nonblocking_gen_progress_notifies_unsettled_senders_once(terminal: str)
 @pytest.mark.parametrize("delivery", ["all", "backpressured", "no_bounce"])
 @pytest.mark.parametrize("trigger", ["schedule", "digest"])
 def test_refused_adp_bounce_receive_cancels_the_unselected_group(
-    trigger: str, delivery: str, progress: str
+    trigger: str, delivery: str, progress: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two context attention-DP groups, legacy bounce: the selected group refuses."""
     gen_digest, ctx_digest = (b"b" * 32, b"a" * 32) if trigger == "digest" else (None, None)
@@ -725,13 +725,22 @@ def test_refused_adp_bounce_receive_cancels_the_unselected_group(
             assert not poll() and not poll()
             assert cancels == []
             return
-        # Writers answer a cancel late: a poll before their answer sends nothing new.
+        start = now = int(transfer_mod.time.monotonic()) + 1.0
+        monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: now)
         assert not poll(deliver_cancels=False) and not poll()
         if delivery == "backpressured":
-            assert not poll()
-            assert cancels == [{endpoints[0]}, set(), set()]
+            # One immediate retry, then leave the full socket alone until the backoff ends.
+            assert cancels == [{endpoints[0]}, set()]
+            now = start + 0.001
+            assert not poll() and len(cancels) == 2
+            # Poll late for request 401's 2 ms slot. The next one stays at 12 ms.
+            now = start + 0.007
+            assert not poll() and len(cancels) == 3
             full.clear()
-            assert not poll()
+            now = start + 0.011
+            assert not poll() and len(cancels) == 3
+            now = start + 0.012
+            assert not poll() and cancels[-1] == {endpoints[1]}
         assert set().union(*cancels) == set(endpoints.values())
         assert poll()
         assert len(cancels) == (4 if delivery == "backpressured" else 1)
