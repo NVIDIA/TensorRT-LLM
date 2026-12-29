@@ -69,33 +69,14 @@ the cgroup v2 limit above the process and ``late_auto.job_memory_limit``
 refuses to start. A node whose role cannot be determined is sized as a head node. The computed size is logged as
 one ``STORE_HOST_DONOR_LATE_AUTO`` line per rank.
 
-``late_size_per_node: auto`` with ``late_measured`` lends from measured memory
-instead of planned peaks (see `measured_lend`)::
-
-    late_size_per_node: auto
-    late_measured:
-      buffer_per_gpu: 36GiB        # kept free per GPU in use, never lent
-      head_buffer_per_gpu: 64GiB   # the same on the head node
-
-After warmup a background thread lends ``budget - usage - buffer`` and checks
-again every few minutes. A context server first waits for its first request.
-
-* budget: per GPU in use, ``min(MemTotal / GPUs on the node, cgroup
-  memory.max / GPUs in use)``, optionally capped by ``budget_per_gpu``, and
-  never more than ``MemTotal`` for the node. The
-  donors of a node record their GPUs in a registry file next to the node lock
-  (one per account), so that co-located workers split one budget. A donor
-  that cannot use it refuses to start.
-* usage: the job cgroup's memory that reclaim cannot free, or the node's
-  ``/proc/meminfo`` usage when there is no cgroup limit, or when a donor of
-  another cgroup shares the node.
-* No lend while the usage slope, carried to the job's end
-  (``SLURM_JOB_END_TIME``, then ``scontrol``, then a fixed horizon), would use
-  up the buffer. After such a hold, the donor checks again sooner until its
-  first lend.
-
-Each pass logs one ``STORE_HOST_DONOR_AUTO_LEND`` or ``STORE_HOST_DONOR_AUTO_HOLD``
-line. Lent memory is not taken back.
+``late_size_per_node: auto`` with ``late_measured`` (for example
+``buffer_per_gpu: 36GiB``, ``head_buffer_per_gpu: 64GiB``) lends measured memory
+instead of planned peaks: after warmup (a context server also waits for its
+first request) a background thread lends ``budget - usage - buffer`` every few
+minutes, never while the usage slope carried to the job's end would use up the
+buffer, and logs one ``STORE_HOST_DONOR_AUTO_LEND`` or ``_AUTO_HOLD`` line per
+pass (see `measured_lend`). The donors of a node split its budget through a
+registry beside the node lock. Lent memory is not taken back.
 
 Every registration logs one ``STORE_HOST_DONOR_REGISTERED`` line and every
 release one ``STORE_HOST_DONOR_RETIRED`` line.
@@ -1335,9 +1316,9 @@ class NodeRegistry:
                     continue
                 except PermissionError:
                     pass
-            elif str(unit.get("job")) != self.job:
-                # Another job's process this namespace cannot see: kept while
-                # its owner refreshes it.
+            else:
+                # A process this namespace cannot see, of any job (a killed
+                # container leaves its entry): kept while its owner refreshes it.
                 stamp = unit.get("ts")
                 quiet = unit.get("quiet_s", 0)
                 if not isinstance(quiet, (int, float)) or quiet < 0:

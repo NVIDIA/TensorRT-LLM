@@ -446,12 +446,12 @@ def test_gpu_mem_usage_refreshes_by_iteration_or_never():
     reads = []
     with patch(
         "tensorrt_llm._torch.pyexecutor.py_executor.torch.cuda.mem_get_info",
-        side_effect=lambda: reads.append(1) or (1, 3),
+        side_effect=lambda: reads.append(1) or (1, 2 + len(reads)),
     ):
         every_four = _GpuMemUsageSampler(refresh_iters=4)
-        assert [every_four.get(it) for it in (1, 2, 4, 5, 8)] == [2] * 5
-        # The first call, then iterations 4 and 8 only.
-        assert len(reads) == 3
+        # Each read sees new usage: the first call, then iterations 4 and 8 only.
+        got = [(every_four.get(it), len(reads)) for it in (1, 2, 4, 5, 8)]
+        assert got == [(2, 1), (2, 1), (3, 2), (3, 2), (4, 3)]
         assert _GpuMemUsageSampler(refresh_iters=-1).get(4) == 0
         assert len(reads) == 3
 

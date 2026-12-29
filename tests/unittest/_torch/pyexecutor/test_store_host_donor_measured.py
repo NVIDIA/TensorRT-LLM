@@ -1,23 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-"""Unit tests for the measured late donation of the store host donor.
-
-The node is simulated with fake /proc/meminfo, cgroup v2 and driver files and
-a fake clock. The Mooncake client is a fake whose segments charge the fake
-cgroup, as pinned segments do.
-"""
+"""Measured late donation on a fake node (meminfo, cgroup v2, driver files, clock)."""
 
 import dataclasses
 import fcntl
@@ -241,6 +224,13 @@ def test_lend_never_exceeds_budget_and_buffer(tmp_path, logs):
     # 1278.8 - 144 - 1079 (usage and two 1 GiB transfer buffers) leaves 55.8 GiB.
     assert sum(d._auto_lent for d in donors) == 54 * GIB
     assert budget - buffer - node.usage < 2 * GIB
+    node.grow(-20 * GIB)  # the workload frees memory: with a flat slope, a pass tops up
+    for _ in range(10):
+        clock.now += 30
+        for donor in donors:
+            donor._auto_sample()
+    assert sum(donor._auto_pass()["amount"] for donor in donors) >= 18 * GIB
+    assert node.usage <= budget - buffer and sum(d._auto_lent for d in donors) >= 72 * GIB
 
 
 def test_colocated_cgroups_count_the_whole_node(tmp_path, logs):
@@ -405,13 +395,14 @@ def test_a_registry_entry_outlives_its_owners_late_delay(tmp_path, logs):
     (unit,) = data["units"].values()
     quiet = delay + shd.MeasuredAuto().traffic_timeout_seconds
     assert unit["quiet_s"] == quiet
-    # Seen from another job in another PID namespace, 2 days later and past
-    # the lifetime.
+    # Seen from another PID namespace, of another job or the same one, 2 days
+    # later and past the lifetime.
     for age, kept in ((2 * 24 * 3600.0, True), (quiet + shd.NodeRegistry.STALE_SECONDS + 1, False)):
         unit_at = dict(unit, ns="another-namespace", ts=unit["ts"] - age)
         with open(path, "w") as handle:
             json.dump({"units": {"owner": unit_at}}, handle)
-        assert ("owner" in shd.NodeRegistry(path, "other-job")._all_live()) is kept
+        for job in ("other-job", node.job):
+            assert ("owner" in shd.NodeRegistry(path, job)._all_live()) is kept
     donor.close()
 
 
@@ -430,23 +421,27 @@ def test_an_uncharged_egm_segment_of_another_server_stops_measured_lending(tmp_p
     donor.close()
 
 
-def test_close_leaves_the_registry_while_another_donor_holds_the_lock(tmp_path, logs):
+def test_close_leaves_the_registry_while_another_donor_holds_the_lock(tmp_path, logs, monkeypatch):
     clock = FakeClock()
     node = FakeNode(tmp_path / "node", usage=600 * GIB)
     path = str(tmp_path / "registry.json")
     donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
     assert donor._auto_pass()["reason"] == "room"
-    # A co-located donor holds the node lock while this one closes: close
-    # waits for it instead of giving up because its own stop is set.
+    # A co-located donor holds the node lock while this one closes: close waits for
+    # it (a refused attempt reads the holder, os.pread) despite its own stop being set.
     fd = os.open(str(tmp_path / "node.lock"), os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)
-    timer = threading.Timer(0.5, lambda: fcntl.flock(fd, fcntl.LOCK_UN))
-    timer.start()
+    attempting, pread, closed = threading.Event(), os.pread, []
+    monkeypatch.setattr(os, "pread", lambda *a: (attempting.set(), pread(*a))[1])
+    closer = threading.Thread(target=lambda: closed.append(donor.close()))
+    closer.start()
     try:
-        assert donor.close()
+        assert attempting.wait(30) and closed == []
     finally:
-        timer.join()
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        closer.join(30)
         os.close(fd)
+    assert closed == [True]
     assert shd.NodeRegistry(path, node.job).units() == {}
 
 

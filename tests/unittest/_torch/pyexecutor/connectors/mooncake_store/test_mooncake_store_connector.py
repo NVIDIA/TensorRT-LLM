@@ -4945,9 +4945,8 @@ def test_lookup_reuses_a_fresh_probe_answer(store_config, probe_hit, tail_hit):
     offered, _ = scheduler.get_num_new_matched_tokens(request, 0)
     hit = min(probe_hit, 4)
     assert offered == (hit + tail_hit) * TOKENS_PER_BLOCK
-    assert [len(query) for query in scheduler._worker.queries] == [4] + (
-        [4 - hit] if hit < 4 else []
-    )
+    queries = scheduler._worker.queries
+    assert len(queries[0]) == 4 and queries[1:] == ([queries[0][hit:]] if hit < 4 else [])
     assert scheduler._probe_results == {}
 
 
@@ -4961,8 +4960,9 @@ def test_lookup_queries_the_store_past_a_stale_or_mismatched_probe(store_config,
     scheduler._worker._recover_failed_loads = why != "tensor_parallel"
     request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
     scheduler.probe_num_matched_tokens(request, 0)
+    scheduler._worker.hit_blocks = 0  # the store lost every block since
     local = TOKENS_PER_BLOCK if why == "other_window" else 0
-    scheduler.get_num_new_matched_tokens(request, local)
+    assert scheduler.get_num_new_matched_tokens(request, local)[0] == 0
     assert [len(query) for query in scheduler._worker.queries] == [4, 4 - local // TOKENS_PER_BLOCK]
 
 

@@ -10,7 +10,7 @@ CANCELLED response while the pages stay pinned until the save ends.
 """
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -31,6 +31,7 @@ from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 pytestmark = pytest.mark.cpu_only
 
 BLOCK_ID = 7
+PY_EXECUTOR = "tensorrt_llm._torch.pyexecutor.py_executor"
 
 
 def _ctx_only_request():
@@ -104,30 +105,57 @@ def _executor():
     return executor, enqueued
 
 
-@pytest.mark.parametrize("attention_dp", [True, False])
-def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, attention_dp):
+@pytest.mark.parametrize(
+    "case", ["local", "no_attention_dp", "cp", "pp", "group", "child", "device", "unpinned"]
+)
+def test_a_response_that_cannot_be_built_fails_only_its_request(monkeypatch, case):
     executor, enqueued = _executor()
     request = _ctx_only_request()
-    executor.active_requests = [request]
+    tokens = dict(max_new_tokens=8, input_tokens=[1], sampling_config=SamplingConfig(1))
+    other = LlmRequest(request_id=12, is_streaming=True, **tokens)
+    executor.active_requests = [request, other]
     executor.canceled_req_ids = [request.py_request_id]
     executor._handle_canceled_requests()
-    monkeypatch.setattr(
-        executor, "_create_request_response", Mock(side_effect=RuntimeError("no result"))
-    )
-    executor.enable_attention_dp = attention_dp
-    if not attention_dp:
-        # A request its tensor-parallel peers share cannot be retired by one rank.
+
+    def create(req, cache):
+        if req is request:
+            raise RuntimeError("no result")
+        return Mock()
+
+    monkeypatch.setattr(executor, "_create_request_response", create)
+    executor.enable_attention_dp = case != "no_attention_dp"
+    executor.dist.cp_size, executor.dist.pp_size = int(case == "cp") + 1, int(case == "pp") + 1
+    request.child_requests = [Mock()] if case == "group" else []
+    monkeypatch.setattr(LlmRequest, "is_child", property(lambda req: case == "child"))
+    if case == "device":
+        monkeypatch.setattr(f"{PY_EXECUTOR}.torch.AcceleratorError", RuntimeError, raising=False)
+    if case in ("no_attention_dp", "cp", "pp", "group", "child", "device"):
+        # A request its peers share, one of a sequence group, or a device
+        # error (which poisons every later step) cannot be retired by one rank.
         with pytest.raises(RuntimeError, match="no result"):
             executor._handle_responses()
+        assert enqueued == []
         return
+    unpinned = case == "unpinned"
+    monkeypatch.setattr(executor, "_transfer_owns_request_blocks", lambda req: unpinned)
 
     executor._handle_responses()
 
-    ((req_id, response),) = enqueued
-    assert req_id == request.py_request_id and response.has_error()
-    # Retired without a free: the save still reads the pages.
-    assert executor.active_requests == []
+    assert [rid for rid, _ in enqueued] == ([] if unpinned else [request.py_request_id]) + [12]
+    assert unpinned or enqueued[0][1].has_error()
+    # Retired, or kept and parked, without a free: the save still reads the pages.
+    assert executor.active_requests == ([request, other] if unpinned else [other])
+    assert (id(request) in executor._held_transfer_failures()) is unpinned
     executor._do_terminate_request.assert_not_called()
+    executor.kv_cache_manager.unpin_blocks_by_id.assert_not_called()
+    assert executor.async_transfer_manager.end_transfer(request) is True
+    executor.kv_cache_manager.unpin_blocks_by_id.assert_called_once_with(BLOCK_ID)
+    if unpinned:  # once the transfer lets go, the sweep applies the parked failure
+        monkeypatch.setattr(executor, "_transfer_owns_request_blocks", lambda req: False)
+        monkeypatch.setattr(executor, "_handle_errors", handle := Mock())
+        executor._sweep_transfer_held_failures()
+        handle.assert_called_once_with(ANY, requests=[request], charge_budget=False)
+        assert "no result" in handle.call_args.args[0] and not executor._held_transfer_failures()
 
 
 def test_cancel_mid_prefill_emits_a_cancelled_response_and_holds_the_pages():

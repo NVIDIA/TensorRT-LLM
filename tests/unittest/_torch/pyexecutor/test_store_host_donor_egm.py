@@ -261,8 +261,9 @@ def test_measured_lend_counts_each_egm_segment(tmp_path):
     segments = []
     assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 10 * GIB
     assert donor._auto_lent == 10 * GIB and segments[0]["bytes"] == 10 * GIB
+    assert donor._auto_lend_egm_locked(0, 3 * GIB, segments) == 3 * GIB
     (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
-    assert unit["lent"] == 10 * GIB and unit["weight"] == 2
+    assert donor._auto_lent == unit["lent"] == 13 * GIB and unit["weight"] == 2
 
 
 def test_measured_lend_reports_a_failed_egm_setup_and_stops(tmp_path):
