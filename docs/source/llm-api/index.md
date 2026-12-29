@@ -296,14 +296,31 @@ and its directory only grows: nothing prunes it, and kernels whose generated nam
 per-process value add an entry on every launch. An entry is keyed on everything the compile
 reads: the traced kernel, the compile pipeline and options, the CuTe DSL build, the target
 architecture and the call's TVM-FFI signature, so a changed kernel or toolchain compiles anew.
-Entries run as compiled code, so only trusted users may write to the directory. A process
-killed while it writes an entry leaves a `.tmp.<pid>.<hex>` file, which the cache never reads
-and which can be deleted.
+Entries run as compiled code, so only trusted users may write to the directory.
 
-The directories are created by their respective consumers when needed.
-TensorRT-LLM does not add cache locking or cleanup, except for the per-worker
-and JIT-share isolation mechanisms described below. The configured values are
-forwarded to dynamically spawned MPI workers.
+Use a file system that supports `flock` across all processes that share `TRTLLM_CUTE_DSL_CACHE_DIR`.
+Each new lock file uses mode `0600` and sits beside its entry as `.<filename>.lock`.
+After five seconds of lock contention, the process uses a local result and skips that cache write.
+
+MLIR reads do not require a lock. After a miss, a process locks the entry and checks again before it compiles.
+If another account owns the lock file or the file system lacks `flock`, multiple processes can compile
+the same entry. Each process can still replace the single MLIR file atomically.
+
+One lock protects both files of each exported kernel (`.json` and `.o`).
+Without that lock, the process skips both loading and exporting the pair.
+When you copy a cache to read-only storage, include the hidden `.<name>.o.lock` files.
+You can also create empty, readable lock files before you mount the copy read-only.
+
+Use separate cache directories for versions that follow different locking rules.
+If you use `fork` without `exec`, start long-lived child processes before any thread uses the cache.
+Otherwise, an inherited descriptor can keep the lock until the child exits.
+Keep the lock files in place while processes use the cache.
+After all processes stop, you can delete abandoned `.tmp.<pid>.<hex>`, `*.part.o` and `*.part` files.
+
+`TRTLLM_CACHE_DIR` supplies paths for component caches.
+It does not enable this separate CuTe DSL cache or provide shared eviction.
+Each cache creates its directory when needed. TensorRT LLM forwards the configured values
+to dynamically spawned MPI workers.
 
 Set `TRTLLM_LOCAL_CACHE_DIR=<path>` before importing TensorRT-LLM to isolate
 `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` per worker on node-local disk.
@@ -319,6 +336,39 @@ directory), on an executable mount, and under trusted ancestors; otherwise
 TensorRT-LLM warns and falls back to the default or `TRTLLM_CACHE_DIR` paths.
 Spawned MPI pool and Ray workers drop the parent's auto-managed paths so each
 worker claims its own local slot while preserving explicit overrides.
+When you also set `TRTLLM_CACHE_DIR` without setting `TRITON_CACHE_DIR`, each
+importing process seeds its local slot from `<TRTLLM_CACHE_DIR>/triton`.
+Seeding copies valid entries older than 60 s (Triton metadata, UTF-8 IR text,
+and ELF binaries) into the slot and promotes them into `<local_root>/.seed/`.
+Later `worker-<N>/triton` slots hard-link provenance-matched files from
+`.seed/` and write only their own group manifests. Seeding enforces a
+cooperative 300 s limit, keeps 512 MiB free, and stops on disk-full errors. Seeding stops admitting new entries once unique Triton bytes across `.seed/`
+and all `worker-*/triton` slots (including prior compilations and staging
+files) reach 1 GiB. This limit gates seed admissions only, not new Triton
+compilations, so size local disk for both seeded and compiled caches. Reserve
+at least 1.5 GiB locally for seeded files and free headroom, plus space for
+each slot's newly compiled caches. Set `TRTLLM_MPI_IDENTITY_TIMEOUT` above the
+seed time plus worker startup when running `MpiPoolSession(wait_shutdown=True)`
+with a large shared cache. At startup, each importing process records existing
+completion markers (`__grp__*.json` or standalone binaries) and publishes only
+new or marker-replaced entries every 60 s. This suppresses unchanged leftovers
+and child-only edits, while an external marker replacement can still publish a
+reused key. At clean Python exit, it runs one best-effort pass without the 5 s
+limit and waits up to 5 s. Forced kills such as `SIGKILL` or `ray.kill()` skip
+that exit pass and rely on the 60 s passes. Publishing uses atomic renames in
+random key order, stops on target-wide read-only or permission errors, and
+replaces empty shared key directories older than 60 s. Published manifests
+store the configured absolute `<TRTLLM_CACHE_DIR>/triton` path, so keep that
+alias pointing to the same backing store while publishers run. Direct readers
+without `TRTLLM_LOCAL_CACHE_DIR` must resolve that exact path or common
+symlink. Each writer cleans its own `.trtllm.*` temp directory; remove
+abandoned shared temp directories during maintenance after all writers stop.
+Seeded entries, including native `.so` modules and cubins, run as code in each
+process, so only trusted accounts may write to `<TRTLLM_CACHE_DIR>/triton`.
+Seeded files stay in `.seed/` and `worker-<N>/triton` until you delete them. To
+disable shared Triton seeding and publishing, unset `TRTLLM_CACHE_DIR` or set
+`TRITON_CACHE_DIR` explicitly. Unsetting `TRTLLM_CACHE_DIR` disables its other
+cache defaults, and setting `TRITON_CACHE_DIR` disables the local Triton slot.
 
 Configuring `TRTLLM_DG_CACHE_DIR`, either directly or through
 `TRTLLM_CACHE_DIR`, also defaults `TRTLLM_DG_JIT_DUMP_CUBIN` to `1` so its

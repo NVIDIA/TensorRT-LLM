@@ -115,6 +115,9 @@ public:
     [[nodiscard]] CoalescedMessage buildNextMessage(
         SessionOutbox& outbox, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
+    //! Return true when buffered rows, pending acks, or outbox rows await serialization.
+    [[nodiscard]] bool hasPendingWork(SessionOutbox const& outbox) const noexcept;
+
     //! Return current coalescer statistics.
     [[nodiscard]] CoalescerStats stats(SessionOutbox const& outbox) const noexcept;
 

@@ -382,6 +382,10 @@ def test_gate2_zero_zmq_imports_in_direct_server_stack() -> None:
         grpc_dir / "request_mapper.py",
         grpc_dir / "direct_runtime.py",
         grpc_dir / "server.py",
+        grpc_dir.parent / "logprobs_csr.py",
+        grpc_dir.parent / "tokenizer_fingerprint.py",
+        grpc_dir.parent / "whisper_suppress.py",
+        grpc_dir.parent / "worker_capabilities.py",
         grpc_dir.parent / "worker_metrics.py",
     ]
     for path in paths:
@@ -619,12 +623,12 @@ def test_make_direct_leader_runner_and_midstream_cancel(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client_minor", [1, 2, 3])
+@pytest.mark.parametrize("client_minor", [1, 2, 3, 4])
 async def test_gate3_protocol_minor_version_negotiation_and_gating(
     native_mods: tuple[ModuleType, ModuleType],
     client_minor: int,
 ) -> None:
-    """Gate 3: verify v1.1/v1.2/v1.3 handshake, capability filtering, and minor-gated rejection."""
+    """Gate 3: verify v1.1-v1.4 handshake, capability filtering, and minor-gated rejection."""
     ring_mod, svc_mod = native_mods
     worker = _FakeDirectWorker(step_delay_s=0.001)
     caps = build_default_capabilities(model_name="gate3-model", vocab_size=128)
@@ -678,12 +682,47 @@ async def test_gate3_protocol_minor_version_negotiation_and_gating(
                     if not got_done:
                         cur = await asyncio.wait_for(stream.read(), timeout=5.0)
                 assert got_done
+
+            # Verify v1.4 StopParams.suppress_token_ids gating end-to-end.
+            req_v14 = _proto_req(2, [10, 11], streaming=True)
+            req_v14.stop.suppress_token_ids.extend([3, 5])
+            await stream.write(
+                pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(requests=[req_v14])
+                )
+            )
+            resp_v14 = await asyncio.wait_for(stream.read(), timeout=5.0)
+            if client_minor < 4:
+                assert resp_v14.WhichOneof("payload") == "submit_ack"
+                assert len(resp_v14.submit_ack.rejected) == 1
+                assert (
+                    resp_v14.submit_ack.rejected[0].error.code
+                    == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+                )
+                assert resp_v14.submit_ack.rejected[0].error.field == "stop.suppress_token_ids"
+            else:
+                got_done = False
+                cur = resp_v14
+                while not got_done:
+                    kind = cur.WhichOneof("payload")
+                    if kind == "submit_ack":
+                        assert len(cur.submit_ack.rejected) == 0
+                    elif kind == "frame" and cur.frame.n_rows > 0:
+                        for row in wire_codec.decode_frame(cur.frame):
+                            if row.handle == 2 and (
+                                row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+                            ):
+                                assert row.finish == pb.common_pb2.FINISH_REASON_END_ID
+                                got_done = True
+                    if not got_done:
+                        cur = await asyncio.wait_for(stream.read(), timeout=5.0)
+                assert got_done
             await stream.done_writing()
 
 
 def test_out_of_topk_logprobs_rank_parity() -> None:
     """Verify out-of-top-k sampled token rank sorting matches PyTorch sampler ordering."""
-    from tensorrt_llm.executor.grpc.direct_runtime import _extract_row_logprobs
+    from tensorrt_llm.executor.logprobs_csr import extract_row_logprobs_csr
 
     class _Lp:
         def __init__(self, logprob: float, rank: int) -> None:
@@ -696,8 +735,7 @@ def test_out_of_topk_logprobs_rank_parity() -> None:
         12: _Lp(-0.8, 2),
         11: _Lp(-0.2, 1),
     }
-    lp_s, lp_r, lp_off, lp_ids, lp_vals, omit_first = _extract_row_logprobs([entry], [99])
-    assert not omit_first
+    lp_s, lp_r, lp_off, lp_ids, lp_vals = extract_row_logprobs_csr([entry], [99])
     assert lp_s == [-5.5]
     assert lp_r == [5]
     assert lp_off == [0, 2]
@@ -1291,3 +1329,521 @@ def test_chunked_try_push_batch_and_closed_outbox_semantics(
     assert sink.try_push_batch(items[:1]) is False
     sink.on_backpressure_disconnect("outbox closed")
     assert slow_closes == []
+
+
+def test_extract_row_logprobs_out_of_topk_fallback() -> None:
+    """Verify extract_row_logprobs_csr handles out-of-top-k fallback and non-builtin numeric logprobs."""
+    import numpy as np
+
+    from tensorrt_llm.executor.logprobs_csr import extract_row_logprobs_csr, split_logprob_entry
+
+    class _Lp:
+        def __init__(self, logprob: object, rank: int) -> None:
+            self.logprob = logprob
+            self.rank = rank
+
+    # Target token 555 is absent; entry carries top-2 candidates plus an out-of-top-k rank-7 entry.
+    entry = {
+        11: _Lp(np.float32(-0.25), 1),
+        12: _Lp(np.float32(-0.75), 2),
+        88: _Lp(np.float32(-6.5), 7),
+    }
+    lp_s, lp_r, lp_off, lp_ids, lp_vals = extract_row_logprobs_csr([entry], [555])
+    assert lp_s == [-6.5]
+    assert lp_r == [7]
+    assert lp_off == [0, 2]
+    assert lp_ids == [11, 12]
+    assert lp_vals == [-0.25, -0.75]
+
+    # Simple scalar list and raw mapping with numpy scalar must not turn into NaN or drop rows.
+    s_simple, r_simple, off_simple, ids_simple, vals_simple = extract_row_logprobs_csr(
+        [np.float32(-1.25)], [42]
+    )
+    assert s_simple == [-1.25] and r_simple == [] and off_simple == []
+    assert ids_simple == [] and vals_simple == []
+
+    tid, chosen_lp, chosen_rank, cands = split_logprob_entry({42: np.float32(-2.5)}, 42)
+    assert (tid, chosen_lp, chosen_rank, cands) == (42, -2.5, 0, [(42, -2.5)])
+
+    with pytest.raises(TypeError):
+        split_logprob_entry({42: True}, 42)
+    with pytest.raises(TypeError):
+        split_logprob_entry({42: None}, 42)
+
+
+def test_apply_worker_capabilities_aligns_seed_scope_parallel_kv_and_spec_dec(
+    tmp_path: Path,
+) -> None:
+    """Verify shared worker capability overlay populates seed_scope, parallel, KV, and spec-dec limits."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm.executor.grpc.server import _apply_worker_capabilities
+
+    (tmp_path / "config.json").write_text(
+        '{"vocab_size": 32000, "bos_token_id": 1, "eos_token_id": [2, 3], "is_encoder_decoder": true}',
+        encoding="utf-8",
+    )
+    (tmp_path / "tokenizer_config.json").write_text('{"bos_token": "<s>"}', encoding="utf-8")
+
+    class _OneModelMode:
+        def use_one_engine(self) -> bool:
+            return True
+
+    sampler_caps = SimpleNamespace(
+        min_p=False, logit_edits=False, penalties=False, raw_logprobs=True
+    )
+    worker = SimpleNamespace(
+        max_seq_len=4096,
+        vocab_size=None,
+        _hf_model_dir=str(tmp_path),
+        mapping=SimpleNamespace(
+            tp_size=4,
+            pp_size=2,
+            cp_size=1,
+            moe_ep_size=4,
+            enable_attention_dp=True,
+        ),
+        llm_args=SimpleNamespace(
+            max_num_tokens=8192,
+            max_batch_size=64,
+            max_beam_width=1,
+            stream_interval=2,
+            speculative_config=SimpleNamespace(spec_dec_mode=_OneModelMode()),
+        ),
+        engine=SimpleNamespace(
+            _num_embeddings=None,
+            vocab_size=32000,
+            max_num_active_requests=32,
+            model_engine=SimpleNamespace(
+                model=SimpleNamespace(vocab_size=32000),
+                attn_runtime_features=SimpleNamespace(chunked_prefill=False),
+            ),
+            sampler=SimpleNamespace(sampling_capabilities=lambda: sampler_caps),
+        ),
+        get_kv_cache_capacity=lambda: {
+            "tokensPerBlock": 64,
+            "maxNumBlocks": 1024,
+            "hostBlocks": 256,
+        },
+    )
+
+    defaults = build_default_capabilities()
+    assert defaults.sampling.seed_scope == pb.capabilities_pb2.SEED_SCOPE_BATCH_DEPENDENT
+
+    merged = _apply_worker_capabilities(worker, defaults)
+    assert merged.model.vocab_size == 32000
+    assert merged.model.max_seq_len == 4096
+    assert merged.model.chunked_prefill is False
+    assert merged.model.is_encoder_decoder is True
+    assert merged.model.stream_interval == 2
+    assert merged.model.bos_token_id == 1
+    assert list(merged.model.eos_token_ids) == [2, 3]
+    # Direct overlay mode does not auto-populate caps.tokenizer (preserving caller-supplied fingerprints).
+    assert not merged.HasField("tokenizer")
+    assert merged.parallel.tp == 4
+    assert merged.parallel.pp == 2
+    assert merged.parallel.ep == 4
+    assert merged.parallel.attention_dp_enabled is True
+    assert merged.kv.tokens_per_block == 64
+    assert merged.kv.total_blocks == 1024
+    assert merged.kv.host_blocks == 256
+    # One-model speculative decoding restrictions applied consistently with ZmqControlServer.
+    assert merged.sampling.max_num_sequences == 1
+    assert merged.sampling.logit_bias.supported is False
+    assert merged.stop.bad_sequences is False
+    assert merged.stop.min_tokens.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_VALUES
+    assert list(merged.stop.min_tokens.values) == [0]
+    assert merged.logprobs.prompt.supported is False
+    assert list(merged.logprobs.modes) == [pb.request_pb2.LOGPROBS_MODE_RAW]
+
+    # Overlay mode must preserve caller is_encoder_decoder / attention_dp_enabled when worker
+    # omits them, and honor explicit llm_args.enable_chunked_prefill=False and engine.enable_attention_dp.
+    caller_caps = build_default_capabilities()
+    caller_caps.model.is_encoder_decoder = True
+    caller_caps.parallel.attention_dp_enabled = True
+    minimal_worker = SimpleNamespace(
+        llm_args=SimpleNamespace(enable_chunked_prefill=False),
+        engine=SimpleNamespace(),
+    )
+    preserved = _apply_worker_capabilities(minimal_worker, caller_caps)
+    assert preserved.model.chunked_prefill is False
+    assert preserved.model.is_encoder_decoder is True
+    assert preserved.parallel.attention_dp_enabled is True
+
+    engine_adp_worker = SimpleNamespace(engine=SimpleNamespace(enable_attention_dp=True))
+    merged_adp = _apply_worker_capabilities(engine_adp_worker, build_default_capabilities())
+    assert merged_adp.parallel.attention_dp_enabled is True
+
+
+def test_direct_server_syncs_runtime_vocab_size_from_capabilities_and_updates(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """DirectRuntime._vocab_size tracks merged capabilities and update_capabilities() refreshes."""
+    ring_mod, svc_mod = native_mods
+    worker = _FakeDirectWorker(step_delay_s=0.001)
+    srv = DirectGrpcEngineServer(
+        worker,
+        DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+        capabilities=build_default_capabilities(model_name="vocab-sync", vocab_size=256),
+        ring_module=ring_mod,
+        service_module=svc_mod,
+    )
+    assert srv.runtime._vocab_size == 256
+    srv.update_capabilities(build_default_capabilities(model_name="vocab-sync", vocab_size=512))
+    assert srv.runtime._vocab_size == 512
+
+
+def test_fatal_drain_window_emits_error_code_draining_for_new_ingress(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """Ingress items drained during fatal_drain_timeout_s get ERROR_CODE_DRAINING without engine_fatal."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm.executor.grpc.direct_adapter import DirectWorkerAdapter
+    from tensorrt_llm.executor.grpc.direct_runtime import (
+        DirectRuntime,
+        DirectSessionSink,
+        _NativeServerProto,
+    )
+
+    ring_mod, svc_mod = native_mods
+    ring = ring_mod.RingBridge(64)
+    outbox = ring_mod.SessionOutbox(64, 1 << 20, 4 << 20)
+    draining_calls: list[str] = []
+    dead_calls: list[str] = []
+
+    class _FakeNative:
+        def ring_bridge(self) -> object:
+            return ring
+
+        def get_session_outbox(self, sid: int) -> object:
+            return outbox if sid == 1 else None
+
+        def poll_session_events(self) -> list[object]:
+            return []
+
+        def poll_cancel_events(self) -> list[object]:
+            return []
+
+        def notify_session_egress(self, sid: int) -> None:
+            pass
+
+        def close_session_slow_consumer(self, sid: int, reason: str) -> None:
+            pass
+
+        def enter_draining(self, message: str = "") -> None:
+            draining_calls.append(message)
+
+        def enter_dead(self, message: str = "") -> None:
+            dead_calls.append(message)
+
+    class _FakeAdapter:
+        def __init__(self) -> None:
+            self.submitted: list[int] = []
+            self.fatal_calls: list[str] = []
+
+        @property
+        def pending_fatal_message(self) -> str | None:
+            return None
+
+        def has_live_entries(self) -> bool:
+            return True
+
+        def has_inflight_push(self) -> bool:
+            return False
+
+        def submit_request(self, stream_id: str, handle: int, req: object) -> None:
+            self.submitted.append(handle)
+
+        def handle_fatal_error(self, message: str) -> None:
+            self.fatal_calls.append(message)
+
+        def notify_fatal_error(self, message: str) -> None:
+            pass
+
+    worker = SimpleNamespace(
+        engine=SimpleNamespace(execution_error=RuntimeError("CUDA illegal memory access")),
+        _fatal_error=None,
+    )
+    fake_native = _FakeNative()
+    fake_adapter = _FakeAdapter()
+    rt = DirectRuntime(
+        cast(BaseWorker, worker),
+        cast(_NativeServerProto, fake_native),
+        ring_mod,
+        svc_mod,
+        adapter=cast(DirectWorkerAdapter, fake_adapter),
+        config=DirectRuntimeConfig(fatal_drain_timeout_s=5.0),
+    )
+    rt._sinks[1] = DirectSessionSink(1, outbox, ring_mod, cast(_NativeServerProto, fake_native))
+
+    req = _proto_req(42, [10, 11], streaming=True)
+    assert (
+        ring.push_ingress(ring_mod.IngressKind.SUBMIT, 1, 42, [10, 11], 16, req.SerializeToString())
+        == ring_mod.PushStatus.OK
+    )
+    rt.drain_once()
+
+    assert draining_calls == ["CUDA illegal memory access"]
+    assert fake_adapter.submitted == []
+    assert fake_adapter.fatal_calls == []
+    assert dead_calls == []
+
+    rows = outbox.drain_egress(16)
+    assert len(rows) == 1
+    assert rows[0].handle == 42
+    assert rows[0].finish_reason == int(pb.common_pb2.FINISH_REASON_ERROR)
+    extra = pb.output_pb2.RowExtra.FromString(rows[0].row_extra)
+    assert extra.error.code == pb.common_pb2.ERROR_CODE_DRAINING
+    assert extra.error.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+    assert extra.error.engine_fatal is False
+
+
+def test_make_direct_leader_runner_forwards_stop_grace_ms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """make_direct_leader_runner forwards stop_grace_ms to DirectGrpcEngineServer.stop()."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm.executor.grpc import server as server_mod
+
+    recorded_grace: list[int] = []
+    stop_ev = threading.Event()
+    stop_ev.set()
+
+    class _StubServer:
+        def __init__(self, **kwargs: object) -> None:
+            self._service_mod = SimpleNamespace(ServerHealthState=SimpleNamespace(DEAD=4))
+            self.native_server = SimpleNamespace(health_state=2)
+            self.runtime = SimpleNamespace(is_alive=True, run_error=None)
+            self.is_running = True
+
+        def start(self, *, mark_serving: bool = True) -> str:
+            return "127.0.0.1:12345"
+
+        def enter_draining(self, message: str = "") -> None:
+            pass
+
+        def stop(self, *, grace_ms: int = 2000, runtime_timeout_s: float = 10.0) -> None:
+            recorded_grace.append(grace_ms)
+
+    monkeypatch.setattr(server_mod, "DirectGrpcEngineServer", _StubServer)
+    runner = server_mod.make_direct_leader_runner(
+        DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+        stop_event=stop_ev,
+        stop_grace_ms=4500,
+    )
+    runner(cast(BaseWorker, SimpleNamespace()))
+    assert recorded_grace == [4500]
+
+
+def test_one_model_spec_dec_restrictions_preserve_tighter_caller_caps() -> None:
+    """apply_one_model_spec_dec_restrictions must clamp caps instead of loosening smaller ones."""
+    from tensorrt_llm._torch.speculative import logit_edits
+    from tensorrt_llm.executor.worker_capabilities import apply_one_model_spec_dec_restrictions
+
+    sampler_caps = SimpleNamespace(
+        min_p=True,
+        logit_edits=True,
+        penalties=True,
+        raw_logprobs=True,
+    )
+    worker = SimpleNamespace(
+        llm_args=SimpleNamespace(
+            speculative_config=SimpleNamespace(
+                spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True),
+            ),
+        ),
+        engine=SimpleNamespace(
+            sampler=SimpleNamespace(sampling_capabilities=lambda: sampler_caps),
+        ),
+    )
+    caps = build_default_capabilities(vocab_size=128)
+    caps.sampling.logit_bias.max_entries = 16
+    caps.stop.max_bad_sequences = 64
+    caps.stop.max_bad_sequence_len = 64
+
+    assert apply_one_model_spec_dec_restrictions(worker, caps) is True
+    assert caps.sampling.logit_bias.max_entries == min(16, logit_edits.MAX_BIAS_TOKENS)
+    assert caps.stop.max_bad_sequences == min(64, logit_edits.MAX_BAD_WORDS)
+    assert caps.stop.max_bad_sequence_len == min(64, logit_edits.MAX_BAD_WORD_LEN)
+
+    inherited_caps = pb.capabilities_pb2.Capabilities()
+    inherited_caps.stop.max_sequences = 12
+    inherited_caps.stop.max_sequence_len = 8
+    assert apply_one_model_spec_dec_restrictions(worker, inherited_caps) is True
+    assert inherited_caps.sampling.logit_bias.max_entries == logit_edits.MAX_BIAS_TOKENS
+    assert inherited_caps.stop.max_bad_sequences == min(12, logit_edits.MAX_BAD_WORDS)
+    assert inherited_caps.stop.max_bad_sequence_len == min(8, logit_edits.MAX_BAD_WORD_LEN)
+
+    unset_caps = pb.capabilities_pb2.Capabilities()
+    assert apply_one_model_spec_dec_restrictions(worker, unset_caps) is True
+    assert unset_caps.sampling.logit_bias.max_entries == logit_edits.MAX_BIAS_TOKENS
+    assert unset_caps.stop.max_bad_sequences == logit_edits.MAX_BAD_WORDS
+    assert unset_caps.stop.max_bad_sequence_len == logit_edits.MAX_BAD_WORD_LEN
+
+    # Direct overlay preserves caller opt-outs for logit_bias, bad_sequences, and logprobs.
+    from tensorrt_llm.executor.grpc.server import _apply_worker_capabilities
+
+    opted_out = build_default_capabilities(vocab_size=128, max_logprobs_top_k=None)
+    opted_out.sampling.logit_bias.supported = False
+    opted_out.stop.bad_sequences = False
+    merged_out = _apply_worker_capabilities(worker, opted_out)
+    assert merged_out.sampling.logit_bias.supported is False
+    assert merged_out.sampling.logit_bias.max_entries == 0
+    assert merged_out.stop.bad_sequences is False
+    assert merged_out.stop.max_bad_sequences == 0
+    assert merged_out.stop.max_bad_sequence_len == 0
+    assert not merged_out.logprobs.HasField("max_top_k")
+    assert list(merged_out.logprobs.modes) == []
+
+    processed_only = build_default_capabilities(vocab_size=128, max_logprobs_top_k=5)
+    del processed_only.logprobs.modes[:]
+    processed_only.logprobs.modes.append(pb.request_pb2.LOGPROBS_MODE_PROCESSED)
+    merged_proc = _apply_worker_capabilities(worker, processed_only)
+    assert not merged_proc.logprobs.HasField("max_top_k")
+    assert list(merged_proc.logprobs.modes) == []
+
+
+def test_direct_overlay_skips_qwen_synthesized_fp_and_handles_transformers_tokenizer(
+    tmp_path: Path,
+) -> None:
+    """Direct overlay skips file-synthesized Qwen BOS fingerprints and avoids bool() on TransformersTokenizer."""
+    from tensorrt_llm.executor.grpc.server import _apply_worker_capabilities
+    from tensorrt_llm.tokenizer.tokenizer import TransformersTokenizer
+
+    (tmp_path / "config.json").write_text(
+        '{"vocab_size": 151936, "bos_token_id": 151643, "eos_token_id": 151645}',
+        encoding="utf-8",
+    )
+    (tmp_path / "tokenizer_config.json").write_text(
+        '{"bos_token": null, "eos_token": "<|im_end|>"}',
+        encoding="utf-8",
+    )
+
+    no_tok_worker = SimpleNamespace(
+        _hf_model_dir=str(tmp_path),
+        engine=SimpleNamespace(
+            model_engine=SimpleNamespace(
+                attn_runtime_features=SimpleNamespace(chunked_prefill=False)
+            )
+        ),
+    )
+    merged_qwen = _apply_worker_capabilities(no_tok_worker, build_default_capabilities())
+    assert merged_qwen.model.chunked_prefill is False
+    assert not merged_qwen.HasField("tokenizer")
+
+    class _InnerHfTokenizer:
+        eos_token_id = [151645]
+        bos_token_id = None
+        all_special_ids = [151645]
+
+        def __len__(self) -> int:
+            return 151936
+
+    real_tok = TransformersTokenizer(_InnerHfTokenizer())
+    with pytest.raises(NotImplementedError):
+        bool(real_tok)
+
+    tok_worker = SimpleNamespace(
+        _hf_model_dir=str(tmp_path),
+        _tokenizer=real_tok,
+        engine=SimpleNamespace(
+            model_engine=SimpleNamespace(
+                attn_runtime_features=SimpleNamespace(chunked_prefill=False)
+            )
+        ),
+    )
+    merged_tok = _apply_worker_capabilities(tok_worker, build_default_capabilities())
+    assert merged_tok.model.chunked_prefill is False
+    assert not merged_tok.HasField("tokenizer")
+    assert list(merged_tok.model.eos_token_ids) == [151645]
+
+    caller_with_fp = build_default_capabilities()
+    caller_with_fp.tokenizer.vocab_size = 151936
+    preserved_fp = _apply_worker_capabilities(tok_worker, caller_with_fp)
+    assert preserved_fp.HasField("tokenizer")
+    assert preserved_fp.tokenizer.vocab_size == 151936
+
+
+def test_tokenizer_fingerprint_not_implemented_len_fallback() -> None:
+    """compute_local_tokenizer_fingerprint falls back to vocab_size when __len__ raises NotImplementedError."""
+    from tensorrt_llm.executor.tokenizer_fingerprint import compute_local_tokenizer_fingerprint
+
+    class _NoLenTokenizer:
+        vocab_size = 128
+        eos_token_id = 2
+        bos_token_id = 1
+
+        def __len__(self) -> int:
+            raise NotImplementedError
+
+    fp = compute_local_tokenizer_fingerprint(_NoLenTokenizer())
+    assert fp.vocab_size == 128
+    assert fp.eos_token_ids == (2,)
+    assert fp.bos_token_id == 1
+
+
+def test_check_fatal_error_reads_engine_error_once_per_tick(
+    native_mods: tuple[ModuleType, ModuleType],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_check_fatal_error must read _engine_fatal_error once so a racing error does not skip draining."""
+    from tensorrt_llm.executor.grpc import direct_runtime as rt_mod
+    from tensorrt_llm.executor.grpc.direct_adapter import DirectWorkerAdapter
+    from tensorrt_llm.executor.grpc.direct_runtime import (
+        DirectRuntime,
+        DirectRuntimeConfig,
+        _NativeServerProto,
+    )
+
+    ring_mod, svc_mod = native_mods
+    draining_calls: list[str] = []
+    fatal_calls: list[str] = []
+
+    class _FakeNative:
+        def ring_bridge(self) -> object:
+            return ring_mod.RingBridge(16)
+
+        def pop_session_events(self) -> list[object]:
+            return []
+
+        def enter_draining(self, message: str) -> None:
+            draining_calls.append(message)
+
+        def enter_dead(self, message: str) -> None:
+            pass
+
+    class _FakeAdapter:
+        pending_fatal_message: str | None = None
+
+        def has_live_entries(self) -> bool:
+            return True
+
+        def has_inflight_push(self) -> bool:
+            return False
+
+        def handle_fatal_error(self, message: str) -> None:
+            fatal_calls.append(message)
+
+        def notify_fatal_error(self, message: str) -> None:
+            pass
+
+    probes = iter([None, RuntimeError("late fatal")])
+    monkeypatch.setattr(rt_mod, "_engine_fatal_error", lambda _w: next(probes))
+    rt = DirectRuntime(
+        cast(BaseWorker, SimpleNamespace(_fatal_error=None)),
+        cast(_NativeServerProto, _FakeNative()),
+        ring_mod,
+        svc_mod,
+        adapter=cast(DirectWorkerAdapter, _FakeAdapter()),
+        config=DirectRuntimeConfig(fatal_drain_timeout_s=5.0),
+    )
+
+    rt._check_fatal_error()
+    assert draining_calls == []
+    assert fatal_calls == []
+
+    rt._check_fatal_error()
+    assert draining_calls == ["late fatal"]
+    assert fatal_calls == []

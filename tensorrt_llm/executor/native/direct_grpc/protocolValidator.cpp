@@ -310,6 +310,18 @@ std::optional<ValidationError> checkMinorVersionAllowlist(
         }
     }
 
+    if (effectiveMinor < 4U && req.has_stop())
+    {
+        if (!req.stop().begin_suppress_token_ids().empty())
+        {
+            return rejectMinor("stop.begin_suppress_token_ids", 4U);
+        }
+        if (!req.stop().suppress_token_ids().empty())
+        {
+            return rejectMinor("stop.suppress_token_ids", 4U);
+        }
+    }
+
     std::string unknownPath;
     if (hasUnknownFieldsRecursive(req, unknownPath))
     {
@@ -577,6 +589,34 @@ std::optional<ValidationError> validateStop(
     uint32_t const maxBad = sc.max_bad_sequences() > 0U ? sc.max_bad_sequences() : sc.max_sequences();
     uint32_t const maxBadLen = sc.max_bad_sequence_len() > 0U ? sc.max_bad_sequence_len() : sc.max_sequence_len();
     if (auto err = validateWordSeqs(st.bad_sequences(), "stop.bad_sequences", sc.bad_sequences(), maxBad, maxBadLen))
+    {
+        return err;
+    }
+    auto validateSuppressTokens
+        = [&](auto const& tokenIds, std::string_view fieldName) -> std::optional<ValidationError>
+    {
+        if (static_cast<size_t>(tokenIds.size()) > kMaxSuppressTokenIds)
+        {
+            return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
+                std::string(fieldName),
+                std::string(fieldName) + " exceeds maximum length of " + std::to_string(kMaxSuppressTokenIds));
+        }
+        for (int32_t const tokenId : tokenIds)
+        {
+            if (tokenId < 0 || (vocabSize > 0U && static_cast<uint32_t>(tokenId) >= vocabSize))
+            {
+                return makeError(index, handle, pbv1::ERROR_CODE_INVALID_ARGUMENT, pbv1::RETRY_SCOPE_NONE,
+                    std::string(fieldName),
+                    std::string(fieldName) + " contains invalid token ID " + std::to_string(tokenId));
+            }
+        }
+        return std::nullopt;
+    };
+    if (auto err = validateSuppressTokens(st.begin_suppress_token_ids(), "stop.begin_suppress_token_ids"))
+    {
+        return err;
+    }
+    if (auto err = validateSuppressTokens(st.suppress_token_ids(), "stop.suppress_token_ids"))
     {
         return err;
     }

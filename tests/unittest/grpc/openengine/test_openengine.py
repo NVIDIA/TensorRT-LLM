@@ -61,9 +61,8 @@ def test_format_bind_address_brackets_ipv6() -> None:
     assert _format_bind_address("[::1]", 8000) == "[::1]:8000"
 
 
-@pytest.mark.parametrize("option", ["enable_kv_cache_events", "openengine-enable-load-metrics"])
-def test_remote_openengine_rejects_local_kv_hooks_before_binding(
-    monkeypatch: pytest.MonkeyPatch, option: str
+def test_remote_openengine_rejects_local_zmq_kv_events_before_binding(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tensorrt_llm.llmapi import KVEventsConfig
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
@@ -71,17 +70,57 @@ def test_remote_openengine_rejects_local_kv_hooks_before_binding(
     llm = SimpleNamespace(
         args=SimpleNamespace(
             kv_cache_config=SimpleNamespace(
-                kv_events_config=KVEventsConfig(
-                    enable_kv_cache_events=option == "enable_kv_cache_events"
-                )
+                kv_events_config=KVEventsConfig(enable_kv_cache_events=True)
             ),
-            _enable_routing_load=option == "openengine-enable-load-metrics",
+            _enable_routing_load=False,
         ),
         _executor=SimpleNamespace(is_external_grpc_engine=True, capabilities=CapabilityCache()),
     )
     monkeypatch.setattr(grpc.aio, "server", lambda *a, **kw: pytest.fail("gRPC server created"))
-    with pytest.raises(ValueError, match=option):
+    with pytest.raises(ValueError, match="enable_kv_cache_events"):
         OpenEngineServer("127.0.0.1", 0, llm, "test-model")
+
+
+@pytest.mark.asyncio
+async def test_remote_openengine_allows_routing_load_and_warns_on_empty_startup_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.grpc.openengine import server as server_mod
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    warnings: list[str] = []
+    monkeypatch.setattr(server_mod.logger, "warning", warnings.append)
+    load_calls = 0
+
+    def _empty_load() -> dict[str, object]:
+        nonlocal load_calls
+        load_calls += 1
+        return {}
+
+    llm = SimpleNamespace(
+        args=SimpleNamespace(
+            kv_cache_config=None,
+            cache_transceiver_config=None,
+            _enable_routing_load=True,
+            return_perf_metrics=False,
+            enable_iter_perf_stats=False,
+        ),
+        _executor=SimpleNamespace(
+            is_external_grpc_engine=True,
+            capabilities=CapabilityCache(),
+            get_kv_cache_load=_empty_load,
+        ),
+        input_processor=None,
+        engine_dead=False,
+        check_health=lambda: True,
+    )
+    server = OpenEngineServer("127.0.0.1", 0, llm, "test-model")
+    try:
+        await server.start()
+        assert load_calls == 1
+        assert any("empty KV-cache load snapshot" in msg for msg in warnings)
+    finally:
+        await server.stop()
 
 
 @pytest.mark.parametrize("fail_stop", [False, True])

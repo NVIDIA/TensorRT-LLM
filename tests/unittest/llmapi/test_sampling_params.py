@@ -996,8 +996,9 @@ def test_guided_rejection_releases_handoff_without_preprocessing(
             SharedTensorContainer.release_dict(handle)
 
 
-def test_generate_async_releases_preprocessed_handles_on_guided_rejection(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("entrypoint", ["generate_async", "preprocess"])
+def test_releases_preprocessed_handles_on_guided_rejection(
+    entrypoint: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     handle = SharedTensorContainer.from_tensor(torch.ones(4)).dump_to_dict()
     multimodal_params = MultimodalParams(multimodal_data={"image": handle})
@@ -1007,8 +1008,9 @@ def test_generate_async_releases_preprocessed_handles_on_guided_rejection(
 
     try:
         with ExecutorStubLLM(guided_decoding_backend=None) as llm:
+            submit = llm.generate_async if entrypoint == "generate_async" else llm.preprocess
             with pytest.raises(ValueError, match="guided_decoding_backend"):
-                llm.generate_async(
+                submit(
                     prepared,
                     sampling_params=SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE),
                 )

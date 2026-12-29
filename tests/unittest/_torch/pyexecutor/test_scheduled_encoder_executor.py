@@ -480,6 +480,59 @@ def test_multimodal_encoder_rejects_model_invalid_payloads_before_batching(
         assert [item.id for item in h.executor._waiting_queue] == [good_video, good_image]
 
 
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("host_completion_mode")
+def test_a_launch_waits_on_events_that_block_under_auto(
+    monkeypatch: pytest.MonkeyPatch, cuda_event_calls: list[tuple[dict, Mock]]
+) -> None:
+    """The completion thread synchronizes each launched batch's done event, a background wait,
+    which blocks under ``auto``. The next launch synchronizes the staged-inputs event, which the
+    runner records after its forward, so that wait spans about a forward: a result wait, which
+    blocks too. ``_run`` launches one batch on a stand-in runner, and the test reads the events
+    it created. Fail-before: the staged-inputs event was a fence, which spun under ``auto``."""
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(
+        scheduled_encoder_executor,
+        "merge_requests_to_llm_requests",
+        lambda items, **_kwargs: [
+            SimpleNamespace(return_perf_metrics=False, py_return_context_logits=False)
+            for _ in items
+        ],
+    )
+    flights = []
+    executor = object.__new__(ScheduledEncoderExecutor)
+    executor.__dict__.update(
+        _perf_manager=SimpleNamespace(
+            enabled=False,
+            create_timing_events=lambda: (None, None, None),
+            record_perf_events=lambda start, end: nullcontext(),
+        ),
+        _iter_log=False,
+        _last_staged=None,
+        _slots=threading.Semaphore(2),
+        _execution_stream=None,
+        _runner=Mock(),
+        _complete=Mock(),
+        _completion=Mock(),
+        _fail=Mock(),
+        _cancel_lock=threading.Lock(),
+        _launched_ids=set(),
+        _in_flight=SimpleNamespace(put=flights.append),
+        _iter_counter=0,
+        _waiting_queue=[],
+    )
+
+    executor._run([_item(1, 4)])
+
+    executor._fail.assert_not_called()
+    (flight,) = flights
+    (inputs,), _ = executor._runner.forward.call_args
+    assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}, {"blocking": True}]
+    assert inputs.inputs_staged is cuda_event_calls[0][1]
+    assert flight.done is cuda_event_calls[1][1]
+    flight.done.record.assert_called_once_with()
+
+
 @pytest.mark.parametrize(
     ("max_seq_len", "max_num_tokens"), [(32, 64), (64, 32)], ids=["max_seq_len", "max_num_tokens"]
 )

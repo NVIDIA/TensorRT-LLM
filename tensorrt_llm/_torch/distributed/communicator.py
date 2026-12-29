@@ -224,6 +224,21 @@ class Distributed(ABC):
 
     if TYPE_CHECKING:
 
+        def isend(self,
+                  buf: np.ndarray,
+                  dest: int,
+                  tag: int = 0) -> "MPIRequest | dist.Work | None":
+            ...
+
+        def recv(self,
+                 buf: np.ndarray,
+                 src: int,
+                 tag: int = 0) -> np.ndarray | None:
+            ...
+
+        def send_object(self, obj: object, dest: int, tag: int = 0) -> None:
+            ...
+
         def recv_object(self, src: int, tag: int = 0) -> Any:
             ...
 

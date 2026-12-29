@@ -26,6 +26,7 @@ from .._common import (
 )
 
 
+@pytest.mark.usefixtures("require_multicast")
 class TestModelingV2KimiK31ProMxfp4Sm103Dep(_K31Target):
     """kimi-k3.1-pro-mxfp4 / sm_103 / dep, the language model."""
 

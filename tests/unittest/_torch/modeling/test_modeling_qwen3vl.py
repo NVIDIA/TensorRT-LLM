@@ -8,7 +8,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional
+from typing import Any, Callable, List, Optional
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -23,10 +23,10 @@ from _torch.modeling.test_modeling_multimodal import (
     tiny_text_config,
 )
 from PIL import Image
-from transformers import PretrainedConfig, Qwen3VLConfig
+from transformers import PretrainedConfig, PreTrainedTokenizerFast, Qwen2Tokenizer, Qwen3VLConfig
 from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditionalLM
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
-from utils.llm_data import llm_models_root
+from utils.llm_data import get_checkpoint, llm_models_root
 
 from tensorrt_llm import mpi_rank
 from tensorrt_llm._torch.model_config import (
@@ -52,6 +52,7 @@ from tensorrt_llm._torch.models.modeling_qwen3vl import (
     Qwen3VisionModelBase,
     Qwen3VLInputProcessorBase,
     Qwen3VLModel,
+    Qwen3VLModelBase,
     _triton_pos_embed_interpolate,
 )
 from tensorrt_llm._torch.models.modeling_qwen3vl_moe import Qwen3MoeVLModel
@@ -60,6 +61,7 @@ from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     mm_item_scheduling_enabled,
     setup_mm_encoder_attn_metadata,
 )
+from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
@@ -68,7 +70,9 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
 )
-from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
+from tensorrt_llm.inputs.registry import _MAX_EMBEDDING_MAGNITUDE
+from tensorrt_llm.inputs.tokenization import MediaTokenizer
+from tensorrt_llm.llmapi.llm import LLM, BaseLLM, PreprocessedInputs
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -129,7 +133,7 @@ QWEN3_VL_8B_CONFIG = {
     "vision_end_token_id": 151653,
     "vision_start_token_id": 151652,
     "_attn_implementation": "flash_attention_2",
-    "_name_or_path": str(os.path.join(llm_models_root(), "Qwen3", "Qwen3-VL-8B-Instruct")),
+    "_name_or_path": str((llm_models_root() or Path()) / "Qwen3" / "Qwen3-VL-8B-Instruct"),
 }
 
 
@@ -563,6 +567,156 @@ def test_qwen3vl_breakable_inputs_text_clears_stale_visual_features(num_levels):
     for feature in prepared["deepstack_embeds"]:
         torch.testing.assert_close(feature, torch.zeros(3, 4), atol=0, rtol=0)
         assert feature.untyped_storage().data_ptr() == buffer_ptr
+
+
+QwenVLBase = modeling_qwen2vl.Qwen2VLModelBase | Qwen3VLModelBase
+
+
+def _cpu_mrope_model(
+    monkeypatch: pytest.MonkeyPatch, owner: type[QwenVLBase], *, disable_fuse_rope: bool = False
+) -> QwenVLBase:
+    from transformers import Qwen2_5_VLConfig
+    from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
+
+    from tensorrt_llm._torch.attention.backends.interface import RopeParams
+    from tensorrt_llm._torch.attention.rotary_embedding import MRotaryEmbedding
+
+    if owner is modeling_qwen2vl.Qwen2VLModelBase:
+        hf = Qwen2_5_VLConfig(architectures=["Qwen2_5_VLForConditionalGeneration"])
+    else:
+        hf = Qwen3VLConfig.from_dict(copy.deepcopy(QWEN3_VL_8B_CONFIG))
+        assert isinstance(hf.vision_config, Qwen3VLVisionConfig)
+        hf.vision_config.deepstack_visual_indexes = []
+    hf._attn_implementation = "eager"
+    config = ModelConfig(pretrained_config=hf, max_num_tokens=8, disable_mm_encoder=True)
+
+    # Exercise the real wrapper and engine setup with small, deterministic CPU weights.
+    def language_model(config: ModelConfig) -> torch.nn.Embedding:
+        llm = torch.nn.Embedding.from_pretrained(torch.ones(1, 2))
+        llm.config = config.pretrained_config
+        llm.infer_max_seq_len = lambda: 32
+        return llm
+
+    def init_mrope_embedding(model: QwenVLBase, config: ModelConfig) -> None:
+        model.rotary_emb = MRotaryEmbedding(
+            RopeParams(dim=6, max_positions=config.max_num_tokens),
+            head_dim=6,
+            mrope_section=[1, 1, 1],
+        )
+
+    for factory in ("zeros", "empty", "tensor"):
+        original = getattr(torch, factory)
+        monkeypatch.setattr(
+            torch, factory, lambda *args, op=original, **kw: op(*args, **(kw | {"device": "cpu"}))
+        )
+    module = modeling_qwen2vl if owner is modeling_qwen2vl.Qwen2VLModelBase else modeling_qwen3vl
+    monkeypatch.setattr(module.AutoModelForCausalLM, "from_config", language_model)
+    monkeypatch.setattr(owner, "init_mrope_embedding", init_mrope_embedding)
+    return owner(config, disable_fuse_rope=disable_fuse_rope)
+
+
+def _mrope_engine_on_cpu(
+    monkeypatch: pytest.MonkeyPatch, owner: type[QwenVLBase], overlap: bool
+) -> ModelEngine:
+    from tensorrt_llm._torch.pyexecutor import model_engine
+    from tensorrt_llm.llmapi.llm_args import (
+        GenPreemptionConfig,
+        KvCacheConfig,
+        SchedulerConfig,
+        TorchLlmArgs,
+    )
+
+    monkeypatch.setenv("TLLM_GEN_ADMISSION_TTFT_PERCENTILE", "90")
+    args = TorchLlmArgs(
+        model="dummy",
+        max_batch_size=8,
+        max_num_tokens=8,
+        disable_overlap_scheduler=not overlap,
+        disable_mm_encoder=True,
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=True),
+        scheduler_config=SchedulerConfig(gen_preemption=GenPreemptionConfig(tpot_budget=0.25)),
+    )
+    monkeypatch.setattr(model_engine, "init_process_setup", lambda *args: None)
+    monkeypatch.setattr(model_engine, "create_input_processor", lambda *args, **kwargs: None)
+    # Keep the engine-to-runner handoff while skipping the runner's CUDA allocations.
+    runner = MagicMock()
+    monkeypatch.setattr(
+        model_engine.ModelEngine,
+        "_initialize_runner",
+        lambda engine, _: engine._initialize_decoder_runner(runner),
+    )
+    model = _cpu_mrope_model(monkeypatch, owner)
+    engine = model_engine.ModelEngine(
+        model_path="dummy", llm_args=args, mapping=model.model_config.mapping, model=model
+    )
+    assert runner.call_args.kwargs["mrope_deltas"] is engine.mrope_deltas is model._mrope_deltas
+    return engine
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "owner", [modeling_qwen2vl.Qwen2VLModelBase, modeling_qwen3vl.Qwen3VLModelBase]
+)
+@pytest.mark.parametrize("overlap,seats", [(False, 11), (True, 19)])
+def test_mrope_cache_covers_resident_and_dummy_slots(
+    monkeypatch: pytest.MonkeyPatch, owner: type[QwenVLBase], overlap: bool, seats: int
+) -> None:
+    engine = _mrope_engine_on_cpu(monkeypatch, owner, overlap)
+    cache = engine.mrope_deltas
+    assert cache is not None and cache.shape == (engine.max_num_seq_slots + 1,) == (seats + 1,)
+    assert isinstance(engine.model, owner)
+    param = MultimodalParams(
+        multimodal_data={
+            "mrope_config": {"mrope_position_deltas": torch.tensor([-7], dtype=torch.int32)}
+        }
+    )
+    config = engine.model.prepare_mrope_config(
+        [param],
+        2,
+        torch.zeros(3, 1, 2, dtype=torch.int32),
+        mrope_delta_write_seq_slots=torch.tensor([seats - 1]),
+        mrope_delta_read_seq_slots=torch.tensor([seats - 1, seats]),
+    )
+    assert config["mrope_position_deltas"].tolist() == [[-7], [0]]
+    assert cache[-2:].tolist() == [-7, 0]
+
+
+@pytest.mark.cpu_only
+def test_standalone_mrope_model_borrows_its_delta_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.pyexecutor.engine.multimodal import maybe_bind_mrope_delta_cache
+
+    model = _cpu_mrope_model(monkeypatch, Qwen3VLModelBase)
+    assert model._mrope_deltas is None
+    positions = torch.tensor([[[0, 1]], [[0, 2]], [[0, 3]]], dtype=torch.int32)
+    config = model.prepare_mrope_config([], 0, positions)
+    cos, sin = model.rotary_emb.get_cos_sin(positions)
+    torch.testing.assert_close(
+        config["mrope_rotary_cos_sin"], torch.stack((cos, sin), dim=-1).view(1, -1), rtol=0, atol=0
+    )
+    cache = maybe_bind_mrope_delta_cache(model, 2)
+    assert cache is not None and model._mrope_deltas is cache
+    unfused = _cpu_mrope_model(monkeypatch, Qwen3VLModelBase, disable_fuse_rope=True)
+    assert maybe_bind_mrope_delta_cache(unfused, 2) is None
+
+
+@pytest.mark.cpu_only
+def test_mrope_engine_seat_count_preserves_weight_manifest(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.weight_sharing.weight_manifest import (
+        build_weight_manifest,
+        compare_weight_manifests,
+    )
+
+    owner = modeling_qwen3vl.Qwen3VLModelBase
+    first, second = (_mrope_engine_on_cpu(monkeypatch, owner, overlap) for overlap in (False, True))
+    assert first.max_num_seq_slots != second.max_num_seq_slots
+    assert first.mrope_deltas is not None
+    first.mrope_deltas[0] = 7
+    baseline = build_weight_manifest(first.model)
+    actual = build_weight_manifest(second.model)
+    assert "llm.weight" in baseline.entries_by_fqn()
+    assert "_mrope_deltas" not in baseline.entries_by_fqn()
+    diff = compare_weight_manifests(baseline, actual)
+    assert diff.is_empty, diff.describe("first", "second")
 
 
 @pytest.mark.cpu_only
@@ -1587,26 +1741,33 @@ def _make_qwen_vl_embedding_processor(model: str, prompt_ids: List[int]):
     return processor, width
 
 
-def _make_qwen_media_processor(model):
+def _make_qwen_media_processor(
+    model: str, tokenizer: PreTrainedTokenizerFast | None = None
+) -> modeling_qwen2vl.Qwen2VLInputProcessorBase:
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from transformers import (
-        PreTrainedTokenizerFast,
         Qwen2_5_VLProcessor,
         Qwen2VLImageProcessor,
+        Qwen2VLProcessor,
         Qwen3VLProcessor,
         Qwen3VLVideoProcessor,
     )
     from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
 
-    image_token, video_token = "<|image_pad|>", "<|video_pad|>"
-    tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
-        unk_token="[UNK]",
-        pad_token="[UNK]",
-        additional_special_tokens=[image_token, video_token, "<|vision_start|>", "<|vision_end|>"],
-    )
-    cls = Qwen3VLProcessor if model == "qwen3" else Qwen2_5_VLProcessor
+    if tokenizer is None:
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+            unk_token="[UNK]",
+            pad_token="[UNK]",
+            additional_special_tokens=[
+                "<|image_pad|>",
+                "<|video_pad|>",
+                "<|vision_start|>",
+                "<|vision_end|>",
+            ],
+        )
+    cls = {"qwen2": Qwen2VLProcessor, "qwen3": Qwen3VLProcessor}.get(model, Qwen2_5_VLProcessor)
     video_cls = Qwen3VLVideoProcessor if model == "qwen3" else Qwen2VLVideoProcessor
     hf = cls(
         image_processor=Qwen2VLImageProcessor(patch_size=16),
@@ -1620,6 +1781,437 @@ def _make_qwen_media_processor(model):
     processor.config.vision_start_token_id = tokenizer.convert_tokens_to_ids("<|vision_start|>")
     processor.config.vision_end_token_id = tokenizer.convert_tokens_to_ids("<|vision_end|>")
     return processor
+
+
+def _qwen_media_tokenizer(**kwargs: Any) -> Qwen2Tokenizer:
+    from tokenizers import processors
+    from tokenizers.pre_tokenizers import ByteLevel
+
+    tokenizer = Qwen2Tokenizer(
+        vocab={char: i for i, char in enumerate(sorted(ByteLevel.alphabet()))},
+        merges=[],
+        additional_special_tokens=[
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|image_pad|>",
+            "<|video_pad|>",
+        ],
+        **kwargs,
+    )
+    tokenizer.backend_tokenizer.post_processor = processors.ByteLevel(trim_offsets=False)
+    return tokenizer
+
+
+@pytest.mark.cpu_only
+def test_media_cache_preserves_streaming_tokenizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING_NAMES
+
+    from tensorrt_llm._torch.models.modeling_gemma4mm import Gemma4InputProcessor
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextInputProcessor
+    from tensorrt_llm._torch.models.modeling_minimaxm3_vl import (
+        MINIMAX_M3_VL_VISION_END_TOKEN,
+        MINIMAX_M3_VL_VISION_START_TOKEN,
+        get_minimax_m3_vl_input_processor_cls,
+    )
+    from tensorrt_llm._torch.models.modeling_nemotron_h_multimodal import (
+        NemotronHMultimodalInputProcessor,
+    )
+    from tensorrt_llm._torch.models.modeling_step3p7vl import Step3p7VLInputProcessor
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    raw = _qwen_media_tokenizer()
+    raw.add_tokens([MINIMAX_M3_VL_VISION_START_TOKEN, MINIMAX_M3_VL_VISION_END_TOKEN])
+    original = TransformersTokenizer(raw)
+    ids = raw.encode("hello" * 40, add_special_tokens=False)
+    assert len(ids) == 200
+    config = SimpleNamespace(
+        torch_dtype=torch.float32,
+        text_config=SimpleNamespace(dtype=torch.float32, vocab_size=len(raw)),
+        vision_config=SimpleNamespace(spatial_merge_size=2, patch_size=16),
+        image_token_index=1,
+        video_token_index=2,
+        force_image_size=64,
+        patch_size=16,
+        downsample_ratio=0.5,
+        img_context_token_id=1,
+        img_context_token="<image>",
+        video_context_token="<video>",
+        norm_mean=(0.0,) * 3,
+        norm_std=(1.0,) * 3,
+    )
+    monkeypatch.setitem(PROCESSOR_MAPPING_NAMES, "glm5_next", "Glm5NextProcessor")
+    for cls in (
+        Qwen3VLInputProcessorBase,
+        Glm5NextInputProcessor,
+        Cosmos3EdgeInputProcessor,
+        Gemma4InputProcessor,
+        Exaone4_5InputProcessor,
+        NemotronHMultimodalInputProcessor,
+        get_minimax_m3_vl_input_processor_cls(),
+        Step3p7VLInputProcessor,
+    ):
+        # Each family tests admission separately. Exercise successful installation without weights.
+        adapter = cls.media_tokenizer
+        assert adapter is not None
+
+        def install(owner: SimpleNamespace) -> None:
+            owner.tokenizer = adapter(owner.tokenizer)
+
+        hf = SimpleNamespace(tokenizer=raw, image_processor=object())
+        with (
+            patch("transformers.AutoProcessor.from_pretrained", return_value=hf),
+            patch("transformers.AutoImageProcessor.from_pretrained", return_value=hf),
+            patch(
+                "tensorrt_llm._torch.models.modeling_step3p7vl.get_class_from_dynamic_module",
+                return_value=SimpleNamespace,
+            ),
+            patch.object(adapter, "install", side_effect=install) as installed,
+        ):
+            for enabled in (False, True):
+                proc = cls("unused", config, original, enable_tokenization_cache=enabled)
+                assert proc.processor is not None  # Load lazy processors.
+                assert installed.call_count == int(enabled), cls
+                assert proc.tokenizer is original, cls
+                assert isinstance(proc.tokenizer.tokenizer, PreTrainedTokenizerFast), cls
+                text, _ = proc.tokenizer.decode_incrementally(ids, stream_interval=1)
+                assert text == raw.decode(ids), cls
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model", ["qwen2", "qwen2.5", "qwen3", "qwen4"])
+def test_qwen_media_prefix_cache(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpInputProcessor
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
+    # Transformers merges the checkpoint's padding side into the processor's text options.
+    options = {"padding_side": "left"} if model == "qwen2" else {}
+    tokenizer = _qwen_media_tokenizer(**options)
+    base = _make_qwen_media_processor("qwen3" if model == "qwen4" else model, tokenizer)
+    cls = Qwen4ExpInputProcessor if model == "qwen4" else type(base)
+    outer = copy.deepcopy(tokenizer)
+    outer.add_tokens(["caller_only"])
+
+    def make(enabled: bool) -> modeling_qwen2vl.Qwen2VLInputProcessorBase:
+        hf = copy.deepcopy(base.processor)
+        with patch.object(modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=hf):
+            return cls("unused", base.config, outer, enable_tokenization_cache=enabled)
+
+    off, on = make(False), make(True)
+    original = getattr(off.processor, "tokenizer")
+    adapter = getattr(on.processor, "tokenizer")
+    assert type(original) is type(outer)
+    assert repr(adapter) == repr(original)
+    assert off.get_prefix_token_cache() is None
+    cache = adapter._cache
+    text_cache = on.get_prefix_token_cache()
+    assert text_cache is not None and cache is not text_cache[0]
+    media = {"image": [Image.new("RGB", (64, 64))]}
+    frame = "<|vision_start|><|image_pad|><|vision_end|>"
+    system = "caller_only " * 24
+    history = "<|im_start|>user\nOld<|im_start|>assistant\nOK<|im_start|>user\nPicture 1: "
+    prompt = system + history + frame + " tail"
+
+    def check(text: str, **options: Any) -> list[int]:
+        expected = off._preprocess(text, media, options)
+        actual = on._preprocess(text, media, options)
+        torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
+        return actual["input_ids"][0].tolist()
+
+    plain = {"prompt": prompt}
+    assert on(plain, SamplingParams()) == off(plain, SamplingParams())
+    check(frame)
+    assert cache.requests == 0
+    ids = check(prompt)
+    assert outer.convert_tokens_to_ids("caller_only") not in ids
+    check(prompt.replace("Old", "Edited"))
+    pads = ids.count(off.config.image_token_id)
+    assert pads > 1
+    assert check(prompt.replace("<|image_pad|>", "<|placeholder|>" * pads)) == ids
+    assert (cache.hits, cache.misses) == (2, 1)
+    assert check(prompt, truncation=True, max_length=len(ids) - 2) == ids[:-2]
+    assert cache.requests == 3
+    for processor in (off, on):
+        with pytest.raises(IndexError):
+            processor._preprocess(prompt + "<|image_pad|>", media, {})
+    request = {"prompt_token_ids": outer.encode(prompt), "multi_modal_data": media}
+    expected = off(request, SamplingParams())
+    actual = on(request, SamplingParams())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual[0] == ids and cache.hits == 3
+    # Editing the first segment leaves the others intact.
+    check(prompt[:36] + "edit" + prompt[40:])
+    check(prompt)
+    assert (cache.hits, cache.misses) == (5, 1)
+    # NFC can compose a letter across more than a token overlap of combining marks.
+    tail = prompt + "A" + "\u0334" * 200
+    check(tail)
+    check(tail + "\u0301")
+    check(system + history + history + frame)
+    assert cache.hits == 8
+
+
+def _install_qwen_media_tokenizer(
+    processor: modeling_qwen2vl.Qwen2VLInputProcessorBase,
+) -> MediaTokenizer:
+    assert processor.media_tokenizer is not None
+    assert processor.media_tokenizer.install(processor.processor) is None
+    return getattr(processor.processor, "tokenizer")
+
+
+@pytest.mark.cpu_only
+def test_qwen2_media_prefix_cache_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers import AutoTokenizer
+
+    path = get_checkpoint("Qwen3/Qwen3-VL-8B-Instruct")
+    # Exercise the left padding option that Qwen2-VL passes to the tokenizer.
+    tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, padding_side="left")
+    assert isinstance(tokenizer, PreTrainedTokenizerFast)
+    assert tokenizer.init_kwargs["padding_side"] == "left"
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    processor = _make_qwen_media_processor("qwen2", tokenizer)
+    media = {"image": [Image.new("RGB", (64, 64))]}
+    first = "<|im_start|>user\nDescribe <|vision_start|><|image_pad|><|vision_end|>"
+    turns = [first, first + "<|im_end|><|im_start|>assistant\nAn image."]
+    expected = [processor._preprocess(text, media, {}) for text in turns]
+    adapter = _install_qwen_media_tokenizer(processor)
+    assert isinstance(adapter, MediaTokenizer)
+    for text, plain in zip(turns, expected, strict=True):
+        actual = processor._preprocess(text, media, {})
+        torch.testing.assert_close(dict(actual), dict(plain), rtol=0, atol=0)
+    assert (adapter._cache.hits, adapter._cache.misses) == (1, 1)
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_segments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
+    off = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
+    on = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
+    adapter = _install_qwen_media_tokenizer(on)
+    cache = adapter._cache
+    image = Image.new("RGB", (64, 64))
+    large = Image.new("RGB", (128, 64))
+    user = "<|im_start|>user\n"
+    frame = "<|vision_start|><|image_pad|><|vision_end|>"
+    shared = "system " * 12 + user
+    first = shared + "A" + frame + "<|im_start|>assistant\n"
+    two = first + "한글 e\u0301" + user + frame
+    three = two + user + frame
+
+    def check(text: str, *images: Image.Image) -> list[int]:
+        media = {"image": list(images)}
+        expected = off._preprocess(text, media, {})
+        actual = on._preprocess(text, media, {})
+        torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
+        return actual["input_ids"][0].tolist()
+
+    check(first, image)
+    pads = check(two, image, image).count(off.config.image_token_id) // 2
+    with patch.object(adapter, "_plain", wraps=adapter._plain) as encode:
+        ids = check(three, image, image, image)
+        # Repeated images reuse the expanded pads, even at a new position.
+        encode.assert_not_called()
+        encode.reset_mock()
+        check(shared + "B" + frame, image)
+        assert encode.call_args.args[0] == ["user\nB<|vision_start|>"]
+        encode.reset_mock()
+        resized = check(three, image, large, image)
+        assert len(encode.call_args.args[0]) == 1
+        check(three.replace("한글", "edited"), image, large, image)
+    assert resized.count(off.config.image_token_id) > 3 * pads
+    with patch.object(adapter, "_plain", wraps=adapter._plain) as encode:
+        check(three.replace(user + frame, user + "removed", 1), image, image)
+        # Reuse the later message and image after the deletion.
+        assert encode.call_args.args[0] == ["user\nremoved<|im_start|>"]
+    check(three, image, image, image)
+    check(three.replace("한글", "edited"), image, image, image)
+    literal = three.replace(
+        user + frame, user + frame.replace("<|image_pad|>", "<|placeholder|>" * pads), 1
+    )
+    assert check(literal, image, image, image) == ids
+    early = frame + "reply " * 12 + user + frame
+    check(early, image, image)
+    hits = cache.hits
+    check(early, image, large)
+    assert cache.hits == hits + 1 and not cache.disabled
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_call_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import UserString
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    processor = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
+    hf = processor.processor
+    tokenizer = getattr(hf, "tokenizer")
+    custom = MagicMock(spec=type(hf), tokenizer=tokenizer)
+    assert processor.media_tokenizer is not None
+    processor.media_tokenizer.install(custom)
+    assert custom.tokenizer is tokenizer
+
+    adapter = _install_qwen_media_tokenizer(processor)
+    reference = copy.deepcopy(tokenizer)
+    parts = ["system " * 4 + "<|im_start|>", "user<|vision_start|>", "<|image_pad|><|vision_end|>"]
+    parts.append("tail")
+    prompt = ["".join(parts)]
+    result = adapter(prompt, padding=True, padding_side="right")
+    expected = reference(prompt, padding=True, padding_side="right")
+    assert type(result) is type(expected) and result == expected
+    assert "0/4 segments reused" in adapter._cache.summary()
+    for side in ("center", UserString("left")):
+        with pytest.raises((TypeError, ValueError)) as error:
+            reference(prompt, padding=True, padding_side=side)
+        with pytest.raises(type(error.value)) as actual:
+            adapter(prompt, padding=True, padding_side=side)
+        assert str(actual.value) == str(error.value)
+    # HF skips direction validation when the backend already pads on the left.
+    for side in ("left", UserString("left")):
+        expected = reference(prompt, padding=True, padding_side=side)
+        assert adapter(prompt, padding=True, padding_side=side) == expected
+    # A later uncached call changes the direction back to the right.
+    for call in (reference, adapter):
+        call(["short"], padding=True, padding_side="right")
+        with pytest.raises(TypeError):
+            call(prompt, padding=True, padding_side=UserString("left"))
+    assert adapter._cache.requests == 2
+    with patch.object(adapter, "_tokenizer") as original:
+        for args in (
+            (prompt, prompt),
+            (tuple(prompt),),
+            (prompt * 2,),
+            ([1],),
+            (["user<|vision_start|>"],),
+            (["system " * 4 + "<|im_start|>"],),
+        ):
+            assert adapter(*args, padding=True) is original.return_value
+            original.assert_called_with(*args, padding=True)
+        for options in (
+            {"padding": False},
+            {"padding": True, "padding_side": "center"},
+            {"padding": True, "padding_side": UserString("left")},
+            {"padding": True, "return_token_type_ids": True},
+            {"padding": True, "return_tensors": "pt"},
+            {"padding": True, "truncation": True},
+        ):
+            assert adapter(prompt, **options) is original.return_value
+            original.assert_called_with(prompt, **options)
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_decline_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "48")
+    frame = "<|vision_start|><|image_pad|><|vision_end|>"
+    prompt = ["system " * 8 + frame]
+    with patch.object(modeling_qwen2vl.logger, "warning") as warn:
+        for count in (1, 2):
+            processor = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
+            adapter = _install_qwen_media_tokenizer(processor)
+            adapter(["system " * 8 + "<|im_start|>"], padding=False)
+            adapter([frame], padding=True)
+            adapter([frame + " Describe this image."], padding=True)
+            adapter([frame + "<|im_start|>assistant"], padding=True)
+            assert adapter._cache.requests == 0
+            adapter(prompt, padding=True)
+            assert warn.call_count == count - 1
+            for _ in range(2):
+                adapter(prompt, padding=False)
+            assert warn.call_count == count
+            assert "Media token cache declined" in warn.call_args.args[0]
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_fast_backend() -> None:
+    from transformers import BatchEncoding
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        def __call__(self, *args: Any, **kwargs: Any) -> BatchEncoding:
+            return super().__call__(*args, return_length=True, **kwargs)
+
+    outer = _qwen_media_tokenizer()
+
+    def make(cls: type, enabled: bool) -> object:
+        tokenizer = cls(tokenizer_object=outer.backend_tokenizer, pad_token=outer.pad_token)
+        base = _make_qwen_media_processor("qwen3", tokenizer)
+        with patch.object(
+            modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=base.processor
+        ):
+            processor = type(base)("unused", base.config, outer, enable_tokenization_cache=enabled)
+            return getattr(processor.processor, "tokenizer")
+
+    logger = modeling_qwen2vl.logger
+    with patch.object(logger, "_appeared_keys", set()), patch.object(logger, "log") as log:
+
+        def warnings() -> list[str]:
+            return [
+                call.args[1]
+                for call in log.call_args_list
+                if call.args[0] == logger.WARNING and "media tokenization" in call.args[1]
+            ]
+
+        assert isinstance(make(PreTrainedTokenizerFast, True), MediaTokenizer)
+        assert type(make(CustomTokenizer, False)) is CustomTokenizer
+        with patch.object(Qwen3VLInputProcessorBase, "media_tokenizer", None):
+            assert type(make(PreTrainedTokenizerFast, True)) is PreTrainedTokenizerFast
+        assert not warnings()
+        for _ in range(2):
+            assert type(make(CustomTokenizer, True)) is CustomTokenizer
+        assert len(warnings()) == 1
+        assert "unsupported processor or tokenizer class" in warnings()[0]
+
+
+@pytest.mark.cpu_only
+def test_cosmos3_edge_media_prefix_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.models.modeling_cosmos3_edge import (
+        Cosmos3EdgeImageProcessor,
+        Cosmos3EdgeProcessor,
+        Cosmos3EdgeVideoProcessor,
+    )
+
+    class CustomProcessor(Cosmos3EdgeProcessor):
+        pass
+
+    class CustomTokenizer(PreTrainedTokenizerFast):
+        pass
+
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "16")
+    source = _qwen_media_tokenizer()
+
+    def make(processor_cls: type, tokenizer_cls: type) -> Cosmos3EdgeProcessor:
+        tokenizer = tokenizer_cls(
+            tokenizer_object=source.backend_tokenizer, pad_token=source.pad_token
+        )
+        return processor_cls(
+            image_processor=Cosmos3EdgeImageProcessor(patch_size=16),
+            video_processor=Cosmos3EdgeVideoProcessor(),
+            tokenizer=tokenizer,
+        )
+
+    adapter = Cosmos3EdgeInputProcessor.media_tokenizer
+    assert adapter is not None
+    processor = make(Cosmos3EdgeProcessor, PreTrainedTokenizerFast)
+    prompt = "history " * 4 + "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+    image = Image.new("RGB", (64, 64))
+    options = dict(images=[image], padding=True, do_resize=False, return_tensors="pt")
+    expected = processor(text=[prompt], **options)
+    config = _make_qwen_media_processor("qwen3").config
+    original = getattr(processor, "tokenizer")
+    with patch.object(modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=processor):
+        off = Cosmos3EdgeInputProcessor("unused", config, source, enable_tokenization_cache=False)
+        assert getattr(off.processor, "tokenizer") is original
+        Cosmos3EdgeInputProcessor("unused", config, source, enable_tokenization_cache=True)
+    for _ in range(2):
+        actual = processor(text=[prompt], **options)
+        torch.testing.assert_close(dict(actual), dict(expected), rtol=0, atol=0)
+    installed = getattr(processor, "tokenizer")
+    assert isinstance(installed, MediaTokenizer) and installed._cache.hits == 1
+    for custom in (
+        make(CustomProcessor, PreTrainedTokenizerFast),
+        make(Cosmos3EdgeProcessor, CustomTokenizer),
+    ):
+        original = getattr(custom, "tokenizer")
+        adapter.install(custom)
+        assert getattr(custom, "tokenizer") is original
 
 
 def _select_qwen_frames(processor, component, options: dict, total: int, fps: float, cap: int):
@@ -2012,34 +2604,364 @@ def test_qwen_mixed_media_rescale(model, image_kind, video_kind):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("dark_image_first", [True, False])
 def test_qwen_raw_float_array_batch_rescale(dark_image_first):
+    processor = _make_qwen_media_processor("qwen2.5")
+    dark = np.full((64, 64, 3), 0.5, dtype=np.float32)
+    bright = np.full_like(dark, 128)
+    images = [dark, bright] if dark_image_first else [bright, dark]
+    marker = "<|vision_start|><|image_pad|><|vision_end|>"
+    batch = processor._preprocess(marker * 2, {"image": images}, {})
+    singles = [processor._preprocess(marker, {"image": [image]}, {}) for image in images]
+    for key in ("pixel_values", "image_grid_thw"):
+        assert torch.equal(batch[key], torch.cat([single[key] for single in singles]))
+
+
+@pytest.mark.cpu_only
+def test_qwen_uint8_tensor_is_rescaled_like_pil() -> None:
+    processor = _make_qwen_media_processor("qwen2.5")
+    pixels = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    images = [Image.fromarray(pixels), torch.from_numpy(pixels).permute(2, 0, 1)]
+    marker = "<|vision_start|><|image_pad|><|vision_end|>"
+    pil, tensor = processor._preprocess(marker * 2, {"image": images}, {})["pixel_values"].chunk(2)
+    assert torch.equal(pil, tensor)
+
+
+@pytest.mark.cpu_only
+def test_qwen3vl_image_digest_is_the_same_on_device_and_host() -> None:
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
+    for field, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
+    process = create_input_processor_with_hash(processor)
+    request = {
+        "prompt": "<|vision_start|><|image_pad|><|vision_end|>",
+        "multi_modal_data": {"image": [Image.new("RGB", (64, 64), (10, 20, 30))]},
+    }
+    # Request kwargs make the host normalize the pixels.
+    host_request = {**request, "mm_processor_kwargs": {"do_convert_rgb": True}}
+    digests, host_digests = {}, {}
+    for device_normalize in (False, True):
+        processor._vision_gpu_normalize = device_normalize
+        processor._processor_fingerprint = None
+        _, extra = process(request, SamplingParams())
+        assert ("vision_normalization" in extra["multimodal_data"]["image"]) is device_normalize
+        digests[device_normalize] = extra["multimodal_input"].multimodal_hashes
+        _, extra = process(host_request, SamplingParams())
+        assert "vision_normalization" not in extra["multimodal_data"]["image"]
+        host_digests[device_normalize] = extra["multimodal_input"].multimodal_hashes
+    # The device applies the processor's own normalization, so the encoder
+    # input and the key are the same wherever the pixels are normalized.
+    assert digests[False] == digests[True]
+    assert host_digests[False] == host_digests[True]
+    # The request kwargs are part of the key.
+    assert host_digests[True] != digests[True]
+    # An empty list of another modality has no item settings to read.
+    from tensorrt_llm.inputs.multimodal_data import MultimodalHasher
+
+    media = {**request["multi_modal_data"], "video": []}
+    scopes = MultimodalHasher.item_scopes(processor, {"multi_modal_data": media}, (("image", 0),))
+    assert list(scopes) == [("image", 0)]
+
+
+@pytest.mark.cpu_only
+def test_qwen3vl_image_strings_match_the_decoded_image() -> None:
+    import base64
+    from io import BytesIO
+
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
+    for field, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
+    process = create_input_processor_with_hash(processor)
+    image = Image.fromarray(np.random.default_rng(7).integers(0, 256, (64, 64, 3), dtype=np.uint8))
+    png = BytesIO()
+    image.save(png, format="PNG")
+    encoded = base64.b64encode(png.getvalue()).decode()
+
+    def patches_and_digest(source):
+        _, extra = process(
+            {
+                "prompt": "<|vision_start|><|image_pad|><|vision_end|>",
+                "multi_modal_data": {"image": [source]},
+            },
+            SamplingParams(),
+        )
+        pixels = extra["multimodal_data"]["image"]["pixel_values"]
+        return pixels.float().tolist(), extra["multimodal_input"].multimodal_hashes
+
+    pixels, pixel_digest = patches_and_digest(image)
+    # The encoded forms give the pixels of the decoded image. They are
+    # identified by their bytes, the decoded image by its pixels.
+    expected = patches_and_digest(png.getvalue())
+    assert expected[0] == pixels and expected[1] != pixel_digest
+    # A data URL, one with a media type parameter, and the bare base64 string.
+    for prefix in ("data:image/png;base64,", "data:image/png;name=a.png;base64,", ""):
+        assert patches_and_digest(prefix + encoded) == expected
+    # A bare base64 string may be wrapped into lines.
+    assert patches_and_digest(encoded[:76] + "\n" + encoded[76:] + "\n") == expected
+    # A data URL whose extra part is no `name=value` parameter is still refused.
+    with pytest.raises(NotImplementedError, match="Only base64 data URLs"):
+        patches_and_digest("data:image/png;garbage;base64," + encoded)
+    # A string that is neither a file nor base64 image data keeps the file error.
+    for name in ("missing.png", "abcd"):
+        with pytest.raises(ValueError, match="file could not be read"):
+            patches_and_digest(name)
+
+
+@pytest.mark.cpu_only
+def test_qwen3vl_image_batch_array_is_keyed_per_image() -> None:
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
+    for field, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
+    process = create_input_processor_with_hash(processor)
+    batch = torch.from_numpy(
+        np.random.default_rng(3).integers(0, 256, (2, 3, 64, 96), dtype=np.uint8)
+    )
+
+    def tokens_and_items(images, count=2):
+        ids, extra = process(
+            {
+                "prompt": "<|vision_start|><|image_pad|><|vision_end|>" * count,
+                "multi_modal_data": {"image": images},
+                "mm_processor_kwargs": {"do_rescale": True},
+            },
+            SamplingParams(),
+        )
+        items = extra["multimodal_input"]
+        return (
+            torch.as_tensor(ids).tolist(),
+            items.multimodal_hashes,
+            items.multimodal_positions,
+            items.multimodal_lengths,
+        )
+
+    expected = tokens_and_items(list(batch))
+    digests = [tokens_and_items([image], count=1)[1][0] for image in batch]
+    assert expected[1] == digests and digests[0] != digests[1]
+    # Hugging Face reads a 4-D array as a batch of images, alone or in a list.
+    for images in (batch, [batch]):
+        assert tokens_and_items(images) == expected
+
+
+@pytest.mark.cpu_only
+def test_qwen3vl_video_digest_includes_resolved_rescale() -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
+    for field, token in (
+        ("video_token_id", "<|video_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
+    hf_processor.video_processor.image_mean = [0.5] * 3
+    hf_processor.video_processor.image_std = [0.5] * 3
+    hf_processor.video_processor.size = {"shortest_edge": 4096, "longest_edge": 25165824}
+    process = create_input_processor_with_hash(processor)
+    rng = np.random.default_rng(1201)
+    normalized = rng.random((64, 64, 3), dtype=np.float32)
+    raw = rng.integers(0, 255, (96, 64, 3), dtype=np.uint8).astype(np.float32)
+    metadata = {"fps": 2, "duration": 2, "total_num_frames": 4, "frames_indices": list(range(4))}
+    videos = [
+        VideoData(np.stack([np.roll(image, f, axis=0) for f in range(4)]), metadata)
+        for image in (normalized, raw)
+    ]
+
+    def first_clip(clips):
+        _, extra = process(
+            {
+                "prompt": "<|vision_start|><|video_pad|><|vision_end|>" * len(clips),
+                "multi_modal_data": {"video": clips},
+                "mm_processor_kwargs": {"do_sample_frames": False},
+            },
+            SamplingParams(),
+        )
+        data = extra["multimodal_data"]["video"]
+        grid = data["video_grid_thw"][0]
+        return (
+            grid,
+            data["pixel_values_videos"][: grid.prod()],
+            extra["multimodal_input"].multimodal_hashes[0],
+        )
+
+    solo_grid, solo_pixels, solo_digest = first_clip(videos[:1])
+    paired_grid, paired_pixels, paired_digest = first_clip(videos)
+    assert torch.equal(solo_grid, paired_grid)
+    assert torch.count_nonzero(solo_pixels != paired_pixels) == 49_120
+    assert solo_digest != paired_digest
+
+
+@pytest.mark.cpu_only
+def test_qwen3vl_video_digest_includes_sampled_frames() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
+    for field, token in (
+        ("video_token_id", "<|video_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
+    ):
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
+    process = create_input_processor_with_hash(processor)
+    rng = np.random.default_rng(1209)
+
+    def clip(count, duration):
+        frames = rng.integers(0, 256, (count, 64, 64, 3), dtype=np.uint8)
+        metadata = {"fps": 30.0, "duration": duration, "frames_indices": list(range(count))}
+        return VideoData(frames, metadata)
+
+    def first_clip(clips, **kwargs):
+        _, extra = process(
+            {
+                "prompt": "<|vision_start|><|video_pad|><|vision_end|>" * len(clips),
+                "multi_modal_data": {"video": clips},
+                "mm_processor_kwargs": kwargs,
+            },
+            SamplingParams(),
+        )
+        data = extra["multimodal_data"]["video"]
+        grid = data["video_grid_thw"][0]
+        return (
+            grid,
+            data["pixel_values_videos"][: grid.prod()],
+            extra["multimodal_input"].multimodal_hashes[0],
+        )
+
+    video, short, exact = clip(20, 0.7), clip(8, 1.0), clip(4, 0.14)
+    solo_grid, solo_pixels, solo_digest = first_clip([video], fps=29)
+    # A neighboring clip cannot change the frame plan of the first clip.
+    for neighbor in (exact, short):
+        grid, pixels, digest = first_clip([video, neighbor], fps=29)
+        assert torch.equal(grid, solo_grid)
+        assert torch.equal(pixels, solo_pixels) and digest == solo_digest
+    # A different frame rate changes the frames and the key of this clip.
+    _, pixels, digest = first_clip([video], fps=15)
+    assert not torch.equal(pixels, solo_pixels)
+    assert digest != solo_digest
+    nested = {"fps": 29, "videos_kwargs": {"do_rescale": True}}
+    _, solo_pixels, solo_digest = first_clip([video], **nested)
+    _, pixels, digest = first_clip([video, short], **nested)
+    assert torch.equal(pixels, solo_pixels) and digest == solo_digest
+    # A frame count keeps all 20 frames, sampled or not, under one key.
+    _, solo_pixels, solo_digest = first_clip([video], num_frames=20)
+    _, pixels, digest = first_clip([video, short], num_frames=20)
+    assert torch.equal(pixels, solo_pixels) and digest == solo_digest
+    rejected = {"num_frames": 4, "fps": 2, "videos_kwargs": {"do_rescale": True}}
+    with pytest.raises(ValueError, match="Specify only one of fps and num_frames"):
+        first_clip([video], **rejected)
+
+
+@pytest.mark.cpu_only
+def test_qwen2_5_clip_is_keyed_by_the_metadata_of_its_slot() -> None:
+    from tensorrt_llm.inputs.multimodal_data import MultimodalHasher, VideoData
 
     processor = _make_qwen_media_processor("qwen2.5")
-    dark = np.zeros((4, 64, 64, 3), dtype=np.float32)
-    bright = np.full_like(dark, 255)
-    clips = [bright, dark] if dark_image_first else [dark, bright]
-    images = [clip[0] for clip in reversed(clips)]
-    prompt = "<|vision_start|><|image_pad|><|vision_end|>" * 2
-    prompt += "<|vision_start|><|video_pad|><|vision_end|>" * 2
-    actual = processor._preprocess(
-        prompt, {"image": images, "video": [VideoData(clip, {}) for clip in clips]}, {}
-    )
-    expected = processor.processor(
-        text=[prompt],
-        images=images,
-        videos=clips,
-        padding=True,
-        return_tensors="pt",
-        do_rescale=True,
-    )
-    for key in (
-        "pixel_values",
-        "pixel_values_videos",
-        "image_grid_thw",
-        "video_grid_thw",
-        "input_ids",
+    frames = np.random.default_rng(1210).integers(0, 256, (8, 64, 64, 3), dtype=np.uint8)
+    clips = [VideoData(frames, {"fps": 2})] * 3
+    refs = [("video", slot) for slot in range(len(clips))]
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>" * len(clips)
+    # At 2 fps the frame planner keeps all 8 frames of a slow clip and 4 of a fast one.
+    slow, fast = {"total_num_frames": 8, "fps": 2}, {"total_num_frames": 8, "fps": 4}
+    reordered = {"fps": 2, "total_num_frames": 8}
+    sampling = {"do_sample_frames": True, "fps": 2}
+
+    def keys(options, expected_grid_t=None):
+        if expected_grid_t is not None:
+            processed = processor._preprocess(prompt, {"video": clips}, copy.deepcopy(options))
+            assert processed["video_grid_thw"][:, 0].tolist() == expected_grid_t
+        inputs = {"multi_modal_data": {"video": clips}, "mm_processor_kwargs": options}
+        scopes = MultimodalHasher.item_scopes(processor, inputs, refs)
+        return [scopes[ref] for ref in refs]
+
+    def request(metadata, nested):
+        values = {**sampling, "video_metadata": metadata}
+        return {"videos_kwargs": values} if nested else values
+
+    for nested in (True, False):
+        # Equal metadata gives one key in every slot, in any key order.
+        first, second, third = keys(request([slow, fast, reordered], nested), [4, 2, 4])
+        assert first == third != second
+        # A list of lists is flattened.
+        first, second, third = keys(request([[slow], [fast, reordered]], nested), [4, 2, 4])
+        assert first == third != second
+        with pytest.raises(ValueError, match="1 records for 3 videos"):
+            processor._preprocess(prompt, {"video": clips}, request(slow, nested))
+    # Without a metadata override the clip has one key in every slot.
+    first, second, third = keys({})
+    assert first == second == third
+    marker = {**sampling, "video_metadata": "__empty__"}
+    duplicate = {"video_metadata": [slow, slow, fast], "videos_kwargs": marker}
+    with pytest.raises(ValueError, match="video_metadata was specified both directly"):
+        processor._preprocess(prompt, {"video": clips}, duplicate)
+    # A NumPy number computes in its own precision: its slot is not shared.
+    typed = {"total_num_frames": 8, "fps": np.float32(2)}
+    first, second, third = keys(request([typed, typed, slow], nested=False))
+    assert len({first, second, third}) == 3
+    # The frame planner supplies each record, even when the processor has default metadata.
+    hf_processor: Any = processor.processor
+    hf_processor.video_processor.video_metadata = [slow, fast, slow]
+    first, second, third = keys(dict(sampling), [4, 4, 4])
+    assert first == second == third
+    options = {"video_metadata": [slow] * 3, "videos_kwargs": dict(sampling)}
+    first, second, third = keys(options, [4, 4, 4])
+    assert first == second == third
+
+
+@pytest.mark.cpu_only
+def test_exaone4_5_image_input_gets_pixels_and_identity() -> None:
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    # The Qwen2.5-VL HF processor stands in for the EXAONE 4.5 one, which
+    # transformers ships from 5.8.
+    processor = _make_qwen_media_processor("exaone4_5")
+    hf_processor: Any = processor.processor
+    for field, token in (
+        ("image_token_id", "<|image_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
     ):
-        assert torch.equal(actual[key], expected[key])
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
+    pixels = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    _, extra = create_input_processor_with_hash(processor)(
+        {
+            "prompt": "<|vision_start|><|image_pad|><|vision_end|>",
+            "multi_modal_data": {"image": [Image.fromarray(pixels)]},
+        },
+        SamplingParams(),
+    )
+    image = extra["multimodal_data"]["image"]
+    assert image["pixel_values"].shape == (16, 1536)
+    assert image["image_grid_thw"].tolist() == [[1, 4, 4]]
+    placed = extra["multimodal_input"]
+    assert (placed.multimodal_positions, placed.multimodal_lengths) == ([1], [4])
+    assert len(placed.multimodal_hashes) == 1
 
 
 @pytest.mark.cpu_only
@@ -2125,6 +3047,10 @@ def test_qwen_vl_embeddings_with_image_grid_match_processor_path(model, sizes):
     ids, extra = attach(grids)
 
     assert ids == ref_ids
+    assert sum(extra["multimodal_input"].multimodal_lengths) == ids.count(
+        processor.config.image_token_id
+    )
+    assert not extra["multimodal_data"].get("special_token_offsets")
     ref_mrope = ref["multimodal_data"]["mrope_config"]
     mrope = extra["multimodal_data"]["mrope_config"]
     torch.testing.assert_close(mrope["mrope_position_ids"], ref_mrope["mrope_position_ids"])
@@ -2207,6 +3133,217 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path(
     mrope = extra["multimodal_data"]["mrope_config"]
     torch.testing.assert_close(mrope["mrope_position_ids"], ref_mrope["mrope_position_ids"])
     torch.testing.assert_close(mrope["mrope_position_deltas"], ref_mrope["mrope_position_deltas"])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "make,error",
+    [
+        (lambda shape: torch.full(shape, float("nan"), dtype=torch.float16), "finite"),
+        (lambda shape: torch.full(shape, float("inf")), "finite"),
+        (lambda shape: torch.ones(shape, dtype=torch.float64), "dtype"),
+        (
+            lambda shape: torch.full(shape, -_MAX_EMBEDDING_MAGNITUDE * 1.01, dtype=torch.bfloat16),
+            "magnitude",
+        ),
+        (
+            lambda shape: torch.full(shape, torch.finfo(torch.bfloat16).max, dtype=torch.bfloat16),
+            "magnitude",
+        ),
+        (lambda shape: torch.ones(shape).to_sparse(), "dense tensor"),
+        # Reaches the processor's own shape check.
+        (lambda shape: torch.ones(0, shape[1]), "non-empty"),
+        # An undecoded payload given as the modality's whole value.
+        (lambda shape: "AAAA", "tensor or a sequence of items"),
+    ],
+    ids=[
+        "nan",
+        "inf",
+        "float64",
+        "below-minimum",
+        "bf16-maximum",
+        "sparse",
+        "empty",
+        "string",
+    ],
+)
+def test_invalid_embedding_raises_value_error(
+    make: Callable[[tuple[int, int]], object], error: str
+) -> None:
+    processor, width = _make_qwen_vl_embedding_processor("qwen3", [11, 12, 13])
+
+    def attach(embedding: object) -> tuple:
+        items = embedding
+        if isinstance(embedding, torch.Tensor):
+            items = [{"mm_embeddings": embedding, "image_grid_thw": [1, 2, 2]}]
+        return processor.attach_multimodal_embeddings(
+            {"prompt": "<|vision_start|><|image_pad|><|vision_end|>Describe."},
+            {"image": items},
+            SamplingParams(),
+        )
+
+    with pytest.raises(ValueError, match=error):
+        attach(make((1, width)))
+    good = torch.arange(2 * width, dtype=torch.float32)[::2].unsqueeze(0)
+    good[0, 0] = _MAX_EMBEDDING_MAGNITUDE
+    good[0, 1] = -_MAX_EMBEDDING_MAGNITUDE
+    good.requires_grad_()
+    ids, extra = attach(good)
+    assert ids == [11, 12, 13]
+    (accepted,) = extra["multimodal_data"]["multimodal_embedding"]
+    assert not accepted.requires_grad
+    torch.testing.assert_close(accepted, good.detach())
+
+
+@pytest.mark.cpu_only
+def test_llm_preprocess_large_qwen3vl_embedding_and_its_slice() -> None:
+    processor, _ = _make_qwen_vl_embedding_processor("qwen3", [11, 12, 13])
+    processor.config.text_config.hidden_size = QWEN3_VL_8B_CONFIG["text_config"]["hidden_size"]
+    indexes = QWEN3_VL_8B_CONFIG["vision_config"]["deepstack_visual_indexes"]
+    processor.config.vision_config.deepstack_visual_indexes = indexes
+    width = processor.config.text_config.hidden_size * (1 + len(indexes))
+    embedding = torch.ones(80 * 81, width, dtype=torch.bfloat16)
+    assert embedding.nbytes > 200 * 1024**2
+    llm = object.__new__(LLM)
+    llm.shutdown = MagicMock()
+    llm._prepare_sampling_params = MagicMock(return_value=SamplingParams())
+    llm._hf_model_config = processor.config
+    llm.input_processor = processor
+
+    def preprocess(features: torch.Tensor, grid: list[int]) -> torch.Tensor:
+        inputs = {
+            "prompt": "<|vision_start|><|image_pad|><|vision_end|>Describe.",
+            "multi_modal_embeddings": {
+                "image": [{"mm_embeddings": features, "image_grid_thw": grid}]
+            },
+        }
+        # Request preparation can be checked before allocating a process-shared segment.
+        with patch.object(MultimodalParams, "to_handle"):
+            prepared = llm.preprocess(inputs)
+        assert prepared.prompt_token_ids == [11, *([12] * len(features)), 13]
+        (accepted,) = prepared.multimodal_params.multimodal_data["multimodal_embedding"]
+        return accepted
+
+    assert preprocess(embedding, [1, 160, 162]).shape == embedding.shape
+    transposed = torch.linspace(-1, 1, 4 * width).view(2, width, 2)[1].T
+    for view, grid in [(embedding[-1:], [1, 2, 2]), (transposed, [1, 2, 4])]:
+        part = preprocess(view, grid)
+        torch.testing.assert_close(part, view)
+        assert part.is_contiguous()
+        assert part.untyped_storage().nbytes() == part.nbytes
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "uuids, expected",
+    [
+        ({"image": ["photo"]}, [None, "photo"]),
+        (["clip", "photo"], None),
+        ({"video": [7], "image": ["photo"]}, [None, "photo"]),
+    ],
+)
+def test_qwen_vl_prefill_keeps_local_uuids_and_encoder_hashes(
+    uuids: dict | list, expected: list[str | None] | None
+) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    llm = object.__new__(BaseLLM)
+    llm.input_processor, width = _make_qwen_vl_embedding_processor(
+        "qwen3", [11, 14, 13, 11, 12, 13]
+    )
+    llm._hf_model_config = llm.input_processor.config
+    handoff = DisaggregatedParams(
+        request_type="context_only",
+        multimodal_embedding_handles=[{"tensor_size": [n, width]} for n in (2, 4)],
+        multimodal_hashes=[[1] * 8, [2] * 8],
+    )
+    inputs = {"prompt": "video then image", "multi_modal_uuids": uuids}
+    _, _, params, _ = llm._preprocess(inputs, SamplingParams(), handoff)
+    assert params.multimodal_input.multimodal_hashes == handoff.multimodal_hashes
+    assert params.multimodal_input.multimodal_uuids == expected
+
+
+def _make_prepared_llm() -> BaseLLM:
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = MagicMock()
+    llm._encode_only = False
+    llm._executor = MagicMock()
+    llm._executor.is_shutdown.return_value = False
+    llm._prepare_sampling_params = MagicMock(return_value=SamplingParams(max_tokens=1))
+    llm._check_arguments = MagicMock()
+    llm._tokenizer = llm._post_processor_hook = None
+    llm.args = SimpleNamespace(backend="pytorch", mm_encoder_only=False, return_perf_metrics=False)
+    return llm
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("with_layout, hashed", [(False, True), (True, True), (False, False)])
+def test_qwen_vl_prefill_receives_handles_after_preprocessing(
+    with_layout: bool, hashed: bool
+) -> None:
+    from tensorrt_llm._torch.shared_tensor import (
+        SharedTensorContainer,
+        _SharedTensorRebuildMethodRegistry,
+    )
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    llm = _make_prepared_llm()
+    llm.input_processor, width = _make_qwen_vl_embedding_processor("qwen3", [])
+    llm._hf_model_config = llm.input_processor.config
+    ids = [11, 12, 12, 13]
+    hashes = [[1] * 8]
+    positions = {
+        "method_key": _SharedTensorRebuildMethodRegistry.REBUILD_CPU,
+        "manager_handle": b"manager",
+        "storage_handle": b"ids",
+        "tensor_size": [3, 1, len(ids)],
+    }
+    deltas = dict(positions, storage_handle=b"deltas", tensor_size=[1, 1])
+    params = MultimodalParams(
+        MultimodalInput(hashes, [0], [3], multimodal_uuids=["photo"]) if hashed else None,
+        {
+            "image": {"pixel_values": torch.ones(1, 1)},
+            "special_token_offsets": [0],
+            "mrope_config": {"mrope_position_ids": positions, "mrope_position_deltas": deltas},
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                [("image", 0)], output_embedding_lengths=[2]
+            ),
+        },
+    )
+    layout = llm.input_processor.get_disagg_prefill_inputs(ids, params) if with_layout else None
+    handles = [{"tensor_size": [2, width]}]
+    handoff = DisaggregatedParams(
+        request_type="context_only",
+        multimodal_embedding_handles=handles,
+        multimodal_hashes=hashes if with_layout else None,
+        mrope_position_ids_handle=positions.copy(),
+        mrope_position_deltas_handle=deltas.copy(),
+        multimodal_input_layout=layout,
+    )
+    with patch.object(SharedTensorContainer, "release_dict") as release:
+        llm.generate_async(PreprocessedInputs(ids, params), disaggregated_params=handoff)
+    call = llm._executor.generate_async.call_args
+    submitted = call.kwargs["multimodal_params"]
+    assert call.args[0] == ids
+    forwarded = call.kwargs["disaggregated_params"]
+    if hashed:
+        assert submitted.multimodal_input.multimodal_hashes == hashes
+        assert submitted.multimodal_input.multimodal_uuids == ["photo"]
+        assert forwarded.multimodal_hashes == hashes
+    else:
+        assert submitted.multimodal_input is None
+        assert forwarded.multimodal_hashes is None
+    assert submitted.embeddings is forwarded.multimodal_embedding_handles
+    assert (
+        submitted.multimodal_data["mrope_config"]["mrope_position_ids"]
+        is forwarded.mrope_position_ids_handle
+    )
+    if with_layout:
+        assert submitted.embeddings is handles
+        release.assert_not_called()
+    else:
+        assert submitted is params
+        release.assert_called_once_with(handles[0])
 
 
 @pytest.mark.cpu_only
@@ -2355,16 +3492,11 @@ def test_prepared_media_requires_processor_item_metadata(fields, hashed, error):
             multimodal_data={"image": {"pixel_values": torch.ones(1, 1)}, **fields},
         )
     prepared = PreprocessedInputs([11], params)
-    llm = object.__new__(BaseLLM)
-    llm.shutdown = MagicMock()
-    llm._encode_only = False
-    llm._executor = MagicMock()
-    llm._executor.is_shutdown.return_value = False
-    llm._prepare_sampling_params = MagicMock(return_value=SamplingParams(max_tokens=1))
-    llm._check_arguments = MagicMock()
-    llm._tokenizer = llm._post_processor_hook = None
-    llm.args = SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False)
+    llm = _make_prepared_llm()
 
+    if fields is None:
+        llm._hf_model_config = None
+        prepared = llm.preprocess({"prompt_token_ids": np.array([11])})
     if error:
         with pytest.raises(ValueError, match=error):
             llm.generate_async(prepared)
@@ -2372,6 +3504,7 @@ def test_prepared_media_requires_processor_item_metadata(fields, hashed, error):
     else:
         llm.generate_async(prepared)
         llm._executor.generate_async.assert_called_once()
+        assert llm._executor.generate_async.call_args.args[0] == [11]
         assert llm._executor.generate_async.call_args.kwargs["multimodal_params"] is params
 
 
@@ -4540,7 +5673,7 @@ def test_qwen3_video_cache_uses_each_clips_source_time_and_options() -> None:
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 
     processor = _make_qwen_media_processor("qwen3")
-    process = create_input_processor_with_hash(processor, encoder_cache_enabled=True)
+    process = create_input_processor_with_hash(processor)
 
     def request(clips: list[tuple[int, float]], do_rescale: bool = True) -> MultimodalParams:
         videos = [VideoData(np.full((4, 64, 64, 3), value, np.uint8), {}) for value, _ in clips]

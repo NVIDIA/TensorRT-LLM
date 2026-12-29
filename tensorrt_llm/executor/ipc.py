@@ -81,6 +81,7 @@ class ZeroMqQueue:
     _staged_message: Optional[tuple[bytes, Optional[bytes]]] = None
     _recv_timeout_ms: Optional[int] = None
     parse_gate: Optional[Callable[[], None]] = None
+    authenticated_parse_gate: Optional[Callable[[], None]] = None
     is_async: bool = False
     is_server: bool = False
     name: Optional[str] = None
@@ -179,6 +180,7 @@ class ZeroMqQueue:
         self._serve_engine_wire_strict = bool(serve_engine_wire_strict)
         # Run on the receiving thread between receiving a message and parsing it.
         self.parse_gate: Optional[Callable[[], None]] = None
+        self.authenticated_parse_gate: Optional[Callable[[], None]] = None
 
         self._setup_lock = threading.Lock()
 
@@ -203,8 +205,8 @@ class ZeroMqQueue:
             self.socket.bind(
                 self.address_endpoint
             )  # Binds to the address and occupy a port immediately
-            self.address_endpoint = self.socket.getsockopt(
-                zmq.LAST_ENDPOINT).decode()
+            self.address_endpoint = self.socket.getsockopt_string(
+                zmq.LAST_ENDPOINT)
             logger_debug(
                 f"Server [{name}] bound to {self.address_endpoint} in {self.socket_type_str[socket_type]}\n",
                 "green")
@@ -650,6 +652,9 @@ class ZeroMqQueue:
                     from .zmq_wire.transport import FrameAuthError
                     raise FrameAuthError("HMAC verification failed")
                 raise HmacVerificationError("HMAC verification failed")
+            # Bound listeners and connected peers both finish authentication here.
+            if self.authenticated_parse_gate is not None and not self.is_async:
+                self.authenticated_parse_gate()
             if self._serve_engine_wire_enabled:
                 raw = self._parse_serve_engine_frame(data)
                 if raw is not None:

@@ -1340,7 +1340,7 @@ class DeepseekV41Config(PretrainedConfig):
         elif isinstance(vision_config, dict):
             vision_config = vision_cls(**vision_config)
 
-        self.text_config = text_config
+        self.text_config: DeepseekV41TextConfig = text_config
         self.vision_config = vision_config
         self.image_token_id = image_token_id
 

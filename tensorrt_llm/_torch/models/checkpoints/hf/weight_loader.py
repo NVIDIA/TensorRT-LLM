@@ -82,7 +82,8 @@ _PAGE_CACHE_DROPPING_MODEL_TYPES = ("kimi_k3", "kimi_k31", "kimi_linear")
 # via TRTLLM_HF_WEIGHT_CACHE_MAX_ENTRIES.
 _DEFAULT_WEIGHT_CACHE_MAX_ENTRIES = 1
 _WEIGHT_CACHE_LOCK = threading.Lock()
-_WEIGHT_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+_WEIGHT_CACHE: OrderedDict[tuple, tuple[dict[str, Any],
+                                        dict[str, tuple]]] = OrderedDict()
 
 # Prefetch warms the OS page cache with mmap + madvise(MADV_POPULATE_READ)
 # (no user-space copy, no anonymous buffer), falling back to chunked reads
@@ -1366,15 +1367,18 @@ class HfWeightLoader(BaseWeightLoader):
                                                  shared=False,
                                                  nbytes=file_size)
         try:
+            # Rebase each storage view so wider dtype views do not inherit the file offset.
             return {
                 name:
                 torch.empty(0, dtype=torch.uint8).set_(
-                    storage, 8 + header_bytes + begin, (end - begin, )).view(
-                        dtypes[info["dtype"]]).view(info["shape"])
+                    storage[8 + header_bytes + begin:8 + header_bytes + end], 0,
+                    (end - begin, )).view(dtypes[info["dtype"]]).view(
+                        info["shape"])
                 for name, info in header.items() if name != "__metadata__"
                 for begin, end in [info["data_offsets"]]
             }
-        # A dtype or tensor offset that a view cannot express.
+        # A dtype without a torch view, or a byte span that does not fit
+        # the dtype and shape.
         except (KeyError, TypeError, RuntimeError):
             return safetensors.torch.load_file(file)
 

@@ -1,8 +1,8 @@
 {
   "_meta": {
     "generated_by": "scripts/legacy_utils.py lint-update-violations",
-    "total_files": 215,
-    "total_violations": 1844
+    "total_files": 214,
+    "total_violations": 1842
   },
   ".github/scripts/label_community_user.py": {
     "D212": 1
@@ -231,9 +231,6 @@
   },
   "tensorrt_llm/_torch/moe/fused_moe/interface.py": {
     "E402": 3
-  },
-  "tensorrt_llm/_torch/moe/fused_moe/moe_load_balancer.py": {
-    "E712": 2
   },
   "tensorrt_llm/_torch/moe/fused_moe/quantization.py": {
     "E731": 1

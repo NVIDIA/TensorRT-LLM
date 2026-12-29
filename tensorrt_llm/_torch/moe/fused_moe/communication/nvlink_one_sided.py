@@ -659,7 +659,7 @@ class NVLinkOneSided(Communication):
         self._destroyed = False
         self._workspace_registered = False
         self._workspace_state = workspace_state
-        self.mnnvl_mem = workspace_state["mnnvl_mem"]
+        self.mnnvl_mem: MnnvlMemory | None = workspace_state["mnnvl_mem"]
         self.workspace = workspace_state["workspace"]
         self.max_num_tokens_per_rank = workspace_state["max_num_tokens_per_rank"]
         self.ep_group_health = ep_group_health
@@ -1040,7 +1040,7 @@ class NVLinkOneSided(Communication):
         return True
 
     def _require_mapped(self) -> None:
-        if not self.mnnvl_mem.mapped:
+        if self.mnnvl_mem is None or not self.mnnvl_mem.mapped:
             raise RuntimeError("Native MoE All-to-All workspace handles are unmapped")
 
     def checkpoint_resource_key(self) -> int:
@@ -1064,7 +1064,7 @@ class NVLinkOneSided(Communication):
                 original allocation. Every rank must call this method
                 symmetrically.
         """
-        if comm is None:
+        if comm is None and self.mnnvl_mem is not None:
             comm = self.mnnvl_mem.comm
         if comm is None:
             raise RuntimeError("MNNVL workspace communicator is not initialized")

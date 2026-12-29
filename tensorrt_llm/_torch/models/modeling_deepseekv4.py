@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
 
 import torch
 import triton
@@ -1251,7 +1251,7 @@ class DeepseekV4WeightLoader:
                                 .view(*attn_module.v_b_proj_dequant.shape)
                                 .to(attn_module.v_b_proj_dequant.dtype)
                             )
-                    if mark_consumed:
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         weights.mark_consumed(name)
                 elif names[-1] == "kv_a_proj_with_mqa":
                     parent_prefix = ".".join(names[:-1])
@@ -1453,7 +1453,7 @@ class DeepseekV4WeightLoader:
                         module.weight.data[0 : fused_a.shape[0]].copy_(fused_a)
                         module._weights_transformed = False
                         module._output_slice_cache = None
-                    if mark_consumed:
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         if (
                             not allow_partial_loading
                             or kv_a_w_key in weights
@@ -1477,7 +1477,7 @@ class DeepseekV4WeightLoader:
                     module.load_weights(
                         weights=module_weights, allow_partial_loading=allow_partial_loading
                     )
-                    if mark_consumed:
+                    if mark_consumed and isinstance(weights, ConsumableWeightsDict):
                         for src_name, src_weights in zip(params_map[names[-1]], module_weights):
                             if src_weights:
                                 weights.mark_consumed(".".join(names[:-1] + [src_name]))
@@ -2171,15 +2171,17 @@ def full_tp_shared_expert_forward(
     return mxfp8_lowm_linear(swiglu(gate_up, swiglu_limit=swiglu_limit), w2, s2)
 
 
-def fuse_megamoe_shared_experts(layers, *, required: Optional[bool] = None) -> Optional[bool]:
-    """Hand the layers' shared experts to their MegaMoE CuteDSL backends, all of them or none.
+def fuse_megamoe_shared_experts(
+    layers, *, required: Optional[dict[str, bool]] = None
+) -> dict[str, bool]:
+    """Decide shared-expert fusion per combine format before the Linear transforms.
 
-    A launch bucket's workspace cannot switch between the fused and the unfused kernel inside a
-    CUDA graph, so pass every such MoE of a process (target, MTP and draft) before the Linear
-    transforms; ``required`` is an earlier call's decision for MoEs sharing those workspaces.
-    Returns the decision, or None when no layer asks for fusion.
+    Layers sharing a launch bucket's workspace must use the same kernel throughout a CUDA graph.
+    Different combine formats have separate workspaces. Pass the DSpark draft's earlier decisions
+    as ``required`` to constrain only the corresponding formats. Return a mapping from each requested
+    combine format to whether all its layers fused. Omit formats with no requests.
     """
-    mlps = []
+    groups: dict[str, list] = {}
     for layer in layers:
         # Other backends' fused shared experts need routing this model does not do.
         mlp = getattr(layer, "mlp", None)
@@ -2188,9 +2190,14 @@ def fuse_megamoe_shared_experts(layers, *, required: Optional[bool] = None) -> O
             and isinstance(getattr(mlp.experts, "backend", None), MegaMoECuteDsl)
             and mlp.experts.num_fused_shared_expert > 0
         ):
-            mlps.append(mlp)
-    if not mlps:
-        return None
+            groups.setdefault(mlp.experts.backend.combine_format, []).append(mlp)
+    return {
+        fmt: _fuse_megamoe_shared_expert_group(fmt, mlps, required.get(fmt) if required else None)
+        for fmt, mlps in groups.items()
+    }
+
+
+def _fuse_megamoe_shared_expert_group(fmt: str, mlps, required: Optional[bool]) -> bool:
     unfusable = [
         mlp.experts.layer_idx
         for mlp in mlps
@@ -2198,15 +2205,16 @@ def fuse_megamoe_shared_experts(layers, *, required: Optional[bool] = None) -> O
     ]
     if required and unfusable:
         raise ValueError(
-            f"megamoe_fuse_shared_expert: the shared experts of MoE layers {unfusable} are not "
-            "fusable FP8 block-scale MLPs, but MegaMoE layers sharing their workspaces already "
-            "fused theirs; turn megamoe_fuse_shared_expert off."
+            f"MegaMoE cannot fuse the shared experts of layers {unfusable} with {fmt} combine. "
+            "Layers sharing their workspaces already fused their shared experts. "
+            "Set moe_config.megamoe_fuse_shared_expert=False."
         )
     if required is False or unfusable:
         if unfusable:
             logger.warning(
-                f"megamoe_fuse_shared_expert: the shared experts of MoE layers {unfusable} are not "
-                "fusable FP8 block-scale MLPs, so every layer keeps its shared expert separate."
+                f"MegaMoE cannot fuse the shared experts of layers {unfusable}. "
+                "Fusion requires a supported FP8 block-scale MLP. "
+                f"All layers with {fmt} combine keep their shared experts separate."
             )
         for mlp in mlps:
             mlp.experts.backend.decline_shared_expert()
@@ -3773,8 +3781,8 @@ class DeepseekV4Model(DecoderModel):
             self.engram_layer_ids = engram_config.layer_ids
             # Store engram config and per-layer vocab sizes on the pretrained config so
             # DeepseekV4DecoderLayer can read them directly from model_config without extra params.
-            config.engram_config = engram_config
-            config.engram_vocab_sizes_by_layer = {
+            setattr(config, "engram_config", engram_config)
+            engram_vocab_sizes_by_layer = {
                 layer_id: [
                     x
                     for y in self.engram_hash_provider.vocab_size_across_layers[layer_id]
@@ -3782,6 +3790,7 @@ class DeepseekV4Model(DecoderModel):
                 ]
                 for layer_id in engram_config.layer_ids
             }
+            setattr(config, "engram_vocab_sizes_by_layer", engram_vocab_sizes_by_layer)
 
         self.layers = nn.ModuleList(
             [
@@ -4335,11 +4344,12 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
             model_config.spec_config is not None
             and model_config.spec_config.spec_dec_mode.is_mtp_one_model()
         ):
-            self.model_nextn = model_config.spec_config.num_nextn_predict_layers
+            mtp_config: "MTPDecodingConfig" = model_config.spec_config
+            self.model_nextn = mtp_config.num_nextn_predict_layers
             ckpt_nextn = self.config.num_nextn_predict_layers
             self.num_hidden_layers = self.config.num_hidden_layers
             assert ckpt_nextn > 0, "There is not MTP modules in the checkpoint."
-            if ckpt_nextn == 1 and not model_config.spec_config.use_mtp_vanilla:
+            if ckpt_nextn == 1 and not mtp_config.use_mtp_vanilla:
                 pass
             else:
                 # modify the QuantConfig to support duplicated mtp layers
@@ -4504,8 +4514,7 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
                     and next_layer.enable_fused_hc
                     and next_layer.engram is None
                 )
-        # MegaMoE shares workspaces only for matching layouts and combine formats. A DSpark draft
-        # decided for its stages at its own load, which comes first; the target follows it.
+        # DSpark loads first. Reuse its decisions for matching MegaMoE combine formats.
         draft = getattr(self, "draft_model", None)
         draft_layers = getattr(draft, "mtp_layers", None) or []
         dspark = getattr(draft, "dspark_model", None)

@@ -44,7 +44,7 @@ class Phi3Attention(Attention):
     ):
         config = model_config.pretrained_config
         # Pass max_seq_len to config for LongRoPE.
-        config.max_seq_len = model_config.max_seq_len
+        setattr(config, "max_seq_len", model_config.max_seq_len)
         rope_params = RopeParams.from_config(config)
         super().__init__(
             hidden_size=config.hidden_size,
@@ -113,7 +113,7 @@ class Phi3DecoderLayer(DecoderLayer):
 
         # Self Attention
         hidden_states = self.self_attn(
-            position_ids=None,
+            position_ids=position_ids,
             hidden_states=hidden_states,
             attn_metadata=attn_metadata,
             lora_params=lora_params,

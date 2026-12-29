@@ -81,6 +81,7 @@ Welcome to TensorRT LLM's Documentation!
    features/multi-modality.md
    features/prompt-embeds.md
    features/overlap-scheduler.md
+   features/host-completion-events.md
    features/paged-attention-ifb-scheduler.md
    features/parallel-strategy.md
    features/quantization.md
@@ -117,6 +118,7 @@ Welcome to TensorRT LLM's Documentation!
    developer-guide/perf-analysis.md
    developer-guide/profiler-metadata.md
    developer-guide/workflow-profiler-regions.md
+   developer-guide/kv-transfer-profiler.md
    developer-guide/nccl-profiler-metadata.md
    developer-guide/perf-benchmarking.md
    developer-guide/moe-perf-guide.md

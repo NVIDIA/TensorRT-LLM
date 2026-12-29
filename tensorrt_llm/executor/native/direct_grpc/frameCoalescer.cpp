@@ -213,9 +213,9 @@ std::string serializeColumnarFrame(uint64_t frameSeq, uint64_t iterFirst, uint64
         {
             tokens.insert(tokens.end(), r.frame.inlineTokens, r.frame.inlineTokens + r.frame.numTokens);
         }
-        else
+        else if (r.overflowTokens != nullptr)
         {
-            tokens.insert(tokens.end(), r.overflowTokens.begin(), r.overflowTokens.end());
+            tokens.insert(tokens.end(), r.overflowTokens.get(), r.overflowTokens.get() + r.frame.numTokens);
         }
         decodingIters[i] = r.decodingIter;
         anyDecodingIter = anyDecodingIter || (r.decodingIter != 0U);
@@ -297,7 +297,7 @@ std::string serializeColumnarFrame(uint64_t frameSeq, uint64_t iterFirst, uint64
             for (size_t i = 0U; i < nRows; ++i)
             {
                 EgressRow const& r = rows[i];
-                size_t const nt = r.frame.numTokens;
+                size_t const nt = static_cast<size_t>(tokenOffsets[i + 1U] - tokenOffsets[i]);
                 bool const rowHasLp = (rowFlags[i] & kRowFlagHasLogprobs) != 0U && r.sidecar != nullptr;
                 for (size_t j = 0U; j < nt; ++j)
                 {
@@ -684,6 +684,11 @@ CoalescedMessage FrameCoalescer::buildNextMessage(SessionOutbox& outbox, std::ch
 
     trackStallAnchor(isBacklogged(outbox.stats()), now);
     return result;
+}
+
+bool FrameCoalescer::hasPendingWork(SessionOutbox const& outbox) const noexcept
+{
+    return !mBufferedRows.empty() || !mPendingAcks.empty() || outbox.stats().pendingCount > 0U;
 }
 
 CoalescerStats FrameCoalescer::stats(SessionOutbox const& outbox) const noexcept

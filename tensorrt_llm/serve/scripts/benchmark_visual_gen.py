@@ -47,7 +47,7 @@ from argparse import ArgumentParser as FlexibleArgumentParser
 from collections.abc import AsyncGenerator, Callable, Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import Any, BinaryIO, Literal, Optional, Union, get_args
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, Optional, Union, get_args
 
 import aiohttp
 import numpy as np
@@ -96,7 +96,7 @@ WIRE_MODEL = {
 }
 # Where the OpenAI-compatible wire spells a VisualGenParams field differently.
 # The document keeps the API's name; only the payload uses these.
-WIRE_ALIAS = {"num_images_per_prompt": "n", "image_reference": "image"}
+WIRE_ALIAS = {"num_images_per_prompt": "n"}
 
 # Reference slots the loader resolves itself, so a document can name a local file
 # relative to itself and an unreadable one fails before the run.
@@ -163,6 +163,14 @@ class VisualGenBenchRequest(StrictBaseModel):
     one -- so the locator worth recording is kept here.
     """
 
+    if TYPE_CHECKING:
+        # _workload_model adds the fields each route accepts.
+        prompt: str
+        width: int | None
+        height: int | None
+        extra_params: dict[str, Any] | None
+        image_reference: MediaReferenceItem | list[MediaReferenceItem] | None
+
     _original: dict[str, str] = PrivateAttr(default_factory=dict)
 
 
@@ -218,8 +226,8 @@ def _reference_fields(backend: str) -> dict[str, Any]:
     """The reference slots this route carries.
 
     One reference or a list of them, in the wire form ``MediaReferenceItem``
-    declares. ``/v1/images/edits`` has a required ``image``, so its slot is
-    required here rather than checked later.
+    declares. ``/v1/images/edits`` requires an input image, which this client
+    sends as ``image_reference``, so its slot is required here.
     """
     one_or_more = Union[MediaReferenceItem, list[MediaReferenceItem]]
     required = backend == "openai-image-edits"
@@ -766,21 +774,24 @@ def _labeled_requests(
 
 
 def _validate_edit_reference(workload: VisualGenBenchWorkload) -> None:
-    """Reject an image_reference /v1/images/edits cannot take.
+    """Reject empty or URL ``image_reference`` entries on ``openai-image-edits``.
 
-    Its ``image`` follows OpenAI's schema: one string with nowhere to declare a
-    wire form, so the server reads it as base64 and refuses a path or a URL.
-    The video route's slot takes those, and a list of them.
+    ``/v1/images/edits`` accepts ``image_reference`` items with ``format='path'``
+    or ``format='base64'`` and rejects ``format='url'`` with HTTP 400.
     """
     if workload.backend != "openai-image-edits":
         return
     for label, request in _labeled_requests(workload):
         reference = request.image_reference
-        if isinstance(reference, list) or reference.format != "base64":
+        items = reference if isinstance(reference, list) else [reference]
+        if not items:
             raise ValueError(
-                f"{label}: 'openai-image-edits' takes a single base64 image, so "
-                "image_reference must be one {content, format: base64} object; "
-                "/v1/images/edits accepts neither a path nor the video backend's list form."
+                f"{label}: 'openai-image-edits' requires at least one image_reference item."
+            )
+        if any(item.format == "url" for item in items):
+            raise ValueError(
+                f"{label}: 'openai-image-edits' does not support format='url' "
+                "in image_reference; use format='path' or format='base64'."
             )
 
 
@@ -884,23 +895,23 @@ def build_payload(
     }
     params = _params_dump(request)
 
+    # Typed fields, so the modality is named rather than sniffed.
+    for slot in REFERENCE_KEYS:
+        reference = getattr(request, slot, None)
+        if reference is None:
+            continue
+        payload[slot] = (
+            [item.model_dump(exclude_none=True) for item in reference]
+            if isinstance(reference, list)
+            else reference.model_dump(exclude_none=True)
+        )
+
     if backend == VIDEO_BACKEND:
-        # Typed fields, so the modality is named rather than sniffed.
-        for slot in REFERENCE_KEYS:
-            reference = getattr(request, slot)
-            if reference is None:
-                continue
-            payload[slot] = (
-                [item.model_dump(exclude_none=True) for item in reference]
-                if isinstance(reference, list)
-                else reference.model_dump(exclude_none=True)
-            )
         if output_format is not None:
             payload["format"] = output_format
         if encoder_params:
             payload.update(encoder_params)
     elif backend == "openai-image-edits":
-        payload["image"] = request.image_reference.content
         if output_format is not None:
             # ImageEditRequest's canonical name; ``format`` is only an alias.
             payload["output_format"] = output_format
@@ -1584,7 +1595,7 @@ async def dispatch_request(
 
 # Carried in the payload but not generation parameters; references are recorded
 # separately, by locator rather than by their base64 payload.
-_NON_PARAM_PAYLOAD_KEYS = frozenset({"prompt", "model", "image", *REFERENCE_KEYS})
+_NON_PARAM_PAYLOAD_KEYS = frozenset({"prompt", "model", *REFERENCE_KEYS})
 
 
 def _make_record(
