@@ -807,3 +807,42 @@ def test_replica_peer_failure_reaches_tp_before_session(monkeypatch, ipc, stage)
     assert sync.call_count == int(stage != "allocate")
     comm.barrier.assert_not_called()
     comm.tp_barrier.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("gpus_per_node", [4, 8])
+def test_ordinary_split_after_replica_peer_selection(monkeypatch, gpus_per_node):
+    """Replay each process's cache independently, including a fabric-only middle TP8."""
+    from tensorrt_llm import _ipc_utils
+    from tensorrt_llm._torch.distributed import communicator, mnnvl_memory
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
+    from tensorrt_llm.mapping import Mapping
+
+    cls = mnnvl_memory.TpMnnvlMemory
+    parent = Mock()
+    runtime = Mock()
+    monkeypatch.setattr(_ipc_utils, "cudart", runtime)
+    monkeypatch.setattr(_ipc_utils, "_raise_if_error", lambda error: None)
+    monkeypatch.setattr(ops.MNNVLAllReduce, "is_mnnvl", staticmethod(lambda *args: True))
+    monkeypatch.setattr(mnnvl_memory, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(mnnvl_memory, "mpi_comm", lambda: parent)
+    monkeypatch.setattr(communicator, "mpi_comm", lambda: parent)
+    monkeypatch.setattr(communicator.MPIDist, "_validate_world_size", lambda self: None)
+    monkeypatch.setattr(communicator.Distributed, "get", staticmethod(communicator.MPIDist))
+    monkeypatch.setattr(cls, "comm", None)
+    monkeypatch.setattr(cls, "comm_signature", None)
+    fabric_ranks = []
+    for rank in range(24):
+        cls.comm = cls.comm_signature = None
+        kwargs = dict(world_size=24, tp_size=8, rank=rank, gpus_per_node=gpus_per_node)
+        ordinary = Mapping(pp_size=3, **kwargs)
+        replica = Mapping(moe_replica_size=3, **kwargs)
+        first = cls.get_comm(ordinary)
+        # With four GPUs per host, even the outer TP8s cross nodes.
+        runtime.cudaDeviceCanAccessPeer.return_value = (0, int(replica.moe_replica_rank != 1))
+        if PeerBuffers._group_transport(replica) == PeerTransport.MNNVL:
+            fabric_ranks.append(rank)
+            cls.get_comm(replica)
+        assert cls.get_comm(ordinary) is first
+    assert fabric_ranks == list(range(24) if gpus_per_node == 4 else range(8, 16))
+    assert parent.Split.call_count == 24  # Only the initial ordinary lookup on each rank.
