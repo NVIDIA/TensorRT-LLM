@@ -798,6 +798,7 @@ def test_mtp_context_kept_rows_capability(
 def test_mtp_context_kept_rows_opt_out(
     monkeypatch: pytest.MonkeyPatch, disable: str, enabled: bool
 ) -> None:
+    monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
     monkeypatch.setenv(DISABLE_DRAFT_ROW_PICK_ENV_VAR, disable)
     draft, worker = _context_draft(Mapping())
     assert draft.takes_context_kept_rows is enabled

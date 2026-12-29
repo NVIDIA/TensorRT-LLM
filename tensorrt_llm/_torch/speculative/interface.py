@@ -540,6 +540,11 @@ def get_force_num_accepted_tokens_float() -> float:
 DISABLE_DRAFT_ROW_PICK_ENV_VAR = "TLLM_SPEC_DISABLE_DRAFT_ROW_PICK"
 
 
+def draft_row_pick_enabled() -> bool:
+    """Return whether the environment permits draft row selection."""
+    return os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1"
+
+
 def draft_layer_picks_rows(layer: nn.Module | None,
                            mapping: Mapping | None = None) -> bool:
     """Whether ``layer`` is fed the rows to keep after its attention.
@@ -564,7 +569,7 @@ def draft_layer_picks_rows(layer: nn.Module | None,
         return False
     if mapping is not None and mapping.cp_size > 1:
         return False
-    return os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1"
+    return draft_row_pick_enabled()
 
 
 class DraftRowPick:

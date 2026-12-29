@@ -87,7 +87,7 @@ from ..moe.fused_moe.trtllm_gen.decode_moe import (LamportFc2Buffer,
 from ..recurrent_state_spec import (RecurrentStateSpec,
                                     recurrent_state_spec_from_mamba_params)
 from ..speculative import SpecMetadata
-from ..speculative.interface import DISABLE_DRAFT_ROW_PICK_ENV_VAR
+from ..speculative.interface import draft_row_pick_enabled
 from ..speculative.kept_rows import DraftKeptRows, gather_rows2
 from ..utils import (AuxStreamType, EventType, Fp4QuantizedTensor,
                      create_lm_head_tp_mapping)
@@ -1905,7 +1905,7 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
         mapping = model_config.mapping
         return (mapping.tp_size == mapping.cp_size == mapping.pp_size == 1
                 and not mapping.enable_attention_dp
-                and os.environ.get(DISABLE_DRAFT_ROW_PICK_ENV_VAR, "0") != "1")
+                and draft_row_pick_enabled())
 
     @staticmethod
     def takes_kept_rows(model_config: ModelConfig) -> bool:
