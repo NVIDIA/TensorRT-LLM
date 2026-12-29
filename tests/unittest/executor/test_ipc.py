@@ -1178,8 +1178,9 @@ class TestIpcInvalidFrameHandling:
                     "warning",
                     lambda msg, *a, **k: warnings.append(str(msg)),
                 )
-                gate = Mock()
+                gate, parse_gate = Mock(), Mock()
                 mp.setattr(server, "authenticated_parse_gate", gate)
+                mp.setattr(server, "parse_gate", parse_gate)  # only the valid frame waits
                 raw_push.send(forged_frame)
                 raw_push.send(b"short")
                 raw_push.send_multipart([server._prepare_data({"malformed": 1}), b"part2"])
@@ -1187,6 +1188,7 @@ class TestIpcInvalidFrameHandling:
                 raw_push.send(server._prepare_data({"step": 1}))
                 assert server.get() == {"step": 1}
                 gate.assert_called_once_with()
+                parse_gate.assert_called_once_with()
             assert any("Dropping unauthenticated" in msg for msg in warnings)
             assert any("Dropping malformed multipart" in msg for msg in warnings)
 

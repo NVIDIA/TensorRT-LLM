@@ -17154,19 +17154,29 @@ class PyExecutor:
                          and isinstance(error, accelerator_error)))
 
     def _response_error(self, request: LlmRequest,
-                        error: RuntimeError) -> LlmResponse:
+                        error: RuntimeError) -> Optional[LlmResponse]:
         """Finish *request* with an error response after its response creation raised.
 
         The caller retires the request. A request that is still in a context
-        transmission state keeps its pages until its transfers end.
+        transmission state keeps its pages until its transfers end. Returns
+        None while a transfer uses the pages unpinned: like `_handle_errors`,
+        the failure is parked for the held-failure sweep and the request stays.
         """
         logger.error(
             f"Response creation failed for request {request.py_request_id} "
             f"(state {request.state}); failing only this request: {error}")
+        error_msg = f"response creation failed: {error}"
+        if self._transfer_owns_request_blocks(request):
+            if getattr(request, "is_context_only_request", False) is True:
+                self.disagg.request_cancellation(request)
+            if self._transfer_owns_request_blocks(request):
+                self._held_transfer_failures().setdefault(
+                    id(request), (request, error_msg))
+                return None
         if not request.is_finished:
             request.state = LlmRequestState.GENERATION_COMPLETE
         return LlmResponse(request_id=request.py_request_id,
-                           error_msg=f"response creation failed: {error}",
+                           error_msg=error_msg,
                            client_id=request.py_client_id)
 
     @nvtx_range("_handle_responses")
@@ -17201,6 +17211,7 @@ class PyExecutor:
         gpu_times_cache = {}
         check_preemption = self._has_pending_preemption()
         perf_metrics_enabled = self.perf_manager.enabled
+        held_failures = self._held_transfer_failures()
 
         for request in self.active_requests:
             req_id = request.py_request_id
@@ -17215,6 +17226,9 @@ class PyExecutor:
             # leave _resume_preempted_request nothing to put back.
             if check_preemption and self._is_preemption_pending(request):
                 new_active_requests.append(request)
+                continue
+            if held_failures and id(request) in held_failures:
+                new_active_requests.append(request)  # the sweep fails it
                 continue
 
             # Check if a generation request needs cleanup due to KV cache transfer timeout.
@@ -17317,10 +17331,10 @@ class PyExecutor:
                         raise
                     # Fail only this request. Its error response rides the
                     # response gather every rank enters, so no collective is added.
-                    response = None
-                    request_done = True
-                    new_responses.append(
-                        (req_id, self._response_error(request, error)))
+                    error_response = self._response_error(request, error)
+                    response, request_done = None, error_response is not None
+                    if request_done:
+                        new_responses.append((req_id, error_response))
                 if response:
                     if first_gen_emit:
                         request.py_gen_first_emitted = True

@@ -69,33 +69,13 @@ the cgroup v2 limit above the process and ``late_auto.job_memory_limit``
 refuses to start. A node whose role cannot be determined is sized as a head node. The computed size is logged as
 one ``STORE_HOST_DONOR_LATE_AUTO`` line per rank.
 
-``late_size_per_node: auto`` with ``late_measured`` lends from measured memory
-instead of planned peaks (see `measured_lend`)::
-
-    late_size_per_node: auto
-    late_measured:
-      buffer_per_gpu: 36GiB        # kept free per GPU in use, never lent
-      head_buffer_per_gpu: 64GiB   # the same on the head node
-
-After warmup a background thread lends ``budget - usage - buffer`` and checks
-again every few minutes. A context server first waits for its first request.
-
-* budget: per GPU in use, ``min(MemTotal / GPUs on the node, cgroup
-  memory.max / GPUs in use)``, optionally capped by ``budget_per_gpu``, and
-  never more than ``MemTotal`` for the node. The
-  donors of a node record their GPUs in a registry file next to the node lock
-  (one per account), so that co-located workers split one budget. A donor
-  that cannot use it refuses to start.
-* usage: the job cgroup's memory that reclaim cannot free, or the node's
-  ``/proc/meminfo`` usage when there is no cgroup limit, or when a donor of
-  another cgroup shares the node.
-* No lend while the usage slope, carried to the job's end
-  (``SLURM_JOB_END_TIME``, then ``scontrol``, then a fixed horizon), would use
-  up the buffer. After such a hold, the donor checks again sooner until its
-  first lend.
-
-Each pass logs one ``STORE_HOST_DONOR_AUTO_LEND`` or ``STORE_HOST_DONOR_AUTO_HOLD``
-line. Lent memory is not taken back.
+``late_size_per_node: auto`` with ``late_measured`` (for example
+``buffer_per_gpu: 36GiB``) lends measured memory instead of planned peaks: after
+warmup (a context server also waits for its first request) a background thread
+lends ``budget - usage - buffer`` every few minutes (see `measured_lend`) and
+logs one ``STORE_HOST_DONOR_AUTO_LEND`` or ``_AUTO_HOLD`` line per pass. The
+donors of a node split its budget through a registry beside the node lock.
+Lent memory is not taken back.
 
 Every registration logs one ``STORE_HOST_DONOR_REGISTERED`` line and every
 release one ``STORE_HOST_DONOR_RETIRED`` line.
@@ -1310,13 +1290,11 @@ def measured_lend(
 ) -> Tuple[int, str, Dict[str, Any]]:
     """Bytes one donor may lend now, the reason, and the terms.
 
-    ``budget - buffer - usage`` is what the node can take. The donor's own
-    room is its GPU share of the node's lendable memory (the usage without
-    measured lends counted) less what it lent already. ``max_lent_per_node``
-    caps both this donor's share of it and what all donors of the node have
-    outstanding, so a donor that joins after others lent cannot exceed it.
-    Nothing is lent while the growth slope, carried to the job's end, would use
-    up the buffer.
+    The node can take ``budget - buffer - usage``; the donor its GPU share of
+    the node's lendable memory (usage without measured lends) less what it
+    lent. ``max_lent_per_node`` caps that share and the node's outstanding
+    total, also for a late donor. Nothing is lent while the growth slope,
+    carried to the job's end, would use up the buffer.
     """
     base_usage = usage - lent_node
     node_room = node_budget - node_buffer - usage
@@ -1365,14 +1343,10 @@ def cgroup_identity(path: Optional[str]) -> Optional[str]:
 class NodeRegistry:
     """The GPUs and measured lends of the donors on this node, in one JSON file.
 
-    Writes happen under the node lock. The file is replaced atomically, so a
-    read needs no lock. `units` returns this job's live entries. A write keeps
-    the entries of other jobs that share the file, so jobs on one node never
-    erase each other's loans; it drops entries of processes in this PID
-    namespace that no longer exist, and entries not rewritten for their
-    lifetime: `STALE_SECONDS` past the longest time their owner may go
-    without a rewrite (``quiet_s``, for example a late delay), which outlive
-    no job.
+    Written under the node lock and replaced atomically (reads take no lock).
+    `units` returns this job's live entries. A write keeps other jobs' entries
+    and drops those of gone processes in this PID namespace and those not
+    rewritten for `STALE_SECONDS` past ``quiet_s`` (the owner's longest quiet).
     """
 
     #: An entry not rewritten for this long past its ``quiet_s`` belongs to a job that is gone.
@@ -1418,9 +1392,9 @@ class NodeRegistry:
                     continue
                 except PermissionError:
                     pass
-            elif str(unit.get("job")) != self.job:
-                # Another job's process this namespace cannot see: kept while
-                # its owner refreshes it.
+            else:
+                # A process this namespace cannot see, of any job (a killed
+                # container leaves its entry): kept while its owner refreshes it.
                 stamp = unit.get("ts")
                 quiet = unit.get("quiet_s", 0)
                 if not isinstance(quiet, (int, float)) or quiet < 0:
@@ -1801,7 +1775,7 @@ class StoreHostDonor:
         self.traffic_probe: Optional[Callable[[], bool]] = None
         #: Set by the executor: wait for the first request before the first lend.
         self.wait_traffic = False
-        self._unit_key = f"{socket.gethostname()}:{os.getpid()}:{rank}:{id(self):x}"
+        self._unit_key = f"{socket.gethostname()}:{os.getpid()}:{rank}:{uuid.uuid4().hex[:12]}"
         self._auto_lent = 0
         self._auto_passes = 0
         self._auto_samples: deque = deque()
@@ -1834,6 +1808,7 @@ class StoreHostDonor:
         self._stop = threading.Event()
         #: Why EGM lending stopped for good, or None.
         self._egm_stop: Optional[str] = None
+        self._egm_held_stop = False  # whether memory this donor keeps until exit caused it
         #: This rank's offer for the name its node's ranks share an
         #: uncharged stop under (see `set_egm_scope`).
         self.egm_scope_token = uuid.uuid4().hex
@@ -2283,6 +2258,8 @@ class StoreHostDonor:
             except BaseException:
                 with contextlib.suppress(Exception):
                     store.close()
+                self._egm_stop, self._egm_held_stop = self._egm_stop or "egm_setup_failed", True
+                self._publish_uncharged()  # a failed setup may keep memory the cgroup misses
                 raise
             return store
 
@@ -2352,6 +2329,8 @@ class StoreHostDonor:
             # Published even if a log line fails. An unmeasured segment is
             # published like an uncharged one: the job's other measured donors
             # must not lend into it either.
+            own = stop_before is None and self._egm_stop in ("egm_uncharged", "egm_unmeasured")
+            self._egm_held_stop |= own
             if (
                 self.measured is not None
                 and stop_before is None
@@ -2951,8 +2930,8 @@ class StoreHostDonor:
                         if on_lent is not None:
                             on_lent(reg.bytes)
                         failed = {"numa_node": node, "bytes": size, "error": str(error)}
-                        if self._egm_stop is None:
-                            self._egm_stop = "egm_setup_failed"
+                        if self._egm_stop is None:  # its charge is unmeasured: published
+                            self._egm_stop, self._egm_held_stop = "egm_setup_failed", True
                         break
                     # Headroom, cgroup or client-cap refusals, or a node this
                     # rank cannot bind to: this node takes no more now.
@@ -3156,7 +3135,7 @@ class StoreHostDonor:
             "cgroup": cgroup_identity(self._job_memory().get("path")),
             # Read by every measured donor of the job on the node, whatever its
             # server: their shared cgroup reading misses this memory too.
-            "egm_uncharged": self._egm_stop in ("egm_uncharged", "egm_unmeasured"),
+            "egm_uncharged": self._egm_held_stop,
             # Samples refresh the entry only once the late delay and the wait
             # for traffic are over: other jobs keep it that much longer.
             "quiet_s": self.late_delay_seconds + self.measured.traffic_timeout_seconds,
@@ -3167,10 +3146,8 @@ class StoreHostDonor:
         """Record this donor in the node registry before any registration.
 
         Raises:
-            RuntimeError: The registry cannot be used. Co-located donors split
-                the node through it, and an uncharged EGM segment is published
-                to the job's other servers through it, so the donor refuses to
-                start rather than lend or allocate without it.
+            RuntimeError: The registry cannot be used: co-located donors split the
+                node and publish uncharged EGM through it, so the donor refuses to start.
         """
         registry = self._auto_registry()
         if registry is None:
@@ -3200,7 +3177,10 @@ class StoreHostDonor:
             # Runs at close, after the stop is set: wait for the lock on an
             # event of its own, bounded by the holder timeout in `_acquire`.
             with node_lock(self._node_lock_path, threading.Event()):
-                registry.remove(self._unit_key)
+                if self._egm_held_stop:
+                    self._auto_put()  # its EGM memory stays until exit: so does the stop
+                else:
+                    registry.remove(self._unit_key)
         except (OSError, RuntimeError, ValueError, _Stopped) as error:
             logger.warning(f"{LOG_TAG}_AUTO: cannot leave the node registry: {error}")
 
@@ -3213,13 +3193,9 @@ class StoreHostDonor:
         return max(0.0, end - now), source
 
     def _publish_uncharged(self, required: bool = False) -> None:
-        """Tell the measured donors of other servers of the job on the node,
-        through the registry, about an uncharged segment. Call with the node
-        lock held.
-
-        Raises:
-            RuntimeError: ``required`` and the registry cannot be written.
-        """
+        """Publish this donor's EGM stop to the job's other measured donors on the
+        node through the registry (node lock held). Raises RuntimeError when
+        ``required`` and the registry cannot be written."""
         if self.measured is None:
             return
         try:
@@ -3484,14 +3460,10 @@ class StoreHostDonor:
         return lent[0]
 
     def _auto_next_delay(self, failed: bool, record: Optional[Mapping[str, Any]] = None) -> float:
-        """Seconds to the next pass.
-
-        After a lend that failed or came in short, up to ``lend_retries`` quick
-        passes follow, with doubling delays. After a growth-guard hold while
-        this donor lent nothing, up to ``guard_resamples`` quick passes follow.
-        Each one is a full pass that measures again and checks every bound.
-        Then the normal cadence follows and the count starts again.
-        """
+        """Seconds to the next pass: after a failed or short lend, up to
+        ``lend_retries`` quick passes with doubling delays; after a growth-guard
+        hold with nothing lent, up to ``guard_resamples`` quick full passes; then
+        the normal cadence, and the count starts again."""
         m = self.measured
         if failed:
             self._auto_resamples = 0

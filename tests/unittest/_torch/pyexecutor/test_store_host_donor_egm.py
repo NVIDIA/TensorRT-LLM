@@ -262,8 +262,9 @@ def test_measured_lend_counts_each_egm_segment(tmp_path):
     segments = []
     assert donor._auto_lend_egm_locked(0, 10 * GIB, segments) == 10 * GIB
     assert donor._auto_lent == 10 * GIB and segments[0]["bytes"] == 10 * GIB
+    assert donor._auto_lend_egm_locked(0, 3 * GIB, segments) == 3 * GIB
     (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
-    assert unit["lent"] == 10 * GIB and unit["weight"] == 2
+    assert donor._auto_lent == unit["lent"] == 13 * GIB and unit["weight"] == 2
 
 
 @pytest.fixture
@@ -382,6 +383,8 @@ def test_measured_lend_reports_a_failed_egm_setup_and_stops(tmp_path):
     segments = []
     assert donor._auto_lend_egm_locked(1, 10 * GIB, segments) == 0
     assert driver.calls == [(0, 10 * GIB)]
+    (unit,) = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert unit["egm_uncharged"] is True  # what the failed setup kept stops the node too
 
 
 def _late_auto(margin_per_gpu=0, job_memory_limit=None):
@@ -564,7 +567,9 @@ def test_uncharged_startup_segment_of_a_measured_donor_reaches_the_registry(logs
     assert donor._egm_stop == "egm_uncharged"
     units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
     assert any(unit.get("egm_uncharged") is True for unit in units)
-    assert donor.close()
+    assert donor.close()  # its EGM memory stays until exit, and so does the published stop
+    units = shd.NodeRegistry(probes.registry_path, "nojob").units().values()
+    assert any(unit.get("egm_uncharged") is True for unit in units)
 
 
 def test_a_measured_donor_allocates_no_egm_after_a_published_stop(logs, tmp_path):
@@ -582,7 +587,8 @@ def test_a_measured_donor_allocates_no_egm_after_a_published_stop(logs, tmp_path
     assert donor.egm_stop == "egm_uncharged"
     donor.wait_startup()
     assert driver.calls == []
-    assert donor.close()
+    assert donor.close()  # it holds no EGM: closing leaves only the owner's stop
+    assert list(shd.NodeRegistry(probes.registry_path, "nojob").units()) == ["other-server"]
 
 
 def test_the_connector_budget_check_takes_up_a_stop_published_later(logs, tmp_path, monkeypatch):
