@@ -1115,14 +1115,15 @@ def _read_meminfo(path: str) -> Dict[str, int]:
 def node_used_nonfile(path: str = "/proc/meminfo") -> Optional[int]:
     """Node memory in use that reclaim cannot free, or None when unreadable.
 
-    It is the total less free memory, buffers and page cache, plus the shared
-    memory that the page cache includes.
+    It is the total less free memory, buffers and the page cache reclaim can
+    free: shared memory and mlocked pages (``Unevictable``) stay counted, as in
+    `node_obtainable_bytes`.
     """
     info = _read_meminfo(path)
     if not all(k in info for k in ("MemTotal", "MemFree", "Cached", "Shmem")):
         return None
-    used = info["MemTotal"] - info["MemFree"] - info.get("Buffers", 0) - info["Cached"]
-    return max(0, used + info["Shmem"])
+    cache = max(0, info["Cached"] - info["Shmem"] - info.get("Unevictable", 0))
+    return max(0, info["MemTotal"] - info["MemFree"] - info.get("Buffers", 0) - cache)
 
 
 def node_gpu_count(
@@ -1292,6 +1293,16 @@ class NodeRegistry:
         except OSError:
             return ""
 
+    @staticmethod
+    def _start_time(pid: int) -> Optional[str]:
+        """The process's start time (``/proc/<pid>/stat`` field 22), which tells a
+        reused PID apart; None when unreadable."""
+        try:
+            with open(f"/proc/{pid}/stat") as handle:
+                return handle.read().rsplit(")", 1)[1].split()[19]
+        except (OSError, IndexError):
+            return None
+
     def _all_live(self) -> Dict[str, Dict[str, Any]]:
         """Every job's entries, without those that are provably gone.
 
@@ -1322,6 +1333,10 @@ class NodeRegistry:
                     continue
                 except PermissionError:
                     pass
+                start = self._start_time(unit["pid"])
+                if unit.get("start") is not None and start is not None and start != unit["start"]:
+                    self._owner_alive(unit.get("live"))  # the PID was reused: gone
+                    continue
             else:
                 # A process this namespace cannot see, of any job (a killed
                 # container leaves its entry): kept while its owner refreshes it.
@@ -1349,6 +1364,7 @@ class NodeRegistry:
             "job": self.job,
             "pid": os.getpid(),
             "ns": self._pid_namespace(),
+            "start": self._start_time(os.getpid()),
             "ts": time.time(),
             "live": self._hold_live(key),
         }
@@ -2320,6 +2336,8 @@ class StoreHostDonor:
                     # into it twice.
                     self._egm_stop = "egm_uncharged"
                     self._mark_uncharged()
+                    if self.measured is None:  # an AUTO donor: other servers' measured donors
+                        self._publish_fixed_uncharged(job_after_info.get("path"))
                     log = logger.error
                 log(
                     f"{EGM_TAG}_UNCHARGED "
@@ -2863,6 +2881,7 @@ class StoreHostDonor:
         planned: int,
         auto: bool = False,
         on_lent: Optional[Callable[[int], None]] = None,
+        need_room: bool = False,
     ) -> Dict[str, Any]:
         """Lend ``planned`` bytes of EGM, starting on NUMA node ``home``, as one
         or more segments. Call with the node lock held.
@@ -2877,6 +2896,7 @@ class StoreHostDonor:
         by at most ``planned``.
 
         ``on_lent`` gets the bytes of each segment once it is registered.
+        ``need_room`` (measured lends) refuses a node whose memory is unreadable.
         Returns the summary that is also logged.
         """
         align = EGM_ALIGN
@@ -2900,6 +2920,9 @@ class StoreHostDonor:
                     break
                 size = planned - lent
                 room = self._egm_room(node, auto)
+                if room is None and need_room:
+                    refused.append({"numa_node": node, "error": "NUMA memory unreadable"})
+                    break
                 if room is not None:
                     size = min(size, room)
                 # `_resolve_late_auto` already split an AUTO share in whole
@@ -3207,7 +3230,7 @@ class StoreHostDonor:
             logger.error(f"{LOG_TAG}_AUTO_FAILED registry rank={self.rank}: {error}")
 
     def _publish_fixed_uncharged(self, cgroup_path: Optional[str]) -> None:
-        """Publish a fixed-size donor's uncharged segment to the job's measured
+        """Publish a fixed-size or AUTO donor's uncharged segment to the job's measured
         donors on the node, whose cgroup reading misses it (node lock held).
         Weight 0: it moves no budget, it only stops their lending."""
         registry = self._auto_registry()
@@ -3443,9 +3466,12 @@ class StoreHostDonor:
             # transfer buffer: both come out of the decided amount.
             size = each if base is not None else each - self.local_buffer_size
             obtainable = node_obtainable_bytes(self._meminfo(node))
-            if obtainable is not None:
-                spare = obtainable - NODE_HEADROOM_BYTES
-                size = min(size, spare if base is not None else spare - self.local_buffer_size)
+            if obtainable is None:  # a node budget is no room on this socket: retried
+                unreadable = {"numa_node": node, "error": "NUMA memory unreadable"}
+                segments.append({"numa_node": node, "bytes": 0, "failures": [unreadable]})
+                continue
+            spare = obtainable - NODE_HEADROOM_BYTES
+            size = min(size, spare if base is not None else spare - self.local_buffer_size)
             size = max(0, size) // m.granularity * m.granularity
             if size < m.granularity:
                 segments.append({"numa_node": node, "bytes": 0, "obtainable": obtainable})
@@ -3477,7 +3503,9 @@ class StoreHostDonor:
             self._auto_lent += nbytes
             self._auto_put()
 
-        summary = self._lend_egm_locked(f"late_auto{self._auto_passes}", node, size, on_lent=count)
+        summary = self._lend_egm_locked(
+            f"late_auto{self._auto_passes}", node, size, on_lent=count, need_room=True
+        )
         segments.extend(summary["segments"])
         if summary["lent"] < summary["planned"]:
             short = summary["planned"] - summary["lent"]

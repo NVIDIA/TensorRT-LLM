@@ -1758,6 +1758,27 @@ def _creator():
     return py_executor_creator
 
 
+def test_late_registration_waits_for_traffic_only_on_a_disaggregated_context_server(monkeypatch):
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    for backend, role, waits in (
+        ("NIXL", "context", True),
+        ("NIXL", "generation", False),
+        (None, "context", False),
+    ):
+        donor = SimpleNamespace(
+            measured=object(), wait_startup=lambda: None, late_delay_seconds=5.0
+        )
+        llm_args = SimpleNamespace(
+            cache_transceiver_config=SimpleNamespace(backend=backend),
+            env_overrides={"TRTLLM_DISAGG_ROLE": role},
+        )
+        executor = SimpleNamespace(llm_args=llm_args, num_fetch_requests=0)
+        _creator()._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
+        assert donor.wait_traffic is waits and donor.traffic_probe() is False
+        executor.num_fetch_requests = 1
+        assert donor.traffic_probe() is True
+
+
 def _construction_creator(monkeypatch):
     """The creator module with the GPU memory monitor stubbed out.
 

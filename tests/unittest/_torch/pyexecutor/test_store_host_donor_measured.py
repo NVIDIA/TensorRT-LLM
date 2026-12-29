@@ -207,6 +207,9 @@ def test_slope_job_end_and_node_probes(tmp_path):
     assert shd.node_gpu_count(str(tmp_path / "gpus"), str(tmp_path / "dev")) == 4
     # Total - free - cache + shared memory == usage + 1 GiB of shared memory.
     assert shd.node_used_nonfile(str(tmp_path / "meminfo")) == 101 * GIB
+    with open(tmp_path / "meminfo", "a") as handle:  # 8 GiB of the cache is mlocked
+        handle.write(f"Unevictable: {8 * GIB // 1024} kB\n")
+    assert shd.node_used_nonfile(str(tmp_path / "meminfo")) == 109 * GIB
     assert node.job_memory()["nonfile"] == 100 * GIB
 
 
@@ -557,3 +560,46 @@ def test_a_registry_membership_change_restarts_the_slope(tmp_path, logs):
     donor._auto_sample()
     assert [usage for _, usage in donor._auto_samples] == [node.usage]
     donor.close()
+
+
+def test_a_measured_lend_needs_its_sockets_memory(tmp_path, logs):
+    clock = FakeClock()
+    node = FakeNode(tmp_path / "node", usage=600 * GIB)
+    donor = donor_on(node, tmp_path, clock, local_size=2, numa_nodes=(0,))
+    donor._meminfo, meminfo = (lambda _node: {}), donor._meminfo
+    held = donor._auto_pass()  # a node budget is no room on the socket: retried
+    assert held["amount"] == 0 and held["lend_failed"] and donor._auto_lent == 0
+    donor._meminfo = meminfo
+    assert donor._auto_pass()["amount"] > 0
+    donor.close()
+
+
+def test_a_reused_pid_and_a_forked_child_do_not_keep_an_entry(tmp_path):
+    path = str(tmp_path / "registry.json")
+    registry = shd.NodeRegistry(path, "job")
+    registry.put("owner", {"weight": 1, "lent": 0})
+    unit = registry.units()["owner"]
+    assert unit["start"] == shd.NodeRegistry._start_time(os.getpid()) is not None
+
+    def rewrite(**fields):
+        with open(path, "w") as handle:
+            json.dump({"units": {"owner": dict(unit, **fields)}}, handle)
+
+    rewrite(start="0")  # the PID now names another process
+    assert "owner" not in registry.units()
+    # Seen from another PID namespace past its lifetime: kept while the lock is held.
+    rewrite(ns="another-namespace", ts=0)
+    read_end, write_end = os.pipe()
+    child = os.fork()
+    if child == 0:  # holds no copy of the owner's lock
+        os.close(write_end)
+        os.read(read_end, 1)
+        os._exit(0)
+    try:
+        os.close(read_end)
+        assert "owner" in registry.units()
+        os.close(shd.NodeRegistry._held.pop(registry._live_path(unit["live"])))
+        assert "owner" not in registry.units()  # while the child still runs
+    finally:
+        os.close(write_end)
+        os.waitpid(child, 0)
