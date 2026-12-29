@@ -45,12 +45,8 @@ from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaCompileCost, FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
 from tensorrt_llm._torch.attention.backends.fmha.selection import (
-    FmhaRuleCondition,
     FmhaSelectionContext,
-    FmhaSelectionPolicy,
-    FmhaSelectionRule,
     FmhaSelector,
-    expand_fmha_lib_names,
     is_fmha_perf_gate_bypassed,
 )
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -63,10 +59,6 @@ from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_con
 pytestmark = pytest.mark.cpu_only
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
-_EXAMPLE_RULES = (
-    _REPO_ROOT
-    / "tensorrt_llm/_torch/modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/fmha_rules.json"
-)
 
 
 def _make_metadata(
@@ -110,71 +102,7 @@ def _make_named_phased_cls(
     return type(cls_name, (FakePhasedFmha,), {"__init__": __init__})
 
 
-def test_policy_json_roundtrip_and_strict_schema(tmp_path: Path) -> None:
-    policy = FmhaSelectionPolicy(
-        name="unit_policy",
-        model_target="demo/target",
-        fmha_libs=("lib_a", "lib_b", "lib_c"),
-        rules=(
-            FmhaSelectionRule(
-                id="gen_large_batch",
-                phase=FmhaPhase.GENERATION,
-                priority=200,
-                when=FmhaRuleCondition(
-                    sm_versions=(100, 103),
-                    is_mla=True,
-                    min_generation_batch_size=24,
-                    max_generation_seq_len_q=2,
-                    q_dtypes=("bfloat16",),
-                ),
-                prefer=("lib_b", "lib_c"),
-                exclude=("lib_a",),
-                rationale="Prefer lib_b at large decode batch.",
-                derived_from=("tensorrt_llm/_torch/attention/backends/fmha/cute_dsl_mla.py",),
-            ),
-        ),
-        tracked_sources={
-            "tensorrt_llm/_torch/attention/backends/fmha/registry.py": {"sha256": "abc"}
-        },
-    )
-    out = tmp_path / "fmha_rules.json"
-    policy.to_file(out)
-    loaded = FmhaSelectionPolicy.from_file(out)
-    assert loaded == policy
-    assert loaded.validate(known_libs=("lib_a", "lib_b", "lib_c")) == []
-
-    with pytest.raises(ValueError, match="Unknown FmhaRuleCondition field"):
-        FmhaRuleCondition.from_dict({"not_a_real_field": 1})
-
-    with pytest.raises(ValueError, match="Unknown FmhaSelectionRule field"):
-        FmhaSelectionRule.from_dict({"id": "bad", "bogus": True})
-
-    with pytest.raises(ValueError, match="Unknown FmhaSelectionPolicy field"):
-        FmhaSelectionPolicy.from_dict({"schema_version": 1, "extra": 42})
-
-
-def test_policy_with_updated_rules_preserves_untouched_rules() -> None:
-    r1 = FmhaSelectionRule(id="r1", priority=100, prefer=("lib_a",))
-    r2 = FmhaSelectionRule(id="r2", priority=90, prefer=("lib_b",))
-    r3 = FmhaSelectionRule(id="r3", priority=80, prefer=("lib_c",))
-    policy = FmhaSelectionPolicy(fmha_libs=("lib_a", "lib_b", "lib_c"), rules=(r1, r2, r3))
-
-    r2_updated = FmhaSelectionRule(
-        id="r2",
-        priority=150,
-        when=FmhaRuleCondition(min_generation_batch_size=32),
-        prefer=("lib_c",),
-    )
-    r4_new = FmhaSelectionRule(id="r4", priority=70, prefer=("lib_a",))
-    updated = policy.with_updated_rules((r2_updated, r4_new), remove_ids=("r3",))
-
-    assert [r.id for r in updated.rules] == ["r1", "r2", "r4"]
-    assert updated.rules[0] == r1
-    assert updated.rules[1] == r2_updated
-    assert updated.rules[2] == r4_new
-
-
-def test_manager_uses_policy_fmha_libs_and_selects_with_fallback(
+def test_manager_uses_selector_fmha_libs_and_selects_with_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[tuple] = []
@@ -191,47 +119,42 @@ def test_manager_uses_policy_fmha_libs_and_selects_with_fallback(
     )
     monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
 
-    policy = FmhaSelectionPolicy(
-        fmha_libs=("lib_a", "lib_b", "lib_c"),
-        rules=(
-            FmhaSelectionRule(
-                id="prefer_a_then_c_on_large_gen",
-                phase=FmhaPhase.GENERATION,
-                priority=200,
-                when=FmhaRuleCondition(is_mla=True, min_generation_batch_size=32),
-                prefer=("lib_a", "lib_c"),
-            ),
-            FmhaSelectionRule(
-                id="prefer_b_on_ctx",
-                phase=FmhaPhase.CONTEXT,
-                priority=150,
-                when=FmhaRuleCondition(is_mla=True),
-                prefer=("lib_b",),
-            ),
-        ),
-    )
+    class _CustomSelector:
+        fmha_libs = ("lib_a", "lib_b", "lib_c")
 
+        def batch_size_boundaries(self) -> tuple[int, ...]:
+            return (31, 32)
+
+        def rank_candidates(self, context: FmhaSelectionContext, candidates):
+            by_name = {type(lib).__name__: lib for lib in candidates}
+            if context.phase == FmhaPhase.CONTEXT:
+                return [by_name["LibB"], by_name["LibA"], by_name["LibC"]]
+            if context.phase == FmhaPhase.GENERATION and context.generation_batch_size >= 32:
+                return [by_name["LibA"], by_name["LibC"], by_name["LibB"]]
+            return list(candidates)
+
+    selector = _CustomSelector()
     attn = FakeAttention()
     attn.is_mla_enable = True
-    manager = FmhaManager(attn, use_fmha_libs_env=False, fmha_selector=policy)
+    manager = FmhaManager(attn, use_fmha_libs_env=False, fmha_selector=selector)
     assert [type(lib) for lib in manager.fmha_libs] == [lib_a, lib_b, lib_c]
 
     with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
-        # Context -> rule selects lib_b even though lib_a is first in base order.
+        # Context -> selector prefers lib_b even though lib_a is first in base order.
         ctx_meta = _make_metadata(num_contexts=2, num_generations=0)
         ctx_fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
         assert isinstance(
             manager.select(attn, torch.empty((8, 4)), None, None, ctx_meta, ctx_fwd), lib_b
         )
 
-        # Generation batch=32 -> rule prefers lib_a (supported since < 64).
+        # Generation batch=32 -> selector prefers lib_a (supported since < 64).
         gen32_meta = _make_metadata(num_contexts=0, num_generations=32)
         gen_fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
         assert isinstance(
             manager.select(attn, torch.empty((32, 4)), None, None, gen32_meta, gen_fwd), lib_a
         )
 
-        # Generation batch=64 -> rule prefers lib_a, which declines is_supported -> falls back to lib_c!
+        # Generation batch=64 -> selector prefers lib_a, which declines is_supported -> falls back to lib_c!
         gen64_meta = _make_metadata(num_contexts=0, num_generations=64)
         selected = manager.select(attn, torch.empty((64, 4)), None, None, gen64_meta, gen_fwd)
         assert isinstance(selected, lib_c)
@@ -239,16 +162,15 @@ def test_manager_uses_policy_fmha_libs_and_selects_with_fallback(
         trace = manager.explain_selection(
             attn, torch.empty((64, 4)), None, None, gen64_meta, gen_fwd
         )
-        assert trace.matched_rule_ids == ("prefer_a_then_c_on_large_gen",)
         assert trace.candidate_order == ("lib_a", "lib_c", "lib_b")
         assert trace.rejected == (("lib_a", "unsupported"),)
         assert trace.selected == "lib_c"
 
 
-def test_manager_cache_grid_aligns_with_custom_rule_thresholds(
+def test_manager_cache_grid_aligns_with_custom_selector_thresholds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Custom rule boundaries not in the default warmup grid must not alias in the cache."""
+    """Custom selector boundaries not in the default warmup grid must not alias in the cache."""
     events: list[tuple] = []
     lib_small = _make_named_phased_cls("LibSmall", {FmhaPhase.GENERATION}, events)
     lib_large = _make_named_phased_cls("LibLarge", {FmhaPhase.GENERATION}, events)
@@ -257,25 +179,23 @@ def test_manager_cache_grid_aligns_with_custom_rule_thresholds(
 
     # 25 is NOT in _FMHA_CACHE_BATCH_SIZE_CANDIDATES (which jumps 24 -> 26).
     # 3 is NOT in _FMHA_CACHE_SEQ_LEN_Q_CANDIDATES (which jumps 2 -> 4).
-    policy = FmhaSelectionPolicy(
-        fmha_libs=("small", "large"),
-        rules=(
-            FmhaSelectionRule(
-                id="large_b25_q3",
-                phase=FmhaPhase.GENERATION,
-                priority=200,
-                when=FmhaRuleCondition(
-                    min_generation_batch_size=25,
-                    min_generation_seq_len_q=3,
-                ),
-                prefer=("large",),
-            ),
-        ),
-    )
+    class _ThresholdSelector:
+        fmha_libs = ("small", "large")
+
+        def batch_size_boundaries(self) -> tuple[int, ...]:
+            return (24, 25)
+
+        def seq_len_q_boundaries(self) -> tuple[int, ...]:
+            return (2, 3)
+
+        def rank_candidates(self, context: FmhaSelectionContext, candidates):
+            if context.generation_batch_size >= 25 and context.generation_seq_len_q >= 3:
+                return list(reversed(candidates))
+            return list(candidates)
 
     attn = FakeAttention()
     attn.is_mla_enable = True
-    manager = FmhaManager(attn, use_fmha_libs_env=False, fmha_selector=policy)
+    manager = FmhaManager(attn, use_fmha_libs_env=False, fmha_selector=_ThresholdSelector())
     manager._cache_sanity_check_enabled = True
     fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
 
@@ -304,7 +224,7 @@ def test_manager_cache_grid_aligns_with_custom_rule_thresholds(
         )
 
 
-def test_manager_mixed_non_mla_per_phase_rules_build_combined_fmha(
+def test_manager_mixed_non_mla_per_phase_selector_builds_combined_fmha(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[tuple] = []
@@ -317,27 +237,16 @@ def test_manager_mixed_non_mla_per_phase_rules_build_combined_fmha(
     monkeypatch.setattr(fmha_registry, "FMHA_LIBS", {"ctx_lib": lib_ctx, "gen_lib": lib_gen})
     monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
 
-    policy = FmhaSelectionPolicy(
-        fmha_libs=("ctx_lib", "gen_lib"),
-        rules=(
-            FmhaSelectionRule(
-                id="route_context",
-                phase=FmhaPhase.CONTEXT,
-                priority=150,
-                prefer=("ctx_lib",),
-            ),
-            FmhaSelectionRule(
-                id="route_generation",
-                phase=FmhaPhase.GENERATION,
-                priority=150,
-                when=FmhaRuleCondition(min_generation_batch_size=4),
-                prefer=("gen_lib",),
-            ),
-        ),
-    )
+    class _PerPhaseSelector:
+        fmha_libs = ("ctx_lib", "gen_lib")
+
+        def rank_candidates(self, context: FmhaSelectionContext, candidates):
+            if context.phase == FmhaPhase.GENERATION and context.generation_batch_size >= 4:
+                return list(reversed(candidates))
+            return list(candidates)
 
     attn = FakeAttention()
-    manager = FmhaManager(attn, use_fmha_libs_env=False, fmha_selector=policy)
+    manager = FmhaManager(attn, use_fmha_libs_env=False, fmha_selector=_PerPhaseSelector())
     meta = _make_metadata(num_contexts=1, num_generations=4, num_ctx_tokens=8)
     fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.mixed)
     q = torch.empty((12, 4))
@@ -347,7 +256,7 @@ def test_manager_mixed_non_mla_per_phase_rules_build_combined_fmha(
     assert isinstance(selected._get_context_impl(), lib_ctx)
     assert isinstance(selected._get_generation_impl(), lib_gen)
 
-    # Explicit select_for_phase API matches per-phase rules.
+    # Explicit select_for_phase API matches per-phase selector order.
     assert isinstance(
         manager.select_for_phase(attn, q, None, None, meta, fwd, FmhaPhase.CONTEXT), lib_ctx
     )
@@ -406,34 +315,38 @@ def test_update_quant_config_preserves_fmha_selector(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(fmha_registry, "FMHA_LIBS", {"a": _LibA, "b": _LibB})
     monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
 
-    policy = FmhaSelectionPolicy(
-        fmha_libs=("a", "b"),
-        rules=(FmhaSelectionRule(id="pick_b", prefer=("b",)),),
-    )
+    class _PickBSelector:
+        fmha_libs = ("a", "b")
+
+        def rank_candidates(self, context: FmhaSelectionContext, candidates):
+            return list(reversed(candidates))
+
+    selector = _PickBSelector()
     attn = TrtllmAttention.__new__(TrtllmAttention)
     attn._fmha_libs = None
     attn._use_fmha_libs_env = False
-    attn._fmha_selector = policy
+    attn._fmha_selector = selector
     attn.is_mla_enable = False
     attn.skip_correction_threshold = 0.0
     attn.cache_context_plan = False
 
     attn.update_quant_config(None)
     assert attn._fmha_manager is not None
-    assert attn._fmha_manager.selector is policy
+    assert attn._fmha_manager.selector is selector
     assert [type(lib) for lib in attn._fmha_manager.fmha_libs] == [_LibA, _LibB]
 
 
-def test_modeling_v2_load_target_fmha_config_loads_example_and_extra_libs() -> None:
+def test_modeling_v2_load_target_fmha_config_extra_libs_and_global_selector() -> None:
     class _TargetLocalFmha(FakeFmha):
         pass
 
     cfg = load_target_fmha_config(
-        _EXAMPLE_RULES,
+        fmha_libs=("prims_ts", "cute_dsl_mla", "fallback"),
         extra_libs=(_TargetLocalFmha,),
+        use_global_selector=True,
         use_fmha_libs_env=False,
     )
-    assert isinstance(cfg.fmha_selector, FmhaSelectionPolicy)
+    assert isinstance(cfg.fmha_selector, GlobalFmhaSelector)
     assert cfg.fmha_libs is not None
     assert cfg.fmha_libs[0] is _TargetLocalFmha
     assert "prims_ts" in cfg.fmha_libs
@@ -602,96 +515,6 @@ def test_cute_dsl_mla_perf_gate_bypass_skips_perf_table_but_keeps_can_implement(
         assert "unsupported head_dim" in reason_bad
 
 
-def test_minimax_m3_sm103_tp4_target_fmha_rules_loading_and_ranking():
-    repo_root = Path(__file__).resolve().parents[4]
-    target_dir = (
-        repo_root
-        / "tensorrt_llm"
-        / "_torch"
-        / "modeling_v2"
-        / "models"
-        / "minimax_m3"
-        / "minimax_m3_nvfp4__sm_103__tp4"
-    )
-    cfg = load_target_fmha_config(target_dir)
-    assert cfg.fmha_selector is not None
-    assert cfg.fmha_libs is not None
-    assert {"msa_prefill", "msa_decode", "trtllm_gen", "prims_ts"} <= set(cfg.fmha_libs)
-    expanded = list(expand_fmha_lib_names(cfg.fmha_libs))
-
-    # Main trunk MSA context -> msa_prefill first.
-    msa_ctx = FmhaSelectionContext(
-        phase="context",
-        sm_version=103,
-        is_mla=False,
-        num_heads=16,
-        num_kv_heads=1,
-        head_dim=128,
-        sparse_algorithm="minimax_m3",
-    )
-    ranked, matched = cfg.fmha_selector.rank_library_names(msa_ctx, expanded)
-    assert ranked[0] == "msa_prefill"
-    assert matched == ("sm103_msa_context_prefer_msa_prefill",)
-
-    # Main trunk MSA generation -> msa_decode first.
-    msa_gen = FmhaSelectionContext(
-        phase="generation",
-        sm_version=103,
-        is_mla=False,
-        num_heads=16,
-        num_kv_heads=1,
-        head_dim=128,
-        sparse_algorithm="minimax_m3",
-    )
-    ranked, matched = cfg.fmha_selector.rank_library_names(msa_gen, expanded)
-    assert ranked[0] == "msa_decode"
-    assert matched == ("sm103_msa_generation_prefer_msa_decode",)
-
-    # Eagle3 drafter dense GQA context -> prims_ts > trtllm_gen.
-    draft_ctx = FmhaSelectionContext(
-        phase="context",
-        sm_version=103,
-        is_mla=False,
-        num_heads=16,
-        num_kv_heads=1,
-        head_dim=128,
-        sparse_algorithm=None,
-    )
-    ranked, matched = cfg.fmha_selector.rank_library_names(draft_ctx, expanded)
-    assert ranked[:2] == ["prims_ts", "trtllm_gen"]
-    assert matched == ("sm103_drafter_gqa_context_prefer_prims_ts_trtllm_gen",)
-
-    # Eagle3 drafter FP8 GQA generation -> trtllm_gen > prims_ts.
-    draft_fp8 = FmhaSelectionContext(
-        phase="generation",
-        sm_version=103,
-        is_mla=False,
-        num_heads=16,
-        num_kv_heads=1,
-        head_dim=128,
-        has_fp8_kv_cache=True,
-        sparse_algorithm=None,
-    )
-    ranked, matched = cfg.fmha_selector.rank_library_names(draft_fp8, expanded)
-    assert ranked[:2] == ["trtllm_gen", "prims_ts"]
-    assert matched == ("sm103_drafter_gqa_generation_fp8_prefer_trtllm_gen",)
-
-    # Eagle3 drafter BF16 GQA generation -> trtllm_gen > prims_ts.
-    draft_bf16 = FmhaSelectionContext(
-        phase="generation",
-        sm_version=103,
-        is_mla=False,
-        num_heads=16,
-        num_kv_heads=1,
-        head_dim=128,
-        has_fp8_kv_cache=False,
-        sparse_algorithm=None,
-    )
-    ranked, matched = cfg.fmha_selector.rank_library_names(draft_bf16, expanded)
-    assert ranked[:2] == ["trtllm_gen", "prims_ts"]
-    assert matched == ("sm103_drafter_gqa_generation_bf16_prefer_trtllm_gen",)
-
-
 def test_cute_dsl_mla_sm103_vs_sm100_perf_thresholds() -> None:
     from tensorrt_llm._torch.attention.backends.fmha import CuteDslMlaFmha
 
@@ -721,85 +544,6 @@ def test_cute_dsl_mla_sm103_vs_sm100_perf_thresholds() -> None:
         assert ok_sm100_q4 is False
         ok_sm100_16_q1, _ = CuteDslMlaFmha._is_perf_favorable(16, 64, 1, torch.float8_e4m3fn)
         assert ok_sm100_16_q1 is False
-
-
-def test_deepseek_r1_example_rules_split_sm103_and_sm100_ranking() -> None:
-    cfg = load_target_fmha_config(_EXAMPLE_RULES, use_fmha_libs_env=False)
-    assert cfg.fmha_selector is not None
-    assert cfg.fmha_libs is not None
-    expanded = list(expand_fmha_lib_names(cfg.fmha_libs))
-
-    # SM103 (GB300): H=128 FP8 decode at B=1, q in {1, 2, 4} routes to cute_dsl_mla.
-    for q_len, expected_rule in (
-        (1, "sm103_fp8_mla_decode_128h_q1_q2_cute_dsl"),
-        (2, "sm103_fp8_mla_decode_128h_q1_q2_cute_dsl"),
-        (4, "sm103_fp8_mla_decode_128h_q4_spec_cute_dsl"),
-    ):
-        ctx = FmhaSelectionContext(
-            phase="generation",
-            sm_version=103,
-            is_mla=True,
-            has_fp8_kv_cache=True,
-            num_heads=128,
-            generation_batch_size=1,
-            generation_seq_len_q=q_len,
-        )
-        ranked, matched = cfg.fmha_selector.rank_library_names(ctx, expanded)
-        assert ranked[0] == "cute_dsl_mla"
-        assert "prims_ts" not in ranked
-        assert matched[0] == expected_rule
-
-    # SM103 TP8 H=16: B=64 routes to cute_dsl_mla, B=16 falls back to trtllm_gen.
-    ctx_16_64 = FmhaSelectionContext(
-        phase="generation",
-        sm_version=103,
-        is_mla=True,
-        has_fp8_kv_cache=True,
-        num_heads=16,
-        generation_batch_size=64,
-        generation_seq_len_q=1,
-    )
-    ranked_16_64, matched_16_64 = cfg.fmha_selector.rank_library_names(ctx_16_64, expanded)
-    assert ranked_16_64[0] == "cute_dsl_mla"
-    assert matched_16_64[0] == "sm103_fp8_mla_decode_16h_q1_large_batch_cute_dsl"
-
-    ctx_16_16 = FmhaSelectionContext(
-        phase="generation",
-        sm_version=103,
-        is_mla=True,
-        has_fp8_kv_cache=True,
-        num_heads=16,
-        generation_batch_size=16,
-        generation_seq_len_q=1,
-    )
-    ranked_16_16, matched_16_16 = cfg.fmha_selector.rank_library_names(ctx_16_16, expanded)
-    assert ranked_16_16[0] == "trtllm_gen"
-    assert matched_16_16 == ("sm103_fp8_mla_decode_other_trtllm_gen",)
-
-    # SM100 (B100/B200): preserves B<64 -> trtllm_gen and B>=64 -> cute_dsl_mla.
-    ctx_sm100_16 = FmhaSelectionContext(
-        phase="generation",
-        sm_version=100,
-        is_mla=True,
-        has_fp8_kv_cache=True,
-        num_heads=128,
-        generation_batch_size=16,
-        generation_seq_len_q=1,
-    )
-    ranked_sm100_16, _ = cfg.fmha_selector.rank_library_names(ctx_sm100_16, expanded)
-    assert ranked_sm100_16[0] == "trtllm_gen"
-
-    ctx_sm100_64 = FmhaSelectionContext(
-        phase="generation",
-        sm_version=100,
-        is_mla=True,
-        has_fp8_kv_cache=True,
-        num_heads=128,
-        generation_batch_size=64,
-        generation_seq_len_q=1,
-    )
-    ranked_sm100_64, _ = cfg.fmha_selector.rank_library_names(ctx_sm100_64, expanded)
-    assert ranked_sm100_64[0] == "cute_dsl_mla"
 
 
 def _make_perf_gated_phased_cls(
@@ -880,98 +624,6 @@ def test_can_support_decouples_perf_gates_and_compile_cost_tiers() -> None:
     assert gated.can_support(q, None, None, metadata, fwd, phase=FmhaPhase.GENERATION) is True
     assert incapable.can_support(q, None, None, metadata, fwd, phase=FmhaPhase.GENERATION) is False
     assert is_fmha_perf_gate_bypassed() is False
-
-
-def test_selection_policy_kv_len_bucketing_and_bypass_perf_gate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[tuple] = []
-    short_kv_cls = _make_perf_gated_phased_cls(
-        "ShortKvFmha",
-        {FmhaPhase.GENERATION},
-        events,
-        capable=True,
-        perf_favorable=True,
-    )
-    long_kv_cls = _make_perf_gated_phased_cls(
-        "LongKvGatedFmha",
-        {FmhaPhase.GENERATION},
-        events,
-        capable=True,
-        perf_favorable=False,
-    )
-    incapable_cls = _make_perf_gated_phased_cls(
-        "IncapableBypassFmha",
-        {FmhaPhase.GENERATION},
-        events,
-        capable=False,
-        perf_favorable=False,
-    )
-    _patch_registry(
-        monkeypatch,
-        {
-            "short_kv": short_kv_cls,
-            "long_kv": long_kv_cls,
-            "incapable": incapable_cls,
-        },
-    )
-
-    policy = FmhaSelectionPolicy(
-        name="kv_len_split_policy",
-        rules=(
-            FmhaSelectionRule(
-                id="short_kv_rule",
-                phase=FmhaPhase.GENERATION,
-                priority=200,
-                when=FmhaRuleCondition(max_kv_len=2048),
-                prefer=("short_kv",),
-            ),
-            FmhaSelectionRule(
-                id="long_kv_rule",
-                phase=FmhaPhase.GENERATION,
-                priority=200,
-                when=FmhaRuleCondition(min_kv_len=2049),
-                prefer=("incapable", "long_kv"),
-                bypass_perf_gate=True,
-            ),
-        ),
-    )
-    roundtripped = FmhaSelectionPolicy.from_dict(policy.to_dict())
-    assert roundtripped.kv_len_boundaries() == (2047, 2048, 2049, 2050)
-    assert roundtripped.rules[1].bypass_perf_gate is True
-
-    attn = FakeAttention()
-    manager = FmhaManager(
-        attn,
-        fmha_libs=["short_kv", "incapable", "long_kv"],
-        use_fmha_libs_env=False,
-        fmha_selector=roundtripped,
-    )
-    q = torch.empty((8, 128), dtype=torch.bfloat16)
-    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
-
-    # Short KV (1024) selects short_kv.
-    meta_short = _make_metadata(
-        num_contexts=0,
-        num_generations=8,
-        kv_lens=torch.full((8,), 1024, dtype=torch.int32),
-    )
-    sel_short = manager.select(attn, q, None, None, meta_short, fwd)
-    assert type(sel_short).__name__ == "ShortKvFmha"
-
-    # Long KV (16384) maps to a distinct cache bucket, skips incapable even with bypass_perf_gate,
-    # and selects long_kv despite its internal perf gate returning False.
-    meta_long = _make_metadata(
-        num_contexts=0,
-        num_generations=8,
-        kv_lens=torch.full((8,), 16384, dtype=torch.int32),
-    )
-    sel_long = manager.select(attn, q, None, None, meta_long, fwd)
-    assert type(sel_long).__name__ == "LongKvGatedFmha"
-
-    # Confirm short_kv cache entry was not polluted by long_kv.
-    assert type(manager.select(attn, q, None, None, meta_short, fwd)).__name__ == "ShortKvFmha"
-    assert len(manager._cache) == 2
 
 
 def test_global_selector_selects_fastest_feasible_regardless_of_lib_order(
@@ -1331,17 +983,14 @@ def test_global_selector_mla_path_and_from_env(
     assert env_selector is not None
     assert env_selector.perf_table_path == cache_path
 
-    # Passing a declarative policy still honors TRTLLM_FMHA_GLOBAL_SELECTOR.
-    prior_policy = FmhaSelectionPolicy(name="prior", rules=())
-    wrapped_mgr = FmhaManager(
+    # FmhaManager auto-activates GlobalFmhaSelector when TRTLLM_FMHA_GLOBAL_SELECTOR=1.
+    env_mgr = FmhaManager(
         attn,
         fmha_libs=["mla_first", "mla_second"],
         use_fmha_libs_env=False,
-        fmha_selector=prior_policy,
     )
-    assert isinstance(wrapped_mgr.selector, GlobalFmhaSelector)
-    assert wrapped_mgr.selector.prior_policy is prior_policy
-    assert wrapped_mgr.selector.perf_table_path == cache_path
+    assert isinstance(env_mgr.selector, GlobalFmhaSelector)
+    assert env_mgr.selector.perf_table_path == cache_path
 
 
 def test_global_selector_dual_layer_coarse_cache_and_fine_correctness_grid(
@@ -2618,33 +2267,6 @@ def test_vr200_mainstream_perf_tables_fixture() -> None:
         == {}
     )
 
-    # Verify VR200-calibrated DeepSeek-R1 SM107 declarative rules align with the 3-way crossover.
-    policy = FmhaSelectionPolicy.from_file(_EXAMPLE_RULES)
-    candidates = ("prims_ts", "cute_dsl_mla", "trtllm_gen")
-    for batch, kv_len, seq_q, expected_first in (
-        (1, 512, 1, "trtllm_gen"),
-        (8, 2048, 4, "trtllm_gen"),
-        (4, 16384, 1, "cute_dsl_mla"),
-        (1, 16384, 4, "cute_dsl_mla"),
-        (64, 1024, 1, "prims_ts"),
-        (16, 1024, 4, "prims_ts"),
-    ):
-        ctx = FmhaSelectionContext(
-            phase="generation",
-            sm_version=107,
-            is_mla=True,
-            num_heads=128,
-            num_kv_heads=1,
-            head_dim=576,
-            v_head_dim=512,
-            has_fp8_kv_cache=True,
-            generation_batch_size=batch,
-            generation_seq_len_q=seq_q,
-            max_kv_len=kv_len,
-        )
-        ranked, _ = policy.rank_library_names(ctx, candidates)
-        assert ranked[0] == expected_first, (batch, kv_len, seq_q, ranked)
-
 
 @pytest.mark.cpu_only
 def test_kv_replicas_signature_and_local_fallback() -> None:
@@ -2930,7 +2552,7 @@ def test_modeling_v2_load_target_fmha_config_perf_tables_and_env(
     monkeypatch.delenv(FMHA_PERF_TABLE_PATH_ENV, raising=False)
     monkeypatch.delenv(FMHA_MAX_COMPILE_COST_ENV, raising=False)
 
-    # Empty target with missing_ok=True returns an inert config (zero-overhead fast path).
+    # Default (env unset) returns an inert config (zero-overhead fast path).
     empty_dir = tmp_path / "empty_target"
     empty_dir.mkdir()
     inert = load_target_fmha_config(empty_dir, missing_ok=True)
@@ -2939,34 +2561,25 @@ def test_modeling_v2_load_target_fmha_config_perf_tables_and_env(
     assert inert.fmha_libs is None
     assert inert.thop_attention_kwargs() == {"fmha_config": inert}
 
-    # Target with sibling fmha_rules.json defaults to pure declarative FmhaSelectionPolicy.
-    gb300_tables = BUILTIN_FMHA_PERF_TABLES_DIR / "sm103"
-    target_dir = tmp_path / "ds_target"
-    target_dir.mkdir()
-    (target_dir / "fmha_rules.json").write_text(_EXAMPLE_RULES.read_text(encoding="utf-8"))
-
-    rules_only = load_target_fmha_config(target_dir)
-    assert rules_only.has_selector
-    assert isinstance(rules_only.fmha_selector, FmhaSelectionPolicy)
-
     # Default perf-table resolution falls back to packaged perf_tables and is overridden by TRTLLM_FMHA_PERF_TABLE_PATH.
+    gb300_tables = BUILTIN_FMHA_PERF_TABLES_DIR / "sm103"
     assert resolve_perf_table_path(103) == gb300_tables
     monkeypatch.setenv(FMHA_PERF_TABLE_PATH_ENV, str(gb300_tables))
     assert resolve_perf_table_path(100) == gb300_tables
 
-    # use_global_selector=True combines sibling fmha_rules.json with resolved perf tables.
-    cfg = load_target_fmha_config(target_dir, use_global_selector=True)
+    # use_global_selector=True constructs GlobalFmhaSelector with resolved perf tables.
+    cfg = load_target_fmha_config(empty_dir, use_global_selector=True)
     assert cfg.has_selector
     assert isinstance(cfg.fmha_selector, GlobalFmhaSelector)
-    assert isinstance(cfg.fmha_selector.prior_policy, FmhaSelectionPolicy)
     assert cfg.fmha_selector.max_compile_cost == FmhaCompileCost.FAST_JIT
     assert cfg.fmha_selector.perf_table_path == gb300_tables
     assert len(cfg.fmha_selector.perf_tables) >= 2700
 
-    # Explicit use_global_selector=False stays on pure declarative FmhaSelectionPolicy even with env set.
+    # Explicit use_global_selector=False stays inert even with env set.
     monkeypatch.setenv(FMHA_GLOBAL_SELECTOR_ENV, "1")
-    disabled_global = load_target_fmha_config(target_dir, use_global_selector=False)
-    assert isinstance(disabled_global.fmha_selector, FmhaSelectionPolicy)
+    disabled_global = load_target_fmha_config(empty_dir, use_global_selector=False)
+    assert not disabled_global.has_selector
+    assert disabled_global.fmha_selector is None
 
     # Env activation (TRTLLM_FMHA_GLOBAL_SELECTOR=1 without TRTLLM_FMHA_PERF_TABLE_PATH auto-loads packaged tables).
     monkeypatch.delenv(FMHA_PERF_TABLE_PATH_ENV, raising=False)
@@ -3238,17 +2851,9 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
 
 @pytest.mark.cpu_only
 def test_modeling_v2_sm10x_targets_wire_fmha_selection() -> None:
-    """Verify wired SM10x Modeling V2 targets load target-local FMHA configs and ship valid rules."""
+    """Verify wired SM10x Modeling V2 targets import valid FMHA selection helpers and wire configs."""
     repo_root = Path(__file__).resolve().parents[4]
     models_root = repo_root / "tensorrt_llm" / "_torch" / "modeling_v2" / "models"
-
-    # DeepSeek-R1 target ships declarative fmha_rules.json matching its target path.
-    r1_dir = models_root / "deepseek_v3" / "r1_0528_nvfp4__sm_10x__default"
-    r1_cfg = load_target_fmha_config(r1_dir)
-    assert r1_cfg.has_selector
-    assert r1_cfg.fmha_libs == ("prims_ts", "cute_dsl_mla", "fallback")
-    assert isinstance(r1_cfg.fmha_selector, FmhaSelectionPolicy)
-    assert r1_cfg.fmha_selector.model_target == "deepseek_v3/r1_0528_nvfp4__sm_10x__default"
 
     wired_targets = (
         models_root / "deepseek_v3" / "r1_0528_nvfp4__sm_10x__default" / "modeling.py",
@@ -3314,24 +2919,13 @@ def test_modeling_v2_sm10x_targets_wire_fmha_selection() -> None:
             f"Missing load_target_fmha_config import in {path}"
         )
         assert load_calls, f"Missing load_target_fmha_config() call in {path}"
-        has_local_rules = (path.parent / "fmha_rules.json").is_file()
         for call in load_calls:
-            assert call.args, f"load_target_fmha_config() missing path argument in {path}"
-            first_arg = call.args[0]
-            assert not (isinstance(first_arg, ast.Name) and first_arg.id == "__file__"), (
-                f"{path} passes __file__ directly to load_target_fmha_config(); "
-                "pass Path(__file__).resolve().parent instead"
-            )
-            if not has_local_rules:
-                missing_ok_kw = next(
-                    (kw for kw in call.keywords if kw.arg == "missing_ok"),
-                    None,
+            if call.args:
+                first_arg = call.args[0]
+                assert not (isinstance(first_arg, ast.Name) and first_arg.id == "__file__"), (
+                    f"{path} passes __file__ directly to load_target_fmha_config(); "
+                    "pass Path(__file__).resolve().parent instead"
                 )
-                assert (
-                    missing_ok_kw is not None
-                    and isinstance(missing_ok_kw.value, ast.Constant)
-                    and missing_ok_kw.value.value is True
-                ), f"{path} lacks fmha_rules.json and must pass missing_ok=True"
         if "thop_attention(" in src or "thop_attention_kwargs()" in src:
             assert "attn_metadata=" in src, f"Missing attn_metadata forwarding in {path}"
         cfg = load_target_fmha_config(path.parent, missing_ok=True)

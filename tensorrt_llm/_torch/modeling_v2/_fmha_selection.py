@@ -34,7 +34,7 @@ from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
 )
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaCompileCost
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
-from tensorrt_llm._torch.attention.backends.fmha.selection import FmhaSelectionPolicy, FmhaSelector
+from tensorrt_llm._torch.attention.backends.fmha.selection import FmhaSelector
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -46,7 +46,6 @@ from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.functional import AttentionMaskType, PositionEmbeddingType
 from tensorrt_llm.quantization.mode import QuantMode
 
-DEFAULT_FMHA_RULES_FILENAME = "fmha_rules.json"
 FMHA_MAX_COMPILE_COST_ENV = "TRTLLM_FMHA_MAX_COMPILE_COST"
 
 _MAX_THOP_DISPATCHER_ENTRIES = 512
@@ -87,13 +86,12 @@ def _resolve_compile_cost(
 
 @dataclass(frozen=True)
 class ModelingV2FmhaConfig:
-    """Resolved FMHA candidate library set and selection policy for a Modeling V2 target.
+    """Resolved FMHA candidate library set and optional global selector for a Modeling V2 target.
 
     Unpack :meth:`attention_kwargs` into ``create_attention(...)`` or
     ``TrtllmAttention(...)``, or unpack :meth:`thop_attention_kwargs` into
     ``thop_attention(...)`` alongside ``attn_metadata`` to configure both the
-    candidate library set and the selector (``FmhaSelectionPolicy`` or
-    ``GlobalFmhaSelector``) in one step.
+    candidate library set and the optional :class:`GlobalFmhaSelector` in one step.
     """
 
     fmha_libs: tuple[str | type[Fmha], ...] | None = None
@@ -119,30 +117,25 @@ class ModelingV2FmhaConfig:
 
 
 def load_target_fmha_config(
-    target_path: str | Path,
+    target_path: str | Path | None = None,
     *,
     fmha_libs: Sequence[str | type[Fmha]] | None = None,
     extra_libs: Sequence[str | type[Fmha]] = (),
-    rules_filename: str = DEFAULT_FMHA_RULES_FILENAME,
     use_global_selector: bool | None = None,
     max_compile_cost: FmhaCompileCost | str | None = None,
     compile_cost_tie_break_margin: float = 0.02,
     allow_extrapolation: bool = True,
     env_fingerprint: str | None = None,
     use_fmha_libs_env: bool = True,
-    missing_ok: bool = False,
+    missing_ok: bool = True,
 ) -> ModelingV2FmhaConfig:
-    """Load a Modeling V2 target's FMHA rules, candidate library set, and optional global selector.
+    """Build a Modeling V2 target's FMHA library set and optional ``GlobalFmhaSelector``.
 
     Args:
-        target_path: Either the target directory containing ``fmha_rules.json``
-            (for example ``Path(__file__).resolve().parent``) or a direct path
-            to a JSON rule file.
-        fmha_libs: Explicit base FMHA candidate list overriding ``policy.fmha_libs``.
-            When omitted, ``policy.fmha_libs`` from the rule file is used.
+        target_path: Optional target directory (accepted for caller symmetry).
+        fmha_libs: Explicit base FMHA candidate list.
         extra_libs: Target-owned unregistered ``Fmha`` subclasses or library names
-            prepended ahead of the resolved base list (deduplicated).
-        rules_filename: Rule filename looked up when ``target_path`` is a directory.
+            prepended ahead of ``fmha_libs`` (deduplicated).
         use_global_selector: Controls wrapping into :class:`GlobalFmhaSelector`
             (loading packaged default perf tables or ``TRTLLM_FMHA_PERF_TABLE_PATH``
             when set). ``None`` (default) follows ``TRTLLM_FMHA_GLOBAL_SELECTOR=1``;
@@ -157,15 +150,9 @@ def load_target_fmha_config(
         env_fingerprint: Optional hardware/software fingerprint for perf-table
             validation.
         use_fmha_libs_env: Whether ``TLLM_FMHA_LIBS`` environment overrides apply.
-        missing_ok: When True, missing target-local rule files return a config
-            without raising ``FileNotFoundError``.
+        missing_ok: Reserved compatibility flag (ignored).
     """
-    resolved = Path(target_path)
-    rules_path = resolved / rules_filename if resolved.is_dir() else resolved
-
-    policy: FmhaSelectionPolicy | None = None
-    if rules_path.is_file():
-        policy = FmhaSelectionPolicy.from_file(rules_path)
+    del target_path, missing_ok
 
     enable_global = (
         _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV)
@@ -173,16 +160,9 @@ def load_target_fmha_config(
         else bool(use_global_selector)
     )
 
-    if policy is None and not enable_global and not missing_ok:
-        raise FileNotFoundError(f"Modeling V2 FMHA rules file not found: {rules_path}")
-
-    base_libs: tuple[str | type[Fmha], ...] | None
-    if fmha_libs is not None:
-        base_libs = tuple(fmha_libs)
-    elif policy is not None and policy.fmha_libs is not None:
-        base_libs = tuple(policy.fmha_libs)
-    else:
-        base_libs = None
+    base_libs: tuple[str | type[Fmha], ...] | None = (
+        tuple(fmha_libs) if fmha_libs is not None else None
+    )
 
     if extra_libs:
         combined: list[str | type[Fmha]] = list(extra_libs)
@@ -192,7 +172,7 @@ def load_target_fmha_config(
     else:
         deduped = base_libs
 
-    selector: FmhaSelector | None
+    selector: FmhaSelector | None = None
     if enable_global:
         selector_lib_names = (
             tuple(lib for lib in deduped if isinstance(lib, str))
@@ -200,7 +180,6 @@ def load_target_fmha_config(
             else None
         )
         selector = GlobalFmhaSelector(
-            prior_policy=policy,
             perf_table_path=resolve_perf_table_path(),
             max_compile_cost=_resolve_compile_cost(max_compile_cost),
             compile_cost_tie_break_margin=compile_cost_tie_break_margin,
@@ -208,8 +187,6 @@ def load_target_fmha_config(
             fmha_libs=selector_lib_names,
             env_fingerprint=env_fingerprint,
         )
-    else:
-        selector = policy
 
     return ModelingV2FmhaConfig(
         fmha_libs=deduped,
@@ -709,7 +686,6 @@ def dispatch_thop_attention(
 
 
 __all__ = [
-    "DEFAULT_FMHA_RULES_FILENAME",
     "FMHA_MAX_COMPILE_COST_ENV",
     "ModelingV2FmhaConfig",
     "clear_thop_fmha_dispatcher_cache",

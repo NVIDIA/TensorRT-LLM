@@ -724,41 +724,37 @@ unless `TLLM_FMHA_LIBS=-prims_ts_sparse_mla` removes it. With sparse KV cache
 offload, it reads the compress-ratio-4 layers' compressed rows from the sparse
 cache arena (§3.2.5).
 
-###### Declarative kernel selection rules (`FmhaSelectionPolicy` & `fmha_selector`)
+###### Performance-table kernel selection (`GlobalFmhaSelector` & `fmha_selector`)
 
 In addition to a static `fmha_libs` list, callers (including Modeling V2
 targets) can pass `fmha_selector` to `create_attention()`, `TrtllmAttention`,
-or `FmhaManager` (`fmha/selection.py`).
+or `FmhaManager` (`fmha/selection.py`, `fmha/global_selector.py`).
 
 - **`FmhaSelector`**: protocol implementing `rank_candidates(context, candidates)`
   over an `FmhaSelectionContext` (static layer/SM attributes plus cache-aligned
   dynamic request attributes).
-- **`FmhaSelectionPolicy`**: JSON-serializable, priority-ordered rule set
-  (`FmhaSelectionRule` + `FmhaRuleCondition`) implementing `FmhaSelector`.
-  Rules specify `phase` (`"context"`, `"generation"`, or `null`), `when`
-  predicates, ordered `prefer` lists, optional `exclude` lists, and
-  `derived_from` / `tracked_sources` provenance metadata.
-- **Safety invariants**:
-  - Rules only reorder or filter candidates already resolved in `manager.fmha_libs`.
-    Every candidate still passes `fmha.is_supported(...)`, so unsupported kernels
-    are never forced and fall back cleanly.
-  - `FmhaManager` folds all `min_*` / `max_*` batch-size and `seq_len_q` rule
-    boundaries into its per-manager selection cache grids so rule thresholds
-    cannot alias inside a cache cell.
-- **Introspection & phase selection**: `FmhaManager.select_for_phase(...)`
-  selects for an explicit `FmhaPhase`, `FmhaManager.set_selector(...)` swaps the
-  selector and clears the selection cache, and `FmhaManager.explain_selection(...)`
-  returns a structured `FmhaSelectionTrace`.
 - **Offline 2D performance tables (`GlobalFmhaSelector`)**:
   - Built-in per-SM offline performance tables live under
     `tensorrt_llm/_torch/attention/backends/fmha/perf_tables/` (`sm100/`,
     `sm103/`, `sm107/`) and are packaged with the wheel. Setting
     `TRTLLM_FMHA_GLOBAL_SELECTOR=1` auto-discovers the matching SM table
     directory (or overrides it via `TRTLLM_FMHA_PERF_TABLE_PATH`).
+  - Evaluates functional capability (`Fmha.can_support`) across all candidates,
+    predicts latency from each backend's 2D `(batch_size, kv_len)` table
+    (exact -> bilinear interpolation -> bounded extrapolation), and falls back
+    to `perf_gate_default` (`is_supported`) -> `order_fallback` when perf tables
+    cannot predict the workload.
+  - `FmhaManager` folds selector batch-size and `kv_len` boundaries into its
+    per-manager selection cache grids so table transitions do not alias inside a
+    cache cell.
+- **Introspection & phase selection**: `FmhaManager.select_for_phase(...)`
+  selects for an explicit `FmhaPhase`, `FmhaManager.set_selector(...)` swaps the
+  selector and clears the selection cache, and `FmhaManager.explain_selection(...)`
+  returns a structured `FmhaSelectionTrace`.
 - **Modeling V2 integration**:
-  - Use `load_target_fmha_config(Path(__file__).resolve().parent)` from
-    `tensorrt_llm/_torch/modeling_v2/_fmha_selection.py` to load a target's
-    sibling `fmha_rules.json` (and combine with `GlobalFmhaSelector` when
+  - Use `load_target_fmha_config(Path(__file__).resolve().parent, missing_ok=True)`
+    from `tensorrt_llm/_torch/modeling_v2/_fmha_selection.py` to build a
+    `ModelingV2FmhaConfig` (enabling `GlobalFmhaSelector` when
     `TRTLLM_FMHA_GLOBAL_SELECTOR=1`) and unpack `attention_kwargs()` into
     `create_attention(...)` or `thop_attention_kwargs()` into
     `thop_attention(...)`.

@@ -42,12 +42,7 @@ from tensorrt_llm.logger import logger
 
 from .interface import Fmha, FmhaCompileCost, FmhaPhase
 from .phased import PhasedFmha
-from .selection import (
-    FmhaSelectionContext,
-    FmhaSelectionPolicy,
-    expand_fmha_lib_names,
-    fmha_lib_name,
-)
+from .selection import FmhaSelectionContext, fmha_lib_name
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
@@ -1201,7 +1196,6 @@ class FmhaGlobalDecision:
     feasible_names: tuple[str, ...]
     scores_us: dict[str, float] = field(default_factory=dict)
     prediction_modes: dict[str, str] = field(default_factory=dict)
-    matched_rule_ids: tuple[str, ...] = ()
 
 
 class GlobalFmhaSelector:
@@ -1220,7 +1214,6 @@ class GlobalFmhaSelector:
     def __init__(
         self,
         *,
-        prior_policy: FmhaSelectionPolicy | None = None,
         perf_tables: FmhaPerfTableStore | None = None,
         perf_table_path: str | Path | None = None,
         latency_cache: FmhaPerfTableStore | None = None,
@@ -1236,7 +1229,6 @@ class GlobalFmhaSelector:
         fmha_libs: Sequence[str] | None = None,
         env_fingerprint: str | None = None,
     ) -> None:
-        self.prior_policy = prior_policy
         resolved_path = perf_table_path if perf_table_path is not None else cache_path
         self.perf_table_path = Path(resolved_path) if resolved_path is not None else None
         self.cache_path = self.perf_table_path
@@ -1271,11 +1263,7 @@ class GlobalFmhaSelector:
         )
         self.batch_size_buckets = resolved_batch_buckets
         self.kv_len_buckets = resolved_kv_buckets
-        self.fmha_libs = (
-            tuple(fmha_libs)
-            if fmha_libs is not None
-            else (prior_policy.fmha_libs if prior_policy is not None else None)
-        )
+        self.fmha_libs = tuple(fmha_libs) if fmha_libs is not None else None
         self.env_fingerprint = (
             env_fingerprint if env_fingerprint is not None else default_env_fingerprint()
         )
@@ -1314,14 +1302,12 @@ class GlobalFmhaSelector:
         cls,
         directory: str | Path,
         *,
-        prior_policy: FmhaSelectionPolicy | None = None,
         max_compile_cost: FmhaCompileCost = FmhaCompileCost.FAST_JIT,
         compile_cost_tie_break_margin: float = 0.02,
         env_fingerprint: str | None = None,
     ) -> GlobalFmhaSelector:
         """Build a selector from a directory of per-backend ``<backend>.json`` tables."""
         return cls(
-            prior_policy=prior_policy,
             perf_table_path=directory,
             max_compile_cost=max_compile_cost,
             compile_cost_tie_break_margin=compile_cost_tie_break_margin,
@@ -1334,7 +1320,6 @@ class GlobalFmhaSelector:
         benchmark_json_path: str | Path,
         *,
         sm_version: int | None = None,
-        prior_policy: FmhaSelectionPolicy | None = None,
         cache_path: str | Path | None = None,
         max_compile_cost: FmhaCompileCost = FmhaCompileCost.FAST_JIT,
         compile_cost_tie_break_margin: float = 0.02,
@@ -1344,7 +1329,6 @@ class GlobalFmhaSelector:
         store = FmhaPerfTableStore()
         store.ingest_benchmark_results(data, sm_version=sm_version)
         return cls(
-            prior_policy=prior_policy,
             perf_tables=store,
             cache_path=cache_path,
             max_compile_cost=max_compile_cost,
@@ -1352,18 +1336,11 @@ class GlobalFmhaSelector:
         )
 
     @classmethod
-    def from_env(
-        cls,
-        *,
-        prior_policy: FmhaSelectionPolicy | None = None,
-    ) -> GlobalFmhaSelector | None:
+    def from_env(cls) -> GlobalFmhaSelector | None:
         """Construct a global selector when ``TRTLLM_FMHA_GLOBAL_SELECTOR=1``."""
         if not _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV):
             return None
-        return cls(
-            prior_policy=prior_policy,
-            perf_table_path=resolve_perf_table_path(),
-        )
+        return cls(perf_table_path=resolve_perf_table_path())
 
     def batch_size_boundaries(self) -> tuple[int, ...]:
         bounds: set[int] = set()
@@ -1372,46 +1349,19 @@ class GlobalFmhaSelector:
                 bounds.add(bound - 1)
             if bound > 0:
                 bounds.add(bound)
-        if self.prior_policy is not None:
-            bounds.update(self.prior_policy.batch_size_boundaries())
         return tuple(sorted(bounds))
-
-    def seq_len_q_boundaries(self) -> tuple[int, ...]:
-        if self.prior_policy is None:
-            return ()
-        return self.prior_policy.seq_len_q_boundaries()
 
     def kv_len_boundaries(self) -> tuple[int, ...]:
         bounds = set(self.kv_len_buckets) | set(self.perf_tables.sampled_kv_lens())
-        if self.prior_policy is not None:
-            bounds.update(self.prior_policy.kv_len_boundaries())
         return tuple(sorted(bounds))
-
-    def match_rules(self, context: FmhaSelectionContext) -> tuple[Any, ...]:
-        if self.prior_policy is None:
-            return ()
-        return self.prior_policy.match_rules(context)
-
-    def _excluded_names(self, context: FmhaSelectionContext) -> set[str]:
-        if self.prior_policy is None:
-            return set()
-        excluded: set[str] = set()
-        for rule in self.prior_policy.match_rules(context):
-            excluded.update(expand_fmha_lib_names(rule.exclude))
-        return excluded
 
     def rank_candidates(
         self,
         context: FmhaSelectionContext,
         candidates: Sequence[Fmha],
     ) -> list[Fmha]:
-        """Order ``candidates`` globally by predicted workload latency, policy, then input order."""
-        excluded = self._excluded_names(context)
-        allowed = [
-            fmha
-            for fmha in candidates
-            if fmha_lib_name(fmha) not in excluded and type(fmha).__name__ not in excluded
-        ]
+        """Order ``candidates`` globally by predicted workload latency, then input order."""
+        allowed = list(candidates)
         if len(allowed) <= 1:
             return allowed
 
@@ -1426,18 +1376,12 @@ class GlobalFmhaSelector:
             max_kv_ratio=self.max_kv_ratio,
             allow_extrapolation=self.allow_extrapolation,
         )
-
-        base_order = (
-            self.prior_policy.rank_candidates(context, allowed)
-            if self.prior_policy is not None
-            else list(allowed)
-        )
         if not predictions:
-            return base_order
+            return allowed
 
-        index_map = {id(fmha): idx for idx, fmha in enumerate(base_order)}
-        scored = [fmha for fmha in base_order if fmha_lib_name(fmha) in predictions]
-        unscored = [fmha for fmha in base_order if fmha_lib_name(fmha) not in predictions]
+        index_map = {id(fmha): idx for idx, fmha in enumerate(allowed)}
+        scored = [fmha for fmha in allowed if fmha_lib_name(fmha) in predictions]
+        unscored = [fmha for fmha in allowed if fmha_lib_name(fmha) not in predictions]
         scored.sort(
             key=lambda fmha: (predictions[fmha_lib_name(fmha)].latency_us, index_map[id(fmha)])
         )
@@ -1498,28 +1442,20 @@ class GlobalFmhaSelector:
         """Select the globally optimal kernel from ``candidates`` via capability + perf prediction.
 
         Steps:
-            1. Exclude libraries banned by ``prior_policy`` and evaluate
-               :meth:`Fmha.can_support` across *every* remaining candidate.
+            1. Evaluate :meth:`Fmha.can_support` across *every* candidate.
             2. If 0 or 1 feasible candidate exists, return immediately.
             3. Independently predict each feasible backend's latency at the
                current workload ``(batch_size, kv_len)`` from its own offline
                :class:`BackendPerfTable` (exact -> bilinear interpolation ->
                bounded positive-slope extrapolation) and pick ``argmin``.
             4. If no backend table can predict this workload, fall back to
-               ``prior_policy`` -> safe perf-gate default -> candidate order.
+               safe perf-gate default -> candidate order.
         """
-        excluded = self._excluded_names(context)
-        matched_ids = tuple(rule.id for rule in self.match_rules(context))
-
         feasible: list[Fmha] = []
         declined_feasible: list[Fmha] = []
         declined_set = set(declined)
 
         for fmha in candidates:
-            reg_name = fmha_lib_name(fmha)
-            cls_name = type(fmha).__name__
-            if reg_name in excluded or cls_name in excluded:
-                continue
             check_phase = phase if isinstance(fmha, PhasedFmha) else None
             if not fmha.can_support(q, k, v, metadata, forward_args, phase=check_phase):
                 continue
@@ -1537,7 +1473,6 @@ class GlobalFmhaSelector:
                 selected=None,
                 tier="none",
                 feasible_names=(),
-                matched_rule_ids=matched_ids,
             )
 
         if len(feasible) == 1:
@@ -1545,7 +1480,6 @@ class GlobalFmhaSelector:
                 selected=feasible[0],
                 tier="single_feasible",
                 feasible_names=feasible_names,
-                matched_rule_ids=matched_ids,
             )
 
         # Tier 1: per-backend offline performance table prediction for current workload.
@@ -1583,32 +1517,9 @@ class GlobalFmhaSelector:
                     feasible_names=feasible_names,
                     scores_us=scores_us,
                     prediction_modes=modes,
-                    matched_rule_ids=matched_ids,
                 )
 
-        # Tier 2a: declarative policy prior (honoring explicit bypass_perf_gate or safe perf gate).
-        if self.prior_policy is not None and matched_ids:
-            ranked = self.prior_policy.rank_candidates(context, feasible)
-            bypass_libs = self.prior_policy.bypass_perf_gate_libs(context)
-            for fmha in ranked:
-                name = fmha_lib_name(fmha)
-                if name in bypass_libs:
-                    return FmhaGlobalDecision(
-                        selected=fmha,
-                        tier="policy_prior",
-                        feasible_names=feasible_names,
-                        matched_rule_ids=matched_ids,
-                    )
-                check_phase = phase if isinstance(fmha, PhasedFmha) else None
-                if fmha.is_supported(q, k, v, metadata, forward_args, phase=check_phase):
-                    return FmhaGlobalDecision(
-                        selected=fmha,
-                        tier="policy_prior",
-                        feasible_names=feasible_names,
-                        matched_rule_ids=matched_ids,
-                    )
-
-        # Tier 2b: safe default — prefer libraries whose own perf gates & compile cost approve.
+        # Tier 2: safe default — prefer libraries whose own perf gates & compile cost approve.
         max_rank = self.max_compile_cost.rank
         for fmha in feasible:
             if getattr(type(fmha), "compile_cost", FmhaCompileCost.PREBUILT).rank > max_rank:
@@ -1619,15 +1530,13 @@ class GlobalFmhaSelector:
                     selected=fmha,
                     tier="perf_gate_default",
                     feasible_names=feasible_names,
-                    matched_rule_ids=matched_ids,
                 )
 
-        # Ultimate fallback: any functionally capable candidate.
+        # Tier 3: ultimate fallback — any functionally capable candidate.
         return FmhaGlobalDecision(
             selected=feasible[0],
             tier="order_fallback",
             feasible_names=feasible_names,
-            matched_rule_ids=matched_ids,
         )
 
 

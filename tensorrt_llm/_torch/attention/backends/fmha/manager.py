@@ -44,7 +44,6 @@ from .phased import PhasedFmha
 from .registry import get_enabled_fmha_lib_classes
 from .selection import (
     FmhaSelectionContext,
-    FmhaSelectionPolicy,
     FmhaSelectionTrace,
     FmhaSelector,
     _extract_max_kv_len,
@@ -420,10 +419,6 @@ class FmhaManager:
         self._cache_sanity_check_enabled = _is_fmha_cache_sanity_check_enabled()
         if fmha_selector is None:
             fmha_selector = GlobalFmhaSelector.from_env()
-        elif isinstance(fmha_selector, FmhaSelectionPolicy):
-            env_global = GlobalFmhaSelector.from_env(prior_policy=fmha_selector)
-            if env_global is not None:
-                fmha_selector = env_global
         self._selector: FmhaSelector | None = fmha_selector
         (
             self._batch_size_grid,
@@ -504,12 +499,6 @@ class FmhaManager:
     def _is_global_selector(self) -> bool:
         return callable(getattr(self._selector, "select_best", None))
 
-    def _bypass_perf_gate_libs(self, context: FmhaSelectionContext) -> frozenset[str]:
-        if self._selector is None:
-            return frozenset()
-        fn = getattr(self._selector, "bypass_perf_gate_libs", None)
-        return fn(context) if callable(fn) else frozenset()
-
     @staticmethod
     def _supports_candidate(
         fmha: Fmha,
@@ -520,11 +509,8 @@ class FmhaManager:
         forward_args: AttentionForwardArgs,
         *,
         phase: FmhaPhase | None = None,
-        bypass_libs: frozenset[str] = frozenset(),
     ) -> bool:
         check_phase = phase if isinstance(fmha, PhasedFmha) else None
-        if bypass_libs and fmha_lib_name(fmha) in bypass_libs:
-            return fmha.can_support(q, k, v, metadata, forward_args, phase=check_phase)
         return fmha.is_supported(q, k, v, metadata, forward_args, phase=check_phase)
 
     def _announce(self, fmha: Fmha, cache_key: _FmhaCacheKey) -> None:
@@ -706,14 +692,6 @@ class FmhaManager:
         )
         return list(self._selector.rank_candidates(context, self.fmha_libs))
 
-    def _matched_rule_ids(self, context: FmhaSelectionContext) -> tuple[str, ...]:
-        if self._selector is None:
-            return ()
-        match_fn = getattr(self._selector, "match_rules", None)
-        if not callable(match_fn):
-            return ()
-        return tuple(rule.id for rule in match_fn(context))
-
     def select(
         self,
         attn: TrtllmAttention,
@@ -783,16 +761,13 @@ class FmhaManager:
                 context, self.fmha_libs, q, k, v, metadata, forward_args, phase=phase
             ).selected
         context = self._build_selection_context(attn, q, metadata, forward_args, phase=phase)
-        bypass_libs = self._bypass_perf_gate_libs(context)
         candidates = (
             list(self._selector.rank_candidates(context, self.fmha_libs))
             if self._selector is not None
             else self.fmha_libs
         )
         for fmha in candidates:
-            if self._supports_candidate(
-                fmha, q, k, v, metadata, forward_args, phase=phase, bypass_libs=bypass_libs
-            ):
+            if self._supports_candidate(fmha, q, k, v, metadata, forward_args, phase=phase):
                 return fmha
         return None
 
@@ -805,7 +780,7 @@ class FmhaManager:
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
     ) -> FmhaSelectionTrace:
-        """Run uncached selection and return a structured trace of rules and candidate checks."""
+        """Run uncached selection and return a structured trace of candidate checks."""
         cache_key = self._make_cache_key(q, metadata, forward_args)
 
         def _trace_phase(
@@ -835,7 +810,6 @@ class FmhaManager:
                 )
                 trace = FmhaSelectionTrace(
                     context=ctx,
-                    matched_rule_ids=decision.matched_rule_ids,
                     candidate_order=decision.feasible_names,
                     rejected=rejected,
                     selected=(
@@ -845,8 +819,6 @@ class FmhaManager:
                     scores_us=dict(decision.scores_us),
                 )
                 return decision.selected, trace
-            matched_ids = self._matched_rule_ids(ctx)
-            bypass_libs = self._bypass_perf_gate_libs(ctx)
             candidates = (
                 list(self._selector.rank_candidates(ctx, self.fmha_libs))
                 if self._selector is not None
@@ -859,11 +831,11 @@ class FmhaManager:
                 name = fmha_lib_name(fmha)
                 if phase is not None and isinstance(fmha, PhasedFmha):
                     supported = self._supports_candidate(
-                        fmha, q, k, v, metadata, forward_args, phase=phase, bypass_libs=bypass_libs
+                        fmha, q, k, v, metadata, forward_args, phase=phase
                     )
                 else:
                     supported = self._supports_candidate(
-                        fmha, q, k, v, metadata, forward_args, phase=None, bypass_libs=bypass_libs
+                        fmha, q, k, v, metadata, forward_args, phase=None
                     )
                     if not supported and phase is not None and isinstance(fmha, PhasedFmha):
                         supported = self._supports_candidate(
@@ -874,7 +846,6 @@ class FmhaManager:
                             metadata,
                             forward_args,
                             phase=phase,
-                            bypass_libs=bypass_libs,
                         )
                 if not supported:
                     rejected.append((name, "unsupported"))
@@ -890,7 +861,6 @@ class FmhaManager:
                 selected_fmha = declined_fallback
             trace = FmhaSelectionTrace(
                 context=ctx,
-                matched_rule_ids=matched_ids,
                 candidate_order=tuple(fmha_lib_name(lib) for lib in candidates),
                 rejected=tuple(rejected),
                 selected=fmha_lib_name(selected_fmha) if selected_fmha is not None else None,
@@ -908,7 +878,6 @@ class FmhaManager:
                 )
                 return FmhaSelectionTrace(
                     context=ctx,
-                    matched_rule_ids=(),
                     candidate_order=(),
                     rejected=(),
                     selected=None,
@@ -948,7 +917,6 @@ class FmhaManager:
         )
         return FmhaSelectionTrace(
             context=whole_ctx,
-            matched_rule_ids=self._matched_rule_ids(whole_ctx),
             candidate_order=tuple(fmha_lib_name(lib) for lib in whole_candidates),
             rejected=(),
             selected=selected_desc,
@@ -1055,7 +1023,6 @@ class FmhaManager:
                 forward_args,
                 candidates,
                 declined_generation,
-                bypass_libs=self._bypass_perf_gate_libs(ctx),
             )
 
         if has_generation and not has_context:
@@ -1072,7 +1039,6 @@ class FmhaManager:
                 forward_args,
                 candidates,
                 declined_generation,
-                bypass_libs=self._bypass_perf_gate_libs(ctx),
             )
 
         whole_ctx = self._build_selection_context(
@@ -1087,15 +1053,7 @@ class FmhaManager:
         whole_candidates = list(self._selector.rank_candidates(whole_ctx, self.fmha_libs))
         ctx_candidates = list(self._selector.rank_candidates(ctx_ctx, self.fmha_libs))
         gen_candidates = list(self._selector.rank_candidates(gen_ctx, self.fmha_libs))
-        ctx_bypass = self._bypass_perf_gate_libs(ctx_ctx)
-        gen_bypass = self._bypass_perf_gate_libs(gen_ctx)
-        whole_bypass = self._bypass_perf_gate_libs(whole_ctx)
-        if (
-            ctx_candidates == whole_candidates
-            and gen_candidates == whole_candidates
-            and ctx_bypass == whole_bypass
-            and gen_bypass == whole_bypass
-        ):
+        if ctx_candidates == whole_candidates and gen_candidates == whole_candidates:
             return self._select_non_mla_ordered(
                 attn,
                 q,
@@ -1105,7 +1063,6 @@ class FmhaManager:
                 forward_args,
                 whole_candidates,
                 declined_generation,
-                bypass_libs=whole_bypass,
             )
 
         context_fmha = next(
@@ -1121,7 +1078,6 @@ class FmhaManager:
                     metadata,
                     forward_args,
                     phase=FmhaPhase.CONTEXT,
-                    bypass_libs=ctx_bypass,
                 )
             ),
             None,
@@ -1137,7 +1093,6 @@ class FmhaManager:
                 metadata,
                 forward_args,
                 phase=FmhaPhase.GENERATION,
-                bypass_libs=gen_bypass,
             ):
                 if fmha not in declined_generation:
                     generation_fmha = fmha
@@ -1157,7 +1112,6 @@ class FmhaManager:
                     metadata,
                     forward_args,
                     phase=None,
-                    bypass_libs=whole_bypass | ctx_bypass | gen_bypass,
                 ):
                     return context_fmha
             else:
@@ -1174,7 +1128,6 @@ class FmhaManager:
             forward_args,
             whole_candidates,
             declined_generation,
-            bypass_libs=whole_bypass,
         )
 
     def _select_non_mla_global(
@@ -1300,8 +1253,6 @@ class FmhaManager:
         forward_args: AttentionForwardArgs,
         candidates: Sequence[Fmha],
         declined_generation: tuple[PhasedFmha, ...] = (),
-        *,
-        bypass_libs: frozenset[str] = frozenset(),
     ) -> Fmha | None:
         has_context = metadata.num_contexts > 0
         has_generation = metadata.num_generations > 0
@@ -1311,9 +1262,7 @@ class FmhaManager:
         # A library declining this step's generation rows serves them only if no other one does.
         declined_fmha = None
         for fmha in candidates:
-            if self._supports_candidate(
-                fmha, q, k, v, metadata, forward_args, phase=None, bypass_libs=bypass_libs
-            ):
+            if self._supports_candidate(fmha, q, k, v, metadata, forward_args, phase=None):
                 # A higher-priority phased library that opted in already took the
                 # generation rows of this mixed batch: let this library serve only the
                 # context requests rather than the whole batch.
@@ -1342,7 +1291,6 @@ class FmhaManager:
                     metadata,
                     forward_args,
                     phase=FmhaPhase.CONTEXT,
-                    bypass_libs=bypass_libs,
                 ):
                     context_fmha = fmha
             if has_generation and generation_fmha is None:
@@ -1354,7 +1302,6 @@ class FmhaManager:
                     metadata,
                     forward_args,
                     phase=FmhaPhase.GENERATION,
-                    bypass_libs=bypass_libs,
                 ):
                     if fmha not in declined_generation:
                         generation_fmha = fmha
@@ -1429,14 +1376,10 @@ class FmhaManager:
                     phase=phase,
                 ).selected
             candidates = list(self._selector.rank_candidates(ctx, self.fmha_libs))
-            bypass_libs = self._bypass_perf_gate_libs(ctx)
         else:
             candidates = self.fmha_libs
-            bypass_libs = frozenset()
         for fmha in candidates:
-            if self._supports_candidate(
-                fmha, q, k, v, metadata, forward_args, phase=phase, bypass_libs=bypass_libs
-            ):
+            if self._supports_candidate(fmha, q, k, v, metadata, forward_args, phase=phase):
                 return fmha
         return None
 
