@@ -3,6 +3,8 @@ import copy
 import json
 import math
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import accumulate
@@ -1230,10 +1232,8 @@ class NemotronHMultimodalInputProcessor(
     _media_encoder: _NemotronMediaTokenizer | None = None
     supports_token_id_mm_expansion: ClassVar[bool] = True
 
-    # A digest and the length of the last request's text without its image
-    # markers, and its token count. The text itself is not kept. A concurrent
-    # request can replace the entry, which costs a tokenization.
-    _text_length_memo: Optional[Tuple[bytes, int, int]] = None
+    # Keep the lock off the instance so the processor stays picklable.
+    _text_length_lock = threading.Lock()
 
     @property
     def supported_modalities(self) -> frozenset[str]:
@@ -1393,6 +1393,7 @@ class NemotronHMultimodalInputProcessor(
 
         # Detect dynamic resolution from config.
         self.dynamic_tiler = None
+        self._text_length_memo: OrderedDict[tuple[bytes, int], int] = OrderedDict()
         vision_args = getattr(getattr(config, "vision_config", None), "args", None)
         self._image_prefix_tokens = (
             sum(radio_prefix_token_counts(SimpleNamespace(**vision_args)))
@@ -2129,16 +2130,22 @@ class NemotronHMultimodalInputProcessor(
         """
         if isinstance(prompt, str):
             sans_images = prompt.replace(self.img_context_token, "")
-            # The item key and the processor plan the same text: tokenize it once.
+            # Reuse token counts across interleaved plans without retaining prompt text.
             text_key = (
                 blake3(sans_images.encode("utf-8", "surrogatepass")).digest(),
                 len(sans_images),
             )
             memo = self._text_length_memo
-            if memo is None or memo[:2] != text_key:
-                length = len(self.tokenizer.encode(sans_images, add_special_tokens=False))
-                self._text_length_memo = memo = (*text_key, length)
-            text_prompt_length = memo[2]
+            with self._text_length_lock:
+                text_prompt_length = memo.get(text_key)
+            if text_prompt_length is None:
+                text_prompt_length = len(
+                    self.tokenizer.encode(sans_images, add_special_tokens=False)
+                )
+                with self._text_length_lock:
+                    if len(memo) == 64 and text_key not in memo:
+                        memo.popitem(last=False)
+                    memo[text_key] = text_prompt_length
         else:
             text_prompt_length = len(prompt) - len(images)
         tiler = self.dynamic_tiler

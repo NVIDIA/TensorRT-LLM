@@ -6,6 +6,8 @@ import importlib
 import math
 import random
 import re
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 from unittest import mock
 
@@ -460,15 +462,34 @@ class TestNemotronHMultimodalInputProcessor:
         assert processor.tokenizer.encode.call_count == tokenizations
         (entry,) = processor.get_mm_item_hash_inputs("image", [img], {"prompt": short_prompt})
         assert entry == {"image_sizes": data_short["image_sizes"][0]}
-        # The processor remembers a digest of that text, its length and its
-        # token count, not the text.
-        digest, length, count = processor._text_length_memo
-        assert (type(digest), len(digest), length, count) == (bytes, 32, 2, 2)
+        assert processor.tokenizer.encode.call_count == tokenizations
+        memo = processor._text_length_memo
+        assert all(type(digest) is bytes and len(digest) == 32 for digest, _ in memo)
+        assert {length: count for (_, length), count in memo.items()} == {2: 2, 901: 901}
         token_ids = [1] * 900 + [processor.img_context_token_id, 2]
         (entry,) = processor.get_mm_item_hash_inputs(
             "image", [img], {"prompt_token_ids": token_ids}
         )
         assert entry == {"image_sizes": tokenized["image_sizes"][0]}
+
+    def test_concurrent_image_plans_tokenize_each_prompt_once(self) -> None:
+        processor = _make_processor()
+        processor.tokenizer.encode.reset_mock()
+        images = [Image.new("RGB", (32, 32))]
+        texts = [f"Prompt {i}" for i in range(64)]
+        barrier = Barrier(8, timeout=10)
+
+        def process(text: str) -> None:
+            prompt = text + processor.img_context_token
+            processor.get_mm_item_hash_inputs("image", images, {"prompt": prompt})
+            # Let all workers plan their items before any worker processes its image.
+            barrier.wait()
+            processor._process_images_dynamic(images, prompt)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(process, texts))
+        calls = processor.tokenizer.encode.call_args_list
+        assert sorted(call.args[0] for call in calls) == sorted(texts)
 
     def test_process_images_dynamic_mismatched_placeholders_raises(self):
         """Mismatch between <image> placeholders and image count should raise."""
