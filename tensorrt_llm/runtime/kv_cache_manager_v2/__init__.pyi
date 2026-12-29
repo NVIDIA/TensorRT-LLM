@@ -2097,6 +2097,16 @@ class KVCacheManager:
         capacity and RuntimeError for invalid ownership or a pending transition.
         """
         ...
+    def validate_resident_owners(self, expected: Sequence[_KVCache]) -> None:
+        """Check native ownership for parked, GPU-only dense attention without prefix reuse.
+
+        Args:
+            expected: Active internal caches that the parked engine validated after draining copies.
+
+        Raises:
+            RuntimeError: If a cache, page reference or slot is inconsistent.
+        """
+        ...
     def is_memory_ready(self) -> bool:
         """Whether native backing and bindings are active, not serving readiness."""
         ...

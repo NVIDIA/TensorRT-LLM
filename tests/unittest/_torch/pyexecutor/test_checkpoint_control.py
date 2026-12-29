@@ -561,6 +561,7 @@ _TP1_PREPARE_ERRORS = {
     "row_at_limit": "row 4) has an out-of-range scheduler row",
     "duplicate_row": "owner 43 (row 0) shares a scheduler row",
     "missing_live_page": "group 0, beam 0: missing live page at block 0",
+    "native_prepare": "untracked native cache",
 }
 
 
@@ -588,6 +589,9 @@ _TP1_PREPARE_ERRORS = {
         ("leaked_page", "resident storage"),
         ("validation_end", "Validation left stale owners"),
         ("activation_prepare", "Activation lacks current protected runtime evidence"),
+        ("native_restore", "untracked native cache"),
+        ("native_validation_end", "untracked native cache"),
+        ("native_activation_prepare", "untracked native cache"),
         ("unchanged", None),
     ],
 )
@@ -663,7 +667,15 @@ def test_resident_tp1_restore_gates_admission(
         get_base_page_indices=lambda group, beam: table,
     )
     manager.kv_cache_map = {owner: cache}
-    if change in ("swapped_rows", "duplicate_row"):
+    validate = manager.impl.validate_resident_owners
+    if change == "native_prepare":
+        # An empty engine inventory does not prove that the native registry is empty.
+        manager.kv_cache_map.clear()
+        runner.retiring_padding_ids.return_value = set()
+        manager.index_mapper.size.return_value = 0
+        pool.free = pool.total
+        validate.side_effect = RuntimeError("untracked native cache")
+    elif change in ("swapped_rows", "duplicate_row"):
         rows[43] = 1
         runner.retiring_padding_ids.return_value = set(rows)
         manager.index_mapper.size.return_value = 2
@@ -718,14 +730,22 @@ def test_resident_tp1_restore_gates_admission(
     )
     assert not queue.can_enqueue_request()
     if change in _TP1_PREPARE_ERRORS:
+        if change == "native_prepare":
+            validate.assert_called_once_with([])
+        else:
+            validate.assert_not_called()
         assert error is not None and error in (prepared["error"] or "")
         assert control._baseline is None
+        assert control._phase is None
         assert queue.admission_state is RequestAdmissionState.FAILED
         return
     assert prepared["error"] is None
     assert control._phase is CheckpointStep.PREPARE
     if change == "unused_tail":
         table[1] = 5
+    elif change == "native_restore":
+        validate.reset_mock()
+        validate.side_effect = RuntimeError("untracked native cache")
     elif change == "missing_backing":
         manager.impl.is_memory_ready.return_value = False
         manager.impl.is_stats_excluded.reset_mock()
@@ -766,6 +786,8 @@ def test_resident_tp1_restore_gates_admission(
             "scaled_guard",
             "validation_end",
             "activation_prepare",
+            "native_validation_end",
+            "native_activation_prepare",
             "unchanged",
         )
     ctx = source.model_copy(
@@ -792,7 +814,7 @@ def test_resident_tp1_restore_gates_admission(
         manager.get_batch_cache_indices.assert_called_once_with(
             [_GUARD_PAGE_REQUEST_ID], layer_idx=3
         )
-    if change in ("validation_end", "activation_prepare", "unchanged"):
+    if change.removeprefix("native_") in ("validation_end", "activation_prepare", "unchanged"):
         assert reply["error"] is None
         assert control._phase is CheckpointStep.RESTORE
         reply = _validate_resident_tp1(control, ctx, pool, change)
@@ -805,6 +827,14 @@ def test_resident_tp1_restore_gates_admission(
         assert control._phase is CheckpointStep.RESTORE
     else:
         assert error in reply["error"]
+        if change.startswith("native_"):
+            validate.assert_called_once_with([cache])
+            previous = {
+                "native_restore": CheckpointStep.PREPARE,
+                "native_validation_end": CheckpointStep.VALIDATION_START,
+                "native_activation_prepare": CheckpointStep.VALIDATION_END,
+            }
+            assert control._phase is previous[change]
         assert queue.admission_state is RequestAdmissionState.FAILED
         with pytest.raises(RuntimeError):
             queue.open_checkpoint_admission("destination")
@@ -814,7 +844,7 @@ def test_resident_tp1_restore_gates_admission(
 def _validate_resident_tp1(
     control: NativeCheckpoint, ctx: CheckpointContext, pool: SimpleNamespace, change: str
 ) -> dict:
-    """Change only pool occupancy at the selected boundary after a successful restore."""
+    """Inject a pool or native ownership failure after a successful restore."""
     queue = control.engine.executor_request_queue
 
     def run(step: CheckpointStep, **kwargs: str) -> dict:
@@ -831,6 +861,11 @@ def _validate_resident_tp1(
     assert run(CheckpointStep.VALIDATION_START, validation_token="probe")["error"] is None
     control._observe_replay("probe", 1, {}, {})
     for step in (CheckpointStep.VALIDATION_END, CheckpointStep.ACTIVATION_PREPARE):
+        if change == f"native_{step.value}":
+            validate = control.engine.kv_cache_manager.impl.validate_resident_owners
+            validate.reset_mock()
+            validate.side_effect = RuntimeError("untracked native cache")
+            return run(step)
         if change == step.value:
             pool.free -= 1
             return run(step)

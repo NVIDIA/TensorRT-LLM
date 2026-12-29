@@ -3945,6 +3945,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>())
         .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,
             nb::arg("retiring") = nb::make_tuple(), nb::call_guard<nb::gil_scoped_release>())
+        .def("validate_resident_owners", &kv::KvCacheManager::validateResidentOwners, nb::arg("expected"),
+            nb::call_guard<nb::gil_scoped_release>())
         .def("is_memory_ready", &kv::KvCacheManager::isMemoryReady, nb::call_guard<nb::gil_scoped_release>())
         .def("get_reuse_state_version", &kv::KvCacheManager::getReuseStateVersion,
             nb::call_guard<nb::gil_scoped_release>())

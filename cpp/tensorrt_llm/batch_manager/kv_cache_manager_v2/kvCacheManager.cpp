@@ -581,18 +581,110 @@ void KvCacheManager::validateMemoryRelease(bool discard, std::vector<std::shared
     _validateMemoryRelease(discard, retiringCaches);
 }
 
+namespace
+{
+struct PageReferences
+{
+    int holders = 0;
+    int locks = 0;
+
+    bool accountsFor(Page const& page) const
+    {
+        // All shared locks use one unique lock, which owns one holder.
+        // Each weak lock below also adds one temporary reference.
+        auto const holder = page.holder.lock();
+        if (!holder || holder->page.get() != &page)
+        {
+            return false;
+        }
+        auto const lock = holder->uniqLock.lock();
+        return holder.useCount() == holders + 1 + (lock ? 1 : 0)
+            && (lock ? lock->holder == holder && lock.useCount() == locks + 1 : locks == 0)
+            && holder->page.useCount() == 1 + page.scheduledForEviction();
+    }
+};
+} // namespace
+
+void KvCacheManager::validateResidentOwners(std::vector<std::shared_ptr<KvCache>> const& expected) const
+{
+    // Inspect non-atomic holder references only while the caller has parked the executor.
+    auto const apiLock = lockExclusive();
+    KVCM2_API_GUARD();
+    TLLM_CHECK_WITH_INFO(!mShutDown && mMemoryState == MemoryState::kActive && numLocalityDomains() == 1
+            && mStorage->isLastLevel(kHotLevel) && mStorage->cacheTier(kHotLevel) == CacheTier::GPU_MEM,
+        "Resident KV validation requires active single-domain GPU storage");
+    TLLM_CHECK_WITH_INFO(
+        !hasSparseCache() && !mStorage->sparseBackingMedium() && lifeCycles().ssmLifeCycleIds().empty(),
+        "Resident KV validation requires dense attention without sparse or recurrent state");
+    // The tree can retain empty roots until its next safe point.
+    for (auto const& [key, root] : mRadixTree->roots())
+    {
+        TLLM_CHECK_WITH_INFO(root->next.empty(), "Resident KV still has prefix entries");
+    }
+
+    auto remaining = mLivingKvCaches;
+    std::map<Page const*, PageReferences> references;
+    for (auto const& cache : expected)
+    {
+        TLLM_CHECK_WITH_INFO(cache && remaining.erase(cache.get()) == 1, "Unknown or duplicate native KV cache");
+        TLLM_CHECK_WITH_INFO(cache->commitState() == KvCache::CommitState::USER_STOP && !cache->hasScratchSlots(),
+            "Resident KV cache can still commit or holds scratch slots");
+        for (BlockOrdinal ordinal{0}; ordinal < cache->mBlocks.size(); ++ordinal)
+        {
+            auto const& block = cache->mBlocks[ordinal];
+            TLLM_CHECK_WITH_INFO(!block.treeBlock, "Resident KV block still references a prefix");
+            for (BeamIndex bi{0}; bi < block.pages.size(); ++bi)
+            {
+                auto const& beam = block.pages[bi];
+                for (LifeCycleId lc{0}; lc < beam.size(); ++lc)
+                {
+                    auto const& entry = beam[lc];
+                    if (blockPageIsNull(entry))
+                    {
+                        continue;
+                    }
+                    auto const& page = blockPageGetPage(entry);
+                    TLLM_CHECK_WITH_INFO(page && !page->isCommitted() && page->manager == mStorage.get()
+                            && page->lifeCycle == lc && std::holds_alternative<SharedPageLock>(entry),
+                        "Invalid resident KV page owner");
+                    auto const& privatePage = static_cast<UncommittedPage const&>(*page);
+                    TLLM_CHECK_WITH_INFO(privatePage.kvCache == cache.get() && privatePage.ordinal == ordinal
+                            && privatePage.beamIndex == bi,
+                        "Resident KV page refers to the wrong cache, block or beam");
+                    ++references[page.get()].locks;
+                }
+            }
+        }
+    }
+    TLLM_CHECK_WITH_INFO(remaining.empty(), "Resident KV has an untracked native cache");
+
+    // Several layer groups can address the same native pool. Count each physical page once.
+    TypedVec<PoolGroupIndex, std::set<SlotId>> slots(mStorage->numPoolGroups());
+    for (auto const& [page, refs] : references)
+    {
+        TLLM_CHECK_WITH_INFO(page->cacheLevel == kHotLevel && page->hasValidSlot() && refs.accountsFor(*page),
+            "Invalid resident KV page references");
+        auto const group = mStorage->getPoolGroupIndex(page->lifeCycle);
+        auto const& allocator = mStorage->poolGroup(kHotLevel, group).slotAllocator();
+        auto const local = allocator.localIndexOf(page->slotId());
+        TLLM_CHECK_WITH_INFO(
+            local && allocator.isOccupiedLocal(*local) && slots.at(group).insert(page->slotId()).second,
+            "Invalid or duplicate resident KV slot");
+    }
+    for (PoolGroupIndex group{0}; group < slots.size(); ++group)
+    {
+        auto const& allocator = mStorage->poolGroup(kHotLevel, group).slotAllocator();
+        TLLM_CHECK_WITH_INFO(allocator.numOccupiedSlots() == static_cast<SlotCount>(slots[group].size()),
+            "Resident KV has unaccounted storage");
+    }
+}
+
 void KvCacheManager::_validateMemoryRelease(bool discard, std::set<KvCache const*> const& retiring) const
 {
     TLLM_CHECK_WITH_INFO(numLocalityDomains() == 1, "KV cache sleep with multiple locality domains is not supported");
     std::set<Page const*> requiredPages;
 
-    struct References
-    {
-        int holders = 0;
-        int locks = 0;
-    };
-
-    std::map<Page const*, References> retiringRefs;
+    std::map<Page const*, PageReferences> retiringRefs;
     auto collect = [&](BeamBlockPages const& beams, bool retires)
     {
         for (auto const& beam : beams)
@@ -649,12 +741,7 @@ void KvCacheManager::_validateMemoryRelease(bool discard, std::set<KvCache const
         std::set<Page const*> retiringPages;
         for (auto const& [page, refs] : retiringRefs)
         {
-            // A shared lock owns the unique lock, which in turn owns one holder. Do not
-            // credit a page still needed by another cache or by a holder outside the caches.
-            auto const holder = page->holder.lock();
-            auto const lock = holder->uniqLock.lock();
-            if (holder.useCount() == refs.holders + 1 + (lock ? 1 : 0) && (!lock || lock.useCount() == refs.locks + 1)
-                && holder->page.useCount() == 1 + page->scheduledForEviction())
+            if (refs.accountsFor(*page))
             {
                 retiringPages.insert(page);
             }
