@@ -266,6 +266,14 @@ methods:
         annotation: int
         default: 1
         status: prototype
+      iter_perf_stats_gpu_mem_refresh_iters:
+        annotation: int
+        default: 0
+        status: prototype
+      wait_device_before_request_release:
+        annotation: bool
+        default: False
+        status: prototype
       batch_wait_timeout_ms:
         annotation: float
         default: 0
