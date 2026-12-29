@@ -149,6 +149,7 @@ l0_cpu:
   - unittest/_torch/models/test_minimax_m3_vl_spec_reuse.py
   # l0_h100 and l0_b200 select unittest/_torch/misc with -m "not cpu_only", so this entry is
   # what runs it.
+  - unittest/_torch/misc/test_cute_dsl_file_cache.py
   - unittest/_torch/misc/test_xgrammar_structural_tag.py
   - unittest/_torch/misc/test_grammar_matcher.py
   - unittest/_torch/misc/test_guided_decoder_bitmask.py
