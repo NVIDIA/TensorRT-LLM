@@ -713,16 +713,27 @@ class ErgoQkNormAppend(OpWrapper):
         width: int,
         enable_pdl: bool = False,
     ) -> None:
+        from .ergo_paged_kv import ergo_append_kv
+
         heads_kv, head_dim = pool.shape[1], pool.shape[-1]
         ergo_qk_norm.is_valid(
             qkv, qk_weight, eps, heads_q, heads_kv, head_dim, group_rows=heads_kv > 1
         )
-        assert pool.dtype == torch.float8_e4m3fn and pool.is_contiguous() and pool.ndim == 4
         assert heads_kv in (1, 8) and qkv.shape[1] == (heads_q + 2 * heads_kv) * head_dim
-        assert lengths.dtype == torch.int32 and lengths.ndim == 1 and lengths.is_contiguous()
-        assert qkv.shape[0] == lengths.numel() * width and width > 0
-        assert table.dtype == torch.int32 and table.shape[:2] == (lengths.numel(), 2)
-        assert table.stride(2) == 1
+        # The append of `reference`: pool and table layout, page ids and lengths within them.
+        none = lengths.new_zeros(0)
+        ergo_append_kv.is_valid(
+            qkv,
+            pool,
+            table,
+            lengths,
+            lengths.new_zeros(1),
+            none,
+            none,
+            context_rows=0,
+            gen_q=width,
+            max_q=width,
+        )
 
 
 ergo_qk_norm = ErgoQkNorm()
