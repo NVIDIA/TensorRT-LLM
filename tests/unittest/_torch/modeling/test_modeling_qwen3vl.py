@@ -2214,6 +2214,31 @@ def test_cosmos3_edge_media_prefix_cache(monkeypatch: pytest.MonkeyPatch) -> Non
         assert getattr(custom, "tokenizer") is original
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model", ["qwen2", "qwen2.5", "qwen3"])
+def test_qwen_prompt_tensor_conversion(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
+    processor = _make_qwen_media_processor(model, _qwen_media_tokenizer())
+    hf = processor.processor
+    text = "history " * 5 + "<|vision_start|><|image_pad|><|vision_end|>after"
+    images = [Image.new("RGB", (32, 32))]
+    expected = hf(text=[text], images=images, padding=True, return_tensors="pt")
+    fields = ["input_ids", "attention_mask"]
+    if model == "qwen3":
+        fields.append("mm_token_type_ids")
+    adapter = _install_qwen_media_tokenizer(processor)
+    for _ in range(2):
+        with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+            actual = processor._preprocess(text, {"image": images}, {})
+        assert actual.keys() == expected.keys()
+        for key, value in expected.items():
+            torch.testing.assert_close(actual[key], value, rtol=0, atol=0, check_stride=True)
+        packed = {call.args[0].ctypes.data for call in convert.call_args_list}
+        for key in fields:
+            assert actual[key].data_ptr() in packed
+    assert adapter._cache.hits == 1
+
+
 def _select_qwen_frames(processor, component, options: dict, total: int, fps: float, cap: int):
     """The frames that the loader decodes from an encoded file."""
     from tensorrt_llm.inputs.video import VideoSamplingSpec, VideoSource, plan_video_frames

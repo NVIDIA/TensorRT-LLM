@@ -43,6 +43,7 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        register_input_processor)
 from ...inputs.multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
                                   MultimodalItemMetadata)
+from ...inputs.tokenization import _tokenize_text
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -1213,8 +1214,10 @@ class VilaInputProcessor(BaseMultimodalInputProcessor,
 
         text_prompt = _apply_chat_template(text_prompt, self.conv_mode,
                                            self.tokenizer)
-        input_ids = self.tokenizer(
-            text_prompt, return_tensors="pt").input_ids[0].to(self.device)
+        input_ids = _tokenize_text(self.tokenizer,
+                                   text_prompt,
+                                   return_tensors="pt").input_ids[0].to(
+                                       self.device)
 
         if not mm_data:
             return input_ids.to(torch.int32).tolist(), {}

@@ -37,7 +37,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalParams,
 )
-from tensorrt_llm.inputs.tokenization import MediaTokenizer
+from tensorrt_llm.inputs.tokenization import MediaTokenizer, _tokenize_ids
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import nvtx_range, prefer_pinned
@@ -1239,8 +1239,7 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         images = mm_data.get("image", []) if isinstance(mm_data, dict) else []
 
         if not images:
-            token_ids = self._tokenizer(text_prompt, return_tensors="pt").input_ids[0]
-            return token_ids.to(torch.int32).tolist(), {}
+            return _tokenize_ids(self._tokenizer, text_prompt, int32=True), {}
 
         processed = self._processor(
             text=text_prompt,
