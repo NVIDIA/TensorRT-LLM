@@ -18,6 +18,7 @@ import functools
 import weakref
 from types import SimpleNamespace
 from typing import Optional
+from unittest.mock import patch
 
 import backend_case
 import pytest
@@ -671,6 +672,8 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
         get_multi_processor_count_for_device,
         trtllm_gen_mla_workspace_bytes,
     )
+    from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_autotune
+    from tensorrt_llm.bindings.internal import thop
 
     gen = torch.Generator(device="cuda").manual_seed(2026)
     num_pages, num_layers, layer_idx = 12, 4, 2
@@ -737,18 +740,26 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
     strided_mla = mla_pool[:, layer_idx]
     packed_mla = strided_mla.contiguous()
     q_mla = torch.randn((batch, 1, h_q, 576), generator=gen, device="cuda", dtype=torch.bfloat16)
-    mla_strided = trtllm_gen_mla_decode(
-        q_mla,
-        strided_mla,
-        ws,
-        128,
-        512,
-        64,
-        block_tables,
-        strided_lens,
-        max_seq_len=96,
-        bmm1_scale=192**-0.5,
-    )
+    # MXFP8 tuning must keep MLA on the native dispatcher.
+    with (
+        flashinfer_mxfp8_autotune(),
+        patch.object(
+            thop, "trtllm_gen_run_generation", wraps=thop.trtllm_gen_run_generation
+        ) as run,
+    ):
+        mla_strided = trtllm_gen_mla_decode(
+            q_mla,
+            strided_mla,
+            ws,
+            128,
+            512,
+            64,
+            block_tables,
+            strided_lens,
+            max_seq_len=96,
+            bmm1_scale=192**-0.5,
+        )
+        run.assert_called_once()
     decode_mla = functools.partial(
         trtllm_gen_mla_decode,
         q_mla,

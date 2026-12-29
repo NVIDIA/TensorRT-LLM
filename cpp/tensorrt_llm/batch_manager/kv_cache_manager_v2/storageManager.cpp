@@ -235,10 +235,13 @@ void trimRetainedPageIndices(std::vector<PageIndexPair>& pageIndices)
 void sortFallenPagesByPriority(
     TypedVec<LifeCycleId, std::deque<SharedPtr<Page>, PoolAllocator<SharedPtr<Page>>>>& fallenPages)
 {
+    auto const byPriority = [](auto const& lhs, auto const& rhs) { return lhs->priority() < rhs->priority(); };
     for (auto& pages : fallenPages)
     {
-        std::stable_sort(pages.begin(), pages.end(),
-            [](auto const& lhs, auto const& rhs) { return lhs->priority() < rhs->priority(); });
+        if (!std::is_sorted(pages.begin(), pages.end(), byPriority))
+        {
+            std::stable_sort(pages.begin(), pages.end(), byPriority);
+        }
     }
 }
 
@@ -4944,6 +4947,139 @@ void StorageManager::expandPoolGroup(
     pg.slotAllocator(localityDomainId).expand(newNumSlots);
 }
 
+SlotCount StorageManager::expandPoolGroupBestEfforts(
+    CacheLevel level, PoolGroupIndex pgIdx, SlotCount targetNumSlots, LocalityDomainId localityDomainId)
+{
+    auto& pg = poolGroup(level, pgIdx);
+    SlotCount const oldSlots = pg.numSlots(localityDomainId);
+    if (targetNumSlots <= oldSlots)
+    {
+        return oldSlots;
+    }
+
+    SlotCount achieved = oldSlots;
+    auto const zeroGpuSlotRange = [&](SlotCount fromLocal, SlotCount toLocal)
+    {
+        if (pg.cacheTier() != CacheTier::GPU_MEM || toLocal <= fromLocal)
+        {
+            return;
+        }
+        auto const& sizes = slotSize(level, pgIdx);
+        auto const& allocator = pg.slotAllocator(localityDomainId);
+        SlotIdMap const* slotMap = allocator.slotMap();
+        bool anyGpuPool = false;
+        for (PoolIndex poolIdx{0}; poolIdx < sizes.size(); ++poolIdx)
+        {
+            if (pg.poolMedium(poolIdx) == CacheTier::GPU_MEM)
+            {
+                anyGpuPool = true;
+                break;
+            }
+        }
+        if (!anyGpuPool)
+        {
+            return;
+        }
+        // Zero newly exposed GPU slots before publishing them so masked attention tails cannot
+        // observe stale NaN/Inf bytes left over in recycled physical pages (e.g. FP8 KV caches).
+        TemporaryCudaStream zeroStream({});
+        for (PoolIndex poolIdx{0}; poolIdx < sizes.size(); ++poolIdx)
+        {
+            if (pg.poolMedium(poolIdx) != CacheTier::GPU_MEM)
+            {
+                continue;
+            }
+            size_t const sz = sizes[poolIdx];
+            if (slotMap == nullptr)
+            {
+                auto const addr
+                    = std::get<MemAddress>(pg.slotAddress(allocator.slotIdOf(LocalSlotIndex{fromLocal})).at(poolIdx));
+                size_t const bytes = slotCountToSizeT(toLocal - fromLocal) * sz;
+                cuCheck(cuMemsetD8Async(static_cast<CUdeviceptr>(addr), 0, bytes, zeroStream.get()));
+                continue;
+            }
+            // Localized group: zero contiguous runs one SlotIdMap chunk at a time.
+            SlotCount const chunkSlots = slotMap->chunkSize();
+            SlotCount cur = fromLocal;
+            while (cur < toLocal)
+            {
+                SlotCount const chunkEnd = std::min(toLocal, ((cur / chunkSlots) + 1) * chunkSlots);
+                auto const addr
+                    = std::get<MemAddress>(pg.slotAddress(allocator.slotIdOf(LocalSlotIndex{cur})).at(poolIdx));
+                size_t const bytes = slotCountToSizeT(chunkEnd - cur) * sz;
+                cuCheck(cuMemsetD8Async(static_cast<CUdeviceptr>(addr), 0, bytes, zeroStream.get()));
+                cur = chunkEnd;
+            }
+        }
+        cuCheck(cuStreamSynchronize(zeroStream.get()));
+    };
+
+    auto const tryExpand = [&](SlotCount candidate) -> bool
+    {
+        try
+        {
+            // Transactional synchronous expand: confirms host fills inside the rollback scope so a
+            // failed sparse or host expansion rolls back earlier dense GPU pools and discards only
+            // the speculative host tail without poisoning existing prefix slots.
+            pg.tryExpandPoolsSync(candidate, localityDomainId);
+            try
+            {
+                zeroGpuSlotRange(achieved, candidate);
+                pg.slotAllocator(localityDomainId).expand(candidate);
+            }
+            catch (...)
+            {
+                pg.shrinkPoolsLive(achieved, localityDomainId);
+                throw;
+            }
+            return true;
+        }
+        catch (OutOfMemoryError const&)
+        {
+            if (pg.cacheTier() == CacheTier::GPU_MEM && mGpuPhysMemAllocator != nullptr)
+            {
+                mGpuPhysMemAllocator->clear();
+            }
+            return false;
+        }
+        catch (OutOfPagesError const&)
+        {
+            if (pg.cacheTier() == CacheTier::GPU_MEM && mGpuPhysMemAllocator != nullptr)
+            {
+                mGpuPhysMemAllocator->clear();
+            }
+            return false;
+        }
+        catch (RemoteMemError const&)
+        {
+            return false;
+        }
+    };
+
+    if (tryExpand(targetNumSlots))
+    {
+        return targetNumSlots;
+    }
+
+    // Binary search for the largest slot count in (oldSlots, targetNumSlots) that fits.
+    // A failed tryExpand rolls back its pools transactionally without touching the allocator, so the
+    // allocator stays at `achieved` while we probe higher counts.
+    SlotCount hi = targetNumSlots;
+    while (achieved + SlotCount{1} < hi)
+    {
+        SlotCount const mid = achieved + ((hi - achieved) / 2);
+        if (tryExpand(mid))
+        {
+            achieved = mid;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    return achieved;
+}
+
 void StorageManager::validateReleaseMemory(
     std::set<Page const*> const& requiredPages, std::set<Page const*> const& retiringPages) const
 {
@@ -5202,7 +5338,7 @@ void StorageManager::materializeMemory(bool zero)
             for (PoolGroupIndex pgIdx{0}; pgIdx < slotCounts[level].size(); ++pgIdx)
             {
                 auto const capacity = slotCounts[level][pgIdx];
-                // Completed groups survive a retry; individual pools also keep successful allocations.
+                // Completed groups survive a retry; each pool group resizes transactionally.
                 if (poolGroup(level, pgIdx).numSlots() < capacity)
                 {
                     expandPoolGroup(level, pgIdx, capacity);
@@ -5364,6 +5500,751 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     pg.resizePools(newNumSlots, localityDomainId);
 }
 
+SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
+    CacheLevel level, PoolGroupIndex pgIdx, SlotCount minTargetSlots, LocalityDomainId localityDomainId)
+{
+    refreshRetention();
+    auto& pg = poolGroup(level, pgIdx);
+    auto& allocator = pg.slotAllocator(localityDomainId);
+    SlotCount const currentSlots = pg.numSlots(localityDomainId);
+    if (minTargetSlots >= currentSlots)
+    {
+        return currentSlots;
+    }
+
+    // Snap `slots` upward to the largest slot count covered by the same primary-medium physical
+    // chunks (capped at `currentSlots`), and also respect live host registration boundaries so a
+    // shrink never unregisters and re-registers a live prefix under memory pressure.
+    auto const snapShrinkCutoff = [&](SlotCount slots) -> SlotCount
+    {
+        SlotCount snapped = slots;
+        CacheTier const primaryMedium = pg.cacheTier();
+        size_t const gran = pg.poolSizeGranularity(primaryMedium);
+        auto const& sizes = slotSize(level, pgIdx);
+        while (snapped > 0 && snapped < currentSlots)
+        {
+            SlotCount next = snapped;
+            SlotCount freeRunMax = currentSlots;
+            for (PoolIndex poolIdx{0}; poolIdx < sizes.size(); ++poolIdx)
+            {
+                if (pg.poolMedium(poolIdx) != primaryMedium)
+                {
+                    continue;
+                }
+                size_t const sz = sizes[poolIdx];
+                size_t const alignedBytes = roundUp(slotCountToSizeT(next) * sz, gran);
+                freeRunMax = std::min(freeRunMax, slotCountValueFromSize(alignedBytes / sz));
+            }
+            next = std::max(next, freeRunMax);
+            // Keep live CUDA host registrations intact on host tiers and sparse hot pools.
+            if (next < currentSlots && pg.numLocalityDomains() == 1)
+            {
+                next = std::min(currentSlots, pg.safeLiveShrinkSlots(next));
+            }
+            if (next <= snapped)
+            {
+                break;
+            }
+            snapped = next;
+        }
+        return snapped;
+    };
+
+    SlotCount const activeSlots = allocator.numActiveSlots();
+    if (activeSlots <= minTargetSlots)
+    {
+        SlotCount const safeTarget = snapShrinkCutoff(minTargetSlots);
+        if (safeTarget >= currentSlots)
+        {
+            return currentSlots;
+        }
+        auto shrinkGuard = FuncGuard(
+            [&]()
+            {
+                Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
+                    "exception left SlotAllocator and pool backing inconsistent during tail shrink");
+            });
+        allocator.prepareForShrink(safeTarget);
+        allocator.finishShrink();
+        pg.shrinkPoolsLive(safeTarget, localityDomainId);
+        KVCM2_REJECT_IF_POISONED();
+        shrinkGuard.cancel();
+        return safeTarget;
+    }
+
+    // Collect every scheduled DROPPABLE page of this (level, pgIdx, localityDomainId) at
+    // local index >= minTargetSlots. Any occupied slot in [minTargetSlots, activeSlots) that is
+    // not covered by a DROPPABLE page (or by a retained copy that we drop below) is immovable
+    // (HELD or LOCKED) and establishes a hard lower bound for a non-relocating tail shrink.
+    std::optional<LocalityDomainId> const domainFilter
+        = pg.numLocalityDomains() == 1 ? std::nullopt : std::optional<LocalityDomainId>{localityDomainId};
+    auto const inScope
+        = [&](Page const& page) { return !domainFilter.has_value() || page.localityDomainId() == domainFilter; };
+
+    auto& ctrl = mLevels.at(level).controller;
+    std::vector<std::pair<LocalSlotIndex, SharedPtr<Page>>> droppableTailPages;
+    std::vector<bool> isDroppableTail(slotCountToSizeT(activeSlots - minTargetSlots), false);
+    {
+        auto gen = ctrl.pageGenerator(pgIdx);
+        while (auto const* pagePtr = gen())
+        {
+            Page const& page = **pagePtr;
+            // Only pages owned solely by the eviction queue (useCount == 1) will actually be
+            // destroyed and release their slot when excluded from eviction.
+            if (page.status() != PageStatus::DROPPABLE || pagePtr->useCount() != 1 || !inScope(page))
+            {
+                continue;
+            }
+            auto const local = allocator.localIndexOf(page.slotId());
+            TLLM_CHECK_DEBUG(local.has_value());
+            if (!local.has_value() || *local < minTargetSlots || *local >= activeSlots)
+            {
+                continue;
+            }
+            droppableTailPages.emplace_back(*local, *pagePtr);
+            isDroppableTail[slotCountToSizeT(SlotCount{local->value()} - minTargetSlots)] = true;
+        }
+    }
+
+    // Unreserved retained copies at this (level, pgIdx, localityDomainId) are duplicates and can
+    // be dropped when they occupy tail slots; reserved copies are immovable.
+    std::vector<RetainedCopyList::iterator> tailRetainedCopies;
+    if (numRetainedCopies(level, pgIdx) > 0)
+    {
+        for (auto it = mRetainedCopies.begin(); it != mRetainedCopies.end(); ++it)
+        {
+            if (it->level != level || it->pgIdx != pgIdx || it->reserved)
+            {
+                continue;
+            }
+            auto const local = allocator.localIndexOf(it->slot.slotId());
+            if (!local.has_value() || *local < minTargetSlots || *local >= activeSlots)
+            {
+                continue;
+            }
+            tailRetainedCopies.push_back(it);
+            isDroppableTail[slotCountToSizeT(SlotCount{local->value()} - minTargetSlots)] = true;
+        }
+    }
+
+    // Precompute once per block the minimum local slot in its radix-tree subtree (or -1 if any
+    // page in the subtree is immovable / outside this pool group/level/domain). This lets cutoff
+    // propagation run in O(N log N) without re-walking radix subtrees on every cutoff raise.
+    constexpr SlotCount kImmovableSubtree = -1;
+    std::unordered_map<Block const*, SlotCount> subtreeMinSlot;
+    std::vector<std::pair<Block const*, bool>> dfsStack;
+    auto const computeSubtreeMinSlot = [&](Block const* root) -> SlotCount
+    {
+        if (auto it = subtreeMinSlot.find(root); it != subtreeMinSlot.end())
+        {
+            return it->second;
+        }
+        dfsStack.clear();
+        dfsStack.emplace_back(root, false);
+        while (!dfsStack.empty())
+        {
+            auto const [curr, childrenDone] = dfsStack.back();
+            dfsStack.pop_back();
+            if (subtreeMinSlot.find(curr) != subtreeMinSlot.end())
+            {
+                continue;
+            }
+            if (!childrenDone)
+            {
+                SlotCount selfMin = activeSlots;
+                bool ok = true;
+                for (LifeCycleId lcIdx{0}; lcIdx < curr->storage.size(); ++lcIdx)
+                {
+                    CommittedPage const* other = curr->storage[lcIdx];
+                    if (other == nullptr)
+                    {
+                        continue;
+                    }
+                    if (other->cacheLevel != level || getPoolGroupIndex(level, other->lifeCycle) != pgIdx
+                        || other->status() != PageStatus::DROPPABLE || !inScope(*other))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    auto const otherLocal = allocator.localIndexOf(other->slotId());
+                    if (!otherLocal.has_value() || *otherLocal < minTargetSlots || *otherLocal >= activeSlots
+                        || !isDroppableTail[slotCountToSizeT(SlotCount{otherLocal->value()} - minTargetSlots)])
+                    {
+                        ok = false;
+                        break;
+                    }
+                    selfMin = std::min(selfMin, SlotCount{otherLocal->value()});
+                }
+                if (!ok)
+                {
+                    subtreeMinSlot.emplace(curr, kImmovableSubtree);
+                    continue;
+                }
+                if (curr->next.empty())
+                {
+                    subtreeMinSlot.emplace(curr, selfMin);
+                    continue;
+                }
+                dfsStack.emplace_back(curr, true);
+                for (auto const& [_, child] : curr->next)
+                {
+                    if (subtreeMinSlot.find(child.get()) == subtreeMinSlot.end())
+                    {
+                        dfsStack.emplace_back(child.get(), false);
+                    }
+                }
+            }
+            else
+            {
+                SlotCount minVal = activeSlots;
+                for (LifeCycleId lcIdx{0}; lcIdx < curr->storage.size(); ++lcIdx)
+                {
+                    CommittedPage const* other = curr->storage[lcIdx];
+                    if (other != nullptr)
+                    {
+                        auto const otherLocal = allocator.localIndexOf(other->slotId());
+                        minVal = std::min(minVal, SlotCount{otherLocal->value()});
+                    }
+                }
+                for (auto const& [_, child] : curr->next)
+                {
+                    auto const it = subtreeMinSlot.find(child.get());
+                    if (it == subtreeMinSlot.end() || it->second == kImmovableSubtree)
+                    {
+                        minVal = kImmovableSubtree;
+                        break;
+                    }
+                    minVal = std::min(minVal, it->second);
+                }
+                subtreeMinSlot.emplace(curr, minVal);
+            }
+        }
+        return subtreeMinSlot[root];
+    };
+
+    // Collect (minDescendantSlot, candidateLocalSlot) for candidates whose unlink removes a
+    // subtree. Sorting by minDescendantSlot ascending allows single-pass sweep propagation as
+    // `newNumSlots` rises monotonically: once minDescendantSlot < newNumSlots, candidateLocalSlot
+    // becomes immovable (raising newNumSlots to at least candidateLocalSlot + 1).
+    std::vector<std::pair<SlotCount, SlotCount>> subtreeConstraints;
+    for (auto const& [local, page] : droppableTailPages)
+    {
+        if (!page->isCommitted())
+        {
+            continue;
+        }
+        auto const& committed = static_cast<CommittedPage const&>(*page);
+        Block const* blk = committed.block;
+        if (blk == nullptr || blk->isOrphan())
+        {
+            continue;
+        }
+        if (!Block::unlinkRemovesSubtree(*blk, mLifeCycles.getLifeCycle(page->lifeCycle)))
+        {
+            continue;
+        }
+        SlotCount const minDesc = computeSubtreeMinSlot(blk);
+        if (minDesc == kImmovableSubtree)
+        {
+            isDroppableTail[slotCountToSizeT(SlotCount{local.value()} - minTargetSlots)] = false;
+        }
+        else if (minDesc < local.value())
+        {
+            subtreeConstraints.emplace_back(minDesc, SlotCount{local.value()});
+        }
+    }
+    std::sort(subtreeConstraints.begin(), subtreeConstraints.end());
+
+    // Initial cutoff from inherently immovable occupied slots.
+    SlotCount newNumSlots = minTargetSlots;
+    for (SlotCount local = activeSlots - 1; local >= minTargetSlots; --local)
+    {
+        if (allocator.isOccupiedLocal(LocalSlotIndex{local})
+            && !isDroppableTail[slotCountToSizeT(local - minTargetSlots)])
+        {
+            newNumSlots = local + 1;
+            break;
+        }
+    }
+    newNumSlots = snapShrinkCutoff(newNumSlots);
+    if (newNumSlots >= currentSlots)
+    {
+        return currentSlots;
+    }
+
+    // Single linear sweep over sorted subtreeConstraints: every constraint is visited at most once.
+    for (size_t idx = 0; idx < subtreeConstraints.size() && subtreeConstraints[idx].first < newNumSlots;)
+    {
+        SlotCount nextCutoff = newNumSlots;
+        while (idx < subtreeConstraints.size() && subtreeConstraints[idx].first < newNumSlots)
+        {
+            SlotCount const candLocal = subtreeConstraints[idx].second;
+            nextCutoff = std::max(nextCutoff, candLocal + 1);
+            ++idx;
+        }
+        if (nextCutoff > newNumSlots)
+        {
+            newNumSlots = snapShrinkCutoff(nextCutoff);
+            if (newNumSlots >= currentSlots)
+            {
+                return currentSlots;
+            }
+        }
+    }
+
+    // Pre-allocate all temporary drop containers BEFORE mutating `allocator`, so an OOM while
+    // preparing the lists cannot leave `allocator` with a pending shrink.
+    std::vector<SharedPtr<Page>> toDrop;
+    toDrop.reserve(droppableTailPages.size());
+    for (auto& [local, page] : droppableTailPages)
+    {
+        if (local >= newNumSlots)
+        {
+            toDrop.push_back(std::move(page));
+        }
+    }
+    droppableTailPages.clear();
+
+    std::vector<SharedPtr<Page>> excluded;
+    excluded.reserve(toDrop.size());
+
+    // Hand off host pages (which may allocate or copy) before touching allocator state.
+    if (!toDrop.empty() && level != kHotLevel)
+    {
+        _handOffEvictedPages(toDrop, level);
+    }
+
+    // From prepareForShrink through shrinkPoolsLive, leaving an unfinished shrink or mismatched
+    // allocator/backing capacity would corrupt future allocations and accounting. Poison KVCM2 if
+    // an unexpected exception escapes before both the allocator and pool backing are updated.
+    auto shrinkGuard = FuncGuard(
+        [&]()
+        {
+            Poison::set("StorageManager::shrinkPoolGroupTailNoRelocate",
+                "exception left SlotAllocator and pool backing inconsistent during tail shrink");
+        });
+
+    allocator.prepareForShrink(newNumSlots);
+
+    // Reclaim unreserved retained copies in [newNumSlots, activeSlots).
+    for (auto it : tailRetainedCopies)
+    {
+        auto const local = allocator.localIndexOf(it->slot.slotId());
+        if (local.has_value() && *local >= newNumSlots)
+        {
+            eraseRetainedCopy(it);
+            ++mDiskCopyCounters.reclaimed;
+        }
+    }
+
+    if (!toDrop.empty())
+    {
+        for (auto& page : toDrop)
+        {
+            if (page->scheduledForEviction())
+            {
+                excludeFromEviction(*page);
+                excluded.push_back(std::move(page));
+            }
+        }
+        toDrop.clear();
+        recordDroppedPages(excluded);
+        // Dropping `excluded` destroys each DROPPABLE page (and any subtree pages pruned with it),
+        // releasing its slot into `allocator`'s overflow list.
+        excluded.clear();
+    }
+
+    allocator.finishShrink();
+    pg.shrinkPoolsLive(newNumSlots, localityDomainId);
+    KVCM2_REJECT_IF_POISONED();
+    shrinkGuard.cancel();
+    return newNumSlots;
+}
+
+bool StorageManager::adjustCacheLevelBestEfforts(CacheLevel level, size_t targetQuota,
+    TypedVec<PoolGroupIndex, float> const& ratioList, TypedVec<PoolGroupIndex, SlotCount> const& extraMinSlots)
+{
+    auto& lvlStorage = *mLevels.at(level).storage;
+    CacheTier const tier = lvlStorage.cacheTier();
+    size_t const granularity = lvlStorage.poolSizeGranularity(tier);
+    int const numDomains = lvlStorage.numLocalityDomains();
+    PoolGroupIndex const numPg = lvlStorage.numPoolGroups();
+    size_t const beforeQuota = lvlStorage.roundedNumBytes(tier);
+
+    auto const hasSavedDeficit = [&]() -> bool
+    {
+        auto const it = mBestEffortRestoreTargets.find(level);
+        if (it == mBestEffortRestoreTargets.end() || it->second.size() != numPg)
+        {
+            return false;
+        }
+        for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+        {
+            if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
+            {
+                continue;
+            }
+            for (LocalityDomainId d{0}; d < numDomains; ++d)
+            {
+                if (lvlStorage.numSlots(pgIdx, d) < it->second[pgIdx][d])
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    // Round down to the allocation granularity for both single- and multi-domain levels so the
+    // target stays at or below the request and repeated unaligned calls target the same value
+    // (this does not guarantee the shrink reaches that target or make a repeat a no-op).
+    size_t const requestedPerDomain = roundDown(targetQuota / static_cast<size_t>(numDomains), granularity);
+    size_t const requestedTotal = requestedPerDomain * static_cast<size_t>(numDomains);
+    if (requestedTotal == beforeQuota && !hasSavedDeficit())
+    {
+        return true;
+    }
+
+    size_t const minQuota = minQuotaForLevel(level);
+    auto const maxQuota = lvlStorage.maxQuota();
+    size_t clampedPerDomain = std::max(requestedPerDomain, minQuota);
+    if (maxQuota.has_value())
+    {
+        clampedPerDomain = std::min(clampedPerDomain, *maxQuota);
+    }
+
+    auto const minSlots = _minSlotsFor(level);
+    auto const slotSizes = lvlStorage.slotSizeLists();
+    auto const secondBudget = _secondaryBudget(lvlStorage);
+    FixedSlotCounts const& fixedSlots = level == kHotLevel ? mFixedSlots : FixedSlotCounts{};
+
+    // Release GPU VMM handles even if an intermediate step throws so freed chunks are not
+    // stranded in PooledPhysMemAllocator.
+    auto clearGpuPool = FuncGuard(
+        [&]()
+        {
+            if (tier == CacheTier::GPU_MEM)
+            {
+                TLLM_CHECK_DEBUG(mGpuPhysMemAllocator);
+                mGpuPhysMemAllocator->clear();
+            }
+        });
+
+    if (requestedTotal < beforeQuota)
+    {
+        // Build the complete pre-shrink snapshot locally and install it into
+        // mBestEffortRestoreTargets BEFORE shrinking any backing, so an allocation failure cannot
+        // lose the original capacities after backing has already been released.
+        auto restoreIt = mBestEffortRestoreTargets.find(level);
+        bool insertedSnapshot = false;
+        if (restoreIt == mBestEffortRestoreTargets.end())
+        {
+            TypedVec<PoolGroupIndex, TypedVec<LocalityDomainId, SlotCount>> preShrinkSnapshot;
+            preShrinkSnapshot.reserve(numPg);
+            for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+            {
+                TypedVec<LocalityDomainId, SlotCount> domainSlots;
+                domainSlots.reserve(LocalityDomainId{numDomains});
+                for (LocalityDomainId d{0}; d < numDomains; ++d)
+                {
+                    domainSlots.push_back(lvlStorage.numSlots(pgIdx, d));
+                }
+                preShrinkSnapshot.push_back(std::move(domainSlots));
+            }
+            std::tie(restoreIt, insertedSnapshot)
+                = mBestEffortRestoreTargets.emplace(level, std::move(preShrinkSnapshot));
+        }
+
+        // Shrink only: per locality domain, split that domain's equal share of the request by the
+        // domain's current pool-group ratio, with floors (including extraMinSlots) taken off the
+        // top. A group stopped by a HELD/LOCKED tail slot, live host registration, or cross-domain
+        // / cross-level / descendant-bearing chain keeps its excess for this call; a repeated call
+        // re-splits by the updated ratio and cuts again down to floors.
+        bool anyShrank = false;
+        std::exception_ptr shrinkFailure;
+        auto const recordRecoverableShrinkFailure = [&](std::exception const& e)
+        {
+            if (Poison::poisoned())
+            {
+                throw;
+            }
+            TLLM_LOG_WARNING(
+                "Best-efforts shrink of cache level %d encountered recoverable error: %s", level.value(), e.what());
+            shrinkFailure = std::current_exception();
+        };
+        for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains && shrinkFailure == nullptr;
+             ++localityDomainId)
+        {
+            TypedVec<PoolGroupIndex, SlotCount> domainCounts(numPg, 0);
+            TypedVec<PoolGroupIndex, SlotCount> domainFloors(numPg, 0);
+            for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+            {
+                SlotCount const cur = lvlStorage.numSlots(pgIdx, localityDomainId);
+                domainCounts[pgIdx] = cur;
+                if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
+                {
+                    domainFloors[pgIdx] = minSlots[pgIdx];
+                }
+                else
+                {
+                    SlotCount floorSlots = minSlots[pgIdx];
+                    if (pgIdx < extraMinSlots.size())
+                    {
+                        floorSlots = std::max(floorSlots, extraMinSlots[pgIdx]);
+                    }
+                    // Cap each floor at the group's current size so a floor above current capacity
+                    // does not steal budget from other elastic groups during a shrink-only pass.
+                    domainFloors[pgIdx] = std::min(floorSlots, cur);
+                }
+            }
+            size_t const domainMinQuota = minQuotaForLevel(slotSizes, granularity, domainFloors, secondBudget);
+            size_t const domainQuota = std::max(clampedPerDomain, domainMinQuota);
+            auto const domainRatio
+                = numDomains == 1 ? ratioList : normalizeToRatio(lvlStorage.allMediaBytes(domainCounts));
+            auto const domainTargets = CacheLevelStorage::ratioToSlotCountList(
+                domainQuota, slotSizes, domainRatio, granularity, domainFloors, secondBudget, fixedSlots);
+
+            for (PoolGroupIndex pgIdx{0}; pgIdx < numPg && shrinkFailure == nullptr; ++pgIdx)
+            {
+                if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
+                {
+                    continue;
+                }
+                SlotCount const prevSlots = domainCounts[pgIdx];
+                SlotCount const target = domainTargets[pgIdx];
+                if (target < prevSlots)
+                {
+                    try
+                    {
+                        SlotCount const newSlots
+                            = shrinkPoolGroupTailNoRelocate(level, pgIdx, target, localityDomainId);
+                        if (newSlots < prevSlots)
+                        {
+                            anyShrank = true;
+                        }
+                    }
+                    catch (OutOfMemoryError const& e)
+                    {
+                        recordRecoverableShrinkFailure(e);
+                    }
+                    catch (OutOfPagesError const& e)
+                    {
+                        recordRecoverableShrinkFailure(e);
+                    }
+                    catch (RemoteMemError const& e)
+                    {
+                        recordRecoverableShrinkFailure(e);
+                    }
+                }
+            }
+        }
+        clearGpuPool.run();
+        size_t const afterQuota = lvlStorage.roundedNumBytes(tier);
+        if (insertedSnapshot && !anyShrank && afterQuota >= beforeQuota)
+        {
+            mBestEffortRestoreTargets.erase(restoreIt);
+        }
+        if (afterQuota <= requestedTotal || afterQuota < beforeQuota)
+        {
+            return true;
+        }
+        if (shrinkFailure != nullptr)
+        {
+            std::rethrow_exception(shrinkFailure);
+        }
+        return false;
+    }
+
+    // Expand only: grow each (poolGroup, domain) upward without shrinking or relocating any group,
+    // and without letting the level total exceed the effective quota budget. If an earlier
+    // best-effort shrink saved per-(group, domain) pre-shrink targets, repay those deficit groups
+    // first (proportionally scaled when the budget is below the saved pre-shrink total) before
+    // growing any group above its saved target.
+    size_t const levelBudget = clampedPerDomain * static_cast<size_t>(numDomains);
+    size_t currentTotal = beforeQuota;
+    auto const paidPools = CacheLevelStorage::poolsPaidByQuota(slotSizes, secondBudget);
+    auto const secondaryMedium = lvlStorage.secondaryMedium();
+    bool const hasSecondaryBudget = secondaryMedium.has_value() && secondBudget.has_value()
+        && secondBudget->quota.has_value() && secondBudget->granularity > 0;
+    size_t const secondaryLevelBudget = hasSecondaryBudget ? *secondBudget->quota : 0;
+    size_t currentSecondaryTotal = hasSecondaryBudget ? lvlStorage.roundedNumBytes(*secondaryMedium) : 0;
+    bool grewAnySlots = false;
+    bool anyExpandFellShort = false;
+    std::exception_ptr expandFailure;
+    auto const recordRecoverableExpandFailure = [&](std::exception const& e)
+    {
+        if (Poison::poisoned())
+        {
+            throw;
+        }
+        TLLM_LOG_WARNING(
+            "Best-efforts expand of cache level %d encountered recoverable error: %s", level.value(), e.what());
+        expandFailure = std::current_exception();
+        anyExpandFellShort = true;
+    };
+
+    auto const expandToward = [&](PoolGroupIndex pgIdx, LocalityDomainId localityDomainId, SlotCount targetSlots)
+    {
+        if (expandFailure != nullptr)
+        {
+            return;
+        }
+        auto const& pg = lvlStorage.poolGroup(pgIdx);
+        SlotCount const currentSlots = lvlStorage.numSlots(pgIdx, localityDomainId);
+        // Allow free-run slot growth when currentTotal == levelBudget (adds 0 primary-tier bytes).
+        if (targetSlots <= currentSlots || currentTotal > levelBudget)
+        {
+            return;
+        }
+        size_t const curDomainBytes = pg.roundedBytesWith(currentSlots, tier);
+        size_t const remainingBudget = levelBudget - currentTotal;
+        size_t const maxDomainBytes = curDomainBytes + remainingBudget;
+        if (pg.roundedBytesWith(targetSlots, tier) > maxDomainBytes)
+        {
+            auto const [cappedSlots, _] = CacheLevelStorage::grainsToSlots(
+                maxDomainBytes / granularity, slotSizes[pgIdx], paidPools[pgIdx], granularity);
+            targetSlots = std::min(targetSlots, cappedSlots);
+        }
+        size_t const curSecondaryBytes = hasSecondaryBudget ? pg.roundedBytesWith(currentSlots, *secondaryMedium) : 0;
+        if (hasSecondaryBudget && !secondBudget->pools[pgIdx].empty())
+        {
+            if (currentSecondaryTotal > secondaryLevelBudget)
+            {
+                return;
+            }
+            size_t const remainingSecondary = secondaryLevelBudget - currentSecondaryTotal;
+            size_t const maxSecondaryBytes = curSecondaryBytes + remainingSecondary;
+            if (pg.roundedBytesWith(targetSlots, *secondaryMedium) > maxSecondaryBytes)
+            {
+                auto const [cappedSecondarySlots, _]
+                    = CacheLevelStorage::grainsToSlots(maxSecondaryBytes / secondBudget->granularity, slotSizes[pgIdx],
+                        secondBudget->pools[pgIdx], secondBudget->granularity);
+                targetSlots = std::min(targetSlots, cappedSecondarySlots);
+            }
+        }
+        if (targetSlots > currentSlots)
+        {
+            try
+            {
+                SlotCount const achieved = expandPoolGroupBestEfforts(level, pgIdx, targetSlots, localityDomainId);
+                if (achieved < targetSlots)
+                {
+                    anyExpandFellShort = true;
+                }
+                if (achieved > currentSlots)
+                {
+                    grewAnySlots = true;
+                }
+                currentTotal += pg.roundedBytesWith(achieved, tier) - curDomainBytes;
+                if (hasSecondaryBudget)
+                {
+                    currentSecondaryTotal += pg.roundedBytesWith(achieved, *secondaryMedium) - curSecondaryBytes;
+                }
+            }
+            catch (OutOfMemoryError const& e)
+            {
+                recordRecoverableExpandFailure(e);
+            }
+            catch (OutOfPagesError const& e)
+            {
+                recordRecoverableExpandFailure(e);
+            }
+            catch (RemoteMemError const& e)
+            {
+                recordRecoverableExpandFailure(e);
+            }
+        }
+    };
+
+    bool repaidAllSavedTargets = true;
+    auto const restoreIt = mBestEffortRestoreTargets.find(level);
+    if (restoreIt != mBestEffortRestoreTargets.end() && restoreIt->second.size() == numPg)
+    {
+        size_t savedTotalBytes = 0;
+        for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+        {
+            auto const& pg = lvlStorage.poolGroup(pgIdx);
+            for (LocalityDomainId d{0}; d < numDomains; ++d)
+            {
+                savedTotalBytes += pg.roundedBytesWith(restoreIt->second[pgIdx][d], tier);
+            }
+        }
+        bool const partialRestore = levelBudget < savedTotalBytes;
+        TypedVec<LocalityDomainId, TypedVec<PoolGroupIndex, SlotCount>> scaledTargetsByDomain;
+        if (partialRestore)
+        {
+            scaledTargetsByDomain.reserve(LocalityDomainId{numDomains});
+            for (LocalityDomainId d{0}; d < numDomains; ++d)
+            {
+                TypedVec<PoolGroupIndex, SlotCount> savedRow(numPg, 0);
+                for (PoolGroupIndex pgIdx{0}; pgIdx < numPg; ++pgIdx)
+                {
+                    savedRow[pgIdx] = restoreIt->second[pgIdx][d];
+                }
+                auto const savedRatio = normalizeToRatio(lvlStorage.allMediaBytes(savedRow));
+                scaledTargetsByDomain.push_back(slotCountsForLevel(level, clampedPerDomain, savedRatio));
+            }
+        }
+
+        for (PoolGroupIndex pgIdx{0}; pgIdx < numPg && expandFailure == nullptr; ++pgIdx)
+        {
+            if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
+            {
+                continue;
+            }
+            for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains && expandFailure == nullptr;
+                 ++localityDomainId)
+            {
+                SlotCount const savedTarget = restoreIt->second[pgIdx][localityDomainId];
+                SlotCount const stepTarget = partialRestore
+                    ? std::min(savedTarget, scaledTargetsByDomain[localityDomainId][pgIdx])
+                    : savedTarget;
+                expandToward(pgIdx, localityDomainId, stepTarget);
+                if (lvlStorage.numSlots(pgIdx, localityDomainId) < savedTarget)
+                {
+                    repaidAllSavedTargets = false;
+                }
+            }
+        }
+        if (expandFailure == nullptr && repaidAllSavedTargets)
+        {
+            mBestEffortRestoreTargets.erase(restoreIt);
+        }
+    }
+
+    // If all saved pre-shrink targets were restored (or none were recorded) and budget remains,
+    // grow groups toward `growSlots` for requests above the prior baseline.
+    if (expandFailure == nullptr && repaidAllSavedTargets && currentTotal < levelBudget)
+    {
+        auto const growSlots = slotCountsForLevel(level, clampedPerDomain, lvlStorage.ratioList());
+        for (PoolGroupIndex pgIdx{0}; pgIdx < growSlots.size() && expandFailure == nullptr; ++pgIdx)
+        {
+            if (level == kHotLevel && mFixedSlots[pgIdx].has_value())
+            {
+                continue;
+            }
+            for (LocalityDomainId localityDomainId{0}; localityDomainId < numDomains && expandFailure == nullptr;
+                 ++localityDomainId)
+            {
+                expandToward(pgIdx, localityDomainId, growSlots[pgIdx]);
+            }
+        }
+    }
+    clearGpuPool.run();
+    KVCM2_REJECT_IF_POISONED();
+    size_t const afterQuota = lvlStorage.roundedNumBytes(tier);
+    bool const succeeded = (afterQuota <= levelBudget)
+        && ((afterQuota >= requestedTotal && !anyExpandFellShort) || afterQuota > beforeQuota || grewAnySlots);
+    if (succeeded)
+    {
+        return true;
+    }
+    if (expandFailure != nullptr)
+    {
+        std::rethrow_exception(expandFailure);
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // adjustCacheLevel — mirrors Python _storage_manager.py::adjust_cache_level
 // ---------------------------------------------------------------------------
@@ -5415,6 +6296,9 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     }
 
     TLLM_CHECK_DEBUG(isLastLevel(level) || persistentPages == nullptr);
+
+    // Validation succeeded and this strict resize is about to supersede the level layout.
+    mBestEffortRestoreTargets.erase(level);
 
     // Domains are resized one at a time and a failure leaves the already resized ones at the new
     // capacity, so each (pool group, domain) pair is compared against its own current capacity:

@@ -4340,12 +4340,13 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
             w2_alpha_b12x = w2_w_scale_2.to(torch.float32).contiguous()
             fc2_input_scale_b12x = None
         else:
-            w1_alpha_b12x = ((1.0 / module.fc31_input_scale).expand(
+            fc31_input_scale: torch.Tensor = module.fc31_input_scale
+            fc2_input_scale: torch.Tensor = module.fc2_input_scale
+            w1_alpha_b12x = ((1.0 / fc31_input_scale).expand(
                 module.num_experts).to(torch.float32).contiguous())
-            w2_alpha_b12x = ((1.0 / module.fc2_input_scale).expand(
+            w2_alpha_b12x = ((1.0 / fc2_input_scale).expand(
                 module.num_experts).to(torch.float32).contiguous())
-            fc2_input_scale_b12x = (1.0 / module.fc2_input_scale).to(
-                torch.float32)
+            fc2_input_scale_b12x = (1.0 / fc2_input_scale).to(torch.float32)
 
         # TRT-LLM packs 16 FP4 values per int64. flashinfer's internal
         # ``view(torch.float4_e2m1fn_x2)`` requires byte-contiguous storage

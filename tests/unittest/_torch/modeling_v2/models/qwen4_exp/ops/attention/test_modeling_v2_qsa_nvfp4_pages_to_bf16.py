@@ -125,10 +125,9 @@ _QWEN4_CELLS = (
     ),
 )
 
-#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
-#: directory.
+#: The shapes the Qwen4 BF16 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory (`qwen4_35b_a3b_fp8__sm_103__default` calls `qsa_nvfp4_pages_to_bf16__prefill`).
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
-    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
     "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
 }
 

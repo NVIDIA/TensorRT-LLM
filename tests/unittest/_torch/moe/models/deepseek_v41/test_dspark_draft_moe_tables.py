@@ -39,8 +39,13 @@ def _combined(parts, rows):
 @torch.inference_mode()
 def test_draft_moe_on_route_kernel_tables(monkeypatch):
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import MxE4m3MxE2m1BlockScaleMoERunner
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import _MOE_CUTE_FC2_ROWS
     from tensorrt_llm._torch.models.modeling_dspark_v41 import _enable_dspark_draft_moe
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    other = torch.nn.Identity()
+    _enable_dspark_draft_moe(other)
+    assert not getattr(other, "sm103_draft_moe", False)
 
     on_tables = []
     cute_calls = []
@@ -54,6 +59,7 @@ def test_draft_moe_on_route_kernel_tables(monkeypatch):
         on_tables.append(
             (
                 self.do_finalize,
+                self.sm103_draft_moe,
                 routing_tables is not None and tactic[0] in kw.get("routing_tiles", ()),
             )
         )
@@ -119,6 +125,9 @@ def test_draft_moe_on_route_kernel_tables(monkeypatch):
             )
             if opt_in:
                 _enable_dspark_draft_moe(moe)
+            assert moe.backend.sm103_draft_moe is opt_in
+            if opt_in:
+                assert moe.backend.cute_fc2_rows == _MOE_CUTE_FC2_ROWS
             moe.load_weights([weights])
             moe.post_load_weights()
             modules[opt_in] = moe
@@ -149,15 +158,17 @@ def test_draft_moe_on_route_kernel_tables(monkeypatch):
                     and decode_moe.fc2_cubin_tile_k(kernel, native.act_type, list(tactic), mx=True)
                     is not None
                 )
+            on_tables.clear()
             expected = run(plain)
             expected_rows = _combined(run(plain, False), m)
+            assert on_tables == [(True, False, False), (False, False, False)]
             on_tables.clear()
             cute_calls.clear()
             assert torch.equal(run(tabled).view(torch.int16), expected.view(torch.int16))
             # Un-finalized, the runner reports the tile it ran so later calls lay out only its table.
             got_rows = _combined(run(tabled, False), m)
             assert torch.equal(got_rows.view(torch.int16), expected_rows.view(torch.int16))
-            assert on_tables == [(True, True), (False, True)]
+            assert on_tables == [(True, True, True), (False, True, True)]
             if m == 5:
                 assert cute_calls == [True]
 
@@ -171,7 +182,7 @@ def test_draft_moe_on_route_kernel_tables(monkeypatch):
             with torch.cuda.graph(graph):
                 captured = run(tabled)
                 captured_parts = run(tabled, False)
-            assert on_tables == [(True, True), (False, True)]
+            assert on_tables == [(True, True, True), (False, True, True)]
             for _ in range(2):
                 x.copy_(torch.randn_like(x))
                 logits.copy_(gate(x))

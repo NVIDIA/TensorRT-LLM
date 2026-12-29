@@ -47,8 +47,14 @@ from test_common.serve.app_factory import AggConfig, isolated_serve_env
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.llmapi.disagg_utils import DisaggClusterConfig, ServerRole
 from tensorrt_llm.serve import _frontend_processes, openai_server
+from tensorrt_llm.serve._base import app_builder
 from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
 from tensorrt_llm.serve._frontend_processes import _watch_attached_frontends
+from tensorrt_llm.serve.api.anthropic.serving import (
+    AnthropicBatchesServing,
+    AnthropicCountTokensServing,
+    AnthropicMessagesServing,
+)
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.multi_frontend import (
     FORWARDED_ROUTES,
@@ -135,12 +141,18 @@ def _attached_server(forwarder: LauncherForwarder) -> OpenAIServer:
     server._enable_runtime_control_endpoints = False
     server.resource_governor = None
     server._launcher_forwarder = forwarder
-    # The order OpenAIServer.__init__ registers them in: the system router
-    # (/health, /version, /v1/models) first, then the launcher forwarding
-    # routes, then the local table.
+    # The order OpenAIServer.__init__ registers them in: the launcher
+    # forwarding routes first, then the routers (system, Anthropic), then the
+    # local table. The routes are enumerated and forwarded, never served
+    # locally, so the Anthropic serving objects get unused collaborators.
     server.app.state.ops_serving_system = SystemServing(model="m", health_probe=lambda: True)
-    attach_routers(server.app, ServerCapabilities.for_role(None))
+    server.app.state.anthropic_serving_messages = AnthropicMessagesServing(backend=None)
+    server.app.state.anthropic_serving_count_tokens = AnthropicCountTokensServing(
+        render_resources=lambda: None
+    )
+    server.app.state.anthropic_serving_batches = AnthropicBatchesServing(runner=None)
     server._register_launcher_forwarding_routes()
+    attach_routers(server.app, ServerCapabilities.for_role(None))
     server.register_routes()
     return server
 
@@ -236,14 +248,14 @@ def test_forwarding_timeout_warns_that_a_delivered_post_can_still_execute(tmp_pa
 
 def _capture_http_servers(monkeypatch: pytest.MonkeyPatch) -> list[uvicorn.Server]:
     servers = []
-    create_server = openai_server.create_uvicorn_server
+    create_server = app_builder.create_uvicorn_server
 
     def capture(config: uvicorn.Config) -> uvicorn.Server:
         server = create_server(config)
         servers.append(server)
         return server
 
-    monkeypatch.setattr(openai_server, "create_uvicorn_server", capture)
+    monkeypatch.setattr(app_builder, "create_uvicorn_server", capture)
     return servers
 
 
@@ -293,7 +305,7 @@ def _isolated_uvicorn_logging(tmp_path: Path) -> Iterator[None]:
 
     try:
         with mock.patch.object(
-            openai_server, "uvicorn", SimpleNamespace(Config=config_without_logging)
+            app_builder, "uvicorn", SimpleNamespace(Config=config_without_logging)
         ):
             yield
     finally:
@@ -467,7 +479,7 @@ def test_cluster_registration_waits_for_attached_affinity_listeners(
     use_disagg_cluster: bool,
 ) -> None:
     captured = []
-    create_server = openai_server.create_uvicorn_server
+    create_server = app_builder.create_uvicorn_server
 
     def capture(config: uvicorn.Config) -> uvicorn.Server:
         server = create_server(config)
@@ -475,7 +487,7 @@ def test_cluster_registration_waits_for_attached_affinity_listeners(
         captured.append(server)
         return server
 
-    monkeypatch.setattr(openai_server, "create_uvicorn_server", capture)
+    monkeypatch.setattr(app_builder, "create_uvicorn_server", capture)
     monkeypatch.setenv("TLLM_FRONTEND_READY_TIMEOUT", "5" if start_attached else "0.1")
 
     async def run() -> None:
@@ -1105,20 +1117,72 @@ def test_watchdog_counts_health_failures_only_after_the_launcher_answered(
     assert len(deaths) == 1 and "failed 2 consecutive" in str(deaths[0])
 
 
-def test_watchdog_notices_a_gone_launcher_process(tmp_path) -> None:
+@pytest.mark.parametrize("health_failures", [3, None])
+def test_watchdog_notices_a_gone_launcher_process(tmp_path, health_failures: int | None) -> None:
     deaths = []
 
     async def run() -> None:
         forwarder = LauncherForwarder(str(tmp_path / "none.sock"))
         try:
             # No process can have pid -1 as our parent: the launcher is gone.
-            watchdog = AttachedFrontendWatchdog(forwarder, -1, deaths.append, ppid_interval_s=0.01)
+            watchdog = AttachedFrontendWatchdog(
+                forwarder,
+                -1,
+                deaths.append,
+                ppid_interval_s=0.01,
+                health_failures=health_failures,
+            )
             await asyncio.wait_for(watchdog.run(), timeout=5)
         finally:
             await forwarder.close()
 
     asyncio.run(run())
     assert len(deaths) == 1 and "exited" in str(deaths[0])
+
+
+def test_watchdog_disables_periodic_health_probe_when_health_failures_is_none(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm.serve import multi_frontend
+
+    path = str(tmp_path / "launcher.sock")
+    deaths: list[BaseException] = []
+    launcher = _FakeLauncher(path, 503)
+    sleeps = 0
+    orig_sleep = asyncio.sleep
+
+    async def _bounded_sleep(_delay: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        await orig_sleep(0)
+        if sleeps >= 5:
+            raise asyncio.CancelledError
+
+    async def run() -> None:
+        forwarder = LauncherForwarder(path)
+        watchdog = AttachedFrontendWatchdog(
+            forwarder,
+            os.getppid(),
+            deaths.append,
+            ppid_interval_s=0.01,
+            health_interval_s=0.0,
+            health_failures=None,
+        )
+        try:
+            await asyncio.wait_for(watchdog.wait_until_ready(), timeout=5)
+            with monkeypatch.context() as mp:
+                mp.setattr(multi_frontend.asyncio, "sleep", _bounded_sleep)
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(watchdog.run(), timeout=5)
+        finally:
+            await forwarder.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        launcher.close()
+    assert launcher.health_hits == 1
+    assert not deaths
 
 
 def test_launcher_logs_an_attached_frontend_that_dies(monkeypatch) -> None:

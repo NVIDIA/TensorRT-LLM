@@ -60,9 +60,17 @@ from cutlass.cute.typing import Float32, Int32, Int64
 from ...common.dsl import BarrierRedux, barrier_cta_red, barrier_cta_sync
 from ...common.mem import load_invariant, mbar_wait, sptr
 from ...common.state import State
+from ...constants import p_prescale_log2
 from ..ptx.fp8pv import atom_add_shared_u32_lane0, lane_zero, packed_pv_needed, stage_next
 from ..valid_len import live_rows, query_len, valid_len
-from .epilogue import inv_row_sums, store_partials, store_rows, store_zero_rows
+from .epilogue import (
+    inv_row_sums,
+    store_empty_lse,
+    store_lse,
+    store_partials,
+    store_rows,
+    store_zero_rows,
+)
 from .layout import (
     BAR_OFF,
     CNT_OFF,
@@ -545,12 +553,43 @@ def run_phases(st, ops, rng, SQ, SK, H):
 
 @cute.jit
 def run_unit(
-    st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, SQ, SK, H, rows_bounded: cutlass.Constexpr
+    st,
+    ops,
+    rng,
+    whole,
+    vs_ptr,
+    o_ptr,
+    lse_ptr,
+    part_ptr,
+    slot,
+    SQ,
+    SK,
+    H,
+    rows_bounded: cutlass.Constexpr,
 ):
     """Run the phases of the CTA over its range rng, then store the final BF16 rows of a whole unit (with
-    rows_bounded, those from the length on as zeros) or the FP32 partials of piece `slot` for the merge."""
+    rows_bounded, those from the length on as zeros) and their log2 LSE (lse_ptr, epilogue.store_lse), or the FP32
+    partials of piece `slot` for the merge."""
     anc0, anc1, l0, l1, _ = run_phases(st, ops, rng, SQ, SK, H)
     if whole:
+        if cutlass.const_expr(lse_ptr is not None):
+            store_lse(
+                lse_ptr,
+                anc0,
+                anc1,
+                l0,
+                l1,
+                p_prescale_log2(st.rescale_threshold),
+                st.g,
+                st.q,
+                st.warp,
+                st.qt,
+                st.bb,
+                st.hh,
+                SQ,
+                H,
+                valid_keys(st) if rows_bounded else None,
+            )
         # row sums over the quad; o = O * v8_scale / l, staged through stages 0 and 1 as bf16 rows
         f = inv_row_sums(l0, l1, st.q)
         # the warp pairs run independently: every warp must be past its last stage read before the stages are reused
@@ -578,7 +617,19 @@ def run_unit(
 
 @cute.jit
 def unit_body(
-    ops, lens_ptr, vs_ptr, o_ptr, part_ptr, SQ, SK, H, split, n_full, bid, rescale_threshold
+    ops,
+    lens_ptr,
+    vs_ptr,
+    o_ptr,
+    lse_ptr,
+    part_ptr,
+    SQ,
+    SK,
+    H,
+    split,
+    n_full,
+    bid,
+    rescale_threshold,
 ):
     """Run the CTA body: a whole unit (bid < n_full) or a key-range piece of a unit of the split tail.
 
@@ -615,12 +666,24 @@ def unit_body(
     rng = (lambda: r0, lambda: r1, lambda: r2)
     slot = bid - n_full
     if cutlass.const_expr(not with_lens):
-        run_unit(st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, SQ, SK, H, False)
+        run_unit(st, ops, rng, whole, vs_ptr, o_ptr, lse_ptr, part_ptr, slot, SQ, SK, H, False)
     else:
         if st.qt * QT < nq:
             if r0 < kv:
                 run_unit(
-                    st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, SQ, SK, H, rows_bounded
+                    st,
+                    ops,
+                    rng,
+                    whole,
+                    vs_ptr,
+                    o_ptr,
+                    lse_ptr,
+                    part_ptr,
+                    slot,
+                    SQ,
+                    SK,
+                    H,
+                    rows_bounded,
                 )
             else:
                 zero = cute.make_rmem_tensor(cute.make_layout(64), Float32)
@@ -632,6 +695,8 @@ def unit_body(
         else:
             if whole:
                 store_zero_rows(st.lane, st.warp, st.qt, o_ptr.toint(), st.bb, st.hh, SQ, H)
+                if cutlass.const_expr(lse_ptr is not None):
+                    store_empty_lse(lse_ptr, st.lane, st.warp, st.qt, st.bb, st.hh, SQ, H)
 
 
 # ------------------------------------------------------------------------------------------------ kernel
@@ -658,6 +723,7 @@ def attn_kernel(
     n_full: Int32,
     split: Int32,
     lens_ptr,
+    lse_ptr,
     *,
     rescale_threshold: cutlass.Constexpr,
 ):
@@ -667,6 +733,7 @@ def attn_kernel(
       the units from n_full on (launch.split_plan); part_ptr: their partials.
     * ss_ptr, vs_ptr: the score scale and v8_scale; flags_ptr: the per-tile flags of the V pass.
     * lens_ptr: None, or the valid lengths (constants.Lens), which the body then reads.
+    * lse_ptr: None, or the FP32 [B, SQ, H] log2 LSE output of the whole units (the merge writes that of the pieces).
     * rescale_threshold: the rescale threshold of the softmax, from 0 to log2(448) (ValueError while the kernel
       is traced otherwise).
     """
@@ -680,6 +747,7 @@ def attn_kernel(
         lens_ptr,
         vs_ptr,
         o_ptr,
+        lse_ptr,
         part_ptr,
         SQ,
         SK,

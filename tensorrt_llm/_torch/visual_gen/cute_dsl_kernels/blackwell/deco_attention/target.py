@@ -48,6 +48,8 @@ _K64_MXF8_MMA = _archs("sm_107a")
 _TMEM_LD_RED = _archs("sm_103a", "sm_107a")
 # redux.sync on f32: the maximum of a value over the lanes of a warp in one instruction
 _REDUX_F32 = _archs("sm_100a", "sm_103a", "sm_107a")
+# the V encode unrolls its row loops by 8 and computes its row offsets in 32 bits (else by 4, in 64 bits)
+_V_ENCODE_SM107 = _archs("sm_107a")
 # the tcgen05 targets -> their name without the feature suffix, which CuTe's TMEM helpers take
 _NAMES = {a: name for name in ("sm_100", "sm_103", "sm_107") for a in _archs(name + "a")}
 # Kernel family and per-QK-format default compensation channels per term for each supported target.
@@ -137,3 +139,13 @@ def has_tmem_ld_red() -> bool:
 
 def has_redux_f32() -> bool:
     return arch() in _REDUX_F32
+
+
+def v_encode_unroll() -> int:
+    """Return the unroll of the row loops of the V encode (8 on SM107, 4 on SM100/SM103)."""
+    return 8 if arch() in _V_ENCODE_SM107 else 4
+
+
+def v_encode_i32_offsets() -> bool:
+    """Return True if the V encode computes its row offsets in 32 bits (SM107), else in 64 bits."""
+    return arch() in _V_ENCODE_SM107

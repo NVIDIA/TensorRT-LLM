@@ -28,6 +28,11 @@ _WORLDS = {
     "mnnvl_allreduce__tp_sum": (2, 4),
     "ce_exchange__sp_pair": (2,),
     "lamport_allgather__index_split": (2, 4),
+    "lamport_tp_sum__tp_sum": (4,),
+    "lamport_finalize_tp_sum__tp_sum": (4,),
+    "out_proj_tp_sum__tp_sum": (4,),
+    "moe_tpb_tp_sum__tp_sum": (4,),
+    "logits_allgather__lm_head": (2, 4),
 }
 _CASES = [(entry, world) for entry, worlds in _WORLDS.items() for world in worlds]
 

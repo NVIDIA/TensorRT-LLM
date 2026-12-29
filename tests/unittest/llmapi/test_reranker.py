@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -68,12 +69,10 @@ class FakeBatcher:
         self.logits = iter(logits)
         self.inputs = []
 
-    def validate_input(self, token_ids):
-        assert token_ids
-
-    async def submit(self, token_ids):
-        self.inputs.append(token_ids)
-        return SimpleNamespace(logits=torch.tensor([next(self.logits)]))
+    async def submit_many(self, token_ids_list):
+        assert all(token_ids_list)
+        self.inputs.extend(token_ids_list)
+        return [SimpleNamespace(logits=torch.tensor([next(self.logits)])) for _ in token_ids_list]
 
 
 @contextmanager
@@ -106,6 +105,27 @@ async def test_document_count_rejected_before_tokenization(tmp_path, request_typ
         assert "max_queue_size (2)" in bytes(response.body).decode()
         assert not server.tokenizer.mock_calls
         assert not server.encode_batcher.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", [RerankRequest, RerankV2Request])
+async def test_rerank_queue_full_enqueues_no_documents(tmp_path, request_type):
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(role=ServerRole.RERANK))
+        server.tokenizer = CharacterTokenizer()
+        server._encode_max_queue_size = 2
+        server._init_encode_batcher()
+        # Leave the worker stopped so the one free slot stays available.
+        queue = server.encode_batcher._queue
+        prior = Mock()
+        queue.put_nowait(prior)
+        request = request_type(model="reranker", query="query", documents=["a", "b"])
+
+        response = await asyncio.wait_for(server._rerank(request), timeout=5)
+
+        assert response.status_code == 429
+        assert queue.get_nowait() is prior
+        assert queue.empty()
 
 
 @pytest.mark.asyncio

@@ -83,12 +83,14 @@ l0_a100:
     - unittest/_torch/modeling/test_modeling_qwen3vl.py
     - unittest/_torch/modeling/test_modeling_out_of_tree.py
     - unittest/_torch/modeling/test_modeling_speculative.py
+    - unittest/_torch/modeling/test_modeling_phi3.py
     - unittest/_torch/debugger
     - unittest/_torch/modules/test_multi_stream_utils.py
     - unittest/_torch/visual_gen/test_session_result.py
     - unittest/_torch/sampler/test_token_ban.py
     - unittest/_torch/sampler/test_in_graph_sampling.py
     - unittest/_torch/sampler/test_beam_search.py
+    - unittest/_torch/sampler/test_beam_search_handoff.py
     - unittest/_torch/sampler/test_beam_search_speculative_d2h.py
     - unittest/_torch/sampler/test_best_of_n.py
     - unittest/_torch/sampler/test_greedy_tokens.py
@@ -183,7 +185,6 @@ l0_a100:
     - unittest/visual_gen/test_executor_shared_tensor_ipc.py
     - unittest/visual_gen/test_media_encoding.py
     - unittest/_torch/visual_gen/test_qwen_image_pipeline_config.py
-    - unittest/_torch/visual_gen/test_qwen_image_layered_pipeline_config.py
     # llmapi
     - unittest/llmapi/test_llm_args.py
     - unittest/llmapi/test_whisper_suppress_tokens_processor.py
@@ -344,7 +345,11 @@ l0_a100:
   - unittest/_torch/modeling/test_modeling_qwen.py
   - unittest/_torch/modeling/test_modeling_qwen2_process_reward.py
   - unittest/_torch/modeling/test_modeling_qwen2_reward.py
+  - unittest/_torch/modeling/test_modeling_qwen3_moe.py
+  - unittest/_torch/modeling/test_modeling_qwen3_next.py
   - unittest/_torch/modeling/test_modeling_qwen3_text_embedding.py
+  - unittest/_torch/modeling/test_modeling_step3p7_forward.py
+  - unittest/_torch/modeling/test_modeling_t5.py
   - unittest/_torch/visual_gen/test_qwen_image_pipeline.py
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
 - condition:

@@ -49,7 +49,22 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "attention_dp_config.enable_work_aware_routing"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "attention_dp_config.kv_cache_routing_account_for_in_transfer"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "attention_dp_config.kv_cache_routing_cached_token_threshold"
+    },
+    {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "attention_dp_config.kv_cache_routing_cached_token_weight"
     },
     {
       "capture_policy": "bool",
@@ -584,6 +599,45 @@
       "path": "encoder_max_num_tokens"
     },
     {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "engram_config.fabric_sharing.discovery_timeout_s"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "engram_config.fabric_sharing.num_export_shards"
+    },
+    {
+      "allowed_values": [
+        "gen_export",
+        "ctx_import"
+      ],
+      "capture_policy": "literal|none",
+      "kind": "categorical",
+      "path": "engram_config.fabric_sharing.role"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "executor_runtime_config.packed_postproc"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "executor_runtime_config.rank0_io_gate_ms"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "executor_runtime_config.stage_responses"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "executor_runtime_config.stagger_stream_interval"
+    },
+    {
       "capture_policy": "bool",
       "kind": "value",
       "path": "force_dynamic_quantization"
@@ -782,6 +836,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_config.defer_generation_only_release"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_cache_config.disagg_gen_prealloc_tokens"
     },
     {
       "capture_policy": "int|none",
@@ -1033,6 +1092,11 @@
       "path": "kv_cache_config.pool_ratio"
     },
     {
+      "capture_policy": "list[int]|none",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.donor.ranks"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.remote_cache_config.donor.size"
@@ -1138,6 +1202,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_config.use_uvm"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_connector_config.admission_query.max_uncharged_parks"
     },
     {
       "allowed_values": [
@@ -1438,6 +1507,11 @@
       "capture_policy": "literal",
       "kind": "categorical",
       "path": "moe_config.load_balancer.time_model"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "moe_config.load_balancer.warmup_placement.cost_min_batch_size_per_rank"
     },
     {
       "capture_policy": "int",
@@ -1870,6 +1944,16 @@
       "capture_policy": "enum[ContextChunkingPolicy]|none",
       "kind": "categorical",
       "path": "scheduler_config.context_chunking_policy"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "scheduler_config.context_demote_max_iters"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "scheduler_config.context_demote_uncached_tokens"
     },
     {
       "allowed_values": [

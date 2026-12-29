@@ -159,12 +159,25 @@ def _sm_count() -> int:
     return torch.cuda.get_device_properties().multi_processor_count
 
 
-def _vectors(m: int, hidden: int) -> int:
+def _vectors(m: int, hidden: int, *, allow_rms_reorder: bool = False) -> int:
     """8-wide vectors per thread of the critical half: one token per CTA fills an SM's registers,
     so batches above one wave of SMs give each thread several vectors and fit more tokens per SM."""
-    if m <= _sm_count() or hidden % (32 * 8 * 4):
+    sms = _sm_count()
+    if m <= sms or hidden % (32 * 8 * 4):
         return 1
-    return 2 if m <= 2 * _sm_count() else 4
+    # On 152-SM GB300 the plain MXFP8 kernel fits three 320-thread CTAs per SM.
+    # Past four rows per SM both widths need two waves, until v2 needs a third.
+    # Limit the change in reduction order to the measured row counts (multiples of 16).
+    if (
+        allow_rms_reorder
+        and hidden == 5120
+        and sms == 152
+        and 4 * sms < m <= 6 * sms
+        and m % 16 == 0
+        and _sm103_mhc_supported()
+    ):
+        return 2
+    return 2 if m <= 2 * sms else 4
 
 
 @functools.lru_cache(maxsize=None)
@@ -419,11 +432,12 @@ class MoeSharedAdd:
 
 @dataclass
 class MoeCombinePlane:
-    """Unreduced BF16 MoE combine plane folded into :func:`mhc_post_collapse_norm`.
+    """Borrowed expert rows for the next mHC or Engram boundary.
 
     Attributes:
         shared: ``[M, H]`` bf16 shared-expert output tensor added to the combined routed output.
-        combine_plane: ``[M, topk, H]`` bf16 unreduced per-slot expert combine plane.
+        combine_plane: BF16 rows [M, topk, H] or packed E2M1 bytes [M, topk, H/2].
+        fp4_scales: BF16 maxima [M, topk, H/16] for packed Engram inputs only.
         topk_idx: ``[M, topk]`` int32 or int64 expert indices; slots outside ``[0, num_experts)``
             are skipped when ``num_experts > 0``.
         num_experts: Total number of experts for validity masking; ``<= 0`` disables masking.
@@ -447,6 +461,7 @@ class MoeCombinePlane:
     is_live: Callable[[], bool] | None = None
     shared_live_row_word: torch.Tensor | None = None
     shared_live_rows: int | None = None
+    fp4_scales: torch.Tensor | None = None
 
     @property
     def shape(self) -> torch.Size:
@@ -458,6 +473,34 @@ class MoeCombinePlane:
                 "MoeCombinePlane workspace was overwritten by a subsequent MoE launch "
                 "before this combine plane was consumed."
             )
+
+    def engram_fp4_inputs(
+        self, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
+        """Return eligible packed inputs or None for caller fallback. Stale views raise."""
+        if (
+            self.fp4_scales is None
+            or self.topk_idx is None
+            or self.num_experts <= 0
+            or self.single_round
+            or self.topk_score is not None
+            or self.shared_live_row_word is not None
+            or self.shared.shape != (rows, 5120)
+        ):
+            return None
+        self._check_live()
+        packed = self.combine_plane[:rows]
+        scales = self.fp4_scales[:rows]
+        indices = self.topk_idx[:rows]
+        if (
+            packed.shape != (rows, 6, 2560)
+            or scales.shape != (rows, 6, 320)
+            or indices.shape != (rows, 6)
+            or indices.dtype != torch.int64
+            or any(not t.is_contiguous() or t.data_ptr() % 16 for t in (packed, scales, indices))
+        ):
+            return None
+        return packed, scales, indices, self.num_experts
 
     def fold_spec(
         self, m: int, hidden: int, device: torch.device | None = None
@@ -553,7 +596,19 @@ class MoeCombinePlane:
         else:
             valid = None
         for k in range(topk):
-            term = plane[:, k, :].float()
+            if self.fp4_scales is None:
+                term = plane[:, k, :].float()
+            else:
+                # Decode E2M1 with device operations if the next layer materializes the state.
+                raw = plane[:, k, :]
+                codes = torch.stack((raw & 15, raw >> 4), dim=-1).reshape(m, hidden)
+                mag = codes & 7
+                values = torch.where(
+                    mag < 4, mag.float() * 0.5, (2 + (mag & 1)) << (mag >= 6).byte()
+                )
+                signed = torch.where(codes < 8, values, -values)
+                scale = self.fp4_scales[:m, k].float() * (1.0 / 6.0)
+                term = (signed.view(m, -1, 16) * scale.unsqueeze(-1)).view(m, hidden)
             if valid is not None:
                 term = torch.where(valid[:, k : k + 1], term, torch.zeros_like(term))
             if self.topk_score is not None:
@@ -682,6 +737,7 @@ def _compiled_allreduce_boundary(
     own_slot: bool = False,
     handover_warp: bool = False,
     l2_prefetch: bool = False,
+    store_residual: bool = True,
 ):
     """``moe`` = (fc2 rows, top_k, scale dtype) for the MoE-finalize input, None otherwise."""
     import cuda.bindings.driver as cuda
@@ -705,6 +761,7 @@ def _compiled_allreduce_boundary(
         own_slot=own_slot,
         handover_warp=handover_warp,
         l2_prefetch=l2_prefetch,
+        store_residual=store_residual,
     )
     dev = torch.device("cuda")
     x = torch.empty((m, hidden), dtype=torch.bfloat16, device=dev)
@@ -762,6 +819,8 @@ def mhc_allreduce_post_collapse_norm(
     mxfp8: bool = False,
     nvfp4_scale: torch.Tensor | None = None,
     l2_prefetch: tuple[torch.Tensor, ...] = (),
+    *,
+    store_residual: bool = True,
 ) -> tuple[torch.Tensor, ...]:
     """:func:`mhc_post_collapse_norm` of the TP sum of ``x_partial`` (one-shot all-reduce in-kernel).
 
@@ -772,6 +831,8 @@ def mhc_allreduce_post_collapse_norm(
     normalized output as :func:`mhc_post_collapse_norm` does. Up to two contiguous
     ``l2_prefetch`` tensors (sizes multiples of 16 bytes) are read into L2 by the launch, for a
     later kernel.
+    With ``store_residual=False``, the first output has zero rows. The collapse
+    still rounds each updated residual stream to BF16 before accumulating.
     """
     import cuda.bindings.driver as cuda
     import cutlass
@@ -799,7 +860,7 @@ def mhc_allreduce_post_collapse_norm(
     comb = comb_mix_prev.reshape(m, mult * mult).to(torch.float32).contiguous()
     weight = norm_weight.to(torch.bfloat16).contiguous().view(1, hidden)
     out = torch.empty((m, hidden), dtype=torch.bfloat16, device=residual_prev.device)
-    res_out = torch.empty_like(res_flat)
+    res_out = torch.empty_like(res_flat) if store_residual else res_flat
     quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
     table = allreduce.prepare(allreduce.nranks * m * hidden * res_flat.element_size())
     # A contiguous offset view can still violate the compiled kernel's 16-byte alignment.
@@ -828,6 +889,7 @@ def mhc_allreduce_post_collapse_norm(
         own_slot=is_blackwell_datacenter(),
         handover_warp=is_blackwell_datacenter(),
         l2_prefetch=bool(l2_prefetch),
+        store_residual=store_residual,
     )
     regions = [(t.data_ptr(), t.numel() * t.element_size()) for t in l2_prefetch] + [(0, 0)] * 2
     assert len(l2_prefetch) <= 2 and all(
@@ -858,9 +920,12 @@ def mhc_allreduce_post_collapse_norm(
         cutlass.Int64(regions[1][1]),
         stream,
     )
+    residual = res_out.view(m, mult, hidden)
+    if not store_residual:
+        residual = residual[:0]
     if quant:
-        return res_out.view(m, mult, hidden), out, quantized
-    return res_out.view(m, mult, hidden), out
+        return residual, out, quantized
+    return residual, out
 
 
 def mhc_post_update(
@@ -907,6 +972,7 @@ def mhc_post_collapse_norm(
     skip_bf16: bool = False,
     out_sq_buf: torch.Tensor | None = None,
     streamk_layout: StreamKLayout | None = None,
+    allow_rms_reorder: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Critical half of a lagged mHC boundary.
 
@@ -932,6 +998,9 @@ def mhc_post_collapse_norm(
     is supplied, the per-token sum of squares of the updated residual stream is written into
     ``out_sq_buf[:M]`` on both paths; strided ``out_sq_buf`` views route through the CuTe DSL
     fallback so stride semantics stay exact.
+
+    By default, a materialized input uses the same RMS reduction order as its folded form.
+    A plain MXFP8 boundary can set ``allow_rms_reorder`` to use a different FP32 reduction tree.
     """
     m, mult, hidden = residual_prev.shape
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
@@ -1168,7 +1237,16 @@ def mhc_post_collapse_norm(
         post_update,
         get_env_enable_pdl(),
         quant,
-        vectors=_vectors(m, hidden),
+        vectors=_vectors(
+            m,
+            hidden,
+            allow_rms_reorder=(
+                allow_rms_reorder
+                and quant == "mxfp8"
+                and isinstance(x_prev, torch.Tensor)
+                and streamk_layout is None
+            ),
+        ),
         residual_after_wait=residual_after_wait,
         moe_rows=moe_rows,
         fold_mode=fold_mode,

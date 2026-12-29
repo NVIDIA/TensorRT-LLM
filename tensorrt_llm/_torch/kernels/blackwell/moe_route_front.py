@@ -455,7 +455,8 @@ class MoeRouteFrontKernel:
       the local picks set the token's bit in the CTA's per-expert token mask (shared memory; ceil(TPC / 32)
       words per expert). After a cluster barrier every routing CTA reads the
       cluster's per-expert counts through distributed shared memory, scans the CTAs per expert (``tile``) and writes
-      the expanded -> permuted / permuted -> token entries of its own picks (CTA 0 also the CTA tables and totals);
+      the expanded -> permuted / permuted -> token entries of its own picks (CTA 0 also the CTA tables and totals).
+      With ``fill_padding``, CTA c fills the padding of experts e % C == c with -1;
     * the other clusters NVFP4-quantize x (``fp4_quantize`` arithmetic, linear scale layout).
 
     No CTA waits for another cluster, so nothing needs the clusters co-resident. PDL: everything after
@@ -497,8 +498,8 @@ class MoeRouteFrontKernel:
 
     @staticmethod
     def supports(**kw: Union[int, bool]) -> bool:
-        """Check the constructor's shape constraints independently of PDL scheduling."""
-        for flag in ("use_pdl", "early", "lean_wait"):
+        """Check the constructor's shape constraints independently of scheduling and padding policies."""
+        for flag in ("use_pdl", "early", "lean_wait", "fill_padding"):
             kw.pop(flag, None)
         return _shape_error(**kw) is None
 
@@ -523,7 +524,14 @@ class MoeRouteFrontKernel:
         early: bool = False,
         lean_wait: bool = False,
         ids32: bool = False,
+        fill_padding: bool = True,
     ) -> None:
+        """Configure the routing and quantization launch.
+
+        Args:
+            fill_padding: Write -1 into active-tile padding. False leaves it unwritten
+                and is only for tables consumed by the decode ENGINE.
+        """
         err = _shape_error(
             num_rows=num_rows,
             k_extent=k_extent,
@@ -551,6 +559,7 @@ class MoeRouteFrontKernel:
         self.tile = tile
         self.a_stride = a_stride
         self.use_pdl = use_pdl
+        self.fill_padding = fill_padding
         self.threads = threads
         self.cluster = cluster
         self.tpc = -(-num_rows // cluster)
@@ -933,6 +942,10 @@ class MoeRouteFrontKernel:
                             tab_ptr + Int64(self.off_ctl + cta_i) * Int64(4),
                             cutlass.min((cta_i + 1) * Int32(tile), offs * Int32(tile) + tot),
                         )
+            if const_expr(self.fill_padding):
+                if nct > Int32(0) and (e % Int32(self.cluster) == c):
+                    for p in cutlass.range(offs * Int32(tile) + tot, (offs + nct) * Int32(tile)):
+                        _st_b32(tab_ptr + Int64(self.off_p2t + p) * Int64(4), Int32(-1))
         if c == 0:
             if tidx == 0:
                 _st_b32(tab_ptr + Int64(self.off_nct) * Int64(4), total)
@@ -1107,6 +1120,10 @@ class MoeRouteFrontKernel:
                             tab_ptr + Int64(self.off_ctl + cta_i) * Int64(4),
                             cutlass.min((cta_i + 1) * Int32(tile), offs * Int32(tile) + tot),
                         )
+            if const_expr(self.fill_padding):
+                if nct > Int32(0) and (e % Int32(self.cluster) == c):
+                    for p in cutlass.range(offs * Int32(tile) + tot, (offs + nct) * Int32(tile)):
+                        _st_b32(tab_ptr + Int64(self.off_p2t + p) * Int64(4), Int32(-1))
         if c == 0:
             if tidx == 0:
                 _st_b32(tab_ptr + Int64(self.off_nct) * Int64(4), total)

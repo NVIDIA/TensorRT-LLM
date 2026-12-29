@@ -3308,7 +3308,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
     @dataclasses.dataclass(frozen=True)
     class MegaMoEUnreducedBF16:
-        """Borrowed BF16 combine-plane view exposed when MegaMoE skips standalone top-k reduce."""
+        """Borrowed expert rows. Only the Engram consumer accepts packed rows with BF16 maxima."""
 
         combine_plane: torch.Tensor
         topk_idx: torch.Tensor
@@ -3318,6 +3318,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         is_live: Callable[[], bool]
         shared_live_row_word: Optional[torch.Tensor] = None
         shared_live_rows: Optional[int] = None
+        fp4_scales: Optional[torch.Tensor] = None
 
     # Monotonic launch sequence and active-borrowed workspace map so borrowed combine-plane views
     # fail loud if a newer MegaMoE launch overwrites either workspace, with zero dict traffic on
@@ -4641,12 +4642,26 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 if _ACTIVE_MEGAMOE_UNREDUCED_SLOT is not None
                 else None
             )
+            wire = (
+                getattr(getattr(kernel, "combine_format", None), "name", None)
+                if unreduced_slot is not None
+                else None
+            )
+            packed_engram = (
+                wire == "16e2m1xbf16"
+                and hasattr(kernel, "supports_engram_fp4_fold")
+                and kernel.supports_engram_fp4_fold()
+                and topk_idx.dtype == torch.int64
+                and topk_idx.is_contiguous()
+                and topk_idx.shape[1] == 6
+                and combine_output.dtype == torch.bfloat16
+            )
             skip_reduce = (
                 unreduced_slot is not None
                 and unreduced_slot[0] is None
                 and not tuning
                 and hasattr(kernel, "topk_reduce_input_region")
-                and getattr(getattr(kernel, "combine_format", None), "name", None) == "bf16"
+                and (wire == "bf16" or packed_engram)
                 and not getattr(kernel, "reduce_topk_in_kernel", False)
                 and not getattr(kernel, "internode", False)
                 and not getattr(kernel, "topk_reduce_persistent", False)
@@ -4758,11 +4773,20 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 rows = int(combine_output.shape[0])
                 off = int(region["byte_offset"])
                 nbytes = int(region["nbytes"])
-                plane = torch.as_strided(
-                    shared_workspace.view(torch.uint8)[off : off + nbytes].view(torch.bfloat16),
-                    (rows, int(self.num_topk), int(self.hidden_size)),
-                    tuple(int(s) for s in region["stride"]),
-                )
+                raw = shared_workspace.view(torch.uint8)
+                values = raw[off : off + nbytes]
+                fp4_scales = None
+                if packed_engram:
+                    sf = int(region["scale_offset"])
+                    scales = raw[sf : sf + int(region["scale_bytes"])]
+                    plane = values.view(region["shape"])[:rows]
+                    fp4_scales = scales.view(torch.bfloat16).view(region["scale_shape"])[:rows]
+                else:
+                    plane = torch.as_strided(
+                        values.view(torch.bfloat16),
+                        (rows, int(self.num_topk), int(self.hidden_size)),
+                        tuple(int(s) for s in region["stride"]),
+                    )
                 shared_out = None
                 shared_live_word = None
                 shared_live_rows = None
@@ -4798,6 +4822,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 )
                 unreduced_slot[0] = MegaMoEUnreducedBF16(
                     combine_plane=plane,
+                    fp4_scales=fp4_scales,
                     topk_idx=topk_idx[:rows, : int(self.num_topk)],
                     num_experts=num_experts,
                     topk_score=scores_view,

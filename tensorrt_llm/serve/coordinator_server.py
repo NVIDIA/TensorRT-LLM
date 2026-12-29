@@ -21,7 +21,8 @@ and answers the internal coordination API that the forked worker processes call:
       -> {"server": "host:port", "info": {...}, "req_id": <int|null>}
          ("server" is null, and nothing is reserved, when the router needs
          more routing input, e.g. info["routing_content_required"])
-    POST /finish   {"role", "req_id", "success"}  -> {}
+    POST /finish   {"role", "req_id", "success"[, "turn_completed"]}  -> {}
+                   (turn_completed only from a router that sizes turns)
                    {"role", "items": [[req_id, success], ...]}  -> {}
                    (at most COORDINATOR_FINISH_BATCH_MAX items, non-pooled roles only)
     POST /renew    {"role", "req_id"}  -> {}
@@ -39,7 +40,7 @@ the ZMQ ingest bind for centralized mode.
 import asyncio
 import socket
 from contextlib import asynccontextmanager
-from typing import Any, Awaitable, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 import msgpack
 import uvicorn
@@ -280,7 +281,10 @@ class CoordinatorServer:
         success = body.get("success", True)
         if not isinstance(success, bool):
             return self._response({"error": "success must be a boolean"}, status_code=400)
-        await self._coordinator.finish(role, req_id, success)
+        turn_completed = body.get("turn_completed")
+        if turn_completed is not None and not isinstance(turn_completed, bool):
+            return self._response({"error": "turn_completed must be a boolean"}, status_code=400)
+        await self._coordinator.finish(role, req_id, success, turn_completed)
         return self._response({})
 
     @staticmethod
@@ -371,8 +375,17 @@ class CoordinatorServer:
             return self._response({"error": str(e)}, status_code=500)
         return self._response({})
 
-    async def cluster_info(self) -> Response:
-        return self._response(await self._coordinator.cluster_info())
+    async def _uds_app(self, scope: dict[str, Any], receive: Callable, send: Callable) -> None:
+        # Only the private listener sets this ASGI scope key. Both transports
+        # still pass through the same request authentication middleware.
+        scope["trtllm.coordinator_uds"] = True
+        await self.app(scope, receive, send)
+
+    async def cluster_info(self, raw_req: Request, local_generation: bool = False) -> Response:
+        info = await self._coordinator.cluster_info()
+        if not (local_generation and raw_req.scope.get("trtllm.coordinator_uds")):
+            info.pop("local_generation_owner_pid", None)
+        return self._response(info)
 
     async def health(self) -> Response:
         return Response(status_code=200 if await self._coordinator.is_ready() else 503)
@@ -423,7 +436,8 @@ class CoordinatorServer:
                 )
             try:
                 uds_cfg = uvicorn.Config(
-                    self.app,
+                    self._uds_app,
+                    interface="asgi3",  # Uvicorn can infer ASGI 2 for a bound method.
                     uds=uds,
                     lifespan="off",
                     backlog=COORDINATOR_UDS_BACKLOG,

@@ -135,3 +135,9 @@ def test_failed_store_removes_temporary_file(example: ModuleType, tmp_path: Path
         with pytest.raises(OSError, match="disk full"):
             worker.wait_for_save(MagicMock())
     assert not list(tmp_path.iterdir())
+
+
+def test_example_worker_shares_prefixes_across_ranks(example: ModuleType) -> None:
+    """Every owner restores from one folder, so work-aware attention-DP routing applies."""
+    worker = example.PersistentKvCacheConnectorWorker(_args())
+    assert worker.shares_prefixes_across_ranks is True

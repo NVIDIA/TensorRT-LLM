@@ -23,6 +23,7 @@ which the scheduler checks before it reaches for ``_moe_lora_active``.
 """
 
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -35,6 +36,11 @@ from ....peft.lora.layer import (
 )
 from ....peft.lora.validation import has_moe_lora_targets
 from ..impl_contract import MoERunContext
+
+if TYPE_CHECKING:
+    from ....utils import ActivationType
+    from ..routing import BaseMoeRoutingMethod
+    from .base import CutlassFusedMoEBase, FusedMoeOpFlags
 
 #: An MoE LoRA module's ``(ranks, weight_ptrs)``.
 _RanksAndPtrs = tuple[torch.Tensor, torch.Tensor]
@@ -90,6 +96,26 @@ class CutlassMoELoraMixin:
     Mixed in ahead of ``CutlassFusedMoEBase`` so ``_init_moe_lora`` and
     ``run_moe`` override the base's versions.
     """
+
+    if TYPE_CHECKING:
+        # The CUTLASS base and the leaf constructor supply these members.
+        _run_fused_moe_op = CutlassFusedMoEBase._run_fused_moe_op
+        FUSED_MOE_OP_FLAGS: FusedMoeOpFlags
+        routing_method: BaseMoeRoutingMethod
+        layer_idx: int | None
+        hidden_size: int
+        intermediate_size: int
+        dtype: torch.dtype
+        w3_w1_weight: torch.nn.Parameter
+        tp_size: int
+        tp_rank: int
+        ep_size: int
+        ep_rank: int
+        cluster_size: int
+        cluster_rank: int
+        use_fused_finalize: bool
+        activation_type: ActivationType
+        is_gated_activation: bool
 
     #: The activation dtype the leaf's ``quantize_input`` hands the op, when it
     #: is not the layer dtype (per-tensor FP8 casts to e4m3). Part of the

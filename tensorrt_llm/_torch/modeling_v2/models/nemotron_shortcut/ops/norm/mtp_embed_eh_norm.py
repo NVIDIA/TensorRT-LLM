@@ -43,7 +43,7 @@ def _mtp_embed_eh_norm_ref(
 class MtpEmbedEhNorm(OpWrapper):
     """Compute ``concat(rmsnorm(embed[ids], enorm), rmsnorm(hidden, hnorm))`` in BF16."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="strided hidden rows with non-power-of-two width (H=1536, H_PAD=2048)",

@@ -248,25 +248,38 @@ import os
 import sys
 from pathlib import Path
 
+from tensorrt_llm.executor import mpi_session
 from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
-first, second = json.loads(sys.argv[2])
+first, second, first_ws, second_ws, isolated_root = json.loads(sys.argv[2])
+mpi_session._FLASHINFER_WORKSPACE_ROOT = isolated_root
+read_names = (
+    *first,
+    "FLASHINFER_WORKSPACE_BASE",
+    "TRTLLM_FLASHINFER_WORKSPACE_MANAGED",
+)
 
 
 def spawn_and_read():
     session = MpiPoolSession(n_workers=1)
     try:
-        return {name: session.submit_sync(os.getenv, name)[0] for name in first}
+        return {
+            name: session.submit_sync(os.getenv, name)[0]
+            for name in read_names
+        }
     finally:
         session.shutdown()
 
 
 os.environ.update(first)
+os.environ["FLASHINFER_WORKSPACE_BASE"] = first_ws
 while_set = spawn_and_read()
 for name in first:
     del os.environ[name]
+del os.environ["FLASHINFER_WORKSPACE_BASE"]
 after_unset = spawn_and_read()
 os.environ.update(second)
+os.environ["FLASHINFER_WORKSPACE_BASE"] = second_ws
 after_reset = spawn_and_read()
 Path(sys.argv[1]).write_text(json.dumps([while_set, after_unset, after_reset]))
 """
@@ -280,6 +293,7 @@ def test_mpi_pool_session_does_not_resurrect_unset_forwarded_env(
     settings = {
         "TLLM_TEST_STALE_SPAWN_ENV": ("1", "2"),
         "OVERRIDE_QUANT_ALGO": ("NVFP4_PLUS", "W4A8_MXFP4_MXFP8"),
+        "FLASHINFER_CUBIN_DIR": ("/tmp/fi-cubin-first", "/tmp/fi-cubin-second"),
         "CCACHE_REMOTE_STORAGE": ("file:///first", "file:///second"),
         "NVCC_PREPEND_FLAGS": ("-DPRE=1", "-DPRE=2"),
         "NVCC_APPEND_FLAGS": ("-DPOST=1", "-DPOST=2"),
@@ -287,11 +301,20 @@ def test_mpi_pool_session_does_not_resurrect_unset_forwarded_env(
     }
     first = {name: a for name, (a, _) in settings.items()}
     second = {name: b for name, (_, b) in settings.items()}
+    first_ws = str(tmp_path / "first-workspace")
+    second_ws = str(tmp_path / "second-workspace")
+    isolated_root = tmp_path / "isolated-workspaces"
     # A singleton's MPI runtime is forked at the process's first spawn and
     # launches every later worker with that environment, so a fresh process
     # is needed to make the first spawn happen while the variables are set.
     env, _ = split_mpi_env()
-    for name in settings:
+    for name in (
+            *settings,
+            "FLASHINFER_WORKSPACE_BASE",
+            "TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS",
+            "TRTLLM_FLASHINFER_WORKSPACE_MANAGED",
+            "TRTLLM_CACHE_DIR",
+    ):
         env.pop(name, None)
     # Keep PMIX_HOSTNAME, which split_mpi_env() drops with the other PMIX_*
     # variables: it only overrides the hostname PMIx uses, and CI sets it on
@@ -305,13 +328,35 @@ def test_mpi_pool_session_does_not_resurrect_unset_forwarded_env(
             "-c",
             _STALE_SPAWN_SCRIPT,
             str(worker_env),
-            json.dumps([first, second]),
+            json.dumps([
+                first,
+                second,
+                first_ws,
+                second_ws,
+                str(isolated_root),
+            ]),
         ],
         timeout=300,
         env=env,
     )
-    expected = [first, dict.fromkeys(settings), second]
-    assert json.loads(worker_env.read_text()) == expected
+    while_set, after_unset, after_reset = json.loads(worker_env.read_text())
+    assert while_set == {
+        **first,
+        "FLASHINFER_WORKSPACE_BASE": first_ws,
+        "TRTLLM_FLASHINFER_WORKSPACE_MANAGED": None,
+    }
+    isolated_ws = after_unset.pop("FLASHINFER_WORKSPACE_BASE")
+    assert isolated_ws is not None and Path(isolated_ws).is_dir()
+    assert Path(isolated_ws).parent == isolated_root
+    assert after_unset == {
+        **dict.fromkeys(settings),
+        "TRTLLM_FLASHINFER_WORKSPACE_MANAGED": "1",
+    }
+    assert after_reset == {
+        **second,
+        "FLASHINFER_WORKSPACE_BASE": second_ws,
+        "TRTLLM_FLASHINFER_WORKSPACE_MANAGED": None,
+    }
 
 
 def flashinfer_environment_probe():
@@ -394,6 +439,42 @@ def test_mpi_pool_session_spawns_with_caller_mpi_info(
     (spawn, ) = spawns
     # None leaves mpi4py's default spawn info in place.
     assert spawn.get("mpi_info") == expected_mpi_info
+
+
+@pytest.mark.cpu_only
+def test_mpi_pool_session_sets_comm_when_multi_device_disabled(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from mpi4py import MPI
+
+    from tensorrt_llm.executor import mpi_session
+
+    class FakePoolExecutor:
+
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+        def shutdown(self, wait: bool = True) -> None:
+            pass
+
+    orig_start_mpi_pool = MpiPoolSession._start_mpi_pool
+    comm_before_start = None
+
+    def checked_start_mpi_pool(self: MpiPoolSession) -> None:
+        nonlocal comm_before_start
+        comm_before_start = self.get_comm()
+        orig_start_mpi_pool(self)
+
+    monkeypatch.setattr(mpi_session, "ENABLE_MULTI_DEVICE", False)
+    monkeypatch.setattr(mpi_session, "MPIPoolExecutor", FakePoolExecutor)
+    monkeypatch.setattr(MpiPoolSession, "_start_mpi_pool",
+                        checked_start_mpi_pool)
+
+    session = MpiPoolSession(n_workers=1)
+    try:
+        assert comm_before_start is MPI.COMM_WORLD
+        assert session.get_comm() is MPI.COMM_WORLD
+    finally:
+        session.shutdown()
 
 
 def simple_task(x):

@@ -166,8 +166,8 @@ class Evaluator(ABC):
         raise NotImplementedError()
 
 
-def dump_inference_results(output_dir: str, results: List[dict],
-                           tokenizer: Any):
+def dump_inference_results(output_dir: str, results: list[RequestOutput],
+                           tokenizer: Any) -> None:
     if not output_dir:
         return
 
