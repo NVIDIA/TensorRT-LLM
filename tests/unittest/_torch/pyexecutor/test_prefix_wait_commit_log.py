@@ -67,6 +67,12 @@ class _StubKVCacheManager:
         del owner
         return shared > 0
 
+    def begin_prefix_wait_pass(self) -> None:
+        pass
+
+    def hold_prefix_for_claim(self, owner: _StubRequest, num_tokens: int) -> None:
+        pass
+
 
 def _make_req(req_id: int, units: List[int], unit_tokens: int = 256) -> _StubRequest:
     arr = np.concatenate(
