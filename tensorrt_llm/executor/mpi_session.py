@@ -1483,6 +1483,7 @@ class MpiCommSession(MpiSession):
 
     # None means that this session never queued a complete batch.
     _rank_futures: set[Future] | None = None
+    _peer_futures: set[Future] | None = None
 
     def __init__(self, comm=None, n_workers: int = 1):
         # TODO: MpiCommSession in fact can only run on _utils.comm, so these
@@ -1505,7 +1506,6 @@ class MpiCommSession(MpiSession):
         self._shutdown_pool = None
         self._shutdown_pool_thread = None
         self._shutdown_dispatcher: Optional[_Rank0Dispatcher] = None
-        self._shutdown_rank_futures: List[Future] = []
 
         if n_workers <= 0:
             raise ValueError(
@@ -1581,6 +1581,10 @@ class MpiCommSession(MpiSession):
                             raise
                     if self.n_workers > 1:
                         _start_pool_manager(self, pool)
+                        # mpi4py runs peer completion callbacks on this thread.
+                        # The pool can detach it before a later blocking close.
+                        self._shutdown_pool_thread = getattr(
+                            getattr(pool, '_pool', None), 'thread', None)
                     if self._is_abandoned():
                         raise RuntimeError(
                             "MpiCommSession is already shut down")
@@ -1595,12 +1599,17 @@ class MpiCommSession(MpiSession):
                     if self._rank_futures is None:
                         self._rank_futures = set()
                     pending = self._rank_futures
+                    if self._peer_futures is None:
+                        self._peer_futures = set()
+                    peers = self._peer_futures
 
                     def on_done(future: Future) -> None:
                         if not _rank_completed(future):
                             _retire_dispatcher(dispatcher)
+                        peers.discard(future)
                         pending.discard(future)
 
+                    peers.update(worker_futures)
                     pending.update(futures)
                     for future in futures:
                         future.add_done_callback(on_done)
@@ -1646,10 +1655,22 @@ class MpiCommSession(MpiSession):
     def _wait_rank_futures(self, futures: List[Future]) -> None:
         if not futures:
             return
-        pending = list(futures)
+        pending = futures
+        peers = self._peer_futures
+        manager = getattr(self, '_shutdown_pool_thread', None)
         while pending and not self._is_abandoned():
             _, not_done = futures_wait(pending, timeout=0.05)
             pending = list(not_done)
+            # A failed manager can leave peer futures unresolved forever.
+            # Rank zero runs independently and can still finish normally.
+            if (pending and peers and manager is not None
+                    and not manager.is_alive()
+                    and any(f in peers and not f.done() for f in pending)):
+                error = RuntimeError(
+                    "MPI manager exited with pending peer tasks")
+                self._shutdown_wait_error = error
+                self.release_exit_joins()
+                raise error
         if self._is_abandoned():
             self.release_exit_joins()
 
@@ -1694,10 +1715,20 @@ class MpiCommSession(MpiSession):
             wait_done.set()
 
     def shutdown(self, wait=True):
+        if wait and threading.current_thread() is getattr(
+                self, '_shutdown_pool_thread', None):
+            raise RuntimeError(
+                "Cannot wait for MPI shutdown on the pool manager thread")
+        self._shutdown_session(wait)
+        # Retirement wakes concurrent joiners before the owner returns.
+        error = getattr(self, '_shutdown_wait_error', None)
+        if wait and error is not None:
+            raise error
+
+    def _shutdown_session(self, wait: bool) -> None:
         shutdown_lock = self._get_shutdown_lock()
         pool = None
         dispatcher: Optional[_Rank0Dispatcher] = None
-        rank_futures: List[Future] = []
         with self._shutdown_guard(shutdown_lock) as acquired:
             if not acquired:
                 return
@@ -1724,7 +1755,6 @@ class MpiCommSession(MpiSession):
                         self._shutdown_dispatcher = dispatcher
                         self.mpi_pool = None
                         self._rank0_dispatcher = None
-                        rank_futures = list(self._rank_futures or ())
                 else:
                     self._shutting_down = True
                     pool = self.mpi_pool
@@ -1735,7 +1765,6 @@ class MpiCommSession(MpiSession):
                                       None)
                 if pool_thread is not None:
                     self._shutdown_pool_thread = pool_thread
-                self._shutdown_rank_futures = rank_futures
                 is_owner = True
                 if abandoned:
                     wait = False
@@ -1767,7 +1796,7 @@ class MpiCommSession(MpiSession):
                         self._shutdown_owned_executor(dispatcher.executor,
                                                       wait=wait)
                     elif wait and not self._is_abandoned():
-                        self._wait_rank_futures(rank_futures)
+                        self._wait_rank_futures(list(self._rank_futures or ()))
             except BaseException as exc:
                 self._shutdown_error = exc
                 if is_wait_owner:
@@ -1792,20 +1821,12 @@ class MpiCommSession(MpiSession):
                 is_wait_owner = True
                 saved_pool = getattr(self, '_shutdown_pool', None)
                 saved_disp = getattr(self, '_shutdown_dispatcher', None)
-                saved_futures = list(getattr(self, '_shutdown_rank_futures',
-                                             ()))
             else:
                 is_wait_owner = False
                 saved_pool = None
                 saved_disp = None
-                saved_futures = []
         if not is_wait_owner:
             wait_done.wait()
-            if self._is_abandoned():
-                return
-            wait_err = getattr(self, '_shutdown_wait_error', None)
-            if wait_err is not None:
-                raise wait_err
             return
         try:
             shutdown_err = getattr(self, '_shutdown_error', None)
@@ -1830,7 +1851,7 @@ class MpiCommSession(MpiSession):
                     self._run_interruptible_join(
                         lambda: saved_disp.executor.shutdown(wait=True))
                 else:
-                    self._wait_rank_futures(saved_futures)
+                    self._wait_rank_futures(list(self._rank_futures or ()))
         except BaseException as exc:
             self._shutdown_wait_error = exc
             raise

@@ -190,8 +190,8 @@ def test_mpi_comm_session_submit_runs_once_per_rank():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("outcome",
-                         ["success", "error", "pending", "cancelled"])
+@pytest.mark.parametrize(
+    "outcome", ["success", "error", "pending", "cancelled", "manager_exit"])
 def test_mpi_comm_reuse_requires_all_ranks_to_finish(
         monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     from tensorrt_llm.executor import mpi_session as mpi
@@ -221,6 +221,18 @@ def test_mpi_comm_reuse_requires_all_ranks_to_finish(
             peer.set_exception(ValueError("invalid configuration"))
         elif outcome == "cancelled":
             assert peer.cancel()
+        elif outcome == "manager_exit":
+            pool._pool.thread.is_alive.return_value = False
+            pool._pool = None
+            session.shutdown(wait=False)
+            with ThreadPoolExecutor(1) as closer:
+                try:
+                    with pytest.raises(RuntimeError,
+                                       match="MPI manager exited"):
+                        closer.submit(session.shutdown).result(timeout=2)
+                    assert not peer.done()
+                finally:
+                    session.release_exit_joins()
         session.abandon()
         with pytest.raises(RuntimeError, match="already shut down"):
             session.submit(abs, -2)
