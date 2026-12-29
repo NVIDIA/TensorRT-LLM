@@ -1,3 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import multiprocessing
 import pickle
 import time
@@ -144,6 +159,66 @@ def verify_worker_proxy_results(worker_result,
     assert error_trace is None
 
 
+def _proxy_process(address_q, result_q, use_hmac_encryption):
+    """Receive a worker message and send an acknowledgment."""
+    try:
+        proxy_queue = ZeroMqQueue(socket_type=zmq.ROUTER,
+                                  is_server=True,
+                                  name="proxy_multiproc",
+                                  use_hmac_encryption=use_hmac_encryption)
+
+        address_q.put(proxy_queue.address)
+
+        try:
+            if proxy_queue.poll(5):
+                message = proxy_queue.get()
+                result_q.put({"message": message, "error": None})
+                proxy_queue.put("ACK")
+            else:
+                result_q.put({
+                    "message": None,
+                    "error": "Timeout waiting for worker message"
+                })
+        finally:
+            proxy_queue.close()
+    except Exception as e:
+        result_q.put({"message": None, "error": str(e)})
+
+
+def _worker_process(address_q, result_q, use_hmac_encryption, ready_signal):
+    """Send a ready signal and wait for the proxy acknowledgment."""
+    try:
+        proxy_addr = address_q.get(timeout=5)
+        worker_queue = ZeroMqQueue(socket_type=zmq.DEALER,
+                                   is_server=False,
+                                   address=proxy_addr,
+                                   name="worker_multiproc",
+                                   use_hmac_encryption=use_hmac_encryption)
+
+        try:
+            time.sleep(0.1)  # Simulate initialization time
+            ready_message = (ready_signal, None)
+            worker_queue.put(ready_message)
+
+            if worker_queue.poll(3):
+                ack = worker_queue.get()
+                success = ack == "ACK"
+                result_q.put({
+                    "success": success,
+                    "error": None if success else f"Invalid ACK: {ack}",
+                    "ack": ack if success else None
+                })
+            else:
+                result_q.put({
+                    "success": False,
+                    "error": "Timeout waiting for ACK"
+                })
+        finally:
+            worker_queue.close()
+    except Exception as e:
+        result_q.put({"success": False, "error": str(e)})
+
+
 def run_worker_proxy_multiprocess_test(use_hmac_encryption=True,
                                        ready_signal=b"READY"):
     """
@@ -154,72 +229,16 @@ def run_worker_proxy_multiprocess_test(use_hmac_encryption=True,
         ready_signal: Signal to send from worker to proxy
     """
 
-    def proxy_process(address_q, result_q):
-        """Generic proxy process."""
-        try:
-            proxy_queue = ZeroMqQueue(socket_type=zmq.ROUTER,
-                                      is_server=True,
-                                      name="proxy_multiproc",
-                                      use_hmac_encryption=use_hmac_encryption)
-
-            address_q.put(proxy_queue.address)
-
-            try:
-                if proxy_queue.poll(5):
-                    message = proxy_queue.get()
-                    result_q.put({"message": message, "error": None})
-                    proxy_queue.put("ACK")
-                else:
-                    result_q.put({
-                        "message": None,
-                        "error": "Timeout waiting for worker message"
-                    })
-            finally:
-                proxy_queue.close()
-        except Exception as e:
-            result_q.put({"message": None, "error": str(e)})
-
-    def worker_process(address_q, result_q):
-        """Generic worker process."""
-        try:
-            proxy_addr = address_q.get(timeout=5)
-            worker_queue = ZeroMqQueue(socket_type=zmq.DEALER,
-                                       is_server=False,
-                                       address=proxy_addr,
-                                       name="worker_multiproc",
-                                       use_hmac_encryption=use_hmac_encryption)
-
-            try:
-                time.sleep(0.1)  # Simulate initialization time
-                ready_message = (ready_signal, None)
-                worker_queue.put(ready_message)
-
-                if worker_queue.poll(3):
-                    ack = worker_queue.get()
-                    success = ack == "ACK"
-                    result_q.put({
-                        "success": success,
-                        "error": None if success else f"Invalid ACK: {ack}",
-                        "ack": ack if success else None
-                    })
-                else:
-                    result_q.put({
-                        "success": False,
-                        "error": "Timeout waiting for ACK"
-                    })
-            finally:
-                worker_queue.close()
-        except Exception as e:
-            result_q.put({"success": False, "error": str(e)})
-
     # Run the multiprocess test
     with multiprocess_runner() as (add_process, add_queue):
         address_queue = add_queue()
         proxy_result_queue = add_queue()
         worker_result_queue = add_queue()
 
-        add_process(proxy_process, (address_queue, proxy_result_queue))
-        add_process(worker_process, (address_queue, worker_result_queue))
+        add_process(_proxy_process,
+                    (address_queue, proxy_result_queue, use_hmac_encryption))
+        add_process(_worker_process, (address_queue, worker_result_queue,
+                                      use_hmac_encryption, ready_signal))
 
     # Collect and verify results
     worker_result, proxy_result = collect_process_results(
