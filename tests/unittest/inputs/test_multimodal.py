@@ -867,9 +867,11 @@ def test_tokenizer_packs_single_prompt() -> None:
     from tensorrt_llm.inputs.tokenization import _tokenize_ids, _tokenize_text
     from tensorrt_llm.tokenizer import TransformersTokenizer
 
-    backend = Tokenizer(WordLevel({"a": 0, "[PAD]": 1}, unk_token="a"))
+    backend = Tokenizer(WordLevel({"a": 0, "[PAD]": 1, "b": 2, "c": 3}, unk_token="a"))
     backend.pre_tokenizer = Whitespace()
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="[PAD]")
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, pad_token="[PAD]", truncation_side="left"
+    )
     wrapped = TransformersTokenizer(tokenizer)
     for tok, text in ((tokenizer, "a"), (wrapped, "a"), (tokenizer, ["a"]), (ByT5Tokenizer(), "a")):
         expected = tok(text, padding=True, return_tensors="pt")
@@ -880,6 +882,15 @@ def test_tokenizer_packs_single_prompt() -> None:
             torch.testing.assert_close(result[key], expected[key], check_stride=True)
         assert convert.call_count == len(expected)
         assert all(isinstance(call.args[0], np.ndarray) for call in convert.call_args_list)
+
+    for limit in (2, 1):
+        before = tokenizer.backend_tokenizer.truncation
+        result = _tokenize_text(
+            tokenizer, "a b c", return_tensors="pt", truncation=True, max_length=limit
+        )
+        assert tokenizer.backend_tokenizer.truncation == before
+        expected = tokenizer("a b c", return_tensors="pt", truncation=True, max_length=limit)
+        torch.testing.assert_close(result.data, expected.data, check_stride=True)
 
     for tok in (tokenizer, wrapped):
         with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
