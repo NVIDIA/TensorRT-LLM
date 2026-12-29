@@ -450,19 +450,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         return fn
 
 
-_NORM_BACKEND_ALIASES: dict[str, str] = {
-    "": "cute_v2_p256",
-    "auto": "cute_v2_p256",
-    "cute": "cute_v2_p256",
-    "cute_v2": "cute_v2_p256",
-    "cute_v2_p256": "cute_v2_p256",
-    "p256": "cute_v2_p256",
-    "cute_v1": "cute_v1",
-    "v1": "cute_v1",
-    "triton": "triton",
-}
-
-
 def _validate_vae_scale_resid_rmsnorm_inputs(
     x: torch.Tensor,
     a: torch.Tensor,

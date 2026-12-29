@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Target-local kernel: fuses single-GPU u1 step-boundary FP32 Euler update, BF16 cast, and Block-0 AdaLN pack.
+
 # Target-local kernel: specialized for single-GPU (Ulysses=1) SM100 BF16 CTA layout and fusions.
 
 """Fused Triton kernels for MiniMax-H3 step-boundary projections, checks, and T2VA layout.

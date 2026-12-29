@@ -538,7 +538,7 @@ def _pinned_cublaslt_min_m() -> int | None:
                     exact_mins.append(min(int(row_key) for row_key in exact_map.keys()))
             if exact_mins:
                 min_m = max(exact_mins)
-        except Exception:  # noqa: BLE001
+        except (OSError, ValueError, KeyError, TypeError):
             min_m = None
     ensure_u8_runtime_state().pinned_cublaslt_min_m_cache[cache_key] = min_m
     return min_m
@@ -678,7 +678,7 @@ def _resolve_to_out_tile511_bounds(
         from ..ops.linear import get_h3_to_out_tunable_row_bounds
 
         default_lo, default_hi = get_h3_to_out_tunable_row_bounds()
-    except Exception:  # noqa: BLE001
+    except (ImportError, AttributeError, ValueError):
         default_lo = _SEG1_TO_OUT_DEFAULT_TILE511_MIN_M
         default_hi = _SEG1_TO_OUT_DEFAULT_TILE511_MAX_M
     lo = default_lo if to_out_tile511_min_m is None else int(to_out_tile511_min_m)
@@ -1609,7 +1609,7 @@ class _HotCalibrationRecorder:
             ev_start = torch.cuda.Event(enable_timing=True)
             ev_start.record(torch.cuda.current_stream(device))
             self._seg2_start = ev_start
-        except Exception:  # noqa: BLE001
+        except RuntimeError:
             self._seg2_start = None
 
     def on_out_pre_barrier(self, device: torch.device) -> None:
@@ -1644,7 +1644,7 @@ class _HotCalibrationRecorder:
             ev_start = torch.cuda.Event(enable_timing=True)
             ev_start.record(torch.cuda.current_stream(device))
             self._seg1_start = ev_start
-        except Exception:  # noqa: BLE001
+        except RuntimeError:
             self._seg1_start = None
 
     def summarize_ms(self, trim_frac: float) -> tuple[float, float, int, int]:
@@ -1676,7 +1676,7 @@ class _HotCalibrationRecorder:
                 dt = float(ev_s.elapsed_time(ev_e))
                 if dt > 0.0 and math.isfinite(dt):
                     seg1_vals.append(dt)
-            except Exception:  # noqa: BLE001
+            except (RuntimeError, ValueError):
                 continue
         seg2_vals: list[float] = []
         for ev_s, ev_e in self.seg2_pairs:
@@ -1686,7 +1686,7 @@ class _HotCalibrationRecorder:
                 dt = float(ev_s.elapsed_time(ev_e))
                 if dt > 0.0 and math.isfinite(dt):
                     seg2_vals.append(dt)
-            except Exception:  # noqa: BLE001
+            except (RuntimeError, ValueError):
                 continue
         self.seg1_pairs.clear()
         self.seg2_pairs.clear()
@@ -1782,7 +1782,7 @@ def _maybe_prewarm_asymmetric_gemms(
             logger.info(
                 f"H3AsymShard[dev={dev_idx}]: prewarmed cuBLASLt BF16+FP32 GEMMs for locked M={warmed}."
             )
-    except Exception as exc:  # noqa: BLE001
+    except (RuntimeError, OSError, ValueError) as exc:
         logger.warning(
             f"H3AsymShard[dev={dev_idx}][rank={rank}]: asymmetric GEMM prewarm failed for M={to_warm}: {exc}"
         )
@@ -2289,7 +2289,7 @@ class H3SequenceSharder:
                         valid_seq_len=int(sequence_length),
                         device=device,
                     )
-                except Exception:  # noqa: BLE001
+                except (RuntimeError, ValueError):
                     pass
 
         if not need_shard:
@@ -2376,7 +2376,7 @@ class H3SequenceSharder:
                     local_m_vals.extend(_CANONICAL_PINNED_M_PREWARM)
                 _maybe_prewarm_swiglu_banded(device, all_future_rows)
                 _maybe_prewarm_asymmetric_gemms(device, local_m_vals, rank=self.rank)
-            except Exception as exc:  # noqa: BLE001
+            except (RuntimeError, OSError, ValueError) as exc:
                 logger.warning(
                     f"H3AsymShard[{cache_key}][rank={self.rank}]: Step-44 asymmetric prewarm failed: {exc}"
                 )

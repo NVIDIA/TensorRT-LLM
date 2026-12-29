@@ -446,10 +446,6 @@ def cublaslt_pin_env_enabled(in_features: int, out_features: int) -> bool:
     return False
 
 
-def cublaslt_autotune_enabled() -> bool:
-    return False
-
-
 # ---------------------------------------------------------------------------
 # libcublasLt.so ctypes binding singleton
 # ---------------------------------------------------------------------------
@@ -1869,7 +1865,7 @@ def h3_cublaslt_pin_active(in_features: int, out_features: int) -> bool:
     return bool(
         cublaslt_pin_env_enabled(in_features, out_features)
         and cublaslt_pinned_bf16_available()
-        and (has_active_pin_config(in_features, out_features) or cublaslt_autotune_enabled())
+        and has_active_pin_config(in_features, out_features)
     )
 
 

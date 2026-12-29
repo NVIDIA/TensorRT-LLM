@@ -33,7 +33,6 @@ import ctypes.util
 import glob
 import os
 import sys
-import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Optional
@@ -45,6 +44,7 @@ import torch.nn.functional as F
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
+from ...ops.linear_tactics import register_tunable_tactic_entry
 from ..runtime_state import ensure_u4_runtime_state, get_u4_runtime_state
 
 # Video VAE decoder projection geometry (36 transformer blocks, FP16 + bias)
@@ -913,43 +913,17 @@ def register_h3_vae_gemm_tunable_tactic(
         return prev == tactic_name
     if not torch.cuda.is_available() or get_sm_version() < 100:
         return False
-    tun = getattr(torch.cuda, "tunable", None)
-    if tun is None or not hasattr(tun, "read_file") or not hasattr(tun, "get_validators"):
-        return False
-
-    try:
-        already_enabled = bool(tun.is_enabled()) if hasattr(tun, "is_enabled") else False
-        tun.tuning_enable(False)
-        tun.enable(True)
-        validators = tun.get_validators()
-        val_items = validators.items() if isinstance(validators, dict) else validators
-        lines = [f"Validator,{vk},{vv}" for vk, vv in val_items]
-        lines.append(f"{op_cls},{h3_vae_gemm_params_signature(n_i, rows, k_i)},{tactic_name},0.1")
-        fd, tmp_path = tempfile.mkstemp(prefix="h3_vae_gemm_tunable_", suffix=".csv")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
-            if not already_enabled and hasattr(tun, "set_filename"):
-                tun.set_filename(tmp_path, False)
-            ok = tun.read_file(tmp_path) is not False
-            if not already_enabled and hasattr(tun, "get_results"):
-                tun.get_results()
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-        if ok:
-            state.registered_vae_tunable_shapes[key] = tactic_name
-            logger.info(
-                f"{label}: registered {op_cls} {tactic_name} for M={rows} (N={n_i}, K={k_i})."
-            )
-            return True
-        logger.warning(
-            f"{label}: read_file rejected {op_cls} {tactic_name} for M={rows} (N={n_i}, K={k_i})."
-        )
-        return False
-    except (OSError, RuntimeError, ValueError) as exc:
-        logger.warning(f"{label}: unavailable ({type(exc).__name__}: {exc}).")
-        return False
+    ok = register_tunable_tactic_entry(
+        op_cls,
+        h3_vae_gemm_params_signature(n_i, rows, k_i),
+        tactic_name=tactic_name,
+        first_init=(not state.registered_vae_tunable_shapes and not state.registered_gemm_shapes),
+        label=label,
+        state=state,
+    )
+    if ok:
+        state.registered_vae_tunable_shapes[key] = tactic_name
+    return ok
 
 
 def register_h3_vae_gemm_tunable_tactics(

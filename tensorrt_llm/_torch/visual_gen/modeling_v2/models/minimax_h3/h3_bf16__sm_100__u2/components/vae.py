@@ -62,16 +62,8 @@ _ROPE_CACHE_MAX_ENTRIES = 16
 # SM100 CuTe-DSL D=64 attention aliases ->
 #   (two_cta, bounded_qk, legacy_2cta, persistent, poly_mode, prescaled_q).
 _CUTE_ATTN_BACKEND_ALIASES: dict[str, tuple[bool, bool, bool, bool, str, bool]] = {
-    "cute": (False, False, False, False, "v2_deg3", False),
-    "cute_1cta": (False, False, False, False, "v2_deg3", False),
-    "cute_1cta_online": (False, False, False, False, "v2_deg3", False),
-    "cute_1cta_bounded": (False, True, False, False, "v2_deg3", False),
     "cute_1cta_pers_v2_deg3_prescaled": (False, True, False, True, "v2_deg3", True),
     "cute_1cta_pers_v2_deg3": (False, True, False, True, "v2_deg3", False),
-    "cute_2cta": (True, False, False, False, "v2_deg3", False),
-    "cute_2cta_online": (True, False, False, False, "v2_deg3", False),
-    "cute_2cta_bounded": (True, True, False, False, "v2_deg3", False),
-    "cute_legacy_2cta": (True, False, True, False, "v2_deg3", False),
 }
 
 
@@ -120,10 +112,6 @@ def _attn_has_weightless_qk_rmsnorm(attn) -> bool:
 
 def _reuse_out_buffer_enabled() -> bool:
     return True
-
-
-def _audio_vae_channels_last_enabled() -> bool:
-    return False
 
 
 def _audio_vae_fast_depthwise_enabled() -> bool:
@@ -1016,7 +1004,7 @@ def _probe_fused_audio_activation_parity(
                     f"MiniMax-H3 audio VAE: skipping fused Activation1d (probe max_err={max_err:.3e})."
                 )
                 return False
-    except Exception as exc:
+    except (RuntimeError, ValueError, TypeError, OSError) as exc:
         logger.warning(
             f"MiniMax-H3 audio VAE: fused Activation1d probe failed ({exc!r}); skipping."
         )

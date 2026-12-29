@@ -463,7 +463,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             self._compiled_tp1_weight_ptr = weight_ptr
             self._compiled_tp1_warmed = False
             return compiled
-        except Exception as exc:
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
             logger.warning(
                 "MiniMax-H3 compiled TP=1 text encoder setup failed; falling back to eager: %s",
                 exc,
@@ -519,7 +519,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                 _TP1_COMPILE_MAX_SEQ,
             )
             return True
-        except Exception as exc:
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
             logger.warning(
                 "MiniMax-H3 compiled TP=1 text encoder warmup failed; falling back to eager: %s",
                 exc,
@@ -677,7 +677,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                 local_failed = 0
                 try:
                     self._ensure_cuda_graph(bucket, device)
-                except Exception as exc:
+                except (RuntimeError, OSError, ValueError, TypeError) as exc:
                     local_failed = 1
                     logger.warning(
                         "MiniMax-H3 text encoder CUDA graph warmup failed (tp_size=%d, bucket=%d): %s",
@@ -747,7 +747,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                     local_failed = 0
                     try:
                         self._ensure_cuda_graph(bucket, device, seed_ids=ids_for_graph)
-                    except Exception as exc:
+                    except (RuntimeError, OSError, ValueError, TypeError) as exc:
                         local_failed = 1
                         logger.warning(
                             "MiniMax-H3 text encoder CUDA graph capture failed (tp_size=%d, bucket=%d); "
@@ -764,7 +764,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             else:
                 try:
                     return self._encode_cuda_graph(ids_for_graph, seq_len, bucket, device)
-                except Exception as exc:
+                except (RuntimeError, OSError, ValueError, TypeError) as exc:
                     logger.warning(
                         "MiniMax-H3 text encoder CUDA graph failed (tp_size=%d, bucket=%d); "
                         "falling back to eager execution: %s",
@@ -797,7 +797,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                             max=_TP1_COMPILE_MAX_SEQ,
                         )
                     return compiled_fn(input_ids_dev)
-                except Exception as exc:
+                except (RuntimeError, OSError, ValueError, TypeError) as exc:
                     logger.warning(
                         "MiniMax-H3 compiled TP=1 text encoder failed at seq_len=%d; "
                         "falling back to eager: %s",

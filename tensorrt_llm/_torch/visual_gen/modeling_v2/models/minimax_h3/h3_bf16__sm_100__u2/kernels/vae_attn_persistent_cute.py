@@ -116,56 +116,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
         )
 
     @dsl_user_op
-    def _vae_exp2_pair_v1_deg3(
-        val_lo: Float32, val_hi: Float32, scale_log2: Float32, *, loc=None, ip=None
-    ):
-        """Incumbent v1 degree-3 PTX poly (7 f32x2 + 4 INT32) for apples-to-apples ablation."""
-        f32 = Float32.mlir_type
-        result = _asm(
-            llvm.StructType.get_literal([f32, f32]),
-            [
-                Float32(val_lo).ir_value(loc=loc, ip=ip),
-                Float32(val_hi).ir_value(loc=loc, ip=ip),
-                Float32(scale_log2).ir_value(loc=loc, ip=ip),
-            ],
-            """
-            {
-                .reg .b64 input, scaled, sc, rounded, fraction, poly, bias, c0, c1, c2, c3;
-                .reg .b32 exp_lo, exp_hi, bits_lo, bits_hi;
-                mov.b64 input, {$2, $3};
-                mov.b64 sc, {$4, $4};
-                mul.rn.f32x2 scaled, input, sc;
-                mov.b64 bias, 0x4b4000004b400000;
-                mov.b64 c3, 0x3d650e813d650e81;
-                mov.b64 c2, 0x3e7876a43e7876a4;
-                mov.b64 c1, 0x3f3170613f317061;
-                mov.b64 c0, 0x3f7ffb0d3f7ffb0d;
-                add.rn.f32x2 rounded, scaled, bias;
-                sub.rn.f32x2 fraction, rounded, bias;
-                sub.rn.f32x2 fraction, scaled, fraction;
-                fma.rn.f32x2 poly, c3, fraction, c2;
-                fma.rn.f32x2 poly, poly, fraction, c1;
-                fma.rn.f32x2 poly, poly, fraction, c0;
-                mov.b64 {exp_lo, exp_hi}, rounded;
-                mov.b64 {bits_lo, bits_hi}, poly;
-                shl.b32 exp_lo, exp_lo, 23;
-                shl.b32 exp_hi, exp_hi, 23;
-                add.s32 bits_lo, bits_lo, exp_lo;
-                add.s32 bits_hi, bits_hi, exp_hi;
-                mov.b32 $0, bits_lo;
-                mov.b32 $1, bits_hi;
-            }
-            """,
-            "=f,=f,f,f,f",
-            loc=loc,
-            ip=ip,
-        )
-        return (
-            Float32(llvm.extractvalue(f32, result, [0], loc=loc, ip=ip)),
-            Float32(llvm.extractvalue(f32, result, [1], loc=loc, ip=ip)),
-        )
-
-    @dsl_user_op
     def _vae_exp2_pair_v2_deg3(
         val_lo: Float32, val_hi: Float32, scale_log2: Float32, *, loc=None, ip=None
     ):
@@ -317,7 +267,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             skip_oob_warps: bool = True,
             num_sms: int = GB200_SMS,
         ) -> None:
-            if poly_mode not in ("v1_deg3", "v2_deg3"):
+            if poly_mode != "v2_deg3":
                 raise ValueError(f"Unsupported poly_mode={poly_mode!r}")
             self.is_bf16 = bool(is_bf16)
             self.elem_ty = BFloat16 if is_bf16 else Float16
@@ -341,10 +291,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     if cutlass.const_expr(self.prescaled_q):
                         lo, hi = _vae_exp2_pair_v2_deg3_prescaled(vals[col], vals[col + 1])
                     else:
-                        if cutlass.const_expr(self.poly_mode == "v1_deg3"):
-                            lo, hi = _vae_exp2_pair_v1_deg3(vals[col], vals[col + 1], scale_log2)
-                        else:
-                            lo, hi = _vae_exp2_pair_v2_deg3(vals[col], vals[col + 1], scale_log2)
+                        lo, hi = _vae_exp2_pair_v2_deg3(vals[col], vals[col + 1], scale_log2)
                 else:
                     if cutlass.const_expr(self.prescaled_q):
                         lo = cute.math.exp2(vals[col], fastmath=True)
@@ -600,7 +547,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 cute.arch.fence_proxy("async.shared", space="cta")
 
         @cute.kernel
-        def vae_attn_d64_proto_kernel(
+        def vae_attn_d64_persistent_kernel(
             self,
             qk: cute.TiledMma,
             pv: cute.TiledMma,
@@ -1240,7 +1187,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             else:
                 num_ctas = total_work
 
-            self.vae_attn_d64_proto_kernel(
+            self.vae_attn_d64_persistent_kernel(
                 qk,
                 pv,
                 tq,
@@ -1260,15 +1207,15 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 min_blocks_per_mp=1,
             )
 
-    _VaeAttnPersistent1CtaRunner.vae_attn_d64_proto_kernel.set_name_prefix(
+    _VaeAttnPersistent1CtaRunner.vae_attn_d64_persistent_kernel.set_name_prefix(
         _VaeAttnPersistent1CtaRunner.__name__,
         remove_cutlass_symbol=True,
         keep_mangled_name=False,
     )
 
-    _COMPILED_PROTO_ATTN: dict[tuple, object] = {}
+    _COMPILED_PERSISTENT_ATTN: dict[tuple, object] = {}
 
-    def _get_compiled_proto_attn(
+    def _get_compiled_persistent_attn(
         device: "torch.device",
         *,
         is_bf16: bool,
@@ -1294,7 +1241,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             bool(prescaled_q),
             bool(skip_oob_warps),
         )
-        fn = _COMPILED_PROTO_ATTN.get(key)
+        fn = _COMPILED_PERSISTENT_ATTN.get(key)
         if fn is None:
             with torch.cuda.device(device), torch.inference_mode(False), torch.no_grad():
                 b_sym = cute.sym_int()
@@ -1333,7 +1280,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                     heads,
                     options="--enable-tvm-ffi",
                 )
-                _COMPILED_PROTO_ATTN[key] = fn
+                _COMPILED_PERSISTENT_ATTN[key] = fn
         return fn
 
 
@@ -1404,7 +1351,7 @@ def _vae_attn_persistent_cute_op(
     out = torch.empty_like(q_c)
     if (out.data_ptr() % 32) != 0:
         out = torch.empty_like(q_c).clone()
-    fn = _get_compiled_proto_attn(
+    fn = _get_compiled_persistent_attn(
         q_c.device,
         is_bf16=(q_c.dtype == torch.bfloat16),
         seq_len=seq_len,

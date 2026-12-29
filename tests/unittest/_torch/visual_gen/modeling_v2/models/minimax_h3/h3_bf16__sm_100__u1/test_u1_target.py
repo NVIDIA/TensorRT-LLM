@@ -33,7 +33,7 @@ from tensorrt_llm.visual_gen.args import AttentionConfig, TorchCompileConfig
 
 
 def _is_sm100() -> bool:
-    return torch.cuda.is_available() and get_sm_version() in (100, 103)
+    return torch.cuda.is_available() and get_sm_version() == 100
 
 
 @pytest.mark.cpu_only
@@ -278,3 +278,52 @@ def test_u1_sm100_cuda_ops_parity_against_reference() -> None:
     u8_o = vae.h3_vae_pixel_to_uint8(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
     u8_r = vae.h3_vae_pixel_to_uint8.reference(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
     assert (u8_o.int() - u8_r.int()).abs().max().item() <= 1
+
+    # 4. DiT FFN SwiGLU, GEMM+Gated-Residual W5, and Video VAE FFN W6
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.kernels import (
+        ffn_swiglu_cute as ffn_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.kernels import (
+        gemm_gated_res_w5 as w5_mod,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u1.kernels import (
+        vae_ffn_w6 as vffn_mod,
+    )
+
+    if ffn_mod.ffn_swiglu_cute_available():
+        fx = torch.randn(256, 5376, device=dev, dtype=torch.bfloat16) * 0.1
+        fw = torch.randn(28672, 5376, device=dev, dtype=torch.bfloat16) * 0.02
+        ffn_out = ffn_mod.ffn_swiglu_cute(fx, fw)
+        f_lin = torch.nn.functional.linear(fx.float(), fw.float())
+        f_g, f_u = f_lin.chunk(2, dim=-1)
+        fr = (torch.nn.functional.silu(f_g) * f_u).to(torch.bfloat16)
+        torch.testing.assert_close(ffn_out, fr, atol=4e-2, rtol=4e-2)
+
+    if w5_mod.gemm_gated_res_w5_available(dev):
+        for k_dim in (w5_mod.TO_OUT_K_DIM, w5_mod.DOWN_PROJ_K_DIM):
+            gx = torch.randn(256, k_dim, device=dev, dtype=torch.bfloat16) * 0.1
+            gw = torch.randn(w5_mod.N_DIM, k_dim, device=dev, dtype=torch.bfloat16) * 0.02
+            gres = torch.randn(256, w5_mod.N_DIM, device=dev, dtype=torch.bfloat16) * 0.1
+            ggate = torch.randn(2, w5_mod.N_DIM, device=dev, dtype=torch.bfloat16) * 0.1
+            gidx = torch.zeros(256, device=dev, dtype=torch.int32)
+            go = w5_mod.h3_gemm_gated_res_w5(gx, gw, gres, ggate, gidx)
+            gr = (
+                gres.float()
+                + ggate[gidx].float() * torch.nn.functional.linear(gx.float(), gw.float())
+            ).to(torch.bfloat16)
+            torch.testing.assert_close(go, gr, atol=4e-2, rtol=4e-2)
+
+    if vffn_mod.vae_ffn_w6_available():
+        vfx = torch.randn(1, 256, vffn_mod.VAE_FFN_K_DIM, device=dev, dtype=torch.float16) * 0.1
+        vfw = (
+            torch.randn(
+                vffn_mod.VAE_FFN_N_DIM, vffn_mod.VAE_FFN_K_DIM, device=dev, dtype=torch.float16
+            )
+            * 0.02
+        )
+        vfb = torch.randn(vffn_mod.VAE_FFN_N_DIM, device=dev, dtype=torch.float16) * 0.01
+        vfo = vffn_mod.apply_vae_ffn_w6(vfx, vfw, vfb, gate_first=False)
+        vf_lin = torch.nn.functional.linear(vfx.float(), vfw.float(), vfb.float())
+        vf_u, vf_g = vf_lin.chunk(2, dim=-1)
+        vfr = (vf_u * torch.nn.functional.silu(vf_g)).to(torch.float16)
+        torch.testing.assert_close(vfo, vfr, atol=3e-2, rtol=3e-2)

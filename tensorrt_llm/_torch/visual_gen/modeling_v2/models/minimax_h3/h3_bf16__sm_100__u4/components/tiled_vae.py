@@ -24,7 +24,7 @@ or replay CUDA Graphs for the video VAE.
 
 Supports heterogeneous rank-tile balancing (env-configurable static counts, post-warmup
 thermal closed-loop video-decode timing + exact integer minimax solver locked after warmup
-request 0, or legacy cold FP16 GEMM calibration via ``H3_VAE_TILE_BALANCE=cold``) with an
+request 0) with an
 immediate env kill-switch (``H3_VAE_TILE_BALANCE=off``) that restores the stock schedule.
 """
 
@@ -927,7 +927,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                     pre_ms_val = float(pre_ev[0].elapsed_time(pre_ev[1]))
                     if math.isfinite(pre_ms_val) and pre_ms_val > 0.0:
                         local_pre_audio_us = max(1, int(round(pre_ms_val * 1000.0)))
-                except Exception:  # noqa: BLE001
+                except (RuntimeError, ValueError):
                     local_pre_audio_us = 0
         local_t = torch.tensor(
             [local_decode_us, local_pre_audio_us], dtype=torch.int64, device=device
@@ -1207,7 +1207,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 h3_vae_attention.warmup(device, b_sz, seq=tokens_per_tile)
                 warmup_vae_rmsnorm_cute(device)
                 warmup_pinned_vae_projections(self.decoder, b_sz * tokens_per_tile, device=device)
-            except Exception as exc:
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
                 logger.warning(
                     f"MiniMax-H3 Video VAE native preparation failed for batch={b_sz} ({exc}); "
                     "continuing with deployed eager/compiled decoder dispatch."
@@ -1643,46 +1643,6 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                     )
                     for req in reqs:
                         pending_comms.append((req, send_view))
-            elif rank0_only and rank0_gather_mode == "gather":
-                send_buf = torch.empty(
-                    (w_slots, batch, c_out, t_kept, tile_h, tile_w),
-                    dtype=out_dtype,
-                    device=z_work.device,
-                )
-                if n_local > 0:
-                    assert local_kept is not None
-                    send_buf[:n_local].copy_(
-                        local_kept.view(n_local, batch, c_out, t_kept, tile_h, tile_w)
-                    )
-                if n_local < w_slots:
-                    send_buf[n_local:].zero_()
-                if ev_start is not None:
-                    ev_end = torch.cuda.Event(enable_timing=True)
-                    ev_end.record(timing_stream)
-                    wave_timing_events.append((ev_start, ev_end))
-                dst_global = dist.get_global_rank(group, 0)
-                if rank == 0:
-                    assert gathered_flat is not None
-                    out_w = gathered_flat[
-                        slot_start * world_size : (slot_start + w_slots) * world_size
-                    ].view(world_size, w_slots, batch, c_out, t_kept, tile_h, tile_w)
-                    gather_list = [out_w[r_idx] for r_idx in range(world_size)]
-                    work = dist.gather(
-                        send_buf,
-                        gather_list=gather_list,
-                        dst=dst_global,
-                        group=group,
-                        async_op=True,
-                    )
-                else:
-                    work = dist.gather(
-                        send_buf,
-                        gather_list=None,
-                        dst=dst_global,
-                        group=group,
-                        async_op=True,
-                    )
-                pending_comms.append((work, send_buf))
             else:
                 assert gathered_flat is not None
                 send_buf = torch.empty(

@@ -784,7 +784,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                     f"MiniMax-H3 Video VAE: captured CUDA graph for wave batch={b_sz} "
                     f"latent={tuple(static_in.shape)} -> kept={tuple(static_out.shape)}."
                 )
-            except Exception as exc:
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
                 logger.warning(
                     f"MiniMax-H3 Video VAE CUDA graph capture failed for batch={b_sz} ({exc}); "
                     "falling back to eager/compiled wave execution."

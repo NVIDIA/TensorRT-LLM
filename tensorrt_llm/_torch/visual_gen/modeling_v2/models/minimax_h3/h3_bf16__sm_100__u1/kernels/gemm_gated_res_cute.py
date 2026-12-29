@@ -23,10 +23,13 @@ Computes the exact BF16 gated-residual update in the epilogue:
 """
 
 import logging
+from functools import lru_cache
 from typing import Any
 
 import torch
 import torch.nn.functional as F
+
+from ..runtime_state import get_u1_runtime_state
 
 try:
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
@@ -1561,8 +1564,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
 _compiled: dict[tuple[int, int], Any] = {}
 _compiled_slice: dict[tuple[int, int], Any] = {}
-_sm_count_cache: dict[int, int] = {}
-_down_proj_precompiled_devices: set[int] = set()
 
 
 def gemm_gated_res_cute_available(device: torch.device | None = None) -> bool:
@@ -1626,13 +1627,14 @@ def _ensure_idx_i32(idx: torch.Tensor) -> torch.Tensor:
     return idx
 
 
+@lru_cache(maxsize=16)
+def _device_sm_count_by_index(device_idx: int) -> int:
+    return int(torch.cuda.get_device_properties(device_idx).multi_processor_count)
+
+
 def _get_sm_count(device: torch.device) -> int:
     device_idx = device.index if device.index is not None else torch.cuda.current_device()
-    sm_count = _sm_count_cache.get(device_idx)
-    if sm_count is None:
-        sm_count = int(torch.cuda.get_device_properties(device_idx).multi_processor_count)
-        _sm_count_cache[device_idx] = sm_count
-    return sm_count
+    return _device_sm_count_by_index(int(device_idx))
 
 
 def _select_down_proj_sparse_tail_plan(seq_len: int, sm_count: int) -> tuple[int, int] | None:
@@ -1813,11 +1815,13 @@ def ensure_down_proj_precompiled(device: torch.device | None = None) -> None:
     device_idx = (
         target_device.index if target_device.index is not None else torch.cuda.current_device()
     )
-    if device_idx in _down_proj_precompiled_devices:
+    rt_state = get_u1_runtime_state()
+    if rt_state is not None and device_idx in rt_state.down_proj_precompiled_devices:
         return
     _get_compiled(target_device, DOWN_PROJ_K_DIM)
     _get_compiled_slice(target_device, DOWN_PROJ_K_DIM)
-    _down_proj_precompiled_devices.add(device_idx)
+    if rt_state is not None:
+        rt_state.down_proj_precompiled_devices.add(device_idx)
 
 
 _ensure_down_proj_precompiled = ensure_down_proj_precompiled

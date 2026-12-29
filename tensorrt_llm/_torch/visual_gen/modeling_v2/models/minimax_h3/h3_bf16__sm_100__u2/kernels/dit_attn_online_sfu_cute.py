@@ -33,6 +33,7 @@ Architectural isolation invariants:
 
 import math
 import weakref
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -40,6 +41,8 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
+
+from ..runtime_state import get_u2_runtime_state
 
 # Tile geometry (SM100 2-CTA BF16 attention, GB200-certified KV_STAGES=4 ring)
 M = 128
@@ -1637,13 +1640,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 # Strictly isolated module-local compile caches and scratch buffers
 _compiled_sfu: dict[tuple[int, int, int, int, int], object] = {}
 _compiled_hybrid: dict[tuple[int, int, int, int, int, int], object] = {}
-_device_sms_cache: dict[int, int] = {}
-_tail_prewarmed: set[tuple[int, int]] = set()
-
-
-def reset_dispatch_counts() -> None:
-    """No-op retained for compatibility after telemetry counter removal."""
-    return None
 
 
 def dit_attn_online_sfu_available() -> bool:
@@ -1823,13 +1819,13 @@ def _get_compiled_hybrid(
     return code
 
 
+@lru_cache(maxsize=16)
+def _device_num_sms_by_index(device_idx: int) -> int:
+    return int(torch.cuda.get_device_properties(device_idx).multi_processor_count)
+
+
 def _get_device_num_sms(device: torch.device) -> int:
-    idx = _device_index(device)
-    sms = _device_sms_cache.get(idx)
-    if sms is None:
-        sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
-        _device_sms_cache[idx] = sms
-    return sms
+    return _device_num_sms_by_index(_device_index(device))
 
 
 def _tail_split_rows_u2(seq_q: int, seq_k: int, heads: int, device: torch.device) -> int:
@@ -1889,7 +1885,8 @@ def _prewarm_tail_attn_u2(device: torch.device, heads: int) -> None:
         return
     idx = _device_index(device)
     key = (idx, int(heads))
-    if key in _tail_prewarmed:
+    rt_state = get_u2_runtime_state()
+    if rt_state is not None and key in rt_state.dit_attn_sfu_tail_prewarmed:
         return
     from .....catalog.attention.flash_attention_4 import flash_attention_4
 
@@ -1901,7 +1898,8 @@ def _prewarm_tail_attn_u2(device: torch.device, heads: int) -> None:
         v_d = torch.empty((1, 1024, heads, D), dtype=torch.bfloat16, device=device)
         o_d = torch.empty_like(q_d)
         _run_tail_attn_u2(q_d, k_d, v_d, o_d, device)
-    _tail_prewarmed.add(key)
+    if rt_state is not None:
+        rt_state.dit_attn_sfu_tail_prewarmed.add(key)
 
 
 def precompile_online_sfu(

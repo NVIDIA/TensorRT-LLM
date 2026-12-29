@@ -36,9 +36,8 @@ from ..packing import (
     audio_latent_num_frames,
     build_packed_sequence_cached,
     build_row_timestep_plan_u1,
+    build_t2va_gpu_geometry,
     build_t2va_timestep_plan_specs,
-    cached_t2va_gpu_geometry,
-    clear_t2va_gpu_geometry_cache,
     patchify_video_latents,
     video_latent_num_frames,
 )
@@ -338,7 +337,6 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
         pinned_step = getattr(self, "_pinned_step_check_cache", None)
         if pinned_step is not None:
             pinned_step.clear()
-        clear_t2va_gpu_geometry_cache()
         if getattr(self, "_runtime_state", None) is not None:
             self._runtime_state.cleanup()
         decoder = getattr(getattr(self, "vae", None), "decoder", None)
@@ -854,13 +852,14 @@ class MiniMaxH3Bf16Sm100U1Pipeline(H3PipelineBase):
                 use_gpu_t2va_layout = text_tags_ok
 
             if use_gpu_t2va_layout:
-                frame_grid_gpu, temp_offsets_gpu, width_ends_gpu = cached_t2va_gpu_geometry(
+                frame_grid_gpu, temp_offsets_gpu, width_ends_gpu = build_t2va_gpu_geometry(
                     latent_height,
                     latent_width,
                     patch_size[1],
                     patch_size[2],
                     num_latent_frames,
                     self.device,
+                    cache=self._runtime_state.t2va_gpu_geometry_cache,
                 )
                 text_tags_gpu = (
                     None

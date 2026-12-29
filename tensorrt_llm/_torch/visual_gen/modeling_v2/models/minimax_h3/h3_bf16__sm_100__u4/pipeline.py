@@ -66,8 +66,6 @@ from .components.vae import (
     _prepare_vae_decoder,
     cleanup_audio_vae_graphs,
     cleanup_vae_caches,
-    decode_audio,
-    decode_video,
     defer_audio_vae_clone,
     ensure_audio_vae_graph_captured,
     set_audio_vae_graph_off_compile_enabled,
@@ -226,21 +224,22 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         skip_components: Optional[list[str | PipelineComponent]] = None,
         **kwargs: object,
     ) -> None:
-        skip_list = list(skip_components or [])
-        load_vae = not _component_skipped(skip_list, PipelineComponent.VAE)
-        super().load_standard_components(
-            checkpoint_dir,
-            device,
-            skip_components=[*skip_list, PipelineComponent.VAE] if load_vae else skip_list,
-            **kwargs,
-        )
-        if load_vae:
-            self.vae = TiledAutoencoderKLMiniMaxH3.from_pretrained(
+        with u4_runtime_state_context(self._runtime_state):
+            skip_list = list(skip_components or [])
+            load_vae = not _component_skipped(skip_list, PipelineComponent.VAE)
+            super().load_standard_components(
                 checkpoint_dir,
-                subfolder=PipelineComponent.VAE,
-                torch_dtype=torch.float32,
-            ).to(device)
-            self.vae.eval()
+                device,
+                skip_components=[*skip_list, PipelineComponent.VAE] if load_vae else skip_list,
+                **kwargs,
+            )
+            if load_vae:
+                self.vae = TiledAutoencoderKLMiniMaxH3.from_pretrained(
+                    checkpoint_dir,
+                    subfolder=PipelineComponent.VAE,
+                    torch_dtype=torch.float32,
+                ).to(device)
+                self.vae.eval()
 
     def post_load_weights(self) -> None:
         with u4_runtime_state_context(self._runtime_state):
@@ -272,7 +271,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
         try:
             gloo_pg = dist.new_group(backend="gloo", timeout=timedelta(seconds=300))
             local_ok = 1 if gloo_pg is not None else 0
-        except Exception as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             logger.info(
                 "MiniMax-H3 CPU Gloo error-coordination group unavailable (%s); "
                 "using NCCL error coordination.",
@@ -291,7 +290,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             probe = torch.zeros(1, dtype=torch.int32)
             dist.all_reduce(probe, op=dist.ReduceOp.MAX, group=gloo_pg)
             probe_ok = 1
-        except Exception as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             logger.info(
                 "MiniMax-H3 CPU Gloo error-coordination probe failed (%s); "
                 "using NCCL error coordination.",
@@ -402,6 +401,8 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             invalidate_adaln_plan_cache(getattr(self, "transformer", None))
             self._release_h2d_staging_buffers()
             self._release_randn_buffers()
+            self._runtime_state.cleanup(preserve_topology=True)
+            self._audio_decode_stream = None
             super().sleep()
 
     def wake_up(self) -> None:
@@ -473,7 +474,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             te_cfg = AutoConfig.from_pretrained(checkpoint_dir, subfolder="text_encoder")
             if hasattr(te_cfg, "text_config") and hasattr(te_cfg.text_config, "hidden_size"):
                 self._text_encoder_hidden_size = int(te_cfg.text_config.hidden_size)
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
             logger.warning("Could not read text_encoder hidden_size from config: %s", exc)
             self._text_encoder_hidden_size = None
         if not self._loads_text_encoder_on_this_rank:
@@ -522,7 +523,7 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
                 try:
                     prompt_ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
                     local_seq_len = len(prompt_ids)
-                except Exception:
+                except (ValueError, TypeError, KeyError, RuntimeError):
                     prompt_ids = None
                     local_seq_len = 0
             use_fast = False
@@ -1076,33 +1077,6 @@ class MiniMaxH3Bf16Sm100U4Pipeline(H3PipelineBase):
             self.transformer.config.patch_size,
         )
         return video_rows, audio_rows
-
-    def _decode_video(
-        self,
-        rows: torch.Tensor,
-        num_condition_rows: int,
-        num_latent_frames: int,
-        latent_height: int,
-        latent_width: int,
-    ) -> torch.Tensor:
-        return decode_video(
-            self.vae,
-            self.offloader,
-            self.device,
-            self.transformer.config.patch_size,
-            rows,
-            num_condition_rows,
-            num_latent_frames,
-            latent_height,
-            latent_width,
-        )
-
-    def _decode_audio(
-        self,
-        rows: torch.Tensor,
-        num_audio_latents: int,
-    ) -> torch.Tensor:
-        return decode_audio(self.audio_vae, self.offloader, self.device, rows, num_audio_latents)
 
     def _get_audio_decode_stream(self, device: torch.device | None = None) -> torch.cuda.Stream:
         target_dev = self.device if device is None else device

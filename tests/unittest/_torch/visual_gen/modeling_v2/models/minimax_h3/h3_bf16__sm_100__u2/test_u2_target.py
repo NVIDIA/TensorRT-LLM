@@ -26,7 +26,7 @@ from tensorrt_llm.visual_gen.args import AttentionConfig, TorchCompileConfig
 
 
 def _is_sm100() -> bool:
-    return torch.cuda.is_available() and get_sm_version() in (100, 103)
+    return torch.cuda.is_available() and get_sm_version() == 100
 
 
 @pytest.mark.cpu_only
@@ -247,3 +247,21 @@ def test_u2_sm100_cuda_ops_parity_against_reference() -> None:
         vq_pre, vk, vv, persistent=True, poly_mode="v2_deg3", prescaled_q=True
     )
     torch.testing.assert_close(va_pre, var, atol=2.5e-2, rtol=2.5e-2)
+
+    # 4. Hybrid poly+SFU DiT attention (normal + extreme-norm heads)
+    torch.testing.assert_close(
+        dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu(q, k, v),
+        dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu.reference(q, k, v),
+        atol=2.5e-2,
+        rtol=2.5e-2,
+    )
+    qh = q.clone()
+    kh = k.clone()
+    qh[:, :, 0, :] *= 40.0
+    kh[:, :, 0, :] *= 40.0
+    torch.testing.assert_close(
+        dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu(qh, kh, v),
+        dit_attn_online_sfu.h3_dit_attn_hybrid_poly_sfu.reference(qh, kh, v),
+        atol=3e-2,
+        rtol=3e-2,
+    )

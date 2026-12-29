@@ -35,6 +35,7 @@ Zero math change, zero quantization, zero sparsity, 100.0000% bitwise identical 
 import math
 import operator
 import weakref
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -42,6 +43,8 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._utils import get_sm_version
+
+from ..runtime_state import get_u2_runtime_state
 
 # Lossless adaptive per-head GPU weight_shift (default ON): normal heads stay bitwise at
 # base weight_shift; high-norm heads (e.g. L45/L48) raise their per-head shift dynamically
@@ -1729,8 +1732,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
 
 _compiled = {}
 _compiled_precert = {}
-_device_sms_cache: dict[int, int] = {}
-_tail_prewarmed: set[tuple[int, int]] = set()
 # Single-entry weakref cache for per-step static key_padding_mask -> (is_prefix, prefix_len),
 # eliminating 49/50 redundant GPU reductions & host syncs per denoising step.
 
@@ -1909,13 +1910,14 @@ def _get_compiled_precert(
     return code
 
 
+@lru_cache(maxsize=16)
+def _device_num_sms_by_index(device_idx: int) -> int:
+    return int(torch.cuda.get_device_properties(device_idx).multi_processor_count)
+
+
 def _get_device_num_sms(device: torch.device) -> int:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    sms = _device_sms_cache.get(idx)
-    if sms is None:
-        sms = int(torch.cuda.get_device_properties(device).multi_processor_count)
-        _device_sms_cache[idx] = sms
-    return sms
+    return _device_num_sms_by_index(int(idx))
 
 
 def _tail_split_rows_u2(seq_q: int, seq_k: int, heads: int, device: torch.device) -> int:
@@ -1975,7 +1977,8 @@ def _prewarm_tail_attn_u2(device: torch.device, heads: int) -> None:
         return
     idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (idx, int(heads))
-    if key in _tail_prewarmed:
+    rt_state = get_u2_runtime_state()
+    if rt_state is not None and key in rt_state.dit_attn_tail_prewarmed:
         return
     from .....catalog.attention.flash_attention_4 import flash_attention_4
 
@@ -1987,7 +1990,8 @@ def _prewarm_tail_attn_u2(device: torch.device, heads: int) -> None:
         v_d = torch.empty((1, 1024, heads, D), dtype=torch.bfloat16, device=device)
         o_d = torch.empty_like(q_d)
         _run_tail_attn_u2(q_d, k_d, v_d, o_d, device)
-    _tail_prewarmed.add(key)
+    if rt_state is not None:
+        rt_state.dit_attn_tail_prewarmed.add(key)
 
 
 def precompile_for_heads(

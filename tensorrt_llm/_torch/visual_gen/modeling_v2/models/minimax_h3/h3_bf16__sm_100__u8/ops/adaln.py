@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import lru_cache
+
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
@@ -8,12 +10,19 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from ...kernels import adaln_cute, fused_adaln
 from ..kernels import adaln_cute_u8, interstep_norm_out_cute
 
-_ADALN_CUTE_AVAILABLE = bool(
-    torch.cuda.is_available() and adaln_cute.adaln_cute_available(torch.device("cuda", 0))
-)
-_ADALN_CUTE_U8_AVAILABLE = bool(
-    torch.cuda.is_available() and adaln_cute_u8.adaln_cute_u8_available(torch.device("cuda", 0))
-)
+
+@lru_cache(maxsize=1)
+def _adaln_cute_available() -> bool:
+    return bool(
+        torch.cuda.is_available() and adaln_cute.adaln_cute_available(torch.device("cuda", 0))
+    )
+
+
+@lru_cache(maxsize=1)
+def _adaln_cute_u8_available() -> bool:
+    return bool(
+        torch.cuda.is_available() and adaln_cute_u8.adaln_cute_u8_available(torch.device("cuda", 0))
+    )
 
 
 def _pad_mod_rows(mod: torch.Tensor) -> torch.Tensor:
@@ -58,7 +67,7 @@ def _validate(x, w, mod, idx, *columns):
 def _can_use_adaln_u8_cute_common(x, w, mod, idx, eps, scale_col, shift_col) -> bool:
     del eps
     if (
-        not _ADALN_CUTE_U8_AVAILABLE
+        not _adaln_cute_u8_available()
         or not x.is_cuda
         or x.dtype != torch.bfloat16
         or w.dtype != torch.bfloat16
@@ -93,7 +102,7 @@ def _can_use_adaln_gate_res_norm_mod_cute(
     x, a, w, mod, idx, eps, gate_col, scale_col, shift_col
 ) -> bool:
     return (
-        _ADALN_CUTE_AVAILABLE
+        _adaln_cute_available()
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and a.dtype == torch.bfloat16

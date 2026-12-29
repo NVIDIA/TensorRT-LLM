@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+# Target-local kernel: u8 sharded-sequence fused inter-step Euler update and finite/nonzero flag reduction.
 # Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
 
 """Fused MiniMax-H3 inter-step FP32 scheduler update and finite/nonzero checks (Triton).

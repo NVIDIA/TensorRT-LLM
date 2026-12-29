@@ -12,10 +12,7 @@ packing, and hardware TMA bulk L2 prefetch (``cp.async.bulk.prefetch.L2``):
 
 1. ``vae_scale_resid_rmsnorm_fp16_cute`` (71 calls/decode, ``~1.10 GB``/call at ``B = 25``):
    Single-pass ``x1 = x + fp32(a) * scale`` (FP32) + ``m = fp16(rmsnorm(x1, weight, eps))`` (FP16).
-   Supports four launch variants via ``TLLM_H3_VAE_RMSNORM_VARIANT`` for GB200 characterization:
-   ``nonpers_t128`` (default, 100% 256-bit ``v8.u32`` on all 6 streams + TMA L2 prefetch),
-   ``pers_t128`` (persistent register-resident ``scale``/``weight``, double-buffered SMEM reduction),
-   ``nonpers_t256`` (8-warp 256-thread non-persistent), and ``pers_t256`` (8-warp persistent).
+   Uses 128-thread non-persistent 256-bit ``v8.u32`` loads/stores with TMA L2 prefetch.
 2. ``vae_rmsnorm_fp16_cute``:
    Standalone FP32 -> FP16 RMSNorm (``D = 2048``) for non-fused Block 0 / standalone callers.
 3. ``vae_proj_in_pad_rmsnorm_fp16_cute`` (1 call/decode, collapses 6 kernels -> 1):

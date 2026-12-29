@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+# Target-local kernel: u4 SM100 FP16 Video VAE fused scale-residual-RMSNorm and 3D unpatchify kernels.
 # Target-local kernel: specialized for 4-GPU (Ulysses=4) SM100 BF16 hetero-FMHA / P2P-overlap path.
 
 """SM100 Blackwell CuTe-DSL 256-bit 1-warp RMSNorm & Scaled-Residual kernels for MiniMax-H3 Video VAE.

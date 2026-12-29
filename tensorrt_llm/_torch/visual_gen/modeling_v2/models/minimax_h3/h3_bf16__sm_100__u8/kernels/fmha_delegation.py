@@ -1680,7 +1680,6 @@ def build_fmha_delegation_plan(
     p2p_total_clusters = 0
     tail_meta_rows: list[list[int]] = []
     if build_2cta_tables and eff_q_align >= 256:
-        from ..ops.dit_attn_cute import r4_persistent_pass1_enabled
         from .dit_attn_cute import build_ragged_cluster_tables, build_ragged_p2p_cluster_table
 
         t_bases = tuple(s.q_base_tok for s in local_tasks)
@@ -1688,7 +1687,7 @@ def build_fmha_delegation_plan(
         t_q_los = tuple(s.q_lo for s in local_tasks)
         t_q_his = tuple(s.q_hi for s in local_tasks)
         t_g_heads = tuple(s.global_head for s in local_tasks)
-        use_lpt = r4_persistent_pass1_enabled()
+        use_lpt = False
         table_all_host, _ = build_ragged_cluster_tables(
             t_bases, t_lens, ce_prefix_tasks=0, lpt_sort=use_lpt
         )
@@ -2339,7 +2338,7 @@ def prewarm_fmha_delegation_for_locked_group(
         )
         r5_min_donor_ctas = r5_deleg_min_donor_ctas() if r5_alloc_mode == "linear_wave_cap" else 0
         r5_min_helper_ctas = r5_deleg_min_helper_ctas() if r5_alloc_mode == "linear_wave_cap" else 0
-        n_deleg_ov = r5_deleg_n_clusters_override()
+        n_deleg_ov = 0
         base_th_2cta = (int(valid_seq_len) + tile_m_2cta - 1) // tile_m_2cta
         for delta in t_head_deltas:
             th = base_th_2cta + int(delta)
@@ -3284,16 +3283,6 @@ def r5_deleg_min_helper_ctas() -> int:
     return default
 
 
-def r5_deleg_n_clusters_override() -> int:
-    """Optional cluster-transfer count per donor-helper pair for R5 delegation sweeps (0 = auto)."""
-    return 0
-
-
-def r5_head_perm_spec() -> str:
-    """Optional static head-to-rank permutation spec ``H3_R5_HEAD_PERM`` (default '' = OFF)."""
-    return ""
-
-
 def parse_r5_head_perm(
     spec: str | Sequence[int] | None,
     *,
@@ -3452,8 +3441,6 @@ def dit_attn_2cta_delegation_enabled() -> bool:
     """Return True when 2-CTA ragged delegation or R5 direct-P2P delegation/perm is opted in."""
     if r5_ragged_p2p_deleg_enabled():
         return True
-    if parse_r5_head_perm(r5_head_perm_spec()) is not None:
-        return True
     if not fmha_delegation_enabled():
         return False
     return False
@@ -3516,8 +3503,8 @@ def resolve_dit_attn_2cta_delegation_plan(
     tile_m_2cta = 512
 
     r5_p2p = r5_ragged_p2p_deleg_enabled()
-    n_deleg_ov = r5_deleg_n_clusters_override() if r5_p2p else 0
-    perm_spec = r5_head_perm_spec()
+    n_deleg_ov = 0
+    perm_spec = ""
     head_perm = parse_r5_head_perm(perm_spec, num_heads=num_heads, world_size=world_size)
 
     if s_main < 0:

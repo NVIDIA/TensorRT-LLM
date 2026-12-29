@@ -770,7 +770,7 @@ class H3Bf16Sm100U1Transformer3DModel(MiniMaxH3Transformer3DModel):
                 batched=False,
                 step_adaln_cls=MiniMaxH3StepAdaLN,
             )
-        except Exception:
+        except (RuntimeError, ValueError, TypeError):
             return super().prepare_adaln_plan(unique_timesteps_per_step)
 
     def forward(

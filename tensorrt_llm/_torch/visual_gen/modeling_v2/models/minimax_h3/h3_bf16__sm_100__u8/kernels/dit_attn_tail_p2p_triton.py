@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+# Target-local kernel: u8 8-rank split-KV tail-row Triton attention with direct MNNVL P2P output scatter.
 # Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
 
 """Round-5 Symbolic Split-KV Direct-MNNVL P2P Tail-Row Attention Kernel (Triton, SM100/SM103).

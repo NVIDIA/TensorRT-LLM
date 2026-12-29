@@ -25,8 +25,6 @@ from ..kernels.dit_attn_online_sfu_cute import (
     is_supported_heads,
 )
 
-_DIT_ATTN_ONLINE_SFU_AVAILABLE = bool(dit_attn_online_sfu_available())
-
 
 def _common_can_use(
     q: torch.Tensor,
@@ -40,7 +38,7 @@ def _common_can_use(
     valid_seq_len: int | None = None,
     discard_padded_queries: bool = True,
 ) -> bool:
-    if not enabled or causal or not _DIT_ATTN_ONLINE_SFU_AVAILABLE:
+    if not enabled or causal or not dit_attn_online_sfu_available():
         return False
     if abs(float(scale) - SCALE) > 1e-7:
         return False

@@ -15,6 +15,7 @@ import torch
 import torch.distributed as dist
 
 from ..kernels.sdpa_flashinfer_cute import FlashInferCuteState
+from ..ops.linear_tactics import TunableSnapshot, restore_tunable_state
 
 
 class U4RuntimeState:
@@ -74,6 +75,7 @@ class U4RuntimeState:
         # Linear & VAE cuBLASLt handles, workspaces, pinned modules, and caches
         self.registered_to_out_rows: set[int] = set()
         self.registered_gemm_shapes: dict[tuple[int, int, int], str] = {}
+        self.prev_tunable_state: TunableSnapshot | None = None
         self.cublaslt_handles: dict[int, ctypes.c_void_p] = {}
         self.cublaslt_workspaces: dict[int, torch.Tensor] = {}
         self.heuristic_tactic_cache: dict[Any, Any] = {}
@@ -88,7 +90,7 @@ class U4RuntimeState:
         self.audio_graph_states: dict[int, Any] = {}
         self.audio_compiled_vaes: set[int] = set()
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, preserve_topology: bool = False) -> None:
         """Synchronize streams, barrier SymmMem groups, destroy cuBLASLt handles, and free GPU state."""
         if torch.cuda.is_available() and torch.cuda.is_initialized():
             dev_indices: set[int] = set(self.cublaslt_handles.keys()) | set(
@@ -142,8 +144,12 @@ class U4RuntimeState:
             if hasattr(st, "pool"):
                 st.pool = None
 
+        if self.prev_tunable_state is not None:
+            restore_tunable_state(self.prev_tunable_state)
+            self.prev_tunable_state = None
         self.flashinfer_state.cleanup()
-        self.groups.clear()
+        if not preserve_topology:
+            self.groups.clear()
         self.workspaces.clear()
         self.runtime_token_shards.clear()
         self.runtime_valid_seq_len.clear()
@@ -178,14 +184,15 @@ class U4RuntimeState:
             self.dit_attn_split_cert_workspace_cache.last_certified0 = None
             self.dit_attn_split_cert_workspace_cache.last_certified1 = None
             self.dit_attn_split_cert_workspace_cache = None
-        self.layer_norm_prod_bounds.clear()
-        self.layer_naive_norm_prod_bounds.clear()
-        self.layer_rope_norm_prod_bounds.clear()
-        self.layer_head_norm_prod_bounds.clear()
-        self.layer_cert_audit.clear()
-        self.layer_force_flashinfer.clear()
-        self.layer_online_softmax.clear()
-        self.layer_force_fi_heads.clear()
+        if not preserve_topology:
+            self.layer_norm_prod_bounds.clear()
+            self.layer_naive_norm_prod_bounds.clear()
+            self.layer_rope_norm_prod_bounds.clear()
+            self.layer_head_norm_prod_bounds.clear()
+            self.layer_cert_audit.clear()
+            self.layer_force_flashinfer.clear()
+            self.layer_online_softmax.clear()
+            self.layer_force_fi_heads.clear()
         self.warmup_retry_buf.clear()
         self.warmup_head_retry_buf.clear()
         self.warmup_num_heads.clear()
@@ -216,11 +223,11 @@ def get_u4_runtime_state() -> U4RuntimeState | None:
 
 
 def ensure_u4_runtime_state() -> U4RuntimeState:
-    """Return the active ``U4RuntimeState``, binding a context-local instance if unset."""
+    """Return the active ``U4RuntimeState``, or an ephemeral GC-cleaned instance when outside a pipeline context."""
     state = _ACTIVE_U4_STATE.get()
     if state is None:
         state = U4RuntimeState()
-        _ACTIVE_U4_STATE.set(state)
+        weakref.finalize(state, state.cleanup)
     return state
 
 

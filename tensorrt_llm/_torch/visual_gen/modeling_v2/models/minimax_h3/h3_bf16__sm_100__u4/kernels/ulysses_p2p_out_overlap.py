@@ -967,138 +967,11 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
     )
 
 
-if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
-
-    class _LocalOutCopyV8Cute:
-        """SM100 256-bit local D2D copy for owned FMHA output + optional inline all-head pad zero.
-
-        Replaces Copy-Engine 2D self-copy (~576 us/layer at ~45 GB/s) and per-layer
-        ``cudaMemset2DAsync`` calls (~2,548 calls/req) with a single coalesced 256-bit
-        ``ld.global.nc.L1::no_allocate.L2::evict_first.v8.u32`` / ``st.global.wb.v8.u32`` kernel
-        running at >4 TB/s local HBM bandwidth (<8 us/layer).
-        """
-
-        def __init__(
-            self,
-            *,
-            h_full: int = OVERLAP_H_FULL,
-            h_chunk: int = 12,
-            num_ctas: int = 152,
-        ) -> None:
-            self.h_full = int(h_full)
-            self.h_chunk = int(h_chunk)
-            self.num_ctas = int(num_ctas)
-            self.threads = 256
-            self.row_v8_chunk = self.h_chunk * 8
-            self.row_v8_full = self.h_full * 8
-            self.dst_row_bytes = self.h_full * OVERLAP_HEAD_DIM * 2
-
-        @cute.jit
-        def __call__(
-            self,
-            mOut: cute.Tensor,
-            mDst: cute.Tensor,
-            tok_start: Int32,
-            dst_head_offset: Int32,
-            zero_all_pad_heads: Int32,
-            stream: cuda.CUstream,
-        ) -> None:
-            self._kernel(mOut, mDst, tok_start, dst_head_offset, zero_all_pad_heads).launch(
-                grid=[self.num_ctas, 1, 1],
-                block=[self.threads, 1, 1],
-                stream=stream,
-            )
-
-        @cute.kernel
-        def _kernel(
-            self,
-            mOut: cute.Tensor,
-            mDst: cute.Tensor,
-            tok_start: Int32,
-            dst_head_offset: Int32,
-            zero_all_pad_heads: Int32,
-        ) -> None:
-            tid, _, _ = cute.arch.thread_idx()
-            bid, _, _ = cute.arch.block_idx()
-            grid_x, _, _ = cute.arch.grid_dim()
-
-            batch = Int32(mOut.shape[0])
-            s_in = Int32(mOut.shape[1])
-            local_rows = Int32(mDst.shape[1])
-
-            out_base = mOut.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            dst_base = mDst.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            stride_ob_bytes = Int64(mOut.stride[0]) * Int64(2)
-            stride_os_bytes = Int64(mOut.stride[1]) * Int64(2)
-            dst_row_i64 = Int64(self.dst_row_bytes)
-            dst_head_off_i64 = Int64(dst_head_offset) * Int64(OVERLAP_HEAD_DIM * 2)
-
-            rem = s_in - tok_start
-            valid_local_rows = Int32(0)
-            if rem > Int32(0):
-                valid_local_rows = rem
-            if valid_local_rows > local_rows:
-                valid_local_rows = local_rows
-
-            total_threads = grid_x * self.threads
-            global_tid = bid * self.threads + tid
-
-            # Phase A: Coalesced 256-bit local copy of owned chunk rows.
-            if cutlass.const_expr(self.row_v8_chunk > 0):
-                if valid_local_rows > Int32(0):
-                    total_v8 = batch * valid_local_rows * self.row_v8_chunk
-                    for idx in cutlass.range(global_tid, total_v8, total_threads, unroll=1):
-                        rm = idx // self.row_v8_chunk
-                        vec = idx - rm * self.row_v8_chunk
-                        b = rm // valid_local_rows
-                        r = rm - b * valid_local_rows
-                        vec_off = Int64(vec) * Int64(32)
-                        src_ptr = (
-                            out_base
-                            + Int64(b) * stride_ob_bytes
-                            + Int64(tok_start + r) * stride_os_bytes
-                            + vec_off
-                        )
-                        dst_ptr = (
-                            dst_base
-                            + (Int64(b) * Int64(local_rows) + Int64(r)) * dst_row_i64
-                            + dst_head_off_i64
-                            + vec_off
-                        )
-                        v = _ld_global_v8_ef(src_ptr)
-                        _st_global_v8_wb(dst_ptr, v)
-
-            # Phase B: Inline all-56-head local padding zeroing (only active on tail rank when S_valid < S_pad).
-            if zero_all_pad_heads != Int32(0):
-                pad_local_rows = local_rows - valid_local_rows
-                if pad_local_rows > Int32(0):
-                    z = Uint32(0)
-                    total_pad_v8 = batch * pad_local_rows * self.row_v8_full
-                    for idx in cutlass.range(global_tid, total_pad_v8, total_threads, unroll=1):
-                        rm = idx // self.row_v8_full
-                        vec = idx - rm * self.row_v8_full
-                        b = rm // pad_local_rows
-                        pr = rm - b * pad_local_rows
-                        r_dst = valid_local_rows + pr
-                        dst_ptr = (
-                            dst_base
-                            + (Int64(b) * Int64(local_rows) + Int64(r_dst)) * dst_row_i64
-                            + Int64(vec) * Int64(32)
-                        )
-                        _st_global_v8_wb(dst_ptr, [z, z, z, z, z, z, z, z])
-
-    _LocalOutCopyV8Cute._kernel.set_name_prefix(
-        _LocalOutCopyV8Cute.__name__,
-        remove_cutlass_symbol=True,
-        keep_mangled_name=False,
-    )
-
 # =============================================================================
 # 3. Per-Device Caches, Helpers & Clean Teardown
 # =============================================================================
 
 _PERSISTENT_V8_CACHE: dict[tuple[int, int, int, int, int, bool], Any] = {}
-_LOCAL_COPY_V8_CACHE: dict[tuple[int, int, int, int], Any] = {}
 
 
 def _p1_fix_enabled() -> bool:
@@ -1203,68 +1076,10 @@ def _get_compiled_persistent_v8(
     return fn
 
 
-def _get_compiled_local_copy_v8(
-    device: torch.device,
-    *,
-    h_chunk: int,
-    h_full: int = OVERLAP_H_FULL,
-    num_ctas: int | None = None,
-) -> Any:
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    if num_ctas is None:
-        num_ctas = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
-    key = (dev_idx, int(h_full), int(h_chunk), int(num_ctas))
-    fn = _LOCAL_COPY_V8_CACHE.get(key)
-    if fn is None:
-        with torch.cuda.device(device):
-            op = _LocalOutCopyV8Cute(
-                h_full=h_full,
-                h_chunk=h_chunk,
-                num_ctas=num_ctas,
-            )
-            b_sym = cute.sym_int()
-            s_sym = cute.sym_int()
-            m_sym = cute.sym_int()
-            sb_sym = cute.sym_int(divisibility=16)
-            ss_sym = cute.sym_int(divisibility=16)
-            db_sym = cute.sym_int(divisibility=16)
-            ds_sym = cute.sym_int(divisibility=16)
-            out_f = make_fake_tensor(
-                cutlass.BFloat16,
-                (b_sym, s_sym, max(1, int(h_chunk)), OVERLAP_HEAD_DIM),
-                stride=(sb_sym, ss_sym, OVERLAP_HEAD_DIM, 1),
-                assumed_align=32,
-            )
-            dst_f = make_fake_tensor(
-                cutlass.BFloat16,
-                (b_sym, m_sym, h_full, OVERLAP_HEAD_DIM),
-                stride=(db_sym, ds_sym, OVERLAP_HEAD_DIM, 1),
-                assumed_align=32,
-            )
-            stream_f = make_fake_stream(use_tvm_ffi_env_stream=True)
-            fn = cute.compile(
-                op,
-                out_f,
-                dst_f,
-                Int32(0),
-                Int32(0),
-                Int32(0),
-                stream_f,
-                options="--enable-tvm-ffi",
-            )
-            _LOCAL_COPY_V8_CACHE[key] = fn
-            logger.info(
-                f"H3UlyssesP2POutOverlap[dev={dev_idx}]: compiled LocalOutCopyV8 "
-                f"(h_full={h_full}, h_chunk={h_chunk}, num_ctas={num_ctas})."
-            )
-    return fn
-
-
 def get_compiled_cute_kernel_counts() -> dict[str, int]:
     """Return number of compiled CuTe-DSL output-overlap kernels per cache."""
     return {
         "persistent_v8": len(_PERSISTENT_V8_CACHE),
-        "local_copy_v8": len(_LOCAL_COPY_V8_CACHE),
     }
 
 
@@ -1286,8 +1101,6 @@ def prewarm_p2p_output_overlap_kernels(
         return get_compiled_cute_kernel_counts()
 
     with torch.cuda.device(device):
-        for h_c in sorted({int(h) for h in local_copy_h_chunks if int(h) > 0}):
-            _get_compiled_local_copy_v8(device, h_chunk=h_c, h_full=int(h_full))
         if int(world_size) == OVERLAP_WORLD_SIZE:
             tail_set = {1, 2}
             if int(tail_heads) > 0:
@@ -1302,65 +1115,6 @@ def prewarm_p2p_output_overlap_kernels(
                         uneven=uneven_flag,
                     )
     return get_compiled_cute_kernel_counts()
-
-
-def _launch_local_copy_v8_or_fallback(
-    out: torch.Tensor,
-    dst_local: torch.Tensor,
-    tok_start: int,
-    dst_head_offset: int,
-    *,
-    zero_all_pad_heads: bool = False,
-) -> None:
-    """Copy local rank's valid rows from ``out`` into ``dst_local`` via SM100 256-bit v8 stores."""
-    batch, s_in, h_chunk, head_dim = out.shape
-    local_rows = dst_local.shape[1]
-    h_full = dst_local.shape[2]
-    if batch == 0 or local_rows == 0:
-        return
-    if (
-        _CUTE_DSL_AVAILABLE
-        and h_chunk > 0
-        and head_dim == OVERLAP_HEAD_DIM
-        and out.is_cuda
-        and dst_local.is_cuda
-        and out.dtype == torch.bfloat16
-        and dst_local.dtype == torch.bfloat16
-        and get_sm_version() >= 100
-    ):
-        if (
-            out.data_ptr() % 32 != 0
-            or out.stride(3) != 1
-            or out.stride(2) != OVERLAP_HEAD_DIM
-            or (out.stride(0) % 16 != 0)
-            or (out.stride(1) % 16 != 0)
-        ):
-            out = out.contiguous()
-        if (
-            dst_local.data_ptr() % 32 == 0
-            and dst_local.stride(3) == 1
-            and dst_local.stride(2) == OVERLAP_HEAD_DIM
-            and (dst_local.stride(0) % 16 == 0)
-            and (dst_local.stride(1) % 16 == 0)
-        ):
-            fn = _get_compiled_local_copy_v8(out.device, h_chunk=h_chunk, h_full=h_full)
-            with torch.cuda.device(out.device):
-                fn(
-                    out,
-                    dst_local,
-                    int(tok_start),
-                    int(dst_head_offset),
-                    1 if zero_all_pad_heads else 0,
-                )
-            return
-
-    valid_local_rows = max(0, min(local_rows, s_in - tok_start))
-    if valid_local_rows > 0 and h_chunk > 0:
-        dst_local[:, :valid_local_rows, dst_head_offset : dst_head_offset + h_chunk, :].copy_(
-            out[:, tok_start : tok_start + valid_local_rows, :, :]
-        )
-    if zero_all_pad_heads and valid_local_rows < local_rows:
-        dst_local[:, valid_local_rows:local_rows, :, :].zero_()
 
 
 def _resolve_rank_offsets_state(
@@ -2283,11 +2037,10 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
     can_ce = ce.available and (rank_offsets_i32 is None or rank_offsets_host is not None)
     use_p1_fix = _p1_fix_enabled()
     local_copy_mode = resolve_local_out_copy_mode()
-    # When local_copy_mode == "ce_async" (default), all 4 peers (3 remote + local self) launch
-    # asynchronously on CE streams concurrently with Chunk-1 FMHA. Set
-    # TRTLLM_H3_LOCAL_OUT_COPY_MODE=v8_stream7 to select the Stream-7 LocalOutCopyV8 path.
-    use_async_local_ce = can_ce and (local_copy_mode == "ce_async")
-    skip_self_ce = (not use_async_local_ce) and use_p1_fix
+    # All 4 peers (3 remote + local self) launch asynchronously on CE streams concurrently with Chunk-1 FMHA.
+    del local_copy_mode
+    use_async_local_ce = can_ce
+    skip_self_ce = False
     skip_pad_memset_ce = use_p1_fix or use_async_local_ce
 
     dst_head_off1 = eff_head_offset + h0
@@ -2680,16 +2433,6 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
             pre_flags=pre_flags1,
         )
 
-    # Stream-7 SM100 local copy for Chunk 0 ONLY when skip_self_ce=True (v8_stream7 fallback).
-    if used_ce_c0 and skip_self_ce:
-        _launch_local_copy_v8_or_fallback(
-            out0,
-            dst_local,
-            local_tok_start,
-            eff_head_offset,
-            zero_all_pad_heads=False,
-        )
-
     # Chunk 1 P2P tail: skipped when direct P2P epilogue scatter already populated all 4 peers.
     used_ce_c1 = False
     did_inline_pad_zero = False
@@ -2709,15 +2452,6 @@ def _run_ulysses_fmha_p2p_out_overlap_impl(
                 skip_pad_memset=skip_pad_memset_ce,
             )
             used_ce_c1 = True
-            if skip_self_ce:
-                _launch_local_copy_v8_or_fallback(
-                    out1,
-                    dst_local,
-                    local_tok_start,
-                    dst_head_off1,
-                    zero_all_pad_heads=True,
-                )
-                did_inline_pad_zero = True
         else:
             _launch_tail_v8_or_fallback(
                 out1,

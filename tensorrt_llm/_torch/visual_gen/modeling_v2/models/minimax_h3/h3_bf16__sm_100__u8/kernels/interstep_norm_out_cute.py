@@ -37,6 +37,8 @@ odd/non-div-4 row counts (``4739, 4737, 4736, 4738, 4720``), and ``c03`` asymmet
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 
 from ...kernels.adaln_cute import (
@@ -438,9 +440,13 @@ if _CUTE_AVAILABLE:
         return fn
 
 
-_NORM_OUT_CUTE_AVAILABLE = bool(
-    _CUTE_AVAILABLE and torch.cuda.is_available() and adaln_cute_available(torch.device("cuda", 0))
-)
+@lru_cache(maxsize=1)
+def _norm_out_cute_default_available() -> bool:
+    return bool(
+        _CUTE_AVAILABLE
+        and torch.cuda.is_available()
+        and adaln_cute_available(torch.device("cuda", 0))
+    )
 
 
 def norm_out_cute_available(device: torch.device | None = None) -> bool:
@@ -448,7 +454,7 @@ def norm_out_cute_available(device: torch.device | None = None) -> bool:
     if not _CUTE_AVAILABLE or not torch.cuda.is_available():
         return False
     if device is None:
-        return _NORM_OUT_CUTE_AVAILABLE
+        return _norm_out_cute_default_available()
     return bool(adaln_cute_available(device))
 
 
@@ -492,7 +498,7 @@ def can_use_adaln_gate_res_norm_mod_final_cute(
 ) -> bool:
     del eps
     if (
-        not _NORM_OUT_CUTE_AVAILABLE
+        not _norm_out_cute_default_available()
         or not x.is_cuda
         or x.dtype != torch.bfloat16
         or a.dtype != torch.bfloat16

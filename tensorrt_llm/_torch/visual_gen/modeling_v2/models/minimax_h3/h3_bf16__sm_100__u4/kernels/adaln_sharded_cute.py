@@ -29,19 +29,14 @@ import torch
 from .adaln_cute import (
     _CUTE_AVAILABLE,
     KEEP,
-    P96_DEFAULT_CTAS,
     PF_DIST,
     PF_DIST_SHORT,
     PF_GRP,
     PF_SHORT_M_THRESHOLD,
-    PSMEM_DEFAULT_CTAS,
     ROW_BYTES,
     ROW_BYTES_F32,
-    SMEM_W_CHUNK_BYTES,
-    SMEM_W_WORDS,
     STREAM,
     THREADS,
-    THREADS_P96,
     WPT,
     D,
     _ensure_aligned_32,
@@ -61,18 +56,14 @@ if _CUTE_AVAILABLE:
     from .adaln_cute import (
         _ld_row,
         _ld_row_f32_as_bf16x2,
-        _ld_row_p96,
         _mod_words,
         _resolve_adaln_runtime_cfg,
         _st_row,
         _st_row_f32_from_bf16x2,
         _st_row_normal,
-        _st_row_p96,
         fma_bf16x2,
-        ld_shared_v4,
         ld_shared_v4f,
         prefetch_l2,
-        st_shared_v4,
         sumsq_bf16x2,
     )
 
@@ -676,215 +667,6 @@ if _CUTE_AVAILABLE:
             else:
                 _st_row(m_p, off8, off4, o2)
 
-        @cute.kernel
-        def _ext_persist_w_kernel(
-            mX: cute.Tensor,
-            mA: cute.Tensor,
-            mGate: cute.Tensor,
-            mW: cute.Tensor,
-            mMod: cute.Tensor,
-            mIdx: cute.Tensor,
-            mX1: cute.Tensor,
-            mM: cute.Tensor,
-            rows: Int32,
-            grid_x: Int32,
-            gate_row_bytes: Int64,
-            mod_row_bytes: Int64,
-            scale_off_bytes: Int64,
-            shift_off_bytes: Int64,
-            eps: Float32,
-        ):
-            """R3 3-warp (96-thread/CTA) persistent cross-block gate_res_norm_mod_ext."""
-            tidx, _, _ = cute.arch.thread_idx()
-            cta, _, _ = cute.arch.block_idx()
-            lane = cute.arch.lane_idx()
-            warp = cute.arch.warp_idx()
-
-            smem = cutlass.utils.SmemAllocator()
-            red = smem.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
-            red_base = red.iterator.toint()
-            if tidx == 3:
-                red[3] = Float32(0.0)
-
-            off32 = Int64(tidx * 32)
-            off16 = Int64(tidx * 16)
-            wv = _ld_row_p96(
-                mW.iterator.toint(),  # pyrefly: ignore[missing-attribute]
-                off32,
-                off16,
-                KEEP,
-            )
-
-            x_base = mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            a_base = mA.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            g_base = mGate.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            x1_base = mX1.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            m_base = mM.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            mod_base = mMod.iterator.toint()  # pyrefly: ignore[missing-attribute]
-
-            row = Int32(cta)
-            while row < rows:
-                if cutlass.const_expr(use_pf):
-                    if tidx == 0:
-                        rp = row + grid_x
-                        if rp < rows:
-                            pf_off = Int64(rp) * Int64(ROW_BYTES)
-                            prefetch_l2(x_base + pf_off, Int32(ROW_BYTES))
-                            prefetch_l2(a_base + pf_off, Int32(ROW_BYTES))
-
-                k = mIdx[row]
-                row_off = Int64(row) * Int64(ROW_BYTES)
-                x_p = x_base + row_off
-                a_p = a_base + row_off
-                x1_p = x1_base + row_off
-                m_p = m_base + row_off
-                gate_p = g_base + Int64(k) * gate_row_bytes
-                mod_p = mod_base + Int64(k) * mod_row_bytes
-
-                xv = _ld_row_p96(x_p, off32, off16, STREAM)
-                av = _ld_row_p96(a_p, off32, off16, STREAM)
-                gv = _ld_row_p96(gate_p, off32, off16, KEEP)
-
-                x1w = [fma_bf16x2(gv[q], av[q], xv[q]) for q in range(28)]
-                _st_row_p96(x1_p, off32, off16, x1w, False)
-
-                acc0 = (Float32(0.0), Float32(0.0))
-                acc1 = (Float32(0.0), Float32(0.0))
-                for q in cutlass.range_constexpr(28):
-                    if q % 2 == 0:
-                        acc0 = sumsq_bf16x2(x1w[q], acc0[0], acc0[1])
-                    else:
-                        acc1 = sumsq_bf16x2(x1w[q], acc1[0], acc1[1])
-                ss = cute.arch.warp_reduction_sum((acc0[0] + acc1[0]) + (acc0[1] + acc1[1]))
-                if lane == 0:
-                    red[warp] = ss
-                cute.arch.barrier()
-                r0 = ld_shared_v4f(red_base)
-                tot = (r0[0] + r0[1]) + (r0[2] + r0[3])
-                rstd = cute.math.rsqrt(tot * Float32(1.0 / D) + eps, fastmath=True)
-                rs2 = (rstd, rstd)
-
-                sv = _ld_row_p96(mod_p + scale_off_bytes, off32, off16, KEEP)
-                hv = _ld_row_p96(mod_p + shift_off_bytes, off32, off16, KEEP)
-                o2 = _mod_words(x1w, wv, sv, hv, rs2, 28)
-                _st_row_p96(m_p, off32, off16, o2, m_normal)
-                cute.arch.barrier()
-                row = row + grid_x
-
-        @cute.kernel
-        def _ext_persist_smem_kernel(
-            mX: cute.Tensor,
-            mA: cute.Tensor,
-            mGate: cute.Tensor,
-            mW: cute.Tensor,
-            mMod: cute.Tensor,
-            mIdx: cute.Tensor,
-            mX1: cute.Tensor,
-            mM: cute.Tensor,
-            rows: Int32,
-            grid_x: Int32,
-            gate_row_bytes: Int64,
-            mod_row_bytes: Int64,
-            scale_off_bytes: Int64,
-            shift_off_bytes: Int64,
-            eps: Float32,
-        ):
-            """R3 7-warp persistent cross-block gate_res_norm_mod_ext with conflict-free sW."""
-            tidx, _, _ = cute.arch.thread_idx()
-            cta, _, _ = cute.arch.block_idx()
-            lane = cute.arch.lane_idx()
-            warp = cute.arch.warp_idx()
-
-            smem = cutlass.utils.SmemAllocator()
-            red = smem.allocate_tensor(Float32, cute.make_layout((8,)), byte_alignment=16)
-            sW = smem.allocate_tensor(Uint32, cute.make_layout((SMEM_W_WORDS,)), byte_alignment=128)
-            red_base = red.iterator.toint()
-            sw_base = sW.iterator.toint()
-
-            off8 = Int64(tidx * 32)
-            off4 = Int64(tidx * 16)
-            sw_off0 = sw_base + Int32(tidx * 16)
-            sw_off1 = sw_base + Int32(SMEM_W_CHUNK_BYTES + tidx * 16)
-            sw_off2 = sw_base + Int32(2 * SMEM_W_CHUNK_BYTES + tidx * 16)
-
-            w_init = _ld_row(
-                mW.iterator.toint(),  # pyrefly: ignore[missing-attribute]
-                off8,
-                off4,
-                KEEP,
-            )
-            st_shared_v4(sw_off0, [w_init[0], w_init[1], w_init[2], w_init[3]])
-            st_shared_v4(sw_off1, [w_init[4], w_init[5], w_init[6], w_init[7]])
-            st_shared_v4(sw_off2, [w_init[8], w_init[9], w_init[10], w_init[11]])
-            if tidx == 7:
-                red[7] = Float32(0.0)
-            cute.arch.barrier()
-
-            x_base = mX.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            a_base = mA.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            g_base = mGate.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            x1_base = mX1.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            m_base = mM.iterator.toint()  # pyrefly: ignore[missing-attribute]
-            mod_base = mMod.iterator.toint()  # pyrefly: ignore[missing-attribute]
-
-            row = Int32(cta)
-            while row < rows:
-                if cutlass.const_expr(use_pf):
-                    if tidx == 0:
-                        rp = row + grid_x
-                        if rp < rows:
-                            pf_off = Int64(rp) * Int64(ROW_BYTES)
-                            prefetch_l2(x_base + pf_off, Int32(ROW_BYTES))
-                            prefetch_l2(a_base + pf_off, Int32(ROW_BYTES))
-
-                k = mIdx[row]
-                row_off = Int64(row) * Int64(ROW_BYTES)
-                x_p = x_base + row_off
-                a_p = a_base + row_off
-                x1_p = x1_base + row_off
-                m_p = m_base + row_off
-                gate_p = g_base + Int64(k) * gate_row_bytes
-                mod_p = mod_base + Int64(k) * mod_row_bytes
-
-                xv = _ld_row(x_p, off8, off4, STREAM)
-                av = _ld_row(a_p, off8, off4, STREAM)
-                gv = _ld_row(gate_p, off8, off4, KEEP)
-
-                x1w = [fma_bf16x2(gv[q], av[q], xv[q]) for q in range(WPT)]
-                _st_row(x1_p, off8, off4, x1w)
-
-                acc0 = (Float32(0.0), Float32(0.0))
-                acc1 = (Float32(0.0), Float32(0.0))
-                for q in cutlass.range_constexpr(WPT):
-                    if q % 2 == 0:
-                        acc0 = sumsq_bf16x2(x1w[q], acc0[0], acc0[1])
-                    else:
-                        acc1 = sumsq_bf16x2(x1w[q], acc1[0], acc1[1])
-                ss = cute.arch.warp_reduction_sum((acc0[0] + acc1[0]) + (acc0[1] + acc1[1]))
-                if lane == 0:
-                    red[warp] = ss
-                cute.arch.barrier()
-                r0 = ld_shared_v4f(red_base)
-                r1 = ld_shared_v4f(red_base + 16)
-                tot = ((r0[0] + r0[1]) + (r0[2] + r0[3])) + ((r1[0] + r1[1]) + (r1[2] + r1[3]))
-                rstd = cute.math.rsqrt(tot * Float32(1.0 / D) + eps, fastmath=True)
-                rs2 = (rstd, rstd)
-
-                wv0 = ld_shared_v4(sw_off0)
-                wv1 = ld_shared_v4(sw_off1)
-                wv2 = ld_shared_v4(sw_off2)
-                wv = tuple(wv0) + tuple(wv1) + tuple(wv2)
-                sv = _ld_row(mod_p + scale_off_bytes, off8, off4, KEEP)
-                hv = _ld_row(mod_p + shift_off_bytes, off8, off4, KEEP)
-
-                o2 = _mod_words(x1w, wv, sv, hv, rs2, WPT)
-                if cutlass.const_expr(m_normal):
-                    _st_row_normal(m_p, off8, off4, o2)
-                else:
-                    _st_row(m_p, off8, off4, o2)
-                cute.arch.barrier()
-                row = row + grid_x
-
         @cute.jit
         def _launch_gate_res_norm_mod_ext(
             mX: cute.Tensor,
@@ -905,79 +687,29 @@ if _CUTE_AVAILABLE:
             mod_row_bytes = Int64(mMod.shape[1]) * Int64(2)
             scale_off_bytes = Int64(scale_col) * Int64(ROW_BYTES)
             shift_off_bytes = Int64(shift_col) * Int64(ROW_BYTES)
-            if cutlass.const_expr(mode == "persist_w"):
-                grid_x = cutlass.min(rows, Int32(P96_DEFAULT_CTAS))
-                _ext_persist_w_kernel(
-                    mX,
-                    mA,
-                    mGate,
-                    mW,
-                    mMod,
-                    mIdx,
-                    mX1,
-                    mM,
-                    rows,
-                    grid_x,
-                    gate_row_bytes,
-                    mod_row_bytes,
-                    scale_off_bytes,
-                    shift_off_bytes,
-                    eps,
-                ).launch(
-                    grid=[grid_x, 1, 1],
-                    block=[THREADS_P96, 1, 1],
-                    min_blocks_per_mp=8,
-                    preferred_smem_carveout=0,
-                    stream=stream,
-                )
-            elif cutlass.const_expr(mode == "persist_smem"):
-                grid_x = cutlass.min(rows, Int32(PSMEM_DEFAULT_CTAS))
-                _ext_persist_smem_kernel(
-                    mX,
-                    mA,
-                    mGate,
-                    mW,
-                    mMod,
-                    mIdx,
-                    mX1,
-                    mM,
-                    rows,
-                    grid_x,
-                    gate_row_bytes,
-                    mod_row_bytes,
-                    scale_off_bytes,
-                    shift_off_bytes,
-                    eps,
-                ).launch(
-                    grid=[grid_x, 1, 1],
-                    block=[THREADS, 1, 1],
-                    min_blocks_per_mp=minb,
-                    stream=stream,
-                )
-            else:
-                pf_dist = _resolve_pf_dist_device(rows, pf_mode)
-                _gate_res_norm_mod_ext_kernel(
-                    mX,
-                    mA,
-                    mGate,
-                    mW,
-                    mMod,
-                    mIdx,
-                    mX1,
-                    mM,
-                    gate_row_bytes,
-                    mod_row_bytes,
-                    scale_off_bytes,
-                    shift_off_bytes,
-                    eps,
-                    pf_dist,
-                ).launch(
-                    grid=[rows, 1, 1],
-                    block=[THREADS, 1, 1],
-                    min_blocks_per_mp=minb,
-                    preferred_smem_carveout=0,
-                    stream=stream,
-                )
+            pf_dist = _resolve_pf_dist_device(rows, pf_mode)
+            _gate_res_norm_mod_ext_kernel(
+                mX,
+                mA,
+                mGate,
+                mW,
+                mMod,
+                mIdx,
+                mX1,
+                mM,
+                gate_row_bytes,
+                mod_row_bytes,
+                scale_off_bytes,
+                shift_off_bytes,
+                eps,
+                pf_dist,
+            ).launch(
+                grid=[rows, 1, 1],
+                block=[THREADS, 1, 1],
+                min_blocks_per_mp=minb,
+                preferred_smem_carveout=0,
+                stream=stream,
+            )
 
         return _launch_gate_res_norm_mod_ext
 
@@ -1270,7 +1002,7 @@ if _CUTE_AVAILABLE:
 
     def _get_compiled_ext(device_idx: int):
         mode, _, minb, m_normal, pf_mode = _get_u8_cfg()
-        ext_mode = mode if mode in ("stock", "v1", "persist_w", "persist_smem") else "stock"
+        ext_mode = "v1"
         key = (device_idx, ext_mode, minb, m_normal, pf_mode)
         fn = _compiled_ext.get(key)
         if fn is None:

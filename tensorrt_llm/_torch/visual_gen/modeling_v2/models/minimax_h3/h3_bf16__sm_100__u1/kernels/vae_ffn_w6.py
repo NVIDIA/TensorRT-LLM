@@ -165,7 +165,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             mma_inst_tile_k: int = 4,
             clc_stages: int = 3,
             overlap_c: bool = True,
-            epi_mode: str = "newton2",
+            epi_mode: str = "rcp_approx",
         ):
             self.k_dim = int(k_dim)
             self.i_dim = int(i_dim)
@@ -200,7 +200,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
             self.clc_stages = int(clc_stages)
             assert self.clc_stages >= 1
             self.overlap_c = bool(overlap_c)
-            assert epi_mode in ("newton2", "newton3", "rcp_approx")
+            assert epi_mode == "rcp_approx"
             self.epi_mode = epi_mode
             self.arch = "sm_100"
 
@@ -1024,15 +1024,9 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                 tTR_rG = cute.make_rmem_tensor(frag_shape, self.acc_dtype)
                 tTR_rU = cute.make_rmem_tensor(frag_shape, self.acc_dtype)
                 tTR_rC = cute.make_rmem_tensor(frag_shape, self.c_dtype)
-                if cutlass.const_expr(self.epi_mode in ("newton2", "newton3")):
-                    tTR_rD = cute.make_rmem_tensor(frag_shape, self.acc_dtype)
-                    tTR_rR = cute.make_rmem_tensor(frag_shape, self.acc_dtype)
-                    tTR_rDi = cute.recast_tensor(tTR_rD, cutlass.Int32)
-                    tTR_rRi = cute.recast_tensor(tTR_rR, cutlass.Int32)
-                else:
-                    neg_log2e = cutlass.Float32(-_LOG2E)
-                    clamp_hi = cutlass.Float32(100.0)
-                    one_f32 = cutlass.Float32(1.0)
+                neg_log2e = cutlass.Float32(-_LOG2E)
+                clamp_hi = cutlass.Float32(100.0)
+                one_f32 = cutlass.Float32(1.0)
 
                 if cutlass.const_expr(self.has_bias):
                     num_blocks_n = self.i_dim // self.epi_n
@@ -1168,33 +1162,15 @@ if _CUTE_DSL_AVAILABLE and cute is not None and dsl_user_op is not None:
                                 else:
                                     tTR_rG.store(tTR_rG.load() + b2_v)
 
-                            if cutlass.const_expr(self.epi_mode in ("newton2", "newton3")):
-                                g = tTR_rG.load()
-                                u = tTR_rU.load()
-                                e_arg = g * (-_LOG2E)
-                                e_arg = cute.where(
-                                    e_arg > 100.0, cute.full_like(e_arg, 100.0), e_arg
+                            for idx in cutlass.range_constexpr(cute.size(tTR_rG)):
+                                tTR_rG[idx] = _swiglu_rcp_f32(
+                                    tTR_rG[idx],
+                                    tTR_rU[idx],
+                                    neg_log2e,
+                                    clamp_hi,
+                                    one_f32,
                                 )
-                                d = cute.exp2(e_arg, fastmath=True) + 1.0
-                                tTR_rD.store(d)
-                                d_bits = tTR_rDi.load()
-                                tTR_rRi.store(cute.full_like(d_bits, 0x7EF311C7) - d_bits)
-                                r = tTR_rR.load()
-                                n_iters = 2 if self.epi_mode == "newton2" else 3
-                                for _ in cutlass.range_constexpr(n_iters):
-                                    r = r + r * (1.0 - d * r)
-                                y = (g * r) * u
-                                tTR_rC.store(y.to(self.c_dtype))
-                            else:
-                                for idx in cutlass.range_constexpr(cute.size(tTR_rG)):
-                                    tTR_rG[idx] = _swiglu_rcp_f32(
-                                        tTR_rG[idx],
-                                        tTR_rU[idx],
-                                        neg_log2e,
-                                        clamp_hi,
-                                        one_f32,
-                                    )
-                                tTR_rC.store(tTR_rG.load().to(self.c_dtype))
+                            tTR_rC.store(tTR_rG.load().to(self.c_dtype))
 
                             bSG_gC = bSG_gC_partitioned[
                                 (None, None, None, cta_m, n_t * self.nsub + j, 0)

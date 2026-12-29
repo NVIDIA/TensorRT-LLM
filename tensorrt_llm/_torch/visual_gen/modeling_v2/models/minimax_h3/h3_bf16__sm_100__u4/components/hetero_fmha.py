@@ -2806,7 +2806,7 @@ def calibrate_and_apply_hetero_fmha(transformer: Any) -> dict[str, Any]:
 
             del _run_gemm_probe, _run_fmha_probe
             del q, k, v, x, w_gu_t, w_qkv_t, x_ff, x_out, w_down_t, w_out_t, o_gu, o_qkv, o_k
-    except Exception as exc:  # noqa: BLE001
+    except (RuntimeError, OSError, ValueError, TypeError) as exc:
         local_err = str(exc)
 
     local_fmha_ms = _steady_median(fmha_batches_ms) if local_err is None else -1.0

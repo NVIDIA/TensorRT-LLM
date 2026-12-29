@@ -81,11 +81,6 @@ def _active_ffn_cluster_slot_rows() -> int:
     return LINEAR_TILE_M
 
 
-def _online_rebal_slow_align_enabled() -> bool:
-    """Return whether tiny-tail prompts align ``m_slow`` to 256 rows (disabled by default)."""
-    return False
-
-
 def build_cliff_free_split_ladder(
     seq_len: int,
     *,
@@ -116,9 +111,7 @@ def build_cliff_free_split_ladder(
     slot_rows = (
         _active_ffn_cluster_slot_rows() if ffn_slot_rows is None else max(1, int(ffn_slot_rows))
     )
-    slow_align = (
-        _online_rebal_slow_align_enabled() if prefer_slow_align is None else bool(prefer_slow_align)
-    )
+    slow_align = bool(prefer_slow_align) if prefer_slow_align is not None else False
     rem = seq % align
     use_slow_align = slow_align and (1 <= rem <= (align // 4))
 
@@ -191,7 +184,7 @@ def precompile_u2_asym_kernels(
             include_ffn_down=True,
             include_to_out=True,
         )
-    except Exception as exc:  # noqa: BLE001
+    except (ImportError, RuntimeError, OSError, ValueError) as exc:
         logger.debug("MiniMaxH3 c21 GEMM precompile skipped: %s", exc)
 
 

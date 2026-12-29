@@ -1015,7 +1015,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
             tmem.free(ptr)
 
     # ------------------------------------------------------------------
-    # Architecture 2: Dual-tile 2-CTA (nsub=2) + tcgen05 A-Collector
+    # Fused partial-sumSq RMSNorm completion kernel
     # ------------------------------------------------------------------
     @cute.kernel
     def _vae_rmsnorm_from_partial_sq_kernel(
@@ -1557,59 +1557,6 @@ def _(
     return torch.empty(x1.shape, dtype=torch.float16, device=x1.device)
 
 
-@torch.library.custom_op(
-    "trtllm::minimax_h3_v2_vae_proj_cute_u8",
-    mutates_args=(),
-    device_types="cuda",
-    tags=(torch.Tag.needs_fixed_stride_order,),
-)
-def vae_proj_cute(
-    a: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Opaque custom op for standalone SM100 Video VAE FP16 projection + bias."""
-    out_shape = (*a.shape[:-1], weight.shape[0])
-    a_2d = a.reshape(-1, a.shape[-1])
-    rows = int(a_2d.shape[0])
-    if rows == 0:
-        return torch.empty(out_shape, dtype=torch.float16, device=a.device)
-    bias_ok = bias is None or (
-        bias.is_cuda
-        and bias.device == a.device
-        and bias.dtype == torch.float16
-        and bias.ndim == 1
-        and bias.shape[0] == N_DIM
-    )
-    if (
-        _CUTE_DSL_AVAILABLE
-        and a.is_cuda
-        and weight.is_cuda
-        and weight.device == a.device
-        and a.dtype == torch.float16
-        and weight.dtype == torch.float16
-        and vae_proj_res_cute_shape_ok(tuple(weight.shape), int(a_2d.shape[1]))
-        and bias_ok
-        and torch.cuda.get_device_capability(a.device)[0] >= 10
-    ):
-        a_c = _ensure_aligned_contiguous(a_2d, align=256)
-        w_c = _ensure_aligned_contiguous(weight, align=256)
-        b_c = _ensure_aligned_contiguous(bias, align=32) if bias is not None else None
-        y_out = torch.empty((rows, N_DIM), dtype=torch.float16, device=a_c.device)
-        run_proj_only(a_c, w_c, b_c, y_out)
-        return y_out.reshape(out_shape)
-    return F.linear(a, weight, bias)
-
-
-@vae_proj_cute.register_fake
-def _(
-    a: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return torch.empty((*a.shape[:-1], weight.shape[0]), dtype=torch.float16, device=a.device)
-
-
 __all__ = [
     "DEFAULT_VARIANT_FFN_DOWN",
     "DEFAULT_VARIANT_TO_OUT",
@@ -1623,7 +1570,6 @@ __all__ = [
     "run_proj_only",
     "run_proj_res_sumsq",
     "run_rmsnorm_from_partial_sq",
-    "vae_proj_cute",
     "vae_proj_res_cute_available",
     "vae_proj_res_cute_shape_ok",
     "vae_proj_res_sumsq_cute",

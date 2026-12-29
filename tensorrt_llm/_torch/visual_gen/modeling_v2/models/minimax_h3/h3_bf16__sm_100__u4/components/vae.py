@@ -54,7 +54,6 @@ from ..ops.vae import (
     h3_vae_unpatchify_fp16,
     h3_vae_video_to_uint8,
     is_vae_fast_decode_active,
-    vae_bf16_residual_enabled,
     vae_decoder_fusion_enabled,
     vae_rmsnorm_cute_available,
     vae_rmsnorm_mode_name,
@@ -282,7 +281,7 @@ def _fused_decoder_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
                 self.register_tokens,
                 b0.norm1.weight,
                 b0.norm1.eps,
-                use_bf16_residual=vae_bf16_residual_enabled(),
+                use_bf16_residual=False,
             )
     if block0_pre_norm is None:
         register_tokens = self.register_tokens.expand(batch_size, -1, -1)
@@ -971,24 +970,9 @@ def _ensure_audio_graph_entry(
         stream.wait_stream(current_stream)
 
     decoder_dtype = next(audio_vae.decoder.parameters()).dtype
-    audio_mode = _audio_vae_mode()
-    autocast_dtype = (
-        torch.float16
-        if audio_mode == "fp16_conv"
-        else (torch.bfloat16 if audio_mode == "bf16_conv" else None)
-    )
-    decoder_fn = audio_vae.decoder
-    if audio_mode == "fp32_fused_compile":
-        decoder_fn = torch.compile(audio_vae.decoder, mode="default", fullgraph=False)
 
     def _run_audio_body(inp: torch.Tensor) -> torch.Tensor:
-        ac_ctx = (
-            torch.autocast(device_type="cuda", dtype=autocast_dtype)
-            if autocast_dtype is not None
-            else nullcontext()
-        )
-        with ac_ctx:
-            out = decoder_fn(audio_vae.dec_in_proj(inp.to(decoder_dtype)))
+        out = audio_vae.decoder(audio_vae.dec_in_proj(inp.to(decoder_dtype)))
         if out.dtype != torch.float32:
             out = out.float()
         return out
@@ -996,11 +980,6 @@ def _ensure_audio_graph_entry(
     prev_cudnn_bench = torch.backends.cudnn.benchmark
     prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
     prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
-    if audio_mode == "fp32_fused_cudnn_bench":
-        torch.backends.cudnn.benchmark = True
-    elif audio_mode == "fp32_fused_notf32":
-        torch.backends.cudnn.allow_tf32 = False
-        torch.backends.cuda.matmul.allow_tf32 = False
 
     try:
         static_in = torch.zeros_like(sample_latents)
@@ -1021,7 +1000,7 @@ def _ensure_audio_graph_entry(
             f"MiniMax-H3 audio VAE: captured CUDA graph for latents {tuple(sample_latents.shape)}."
         )
         return entry
-    except Exception as exc:
+    except (RuntimeError, OSError, ValueError, TypeError) as exc:
         logger.warning(
             f"MiniMax-H3 audio VAE CUDA graph capture failed ({exc}); falling back to eager."
         )
@@ -1127,7 +1106,7 @@ def _get_or_compile_audio_decoder_graph_off(
             f"MiniMax-H3 audio VAE: compiled graph-off Inductor decoder for latents {tuple(sample_latents.shape)}."
         )
         return compiled
-    except Exception as exc:  # noqa: BLE001
+    except (RuntimeError, OSError, ValueError, TypeError) as exc:
         logger.warning(
             f"MiniMax-H3 audio VAE graph-off compile failed ({exc}); falling back to eager decoder."
         )
@@ -1188,7 +1167,7 @@ def decode_audio_graphed(
                         if out.dtype != torch.float32:
                             out = out.float()
                         return out
-                    except Exception as exc:  # noqa: BLE001
+                    except (RuntimeError, OSError, ValueError, TypeError) as exc:
                         logger.warning(
                             f"MiniMax-H3 audio VAE graph-off compiled run failed ({exc}); falling back to eager."
                         )

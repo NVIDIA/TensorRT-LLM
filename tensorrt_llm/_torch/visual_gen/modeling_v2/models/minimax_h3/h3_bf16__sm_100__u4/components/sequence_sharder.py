@@ -481,7 +481,7 @@ def _calibrate_rank_phase_a_ms(
             del _run_probe
             del x, w_gu_t, w_qkv_t, x_ff, x_out, w_down_t, w_out_t, o_gu, o_qkv, o_k
             torch.cuda.empty_cache()
-    except Exception as exc:  # noqa: BLE001
+    except (RuntimeError, OSError, ValueError, TypeError) as exc:
         local_err = str(exc)
 
     steady_batches = (
@@ -780,10 +780,7 @@ def update_closed_loop_phase_a_ms(
         state.planned_token_rows_cache.pop(plan_key, None)
     if _is_sm100_cuda():
         for m_pre in _prewarm_m_shapes():
-            try:
-                register_h3_tunable_tactics(m_pre)
-            except Exception:
-                pass
+            register_h3_tunable_tactics(m_pre)
     if rank == 0:
         mean_ms = sum(vals) / len(vals)
         spread_pct = ((max(vals) - min(vals)) / mean_ms) * 100.0
@@ -908,7 +905,7 @@ def prewarm_hetero_token_balance(transformer: Any) -> tuple[float, ...] | None:
             if param is not None and param.device.type == "cuda"
             else torch.device("cuda", torch.cuda.current_device())
         )
-    except Exception:
+    except (RuntimeError, StopIteration, AttributeError):
         device = torch.device("cuda", torch.cuda.current_device())
     if device.type != "cuda":
         return None
@@ -917,10 +914,7 @@ def prewarm_hetero_token_balance(transformer: Any) -> tuple[float, ...] | None:
         (sharder.group_name, int(sharder.size), int(dev_idx))
     )
     for m_pre in _prewarm_m_shapes():
-        try:
-            register_h3_tunable_tactics(m_pre)
-        except Exception:  # noqa: BLE001
-            pass
+        register_h3_tunable_tactics(m_pre)
     return _calibrate_rank_phase_a_ms(sharder, device)
 
 

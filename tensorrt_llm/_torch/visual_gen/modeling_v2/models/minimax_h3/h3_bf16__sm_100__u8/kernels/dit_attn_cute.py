@@ -32,8 +32,6 @@ data-driven, zero-layer-hardcoding, zero-recompile improvements:
      ``SmemAllocator`` / ``TmemAllocator`` / ``mbarrier_init`` / ``pipeline_init_arrive``, mark
      ``flags[cta_slot] = 1`` + ``any_retry = 1``, and exit immediately (<1 us vs 2,435 us wasted
      Pass-1 compute) so ``pass2_kernel`` computes the head exactly once with online-max rescaling.
-   - Runtime toggles: ``H3_PR24441_EARLY_EXIT=1|0``, ``H3_PR24441_ADAPTIVE_SHIFT=1|0``,
-     ``H3_PR24441_CERT_EXP_BOUND=<float>``.
 
 2. **Fix #2 — Zero-Duplication Shared Certification + Fused QK-Norm Trailer Consumer:**
    - Separates certification (``certify_all_heads``) from Pass-1+Pass-2 execution
@@ -5682,10 +5680,6 @@ def build_ragged_p2p_cluster_table(
             total_clusters += 1
 
     return flat_table, total_clusters, tail_meta_rows
-
-
-def r5_pass2_diag_enabled() -> bool:
-    return False
 
 
 _WARMUP_PASS2_MAX_BLOCKS = 64

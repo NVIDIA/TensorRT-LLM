@@ -90,6 +90,7 @@ def register_h3_to_out_tunable_tactic(
         tactic_name=tactic_name,
         first_init=not state.registered_to_out_rows,
         label="H3ToOutTunable",
+        state=state,
     )
     if ok:
         state.registered_to_out_rows.add(rows)

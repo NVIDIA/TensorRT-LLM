@@ -40,13 +40,6 @@ from .ulysses_attention import wrap_parallel_attention
 #     MiniMax-H3 L45 inf=143.8, L48 inf=97.4, L49 prod=3408.4/inf=1248.8):
 #     route to "hybrid" (single-launch dit_attn_hybrid_poly_sfu_cute with per-head GPU
 #     certification from precomputed_qk_max and clamped-FMA+SFU online softmax on uncertified heads).
-# Env toggles (both TRTLLM_H3_* and H3_* prefixes supported; TRTLLM_H3_* takes precedence):
-#   - TRTLLM_H3_TAIL_ATTN_MODE / H3_TAIL_ATTN_MODE=incumbent|hybrid|online_sfu|fa4
-#   - TRTLLM_H3_TAIL_DEFAULT_MODE / H3_TAIL_DEFAULT_MODE=hybrid|online_sfu|fa4 (default: hybrid)
-#   - TRTLLM_H3_L{i}_ATTN_MODE / H3_L{i}_ATTN_MODE=auto|incumbent|hybrid|online_sfu|fa4
-#   - TRTLLM_H3_SKIP_FIXED_ANCHOR_NORM_PRODUCT (default: 2000.0)
-#   - TRTLLM_H3_SKIP_FIXED_ANCHOR_NORM_INF_PRODUCT (default: 32.0)
-#   - TRTLLM_H3_TAIL_ATTN_LOG=1 : log resolved layer policies once.
 _SKIP_FIXED_ANCHOR_NORM_PRODUCT_DEFAULT = 2000.0
 _SKIP_FIXED_ANCHOR_NORM_INF_PRODUCT_DEFAULT = 32.0
 _INCUMBENT_FA4_NORM_PRODUCT = 2000.0
@@ -54,8 +47,6 @@ _TAIL_ATTN_DEFAULT_MODE = "hybrid"
 _EXTREME_TAIL_ATTN_DEFAULT_MODE = "hybrid"
 _TAIL_ATTN_DEFAULT_FMA_CHUNKS = 1
 _EXTREME_TAIL_ATTN_DEFAULT_FMA_CHUNKS = 0
-_VALID_TAIL_ATTN_MODES = frozenset({"incumbent", "online_sfu", "hybrid", "fa4"})
-_VALID_TAIL_DEFAULT_MODES = frozenset({"hybrid", "online_sfu", "fa4"})
 
 
 def _resolve_tail_attn_mode(

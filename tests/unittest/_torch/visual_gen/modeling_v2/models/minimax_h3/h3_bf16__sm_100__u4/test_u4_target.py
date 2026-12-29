@@ -21,6 +21,10 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_10
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.pipeline import (
     MiniMaxH3Bf16Sm100U4Pipeline,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.runtime_state import (
+    U4RuntimeState,
+    u4_runtime_state_context,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk_rope_cute import (
     HEAD_DIM,
     K_DIM,
@@ -33,7 +37,7 @@ from tensorrt_llm.visual_gen.args import AttentionConfig, TorchCompileConfig
 
 
 def _is_sm100() -> bool:
-    return torch.cuda.is_available() and get_sm_version() in (100, 103)
+    return torch.cuda.is_available() and get_sm_version() == 100
 
 
 @pytest.mark.cpu_only
@@ -188,6 +192,42 @@ def test_u4_runtime_state_isolation_lifecycle_and_cleanup() -> None:
     assert get_u4_runtime_state() is None
 
 
+@pytest.mark.cpu_only
+def test_u4_runtime_state_sleep_preserves_topology_and_restores_tunable() -> None:
+    from unittest.mock import MagicMock, patch
+
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels.dit_attn_cute import (
+        _MAX_STATIC_PASS2_SKIP_KV_LEN,
+        _can_skip_pass2_for_layer,
+    )
+
+    st = U4RuntimeState()
+    st.groups["ulysses"] = object()  # type: ignore[assignment]
+    st.layer_norm_prod_bounds[0] = 100.0
+    st.workspaces["ulysses"] = object()
+    st.prev_tunable_state = (False, False, "orig.csv")
+
+    fake_tun = MagicMock()
+    with patch.object(torch.cuda, "tunable", fake_tun, create=True):
+        st.cleanup(preserve_topology=True)
+    assert "ulysses" in st.groups
+    assert st.layer_norm_prod_bounds[0] == 100.0
+    assert not st.workspaces
+    assert st.prev_tunable_state is None
+    fake_tun.enable.assert_called_once_with(False)
+    fake_tun.tuning_enable.assert_called_once_with(False)
+    fake_tun.set_filename.assert_called_once_with("orig.csv", False)
+
+    with u4_runtime_state_context(st):
+        assert _can_skip_pass2_for_layer(0, 38144) is True
+        assert _can_skip_pass2_for_layer(0, _MAX_STATIC_PASS2_SKIP_KV_LEN + 1) is False
+        assert _can_skip_pass2_for_layer(-1, 38144) is False
+
+    st.cleanup(preserve_topology=False)
+    assert not st.groups
+    assert not st.layer_norm_prod_bounds
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(2)
@@ -242,3 +282,62 @@ def test_u4_sm100_cuda_ops_parity_against_reference() -> None:
     u8_o = vae.h3_vae_video_to_uint8(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
     u8_r = vae.h3_vae_video_to_uint8.reference(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
     assert (u8_o.int() - u8_r.int()).abs().max().item() <= 1
+
+    # 4. U4 DiT attention (14 heads per rank), VAE RMSNorm, KF D=64 SDPA, and VAE QKV+QK-Norm+RoPE
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u4.kernels.dit_attn_cute import (
+        can_use_dit_attn_cute,
+        run_dit_attn_cute,
+    )
+
+    st_u4 = U4RuntimeState()
+    with u4_runtime_state_context(st_u4):
+        dq = torch.randn(1, 2048, 14, 128, device=dev, dtype=torch.bfloat16) * 0.2
+        dk = torch.randn(1, 2048, 14, 128, device=dev, dtype=torch.bfloat16) * 0.2
+        dv = torch.randn(1, 2048, 14, 128, device=dev, dtype=torch.bfloat16) * 0.2
+        if can_use_dit_attn_cute(dq, dk, dv):
+            do = run_dit_attn_cute(dq, dk, dv)
+            dr = (
+                torch.nn.functional.scaled_dot_product_attention(
+                    dq.transpose(1, 2).float(),
+                    dk.transpose(1, 2).float(),
+                    dv.transpose(1, 2).float(),
+                )
+                .transpose(1, 2)
+                .to(torch.bfloat16)
+            )
+            torch.testing.assert_close(do, dr, atol=2.5e-2, rtol=2.5e-2)
+
+        rx = torch.randn(1, 256, 2048, device=dev, dtype=torch.float32) * 0.2
+        ra = torch.randn(1, 256, 2048, device=dev, dtype=torch.float16) * 0.2
+        rs = torch.ones(2048, device=dev, dtype=torch.float32) * 0.5
+        rw = torch.ones(2048, device=dev, dtype=torch.float32)
+        vae.h3_vae_scale_res_rmsnorm.is_valid(rx, ra, rs, rw, 1e-6)
+        x1_o, m_o = vae.h3_vae_scale_res_rmsnorm(rx, ra, rs, rw, 1e-6)
+        x1_r, m_r = vae.h3_vae_scale_res_rmsnorm.reference(rx, ra, rs, rw, 1e-6)
+        torch.testing.assert_close(x1_o, x1_r, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(m_o, m_r, atol=2e-2, rtol=2e-2)
+
+        if vae.h3_vae_attention_kf_d64.can_use(aq, ak, av):
+            vae.h3_vae_attention_kf_d64.is_valid(aq, ak, av)
+            torch.testing.assert_close(
+                vae.h3_vae_attention_kf_d64(aq, ak, av),
+                vae.h3_vae_attention_kf_d64.reference(aq, ak, av),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
+        vqx = torch.randn(1, 256, 2048, device=dev, dtype=torch.float16) * 0.1
+        vqw = torch.randn(6144, 2048, device=dev, dtype=torch.float16) * 0.02
+        vqb = torch.randn(6144, device=dev, dtype=torch.float16) * 0.01
+        vang = torch.linspace(0.0, 1.0, 256 * 48, device=dev, dtype=torch.float32).view(1, 256, 48)
+        vcos, vsin = torch.cos(vang), torch.sin(vang)
+        if vae.h3_vae_qkv_qk_rope.can_use(
+            enabled=True, weight_device=dev, hidden_states=vqx, rotary_emb=(vcos, vsin)
+        ):
+            vae.h3_vae_qkv_qk_rope.is_valid(vqx, vqw, vqb, vcos, vsin)
+            vq_o, vk_o, vv_o = vae.h3_vae_qkv_qk_rope(vqx, vqw, vqb, vcos, vsin)
+            vq_r, vk_r, vv_r = vae.h3_vae_qkv_qk_rope.reference(vqx, vqw, vqb, vcos, vsin)
+            torch.testing.assert_close(vq_o, vq_r, atol=3e-2, rtol=3e-2)
+            torch.testing.assert_close(vk_o, vk_r, atol=3e-2, rtol=3e-2)
+            torch.testing.assert_close(vv_o, vv_r, atol=3e-2, rtol=3e-2)
+    st_u4.cleanup()

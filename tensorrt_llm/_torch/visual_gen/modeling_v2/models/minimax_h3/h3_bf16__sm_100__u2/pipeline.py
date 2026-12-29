@@ -124,9 +124,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         vgm = getattr(pipeline_config, "visual_gen_mapping", None)
         world_size = vgm.world_size if vgm is not None else pipeline_config.mapping.world_size
         local_sm100 = bool(
-            device_obj.type == "cuda"
-            and torch.cuda.is_available()
-            and get_sm_version() in (100, 103)
+            device_obj.type == "cuda" and torch.cuda.is_available() and get_sm_version() == 100
         )
         self._runtime_state = U2RuntimeState()
         local_fast_bcast = local_sm100
@@ -549,7 +547,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
                     if int(m0) > 0 and int(m1) > 0:
                         lvl = getattr(rebal, "level", 0)
                         return float(m0) / float(m1), f"online_rebal_L{lvl}"
-                except Exception:  # noqa: BLE001
+                except (AttributeError, TypeError, ValueError, RuntimeError):
                     pass
         return None, ""
 
@@ -1403,7 +1401,7 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         self._mark_audio_vae_warmed(audio_latent_spec)
         return video_result, audio_result
 
-    def _clear_u2_runtime_caches(self) -> None:
+    def _clear_u2_runtime_caches(self, *, preserve_topology: bool = False) -> None:
         self._audio_meta_bufs = None
         self._audio_decode_stream = None
         self._adaln_overlap_stream = None
@@ -1415,13 +1413,13 @@ class MiniMaxH3Bf16Sm100U2Pipeline(H3PipelineBase):
         if getattr(self, "vae", None) is not None and hasattr(self.vae, "reset_w8_adaptive_state"):
             self.vae.reset_w8_adaptive_state()
         if getattr(self, "_runtime_state", None) is not None:
-            self._runtime_state.cleanup()
+            self._runtime_state.cleanup(preserve_topology=preserve_topology)
 
     def sleep(self) -> None:
         rt_state = getattr(self, "_runtime_state", None)
         with u2_runtime_state_context(rt_state) if rt_state is not None else nullcontext():
             if getattr(self, "_sleep_manager", None) is not None:
-                self._clear_u2_runtime_caches()
+                self._clear_u2_runtime_caches(preserve_topology=True)
             super().sleep()
 
     def wake_up(self) -> None:

@@ -24,17 +24,17 @@ from ..ops.linear import (
     register_h3_to_out_tunable_tactic,
 )
 
-_U8_CUBLASLT_BF16_OUT_FEATURES = 5376
-_U8_CUBLASLT_BF16_IN_FEATURES = frozenset((7168, 14336))
-_U8_CUBLASLT_BF16_MIN_ROWS = 1024
-_U8_CUBLASLT_BF16_MAX_ROWS = 65536
+_U4_CUBLASLT_BF16_OUT_FEATURES = 5376
+_U4_CUBLASLT_BF16_IN_FEATURES = frozenset((7168, 14336))
+_U4_CUBLASLT_BF16_MIN_ROWS = 1024
+_U4_CUBLASLT_BF16_MAX_ROWS = 65536
 
 
 def prefer_cublaslt_bf16_gemm(in_features: int, out_features: int, x: torch.Tensor) -> bool:
     """Return True when SM100 BF16 GEMM should use pinned cuBLASLt instead of QuACK."""
     if (
-        out_features != _U8_CUBLASLT_BF16_OUT_FEATURES
-        or in_features not in _U8_CUBLASLT_BF16_IN_FEATURES
+        out_features != _U4_CUBLASLT_BF16_OUT_FEATURES
+        or in_features not in _U4_CUBLASLT_BF16_IN_FEATURES
         or x.ndim < 2
         or x.shape[-1] == 0
         or not x.is_cuda
@@ -47,7 +47,7 @@ def prefer_cublaslt_bf16_gemm(in_features: int, out_features: int, x: torch.Tens
         if x.ndim == 2
         else (x.shape[0] * x.shape[1] if x.ndim == 3 else x.numel() // x.shape[-1])
     )
-    return _U8_CUBLASLT_BF16_MIN_ROWS <= rows <= _U8_CUBLASLT_BF16_MAX_ROWS
+    return _U4_CUBLASLT_BF16_MIN_ROWS <= rows <= _U4_CUBLASLT_BF16_MAX_ROWS
 
 
 class TensorParallelSum(_BaseTensorParallelSum):

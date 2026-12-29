@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Iterator
@@ -14,6 +15,7 @@ import torch
 import torch.distributed as dist
 
 from ..kernels.sdpa_flashinfer_cute import FlashInferCuteState
+from ..ops.linear_tactics import TunableSnapshot, restore_tunable_state
 
 
 class U8RuntimeState:
@@ -71,10 +73,11 @@ class U8RuntimeState:
 
         # cuBLASLt & linear runtime state
         self.cublaslt_handles: dict[int, ctypes.c_void_p] = {}
-        self.cublaslt_workspaces: dict[int, torch.Tensor] = {}
+        self.cublaslt_workspaces: dict[tuple[int, int], torch.Tensor] = {}
         self.cublaslt_plan_cache: dict[Any, Any] = {}
         self.cublaslt_runtime_route_overrides: dict[Any, Any] = {}
         self.registered_to_out_rows: set[int] = set()
+        self.prev_tunable_state: TunableSnapshot | None = None
 
         # Transformer & VAE runtime caches
         self.valid_seq_anchors: dict[tuple[torch.device, int, bool], torch.Tensor] = {}
@@ -84,13 +87,15 @@ class U8RuntimeState:
         ] = {}
         self.audio_graph_states: dict[int, Any] = {}
         self.vae_proj_dummy_bufs: dict[int, tuple[torch.Tensor, ...]] = {}
+        self.dit_attn_cache: Any = None
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, preserve_topology: bool = False) -> None:
         """Synchronize streams, barrier SymmMem groups, destroy cuBLASLt handles, and free GPU state."""
         if torch.cuda.is_available() and torch.cuda.is_initialized():
-            dev_indices: set[int] = set(self.cublaslt_handles.keys()) | set(
-                self.cublaslt_workspaces.keys()
-            )
+            dev_indices: set[int] = set(self.cublaslt_handles.keys()) | {
+                int(k[0]) if isinstance(k, tuple) else int(k)
+                for k in self.cublaslt_workspaces.keys()
+            }
             for ws in list(self.workspaces.values()):
                 dev = getattr(ws, "device", None)
                 if dev is not None and getattr(dev, "type", None) == "cuda":
@@ -135,8 +140,15 @@ class U8RuntimeState:
             if hasattr(st, "stream"):
                 st.stream = None
 
+        if self.dit_attn_cache is not None:
+            self.dit_attn_cache.cleanup()
+            self.dit_attn_cache = None
+        if self.prev_tunable_state is not None:
+            restore_tunable_state(self.prev_tunable_state)
+            self.prev_tunable_state = None
         self.flashinfer_state.cleanup()
-        self.groups.clear()
+        if not preserve_topology:
+            self.groups.clear()
         self.workspaces.clear()
         self.active_shard_rows.clear()
         self.hot_timing_recorder = None
@@ -198,11 +210,11 @@ def get_u8_runtime_state() -> U8RuntimeState | None:
 
 
 def ensure_u8_runtime_state() -> U8RuntimeState:
-    """Return the active ``U8RuntimeState``, binding a context-local instance if unset."""
+    """Return the active ``U8RuntimeState``, or an ephemeral GC-cleaned instance when outside a pipeline context."""
     state = _ACTIVE_U8_STATE.get()
     if state is None:
         state = U8RuntimeState()
-        _ACTIVE_U8_STATE.set(state)
+        weakref.finalize(state, state.cleanup)
     return state
 
 

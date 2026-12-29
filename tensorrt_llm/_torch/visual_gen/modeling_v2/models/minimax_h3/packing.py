@@ -685,57 +685,50 @@ def cached_temporal_position_offsets(num_latent_frames: int) -> torch.Tensor:
     return torch.cat([torch.zeros(1, dtype=torch.float64), spans[:-1].cumsum(0)]).contiguous()
 
 
-@functools.lru_cache(maxsize=32)
-def _cached_t2va_gpu_geometry_impl(
-    latent_height: int,
-    latent_width: int,
-    patch_h: int,
-    patch_w: int,
-    num_latent_frames: int,
-    device_type: str,
-    device_index: int | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    device = (
-        torch.device(device_type)
-        if device_index is None
-        else torch.device(device_type, device_index)
-    )
-    with torch.inference_mode(False), torch.no_grad():
-        frame_grid_cpu, w_first, w_last = cached_spatial_position_tables(
-            latent_height, latent_width, patch_h, patch_w
-        )
-        temp_offsets_cpu = cached_temporal_position_offsets(num_latent_frames)
-        width_ends_cpu = torch.tensor([w_first, w_last], dtype=torch.float64)
-        return (
-            frame_grid_cpu.to(device=device, non_blocking=False).contiguous(),
-            temp_offsets_cpu.to(device=device, non_blocking=False).contiguous(),
-            width_ends_cpu.to(device=device, non_blocking=False).contiguous(),
-        )
-
-
-def clear_t2va_gpu_geometry_cache() -> None:
-    """Release cached GPU FP64 geometry tables."""
-    _cached_t2va_gpu_geometry_impl.cache_clear()
-
-
-def cached_t2va_gpu_geometry(
+def build_t2va_gpu_geometry(
     latent_height: int,
     latent_width: int,
     patch_h: int,
     patch_w: int,
     num_latent_frames: int,
     device: torch.device,
+    *,
+    cache: dict[
+        tuple[int, int, int, int, int, str, int | None],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ]
+    | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return read-only GPU FP64 ``(frame_grid, temp_offsets, width_ends)`` for GPU layout build."""
-    return _cached_t2va_gpu_geometry_impl(
-        latent_height,
-        latent_width,
-        patch_h,
-        patch_w,
-        num_latent_frames,
+    """Return GPU FP64 ``(frame_grid, temp_offsets, width_ends)``, optionally memoized in ``cache``."""
+    key = (
+        int(latent_height),
+        int(latent_width),
+        int(patch_h),
+        int(patch_w),
+        int(num_latent_frames),
         device.type,
         device.index,
     )
+    if cache is not None:
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+    with torch.inference_mode(False), torch.no_grad():
+        frame_grid_cpu, w_first, w_last = cached_spatial_position_tables(
+            latent_height, latent_width, patch_h, patch_w
+        )
+        temp_offsets_cpu = cached_temporal_position_offsets(num_latent_frames)
+        width_ends_cpu = torch.tensor([w_first, w_last], dtype=torch.float64)
+        entry = (
+            frame_grid_cpu.to(device=device, non_blocking=False).contiguous(),
+            temp_offsets_cpu.to(device=device, non_blocking=False).contiguous(),
+            width_ends_cpu.to(device=device, non_blocking=False).contiguous(),
+        )
+    if cache is not None:
+        if len(cache) >= 32:
+            cache.clear()
+        cache[key] = entry
+    return entry
 
 
 def build_packed_sequence_cached(

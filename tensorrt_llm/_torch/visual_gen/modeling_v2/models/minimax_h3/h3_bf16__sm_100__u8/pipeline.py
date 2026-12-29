@@ -17,11 +17,12 @@ import torch.distributed as dist
 from diffusers import MiniMaxH3Scheduler
 from PIL import Image
 
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.logger import logger
 
 from ..ops.sdpa import cleanup_flashinfer_cute_sdpa_caches
@@ -41,7 +42,10 @@ from ..pipeline import H3PipelineBase, _check_denoise_step, _component_skipped
 from ..target_utils import (
     broadcast_tensor_from_rank0,
     coordinate_text_encoder_errors,
+    has_supported_parallel_vae_split_dim,
+    is_dense_cutedsl_bf16_graph_off,
     normalize_bf16_sm100_config,
+    resolve_topology,
     setup_text_encoder_tp_group,
 )
 from .components.dense_attention import PADDED_ATTENTION, pre_refiner_opt_enabled
@@ -57,8 +61,6 @@ from .components.vae import (
     _prepare_vae_decoder,
     cleanup_audio_vae_graphs,
     cleanup_vae_caches,
-    decode_audio,
-    decode_video,
     defer_audio_vae_clone,
     ensure_audio_vae_graph_captured,
 )
@@ -71,15 +73,11 @@ from .kernels.interstep_scheduler_triton import (
     schedule_matches_scheduler,
 )
 from .kernels.r5_bookend_ops import (
-    PinnedLayoutStager,
-    PreSubstageTracer,
     prewarm_r5_pre_pools,
     r5_pre_opt_enabled,
-    r5_pre_pinned_layout_enabled,
     r5_pre_pool_prewarm_enabled,
     r5_pre_post_warmup_pool_refresh_enabled,
     r5_pre_scratch_reserve_sizes,
-    r5_pre_trace_enabled,
 )
 from .ops.dit_attn_cute import cleanup_dit_attn_cute_caches
 from .ops.graph_off_policy import compile_graph_off, graph_off_execution_context
@@ -201,258 +199,45 @@ def _reserve_pre_denoise_scratch_pool(device: torch.device) -> int:
                 total_bytes += nbytes
             del holders
             torch.cuda.synchronize(device)
-    except Exception as exc:  # noqa: BLE001
+    except (RuntimeError, OSError) as exc:
         logger.warning("MiniMax-H3 warmup scratch pool pre-reservation skipped: %s", exc)
         return 0
     return total_bytes
 
 
-_TARGET_CAPABILITY = (10, 0)
 _TARGET_WORLD_SIZE = 8
 _TARGET_ULYSSES_SIZE = 8
 _TARGET_PARALLEL_VAE_SIZE = 8
 _TARGET_TEXT_ENCODER_TP_SIZE = 4
-_ALLOWED_BF16_DTYPE_STRS = frozenset({"bfloat16", "bf16", "torch.bfloat16"})
-
-
-def _get_primary_pretrained_config(config: DiffusionPipelineConfig) -> Any:
-    model_configs = getattr(config, "model_configs", None)
-    if isinstance(model_configs, dict):
-        transformer_cfg = model_configs.get("transformer")
-        if transformer_cfg is not None:
-            return getattr(transformer_cfg, "pretrained_config", None)
-    try:
-        return getattr(config, "primary_pretrained_config", None)
-    except KeyError:
-        return None
-
-
-def _is_bf16_or_unspecified(dtype_val: Any) -> bool:
-    if dtype_val is None:
-        return True
-    if dtype_val is torch.bfloat16:
-        return True
-    if isinstance(dtype_val, str):
-        return dtype_val.strip().lower() in _ALLOWED_BF16_DTYPE_STRS
-    return str(dtype_val).strip().lower() in _ALLOWED_BF16_DTYPE_STRS
-
-
-def _extract_quant_algo(quant_obj: Any) -> Any:
-    if quant_obj is None:
-        return None
-    if isinstance(quant_obj, dict):
-        return quant_obj.get("quant_algo")
-    return getattr(quant_obj, "quant_algo", None)
-
-
-def _is_unquantized_bf16(config: DiffusionPipelineConfig) -> bool:
-    for attr in ("torch_dtype", "dtype"):
-        if not _is_bf16_or_unspecified(getattr(config, attr, None)):
-            return False
-    if _extract_quant_algo(getattr(config, "quant_config", None)) is not None:
-        return False
-    if getattr(config, "quant_config_dict", None):
-        return False
-    if getattr(config, "dynamic_weight_quant", False) or getattr(
-        config, "force_dynamic_quantization", False
-    ):
-        return False
-    if _extract_quant_algo(getattr(config, "vae_conv_quant_config", None)) is not None:
-        return False
-    if getattr(config, "vae_conv_dynamic_weight_quant", False) or getattr(
-        config, "vae_conv_dynamic_activation_quant", False
-    ):
-        return False
-    primary = _get_primary_pretrained_config(config)
-    if primary is not None:
-        for attr in ("torch_dtype", "dtype"):
-            if not _is_bf16_or_unspecified(getattr(primary, attr, None)):
-                return False
-        ckpt_quant = getattr(primary, "quantization_config", None)
-        if _extract_quant_algo(ckpt_quant) is not None:
-            return False
-    return True
-
-
-def _is_dense_flashinfer_attention(config: DiffusionPipelineConfig) -> bool:
-    attn = getattr(config, "attention", None)
-    if attn is None:
-        return False
-    if getattr(attn, "sparse_attention_config", None) is not None:
-        return False
-    if getattr(attn, "quant_attention_config", None) is not None:
-        return False
-    if getattr(attn, "quant_config", None) is not None:
-        return False
-    raw_backend = getattr(attn, "backend", None)
-    backend = str(getattr(raw_backend, "value", raw_backend) or "").upper()
-    return backend == "CUTEDSL"
-
-
-def _matches_u8_topology(config: DiffusionPipelineConfig) -> bool:
-    """Rank-invariant check of the 8-GPU Ulysses-8 / VAE-8 / TE-TP4 layout."""
-    parallel = getattr(config, "parallel", None)
-    if parallel is None:
-        return False
-    attn2d = tuple(getattr(parallel, "attn2d_size", (1, 1)) or (1, 1))
-    if (
-        getattr(parallel, "parallel_vae_size", 1) != _TARGET_PARALLEL_VAE_SIZE
-        or getattr(parallel, "parallel_vae_split_dim", "width") != "width"
-        or getattr(parallel, "text_encoder_tp_size", 1) != _TARGET_TEXT_ENCODER_TP_SIZE
-        or getattr(parallel, "async_ulysses", False)
-        or getattr(parallel, "ulysses_head_plan", None) is not None
-        or getattr(parallel, "tp_layout", None) == "token_sharded"
-        or attn2d != (1, 1)
-    ):
-        return False
-
-    vgm = getattr(config, "visual_gen_mapping", None)
-    if vgm is not None:
-        world_size = getattr(vgm, "world_size", 1)
-        ulysses_size = getattr(vgm, "ulysses_size", 1)
-        tp_size = getattr(vgm, "tp_size", 1)
-        ring_size = getattr(vgm, "ring_size", 1)
-        cfg_size = getattr(vgm, "cfg_size", 1)
-    else:
-        ulysses_size = getattr(parallel, "ulysses_size", 1)
-        tp_size = getattr(parallel, "tp_size", 1)
-        ring_size = getattr(parallel, "ring_size", 1)
-        cfg_size = getattr(parallel, "cfg_size", 1)
-        world_size = ulysses_size * tp_size * ring_size * cfg_size
-
-    return (
-        world_size == _TARGET_WORLD_SIZE
-        and ulysses_size == _TARGET_ULYSSES_SIZE
-        and tp_size == 1
-        and ring_size == 1
-        and cfg_size == 1
-    )
-
-
-def _parse_cuda_ordinal(device_spec: Any) -> int | None:
-    if isinstance(device_spec, torch.device):
-        if device_spec.type != "cuda":
-            return -1
-        return device_spec.index
-    raw = str(device_spec or "cuda").strip().lower()
-    if raw == "cuda":
-        return None
-    if raw.startswith("cuda:"):
-        idx_str = raw.split(":", 1)[1].strip()
-        if idx_str.isdigit():
-            return int(idx_str)
-        return -1
-    return -1
-
-
-def _resolve_assigned_cuda_ordinal(config: DiffusionPipelineConfig) -> int | None:
-    """Resolve the single CUDA device ordinal assigned to this rank, ignoring unrelated visible GPUs."""
-    device_raw = getattr(config, "device", "cuda") or "cuda"
-    device_str = str(device_raw).strip().lower()
-    if not device_str.startswith("cuda"):
-        return None
-    if not torch.cuda.is_available():
-        return None
-    dev_count = int(torch.cuda.device_count())
-    if dev_count <= 0:
-        return None
-    ordinal = _parse_cuda_ordinal(device_raw)
-    if ordinal is None:
-        ordinal = int(torch.cuda.current_device())
-    if ordinal < 0 or ordinal >= dev_count:
-        return None
-    return ordinal
-
-
-def _is_sm100_cuda_device(config: DiffusionPipelineConfig) -> bool:
-    """Validate SM100 capability strictly on this rank's assigned CUDA device."""
-    ordinal = _resolve_assigned_cuda_ordinal(config)
-    if ordinal is None:
-        return False
-    return tuple(torch.cuda.get_device_capability(ordinal)) == _TARGET_CAPABILITY
-
-
-def _assigned_sm_count(config: DiffusionPipelineConfig) -> int:
-    ordinal = _resolve_assigned_cuda_ordinal(config)
-    if ordinal is None:
-        return 0
-    try:
-        return int(torch.cuda.get_device_properties(ordinal).multi_processor_count)
-    except Exception:
-        return 0
-
-
-def _reconcile_unanimous_match(local_ok: bool, config: DiffusionPipelineConfig) -> bool:
-    """Require an initialized 8-rank process group with unanimous eligibility and uniform SM count."""
-    if not (dist.is_available() and dist.is_initialized()):
-        return False
-    if dist.get_world_size() != _TARGET_WORLD_SIZE:
-        return False
-    backend = ""
-    try:
-        backend = str(dist.get_backend() or "").lower()
-    except Exception:
-        backend = ""
-    if backend == "nccl" and torch.cuda.is_available():
-        ordinal = _resolve_assigned_cuda_ordinal(config)
-        sync_dev = torch.device(f"cuda:{ordinal}") if ordinal is not None else torch.device("cuda")
-    else:
-        sync_dev = torch.device("cpu")
-    sm_cnt = _assigned_sm_count(config) if local_ok else 0
-    # Reconcile [all_ok, min_sm, -max_sm] in one MIN all_reduce -> uniform SM count iff min_sm == max_sm > 0!
-    flag = torch.tensor(
-        [1 if (local_ok and sm_cnt > 0) else 0, sm_cnt, -sm_cnt], dtype=torch.int32, device=sync_dev
-    )
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
-    vals = flag.tolist()
-    return bool(int(vals[0]) == 1 and int(vals[1]) > 0 and int(vals[1]) == -int(vals[2]))
 
 
 def matches_u8_config(config: DiffusionPipelineConfig) -> bool:
-    """Pure-config eligibility check for the 8-GPU SM100 BF16 Ulysses-8 graph-off target."""
-    primary = _get_primary_pretrained_config(config)
-    if primary is not None and getattr(primary, "_fasth3_manifest", None):
+    """Pure, rank-invariant config check for the 8-GPU SM100 BF16 Ulysses-8 graph-off target."""
+    if not is_dense_cutedsl_bf16_graph_off(config):
         return False
-    if getattr(config, "cache", None) is not None:
+    world, ulysses, tp, cfg, ring, pvae, te_tp = resolve_topology(config)
+    if (world, ulysses, tp, cfg, ring, pvae, te_tp) != (
+        _TARGET_WORLD_SIZE,
+        _TARGET_ULYSSES_SIZE,
+        1,
+        1,
+        1,
+        _TARGET_PARALLEL_VAE_SIZE,
+        _TARGET_TEXT_ENCODER_TP_SIZE,
+    ):
         return False
-    if getattr(config, "runtime_lora", None) is not None:
-        return False
-    extra_attrs = getattr(config, "extra_attrs", None) or {}
-    if isinstance(extra_attrs, dict):
-        if extra_attrs.get("workflow", "fl2va") == "ref2va":
-            return False
-        if extra_attrs.get("ulysses_peer_write", True) is False:
-            return False
-    cpu_offload = getattr(config, "cpu_offload_config", None)
-    if cpu_offload is not None and getattr(cpu_offload, "enable", False):
-        return False
-    if not _is_unquantized_bf16(config):
-        return False
-    if not _is_dense_flashinfer_attention(config):
-        return False
-    if not _matches_u8_topology(config):
-        return False
-    cuda_graph = getattr(config, "cuda_graph", None)
-    if cuda_graph is not None and getattr(cuda_graph, "enable", False):
-        return False
-    tc_cfg = getattr(config, "torch_compile", None)
-    if tc_cfg is not None:
-        if not getattr(tc_cfg, "enable", True):
-            return False
-        if bool(getattr(tc_cfg, "enable_fullgraph", False)):
-            return False
-    return True
-
-
-def _matches_target_local(config: DiffusionPipelineConfig) -> bool:
-    return matches_u8_config(config) and _is_sm100_cuda_device(config)
+    return has_supported_parallel_vae_split_dim(config, pvae)
 
 
 def matches_target(config: DiffusionPipelineConfig, checkpoint_dir: Optional[str] = None) -> bool:
-    """Strict, job-unanimous routing predicate for MiniMax-H3 BF16 SM100 Ulysses-8 graph-off."""
+    """Pure, rank-invariant routing predicate for MiniMax-H3 BF16 SM100 Ulysses-8 graph-off."""
     del checkpoint_dir
-    local_ok = _matches_target_local(config)
-    return _reconcile_unanimous_match(local_ok, config)
+    return bool(
+        matches_u8_config(config)
+        and torch.cuda.is_available()
+        and IS_CUTLASS_DSL_AVAILABLE
+        and get_sm_version() == 100
+    )
 
 
 class H3Bf16Sm100U8Pipeline(H3PipelineBase):
@@ -525,7 +310,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         self._r5_meta_dev: torch.Tensor | None = None
         self._r5_meta_host: torch.Tensor | None = None
         self._r5_token_ids_host: torch.Tensor | None = None
-        self._r5_layout_stager: PinnedLayoutStager | None = None
         self._rng_executor: Optional[ThreadPoolExecutor] = None
         self._randn_video_buf: Optional[torch.Tensor] = None
         self._randn_audio_buf: Optional[torch.Tensor] = None
@@ -636,6 +420,10 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             ):
                 self.transformer.clear_adaln_cache()
             self._release_randn_buffers()
+            rt_state = getattr(self, "_runtime_state", None)
+            if rt_state is not None:
+                rt_state.cleanup(preserve_topology=True)
+            self._audio_decode_stream = None
             super().sleep()
 
     def cleanup(self) -> None:
@@ -741,36 +529,13 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                     self._r5_meta_host = torch.zeros(
                         12, dtype=torch.int64, pin_memory=prefer_pinned()
                     )
-                except Exception:
+                except (RuntimeError, OSError):
                     self._r5_meta_host = torch.zeros(12, dtype=torch.int64)
             else:
                 self._r5_meta_host = torch.zeros(12, dtype=torch.int64)
         else:
             self._r5_meta_host.zero_()
         return self._r5_meta_dev, self._r5_meta_host
-
-    def _stage_layout_tensors(self, layout):
-        """Stage packed layout int64 index tensors onto ``self.device`` (single pinned DMA when R5 opt ON)."""
-        if r5_pre_pinned_layout_enabled():
-            if self._r5_layout_stager is None:
-                self._r5_layout_stager = PinnedLayoutStager()
-            return self._r5_layout_stager.stage_int64_tensors(
-                (
-                    layout.position_ids,
-                    layout.token_tags,
-                    layout.video_indices,
-                    layout.audio_indices,
-                    layout.text_indices,
-                ),
-                self.device,
-            )
-        return (
-            layout.position_ids.to(self.device),
-            layout.token_tags.to(self.device),
-            layout.video_indices.to(self.device),
-            layout.audio_indices.to(self.device),
-            layout.text_indices.to(self.device),
-        )
 
     def _stage_token_ids(self, token_ids: list[int]) -> torch.Tensor:
         if self.device.type != "cuda" or not torch.cuda.is_available():
@@ -788,7 +553,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
             capacity = max(512, seq_len)
             try:
                 buf = torch.empty((1, capacity), dtype=torch.long, pin_memory=prefer_pinned())
-            except Exception:
+            except (RuntimeError, OSError):
                 return torch.tensor([token_ids], dtype=torch.long, device=self.device)
             ring[slot] = buf
             self._r5_token_ids_host = buf
@@ -804,7 +569,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         keyframes: list[Image.Image],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Coordinate TE errors, shapes, and text-only tags in 1 AllReduce + 1 Broadcast."""
-        trace_on = r5_pre_trace_enabled()
+        trace_on = False
         t_start = time.perf_counter() if trace_on else 0.0
         use_r5_pre = r5_pre_opt_enabled()
         # Reserve the 12-int64 device error-control buffer BEFORE encoding so error
@@ -819,7 +584,7 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         if use_r5_pre:
             try:
                 meta, meta_host = self._get_r5_meta_buffers()
-            except Exception as buf_err:
+            except (RuntimeError, OSError) as buf_err:
                 logger.warning(
                     "MiniMax-H3 rank %d pinned metadata allocation failed (%s); "
                     "falling back to pageable staging so TP4 collective order stays aligned.",
@@ -1202,33 +967,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         )
         return video_rows, audio_rows
 
-    def _decode_video(
-        self,
-        rows: torch.Tensor,
-        num_condition_rows: int,
-        num_latent_frames: int,
-        latent_height: int,
-        latent_width: int,
-    ) -> torch.Tensor:
-        return decode_video(
-            self.vae,
-            self.offloader,
-            self.device,
-            self.transformer.config.patch_size,
-            rows,
-            num_condition_rows,
-            num_latent_frames,
-            latent_height,
-            latent_width,
-        )
-
-    def _decode_audio(
-        self,
-        rows: torch.Tensor,
-        num_audio_latents: int,
-    ) -> torch.Tensor:
-        return decode_audio(self.audio_vae, self.offloader, self.device, rows, num_audio_latents)
-
     def _get_audio_decode_stream(self, device: torch.device | None = None) -> torch.cuda.Stream:
         target_dev = self.device if device is None else device
         stream = getattr(self, "_audio_decode_stream", None)
@@ -1478,13 +1216,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
         pipeline_start = time.time()
         timer = CudaPhaseTimer()
         timer.mark_pre_start()
-        pre_tracer = PreSubstageTracer(
-            enabled=r5_pre_trace_enabled(),
-            rank=self.rank,
-            sync_cuda=False,
-            device=self.device,
-        )
-        pre_tracer.reset()
 
         keyframes = keyframes or []
         num_frames = self._validate_request(
@@ -1562,18 +1293,11 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                 )
             else:
                 prompt_embeds, layout, condition_latents, audio_condition_latents = conditioning
-            pre_tracer.mark("conditioning_te")
-            if r5_pre_pinned_layout_enabled() and hasattr(self, "_stage_layout_tensors"):
-                position_ids, token_tags, video_indices, audio_indices, text_indices = (
-                    self._stage_layout_tensors(layout)
-                )
-            else:
-                position_ids = layout.position_ids.to(self.device)
-                token_tags = layout.token_tags.to(self.device)
-                video_indices = layout.video_indices.to(self.device)
-                audio_indices = layout.audio_indices.to(self.device)
-                text_indices = layout.text_indices.to(self.device)
-            pre_tracer.mark("layout_h2d")
+            position_ids = layout.position_ids.to(self.device)
+            token_tags = layout.token_tags.to(self.device)
+            video_indices = layout.video_indices.to(self.device)
+            audio_indices = layout.audio_indices.to(self.device)
+            text_indices = layout.text_indices.to(self.device)
 
             self._set_timesteps(num_inference_steps)
             # The denoise loop indexes both schedules with one counter, and
@@ -1608,7 +1332,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                     device=self.device,
                 )
             )
-            pre_tracer.mark("timesteps")
             attach_layout_info = getattr(self.transformer, "attach_layout_info", None)
             adaln_plan = None
             sharded_plan = None
@@ -1632,7 +1355,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                     position_ids=position_ids,
                 )
                 resolved_static_context = self.resolve_transformer_inputs(static_context)
-                pre_tracer.mark("static_context_refiner")
                 if attach_layout_info is not None and resolved_static_context is not None:
                     attach_layout_info(
                         resolved_static_context,
@@ -1649,7 +1371,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                         cpu_timestep_plan=None,
                         timestep_index_bounds=ts_idx_bounds,
                     )
-                pre_tracer.mark("attach_layout")
                 if prepare_adaln_plan is not None:
                     unique_ts_list = [unique_timesteps for unique_timesteps, _ in row_timestep_plan]
                     if hasattr(self.transformer, "clear_adaln_cache"):
@@ -1659,7 +1380,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                         )
                     else:
                         adaln_plan = prepare_adaln_plan(unique_ts_list)
-                pre_tracer.mark("adaln_plan")
                 condition_rows = layout.num_condition_video_rows
                 audio_condition_rows = layout.num_condition_audio_rows
                 if (
@@ -1733,7 +1453,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                         register_h3_to_out_tunable_tactic(
                             sharded_plan.batch_size * sharded_plan.rows_per_rank
                         )
-                pre_tracer.mark("sharded_and_latents")
         finally:
             if latents_future is not None:
                 latents_future.result()
@@ -2012,7 +1731,6 @@ class H3Bf16Sm100U8Pipeline(H3PipelineBase):
                 _check_denoise_step(audio_gen, "audio", index)
             return video_gen.float(), {"audio": audio_gen.float()}
 
-        pre_tracer.finish(seq_len=int(text_indices.numel()))
         timer.mark_denoise_start()
         self._active_interstep_state = fused_interstep_state
         try:

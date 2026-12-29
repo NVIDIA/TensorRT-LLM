@@ -22,7 +22,7 @@ try:
     import triton.language as tl
 
     _TRITON_AVAILABLE = True
-except Exception:  # noqa: BLE001
+except (ImportError, OSError):
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
     _TRITON_AVAILABLE = False
@@ -45,17 +45,8 @@ from .components.linear import Linear, TensorParallelSubgroup, TensorParallelSum
 from .ops.target_policy import get_target_policy
 
 _TEXT_ENCODER_GRAPH_BUCKETS = (64, 128, 256, 512)
-_CPP_RUNNER_VALID_MODES = ("auto", "cpp", "python_fast", "incumbent")
 _COMPACT_NORM_MAX_ELEMS = 2**31 - 1
 _OFFSETS_CACHE_MAX_ENTRIES = 64
-
-
-def _te_cpp_runner_mode() -> str:
-    return "auto"
-
-
-def _te_cpp_strided_qkv_enabled() -> bool:
-    return True
 
 
 def _te_attn_replicated_enabled() -> bool:
@@ -394,9 +385,9 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
 
     def dispatch_diagnostics(self) -> dict[str, Any]:
         info: dict[str, Any] = {
-            "requested_mode": _te_cpp_runner_mode(),
+            "requested_mode": "auto",
             "active_mode": self._active_dispatch_mode,
-            "strided_qkv": _te_cpp_strided_qkv_enabled(),
+            "strided_qkv": True,
             "attn_replicated": bool(self._attn_replicated),
             "cpp_runner_initialized": self._cpp_runner is not None,
             "cpp_runner_failed": self._cpp_runner_failed,
@@ -493,7 +484,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             )
             self._fast_norm_fns = (rmsnorm_fn, fused_add_fn)
             return self._fast_norm_fns
-        except Exception:  # noqa: BLE001
+        except (ImportError, RuntimeError, OSError, AttributeError):
             return None
 
     def _ensure_fast_workspaces(
@@ -757,7 +748,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             self._cpp_runner_failed = False
             self._cpp_runner_error = None
             return runner
-        except Exception as exc:  # noqa: BLE001
+        except (ImportError, RuntimeError, OSError, ValueError, TypeError) as exc:
             self._cpp_runner_failed = True
             self._cpp_runner_error = f"{type(exc).__name__}: {exc}"
             if strict:
@@ -786,24 +777,22 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
             x = _reduce_inplace(x, self.reduce)
             reduce = self.reduce
 
-        mode = _te_cpp_runner_mode()
-        strided_qkv = _te_cpp_strided_qkv_enabled()
+        strided_qkv = True
         seq_len = int(x.shape[0])
         in_cuda_graph_mode = (not self._te_graph_off and self._use_cuda_graph) or (
             x.is_cuda and torch.cuda.is_current_stream_capturing()
         )
         can_consolidate = (
-            mode != "incumbent"
-            and not in_cuda_graph_mode
+            not in_cuda_graph_mode
             and x.is_cuda
             and len(self.layers) > 0
             and all(type(block) is _TextBlock for block in self.layers)
         )
 
-        if can_consolidate and mode in ("auto", "cpp"):
+        if can_consolidate:
             within_compact_norm = seq_len * self.hidden_size <= _COMPACT_NORM_MAX_ELEMS
             if within_compact_norm:
-                runner = self._try_get_cpp_runner(strict=(mode == "cpp"), strided_qkv=strided_qkv)
+                runner = self._try_get_cpp_runner(strict=False, strided_qkv=strided_qkv)
                 if runner is not None:
                     self._active_dispatch_mode = "cpp"
                     if not self._cpp_runner_logged:
@@ -820,12 +809,8 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                                 f"fp32_partials={bool(runner_stats.get('fp32_partials', False))}"
                             )
                     return runner.forward(x, positions, offsets, strided_qkv=strided_qkv)
-            elif mode == "cpp":
-                raise RuntimeError(
-                    f"seq_len * hidden_size ({seq_len * self.hidden_size}) exceeds compact norm limit"
-                )
 
-        if can_consolidate and mode in ("auto", "python_fast"):
+        if can_consolidate:
             self._active_dispatch_mode = "python_fast"
             return self._forward_layers_python_fast(
                 x, positions, offsets, reduce, strided_qkv=strided_qkv
@@ -846,16 +831,11 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
     ) -> list[int]:
         """Prewarm C++ runner cuBLASLt GEMM heuristics with zero CUDA graph capture."""
         device = self.embedding.device
-        mode = _te_cpp_runner_mode()
-        if (
-            device.type == "cuda"
-            and mode != "incumbent"
-            and (self._te_graph_off or not self._use_cuda_graph)
-        ):
+        if device.type == "cuda" and (self._te_graph_off or not self._use_cuda_graph):
             torch.cuda.set_device(device)
             runner = self._try_get_cpp_runner(
-                strict=(mode == "cpp"),
-                strided_qkv=_te_cpp_strided_qkv_enabled(),
+                strict=False,
+                strided_qkv=True,
             )
             if runner is not None and hasattr(runner, "warmup_gemm_buckets"):
                 warmed = runner.warmup_gemm_buckets(buckets)
@@ -872,7 +852,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                     self._encode_cuda_graph(dummy_ids, int(bucket), int(bucket), device)
                     captured.append(int(bucket))
                 return captured
-            except Exception as exc:
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
                 logger.warning(
                     "MiniMax-H3 text encoder CUDA graph warmup failed (tp_size=%d); "
                     "falling back to eager execution: %s",
@@ -953,7 +933,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                             dtype=torch.int32,
                             pin_memory=prefer_pinned(),
                         )
-                    except Exception:
+                    except (RuntimeError, OSError):
                         self._offsets_pinned_pool = torch.zeros(
                             (_OFFSETS_CACHE_MAX_ENTRIES, 2), dtype=torch.int32
                         )
@@ -986,7 +966,7 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
         ):
             try:
                 return self._encode_cuda_graph(input_ids, seq_len, bucket, device)
-            except Exception as exc:
+            except (RuntimeError, OSError, ValueError, TypeError) as exc:
                 logger.warning(
                     "MiniMax-H3 text encoder CUDA graph failed (tp_size=%d, bucket=%d); "
                     "falling back to eager execution: %s",
@@ -995,9 +975,5 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
                     exc,
                 )
                 self.set_cuda_graph_enabled(False)
-        if _te_cpp_runner_mode() == "incumbent":
-            offsets = torch.tensor([0, seq_len], device=device, dtype=torch.int32)
-            positions = torch.arange(seq_len, device=device, dtype=torch.int32)
-        else:
-            positions, offsets = self._get_positions_and_offsets(seq_len, device)
+        positions, offsets = self._get_positions_and_offsets(seq_len, device)
         return self._forward_layers(input_ids, positions, offsets).unsqueeze(0)

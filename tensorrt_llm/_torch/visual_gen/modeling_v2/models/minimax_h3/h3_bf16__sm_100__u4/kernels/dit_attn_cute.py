@@ -11,18 +11,9 @@ fixed-anchor softmax with packed cubic-polynomial ``exp2`` on two of eight 16-el
 chunks, and an exact adaptive online-softmax Pass-2 fallback per CTA pair whenever any valid
 row denominator leaves ``[1e-20, 1e20]`` or produces a non-finite probe.
 
-Round-4 production configuration (100% lossless dense BF16, 2 startup binaries total,
-zero extra specialization keys for lengths, heads, or strides):
-1. Pure 2D Pass-1 grid ``(2 * group_tiles, heads, 1)`` restoring ``baseline``'s hardware CTA
-   head-locality and removing all 1D flattening / partial-head modulo overhead.
-2. Default ``use_polynomial=True`` (``TRTLLM_H3_DIT_ATTN_USE_POLY=1``, 9.18M SM cycles vs
-   9.98M for pure ``MUFU.EX2``) to minimize mixed-op GEMM+FMHA latency under SwPowerCap.
-3. Default ``TRTLLM_H3_DIT_ATTN_STATIC_ZERO_LAUNCH=poly``: all 38/50 statically-certified
-   layers run single-kernel 2D ``h3_dit_attn_cute_static_kernel`` (0 ``reset_flags``,
-   0 ``pass2``, 0 ``norm_partials``, 0 ``warp_flags`` SMEM).
-4. Default ``TRTLLM_H3_DIT_ATTN_RUNTIME_NATIVE=0`` (7 runtime layers [3, 36, 37, 38, 40, 43,
-   44] run 2D ``poly_guarded``) and ``TRTLLM_H3_DIT_ATTN_HEAD_SELECTIVE=0`` (whole-layer
-   FlashInfer on outlier layers L45..L49, eliminating ``index_select``/``index_copy_`` overhead).
+Uses a 2D Pass-1 grid ``(2 * group_tiles, heads, 1)`` with cubic-polynomial ``exp2`` on
+two of eight chunks, single-kernel 2D static dispatch for statically certified layers, and
+guarded Pass-1 plus online-softmax Pass-2 fallback for uncertified layers.
 """
 
 from __future__ import annotations
@@ -2631,39 +2622,6 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
                 )
 
     @cute.kernel
-    def h3_dit_attn_cute_online_kernel(
-        qk: cute.TiledMma,
-        pv: cute.TiledMma,
-        cluster_layout: cute.Layout,
-        tq,
-        tk,
-        tv,
-        to,
-        group_tiles: Int32,
-    ):
-        """Single-kernel exact 1-pass online-softmax 2D 2-CTA entry (MUFU.EX2, lazy threshold=8).
-
-        Unconditionally overflow/underflow-safe for arbitrary finite BF16 Q/K/V norms
-        (including L45..L49 extreme outliers) with zero norm checks, zero flags, and zero Pass-2.
-        """
-        pass1_body(
-            qk,
-            pv,
-            cluster_layout,
-            tq,
-            tk,
-            tv,
-            to,
-            None,
-            None,
-            Float32(0.0),
-            False,
-            False,
-            True,
-            group_tiles,
-        )
-
-    @cute.kernel
     def h3_dit_attn_cute_pass2_kernel(
         qk: cute.TiledMma,
         pv: cute.TiledMma,
@@ -2778,24 +2736,7 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
         group_tiles = cute.ceil_div(s_q, CLUSTER_M)
         total_clusters = group_tiles * heads
         pass1_grid = (2 * group_tiles, heads, 1)
-        if cutlass.const_expr(online_softmax):
-            h3_dit_attn_cute_online_kernel(
-                qk,
-                pv,
-                cluster_layout,
-                tq,
-                tk,
-                tv,
-                to,
-                group_tiles,
-            ).launch(
-                grid=pass1_grid,
-                block=(BLOCK_THREADS, 1, 1),
-                cluster=CLUSTER,
-                stream=stream,
-                min_blocks_per_mp=1,
-            )
-        elif cutlass.const_expr(skip_pass2):
+        if cutlass.const_expr(skip_pass2):
             h3_dit_attn_cute_static_kernel(
                 qk,
                 pv,
@@ -2954,31 +2895,6 @@ if _CUTE_DSL_AVAILABLE and cutlass is not None and cute is not None and dsl_user
             use_polynomial,
             True,
             False,
-        )
-
-    @cute.jit
-    def _launch_dit_attn_online_1pass(
-        q: cute.Tensor,
-        k: cute.Tensor,
-        v: cute.Tensor,
-        out: cute.Tensor,
-        stream,
-        pass2_budget: cutlass.Constexpr,
-    ):
-        """Single-kernel exact 1-pass online-softmax 2D launcher (all-input safe, zero Pass-2)."""
-        _launch_dit_attn_passes(
-            q,
-            k,
-            v,
-            out,
-            None,
-            None,
-            stream,
-            Float32(0.0),
-            pass2_budget,
-            False,
-            True,
-            True,
         )
 
     @cute.jit
@@ -3385,36 +3301,7 @@ def _compute_norm_limit_sq(weight_shift: int) -> float:
     return limit_sq
 
 
-_DENOM_LOG2_BOUND = math.log2(1e20)  # 66.43856189774725 -> total in [1e-20, 1e20]
-
-
-def _compute_no_retry_norm_limit_sq(
-    weight_shift: int,
-    kv_len: int,
-    *,
-    with_margin: bool = False,
-) -> float:
-    """Return the strict squared norm bound proving Pass-1 denominator ``total in [1e-20, 1e20]``.
-
-    Since ``total = sum_{j=0}^{S_kv - 1} 2^{s_j - ws}``, bounding ``|s_j| <= s_max`` gives:
-      * ``total >= S_kv * 2^{-s_max - ws} >= 1e-20``  <=>  ``s_max <= 66.4386 + log2(S_kv) - ws``
-      * ``total <= S_kv * 2^{+s_max - ws} <= 1e20``   <=>  ``s_max <= 66.4386 - log2(S_kv) + ws``
-    Any layer whose RMSNorm supremum ``prod_bnd`` satisfies ``prod_bnd <= limit_sq`` is
-    mathematically proven unable to trigger Pass-2 denominator underflow or overflow for
-    all finite ``Q, K``.
-    """
-    if kv_len < 1:
-        return 0.0
-    log2_skv = math.log2(float(kv_len))
-    s_max_lo = _DENOM_LOG2_BOUND + log2_skv - float(weight_shift)
-    s_max_hi = _DENOM_LOG2_BOUND - log2_skv + float(weight_shift)
-    s_max = min(s_max_lo, s_max_hi)
-    if s_max <= 0.0:
-        return 0.0
-    denom = (_CERT_MARGIN * SCALE_LOG2) if with_margin else SCALE_LOG2
-    limit_sq = (s_max / denom) ** 2
-    assert math.isfinite(limit_sq) and limit_sq > 0.0
-    return limit_sq
+_MAX_STATIC_PASS2_SKIP_KV_LEN = 1 << 20
 
 
 def _use_polynomial_for_capability(capability: tuple[int, int]) -> bool:
@@ -3424,7 +3311,6 @@ def _use_polynomial_for_capability(capability: tuple[int, int]) -> bool:
     an -8.0% cycle advantage): under mixed-op DiT execution (GEMM-interleaved SwPowerCap),
     the GPU runs at the GEMM-anchored clock (~1270-1360 MHz) rather than the single-op
     FMHA clock (1450 MHz), so cycle count directly determines E2E attention latency.
-    Set ``TRTLLM_H3_DIT_ATTN_USE_POLY=0`` to opt into pure ``MUFU.EX2`` (8/8 chunks).
     """
     return capability in _SUPPORTED_CAPABILITIES
 
@@ -3514,18 +3400,7 @@ def _get_compiled(
             o_f = make_fake_tensor(
                 BFloat16, (s_q, heads_sym, D), stride=(o_rs_sym, D, 1), assumed_align=32
             )
-            if online:
-                code = cute.compile(
-                    _launch_dit_attn_online_1pass,
-                    q_f,
-                    k_f,
-                    v_f,
-                    o_f,
-                    make_fake_stream(use_tvm_ffi_env_stream=True),
-                    pass2_budget,
-                    options="--enable-tvm-ffi",
-                )
-            elif skip_p2:
+            if skip_p2:
                 code = cute.compile(
                     _launch_dit_attn_static_zero_launch,
                     q_f,
@@ -4390,21 +4265,16 @@ def register_dit_attn_layer_norm_bounds(
     state.layer_force_fi_heads.clear()
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     ref_limit_sq = _compute_norm_limit_sq(int(ref_weight_shift))
-    ref_no_retry_sq = _compute_no_retry_norm_limit_sq(int(ref_weight_shift), int(ref_kv_len))
     rope_coupled_enabled = rotary_dim is not None
     startup_ratio_sq = _STARTUP_FORCE_FI_RATIO_SQ
 
-    strict_no_retry_layers: list[int] = []
     static_cert_layers: list[int] = []
     runtime_check_layers: list[int] = []
     startup_fi_layers: list[int] = []
     per_head_partial_layers: list[int] = []
     rope_promoted_static_layers: list[int] = []
-    rope_promoted_strict_layers: list[int] = []
 
     def _classify_tier(bnd: float) -> str:
-        if bnd <= ref_no_retry_sq:
-            return "strict_no_retry"
         if bnd <= ref_limit_sq:
             return "static_poly"
         if bnd > startup_ratio_sq * ref_limit_sq:
@@ -4443,15 +4313,12 @@ def register_dit_attn_layer_norm_bounds(
         active_tier = _classify_tier(prod_bnd)
         if naive_bnd > ref_limit_sq and rope_bnd <= ref_limit_sq:
             rope_promoted_static_layers.append(idx)
-        if naive_bnd > ref_no_retry_sq and rope_bnd <= ref_no_retry_sq:
-            rope_promoted_strict_layers.append(idx)
         state.layer_cert_audit[idx] = {
             "layer_idx": idx,
             "naive_prod_bnd": naive_bnd,
             "rope_prod_bnd": rope_bnd,
             "active_prod_bnd": prod_bnd,
             "ref_limit_sq": ref_limit_sq,
-            "ref_no_retry_sq": ref_no_retry_sq,
             "naive_ratio_to_limit": naive_bnd / max(ref_limit_sq, 1e-12),
             "rope_ratio_to_limit": rope_bnd / max(ref_limit_sq, 1e-12),
             "tightening_ratio_sq": naive_bnd / max(rope_bnd, 1e-12),
@@ -4460,9 +4327,6 @@ def register_dit_attn_layer_norm_bounds(
             "active_tier": active_tier,
             "promoted_to_static_by_rope": bool(
                 naive_bnd > ref_limit_sq and rope_bnd <= ref_limit_sq
-            ),
-            "promoted_to_strict_by_rope": bool(
-                naive_bnd > ref_no_retry_sq and rope_bnd <= ref_no_retry_sq
             ),
             "peak_block": info.get("peak_block") if info is not None else None,
             "rotary_dim": info.get("rotary_dim") if info is not None else None,
@@ -4474,10 +4338,7 @@ def register_dit_attn_layer_norm_bounds(
                 b > ref_limit_sq for b in per_head_bnds
             ):
                 per_head_partial_layers.append(idx)
-        if prod_bnd <= ref_no_retry_sq:
-            strict_no_retry_layers.append(idx)
-            static_cert_layers.append(idx)
-        elif prod_bnd <= ref_limit_sq:
+        if prod_bnd <= ref_limit_sq:
             static_cert_layers.append(idx)
         elif prod_bnd > startup_ratio_sq * ref_limit_sq:
             state.layer_force_flashinfer.add(idx)
@@ -4496,8 +4357,6 @@ def register_dit_attn_layer_norm_bounds(
 
     summary = {
         "num_layers": len(blocks),
-        "strict_no_retry_count": len(strict_no_retry_layers),
-        "strict_no_retry_layers": strict_no_retry_layers,
         "static_cert_count": len(static_cert_layers),
         "static_cert_layers": static_cert_layers,
         "runtime_check_layers": runtime_check_layers,
@@ -4506,7 +4365,6 @@ def register_dit_attn_layer_norm_bounds(
         "per_head_partial_layers": per_head_partial_layers,
         "rope_coupled_cert": rope_coupled_enabled,
         "rope_promoted_static_layers": rope_promoted_static_layers,
-        "rope_promoted_strict_layers": rope_promoted_strict_layers,
         "head_selective": False,
         "static_zero_launch_mode": "poly",
         "direct_p2p_scatter": True,
@@ -4524,11 +4382,9 @@ def register_dit_attn_layer_norm_bounds(
         )
         logger.info(
             "H3DitAttnCute static RMSNorm cert (r4-2d): "
-            f"strict_no_retry={len(strict_no_retry_layers)}/{len(blocks)} "
             f"static_cert={len(static_cert_layers)}/{len(blocks)} "
             f"rope_coupled={rope_coupled_enabled} "
             f"rope_promoted_static={rope_promoted_static_layers} "
-            f"rope_promoted_strict={rope_promoted_strict_layers} "
             f"runtime_check={runtime_check_layers} "
             f"startup_flashinfer={startup_fi_layers} "
             f"use_poly={_use_poly_log}"
@@ -4623,6 +4479,13 @@ def _can_skip_pass2_for_layer(
     head_offset: int = 0,
     local_heads: int = 0,
 ) -> bool:
+    """Return True when registered RMSNorm bounds keep Pass-1 weights and sums in full-normal FP32/BF16.
+
+    For ``1 <= kv_len <= 2^20``, ``prod_bnd <= _compute_norm_limit_sq(ws)`` bounds every weight
+    ``2^(s_ij - ws) >= 1.32e-33 >> 1.18e-38`` and every denominator ``total in [6.16e-33, 2.54e+30]``.
+    """
+    if kv_len < 1 or kv_len > _MAX_STATIC_PASS2_SKIP_KV_LEN:
+        return False
     return _can_skip_norm_for_layer(
         layer_idx, kv_len, head_offset=head_offset, local_heads=local_heads
     )

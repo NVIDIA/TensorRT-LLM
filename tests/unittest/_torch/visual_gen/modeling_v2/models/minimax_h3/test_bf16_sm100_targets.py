@@ -112,6 +112,7 @@ def _make_config(
         (1, 1, 1, MiniMaxH3Bf16Sm100U1Pipeline),
         (2, 2, 1, MiniMaxH3Bf16Sm100U2Pipeline),
         (4, 4, 1, MiniMaxH3Bf16Sm100U4Pipeline),
+        (8, 8, 4, H3Bf16Sm100U8Pipeline),
     ],
 )
 def test_route_selects_bf16_sm100_cutedsl_targets(world, pvae, te_tp, expected_cls) -> None:
@@ -145,7 +146,6 @@ def test_route_selects_u8_on_unanimous_sm100_cutedsl() -> None:
         patch.object(torch.cuda, "is_available", return_value=True),
         patch.object(reg, "IS_CUTLASS_DSL_AVAILABLE", True),
         patch.object(reg, "get_sm_version", return_value=100),
-        patch.object(reg, "matches_h3_bf16_sm100_u8", return_value=True),
     ):
         assert reg.route(cfg, checkpoint_dir=None) is H3Bf16Sm100U8Pipeline
 
@@ -167,18 +167,18 @@ def test_route_selects_u8_on_unanimous_sm100_cutedsl() -> None:
     ],
 )
 def test_route_falls_back_to_default_for_non_target_configs(overrides) -> None:
-    for world, pvae in ((1, 1), (2, 2), (4, 4)):
+    for world, pvae, te_tp in ((1, 1, 1), (2, 2, 1), (4, 4, 1), (8, 8, 4)):
         cfg = _make_config(
             world_size=world,
             ulysses_size=world,
             parallel_vae_size=pvae,
+            text_encoder_tp_size=te_tp,
             **overrides,
         )
         with (
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(reg, "IS_CUTLASS_DSL_AVAILABLE", True),
             patch.object(reg, "get_sm_version", return_value=100),
-            patch.object(reg, "matches_h3_bf16_sm100_u8", return_value=False),
         ):
             assert reg.route(cfg, checkpoint_dir=None) is MiniMaxH3Pipeline
 
@@ -294,7 +294,6 @@ def test_route_rejects_ulysses_head_plan_and_disabled_peer_write(
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(reg, "IS_CUTLASS_DSL_AVAILABLE", True),
             patch.object(reg, "get_sm_version", return_value=100),
-            patch.object(reg, "matches_h3_bf16_sm100_u8", return_value=matches_u8_config(cfg)),
         ):
             assert reg.route(cfg, checkpoint_dir=None) is MiniMaxH3Pipeline
 
@@ -328,3 +327,19 @@ def test_matches_u8_config_rejects_token_sharded_tp_layout() -> None:
     )
     object.__setattr__(cfg.parallel, "tp_layout", "token_sharded")
     assert matches_u8_config(cfg) is False
+
+
+@pytest.mark.parametrize(("world", "pvae", "te_tp"), [(1, 1, 1), (2, 2, 1), (4, 4, 1), (8, 8, 4)])
+def test_route_rejects_sm103_for_all_sm100_targets(world: int, pvae: int, te_tp: int) -> None:
+    cfg = _make_config(
+        world_size=world,
+        ulysses_size=world,
+        parallel_vae_size=pvae,
+        text_encoder_tp_size=te_tp,
+    )
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(reg, "IS_CUTLASS_DSL_AVAILABLE", True),
+        patch.object(reg, "get_sm_version", return_value=103),
+    ):
+        assert reg.route(cfg, checkpoint_dir=None) is MiniMaxH3Pipeline

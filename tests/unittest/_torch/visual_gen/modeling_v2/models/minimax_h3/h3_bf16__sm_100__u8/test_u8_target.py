@@ -33,6 +33,10 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_10
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.policy import (
     TARGET_POLICY,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.runtime_state import (
+    U8RuntimeState,
+    u8_runtime_state_context,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.kernels.qkv_qk_rope_cute import (
     HEAD_DIM,
     K_DIM,
@@ -51,7 +55,7 @@ from tensorrt_llm.visual_gen.args import (
 
 
 def _is_sm100() -> bool:
-    return torch.cuda.is_available() and get_sm_version() in (100, 103)
+    return torch.cuda.is_available() and get_sm_version() == 100
 
 
 @pytest.mark.cpu_only
@@ -243,6 +247,41 @@ def test_u8_runtime_state_and_graph_off_context_isolation() -> None:
     assert get_u8_runtime_state() is None
 
 
+@pytest.mark.cpu_only
+def test_u8_runtime_state_cleanup_handles_tuple_workspace_keys_and_tunable_restore() -> None:
+    from unittest.mock import MagicMock, patch
+
+    st = U8RuntimeState()
+    st.groups["ulysses"] = object()  # type: ignore[assignment]
+    st.cublaslt_workspaces[(0, 4096)] = torch.empty(4096, dtype=torch.uint8)
+    st.prev_tunable_state = (False, False, "orig.csv")
+    fake_cache = MagicMock()
+    st.dit_attn_cache = fake_cache
+    fake_stream = MagicMock()
+    fake_tun = MagicMock()
+
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "is_initialized", return_value=True),
+        patch.object(torch.cuda, "current_stream", return_value=fake_stream) as mock_stream,
+        patch.object(torch.cuda, "tunable", fake_tun, create=True),
+    ):
+        st.cleanup(preserve_topology=True)
+
+    mock_stream.assert_called_once_with(0)
+    fake_stream.synchronize.assert_called_once()
+    fake_cache.cleanup.assert_called_once()
+    fake_tun.enable.assert_called_once_with(False)
+    fake_tun.tuning_enable.assert_called_once_with(False)
+    fake_tun.set_filename.assert_called_once_with("orig.csv", False)
+    assert "ulysses" in st.groups
+    assert not st.cublaslt_workspaces
+    assert st.dit_attn_cache is None
+
+    st.cleanup(preserve_topology=False)
+    assert not st.groups
+
+
 @pytest.mark.skipif(not _is_sm100(), reason="Requires SM100 CUDA")
 def test_u8_sm100_cuda_ops_parity_against_reference() -> None:
     torch.manual_seed(3)
@@ -310,3 +349,52 @@ def test_u8_sm100_cuda_ops_parity_against_reference() -> None:
     u8_o = vae.h3_vae_video_to_uint8(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
     u8_r = vae.h3_vae_video_to_uint8.reference(vid, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
     assert (u8_o.int() - u8_r.int()).abs().max().item() <= 1
+
+    # 5. U8 VAE Proj+Res+SumSq + RMSNormFromPartialSq, VAE ScaleResRmsNorm, and cuBLASLt pinned BF16 linear
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_bf16__sm_100__u8.kernels import (
+        cublaslt_pinned_bf16 as pinned_mod,
+    )
+
+    st_u8 = U8RuntimeState()
+    with u8_runtime_state_context(st_u8):
+        pa = torch.randn(1, 256, 2048, device=dev, dtype=torch.float16) * 0.1
+        pw = torch.randn(2048, 2048, device=dev, dtype=torch.float16) * 0.02
+        pb = torch.randn(2048, device=dev, dtype=torch.float16) * 0.01
+        px_res = torch.randn(1, 256, 2048, device=dev, dtype=torch.float32) * 0.1
+        pscale = torch.ones(2048, device=dev, dtype=torch.float32) * 0.5
+        pnorm_w = torch.ones(2048, device=dev, dtype=torch.float32)
+        proj_lin = torch.nn.Linear(2048, 2048, bias=True, device=dev, dtype=torch.float16)
+        proj_lin.weight.data.copy_(pw)
+        proj_lin.bias.data.copy_(pb)
+        if vae.h3_vae_proj_res_sumsq.can_use(pa, proj_lin, px_res, pscale, min_rows=1):
+            vae.h3_vae_proj_res_sumsq.is_valid(pa, pw, pb, px_res, pscale)
+            x1_o, ss_o = vae.h3_vae_proj_res_sumsq(pa, pw, pb, px_res, pscale)
+            x1_r, ss_r = vae.h3_vae_proj_res_sumsq.reference(pa, pw, pb, px_res, pscale)
+            torch.testing.assert_close(x1_o, x1_r, atol=3e-2, rtol=3e-2)
+            torch.testing.assert_close(ss_o, ss_r, atol=1e-1, rtol=3e-2)
+            if vae.h3_vae_rmsnorm_from_partial_sq.can_use(x1_o, ss_o, pnorm_w):
+                m_o = vae.h3_vae_rmsnorm_from_partial_sq(x1_o, ss_o, pnorm_w, 1e-6)
+                m_r = vae.h3_vae_rmsnorm_from_partial_sq.reference(x1_o, ss_o, pnorm_w, 1e-6)
+                torch.testing.assert_close(m_o, m_r, atol=2e-2, rtol=2e-2)
+
+        vae.h3_vae_scale_res_rmsnorm.is_valid(px_res, pa, pscale, pnorm_w, 1e-6)
+        sx1_o, sm_o = vae.h3_vae_scale_res_rmsnorm(px_res, pa, pscale, pnorm_w, 1e-6)
+        sx1_r, sm_r = vae.h3_vae_scale_res_rmsnorm.reference(px_res, pa, pscale, pnorm_w, 1e-6)
+        torch.testing.assert_close(sx1_o, sx1_r, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(sm_o, sm_r, atol=2e-2, rtol=2e-2)
+
+        if pinned_mod.cublaslt_pinned_bf16_available():
+            lx = torch.randn(256, pinned_mod.H3_OUT_PROJ_K, device=dev, dtype=torch.bfloat16) * 0.1
+            lw = (
+                torch.randn(
+                    pinned_mod.H3_OUT_PROJ_N,
+                    pinned_mod.H3_OUT_PROJ_K,
+                    device=dev,
+                    dtype=torch.bfloat16,
+                )
+                * 0.02
+            )
+            lo = pinned_mod.cublaslt_pinned_bf16_linear(lx, lw)
+            lr = torch.nn.functional.linear(lx.float(), lw.float()).to(torch.bfloat16)
+            torch.testing.assert_close(lo, lr, atol=3e-2, rtol=3e-2)
+    st_u8.cleanup()

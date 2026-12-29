@@ -28,8 +28,10 @@ class U2RuntimeState:
         self.dit_attn_mask_cache: Any = None
         self.dit_attn_sfu_mask_cache: Any = None
         self.hybrid_meta_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self.dit_attn_tail_prewarmed: set[tuple[int, int]] = set()
+        self.dit_attn_sfu_tail_prewarmed: set[tuple[int, int]] = set()
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, preserve_topology: bool = False) -> None:
         """Synchronize streams and barrier SymmMem groups before releasing pooled GPU buffers."""
         if torch.cuda.is_available() and torch.cuda.is_initialized():
             dev_indices: set[int] = set()
@@ -72,13 +74,16 @@ class U2RuntimeState:
 
         self.u2_ce_pools.clear()
         self.vae_ce_pools.clear()
-        self.ulysses_process_groups.clear()
+        if not preserve_topology:
+            self.ulysses_process_groups.clear()
+            self.tail_attn_layer_policies.clear()
         self.pixel_norm_cache.clear()
         self.latent_norm_cache.clear()
-        self.tail_attn_layer_policies.clear()
         self.dit_attn_mask_cache = None
         self.dit_attn_sfu_mask_cache = None
         self.hybrid_meta_cache.clear()
+        self.dit_attn_tail_prewarmed.clear()
+        self.dit_attn_sfu_tail_prewarmed.clear()
 
 
 _ACTIVE_U2_STATE: ContextVar[U2RuntimeState | None] = ContextVar(

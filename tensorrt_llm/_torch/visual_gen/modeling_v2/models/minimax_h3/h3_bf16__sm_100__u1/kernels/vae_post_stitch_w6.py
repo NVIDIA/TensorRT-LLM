@@ -19,7 +19,7 @@ Includes:
 """
 
 import struct
-from typing import Optional, Sequence, Union
+from typing import Optional, Sequence
 
 import torch
 
@@ -46,25 +46,12 @@ _DEFAULT_PIXEL_NUM_WARPS = 8
 
 
 def _compute_blend_ramp(overlap: int, blend_mode: str = "arange_div") -> list[float]:
-    """Compute linear blend weights w in [0, 1] for overlap indices 0..overlap-1.
-
-    Matches Diffusers overlap blending conventions:
-      - ``"arange_div"`` (default; matches ``arange + div`` observed in c14b nsys trace):
-        ``w[i] = i / overlap`` (0, 1/ov, ..., (ov-1)/ov).
-      - ``"linspace"``: ``w[i] = i / max(1, overlap - 1)`` (0 .. 1 inclusive).
-      - ``"half_offset"``: ``w[i] = (i + 0.5) / overlap``.
-    """
+    """Compute Diffusers ``arange_div`` linear blend weights ``w[i] = i / overlap``."""
+    if blend_mode != "arange_div":
+        raise ValueError(f"Unsupported blend_mode={blend_mode!r}; expected 'arange_div'")
     if overlap <= 0:
         return []
-    if blend_mode == "arange_div":
-        return [float(i) / float(overlap) for i in range(overlap)]
-    if blend_mode == "linspace":
-        if overlap == 1:
-            return [0.5]
-        return [float(i) / float(overlap - 1) for i in range(overlap)]
-    if blend_mode == "half_offset":
-        return [(float(i) + 0.5) / float(overlap) for i in range(overlap)]
-    raise ValueError(f"Unknown blend_mode={blend_mode!r}")
+    return [float(i) / float(overlap) for i in range(overlap)]
 
 
 def build_1d_stitch_lut(
@@ -287,25 +274,6 @@ def pixel_to_uint8_reference(video_bcthw: torch.Tensor) -> torch.Tensor:
     """Exact Video VAE postprocess reference: [B, C, T, H, W] -> [B, T, H, W, C] uint8."""
     v = (video_bcthw.float() * 0.5 + 0.5).clamp_(0.0, 1.0)
     return (v * 255.0).round().to(torch.uint8).permute(0, 2, 3, 4, 1).contiguous()
-
-
-def detect_blend_mode(vae_obj, device: Union[torch.device, str] = "cpu") -> str:
-    """Auto-detect exact blend ramp used by a loaded Diffusers ``AutoencoderKLMiniMaxH3``."""
-    stitch_fn = getattr(vae_obj, "_stitch_tiles", None)
-    if stitch_fn is None:
-        return "arange_div"
-    t0 = torch.zeros((1, 1, 1, 4, 8), dtype=torch.float32, device=device)
-    t1 = torch.ones((1, 1, 1, 4, 8), dtype=torch.float32, device=device)
-    ref = stitch_fn([[t0, t1]], [], [4])
-    best_mode = "arange_div"
-    best_err = float("inf")
-    for mode in ("arange_div", "linspace", "half_offset"):
-        cand = stitch_2d_reference([[t0, t1]], [], [4], blend_mode=mode)
-        err = (cand - ref).abs().max().item()
-        if err < best_err:
-            best_err = err
-            best_mode = mode
-    return best_mode
 
 
 # =============================================================================
@@ -1800,7 +1768,6 @@ __all__ = [
     "apply_vae_pixel_to_uint8",
     "blend_1d_reference",
     "build_1d_stitch_lut",
-    "detect_blend_mode",
     "get_gpu_1d_stitch_lut",
     "h3_vae_append_tokens_norm_triton",
     "h3_vae_gather_latent_tiles_triton",

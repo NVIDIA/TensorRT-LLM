@@ -82,28 +82,12 @@ try:
         if _CUDART_MEMCPY_KIND is not None
         else None
     )
-except Exception:  # noqa: BLE001
+except (ImportError, AttributeError, OSError):
     _cudart_runtime = None
     _CUDART_MEMCPY_ASYNC = None
     _CUDART_D2D = None
 
-_VAE_RECV_MODE_ALIASES: dict[str, str] = {
-    "ce_p2p": "ce_p2p",
-    "ce": "ce_p2p",
-    "symm_mem": "ce_p2p",
-    "p2p": "ce_p2p",
-    "copy_engine": "ce_p2p",
-    "delayed_nccl": "delayed_nccl",
-    "delayed": "delayed_nccl",
-    "post_decode_nccl": "delayed_nccl",
-    "nccl_delayed": "delayed_nccl",
-    "incumbent_early_nccl": "incumbent_early_nccl",
-    "incumbent": "incumbent_early_nccl",
-    "early_nccl": "incumbent_early_nccl",
-    "early": "incumbent_early_nccl",
-    "nccl_early": "incumbent_early_nccl",
-    "w5": "incumbent_early_nccl",
-}
+_VAE_RECV_MODES: frozenset[str] = frozenset({"ce_p2p", "delayed_nccl", "incumbent_early_nccl"})
 
 
 def available_device_bytes(device: torch.device) -> int:
@@ -113,25 +97,15 @@ def available_device_bytes(device: torch.device) -> int:
 
 
 def resolve_vae_recv_mode(override: str | None = None) -> str:
-    """Resolve 2-rank VAE tile receive mode from ``override`` or ``TRTLLM_H3_VAE_RECV_MODE``.
-
-    Canonical modes:
-      - ``"ce_p2p"`` (default): Zero-SM Copy-Engine peer DMA + lightweight signal handshake
-        (falls back cleanly to ``"delayed_nccl"`` if SymmMem P2P is unavailable).
-      - ``"delayed_nccl"``: Post NCCL ``irecv`` on ``compute_stream`` after local decode finishes.
-      - ``"incumbent_early_nccl"``: Legacy early NCCL ``irecv`` on ``stitch_stream``.
-    """
+    """Resolve 2-rank VAE tile receive mode (default ``'ce_p2p'``)."""
     raw = override if override is not None else "ce_p2p"
-    key = raw.strip().lower()
-    if not key:
-        return "ce_p2p"
-    mode = _VAE_RECV_MODE_ALIASES.get(key)
-    if mode is None:
+    key = raw.strip().lower() or "ce_p2p"
+    if key not in _VAE_RECV_MODES:
         raise ValueError(
-            f"Unsupported TRTLLM_H3_VAE_RECV_MODE={raw!r}; expected one of "
+            f"Unsupported VAE receive mode {raw!r}; expected one of "
             "'ce_p2p', 'delayed_nccl', or 'incumbent_early_nccl'."
         )
-    return mode
+    return key
 
 
 # Multi-clip adaptive VAE tile balancing & Audio VAE placement constants.
@@ -139,52 +113,23 @@ def resolve_vae_recv_mode(override: str | None = None) -> str:
 # (~3.00 clean tile-equivalents at 7.89 ms/tile) to whichever rank hosts Audio VAE.
 DEFAULT_AUDIO_TILE_EQUIV: float = 0.5
 DEFAULT_ADAPTIVE_HYSTERESIS: float = 0.20
-_ADAPTIVE_SPLIT_ALIASES: frozenset[str] = frozenset(
-    {
-        "b4",
-        "b5",
-        "b5b",
-        "b5_adapt",
-        "b5_r0_adapt",
-        "adaptive",
-        "auto_adaptive",
-        "binning_adaptive",
-    }
-)
-# Master post-stage preset profiles (TRTLLM_H3_VAE_POST_PROFILE -> (tile_split, audio_rank)).
-# Default post-stage profile: adaptive tile splitting + Audio@auto_fast + ce_p2p.
-DEFAULT_VAE_POST_PROFILE: str = "b5_r0_adapt"
-_VAE_POST_PROFILES: dict[str, tuple[str, str]] = {
-    "b0": ("audio_clip0_15_13", "1"),
-    "b1": ("audio_clips0_2_15_13", "1"),
-    "b2": ("audio_clips0_3_15_13", "1"),
-    "b3": ("audio_clips0_4_15_13", "1"),
-    "b4": ("adaptive", "1"),
-    "b5_sym": ("14,14", "auto_fast"),
-    "b5a": ("14,14", "auto_fast"),
-    "b5_adapt": ("adaptive", "auto_fast"),
-    "b5b": ("adaptive", "auto_fast"),
-    "b5": ("adaptive", "auto_fast"),
-    "b5_r0_sym": ("14,14", "0"),
-    "b5_r0_adapt": ("adaptive", "0"),
-}
+DEFAULT_VAE_POST_PROFILE: str = "adaptive"
 
 
-def resolve_vae_post_profile_defaults() -> tuple[str | None, str | None]:
+def resolve_vae_post_profile_defaults() -> tuple[str, str]:
     """Return deployed ``(tile_split_default, audio_rank_default)`` (``("adaptive", "0")``)."""
-    return _VAE_POST_PROFILES[DEFAULT_VAE_POST_PROFILE]
+    return ("adaptive", "0")
 
 
 def resolve_effective_tile_split_env() -> str:
     """Return deployed tile split policy (``"adaptive"``)."""
-    prof_split, _ = resolve_vae_post_profile_defaults()
-    return prof_split or ""
+    return "adaptive"
 
 
 def is_adaptive_tile_split_spec(raw: str | None = None) -> bool:
     """Return True when the active tile split policy uses binning-aware adaptive rebalancing."""
-    spec = (resolve_effective_tile_split_env() if raw is None else raw).strip().lower()
-    return spec in _ADAPTIVE_SPLIT_ALIASES
+    spec = ("adaptive" if raw is None else raw).strip().lower()
+    return spec == "adaptive"
 
 
 def _place_shifted_clips(
@@ -303,11 +248,6 @@ def compute_adaptive_2rank_clip_splits(
     return splits, chosen_k, k_star
 
 
-def _parse_clip_tile_shifts(num_chunks: int) -> list[int]:
-    """Return zero per-clip tile shifts (adaptive tile solver handles balancing)."""
-    return [0] * num_chunks
-
-
 def _parse_tile_split_spec(
     raw: str,
     num_tiles: int,
@@ -324,7 +264,7 @@ def _parse_tile_split_spec(
       - ``"13,15;14,14"`` -> per-clip list; trailing clips repeat the final entry
     """
     spec = raw.strip().lower()
-    if not spec or spec in ("auto", "default") or spec in _ADAPTIVE_SPLIT_ALIASES:
+    if not spec or spec in ("auto", "default", "adaptive"):
         return None
     base_n0 = (num_tiles + 1) // 2
     base_n1 = num_tiles - base_n0
@@ -427,7 +367,7 @@ def _try_cudart_memcpy_d2d_async(
         )
         err = res[0] if isinstance(res, tuple) else res
         return int(err) == 0
-    except Exception:  # noqa: BLE001
+    except (RuntimeError, OSError, TypeError, ValueError):
         return False
 
 
@@ -647,7 +587,7 @@ class _VaeCeP2pPool:
         detail = ""
         try:
             buf = symm_mem.empty(total_bytes, dtype=torch.uint8, device=self.device)
-        except Exception as exc:  # noqa: BLE001
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
             detail = f"symm_mem.empty({total_bytes}) failed: {type(exc).__name__}: {exc}"
         ok, why = _vae_ce_agree(self.group, not detail, detail)
         if not ok:
@@ -684,7 +624,7 @@ class _VaeCeP2pPool:
             else:
                 handle.get_signal_pad(self.rank, (pad_nbytes,), torch.uint8).zero_()
                 torch.cuda.synchronize(self.device)
-        except Exception as exc:  # noqa: BLE001
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
             detail = f"symm_mem.rendezvous failed: {type(exc).__name__}: {exc}"
 
         ok, why = _vae_ce_agree(
@@ -718,7 +658,7 @@ class _VaeCeP2pPool:
                 else:
                     peer_buf[:8].copy_(src_marker)
             self.ce_stream.synchronize()
-        except Exception as exc:  # noqa: BLE001
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
             detail = f"peer CE marker push failed: {type(exc).__name__}: {exc}"
 
         ok, why = _vae_ce_agree(self.group, not detail, detail)
@@ -738,7 +678,7 @@ class _VaeCeP2pPool:
             seen = int(buf[:8].view(torch.int64).item())
             if seen != marker_peer:
                 detail = f"peer marker mismatch: got {seen}, expected {marker_peer}"
-        except Exception as exc:  # noqa: BLE001
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
             detail = f"peer marker read failed: {type(exc).__name__}: {exc}"
         ok, why = _vae_ce_agree(self.group, not detail, detail)
         buf[:8].zero_()
@@ -766,7 +706,7 @@ class _VaeCeP2pPool:
                     handle.wait_signal(self.peer, 0, selftest_timeout_ms)
                     handle.put_signal(self.peer, 2, selftest_timeout_ms)
             self.ce_stream.synchronize()
-        except Exception as exc:  # noqa: BLE001
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
             sig_detail = f"put_signal/wait_signal self-test failed: {type(exc).__name__}: {exc}"
         ok, why = _vae_ce_agree(self.group, not sig_detail, sig_detail)
         dist.barrier(group=self.group)
@@ -976,7 +916,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 dtype=dtype,
                 device=dev,
             )
-        except Exception as exc:  # noqa: BLE001
+        except (RuntimeError, OSError, ValueError, TypeError) as exc:
             logger.warning(
                 f"MiniMax-H3 VAE fused stitch plan unavailable ({exc}); falling back to eager stitch."
             )
@@ -1175,7 +1115,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             if not all(ev1.query() for _, ev1 in prev_events):
                 return 0, 0, 0
             clip_ms = [float(ev0.elapsed_time(ev1)) for ev0, ev1 in prev_events]
-        except Exception:  # noqa: BLE001
+        except (RuntimeError, ValueError):
             return 0, 0, 0
 
         local_counts = [int(n0 if rank == 0 else n1) for n0, n1 in prev_splits]
@@ -1498,7 +1438,7 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                     }
                     return default_splits
 
-        raw_shifts = _parse_clip_tile_shifts(num_chunks)
+        raw_shifts = [0] * num_chunks
         max_pos_shift = max(0, min(count - base_n1, base_n0 - 1))
         max_neg_shift = max(0, min(count - base_n0, base_n1 - 1))
         splits: list[tuple[int, int]] = []

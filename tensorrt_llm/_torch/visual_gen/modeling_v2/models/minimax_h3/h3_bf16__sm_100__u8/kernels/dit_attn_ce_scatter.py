@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+# Target-local kernel: u8 8-rank ragged-delegation CE/P2P attention scatter coordinator.
 # Target-local kernel: specialized for 8-GPU (Ulysses=8) SM100 BF16 ragged-delegation / direct-P2P path.
 
 """Copy-Engine overlapped Ulysses P2P scatter and QKV->2-CTA-Attn->Out op.
@@ -49,7 +51,6 @@ from ..ops.dit_attn_cute import (
     pr24441_ce_overlap_enabled,
     pr24441_ce_tail_heads,
     r4_attn_p2p_epilogue_enabled,
-    r4_ce_sm_self_copy_enabled,
     r4_fused_qk_norm_v2_enabled,
     resolve_ce_tail_heads,
 )
@@ -734,7 +735,7 @@ def dit_attn_ce_scatter_forward(
     if eff_tail_heads < 1 or heads <= eff_tail_heads:
         return None
     eff_full_heads = heads * world_size if full_heads is None else int(full_heads)
-    eff_sm_self_copy = r4_ce_sm_self_copy_enabled() if sm_self_copy is None else bool(sm_self_copy)
+    eff_sm_self_copy = False if sm_self_copy is None else bool(sm_self_copy)
     max_peer_rows = max(shard_rows) if shard_rows else 0
     if max_peer_rows == 0:
         return qt.new_empty((1, local_rows, eff_full_heads, D))

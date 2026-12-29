@@ -40,6 +40,12 @@ from ...components.attention_adapters import padding_delivery
 from ...components.linear import Linear
 from ...components.norm import RMSNorm
 from ...components.transformer import (
+    MiniMaxH3AdaLayerNormModulation,
+    MiniMaxH3StaticContext,
+    MiniMaxH3StepAdaLN,
+    MiniMaxH3TransformerOutput,
+)
+from ...components.transformer import (
     MiniMaxH3Transformer3DModel as _StockMiniMaxH3Transformer3DModel,
 )
 from ...ops.vsa import H3VSAMetadata
@@ -73,14 +79,6 @@ MINIMAX_H3_MODALITY_NUM = 3
 
 def takes_key_padding_mask(attention_config: AttentionConfig) -> bool:
     return key_padding(attention_config) is not KeyPadding.NONE
-
-
-@dataclass
-class MiniMaxH3TransformerOutput:
-    """Velocity predictions for packed video and audio rows."""
-
-    sample: torch.Tensor
-    audio_sample: torch.Tensor
 
 
 def _tensor_version(t: torch.Tensor) -> int | None:
@@ -208,29 +206,6 @@ def _detect_contiguous_pack_layout(
     return None, n_text, n_audio, n_video, 0
 
 
-@dataclass
-class MiniMaxH3StaticContext:
-    """Lossless request-static transformer inputs reusable across denoise steps."""
-
-    text_embeds: torch.Tensor
-    rotary_emb: tuple[torch.Tensor, torch.Tensor]
-    layout_info: Optional[MiniMaxH3LayoutInfo] = None
-
-    @property
-    def sequence_length(self) -> int:
-        """Return the packed sequence length represented by the cached RoPE."""
-        return self.rotary_emb[0].shape[0]
-
-
-@dataclass
-class MiniMaxH3StepAdaLN:
-    """Precomputed AdaLN modulation tables for one denoising step."""
-
-    temb: torch.Tensor
-    block_mods: tuple[torch.Tensor, ...]
-    norm_out_mod: torch.Tensor
-
-
 def _project_and_gather_sharded_segments(
     packed_local: torch.Tensor,
     segments: tuple[tuple[int, int], ...],
@@ -341,43 +316,6 @@ def _norm_2d(norm: RMSNorm, hidden_states: torch.Tensor) -> torch.Tensor:
     """Flatten packed rows to select the CTA-per-row RMSNorm kernel."""
     shape = hidden_states.shape
     return norm(hidden_states.reshape(-1, shape[-1])).view(shape)
-
-
-class MiniMaxH3AdaLayerNormModulation(nn.Module):
-    """Produce six AdaLN vectors for every ``(timestep, modality)`` pair."""
-
-    def __init__(
-        self,
-        time_embed_dim: int,
-        hidden_size: int,
-        model_config: DiffusionModelConfig,
-    ) -> None:
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.linear = Linear(
-            time_embed_dim,
-            6 * hidden_size * MINIMAX_H3_MODALITY_NUM,
-            bias=True,
-            dtype=model_config.torch_dtype,
-            mapping=model_config.mapping,
-            quant_config=model_config.quant_config,
-            skip_create_weights_in_init=model_config.skip_create_weights_in_init,
-            force_dynamic_quantization=model_config.force_dynamic_quantization,
-            tensor_parallel_mode=None,
-            reduce_output=False,
-        )
-
-    def table(self, temb: torch.Tensor) -> torch.Tensor:
-        """Return the modulation table ``[n_t * 3, 6 * hidden_size]``.
-
-        One row per ``(timestep, modality)`` pair; the six column blocks are
-        shift, scale and gate for attention, then shift, scale and gate for the MLP.
-        """
-        temb = self.linear(F.silu(temb).to(self.linear.dtype))
-        return temb.view(-1, 6 * self.hidden_size)
-
-    def forward(self, temb: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return self.table(temb).chunk(6, dim=-1)
 
 
 class MiniMaxH3AdaLayerNormOut(nn.Module):

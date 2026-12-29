@@ -765,11 +765,6 @@ def vae_decoder_fusion_enabled() -> bool:
     return True
 
 
-def vae_bf16_residual_enabled() -> bool:
-    """Return whether opt-in BF16 residual stream inside Video VAE ViT blocks is enabled (default off)."""
-    return False
-
-
 @contextmanager
 def vae_rmsnorm_mode_context(mode: str | None) -> Iterator[None]:
     """Temporarily override the Video VAE RMSNorm mode (e.g. ``"nonpers_w8"`` or ``"cute_v8_1warp"``)."""
@@ -1636,7 +1631,6 @@ __all__ = [
     "vae_after_first_block_callback",
     "vae_attention_backend_context",
     "vae_attention_backend_name",
-    "vae_bf16_residual_enabled",
     "vae_decoder_fusion_enabled",
     "vae_fast_decode_context",
     "vae_rmsnorm_cute_available",

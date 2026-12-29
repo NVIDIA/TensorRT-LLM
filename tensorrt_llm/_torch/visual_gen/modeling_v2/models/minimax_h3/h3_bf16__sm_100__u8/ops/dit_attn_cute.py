@@ -12,24 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MiniMax-H3 SM 100 / SM 103 2-CTA CuTe-DSL dense attention op, dispatch, and cache .
-
-Default defaults :
-  H3_ENABLE_PR24441_2CTA_ATTN=1|0      Master gate (default 1 — active on FLASHINFER/CUTEDSL recipes).
-  H3_PR24441_CE_OVERLAP=1|0            Enable 5+2 Copy-Engine P2P overlap on uniform path (default 1).
-  H3_PR24441_CE_TAIL_HEADS=1|2|3       Trailing heads computed during CE overlap (default 2 -> 5+2).
-  H3_PR24441_EARLY_EXIT=1|0            Fix #1a: Cluster-uniform Pass-1 early-exit on certified[h]==0 (default 1).
-  H3_PR24441_ADAPTIVE_SHIFT=1|0        Fix #1b: Adaptive per-head shift + wide [1e-28, 1e32] EX2 check (default 1).
-  H3_PR24441_CERT_EXP_BOUND=<float>    Optional certification exponent bound override (default auto).
-  H3_PR24441_SHARED_CERTIFY=1|0        Fix #2b: Certify all H=7 heads once across 5+2 CE split (default 1).
-  H3_PR24441_FUSED_QK_NORM=0|1         Fix #2a: Fused QK-norm trailer in QKV+P2P (default 0; +9.9 us/L cost).
-  H3_PR24441_DELEG_ENABLE=0|1          Fix #3a: 2-CTA ragged asymmetric Q-row delegation (default 0).
-  H3_PR24441_DELEG_CE_OVERLAP=0|1      Fix #3b: Option-Z 5+2 CE split inside delegated 2-CTA (default 0).
-  H3_PR24441_TAIL_SPLIT=auto|0|1       Wave-saving tail-split policy (default auto).
-  H3_PR24441_USE_POLY=auto|0|1         Pass-1 softmax arm (auto=False native MUFU.EX2).
-  H3_PR24441_RUNTIME_WEIGHT_SHIFT=1|0  Runtime weight_shift (default 1).
-  H3_PR24441_PREWARM=1|0               Prewarm active mode keys up front (default 1).
-"""
+"""MiniMax-H3 SM100 2-CTA CuTe-DSL dense attention op, dispatch, and cache."""
 
 from __future__ import annotations
 
@@ -51,7 +34,6 @@ from ..kernels.dit_attn_cute import (
     N,
     dit_attn_cute_available,
     get_compile_stats,
-    r5_pass2_diag_enabled,
     reset_compile_stats,
 )
 from ..kernels.dit_attn_cute import certify_all_heads as _kernel_certify_all_heads
@@ -69,6 +51,7 @@ from ..kernels.dit_attn_tail_p2p_triton import (
     r5_tail_split_main_rows,
     tail_p2p_triton_available,
 )
+from ..runtime_state import ensure_u8_runtime_state, get_u8_runtime_state
 from .target_policy import get_target_policy
 
 if TYPE_CHECKING:
@@ -91,10 +74,6 @@ def pr24441_shared_certify_enabled() -> bool:
     return True
 
 
-def pr24441_fused_qk_norm_enabled() -> bool:
-    return False
-
-
 def pr24441_early_exit_enabled() -> bool:
     return True
 
@@ -109,18 +88,6 @@ def pr24441_ce_tail_heads() -> int:
 
 def r4_attn_p2p_epilogue_enabled() -> bool:
     return True
-
-
-def r4_ce_split_heads() -> int:
-    return 0
-
-
-def r4_ce_sm_self_copy_enabled() -> bool:
-    return False
-
-
-def r4_persistent_pass1_enabled() -> bool:
-    return False
 
 
 def r4_fused_qk_norm_v2_enabled() -> bool:
@@ -358,7 +325,7 @@ class H3DitAttnCuteCache:
             else bool(include_r5_tail_p2p)
         )
         eff_include_fused = (
-            (pr24441_fused_qk_norm_enabled() or r4_fused_qk_norm_v2_enabled())
+            r4_fused_qk_norm_v2_enabled()
             if include_fused_cert is None
             else bool(include_fused_cert)
         )
@@ -366,9 +333,7 @@ class H3DitAttnCuteCache:
             r4_attn_p2p_epilogue_enabled() if include_p2p is None else bool(include_p2p)
         )
         eff_include_persist = (
-            r4_persistent_pass1_enabled()
-            if include_persistent_pass1 is None
-            else bool(include_persistent_pass1)
+            False if include_persistent_pass1 is None else bool(include_persistent_pass1)
         )
         extra_set = {int(c) for c in extra_head_counts if int(c) > 0}
         extra_hc = tuple(sorted(extra_set))
@@ -501,7 +466,7 @@ class H3DitAttnCuteCache:
         if out is None:
             out = torch.empty_like(q)
         ws = self.workspace(q.device)
-        use_persist = r4_persistent_pass1_enabled()
+        use_persist = False
 
         if main_rows > 0:
             if use_persist:
@@ -639,9 +604,7 @@ class H3DitAttnCuteCache:
         q_real = q[:, :eff_q] if eff_q < full_q_len else q
         k_real = k[:, :eff_k] if eff_k < int(k.shape[1]) else k
         v_real = v[:, :eff_k] if eff_k < int(v.shape[1]) else v
-        eff_persist = (
-            r4_persistent_pass1_enabled() if persistent_pass1 is None else bool(persistent_pass1)
-        )
+        eff_persist = False if persistent_pass1 is None else bool(persistent_pass1)
         num_sms = _device_num_sms(q.device)
         s_main = r5_tail_split_main_rows(
             eff_q, eff_k, enabled=tail_split, heads=heads, num_sms=num_sms
@@ -777,7 +740,7 @@ class H3DitAttnCuteCache:
         last_out = q.new_empty((1, rows, tail_heads, D))
 
         if eff_shared:
-            use_persist = r4_persistent_pass1_enabled()
+            use_persist = False
             group_tiles = (rows + CLUSTER_M - 1) // CLUSTER_M
             flags_a, flags_b, certified, head_shifts = _kernel_certify_all_heads(
                 q=q_real[:, :rows],
@@ -908,7 +871,7 @@ class H3DitAttnCuteCache:
             and plan.dit_2cta_call2_clusters > 0
         )
 
-        use_persist = r4_persistent_pass1_enabled()
+        use_persist = False
         if do_split:
             flags_a, flags_b, certified, head_shifts = _kernel_certify_all_heads(
                 kv_len=s_kv,
@@ -1100,16 +1063,21 @@ class H3DitAttnCuteCache:
             )
 
 
-_DEFAULT_CACHE = H3DitAttnCuteCache()
-
-
 def get_default_dit_attn_cute_cache() -> H3DitAttnCuteCache:
-    return _DEFAULT_CACHE
+    state = ensure_u8_runtime_state()
+    cache = state.dit_attn_cache
+    if cache is None:
+        cache = H3DitAttnCuteCache()
+        state.dit_attn_cache = cache
+    return cache
 
 
 def cleanup_dit_attn_cute_caches() -> None:
     """Release per-device 2-CTA attention scratch workspaces (called from pipeline cleanup)."""
-    _DEFAULT_CACHE.cleanup()
+    state = get_u8_runtime_state()
+    if state is not None and state.dit_attn_cache is not None:
+        state.dit_attn_cache.cleanup()
+        state.dit_attn_cache = None
 
 
 @torch.library.custom_op("trtllm::minimax_h3_v2_dit_attn_cute_u8", mutates_args=())
@@ -1120,7 +1088,7 @@ def _h3_dit_attn_cute_op(
     valid_seq_len: int = -1,
 ) -> torch.Tensor:
     eff_valid = None if valid_seq_len < 0 else int(valid_seq_len)
-    return _DEFAULT_CACHE.forward(q, k, v, valid_seq_len=eff_valid)
+    return get_default_dit_attn_cute_cache().forward(q, k, v, valid_seq_len=eff_valid)
 
 
 @_h3_dit_attn_cute_op.register_fake
@@ -1167,17 +1135,12 @@ __all__ = [
     "pr24441_ce_overlap_enabled",
     "pr24441_ce_tail_heads",
     "pr24441_early_exit_enabled",
-    "pr24441_fused_qk_norm_enabled",
     "pr24441_prewarm_enabled",
     "pr24441_runtime_weight_shift_enabled",
     "pr24441_shared_certify_enabled",
     "pr24441_tail_split_mode",
     "r4_attn_p2p_epilogue_enabled",
-    "r4_ce_sm_self_copy_enabled",
-    "r4_ce_split_heads",
     "r4_fused_qk_norm_v2_enabled",
-    "r4_persistent_pass1_enabled",
-    "r5_pass2_diag_enabled",
     "r5_tail_split_enabled",
     "r5_tail_split_main_rows",
     "reset_compile_stats",

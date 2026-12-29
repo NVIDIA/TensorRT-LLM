@@ -16,7 +16,7 @@ CUDA-graph captured in ``TiledAutoencoderKLMiniMaxH3._run_decoder_wave``):
       * ``group_n=16`` (33.6 MB W half-panel fitting cleanly inside one 63 MB GB200 L2 partition
         with explicit TMA L2 hints ``a_hint="first"``, ``b_hint="last"``, ``c_hint="first"``)
       * ``epi_groups=2``, ``hold=4`` (hides epilogue drain), ``skip_oob_pair=True``,
-        ``act_mode="tanh"`` (optional ``TRTLLM_H3_VAE_SWIGLU_ACT=ex2`` bit-exact override)
+        ``act_mode="tanh"``
   - Compiled once with dynamic row count ``M`` and ``use_tvm_ffi_env_stream=True`` so it captures
     and replays directly inside PyTorch CUDA graphs on any capture/replay stream.
 """
@@ -159,62 +159,6 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
         y1 = cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip))
         return y0, y1
 
-    @dsl_user_op
-    def _swiglu_ex2_pair_f32(
-        g0: cutlass.Float32,
-        g1: cutlass.Float32,
-        u0: cutlass.Float32,
-        u1: cutlass.Float32,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        """Packed FP32x2 SwiGLU via ``ex2.approx + rcp.approx.ftz`` (no BF16 rounding).
-
-        Computes ``(0.25 * g) * rcp(0.25 * exp2(-log2(e) * g) + 0.25) * u`` in full FP32,
-        matching QuACK ``swiglu`` numerics directly.
-        """
-        res = llvm.inline_asm(
-            llvm.StructType.get_literal([T.f32(), T.f32()]),
-            [
-                cutlass.Float32(g0).ir_value(loc=loc, ip=ip),
-                cutlass.Float32(g1).ir_value(loc=loc, ip=ip),
-                cutlass.Float32(u0).ir_value(loc=loc, ip=ip),
-                cutlass.Float32(u1).ir_value(loc=loc, ip=ip),
-            ],
-            """{
-                .reg .f32 e0, e1, d0, d1, r0, r1;
-                .reg .b64 g, u, e, d, r, quarter, neg_log2e;
-                mov.b64 g, { $2, $3 };
-                mov.b64 u, { $4, $5 };
-                mov.b64 quarter, 0x3e8000003e800000;
-                mov.b64 neg_log2e, 0xbfb8aa3bbfb8aa3b;
-                mul.rn.f32x2 e, g, neg_log2e;
-                mov.b64 { e0, e1 }, e;
-                ex2.approx.f32 e0, e0;
-                ex2.approx.f32 e1, e1;
-                mov.b64 e, { e0, e1 };
-                fma.rn.f32x2 d, e, quarter, quarter;
-                mov.b64 { d0, d1 }, d;
-                rcp.approx.ftz.f32 r0, d0;
-                rcp.approx.ftz.f32 r1, d1;
-                mov.b64 r, { r0, r1 };
-                mul.rn.f32x2 g, g, quarter;
-                mul.rn.f32x2 g, g, r;
-                mul.rn.f32x2 g, g, u;
-                mov.b64 { $0, $1 }, g;
-            }""",
-            "=f,=f,f,f,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-        y0 = cutlass.Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip))
-        y1 = cutlass.Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip))
-        return y0, y1
-
     def _regroup_mma_modes(tensor):
         """((ATOM_M, ATOM_N), MMA_M, MMA_N, ...) -> ((ATOM_M, MMA_M), (ATOM_N, MMA_N), ...)."""
         layout = tensor.layout
@@ -255,7 +199,7 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
         ):
             assert nsub in (1, 2)
             assert epi_groups in (1, 2, 4)
-            assert act_mode in ("tanh", "ex2_rcp")
+            assert act_mode == "tanh"
             assert epi_n == 32, "epi_n=32 guarantees exact 32-col Ld32x32bOp(x32) bias mapping"
             self.acc_dtype = cutlass.Float32
             self.use_2cta_instrs = True
@@ -1260,22 +1204,13 @@ if _CUTE_DSL_AVAILABLE and cute is not None and cutlass is not None and dsl_user
                                 bg_view = cute.make_tensor(bias_sub.iterator, tTR_rG.layout)
                                 tTR_rG.store(tTR_rG.load() + bg_view.load().to(self.acc_dtype))
 
-                            if cutlass.const_expr(self.act_mode == "tanh"):
-                                for i in cutlass.range_constexpr(cute.size(tTR_rG) // 2):
-                                    tTR_rG[2 * i], tTR_rG[2 * i + 1] = _swiglu_tanh_pair_f32(
-                                        tTR_rG[2 * i],
-                                        tTR_rG[2 * i + 1],
-                                        tTR_rU[2 * i],
-                                        tTR_rU[2 * i + 1],
-                                    )
-                            else:
-                                for i in cutlass.range_constexpr(cute.size(tTR_rG) // 2):
-                                    tTR_rG[2 * i], tTR_rG[2 * i + 1] = _swiglu_ex2_pair_f32(
-                                        tTR_rG[2 * i],
-                                        tTR_rG[2 * i + 1],
-                                        tTR_rU[2 * i],
-                                        tTR_rU[2 * i + 1],
-                                    )
+                            for i in cutlass.range_constexpr(cute.size(tTR_rG) // 2):
+                                tTR_rG[2 * i], tTR_rG[2 * i + 1] = _swiglu_tanh_pair_f32(
+                                    tTR_rG[2 * i],
+                                    tTR_rG[2 * i + 1],
+                                    tTR_rU[2 * i],
+                                    tTR_rU[2 * i + 1],
+                                )
                             tTR_rC.store(tTR_rG.load().to(self.c_dtype))
 
                             c_buffer = c_buf_base + (num_prev_subtiles + local) % c_stage_per_group

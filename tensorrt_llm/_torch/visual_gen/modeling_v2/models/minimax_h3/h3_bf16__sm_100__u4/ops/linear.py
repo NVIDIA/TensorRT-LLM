@@ -88,16 +88,6 @@ H3_TO_OUT_STOCK_SMALL_M_TACTIC = H3_TO_OUT_TACTIC_TILE_210
 H3_FFN_DOWN_TACTIC_TILE_210 = H3_GEMM_TACTIC_TILE_210
 H3_FFN_DOWN_DEFAULT_TACTIC: str | None = H3_FFN_DOWN_TACTIC_TILE_210
 
-_TACTIC_ALIASES: dict[str, str] = {
-    "tile_210": H3_GEMM_TACTIC_TILE_210,
-    "tile_23": H3_GEMM_TACTIC_TILE_23,
-    "tile_177": H3_GEMM_TACTIC_TILE_177,
-    "tile_554": H3_GEMM_TACTIC_TILE_554,
-    "tile_32": H3_GEMM_TACTIC_TILE_32,
-    "tile_232": H3_GEMM_TACTIC_TILE_232,
-    "tile_511": H3_GEMM_TACTIC_TILE_511,
-}
-
 # (tactic_name, tile_n, tile_m, cluster_n, cluster_m, intrinsic_weight)
 # Intrinsic weights are anchored conservatively so tile_210 stays selected on its
 # 7-wave sweet spot (M=9344..9728) while tile_23 takes low-wave-efficiency shapes
@@ -237,8 +227,6 @@ def select_h3_to_out_tactic(
         if m_i <= H3_TO_OUT_SMALL_M_MAX_ROWS:
             return H3_TO_OUT_STOCK_SMALL_M_TACTIC
         return H3_TO_OUT_STOCK_LARGE_M_TACTIC
-    if low in _TACTIC_ALIASES:
-        return _TACTIC_ALIASES[low]
     return mode.strip()
 
 
@@ -265,8 +253,6 @@ def select_h3_ffn_down_tactic(
         return H3_FFN_DOWN_DEFAULT_TACTIC
     if low == "stock":
         return H3_FFN_DOWN_DEFAULT_TACTIC
-    if low in _TACTIC_ALIASES:
-        return _TACTIC_ALIASES[low]
     return mode.strip()
 
 
@@ -334,6 +320,7 @@ def register_h3_gemm_tunable_tactic(
         tactic_name=tactic_name,
         first_init=not state.registered_gemm_shapes,
         label=label,
+        state=state,
     )
     if ok:
         state.registered_gemm_shapes[key] = tactic_name

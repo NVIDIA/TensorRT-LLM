@@ -29,6 +29,11 @@ class U1RuntimeState:
             tuple[Any, ...],
             tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
+        self.t2va_gpu_geometry_cache: dict[
+            tuple[int, int, int, int, int, str, int | None],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        ] = {}
+        self.down_proj_precompiled_devices: set[int] = set()
 
     def cleanup(self) -> None:
         """Synchronize active CUDA streams and release all pipeline-owned GPU buffers."""
@@ -49,6 +54,8 @@ class U1RuntimeState:
         self.adaln_plan_cache.clear()
         self.gpu_lut_cache.clear()
         self.temporal_clips_lut_cache.clear()
+        self.t2va_gpu_geometry_cache.clear()
+        self.down_proj_precompiled_devices.clear()
 
 
 _ACTIVE_U1_STATE: ContextVar[U1RuntimeState | None] = ContextVar(
