@@ -49,6 +49,7 @@ from .moe_route_front import (
     _cluster_arrive_release,
     _cluster_wait_acquire,
     _keys2,
+    _mbar_wait_cluster_acquire,
 )
 from .ptx_helpers import _pack_bf16x2_rn
 
@@ -538,7 +539,7 @@ class MoeRouterGemmKernel:
                 self._quant_phase(
                     sB, full_mbar, gs_ptr, xq_ptr, xsf_ptr, s, e_tile, t_tile, tidx, phase
                 )
-        cute.arch.mbarrier_wait(recv_mbar, 0)
+        _mbar_wait_cluster_acquire(recv_mbar, 0)
         _cluster_arrive_relaxed()  # this CTA's slices have arrived (waited at the end)
 
         # Reduce this CTA's slice (tokens [s tps, (s + 1) tps) of the tile, all 128 experts) in split order.

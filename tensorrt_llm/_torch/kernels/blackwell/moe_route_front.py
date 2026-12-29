@@ -26,6 +26,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.experimental import primitives as prims
 
 from .moe_decode_front import (
     _SORT16,
@@ -160,6 +161,23 @@ def _bulk_push(
 @dsl_user_op
 def _bulk_commit(*, loc=None, ip=None) -> None:
     _asm(None, [], "cp.async.bulk.commit_group;", "~{memory}", loc=loc, ip=ip)
+
+
+@cute.jit
+def _mbar_wait_cluster_acquire(mbar_ptr: cute.Pointer, phase: cutlass.Constexpr[int]) -> None:
+    """Wait for ``phase`` of a local mbarrier completed by peer CTAs and acquire at cluster scope.
+
+    Peer CTAs complete this barrier through ``_bulk_push`` at cluster scope.
+    Spin with a relaxed cluster-scope try-wait and then issue a cluster shared-memory acquire fence.
+    """
+    while not prims.mbarrier_try_wait_parity(
+        mbar_ptr,
+        phase,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.RELAXED,
+    ):
+        pass
+    prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
 
 
 @dsl_user_op
@@ -1078,7 +1096,7 @@ class MoeRouteFrontKernel:
                 o = Int64(t_first + warp) * Int64(top_k) + Int64(lane)
                 _st_b32(ids_ptr + o * Int64(4), my_sel)
                 _st_b16(wts_ptr + o * Int64(2), my_w)
-        cute.arch.mbarrier_wait(mbar_ptr, 0)
+        _mbar_wait_cluster_acquire(mbar_ptr, 0)
         _cluster_arrive_relaxed()  # this CTA's counts have arrived (waited at the end)
         tot = Int32(0)
         nct = Int32(0)
