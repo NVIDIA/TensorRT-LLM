@@ -1007,6 +1007,8 @@ class TestLTX2CacheDiTWrapperPassthrough(unittest.TestCase):
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_wrapper_path_matches_direct_path(self):
+        from unittest.mock import patch
+
         import torch.nn as nn
 
         from tensorrt_llm._torch.visual_gen.models.ltx2.ltx2_core.modality import Modality
@@ -1084,6 +1086,15 @@ class TestLTX2CacheDiTWrapperPassthrough(unittest.TestCase):
             with torch.no_grad():
                 v_mod, a_mod = make_mods()
                 v_wrap, a_wrap = model(video=v_mod, audio=a_mod, text_cache=static)
+                self.assertIsNone(model._cache_dit_v_kv)
+                self.assertIsNone(model._cache_dit_a_kv)
+                with patch.object(wrapped[-1], "forward", side_effect=RuntimeError("block failed")):
+                    with self.assertRaisesRegex(RuntimeError, "block failed"):
+                        model(video=v_mod, audio=a_mod, text_cache=static)
+                self.assertIsNone(model._cache_dit_video_args)
+                self.assertIsNone(model._cache_dit_audio_args)
+                self.assertIsNone(model._cache_dit_v_kv)
+                self.assertIsNone(model._cache_dit_a_kv)
         finally:
             model.transformer_blocks = nn.ModuleList(original_blocks)
             del model._uses_cache_dit

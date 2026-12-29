@@ -75,7 +75,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **Wan 2.2** | Yes | Yes | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | Yes |
 | **FastWan 2.2** | Yes | Yes | No | No | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **LTX-2** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes |
-| **LTX-2.3** | Yes | Yes | Single-stage | Single-stage | No | No | No | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No |
+| **LTX-2.3** | Yes | Yes | Single-stage T2V only | Single-stage T2V only | No | No | No | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No |
 | **MiniMax-H3**† | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
 | **FastH3**‡ | Yes | Yes | No | No | No | No | No | No | No | No | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
@@ -218,9 +218,9 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 ## LTX-2.3 Two-Stage Generation
 
 Two-stage generation requires both `pipeline_config.spatial_upsampler_path` and
-`pipeline_config.distilled_lora_path`. The FP8 and NVFP4 two-stage recipes use filenames
-relative to the working directory. Override them on the command line to use local weights
-elsewhere:
+`pipeline_config.distilled_lora_path`. Use the x2 spatial upscaler and distilled LoRA
+from [Lightricks/LTX-2.3](https://huggingface.co/Lightricks/LTX-2.3). The 1.5x
+upscaler is not supported.
 
 ```bash
 python examples/visual_gen/models/ltx23.py \
@@ -230,9 +230,15 @@ python examples/visual_gen/models/ltx23.py \
     --distilled_lora_path /path/to/ltx-2.3-22b-distilled-lora-384-1.1.safetensors
 ```
 
+The two path options override the YAML settings in this example script. For serving,
+set both paths in `pipeline_config` in the YAML file. Use absolute paths for local
+files, or use bare filenames as in the FP8 and NVFP4 recipes. A bare filename refers
+to a file next to the local checkpoint or in the same Hugging Face repository and
+revision as the model.
+
 For NVFP4, use `ltx23-t2v-two-stage-fp4-1gpu.yaml` instead. For BF16, use
-`ltx23-t2v-bf16-1gpu.yaml` with the same two auxiliary paths. The pipeline does not
-discover or download auxiliary files. Omitting both paths selects single-stage generation;
+`ltx23-t2v-bf16-1gpu.yaml` with the same two auxiliary paths.
+Omitting both paths selects single-stage generation;
 supplying only one is an error. The pipeline validates the path pair and cache settings
 before it checks `TLLM_LTX2_FORCE_ONE_STAGE_PIPELINE=1`. This flag overrides a valid
 pair and logs a warning. To use TeaCache or Cache-DiT, remove both paths.
@@ -244,7 +250,9 @@ Stage 1 runs `num_inference_steps` at half the requested height and width.
 Its video token count must be divisible by the sequence parallel size.
 Stage 2 doubles both dimensions and refines the video for three steps without changing the audio.
 
-The pipeline keeps both original and LoRA-merged weights resident.
+The pipeline prepares LoRA-merged weights at load time and keeps both original and
+merged weights for each active precision. A mixed-precision schedule can increase
+the memory required on each GPU.
 For NVFP4 layers, LTX-2.3 dequantizes the weights, merges the distilled LoRA, and requantizes the result to NVFP4.
 LTX-2 instead uses BF16 for those merged weights.
 

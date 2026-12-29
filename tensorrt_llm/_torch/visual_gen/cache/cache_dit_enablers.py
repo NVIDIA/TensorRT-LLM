@@ -500,6 +500,22 @@ CUSTOM_CACHE_DIT_ENABLERS = {
 }
 
 
+def cache_dit_can_sync_during_capture(
+    pipeline: Any, cfg: CacheDiTConfig, capture_step: int
+) -> bool:
+    """Check LTX's dynamic residual policy; other enablers can count CFG steps differently."""
+    return (
+        CUSTOM_CACHE_DIT_ENABLERS.get(type(pipeline).__name__) is enable_cache_dit_for_ltx2
+        and not _resolved_enable_separate_cfg(cfg, _LTX2_BATCHED_CFG_DEFAULT)
+        and cfg.max_warmup_steps <= capture_step
+        and 0 < cfg.residual_diff_threshold < 1
+        and cfg.max_cached_steps != 0
+        and cfg.max_continuous_cached_steps != 0
+        and cfg.scm_steps_mask_policy is None
+        and cfg.force_refresh_step_hint is None
+    )
+
+
 def enable_cache_dit_for_pipeline(
     pipeline: Any, cache_dit_cfg: CacheDiTConfig
 ) -> CacheDiTEnableResult:

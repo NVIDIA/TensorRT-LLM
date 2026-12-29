@@ -33,6 +33,7 @@ Dynamic Quantization:
 import os
 import time
 from contextlib import ExitStack
+from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Union
 
 import torch
@@ -49,7 +50,7 @@ from tensorrt_llm.visual_gen.args import VisualGenArgs
 from .config import DiffusionPipelineConfig
 from .mapping import VisualGenMapping
 from .models import AutoPipeline
-from .models.ltx23.checkpoint import resolve_ltx23_checkpoint
+from .models.ltx23.checkpoint import ltx23_auxiliary_filenames, resolve_ltx23_checkpoint
 from .pipeline_registry import PIPELINE_REGISTRY, PipelineComponent
 
 if TYPE_CHECKING:
@@ -117,6 +118,15 @@ class PipelineLoader:
                 try:
                     class_name = AutoPipeline._detect_from_checkpoint(checkpoint_dir)
                 except ValueError:
+                    # A named auxiliary file can sort before the main LTX-2.3 checkpoint.
+                    if not ltx23_auxiliary_filenames(self.args.pipeline_config):
+                        return checkpoint_dir
+                    try:
+                        candidate = resolve_ltx23_checkpoint(checkpoint_dir, workflow="generation")
+                    except FileNotFoundError:
+                        return checkpoint_dir
+                    if AutoPipeline._detect_from_single_safetensors(candidate) == "LTX23Pipeline":
+                        return candidate
                     return checkpoint_dir
                 if class_name in ("LTX23Pipeline", "LTX23RetakePipeline"):
                     default_workflow = (
@@ -153,6 +163,9 @@ class PipelineLoader:
                         "workflow", entry.defaults.get("workflow", "generation")
                     ),
                     revision=revision,
+                    pipeline_config=self.args.pipeline_config
+                    if self.args.cache_config is None
+                    else None,
                 )
             if entry is not None and entry.download_patterns:
                 local_dir = download_hf_partial(
@@ -210,6 +223,11 @@ class PipelineLoader:
             raise ValueError(
                 f"pipeline_config keys for {class_name} must be true or false: {wrong_type}"
             )
+        if class_name == "LTX23Pipeline":
+            checkpoint = Path(checkpoint_dir)
+            root = checkpoint if checkpoint.is_dir() else checkpoint.parent
+            for key, name in ltx23_auxiliary_filenames(user_pipeline_config).items():
+                user_pipeline_config[key] = str(root / name)
         return {**entry.defaults, **user_pipeline_config}
 
     def _setup_visual_gen_mapping(self, config: DiffusionPipelineConfig) -> None:

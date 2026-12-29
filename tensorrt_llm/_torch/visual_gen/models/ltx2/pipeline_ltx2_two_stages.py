@@ -19,25 +19,20 @@ from tensorrt_llm.logger import logger
 
 from ..ltx_common import (
     LTXTwoStageMixin,
+    PersistentLoRAWeightCache,
     _apply_lora_deltas,
     _count_saved_lora_weight_tensors,
     _get_free_gpu_memory_gib,
     _restore_lora_state,
     _should_save_bf16_weights,
     _subtract_dense_lora_deltas,
+    load_lora_deltas,
+    load_spatial_upsampler,
 )
-from ..ltx_common import PersistentLoRAWeightCache as _PersistentLoRAWeightCache
-from ..ltx_common import load_lora_deltas as _load_lora_deltas
-from ..ltx_common import load_spatial_upsampler as _load_spatial_upsampler
 from .ltx2_core.audio_vae import decode_audio
 from .ltx2_core.modality import Modality
-from .ltx2_core.patchifier import get_pixel_coords
-from .ltx2_core.types import (
-    VIDEO_SCALE_FACTORS,
-    AudioLatentShape,
-    VideoLatentShape,
-    VideoPixelShape,
-)
+from .ltx2_core.patchifier import prepare_video_positions
+from .ltx2_core.types import AudioLatentShape, VideoLatentShape, VideoPixelShape
 from .ltx2_core.upsampler import upsample_video
 from .ltx2_core.video_vae import TilingConfig
 from .parallel_vae import tile_parallel_decode
@@ -105,17 +100,6 @@ class _TwoStagePhaseTimer(CudaPhaseTimer):
             return None
         self._decode_end.synchronize()
         return self._decode_start.elapsed_time(self._decode_end) / 1000.0
-
-
-# Baseline BF16 peak memory ~75 GiB, saving BF16 weights snapshot total ~108 GiB.
-
-
-# ---------------------------------------------------------------------------
-# LoRA helpers
-# ---------------------------------------------------------------------------
-
-
-# -- FP8 block-scale helpers ------------------------------------------------
 
 
 class _LTX2TwoStageCUDAGraphRunner(_LTX2CUDAGraphRunner):
@@ -284,7 +268,7 @@ class LTX2TwoStagesPipeline(LTXTwoStageMixin, LTX2Pipeline):
             logger.info(f"Starting distilled LoRA pre-compute from {distilled_lora_path}...")
             lora_executor = ThreadPoolExecutor(max_workers=1)
             lora_future = lora_executor.submit(
-                _load_lora_deltas,
+                load_lora_deltas,
                 distilled_lora_path,
                 self.transformer,
                 self._TRANSFORMER_PREFIX,
@@ -321,14 +305,14 @@ class LTX2TwoStagesPipeline(LTXTwoStageMixin, LTX2Pipeline):
         # --- Spatial upsampler ---
         if spatial_upsampler_path:
             logger.info(f"Loading spatial upsampler from {spatial_upsampler_path}...")
-            self.spatial_upsampler = _load_spatial_upsampler(spatial_upsampler_path, device, dtype)
+            self.spatial_upsampler = load_spatial_upsampler(spatial_upsampler_path, device, dtype)
             logger.info("Spatial upsampler loaded")
         else:
             self.spatial_upsampler = None
 
         # --- Distilled LoRA (pre-compute deltas) ---
         self._distilled_lora_deltas: Dict[str, torch.Tensor] = {}
-        self._distilled_lora_weight_cache: Optional[_PersistentLoRAWeightCache] = None
+        self._distilled_lora_weight_cache: Optional[PersistentLoRAWeightCache] = None
         if distilled_lora_path:
             logger.info("Waiting for distilled LoRA pre-compute...")
             if lora_future is None:
@@ -337,18 +321,15 @@ class LTX2TwoStagesPipeline(LTXTwoStageMixin, LTX2Pipeline):
             logger.info(
                 f"Distilled LoRA ready: {len(self._distilled_lora_deltas)} parameter deltas"
             )
-            entries = []
-            cache: Optional[_PersistentLoRAWeightCache] = None
+            cache = PersistentLoRAWeightCache([])
             try:
                 for _, model in self.transformer_quant_models("transformer"):
-                    cache = _PersistentLoRAWeightCache.build(model, self._distilled_lora_deltas)
-                    entries.extend(cache._entries)
-                self._distilled_lora_weight_cache = _PersistentLoRAWeightCache(entries)
+                    cache.extend(
+                        PersistentLoRAWeightCache.build(model, self._distilled_lora_deltas)
+                    )
+                self._distilled_lora_weight_cache = cache
             except torch.cuda.OutOfMemoryError as exc:
-                entries.clear()
-                if cache is not None:
-                    cache._entries.clear()
-                    cache = None
+                cache.clear()
                 if self._transformer_quant_dispatchers:
                     raise
                 logger.warning(
@@ -804,17 +785,9 @@ class LTX2TwoStagesPipeline(LTXTwoStageMixin, LTX2Pipeline):
 
         # --- Video: patchify, positions ---
         v_latents = self.video_patchifier.patchify(video_latents)
-        video_positions = self.video_patchifier.get_patch_grid_bounds(
-            video_shape,
-            device=self.device,
-        )
-        video_positions = get_pixel_coords(
-            video_positions.float(),
-            VIDEO_SCALE_FACTORS,
-            causal_fix=True,
-        )
-        video_positions[:, 0, ...] /= frame_rate
-        video_positions = video_positions.to(self.dtype)
+        video_positions = prepare_video_positions(
+            self.video_patchifier, video_shape, frame_rate, self.device
+        ).to(self.dtype)
 
         # --- Image conditioning at full resolution ---
         denoise_mask: Optional[torch.Tensor] = None
@@ -866,11 +839,7 @@ class LTX2TwoStagesPipeline(LTXTwoStageMixin, LTX2Pipeline):
             audio_positions = None
 
         # --- Distilled sigma schedule ---
-        sigmas = torch.tensor(
-            STAGE_2_DISTILLED_SIGMA_VALUES,
-            device=self.device,
-            dtype=torch.float32,
-        )
+        sigmas = torch.tensor(self._stage_2_sigmas, device=self.device, dtype=torch.float32)
 
         # Add noise at the first sigma level using flow-matching interpolation:
         #   z_t = noise * sigma + clean * (1 - sigma)

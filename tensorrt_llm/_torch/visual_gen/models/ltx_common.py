@@ -28,8 +28,6 @@ from tensorrt_llm.quantization.utils.fp8_utils import (
     transform_sf_into_required_layout,
 )
 
-from .ltx2.ltx2_core.patchifier import VideoLatentPatchifier, get_pixel_coords
-from .ltx2.ltx2_core.types import VIDEO_SCALE_FACTORS, VideoLatentShape
 from .ltx2.ltx2_core.upsampler import LatentUpsampler, LatentUpsamplerConfigurator
 from .ltx2.pipeline_ltx2 import _find_safetensors_files, _prefetch_ltx2_safetensors_files
 
@@ -43,19 +41,6 @@ class LTXTwoStageMixin(BasePipeline):
         if not self._quant_ignore_step_offset:
             num_steps += len(self._stage_2_sigmas) - 1
         super()._validate_quant_ignore_steps(num_steps)
-
-
-def prepare_video_positions(
-    patchifier: VideoLatentPatchifier,
-    shape: VideoLatentShape,
-    frame_rate: float,
-    device: torch.device,
-) -> torch.Tensor:
-    """Return causal video RoPE bounds [batch, axes, tokens, bounds] in pixel/time units."""
-    positions = patchifier.get_patch_grid_bounds(shape, device=device)
-    positions = get_pixel_coords(positions.float(), VIDEO_SCALE_FACTORS, causal_fix=True)
-    positions[:, 0, ...] /= frame_rate
-    return positions
 
 
 def load_spatial_upsampler(
@@ -102,6 +87,8 @@ def load_spatial_upsampler(
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
+# LTX-2 peaks at about 75 GiB in BF16 and 108 GiB with a BF16 weight snapshot.
+# Reserve additional memory for the LTX-2 per-request fallback.
 _BF16_WEIGHTS_SNAPSHOT_FREE_MEMORY_THRESHOLD_GIB = 115.0
 
 
@@ -194,8 +181,10 @@ def load_lora_deltas(
       * ``<prefix><param_name>.lora_A.weight`` / ``.lora_B.weight``
       * ``<prefix><param_name>.lora_down.weight`` / ``.lora_up.weight``
 
-    The returned dict maps base parameter names (e.g. ``transformer_blocks.0.
-    attn1.to_q.weight``) to pre-computed delta tensors ``(B @ A) * strength``.
+    Each normalized target name maps to the FP32 delta ``(B @ A) * (strength * alpha / rank)``.
+    The default alpha is the number of rows in A.
+    The loader removes checkpoint prefixes and maps projection names to transformer parameter names.
+    Fused attention combines ``to_q``, ``to_k`` and ``to_v`` under the ``qkv_proj`` key.
     """
     sft_paths = _find_safetensors_files(lora_path)
     if not sft_paths:
@@ -285,6 +274,11 @@ def load_lora_deltas(
             )
         resolved_targets.add(target)
 
+        if strict and (A.ndim != 2 or B.ndim != 2 or A.shape[0] == 0 or A.shape[0] != B.shape[1]):
+            raise ValueError(
+                f"Invalid LoRA factors for {base_name!r}: A={tuple(A.shape)}, B={tuple(B.shape)}. "
+                "Expected two matrices with the same positive rank."
+            )
         rank = A.shape[0]
         alpha = alpha_dict.get(base_name, float(rank))
         scale = strength * alpha / rank
@@ -301,16 +295,22 @@ def load_lora_deltas(
                 qkv_groups.setdefault(attn_prefix, []).append(key)
                 break
 
-    for attn_prefix in qkv_groups:
+    for attn_prefix, keys in qkv_groups.items():
         q_key = f"{attn_prefix}.to_q"
         k_key = f"{attn_prefix}.to_k"
         v_key = f"{attn_prefix}.to_v"
         fused_key = f"{attn_prefix}.qkv_proj"
 
-        if not (q_key in deltas and k_key in deltas and v_key in deltas):
-            continue
-
         if f"{fused_key}.weight" not in model_params:
+            continue
+        missing = [key for key in (q_key, k_key, v_key) if key not in deltas]
+        if missing:
+            if strict and any(
+                key not in model_params and f"{key}.weight" not in model_params for key in keys
+            ):
+                raise ValueError(
+                    f"Incomplete LoRA for fused attention {attn_prefix!r}: missing {missing}"
+                )
             continue
         if strict and fused_key in deltas:
             raise ValueError(f"Both fused and separate LoRA deltas target {fused_key!r}")
@@ -506,6 +506,39 @@ def _scale_like(scale: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
     return scale.to(device=reference.device, dtype=reference.dtype).reshape(reference.shape)
 
 
+def _merge_fp8_lora(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    delta: torch.Tensor,
+    sign: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merge in the dequantized dtype and preserve the FP8 scale layout."""
+    out_features, in_features = delta.shape
+    per_tensor = scale.numel() == 1
+    packed = not per_tensor and _is_fp8_scale_packed(scale, out_features, in_features)
+    rowwise = not per_tensor and not packed and scale.ndim == 1
+    dense = _dequantize_fp8_weight(weight, scale, packed=packed)
+    dense.add_(delta.to(dense.device, dense.dtype), alpha=sign)
+    merged, new_scale = _requantize_fp8_weight(
+        dense, repack=packed, per_tensor=per_tensor, rowwise=rowwise
+    )
+    del dense
+    return merged, _scale_like(new_scale, scale)
+
+
+def _merge_fp4_lora(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    scale_2: torch.Tensor,
+    delta: torch.Tensor,
+    sign: float = 1.0,
+) -> torch.Tensor:
+    """Merge into BF16 without changing the padded rows or columns of the NVFP4 weight."""
+    dense = _dequantize_fp4_weight(weight, scale, scale_2, weight.shape[0], weight.shape[1] * 2)
+    dense[: delta.shape[0], : delta.shape[1]].add_(delta.to(dense.device, dense.dtype), alpha=sign)
+    return dense
+
+
 def _apply_lora_deltas(
     module: torch.nn.Module,
     deltas: Dict[str, torch.Tensor],
@@ -578,31 +611,10 @@ def _apply_lora_deltas(
                             f"Cannot apply LoRA delta to FP8 param '{param_name}': missing {scale_key}."
                         )
                     ws_param = state[scale_key]
-                    out_f, in_f = delta.shape
-                    is_per_tensor = ws_param.data.numel() == 1
-                    is_packed = not is_per_tensor and _is_fp8_scale_packed(
-                        ws_param.data, out_f, in_f
-                    )
-                    is_rowwise = not is_per_tensor and not is_packed and ws_param.data.dim() == 1
-
                     saved_state[param_name] = param.data.clone()
                     saved_state[scale_key] = ws_param.data.clone()
 
-                    bf16 = _dequantize_fp8_weight(
-                        param.data,
-                        ws_param.data,
-                        packed=is_packed,
-                    )
-                    bf16.add_(delta.to(bf16.device, bf16.dtype), alpha=sign)
-
-                    qw, new_scale = _requantize_fp8_weight(
-                        bf16,
-                        repack=is_packed,
-                        per_tensor=is_per_tensor,
-                        rowwise=is_rowwise,
-                    )
-                    del bf16
-                    new_scale = _scale_like(new_scale, ws_param.data)
+                    qw, new_scale = _merge_fp8_lora(param.data, ws_param.data, delta, sign)
                     param.data.copy_(qw)
                     ws_param.data.copy_(new_scale)
                     snapshot_required += 1
@@ -636,20 +648,12 @@ def _apply_lora_deltas(
 
                 ws_param = state[scale_key]
                 ws2_param = state[scale2_key]
-                out_features, in_features = delta.shape
 
                 saved_state[param_name] = param.data.clone()
                 saved_state[scale_key] = ws_param.data.clone()
                 saved_state[scale2_key] = ws2_param.data.clone()
 
-                bf16 = _dequantize_fp4_weight(
-                    param.data,
-                    ws_param.data,
-                    ws2_param.data,
-                    out_features,
-                    in_features,
-                )
-                bf16.add_(delta.to(bf16.device, bf16.dtype), alpha=sign)
+                bf16 = _merge_fp4_lora(param.data, ws_param.data, ws2_param.data, delta, sign)
 
                 linear_mod = module_dict.get(base)
                 if linear_mod is None or not isinstance(linear_mod, Linear):
@@ -802,7 +806,11 @@ class PersistentLoRAWeightCache:
     ) -> None:
         self._entries = entries
         self._bound_state = "original"
-        self.applied_count = len(entries)
+
+    @property
+    def applied_count(self) -> int:
+        """Return the number of parameter deltas in the cache."""
+        return len(self._entries)
 
     @staticmethod
     def _module_state(
@@ -858,27 +866,7 @@ class PersistentLoRAWeightCache:
                         )
 
                     ws_param = state[scale_key]
-                    out_f, in_f = delta.shape
-                    is_per_tensor = ws_param.data.numel() == 1
-                    is_packed = not is_per_tensor and _is_fp8_scale_packed(
-                        ws_param.data, out_f, in_f
-                    )
-                    is_rowwise = not is_per_tensor and not is_packed and ws_param.data.dim() == 1
-
-                    bf16 = _dequantize_fp8_weight(
-                        param.data,
-                        ws_param.data,
-                        packed=is_packed,
-                    )
-                    bf16.add_(delta.to(bf16.device, bf16.dtype))
-                    qw, new_scale = _requantize_fp8_weight(
-                        bf16,
-                        repack=is_packed,
-                        per_tensor=is_per_tensor,
-                        rowwise=is_rowwise,
-                    )
-                    del bf16
-                    new_scale = _scale_like(new_scale, ws_param.data)
+                    qw, new_scale = _merge_fp8_lora(param.data, ws_param.data, delta)
                     scale_params: Dict[str, torch.Tensor] = {scale_key: ws_param}
                     original_scales = {scale_key: ws_param.data}
                     merged_scales = {scale_key: new_scale}
@@ -934,16 +922,7 @@ class PersistentLoRAWeightCache:
 
                 ws_param = state[scale_key]
                 ws2_param = state[scale2_key]
-                padded_out_features, padded_in_features = param.shape[0], param.shape[1] * 2
-
-                bf16 = _dequantize_fp4_weight(
-                    param.data,
-                    ws_param.data,
-                    ws2_param.data,
-                    padded_out_features,
-                    padded_in_features,
-                )
-                bf16[: delta.shape[0], : delta.shape[1]].add_(delta.to(bf16.device, bf16.dtype))
+                bf16 = _merge_fp4_lora(param.data, ws_param.data, ws2_param.data, delta)
 
                 if linear_mod is None or not isinstance(linear_mod, Linear):
                     raise RuntimeError(
@@ -1014,7 +993,6 @@ class PersistentLoRAWeightCache:
         if self.bound_state != "original" or other.bound_state != "original":
             raise RuntimeError("LoRA caches can only be combined while bound to original weights.")
         self._entries.extend(other._entries)
-        self.applied_count += other.applied_count
 
     def bind_merged(self) -> None:
         for entry in self._entries:
@@ -1036,4 +1014,3 @@ class PersistentLoRAWeightCache:
         if self._entries:
             self.bind_original()
             self._entries.clear()
-        self.applied_count = 0

@@ -22,6 +22,7 @@ LTX23_TEXT_ENCODER_PATH, and LTX23_GOLDEN_DIR.
 
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from unittest.mock import patch
@@ -33,9 +34,12 @@ import soundfile as sf
 import torch
 from defs.common import venv_check_call
 from defs.examples.visual_gen.visual_gen_test_utils import (
+    _FIXED_NVFP4_GEMM_BACKENDS,
     REPO_ROOT,
+    FeatureConfigState,
     _assert_lpips_below_threshold,
     _cleanup_cuda,
+    _fixed_nvfp4_quantization_backend,
     _golden_media_path,
     _lpips_deterministic_algorithms,
     _lpips_model_path,
@@ -226,14 +230,15 @@ def _generate_ltx23_av(
 
     video = audio = audio_rate = None
     two_stage = config_name.startswith("two-stage-")
+    nvfp4 = config_name.removeprefix("two-stage-").startswith("fp4-")
     if config_name.startswith("two-stage-bf16-"):
         config_name = config_name.removeprefix("two-stage-")
     with (
         _lpips_deterministic_algorithms(),
-        patch.dict(
-            os.environ,
-            {LTX2_FORCE_ONE_STAGE_ENV: "0" if two_stage else "1"},
-        ),
+        patch.dict(os.environ, {LTX2_FORCE_ONE_STAGE_ENV: "0"}),
+        _fixed_nvfp4_quantization_backend(FeatureConfigState(quantization="NVFP4"))
+        if nvfp4
+        else nullcontext(),
     ):
         config_path = os.path.join(
             REPO_ROOT, "examples", "visual_gen", "configs", f"ltx23-t2v-{config_name}.yaml"
@@ -254,11 +259,11 @@ def _generate_ltx23_av(
                 ("spatial_upsampler_path", "spatial_upsampler"),
                 ("distilled_lora_path", "distilled_lora"),
             ):
-                if key in args.pipeline_config:
+                if config_name.startswith("bf16-"):
+                    # BF16 shares the single-stage recipe. Supply bare names as in the other recipes.
+                    args.pipeline_config[key] = reference[asset]
+                else:
                     assert args.pipeline_config[key] == reference[asset]
-                path = os.path.join(os.path.dirname(model_path), reference[asset])
-                _require_exists(path, f"LTX-2.3 two-stage {asset}")
-                args.pipeline_config[key] = path
         pipeline = PipelineLoader(args, device=f"cuda:{rank}").load()
         try:
             from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23_two_stages import (
@@ -266,6 +271,17 @@ def _generate_ltx23_av(
             )
 
             assert isinstance(pipeline, LTX23TwoStagesPipeline) is two_stage
+            if nvfp4:
+                from tensorrt_llm._torch.modules.linear import Linear
+
+                backends = {
+                    tuple(layer.nvfp4_allowed_backends)
+                    for _, model in pipeline.transformer_quant_models()
+                    for layer in model.modules()
+                    if isinstance(layer, Linear)
+                    and getattr(layer.quant_config, "quant_algo", None) == "NVFP4"
+                }
+                assert backends == {_FIXED_NVFP4_GEMM_BACKENDS}
             with torch.no_grad():
                 out = pipeline.forward(
                     prompt=prompt,
@@ -384,7 +400,27 @@ def test_ltx23_example(
         (frame.height, frame.width) == (LTX23_LPIPS_HEIGHT, LTX23_LPIPS_WIDTH) for frame in frames
     )
     with av.open(video_path) as container:
-        assert any(frame.samples > 0 for frame in container.decode(audio=0))
+        stream = container.streams.audio[0]
+        assert stream.codec_context.name == "aac" and stream.codec_context.profile == "LC"
+        assert stream.start_time == 0 and stream.duration is not None
+        assert stream.codec_context.sample_rate == LTX23_AUDIO_SAMPLE_RATE
+        rate = LTX23_AUDIO_SAMPLE_RATE
+        expected = round(LTX23_LPIPS_NUM_FRAMES * rate / LTX23_LPIPS_FRAME_RATE)
+        decoded = packet_end = 0
+        for packet in container.demux(stream):
+            if packet.pts is not None:
+                assert packet.duration is not None
+                packet_end = packet.pts + packet.duration
+            for frame in packet.decode():
+                assert frame.sample_rate == rate
+                decoded += frame.samples
+        # Check the exact AAC endpoint before MP4 edit-list rounding or decoder padding.
+        assert stream.time_base is not None
+        assert packet_end * stream.time_base * rate == expected
+        track_samples = round(stream.duration * stream.time_base * rate)
+        assert expected - rate // 1000 < track_samples <= expected
+        # Decoders may trim to the track or return the full 1024-sample AAC-LC frame.
+        assert decoded in (track_samples, expected, (expected + 1023) // 1024 * 1024)
 
 
 @pytest.fixture(scope="session", params=LTX23_ACCURACY_CASES)

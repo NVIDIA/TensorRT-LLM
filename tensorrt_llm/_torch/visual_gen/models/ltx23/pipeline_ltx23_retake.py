@@ -28,6 +28,7 @@ from tensorrt_llm.inputs.multimodal_data import AudioData
 from tensorrt_llm.logger import logger
 
 from ..ltx2.ltx2_core.audio_vae import decode_audio
+from ..ltx2.ltx2_core.patchifier import prepare_video_positions
 from ..ltx2.ltx2_core.scheduler_adapter import NativeSchedulerAdapter
 from ..ltx2.ltx2_core.types import (
     VIDEO_SCALE_FACTORS,
@@ -38,7 +39,6 @@ from ..ltx2.ltx2_core.types import (
 from ..ltx2.ltx2_core.video_vae import SpatialTilingConfig, TemporalTilingConfig, TilingConfig
 from ..ltx2.pipeline_ltx2 import _load_component_weights
 from ..ltx2.text_cache import TextCache
-from ..ltx_common import prepare_video_positions
 from .ltx23_core.audio_vae import AudioEncoderConfigurator, encode_audio
 from .ltx23_core.modality import LTX23Modality
 from .ltx23_core.video_vae import LTX23VideoEncoderConfigurator

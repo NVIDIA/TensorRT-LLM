@@ -539,25 +539,13 @@ class LTX23Model(LTXModel):
             audio_args = replace(audio_args, audio_padding_mask=audio_padding_mask)
 
         if self._uses_cache_dit():
-            self._cache_dit_video_args = video_args
-            self._cache_dit_audio_args = audio_args
-            vx = video_args.x if video_args is not None else None
-            ax = audio_args.x if audio_args is not None else None
-            try:
-                for block in self.transformer_blocks:
-                    vx, ax = block(
-                        vx,
-                        ax,
-                        video_prompt_timestep=video_prompt_ts,
-                        audio_prompt_timestep=audio_prompt_ts,
-                    )
-            finally:
-                self._cache_dit_video_args = None
-                self._cache_dit_audio_args = None
-            if video_args is not None:
-                video_args = replace(video_args, x=vx)
-            if audio_args is not None:
-                audio_args = replace(audio_args, x=ax)
+            video_args, audio_args = self._run_cache_dit_blocks(
+                video_args,
+                audio_args,
+                text_cache,
+                video_prompt_timestep=video_prompt_ts,
+                audio_prompt_timestep=audio_prompt_ts,
+            )
         else:
             for block in self.transformer_blocks:
                 video_args, audio_args = block(

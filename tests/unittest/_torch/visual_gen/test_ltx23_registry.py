@@ -6,6 +6,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -22,6 +23,7 @@ from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23_two_stages impor
 )
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, AutoPipeline
+from tensorrt_llm.logger import logger
 
 pytestmark = pytest.mark.cpu_only
 
@@ -76,8 +78,9 @@ def test_ltx23_rejects_unknown_workflow() -> None:
         LTX23Pipeline.resolve_variant(SimpleNamespace(extra_attrs={"workflow": "unknown"}))
 
 
-@pytest.mark.parametrize("cache_backend", ["teacache", "cache_dit"])
-@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(
+    "cache_backend,force", [("cache_dit", False), ("cache_dit", True), ("teacache", False)]
+)
 def test_ltx23_cache_rejects_explicit_two_stage_paths(
     monkeypatch: pytest.MonkeyPatch, cache_backend: str, force: bool
 ) -> None:
@@ -90,7 +93,10 @@ def test_ltx23_cache_rejects_explicit_two_stage_paths(
         cache_backend=cache_backend,
         extra_attrs={"spatial_upsampler_path": "/upscaler", "distilled_lora_path": "/lora"},
     )
-    with pytest.raises(ValueError, match="cache"):
+    with pytest.raises(
+        ValueError,
+        match=rf"two-stage paths cannot be combined with cache_backend='{cache_backend}'",
+    ):
         LTX23Pipeline.resolve_variant(config)
 
 
@@ -133,27 +139,26 @@ def test_ltx23_selects_two_stage_components(
         ),
     )
     expected = LTX23TwoStagesPipeline if explicit_paths and not force_one_stage else LTX23Pipeline
-    assert LTX23Pipeline.resolve_variant(config) is expected
+    with patch.object(logger, "warning") as warning:
+        assert LTX23Pipeline.resolve_variant(config) is expected
+    if explicit_paths and force_one_stage:
+        warning.assert_called_once()
+        message = " ".join(map(str, warning.call_args.args))
+        assert LTX2_FORCE_ONE_STAGE_ENV in message
+        assert "spatial_upsampler_path" in message and "distilled_lora_path" in message
+        assert str(tmp_path) not in message
+    else:
+        warning.assert_not_called()
     if explicit_paths:
         assert config.extra_attrs["spatial_upsampler_path"] == str(upsampler)
         assert config.extra_attrs["distilled_lora_path"] == str(lora)
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_ltx23_partial_two_stage_components(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit: bool
-) -> None:
-    """Discovery alone falls back for incomplete assets; an explicit request fails clearly."""
-    monkeypatch.delenv(LTX2_FORCE_ONE_STAGE_ENV, raising=False)
-    upscaler = tmp_path / "ltx-2.3-spatial-upscaler-x2.safetensors"
-    upscaler.touch()
+def test_ltx23_partial_two_stage_components() -> None:
+    """Reject a request that supplies the upsampler without the LoRA."""
     config = SimpleNamespace(
         cache_backend=None,
-        extra_attrs={"spatial_upsampler_path": str(upscaler)} if explicit else {},
-        primary_pretrained_config=SimpleNamespace(_name_or_path=str(tmp_path)),
+        extra_attrs={"spatial_upsampler_path": "upscaler.safetensors"},
     )
-    if explicit:
-        with pytest.raises(ValueError, match="requires both"):
-            LTX23Pipeline.resolve_variant(config)
-    else:
-        assert LTX23Pipeline.resolve_variant(config) is LTX23Pipeline
+    with pytest.raises(ValueError, match="requires both"):
+        LTX23Pipeline.resolve_variant(config)

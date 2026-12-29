@@ -82,6 +82,9 @@ def main() -> None:
         ("distilled_lora_path", args.distilled_lora_path),
     ):
         if path is not None:
+            # CLI paths are relative to the caller, not the checkpoint.
+            if path and key != "text_encoder_path":
+                path = str(Path(path).absolute())
             extra_args.pipeline_config[key] = path
     extra_args.compilation_config.resolutions = [(512, 768)]
     extra_args.compilation_config.num_frames = [49]

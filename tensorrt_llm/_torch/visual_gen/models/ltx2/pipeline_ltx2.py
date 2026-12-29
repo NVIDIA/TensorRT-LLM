@@ -44,7 +44,7 @@ from .ltx2_core.audio_vae import AudioDecoderConfigurator, VocoderConfigurator, 
 from .ltx2_core.connector import Embeddings1DConnectorConfigurator, GemmaFeaturesExtractorProjLinear
 from .ltx2_core.guiders import MultiModalGuider, MultiModalGuiderParams
 from .ltx2_core.modality import Modality
-from .ltx2_core.patchifier import AudioPatchifier, VideoLatentPatchifier, get_pixel_coords
+from .ltx2_core.patchifier import AudioPatchifier, VideoLatentPatchifier, prepare_video_positions
 from .ltx2_core.perturbations import (
     BatchedPerturbationConfig,
     PerturbationConfig,
@@ -1720,17 +1720,9 @@ class LTX2Pipeline(BasePipeline):
         audio_latents = self.audio_patchifier.patchify(audio_latents)
 
         # ---- 5. Position embeddings (RoPE) ------------------------------
-        video_positions = self.video_patchifier.get_patch_grid_bounds(
-            video_shape,
-            device=self.device,
-        )
-        video_positions = get_pixel_coords(
-            video_positions.float(),
-            VIDEO_SCALE_FACTORS,
-            causal_fix=True,
-        )
-        video_positions[:, 0, ...] = video_positions[:, 0, ...] / frame_rate
-        video_positions = video_positions.to(self.dtype)
+        video_positions = prepare_video_positions(
+            self.video_patchifier, video_shape, frame_rate, self.device
+        ).to(self.dtype)
         audio_positions = self.audio_patchifier.get_patch_grid_bounds(
             audio_shape,
             device=self.device,

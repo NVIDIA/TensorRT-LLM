@@ -46,6 +46,50 @@ _LTX2_CHECKPOINT_SUBDIR = "LTX-2/ltx-2-19b-dev.safetensors"
 _LTX2_TEXT_ENCODER_SUBDIR = "gemma/gemma-3-12b-it"
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("warmup", "enable", "blockwise", "overrides", "reject"),
+    [
+        (0, True, False, {}, True),
+        (2, True, False, {}, True),
+        (3, True, False, {}, False),
+        (0, False, False, {}, False),
+        (0, True, True, {}, False),
+        (0, True, False, {"residual_diff_threshold": 0.0}, False),
+        (2, True, False, {"residual_diff_threshold": 1.0}, False),
+        (2, True, False, {"enable_separate_cfg": True}, False),
+        (0, True, False, {"max_cached_steps": 0}, False),
+    ],
+)
+def test_cache_dit_graph_capture_policy(
+    warmup: int, enable: bool, blockwise: bool, overrides: dict, reject: bool
+) -> None:
+    """Validate the graph policy at setup, before installing Cache-DiT wrappers."""
+    from tensorrt_llm._torch.visual_gen import pipeline
+    from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23 import LTX23Pipeline
+    from tensorrt_llm.visual_gen.args import CacheDiTConfig
+
+    pipe = LTX23Pipeline.__new__(LTX23Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.pipeline_config = SimpleNamespace(
+        cache_backend="cache_dit",
+        cache_dit=CacheDiTConfig(max_warmup_steps=warmup, **overrides),
+        cuda_graph=SimpleNamespace(enable=enable),
+    )
+    pipe.supports_blockwise_cuda_graphs = blockwise
+    pipe._cuda_graph_runners = {"transformer": object()}
+    with patch.object(pipeline, "CacheDiTAccelerator", autospec=True) as accelerator:
+        if reject:
+            with pytest.raises(
+                ValueError, match=r"cuda_graph_config\.enable.*cache_config\.max_warmup_steps"
+            ):
+                pipe._setup_cache_acceleration()
+            accelerator.assert_not_called()
+        else:
+            pipe._setup_cache_acceleration()
+            accelerator.return_value.wrap.assert_called_once_with()
+
+
 @pytest.fixture
 def ltx23_tiny_cache_model() -> _TinyCacheModel:
     """Build real dual-stream blocks and nonzero conditions, without a checkpoint."""
@@ -124,15 +168,21 @@ def test_ltx23_cache_dit_numerics_and_real_hits(
     cfg = CacheDiTConfig(max_warmup_steps=8 if full_compute else 0, residual_diff_threshold=1e6)
     config = model.model_config.model_copy(update={"cache": cfg})
     cached = LTX23Model(model_config=config, **kwargs).to("cuda", torch.bfloat16).eval()
-    original = model.state_dict()
-    # Only the cache wrapper's structural `inner` segment is added to each block.
-    state = {}
-    for name in cached.state_dict():
-        parts = name.split(".")
-        if parts[0] == "transformer_blocks" and parts[2] == "inner":
-            del parts[2]
-        state[name] = original[".".join(parts)]
-    cached.load_state_dict(state)
+    # Recreate checkpoint keys, leaving block wrapping and QKV fusion to load_weights.
+    checkpoint = {}
+    for name, tensor in model.state_dict().items():
+        if ".qkv_proj." in name:
+            for proj, chunk in zip(("to_q", "to_k", "to_v"), tensor.chunk(3), strict=True):
+                checkpoint[name.replace(".qkv_proj.", f".{proj}.")] = chunk
+        else:
+            key = name.replace("ff.up_proj.", "ff.net.0.proj.").replace(
+                "ff.down_proj.", "ff.net.2."
+            )
+            key = key.replace(".norm_q.", ".q_norm.").replace(".norm_k.", ".k_norm.")
+            checkpoint[key] = tensor
+    cached.load_weights(checkpoint)
+    for (name, reference), value in zip(model.named_parameters(), cached.parameters(), strict=True):
+        assert torch.equal(value, reference), name
     with (
         torch.inference_mode(),
         patch.object(
@@ -150,11 +200,13 @@ def test_ltx23_cache_dit_numerics_and_real_hits(
             for _ in range(4):
                 actual = cached(video, audio, text_cache=text_cache)
                 assert cached._cache_dit_video_args is cached._cache_dit_audio_args is None
-                for value, reference in zip(actual, expected):
+                for stream, value, reference in zip(
+                    ("video", "audio"), actual, expected, strict=True
+                ):
                     assert value is not None and reference is not None
                     assert torch.isfinite(value).all() and value.shape == reference.shape
                     if full_compute:
-                        torch.testing.assert_close(value, reference, atol=1e-2, rtol=1e-2)
+                        assert torch.equal(value, reference), stream
         stats = {"transformer_0": cache_dit.summary(cached, details=False)}
         hits = _total_accumulated_cached_steps(stats)
         assert hits == 0 if full_compute else hits > 0

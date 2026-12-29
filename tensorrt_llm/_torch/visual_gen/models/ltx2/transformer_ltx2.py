@@ -1540,6 +1540,33 @@ class LTXModel(BaseDiffusionModel):
     _transformer_block_class = BasicAVTransformerBlock
     _cache_text_kv = True
 
+    def _run_cache_dit_blocks(
+        self,
+        video_args: TransformerArgs | None,
+        audio_args: TransformerArgs | None,
+        text_cache: TextCache,
+        **kwargs: Any,
+    ) -> tuple[TransformerArgs | None, TransformerArgs | None]:
+        """Thread both latent streams through Cache-DiT; wrappers read per-block state."""
+        vx = video_args.x if video_args is not None else None
+        ax = audio_args.x if audio_args is not None else None
+        self._cache_dit_video_args = video_args
+        self._cache_dit_audio_args = audio_args
+        self._cache_dit_v_kv = text_cache.video_kv
+        self._cache_dit_a_kv = text_cache.audio_kv
+        try:
+            for block in self.transformer_blocks:
+                vx, ax = block(vx, ax, **kwargs)
+        finally:
+            self._cache_dit_video_args = None
+            self._cache_dit_audio_args = None
+            self._cache_dit_v_kv = None
+            self._cache_dit_a_kv = None
+        return (
+            replace(video_args, x=vx) if video_args is not None and vx is not None else video_args,
+            replace(audio_args, x=ax) if audio_args is not None and ax is not None else audio_args,
+        )
+
     def _cache_dit_block_kwargs(
         self, index: int, *, perturbations: BatchedPerturbationConfig | None = None, **kwargs: Any
     ) -> dict[str, Any]:
@@ -2363,35 +2390,18 @@ class LTXModel(BaseDiffusionModel):
             if self._audio_shard_mode == AudioShardMode.FULL and audio_args is not None:
                 audio_args = self._shard_transformer_args(audio_args)
 
-        v_kv = text_cache.video_kv
-        a_kv = text_cache.audio_kv
-
         if self._uses_cache_dit():
-            # Cache-DiT path: wrapper consumes (vx, ax) positional args and
-            # reads full TransformerArgs from self._cache_dit_*_args. text_kv
-            # must be looked up by inner.idx inside the wrapper — Cache-DiT's
-            # CachedBlocks iterates inner blocks with a single shared kwargs
-            # dict, so passing text_kv[i] through the outer loop would feed
-            # every inner block block-0's KV.
-            self._cache_dit_video_args = video_args
-            self._cache_dit_audio_args = audio_args
-            self._cache_dit_v_kv = v_kv
-            self._cache_dit_a_kv = a_kv
-            vx = video_args.x if video_args is not None else None
-            ax = audio_args.x if audio_args is not None else None
-            for block in self.transformer_blocks:
-                vx, ax = block(
-                    vx,
-                    ax,
-                    perturbations=perturbations,
-                    step_index=step_index,
-                    timestep=timestep,
-                )
-                if video_args is not None and vx is not None:
-                    video_args = replace(video_args, x=vx)
-                if audio_args is not None and ax is not None:
-                    audio_args = replace(audio_args, x=ax)
+            video_args, audio_args = self._run_cache_dit_blocks(
+                video_args,
+                audio_args,
+                text_cache,
+                perturbations=perturbations,
+                step_index=step_index,
+                timestep=timestep,
+            )
         else:
+            v_kv = text_cache.video_kv
+            a_kv = text_cache.audio_kv
             for i, block in enumerate(self.transformer_blocks):
                 video_args, audio_args = block(
                     video=video_args,

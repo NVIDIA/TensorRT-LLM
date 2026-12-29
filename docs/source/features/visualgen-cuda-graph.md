@@ -48,7 +48,9 @@ Not captured:
 
 TeaCache wraps on top of the CUDA graph wrapper. When TeaCache decides a step must compute, it calls the graphed transformer forward. When TeaCache skips a step, no transformer graph replay is needed for that step.
 
-With Cache-DiT, FLUX.1 and FLUX.2 capture each transformer block as its own graph instead of `transformer.forward`, so Cache-DiT decides which blocks run between replays. Other pipelines keep the whole-forward graph, which freezes one cache decision: Cache-DiT then caches nothing, and a warning is logged.
+With Cache-DiT, FLUX.1 and FLUX.2 capture each transformer block as its own graph instead of `transformer.forward`, so Cache-DiT decides which blocks run between replays.
+
+A whole-forward graph replays the cache decision made during capture. With the default warmup, that decision is to compute all blocks. For LTX-2 and LTX-2.3, the default dynamic cache policy with `cache_config.max_warmup_steps` of 2 or less can synchronize the GPU during capture. The pipeline rejects this combination. Set `cuda_graph_config.enable: false` to let Cache-DiT make a new decision at each step.
 
 ## Graph Keys
 

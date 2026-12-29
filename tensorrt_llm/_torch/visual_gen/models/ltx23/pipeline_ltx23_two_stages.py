@@ -19,6 +19,7 @@ from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.quantization import QuantAlgo
 
 from ..ltx2.ltx2_core.diffusion_steps import EulerDiffusionStep
+from ..ltx2.ltx2_core.patchifier import prepare_video_positions
 from ..ltx2.ltx2_core.types import AudioLatentShape, VideoLatentShape, VideoPixelShape
 from ..ltx2.ltx2_core.upsampler import upsample_video
 from ..ltx2.pipeline_ltx2 import _find_safetensors_files
@@ -27,7 +28,6 @@ from ..ltx_common import (
     PersistentLoRAWeightCache,
     load_lora_deltas,
     load_spatial_upsampler,
-    prepare_video_positions,
 )
 from .ltx23_core.modality import LTX23Modality
 from .pipeline_ltx23 import LTX23Pipeline
@@ -128,6 +128,8 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
                 self.spatial_upsampler = load_spatial_upsampler(
                     str(upsampler_path), device, self.dtype, strict=True
                 ).eval()
+            except torch.OutOfMemoryError:
+                raise
             except (OSError, ValueError, RuntimeError, SafetensorError) as exc:
                 raise ValueError(
                     f"pipeline_config.spatial_upsampler_path: {upsampler_path}: {exc}"
@@ -147,8 +149,6 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
                 raise ValueError(
                     f"pipeline_config.distilled_lora_path: {lora_path}: {exc}"
                 ) from exc
-            if not self._distilled_lora_deltas:
-                raise ValueError("Distilled LoRA did not match any LTX-2.3 transformer weights.")
 
     def post_load_weights(self) -> None:
         """Build merged LoRA weights in each transformer variant's final layout."""
@@ -327,7 +327,7 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
         audio_positions = self.audio_patchifier.get_patch_grid_bounds(
             audio_shape, device=self.device
         )
-        sigmas = torch.tensor(_STAGE_2_SIGMAS, device=self.device, dtype=torch.float32)
+        sigmas = torch.tensor(self._stage_2_sigmas, device=self.device, dtype=torch.float32)
         working = self.video_patchifier.patchify(video)
         noise = torch.randn(
             working.shape, generator=generator, device=working.device, dtype=working.dtype

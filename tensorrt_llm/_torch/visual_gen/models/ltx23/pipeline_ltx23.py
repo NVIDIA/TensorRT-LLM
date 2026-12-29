@@ -21,11 +21,12 @@ from tensorrt_llm._torch.visual_gen.utils import postprocess_video_tensor
 from tensorrt_llm.logger import logger
 
 from ..ltx2.ltx2_core.audio_vae import AudioDecoderConfigurator, decode_audio
-from ..ltx2.ltx2_core.patchifier import VideoLatentPatchifier
+from ..ltx2.ltx2_core.patchifier import VideoLatentPatchifier, prepare_video_positions
 from ..ltx2.ltx2_core.types import AudioLatentShape, VideoLatentShape, VideoPixelShape
 from ..ltx2.ltx2_core.video_vae import TilingConfig
 from ..ltx2.parallel_vae import tile_parallel_decode
 from ..ltx2.pipeline_ltx2 import (
+    LTX2_FORCE_ONE_STAGE_ENV,
     LTX2Pipeline,
     LTX2TeaCacheExtractor,
     _load_component_weights,
@@ -33,7 +34,6 @@ from ..ltx2.pipeline_ltx2 import (
     ltx2_force_one_stage_enabled,
 )
 from ..ltx2.text_cache import TextCache
-from ..ltx_common import prepare_video_positions
 from .ltx23_core.audio_vae import LTX23VocoderConfigurator
 from .ltx23_core.connector import (
     LTX23AudioConnectorConfigurator,
@@ -207,6 +207,10 @@ class LTX23Pipeline(BasePipeline):
             and pipeline_config.runtime_lora is not None
         ):
             raise NotImplementedError("LTX-2.3 Cache-DiT does not support runtime LoRA adapters.")
+        if pipeline_config.cache_backend == "teacache":
+            # Validate before BasePipeline allocates the transformer.
+            self.pipeline_config = pipeline_config
+            self._apply_teacache_coefficients()
         super().__init__(pipeline_config)
 
     @classmethod
@@ -239,7 +243,7 @@ class LTX23Pipeline(BasePipeline):
         if ltx2_force_one_stage_enabled():
             if upsampler:
                 logger.warning(
-                    "LTX-2.3 forced single-stage mode ignores the explicitly configured "
+                    f"{LTX2_FORCE_ONE_STAGE_ENV} forces LTX-2.3 single-stage mode and ignores "
                     "spatial_upsampler_path and distilled_lora_path."
                 )
             return cls
@@ -266,7 +270,6 @@ class LTX23Pipeline(BasePipeline):
         """Finish cache setup and register the LTX-2.3 TeaCache timestep extractor."""
         super().post_load_weights()
         if self.pipeline_config.cache_backend == "teacache":
-            self._apply_teacache_coefficients()
             register_extractor(
                 "LTX23Model",
                 LTX2TeaCacheExtractor(LTX2Pipeline._compute_ltx2_timestep_embedding),
@@ -699,8 +702,7 @@ class LTX23Pipeline(BasePipeline):
         audio_latents = extra_stream_latents["audio"]
         del result, extra_stream_latents
 
-        # The closure will not run again; release model-local K/V tensors before
-        # preparing the refinement caches, while retaining its text conditions.
+        # Drop stage-one text cache references, keeping the conditions for refinement.
         text_cache = None
         del prompt_embeds, prompt_attention_mask, neg_prompt_embeds, neg_prompt_attention_mask
         del neg_video_embeds, neg_audio_embeds, neg_connector_mask, v_ctx, a_ctx, v_mask

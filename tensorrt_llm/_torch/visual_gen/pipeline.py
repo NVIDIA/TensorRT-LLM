@@ -46,6 +46,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.visual_gen.params import MediaRole, declared_type_mismatch, is_declared_type
 
 from .cache import CacheDiTAccelerator, SeaCacheAccelerator, TeaCacheAccelerator
+from .cache.cache_dit_enablers import cache_dit_can_sync_during_capture
 from .checkpoints import WeightLoader
 from .config import clear_attention_metadata_state
 from .cuda_graph_runner import (
@@ -1579,17 +1580,32 @@ class BasePipeline(nn.Module):
         cfg = self.pipeline_config
 
         if cfg.cache_backend == "cache_dit":
+            blockwise = self._uses_blockwise_cuda_graphs()
+            whole_forward = (
+                cfg.cuda_graph.enable and not blockwise and bool(self._cuda_graph_runners)
+            )
+            cache = cfg.cache_dit
+            assert cache is not None
+            # A new key runs the whole forward eagerly before capture. A dynamic
+            # residual comparison on the capture call would synchronize the GPU.
+            if whole_forward and cache_dit_can_sync_during_capture(
+                self, cache, CUDAGraphRunner.WARMUP_STEPS
+            ):
+                raise ValueError(
+                    "Cache-DiT can synchronize during whole-forward CUDA graph capture. "
+                    "Disable cuda_graph_config.enable or set cache_config.max_warmup_steps "
+                    f"above {CUDAGraphRunner.WARMUP_STEPS}."
+                )
             # Pipelines that install their own forward-level runner (LTX-2) keep it.
-            if self._uses_blockwise_cuda_graphs() and not self._cuda_graph_runners:
+            if blockwise and not self._cuda_graph_runners:
                 self._setup_blockwise_cuda_graphs()
-            acc = CacheDiTAccelerator(self, cfg.cache_dit)
+            acc = CacheDiTAccelerator(self, cache)
             acc.wrap()
             self.cache_accelerator = acc
-            if cfg.cuda_graph.enable and not self._uses_blockwise_cuda_graphs():
+            if whole_forward:
                 logger.warning(
                     f"{type(self).__name__} has no per-block CUDA graphs: with Cache-DiT, its "
-                    "whole-forward CUDA graph freezes one cache decision, so no block is "
-                    "cached, and max_warmup_steps <= 2 can fail graph capture. Disable "
+                    "whole-forward CUDA graph freezes the capture-time cache decision. Disable "
                     "cuda_graph_config.enable to use Cache-DiT with this pipeline."
                 )
             return

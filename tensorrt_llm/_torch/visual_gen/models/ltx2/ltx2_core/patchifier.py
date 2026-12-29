@@ -8,7 +8,12 @@ from typing import Optional, Tuple
 import einops
 import torch
 
-from .types import AudioLatentShape, SpatioTemporalScaleFactors, VideoLatentShape
+from .types import (
+    VIDEO_SCALE_FACTORS,
+    AudioLatentShape,
+    SpatioTemporalScaleFactors,
+    VideoLatentShape,
+)
 
 
 class VideoLatentPatchifier:
@@ -93,6 +98,19 @@ def get_pixel_coords(
     if causal_fix:
         pixel_coords[:, 0, ...] = (pixel_coords[:, 0, ...] + 1 - scale_factors[0]).clamp(min=0)
     return pixel_coords
+
+
+def prepare_video_positions(
+    patchifier: VideoLatentPatchifier,
+    shape: VideoLatentShape,
+    frame_rate: float,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return causal video RoPE bounds [batch, axes, tokens, bounds] in pixel/time units."""
+    positions = patchifier.get_patch_grid_bounds(shape, device=device)
+    positions = get_pixel_coords(positions.float(), VIDEO_SCALE_FACTORS, causal_fix=True)
+    positions[:, 0, ...] /= frame_rate
+    return positions
 
 
 class AudioPatchifier:
