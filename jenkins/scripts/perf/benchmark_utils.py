@@ -174,6 +174,134 @@ def gen_only_no_context_server_counts():
     return 0, 1
 
 
+def share_nodes_layout(
+    gpus_per_node, num_gen_servers, gpus_per_gen_server, num_ctx_servers, gpus_per_ctx_server
+):
+    """Node layout of a disaggregated case that sets ``hardware.share_nodes``.
+
+    Without ``share_nodes``, each server gets whole nodes, so a 2-GPU server on
+    a 4-GPU node leaves 2 GPUs idle for the full job. With it, the servers get
+    GPUs in launch order (gen servers, then ctx servers) from one cursor that
+    goes across the nodes of the job. A server that is smaller than a node
+    shares that node with the servers after it. A larger server gets whole
+    nodes.
+
+    Args:
+        gpus_per_node: GPUs on each node.
+        num_gen_servers: Number of generation servers.
+        gpus_per_gen_server: GPUs of one generation server.
+        num_ctx_servers: Number of context servers.
+        gpus_per_ctx_server: GPUs of one context server.
+
+    Returns:
+        dict: ``"gen"`` and ``"ctx"`` each map to one ``(first_node, gpus)``
+        tuple for each server of that role. ``first_node`` is the index of the
+        first node of the server in the job. ``gpus`` is the comma-separated
+        GPU indices of a server that does not get whole nodes, or None.
+        ``"total_nodes"`` is the number of nodes of the job.
+
+    Raises:
+        ValueError: If a server would cross a node boundary without whole nodes, or if
+            all servers would be on one node.
+    """
+    cursor = 0
+    layout = {}
+    for role, num_servers, gpus_per_server in (
+        ("gen", num_gen_servers, gpus_per_gen_server),
+        ("ctx", num_ctx_servers, gpus_per_ctx_server),
+    ):
+        placements = []
+        for server in range(num_servers):
+            first_node, first_gpu = divmod(cursor, gpus_per_node)
+            if first_gpu == 0 and gpus_per_server % gpus_per_node == 0:
+                placements.append((first_node, None))
+            elif first_gpu + gpus_per_server <= gpus_per_node:
+                gpus = ",".join(str(gpu) for gpu in range(first_gpu, first_gpu + gpus_per_server))
+                placements.append((first_node, gpus))
+            else:
+                raise ValueError(
+                    f"hardware.share_nodes would put {role} server {server} "
+                    f"({gpus_per_server} GPUs) across a node boundary at GPU {first_gpu} of "
+                    f"node {first_node}; each server must fit in one node or get whole nodes"
+                )
+            cursor += gpus_per_server
+        layout[role] = placements
+    layout["total_nodes"] = -(-cursor // gpus_per_node)
+    if layout["total_nodes"] < 2:
+        raise ValueError(
+            "hardware.share_nodes would put all servers on one node; the CI worker "
+            "entrypoint clears the Slurm environment of a one-node job; remove share_nodes"
+        )
+    return layout
+
+
+def share_nodes_exports(layout):
+    """Launch-script exports that give the draft script a shared-node layout.
+
+    ``slurm_launch_draft.sh`` starts each server on the nodes from
+    ``{gen,ctx}ServerFirstNodes``. A server whose entry in
+    ``{gen,ctx}ServerGpus`` is not ``all`` can share its node with other
+    servers, so it runs as an overlapping step with only those GPUs visible.
+
+    Args:
+        layout: The ``share_nodes_layout`` result, or None.
+
+    Returns:
+        list: The export lines, or an empty list when ``layout`` is None.
+    """
+    if layout is None:
+        return []
+    lines = []
+    for role in ("gen", "ctx"):
+        first_nodes = " ".join(str(first_node) for first_node, _ in layout[role])
+        gpus = " ".join(gpu_list or "all" for _, gpu_list in layout[role])
+        lines.append(f'export {role}ServerFirstNodes="{first_nodes}"')
+        lines.append(f'export {role}ServerGpus="{gpus}"')
+    return lines
+
+
+def reject_share_nodes_device_mask(layout, worker_envs, config, llm_src):
+    """Reject a device mask in the worker env of a shared-node layout.
+
+    A server that shares a node gets ``export CUDA_VISIBLE_DEVICES=<its GPUs>``
+    before its command. An assignment in the env prefix of the command comes
+    later and wins. Each executor rank also applies the ``env_overrides`` of its
+    LLM API config before it selects its GPU. So a device mask in either place
+    could give two servers on one node the same GPUs. The check reads the LLM
+    API config of each worker role as the test merges it: an inline
+    ``env_overrides`` replaces the one in the ``extra_llm_api_config_path`` file.
+
+    Args:
+        layout: The ``share_nodes_layout`` result, or None.
+        worker_envs: dict of source name to the env assignments that go before
+            a worker command.
+        config: The disaggregated perf-sanity config.
+        llm_src: The TRT-LLM source root. The test reads a relative
+            ``extra_llm_api_config_path`` from it.
+
+    Raises:
+        ValueError: If ``layout`` is not None and one of these assigns
+            ``CUDA_VISIBLE_DEVICES``.
+    """
+    if layout is None:
+        return
+    sources = dict(worker_envs)
+    for role in ("ctx", "gen"):
+        role_config = (config.get("worker_config") or {}).get(role) or {}
+        path = role_config.get("extra_llm_api_config_path")
+        source = f"worker_config.{role}.env_overrides"
+        if path and "env_overrides" not in role_config:
+            source = f"env_overrides in {path}"
+        env = _merged_llm_api_config(role_config, llm_src).get("env_overrides") or {}
+        sources[source] = " ".join(f"{key}={value}" for key, value in env.items())
+    for source, env in sources.items():
+        if any(item.startswith("CUDA_VISIBLE_DEVICES=") for item in (env or "").split()):
+            raise ValueError(
+                "hardware.share_nodes sets CUDA_VISIBLE_DEVICES for each server; "
+                f"remove CUDA_VISIBLE_DEVICES from {source}"
+            )
+
+
 def parse_positive_concurrency(value: object) -> int:
     """Parse a positive benchmark concurrency from YAML configuration.
 
