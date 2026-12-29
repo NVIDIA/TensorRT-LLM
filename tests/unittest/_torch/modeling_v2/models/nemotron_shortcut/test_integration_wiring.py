@@ -2133,6 +2133,43 @@ def test_replicated_nvfp4_parts_use_shared_catalog_and_preserve_fan_in_index_key
     dep4_plan = quant_plan((dep4["l0_qkv"], dep4["l0_idx"]))
     assert dep4_plan is not None and not dep4_plan.wants(16) and dep4_plan.wants(17)
 
+    # _norm_reads_q supports (FP8, NVFP4) read order by swapping into wide_residual_reads_nvfp4_fp8.
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+
+    fp8_plan = nvfp4_ops.QuantPlan("fp8", torch.tensor([0.5], dtype=torch.float32), 1)
+    core = dec_mod.ShortcutDecoder.__new__(dec_mod.ShortcutDecoder)
+    core.batch_invariant, core.eps = False, 1e-6
+    r_fp8, r_nvfp4 = ("f_routed", "w_routed"), ("f_attn", "w_attn")
+    seen_mixed: list[tuple[Any, ...]] = []
+
+    def _fake_mixed(streams, pending, reads, eps, nvfp4_scale, fp8_scale, keep=True):
+        seen_mixed.append((pending, reads, eps, nvfp4_scale, fp8_scale, keep))
+        return ("out_s" if keep else None), ("y_nvfp4", "y_fp8"), "q_nvfp4", "q_fp8"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dec_mod, "supports_wide_residual_reads", lambda *_a, **_kw: True)
+        mp.setattr(dec_mod, "wide_residual_reads_nvfp4_fp8", _fake_mixed)
+        for m_rows, keep in ((1, True), (5, True), (16, False), (17, True)):
+            out_s, outs, qs = core._norm_reads_q(
+                SimpleNamespace(is_cuda=True, shape=(m_rows, 3, 512)),
+                "pend",
+                (r_fp8, r_nvfp4),
+                core._read_streams,
+                plans=(fp8_plan, tp4_plan),
+                keep=keep,
+            )
+            assert out_s == ("out_s" if keep else None)
+            assert outs == ["y_fp8", "y_nvfp4"] and qs == ["q_fp8", "q_nvfp4"]
+    assert len(seen_mixed) == 4
+    assert all(
+        call[0] == "pend"
+        and call[1] == (r_nvfp4, r_fp8)
+        and call[3] is tp4_plan.scale
+        and call[4] is fp8_plan.scale
+        for call in seen_mixed
+    )
+    assert [call[5] for call in seen_mixed] == [True, True, False, True]
+
     owners = [
         [
             cr

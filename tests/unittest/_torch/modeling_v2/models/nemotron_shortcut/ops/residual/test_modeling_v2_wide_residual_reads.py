@@ -243,3 +243,51 @@ def test_wide_residual_reads_nvfp4_fp8_certified_cells(cell, certifying) -> None
     )
     q1_match = (got_q1.view(torch.uint8) == ref_q1.view(torch.uint8)).float().mean().item()
     assert sf_match >= 0.85 and q1_match >= 0.90
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_norm_reads_q_fp8_nvfp4_order_restores_outputs(keep: bool) -> None:
+    """ShortcutDecoder._norm_reads_q supports (FP8, NVFP4) read order and restores output order."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutDecoder
+
+    streams, pending, reads = _build_wide(5, 3, 512, 2, 1234)
+    fp8_scale = torch.tensor([0.5], dtype=torch.float32, device="cuda")
+    nvfp4_scale = torch.tensor([1.5], dtype=torch.float32, device="cuda")
+    core = ShortcutDecoder.__new__(ShortcutDecoder)
+    core.batch_invariant, core.eps = False, 1e-6
+
+    exp_s, (exp_y_nvfp4, exp_y_fp8), (exp_q_nvfp4, exp_sf_nvfp4), exp_q_fp8 = (
+        wide_residual_reads_nvfp4_fp8(
+            streams.clone(),
+            pending,
+            (reads[1], reads[0]),
+            core.eps,
+            nvfp4_scale,
+            fp8_scale,
+            keep=keep,
+        )
+    )
+    got_s, got_outs, got_qs = core._norm_reads_q(
+        streams.clone(),
+        pending,
+        reads,
+        core._read_streams,
+        plans=(
+            SimpleNamespace(kind="fp8", scale=fp8_scale, wants=lambda _r: True),
+            SimpleNamespace(kind="nvfp4", scale=nvfp4_scale, wants=lambda _r: True),
+        ),
+        keep=keep,
+    )
+    if keep:
+        assert got_s is not None and exp_s is not None
+        assert torch.equal(got_s, exp_s)
+    else:
+        assert got_s is None and exp_s is None
+    assert torch.equal(got_outs[0], exp_y_fp8) and torch.equal(got_outs[1], exp_y_nvfp4)
+    assert torch.equal(got_qs[0].view(torch.uint8), exp_q_fp8.view(torch.uint8))
+    assert torch.equal(got_qs[1][0], exp_q_nvfp4)
+    assert torch.equal(
+        got_qs[1][1].view(torch.uint8).reshape(-1), exp_sf_nvfp4.view(torch.uint8).reshape(-1)
+    )

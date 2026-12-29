@@ -1676,17 +1676,22 @@ class ShortcutDecoder(DecoderModel):
                 (p if (p is not None and p.wants(rows)) else None) for p in plans[: len(reads)]
             ]
             kinds = tuple(p.kind if p is not None else None for p in active)
-            if len(reads) == 2 and kinds == ("nvfp4", "fp8"):
-                out_streams, (y0, y1), q0, q1 = wide_residual_reads_nvfp4_fp8(
+            if len(reads) == 2 and kinds in (("nvfp4", "fp8"), ("fp8", "nvfp4")):
+                swap = kinds == ("fp8", "nvfp4")
+                r_order = (reads[1], reads[0]) if swap else (reads[0], reads[1])
+                nvfp4_p, fp8_p = (active[1], active[0]) if swap else (active[0], active[1])
+                out_streams, (y_nvfp4, y_fp8), q_nvfp4, q_fp8 = wide_residual_reads_nvfp4_fp8(
                     streams,
                     pending,
-                    (reads[0], reads[1]),
+                    r_order,
                     self.eps,
-                    active[0].scale,
-                    active[1].scale,
+                    nvfp4_p.scale,
+                    fp8_p.scale,
                     keep=keep,
                 )
-                return out_streams, [y0, y1], [q0, q1]
+                if swap:
+                    return out_streams, [y_fp8, y_nvfp4], [q_fp8, q_nvfp4]
+                return out_streams, [y_nvfp4, y_fp8], [q_nvfp4, q_fp8]
             if any(k == "fp8" for k in kinds) and all(k in (None, "fp8") for k in kinds):
                 q_scales = tuple(p.scale if p is not None else None for p in active)
                 out_streams, outs, q_datas = wide_residual_reads_fp8(

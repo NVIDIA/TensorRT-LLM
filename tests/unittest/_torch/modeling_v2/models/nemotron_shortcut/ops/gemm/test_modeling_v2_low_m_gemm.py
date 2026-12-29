@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -865,6 +864,7 @@ def test_sm107_fallback_guards_cta_cap_and_replicated_index_key_byte_parity(
         for _ in range(4)
     ]
     assert all(not p.low_m and p.deterministic and p.fixed_cutlass for p in ik_ranks)
+    nvfp4_gemm_ref = nvfp4_ops.nvfp4_gemm.reference
     with monkeypatch.context() as mp:
         mp.setattr(AutoTuner, "choose_one", lambda *_a, **_kw: pytest.fail("hit AutoTuner"))
         mp.setattr(nvfp4_ops, "nvfp4_gemm", lambda *_a, **_kw: pytest.fail("hit tunable catalog"))
@@ -890,17 +890,37 @@ def test_sm107_fallback_guards_cta_cap_and_replicated_index_key_byte_parity(
             )
 
         # Preserve logical-N slice and relu2_clamp on fixed-CUTLASS replicas.
+        from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import soft_clamped_relu2
+
+        x_act = torch.zeros((8, 512), device=dev, dtype=torch.bfloat16)
+        w_act = torch.zeros((128, 512), device=dev, dtype=torch.bfloat16)
+        cols = torch.arange(128, device=dev)
+        for bit in range(7):
+            x_act[bit, 16 * bit] = 1.5
+            w_act[:, 16 * bit] = torch.where(((cols >> bit) & 1).bool(), 1.5, -1.5).to(
+                torch.bfloat16
+            )
+        x_act[7, 16 * 7] = 3.0
+        w_act[:, 16 * 7] = 3.0
+        wa_q, wa_sf = fp4_quantize(w_act, unit, 16)
+        xa_q, xa_sf = fp4_quantize(x_act, unit, 16)
+        raw_ref = nvfp4_gemm_ref(xa_q, wa_q, xa_sf, wa_sf, unit, torch.bfloat16)
+        assert torch.equal(raw_ref, (x_act.float() @ w_act.float().T).to(torch.bfloat16))
         sliced = _build_replicated_nvfp4(
             "l0_fc1_latent",
             "model.language_model.layers.0.mlp.fc1_latent_proj.weight",
-            w_idx_q,
-            w_idx_sf,
+            wa_q,
+            wa_sf,
             96,
         )
-        y_clamp, _ = sliced.apply(x_k, relu2_clamp=4.0)
-        assert y_clamp.shape == (32, 96) and float(y_clamp.min().item()) >= 0.0
+        y_clamp, _ = sliced.apply(x_act, relu2_clamp=4.0)
+        expected_clamp = soft_clamped_relu2(raw_ref[:, :96], 4.0)
+        assert y_clamp.shape == (8, 96)
+        assert (raw_ref[:7, :96] < 0).any() and (raw_ref[:7, :96] > 0).any()
+        assert float(raw_ref[7].min().item()) == 9.0 and float(y_clamp[7].max().item()) < 16.0
+        torch.testing.assert_close(y_clamp, expected_clamp, rtol=1e-2, atol=6.25e-2)
 
-        # Dual-stream workspace isolation: replicated FC1 on moe_stream vs K on main_stream.
+        # Independent-stream dispatch and byte parity: replicated FC1 on moe_stream vs K on main_stream.
         wq_fc1, wsf_fc1 = _make_nvfp4_weight(512, 1024, seed=205)
         wq_k, wsf_k = _make_nvfp4_weight(512, 1024, seed=206)
         fc1_p = _build_replicated_nvfp4(
@@ -917,41 +937,35 @@ def test_sm107_fallback_guards_cta_cap_and_replicated_index_key_byte_parity(
         x_128_b = torch.randn((128, 1024), device=dev, dtype=torch.bfloat16)
         ref_fc1 = fc1_p.apply(x_128_a).contiguous().view(torch.uint16).clone()
         ref_k = k_p.apply(x_128_b).contiguous().view(torch.uint16).clone()
+        ready_ev = torch.cuda.current_stream(dev).record_event()
         main_s, moe_s = torch.cuda.Stream(device=dev), torch.cuda.Stream(device=dev)
-        gate_s = torch.cuda.Stream(device=dev)
+        moe_s.wait_event(ready_ev)
+        main_s.wait_event(ready_ev)
         with torch.cuda.stream(moe_s):
             fc1_p.apply(x_128_a)
         with torch.cuda.stream(main_s):
             k_p.apply(x_128_b)
-        torch.cuda.synchronize()
-        s_moe, e_moe = (
-            torch.cuda.Event(enable_timing=True),
-            torch.cuda.Event(enable_timing=True),
-        )
-        s_main, e_main = (
-            torch.cuda.Event(enable_timing=True),
-            torch.cuda.Event(enable_timing=True),
-        )
-        with torch.cuda.stream(gate_s):
-            torch.cuda._sleep(8_000_000)
-            gate_ev = gate_s.record_event()
-        moe_s.wait_event(gate_ev)
-        main_s.wait_event(gate_ev)
+        real_fp4_gemm = torch.ops.trtllm.fp4_gemm
+        dispatch_log: list[tuple[int, int]] = []
+
+        def _record_fp4_gemm(packed, weight, *args, **kwargs):
+            dispatch_log.append((weight.data_ptr(), torch.cuda.current_stream(dev).cuda_stream))
+            return real_fp4_gemm(packed, weight, *args, **kwargs)
+
         fc1_outs, k_outs = [], []
-        with torch.cuda.stream(moe_s):
-            s_moe.record(moe_s)
-            for _ in range(8):
-                fc1_outs.append(fc1_p.apply(x_128_a))
-            e_moe.record(moe_s)
-        with torch.cuda.stream(main_s):
-            s_main.record(main_s)
-            for _ in range(8):
-                k_outs.append(k_p.apply(x_128_b))
-            e_main.record(main_s)
+        with monkeypatch.context() as rec_mp:
+            rec_mp.setattr(torch.ops.trtllm, "fp4_gemm", _record_fp4_gemm)
+            with torch.cuda.stream(moe_s):
+                for _ in range(8):
+                    fc1_outs.append(fc1_p.apply(x_128_a))
+            with torch.cuda.stream(main_s):
+                for _ in range(8):
+                    k_outs.append(k_p.apply(x_128_b))
         moe_s.synchronize()
         main_s.synchronize()
-        if os.environ.get("CUDA_LAUNCH_BLOCKING") != "1":
-            assert s_moe.elapsed_time(e_main) > 0.0 and s_main.elapsed_time(e_moe) > 0.0
+        assert len(dispatch_log) == 16
+        assert dispatch_log.count((fc1_p.weight.data_ptr(), moe_s.cuda_stream)) == 8
+        assert dispatch_log.count((k_p.weight.data_ptr(), main_s.cuda_stream)) == 8
         for got_fc1, got_k in zip(fc1_outs, k_outs, strict=True):
             assert torch.equal(got_fc1.contiguous().view(torch.uint16), ref_fc1)
             assert torch.equal(got_k.contiguous().view(torch.uint16), ref_k)

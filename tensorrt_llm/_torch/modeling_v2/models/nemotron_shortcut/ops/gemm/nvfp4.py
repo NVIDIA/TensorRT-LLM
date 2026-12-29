@@ -41,8 +41,8 @@ class Nvfp4FixedCutlassGemm(OpWrapper):
         return torch.ops.trtllm.fp4_gemm(
             packed,
             weight,
-            scales.view(torch.uint8),
-            block_scales.view(torch.uint8),
+            scales,
+            block_scales,
             alpha,
             int(FP4GemmType.W4A4_NVFP4_NVFP4),
             out_dtype,
