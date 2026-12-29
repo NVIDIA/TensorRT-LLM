@@ -38,8 +38,9 @@ from tensorrt_llm.logger import logger
 
 from . import registry
 from .combined import CombinedFmha, generation_rows_uniform
-from .global_selector import FMHA_GLOBAL_KV_LEN_BUCKETS, GlobalFmhaSelector
+from .global_selector import GlobalFmhaSelector
 from .interface import Fmha, FmhaPhase
+from .perf_table import FMHA_GLOBAL_KV_LEN_BUCKETS
 from .phased import PhasedFmha
 from .registry import get_enabled_fmha_lib_classes
 from .selection import (
@@ -195,7 +196,7 @@ class _FmhaCacheKey(NamedTuple):
     # Per-step choice of each generation library paired with a whole-batch context library
     # (PhasedFmha.serves_mixed_generation_rows) for a batch with both phases.
     mixed_generation_rows: tuple
-    # Quantized KV-length bucket; 0 unless the active selector uses KV-length rules or global selection.
+    # Quantized KV-length bucket; 0 unless the active selector uses KV-length bucketing.
     kv_len_bucket: int = 0
 
 
@@ -404,13 +405,13 @@ class FmhaManager:
         Args:
             attn: The owning attention layer.
             fmha_libs: Ordered base FMHA names or classes. None selects the
-                policy's ``fmha_libs`` when provided, or the defaults. ``[]``
+                selector's ``fmha_libs`` when provided, or the defaults. ``[]``
                 selects an empty base list. The layer's legacy prepends are
                 tried first.
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the base candidates.
                 Initialized classes are also registered for shared metadata.
-            fmha_selector: Optional kernel selection policy or custom selector
-                that reorders/filters resolved candidates per request context.
+            fmha_selector: Optional kernel selector that reorders or selects
+                resolved candidates per request context.
         """
         self._cache: dict[_FmhaCacheKey, Fmha] = {}
         self._cache_inputs: dict[_FmhaCacheKey, _FmhaCacheInputs] = {}

@@ -4150,8 +4150,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             fmha_libs: Ordered FMHA names or classes for this layer. None
                 uses the default candidates.
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the layer's candidates.
-            fmha_selector: Optional kernel selection policy or custom selector
-                that reorders/filters resolved FMHA candidates per request.
+            fmha_selector: Optional kernel selector that reorders or selects
+                resolved FMHA candidates per request.
         """
         super().__init__(layer_idx, num_heads, head_dim, num_kv_heads,
                          quant_config, **kwargs)

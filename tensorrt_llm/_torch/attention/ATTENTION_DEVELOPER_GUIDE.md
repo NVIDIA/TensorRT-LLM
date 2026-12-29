@@ -726,24 +726,26 @@ cache arena (§3.2.5).
 
 ###### Performance-table kernel selection (`GlobalFmhaSelector` & `fmha_selector`)
 
-In addition to a static `fmha_libs` list, callers (including Modeling V2
-targets) can pass `fmha_selector` to `create_attention()`, `TrtllmAttention`,
-or `FmhaManager` (`fmha/selection.py`, `fmha/global_selector.py`).
+In addition to a static `fmha_libs` list, callers can pass `fmha_selector` to
+`create_attention()`, `TrtllmAttention`, or `FmhaManager` (`fmha/selection.py`,
+`fmha/perf_table.py`, `fmha/global_selector.py`).
 
 - **`FmhaSelector`**: protocol implementing `rank_candidates(context, candidates)`
   over an `FmhaSelectionContext` (static layer/SM attributes plus cache-aligned
   dynamic request attributes).
-- **Offline 2D performance tables (`GlobalFmhaSelector`)**:
+- **Offline 2D performance tables (`BackendPerfTable` / `FmhaPerfTableStore` / `GlobalFmhaSelector`)**:
   - Built-in per-SM offline performance tables live under
     `tensorrt_llm/_torch/attention/backends/fmha/perf_tables/` (`sm100/`,
     `sm103/`, `sm107/`) and are packaged with the wheel. Setting
     `TRTLLM_FMHA_GLOBAL_SELECTOR=1` auto-discovers the matching SM table
-    directory (or overrides it via `TRTLLM_FMHA_PERF_TABLE_PATH`).
+    directory (overridable via `TRTLLM_FMHA_PERF_TABLE_PATH`; compile-cost
+    budget overridable via `TRTLLM_FMHA_MAX_COMPILE_COST`).
   - Evaluates functional capability (`Fmha.can_support`) across all candidates,
     predicts latency from each backend's 2D `(batch_size, kv_len)` table
-    (exact -> bilinear interpolation -> bounded extrapolation), and falls back
-    to `perf_gate_default` (`is_supported`) -> `order_fallback` when perf tables
-    cannot predict the workload.
+    (exact -> bilinear interpolation -> bounded extrapolation) with compile-cost
+    budget and tie-break protection, and falls back to `perf_gate_default`
+    (`is_supported`) -> `order_fallback` when perf tables cannot predict the
+    workload.
   - `FmhaManager` folds selector batch-size and `kv_len` boundaries into its
     per-manager selection cache grids so table transitions do not alias inside a
     cache cell.
@@ -752,12 +754,14 @@ or `FmhaManager` (`fmha/selection.py`, `fmha/global_selector.py`).
   selector and clears the selection cache, and `FmhaManager.explain_selection(...)`
   returns a structured `FmhaSelectionTrace`.
 - **Modeling V2 integration**:
-  - Use `load_target_fmha_config(Path(__file__).resolve().parent, missing_ok=True)`
-    from `tensorrt_llm/_torch/modeling_v2/_fmha_selection.py` to build a
-    `ModelingV2FmhaConfig` (enabling `GlobalFmhaSelector` when
-    `TRTLLM_FMHA_GLOBAL_SELECTOR=1`) and unpack `attention_kwargs()` into
-    `create_attention(...)` or `thop_attention_kwargs()` into
-    `thop_attention(...)`.
+  - Targets using `create_attention()` / `TrtllmAttention()` pick up
+    `GlobalFmhaSelector.from_env()` automatically when
+    `TRTLLM_FMHA_GLOBAL_SELECTOR=1`.
+  - Targets calling `catalog.attention.thop_attention(...)` forward
+    `attn_metadata=md` so `thop_attention` dispatches through `FmhaManager`
+    (via `tensorrt_llm/_torch/modeling_v2/_fmha_selection.py`) whenever
+    `TRTLLM_FMHA_GLOBAL_SELECTOR=1` or an explicit `fmha_selector` / `fmha_libs`
+    is supplied.
 
 ##### 3.2.2.2 Library contract
 

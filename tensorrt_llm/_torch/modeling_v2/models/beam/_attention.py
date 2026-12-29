@@ -61,18 +61,12 @@ call. The metadata checks read host tensors only.
 
 from __future__ import annotations
 
-import functools
-from pathlib import Path
 from typing import Mapping, Optional
 
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding_position_offsets
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
-from tensorrt_llm._torch.modeling_v2._fmha_selection import (
-    ModelingV2FmhaConfig,
-    load_target_fmha_config,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
     STANDARD,
     thop_attention,
@@ -471,13 +465,7 @@ def step_args(md: TrtllmAttentionMetadata, layer_idx: int) -> dict:
         max_num_sequences=md.max_num_sequences,
         force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
         attn_metadata=md,
-        **_target_fmha_config().thop_attention_kwargs(),
     )
-
-
-@functools.lru_cache(maxsize=1)
-def _target_fmha_config() -> ModelingV2FmhaConfig:
-    return load_target_fmha_config(Path(__file__).resolve().parent, missing_ok=True)
 
 
 def attention(

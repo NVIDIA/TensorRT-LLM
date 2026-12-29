@@ -26,17 +26,11 @@ logical selections with `main_mapping` and the staging kernel resolves the rows 
 
 from __future__ import annotations
 
-import functools
-from pathlib import Path
 from typing import Optional, Sequence
 
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2._fmha_selection import (
-    ModelingV2FmhaConfig,
-    load_target_fmha_config,
-)
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 HEAD_DIM = 512
@@ -44,11 +38,6 @@ SWA_ROW, MAIN_ROW = 528, 288
 _BACKENDS: dict = {}
 _SOURCES: dict = {}  # per device: the request metadata whose query tiles the steps reuse (`_tile`)
 _GEN_SOURCES: dict = {}  # per device: the same for generation tiles (`_generation_tile`)
-
-
-@functools.lru_cache(maxsize=1)
-def _family_fmha_config() -> ModelingV2FmhaConfig:
-    return load_target_fmha_config(Path(__file__).resolve().parents[2], missing_ok=True)
 
 
 def _backend(heads: int, device):
@@ -69,7 +58,6 @@ def _backend(heads: int, device):
                 "TRTLLM", 0, heads, HEAD_DIM, num_kv_heads=1, is_mla_enable=True, q_lora_rank=1280, kv_lora_rank=448,
                 qk_nope_head_dim=448, qk_rope_head_dim=64, v_head_dim=512, rope_append=False,
                 sparse_params=CSA2Params(compute_backend="trtllm"), kv_cache_dtype="fp8_ds_mla",
-                **_family_fmha_config().attention_kwargs(),
             )  # fmt: skip
         assert attn.native_fp8 and not attn.fused_context, "a native FP8, unfused context backend"
         _BACKENDS[key] = attn

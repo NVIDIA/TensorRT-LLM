@@ -59,12 +59,10 @@ from __future__ import annotations
 import atexit
 import copy
 import dataclasses
-import functools
 import os
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import (
     Any,
     Callable,
@@ -95,7 +93,6 @@ from tensorrt_llm._torch.distributed import AllReduce, AllReduceFusionOp, AllRed
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
-from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_config
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ANY_MOE_IMPL,
     ModelingV2Mode,
@@ -229,13 +226,6 @@ from .ops.spec.m3_shard_accept import m3_shard_accept
 from .ops.triton_sparse_decode import MERGE_MXFP8, MERGE_MXFP8_MIN_TOKENS
 
 _SM = (10, 3)
-
-
-@functools.lru_cache(maxsize=1)
-def _target_fmha_kwargs() -> Dict[str, Any]:
-    return load_target_fmha_config(Path(__file__).resolve().parent).attention_kwargs()
-
-
 # --------------------------------------------------------------------------------------------------------------------
 # Row ranges
 # --------------------------------------------------------------------------------------------------------------------
@@ -1724,7 +1714,6 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
 
         # One MSA attention backend per layer (dense and sparse; the step metadata is the backend's).
         quant_config = model_config.get_quant_config()
-        fmha_kwargs = _target_fmha_kwargs()
         self.attn: List[MiniMaxM3MsaSparseAttention] = []
         for i in range(self.num_layers):
             backend = create_attention(
@@ -1740,7 +1729,6 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
                 sparse_params=model_config.sparse_attention_config.to_sparse_params(
                     pretrained_config=cfg, layer_idx=i
                 ),
-                **fmha_kwargs,
             )
             backend.update_quant_config(quant_config)
             if not isinstance(backend, MiniMaxM3MsaSparseAttention):
@@ -3489,7 +3477,6 @@ class M3Eagle3Draft(nn.Module):
             q_scaling=1.0,
             attention_chunk_size=None,
             sparse_params=None,
-            **_target_fmha_kwargs(),
         )
         if not self.attn.support_fused_rope() or not self.attn.support_fused_qkv():
             raise NoTarget(

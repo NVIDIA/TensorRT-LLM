@@ -31,7 +31,6 @@ import copy
 import math
 import time
 import weakref
-from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, NamedTuple, Optional
 
@@ -44,10 +43,6 @@ from tensorrt_llm._torch.attention.backends.fmha.phased import get_spec_decoding
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
-from tensorrt_llm._torch.modeling_v2._fmha_selection import (
-    ModelingV2FmhaConfig,
-    load_target_fmha_config,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul,
 )
@@ -850,18 +845,6 @@ class _HeadW(NamedTuple):
     n_bank: int  # snapshots in the bank after the last layer
 
 
-_TARGET_FMHA_CONFIG: Optional[ModelingV2FmhaConfig] = None
-
-
-def _target_fmha_config() -> ModelingV2FmhaConfig:
-    global _TARGET_FMHA_CONFIG
-    if _TARGET_FMHA_CONFIG is None:
-        _TARGET_FMHA_CONFIG = load_target_fmha_config(
-            Path(__file__).resolve().parent, missing_ok=True
-        )
-    return _TARGET_FMHA_CONFIG
-
-
 def _sparse_args(md: Any, nc: int, nct: int) -> dict:
     """thop_attention's metadata arguments of one step: what the sparse MLA call reads.
 
@@ -909,7 +892,6 @@ def _sparse_args(md: Any, nc: int, nct: int) -> dict:
         trtllm_gen_jit_warmup=md.trtllm_gen_jit_warmup,
         is_cross=md.is_cross,
         attn_metadata=md,
-        **_target_fmha_config().thop_attention_kwargs(),
     )
 
 

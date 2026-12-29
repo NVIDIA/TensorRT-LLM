@@ -29,21 +29,21 @@ from tensorrt_llm._torch.attention.backends.fmha import manager as fmha_manager
 from tensorrt_llm._torch.attention.backends.fmha import registry as fmha_registry
 from tensorrt_llm._torch.attention.backends.fmha.combined import CombinedFmha
 from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
-    BUILTIN_FMHA_PERF_TABLES_DIR,
     FMHA_GLOBAL_SELECTOR_ENV,
-    FMHA_PERF_TABLE_PATH_ENV,
-    BackendPerfTable,
-    FmhaLatencyCache,
-    FmhaPerfTableStore,
-    FmhaProfileKey,
-    FmhaStaticSignature,
+    FMHA_MAX_COMPILE_COST_ENV,
     GlobalFmhaSelector,
-    default_perf_tables_dir,
-    normalize_batch_size_bucket,
-    resolve_perf_table_path,
 )
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaCompileCost, FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
+from tensorrt_llm._torch.attention.backends.fmha.perf_table import (
+    BUILTIN_FMHA_PERF_TABLES_DIR,
+    FMHA_PERF_TABLE_PATH_ENV,
+    BackendPerfTable,
+    FmhaPerfTableStore,
+    FmhaStaticSignature,
+    default_perf_tables_dir,
+    resolve_perf_table_path,
+)
 from tensorrt_llm._torch.attention.backends.fmha.selection import (
     FmhaSelectionContext,
     FmhaSelector,
@@ -54,7 +54,6 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
-from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_config
 
 pytestmark = pytest.mark.cpu_only
 
@@ -334,27 +333,6 @@ def test_update_quant_config_preserves_fmha_selector(monkeypatch: pytest.MonkeyP
     assert attn._fmha_manager is not None
     assert attn._fmha_manager.selector is selector
     assert [type(lib) for lib in attn._fmha_manager.fmha_libs] == [_LibA, _LibB]
-
-
-def test_modeling_v2_load_target_fmha_config_extra_libs_and_global_selector() -> None:
-    class _TargetLocalFmha(FakeFmha):
-        pass
-
-    cfg = load_target_fmha_config(
-        fmha_libs=("prims_ts", "cute_dsl_mla", "fallback"),
-        extra_libs=(_TargetLocalFmha,),
-        use_global_selector=True,
-        use_fmha_libs_env=False,
-    )
-    assert isinstance(cfg.fmha_selector, GlobalFmhaSelector)
-    assert cfg.fmha_libs is not None
-    assert cfg.fmha_libs[0] is _TargetLocalFmha
-    assert "prims_ts" in cfg.fmha_libs
-    assert "cute_dsl_mla" in cfg.fmha_libs
-    kwargs = cfg.attention_kwargs()
-    assert kwargs["use_fmha_libs_env"] is False
-    assert kwargs["fmha_selector"] is cfg.fmha_selector
-    assert kwargs["fmha_libs"][0] is _TargetLocalFmha
 
 
 def test_bypass_fmha_perf_gates_context_env_and_cache_isolation(
@@ -680,20 +658,24 @@ def test_global_selector_selects_fastest_feasible_regardless_of_lib_order(
         attn, q, meta_16k, fwd, phase=FmhaPhase.GENERATION, sm_version=103
     )
 
-    cache = FmhaLatencyCache(env_fingerprint="test-env")
-    # At 1K KV, lib_a is faster (13.7 us vs 16.0 us); lib_c is fastest in cache but incapable.
-    cache.record_many(
-        FmhaProfileKey.from_context(ctx_1k),
+    store = FmhaPerfTableStore(env_fingerprint="test-env")
+    # At 1K KV, lib_a is faster (13.7 us vs 16.0 us); lib_c is fastest in store but incapable.
+    store.record_many(
+        FmhaStaticSignature.from_context(ctx_1k),
+        ctx_1k.generation_batch_size,
+        ctx_1k.max_kv_len,
         {"lib_a": 13.7, "lib_b": 16.0, "lib_c": 5.0},
     )
     # At 16K KV, lib_b is faster (19.0 us vs 25.0 us) even though lib_b is listed AFTER lib_a
     # and its internal perf gate returns False.
-    cache.record_many(
-        FmhaProfileKey.from_context(ctx_16k),
+    store.record_many(
+        FmhaStaticSignature.from_context(ctx_16k),
+        ctx_16k.generation_batch_size,
+        ctx_16k.max_kv_len,
         {"lib_a": 25.0, "lib_b": 19.0, "lib_c": 5.0},
     )
 
-    selector = GlobalFmhaSelector(latency_cache=cache, env_fingerprint="test-env")
+    selector = GlobalFmhaSelector(perf_tables=store, env_fingerprint="test-env")
     manager = FmhaManager(
         attn,
         fmha_libs=["lib_c", "lib_a", "lib_b"],
@@ -787,17 +769,19 @@ def test_global_selector_compile_cost_guard_and_cache_persistence(
 
     # Persist an offline latency profile and reload with matching fingerprint.
     ctx = FmhaSelectionContext.from_request(attn, q, meta, fwd, phase=FmhaPhase.GENERATION)
-    cache_file = tmp_path / "fmha_latency_cache.json"
-    offline_cache = FmhaLatencyCache(env_fingerprint="sm103:GB300:trtllm1.0")
-    offline_cache.record_many(
-        FmhaProfileKey.from_context(ctx),
+    table_file = tmp_path / "fmha_perf_tables.json"
+    offline_store = FmhaPerfTableStore(env_fingerprint="sm103:GB300:trtllm1.0")
+    offline_store.record_many(
+        FmhaStaticSignature.from_context(ctx),
+        ctx.generation_batch_size,
+        ctx.max_kv_len,
         {"prebuilt": 24.5, "fast_jit": 18.2},
     )
-    offline_cache.save(cache_file)
-    assert cache_file.is_file()
+    offline_store.save(table_file)
+    assert table_file.is_file()
 
     reloaded = GlobalFmhaSelector(
-        cache_path=cache_file,
+        perf_table_path=table_file,
         env_fingerprint="sm103:GB300:trtllm1.0",
     )
     manager2 = FmhaManager(
@@ -813,10 +797,10 @@ def test_global_selector_compile_cost_guard_and_cache_persistence(
 
     # Different hardware/build fingerprint safely invalidates stale entries on load.
     mismatched = GlobalFmhaSelector(
-        cache_path=cache_file,
+        perf_table_path=table_file,
         env_fingerprint="sm100:B200:trtllm1.0",
     )
-    assert len(mismatched.latency_cache) == 0
+    assert len(mismatched.perf_tables) == 0
 
 
 def test_global_selector_benchmark_ingestion_and_mixed_batch(
@@ -956,12 +940,14 @@ def test_global_selector_mla_path_and_from_env(
     ctx = FmhaSelectionContext.from_request(
         attn, q, meta, fwd, phase=FmhaPhase.GENERATION, sm_version=103
     )
-    cache = FmhaLatencyCache(env_fingerprint="mla-env")
-    cache.record_many(
-        FmhaProfileKey.from_context(ctx),
+    store = FmhaPerfTableStore(env_fingerprint="mla-env")
+    store.record_many(
+        FmhaStaticSignature.from_context(ctx),
+        ctx.generation_batch_size,
+        ctx.max_kv_len,
         {"mla_first": 21.0, "mla_second": 14.5},
     )
-    selector = GlobalFmhaSelector(latency_cache=cache, env_fingerprint="mla-env")
+    selector = GlobalFmhaSelector(perf_tables=store, env_fingerprint="mla-env")
     manager = FmhaManager(
         attn,
         fmha_libs=["mla_first", "mla_second"],
@@ -972,16 +958,19 @@ def test_global_selector_mla_path_and_from_env(
     selected = manager.select(attn, q, None, None, meta, fwd)
     assert type(selected).__name__ == "MlaSecondFmha"
 
-    # Verify opt-in environment factory.
+    # Verify opt-in environment factory (including TRTLLM_FMHA_MAX_COMPILE_COST).
     monkeypatch.delenv(FMHA_GLOBAL_SELECTOR_ENV, raising=False)
+    monkeypatch.delenv(FMHA_MAX_COMPILE_COST_ENV, raising=False)
     assert GlobalFmhaSelector.from_env() is None
 
-    cache_path = tmp_path / "env_cache.json"
+    table_path = tmp_path / "env_tables.json"
     monkeypatch.setenv(FMHA_GLOBAL_SELECTOR_ENV, "1")
-    monkeypatch.setenv(FMHA_PERF_TABLE_PATH_ENV, str(cache_path))
+    monkeypatch.setenv(FMHA_PERF_TABLE_PATH_ENV, str(table_path))
+    monkeypatch.setenv(FMHA_MAX_COMPILE_COST_ENV, "slow_jit")
     env_selector = GlobalFmhaSelector.from_env()
     assert env_selector is not None
-    assert env_selector.perf_table_path == cache_path
+    assert env_selector.perf_table_path == table_path
+    assert env_selector.max_compile_cost == FmhaCompileCost.SLOW_JIT
 
     # FmhaManager auto-activates GlobalFmhaSelector when TRTLLM_FMHA_GLOBAL_SELECTOR=1.
     env_mgr = FmhaManager(
@@ -990,7 +979,8 @@ def test_global_selector_mla_path_and_from_env(
         use_fmha_libs_env=False,
     )
     assert isinstance(env_mgr.selector, GlobalFmhaSelector)
-    assert env_mgr.selector.perf_table_path == cache_path
+    assert env_mgr.selector.perf_table_path == table_path
+    assert env_mgr.selector.max_compile_cost == FmhaCompileCost.SLOW_JIT
 
 
 def test_global_selector_dual_layer_coarse_cache_and_fine_correctness_grid(
@@ -1014,16 +1004,11 @@ def test_global_selector_dual_layer_coarse_cache_and_fine_correctness_grid(
     )
     _patch_registry(monkeypatch, {"safe_lib": safe_cls, "fast_bounded": bounded_fast_cls})
 
-    assert normalize_batch_size_bucket(0) == 0
-    assert normalize_batch_size_bucket(17) == 32
-    assert normalize_batch_size_bucket(32) == 32
-    assert normalize_batch_size_bucket(33) == 64
-
     attn = FakeAttention()
     fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
 
     # Seed a single coarse offline entry for (batch=17, kv_len=4096) in per-backend tables.
-    cache_file = tmp_path / "dual_grid_cache.json"
+    table_file = tmp_path / "dual_grid_tables.json"
     seed_q = torch.empty((17, 128), dtype=torch.bfloat16)
     seed_meta = _make_metadata(
         num_contexts=0,
@@ -1033,15 +1018,17 @@ def test_global_selector_dual_layer_coarse_cache_and_fine_correctness_grid(
     seed_ctx = FmhaSelectionContext.from_request(
         attn, seed_q, seed_meta, fwd, phase=FmhaPhase.GENERATION
     )
-    seed_cache = FmhaLatencyCache(env_fingerprint="sm103:GB300:dual-grid")
-    seed_cache.record_many(
-        FmhaProfileKey.from_context(seed_ctx),
+    seed_store = FmhaPerfTableStore(env_fingerprint="sm103:GB300:dual-grid")
+    seed_store.record_many(
+        FmhaStaticSignature.from_context(seed_ctx),
+        seed_ctx.generation_batch_size,
+        seed_ctx.max_kv_len,
         {"safe_lib": 25.0, "fast_bounded": 14.0},
     )
-    seed_cache.save(cache_file)
+    seed_store.save(table_file)
 
     selector = GlobalFmhaSelector(
-        cache_path=cache_file,
+        perf_table_path=table_file,
         env_fingerprint="sm103:GB300:dual-grid",
     )
 
@@ -1076,7 +1063,7 @@ def test_global_selector_dual_layer_coarse_cache_and_fine_correctness_grid(
     custom_selector = GlobalFmhaSelector(
         batch_size_buckets=(1, 50, 100),
         kv_len_buckets=(1024, 4096, 16384),
-        cache_path=cache_file,
+        perf_table_path=table_file,
         env_fingerprint="sm103:GB300:dual-grid",
     )
     custom_mgr = FmhaManager(
@@ -1089,12 +1076,12 @@ def test_global_selector_dual_layer_coarse_cache_and_fine_correctness_grid(
         assert boundary in custom_mgr._batch_size_grid
 
     # Persisted per-backend store preserves tables and bucket metadata across reload.
-    reloaded = FmhaLatencyCache.load(cache_file, expected_env_fingerprint="sm103:GB300:dual-grid")
+    reloaded = FmhaPerfTableStore.load(table_file, expected_env_fingerprint="sm103:GB300:dual-grid")
     assert reloaded.batch_size_buckets == selector.batch_size_buckets
     assert reloaded.kv_len_buckets == selector.kv_len_buckets
     assert reloaded.backend_names == ("fast_bounded", "safe_lib")
     assert len(reloaded) == 2
-    assert (cache_file.stat().st_mode & 0o444) == 0o444
+    assert (table_file.stat().st_mode & 0o444) == 0o444
 
 
 def test_global_selector_nearest_neighbor_avoids_extrapolating_fallback(
@@ -1125,18 +1112,22 @@ def test_global_selector_nearest_neighbor_avoids_extrapolating_fallback(
     attn.v_head_dim = 512
     fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
 
-    cache = FmhaLatencyCache(env_fingerprint="sm103:GB300:nearest-guard")
+    store = FmhaPerfTableStore(env_fingerprint="sm103:GB300:nearest-guard")
     # Record a measurement at B=1 where fallback-group trtllm_gen beat specialized_mla.
     q1 = torch.empty((1, 576), dtype=torch.bfloat16)
     m1 = _make_metadata(
         num_contexts=0, num_generations=1, kv_lens=torch.tensor([16384], dtype=torch.int32)
     )
     ctx1 = FmhaSelectionContext.from_request(attn, q1, m1, fwd, phase=FmhaPhase.GENERATION)
-    key1 = FmhaProfileKey.from_context(ctx1)
-    cache.record_many(key1, {"trtllm_gen": 22.8, "specialized_mla": 27.7})
+    store.record_many(
+        FmhaStaticSignature.from_context(ctx1),
+        ctx1.generation_batch_size,
+        ctx1.max_kv_len,
+        {"trtllm_gen": 22.8, "specialized_mla": 27.7},
+    )
 
     selector = GlobalFmhaSelector(
-        latency_cache=cache,
+        perf_tables=store,
         env_fingerprint="sm103:GB300:nearest-guard",
     )
     manager = FmhaManager(
@@ -1348,22 +1339,11 @@ def test_per_backend_perf_table_dir_incremental_update_and_legacy_v1_load(
     )
     assert type(mgr2.select(attn, q, None, None, meta, fwd)).__name__ == "LibBFmha"
 
-    # Verify legacy v1 FmhaLatencyCache JSON still loads cleanly into per-backend tables.
-    v1_file = tmp_path / "legacy_v1.json"
-    v1_payload = {
-        "schema_version": 1,
-        "env_fingerprint": "sm103:GB300:inc",
-        "entries": [
-            {
-                "profile": FmhaProfileKey.from_signature(sig, batch_size=8, kv_len=4096).to_dict(),
-                "latencies_us": {"lib_a": 19.5, "lib_b": 14.0},
-            }
-        ],
-    }
-    v1_file.write_text(json.dumps(v1_payload), encoding="utf-8")
-    loaded_v1 = FmhaPerfTableStore.load(v1_file, expected_env_fingerprint="sm103:GB300:inc")
-    assert loaded_v1.backend_names == ("lib_a", "lib_b")
-    assert loaded_v1.get_table("lib_b").get_exact(sig, 8, 4096) == pytest.approx(14.0)
+    # Reject unsupported schema versions explicitly.
+    bad_file = tmp_path / "unsupported_schema.json"
+    bad_file.write_text(json.dumps({"schema_version": 99, "backends": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported FMHA perf-table schema_version"):
+        FmhaPerfTableStore.load(bad_file)
 
 
 @pytest.mark.cpu_only
@@ -2533,33 +2513,15 @@ def test_static_signature_extended_dimensions_roundtrip_and_isolation() -> None:
 
 
 @pytest.mark.cpu_only
-def test_modeling_v2_load_target_fmha_config_perf_tables_and_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_global_selector_env_and_packaged_perf_table_resolution(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """load_target_fmha_config resolves sibling rules, default perf tables, and env overrides."""
-    from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
-        FMHA_GLOBAL_SELECTOR_ENV,
-        FMHA_PERF_TABLE_PATH_ENV,
-        GlobalFmhaSelector,
-    )
-    from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaCompileCost
-    from tensorrt_llm._torch.modeling_v2._fmha_selection import (
-        FMHA_MAX_COMPILE_COST_ENV,
-        ModelingV2FmhaConfig,
-    )
-
+    """GlobalFmhaSelector.from_env resolves packaged perf tables and env overrides."""
     monkeypatch.delenv(FMHA_GLOBAL_SELECTOR_ENV, raising=False)
     monkeypatch.delenv(FMHA_PERF_TABLE_PATH_ENV, raising=False)
     monkeypatch.delenv(FMHA_MAX_COMPILE_COST_ENV, raising=False)
 
-    # Default (env unset) returns an inert config (zero-overhead fast path).
-    empty_dir = tmp_path / "empty_target"
-    empty_dir.mkdir()
-    inert = load_target_fmha_config(empty_dir, missing_ok=True)
-    assert isinstance(inert, ModelingV2FmhaConfig)
-    assert not inert.has_selector
-    assert inert.fmha_libs is None
-    assert inert.thop_attention_kwargs() == {"fmha_config": inert}
+    assert GlobalFmhaSelector.from_env() is None
 
     # Default perf-table resolution falls back to packaged perf_tables and is overridden by TRTLLM_FMHA_PERF_TABLE_PATH.
     gb300_tables = BUILTIN_FMHA_PERF_TABLES_DIR / "sm103"
@@ -2567,37 +2529,22 @@ def test_modeling_v2_load_target_fmha_config_perf_tables_and_env(
     monkeypatch.setenv(FMHA_PERF_TABLE_PATH_ENV, str(gb300_tables))
     assert resolve_perf_table_path(100) == gb300_tables
 
-    # use_global_selector=True constructs GlobalFmhaSelector with resolved perf tables.
-    cfg = load_target_fmha_config(empty_dir, use_global_selector=True)
-    assert cfg.has_selector
-    assert isinstance(cfg.fmha_selector, GlobalFmhaSelector)
-    assert cfg.fmha_selector.max_compile_cost == FmhaCompileCost.FAST_JIT
-    assert cfg.fmha_selector.perf_table_path == gb300_tables
-    assert len(cfg.fmha_selector.perf_tables) >= 2700
-
-    # Explicit use_global_selector=False stays inert even with env set.
-    monkeypatch.setenv(FMHA_GLOBAL_SELECTOR_ENV, "1")
-    disabled_global = load_target_fmha_config(empty_dir, use_global_selector=False)
-    assert not disabled_global.has_selector
-    assert disabled_global.fmha_selector is None
-
     # Env activation (TRTLLM_FMHA_GLOBAL_SELECTOR=1 without TRTLLM_FMHA_PERF_TABLE_PATH auto-loads packaged tables).
+    monkeypatch.setenv(FMHA_GLOBAL_SELECTOR_ENV, "1")
     monkeypatch.delenv(FMHA_PERF_TABLE_PATH_ENV, raising=False)
-    builtin_env_cfg = load_target_fmha_config(empty_dir, missing_ok=True)
-    assert isinstance(builtin_env_cfg.fmha_selector, GlobalFmhaSelector)
-    assert len(builtin_env_cfg.fmha_selector.perf_tables) >= 1000
     builtin_from_env = GlobalFmhaSelector.from_env()
     assert builtin_from_env is not None
+    assert builtin_from_env.max_compile_cost == FmhaCompileCost.FAST_JIT
     assert len(builtin_from_env.perf_tables) >= 1000
 
-    # Env activation with explicit TRTLLM_FMHA_PERF_TABLE_PATH override + compile cost override.
+    # Env activation with explicit TRTLLM_FMHA_PERF_TABLE_PATH + TRTLLM_FMHA_MAX_COMPILE_COST overrides.
     monkeypatch.setenv(FMHA_PERF_TABLE_PATH_ENV, str(gb300_tables))
     monkeypatch.setenv(FMHA_MAX_COMPILE_COST_ENV, "slow_jit")
-    env_cfg = load_target_fmha_config(empty_dir, missing_ok=True)
-    assert isinstance(env_cfg.fmha_selector, GlobalFmhaSelector)
-    assert env_cfg.fmha_selector.perf_table_path == gb300_tables
-    assert env_cfg.fmha_selector.max_compile_cost == FmhaCompileCost.SLOW_JIT
-    assert len(env_cfg.fmha_selector.perf_tables) >= 2700
+    env_sel = GlobalFmhaSelector.from_env()
+    assert env_sel is not None
+    assert env_sel.perf_table_path == gb300_tables
+    assert env_sel.max_compile_cost == FmhaCompileCost.SLOW_JIT
+    assert len(env_sel.perf_tables) >= 2700
 
 
 @pytest.mark.cpu_only
@@ -2606,15 +2553,8 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
 ) -> None:
     """thop_attention preserves FallbackFmha fast path by default and dispatches via FmhaManager when configured."""
     from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
-    from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
-        FMHA_GLOBAL_SELECTOR_ENV,
-        GlobalFmhaSelector,
-    )
     from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaCompileCost
-    from tensorrt_llm._torch.modeling_v2._fmha_selection import (
-        ModelingV2FmhaConfig,
-        clear_thop_fmha_dispatcher_cache,
-    )
+    from tensorrt_llm._torch.modeling_v2._fmha_selection import clear_thop_fmha_dispatcher_cache
     from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
     from tensorrt_llm.quantization.mode import QuantMode
 
@@ -2739,11 +2679,11 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
         kv_cache_manager=SimpleNamespace(layer_offsets={3: 0, 7: 1}),
     )
 
-    # 1) Unconfigured call with inert config takes zero-overhead FallbackFmha fast path.
-    thop_attention(**_base_call_kwargs(), attn_metadata=meta, fmha_config=ModelingV2FmhaConfig())
+    # 1) Unconfigured call with attn_metadata takes zero-overhead FallbackFmha fast path.
+    thop_attention(**_base_call_kwargs(), attn_metadata=meta)
     assert len(fallback_calls) == 1
 
-    # 2) Configured custom Fmha library + policy dispatches through FmhaManager,
+    # 2) Configured custom Fmha library dispatches through FmhaManager,
     #    maps hybrid local_layer_idx=1 -> model layer_idx=7, and disables workspace reclamation under CUDA graph.
     dispatched: list[tuple[int, int, bool]] = []
 
@@ -2757,8 +2697,7 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
             )
             forward_args.output.fill_(3.0)
 
-    cfg = ModelingV2FmhaConfig(fmha_libs=(_StubSelectedFmha,), use_fmha_libs_env=False)
-    out = thop_attention(**_base_call_kwargs(), attn_metadata=meta, fmha_config=cfg)
+    out = thop_attention(**_base_call_kwargs(), attn_metadata=meta, fmha_libs=(_StubSelectedFmha,))
     assert len(fallback_calls) == 1
     assert dispatched == [(7, 1, True)]
     assert meta.workspace_reclaimable is False
@@ -2792,11 +2731,6 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
         "tensorrt_llm._torch.modeling_v2._fmha_selection.get_sm_version", lambda: 103
     )
     selector = GlobalFmhaSelector(perf_table_path=gb300_tables)
-    mla_cfg = ModelingV2FmhaConfig(
-        fmha_libs=(_StubCuteDslMla, _StubFallback),
-        fmha_selector=selector,
-        use_fmha_libs_env=False,
-    )
     mla_kwargs = _base_call_kwargs(num_tokens=32, head_size=576, num_heads=128)
     mla_kwargs.update(
         output=torch.zeros((32, 128 * 512), dtype=torch.bfloat16),
@@ -2835,7 +2769,12 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
         prompt_lens_cpu_runtime=torch.ones(32, dtype=torch.int32),
         kv_cache_manager=SimpleNamespace(layer_offsets={0: 0, 1: 1}),
     )
-    mla_out = thop_attention(**mla_kwargs, attn_metadata=mla_meta, fmha_config=mla_cfg)
+    mla_out = thop_attention(
+        **mla_kwargs,
+        attn_metadata=mla_meta,
+        fmha_libs=(_StubCuteDslMla, _StubFallback),
+        fmha_selector=selector,
+    )
     assert mla_picked == ["cute_dsl_mla"]
     assert torch.all(mla_out == 7.0)
 
@@ -2843,91 +2782,47 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
     #    falls back cleanly to FallbackFmha.attention without mutating metadata.
     mismatch_kwargs = _base_call_kwargs()
     mismatch_kwargs["use_paged_context_fmha"] = True
-    thop_attention(**mismatch_kwargs, attn_metadata=meta, fmha_config=cfg)
+    thop_attention(**mismatch_kwargs, attn_metadata=meta, fmha_libs=(_StubSelectedFmha,))
     assert len(fallback_calls) == 2
     assert meta.use_paged_context_fmha is False
     clear_thop_fmha_dispatcher_cache()
 
 
 @pytest.mark.cpu_only
-def test_modeling_v2_sm10x_targets_wire_fmha_selection() -> None:
-    """Verify wired SM10x Modeling V2 targets import valid FMHA selection helpers and wire configs."""
+def test_modeling_v2_thop_attention_targets_forward_attn_metadata() -> None:
+    """Verify wired SM10x thop_attention Modeling V2 targets forward attn_metadata cleanly."""
     repo_root = Path(__file__).resolve().parents[4]
     models_root = repo_root / "tensorrt_llm" / "_torch" / "modeling_v2" / "models"
 
-    wired_targets = (
-        models_root / "deepseek_v3" / "r1_0528_nvfp4__sm_10x__default" / "modeling.py",
-        models_root / "gpt_oss" / "gpt_oss_120b__sm_10x__default" / "modeling.py",
+    thop_targets = (
         models_root / "beam" / "_attention.py",
+        models_root / "deepseek_v3" / "r1_0528_nvfp4__sm_10x__default" / "modeling.py",
         models_root / "ergo" / "ergo_mxfp4__sm_103__default" / "modeling.py",
-        models_root / "qwen4_exp" / "qwen4_35b_a3b_nvfp4__sm_10x__default" / "modeling.py",
-        models_root / "qwen4_exp" / "qwen3_8_flash_next_nvfp4__sm_10x__default" / "modeling.py",
-        models_root / "qwen4_exp" / "qwen3_8_flash_next_fp8__sm_10x__default" / "modeling.py",
-        models_root / "qwen4_exp" / "qwen4_35b_a3b_bf16__sm_103__default" / "modeling.py",
-        models_root / "qwen4_exp" / "qwen4_35b_a3b_fp8__sm_103__default" / "modeling.py",
-        models_root / "minimax_m3" / "minimax_m3_nvfp4__sm_103__tp4" / "modeling.py",
-        models_root / "minimax_m3" / "minimax_m3_nvfp4__sm_103__tp8" / "modeling.py",
-        models_root / "minimax_m3" / "minimax_m3_1_flash_nvfp4__sm_103__tp4" / "modeling.py",
-        models_root / "minimax_m3" / "msa" / "engine.py",
-        models_root / "minimax_m3" / "msa" / "msa_backend.py",
-        models_root / "glm5_next" / "glm_5_3_flash_nvfp4__sm_100__default" / "modeling.py",
-        models_root
-        / "glm5_next"
-        / "glm_5_3_flash_nvfp4__sm_100__default_mtp_fused"
-        / "modeling.py",
-        models_root / "kimi_k31" / "ops" / "attention" / "dsa_attention.py",
-        models_root / "kimi_k31" / "ops" / "attention" / "helix.py",
+        models_root / "gpt_oss" / "gpt_oss_120b__sm_10x__default" / "modeling.py",
         models_root / "kimi_k31" / "kimi_k31_pro_mxfp4__sm_103__dep" / "modeling.py",
         models_root / "kimi_k31" / "kimi_k31_pro_nvfp4__sm_103__dep" / "modeling.py",
         models_root / "kimi_k31" / "kimi_k31_pro_nvfp4__sm_107__dep16" / "modeling.py",
         models_root / "kimi_k31" / "kimi_k31_pro_nvfp4__sm_107__helix8" / "modeling.py",
         models_root / "kimi_k31" / "kimi_k31_pro_nvfp4__sm_107__tep8" / "modeling.py",
+        models_root / "kimi_k31" / "ops" / "attention" / "dsa_attention.py",
         models_root / "kimi_k3_vl" / "mla.py",
         models_root / "kimi_k3_vl" / "ops" / "attention" / "k3_mla_attention.py",
         models_root / "nemotron_shortcut" / "attention_metadata.py",
-        models_root / "deepseek_v41" / "ops" / "attention" / "csa2_staged_context.py",
-        models_root / "glm_moe_dsa" / "glm_5_2_nvfp4__sm_107__high_throughput" / "_mla.py",
-        models_root / "glm_moe_dsa" / "glm_5_2_nvfp4__sm_107__low_latency" / "_mla.py",
-        models_root / "minimax_m3" / "minimax_m3_nvfp4__sm_107__tp2" / "modeling.py",
-        models_root / "minimax_m3" / "minimax_m3_nvfp4__sm_107__tp4" / "modeling.py",
-        models_root / "minimax_m3" / "minimax_m3_nvfp4__sm_107__tp8" / "modeling.py",
-        models_root / "minimax_m3" / "minimax_m3_1_flash_nvfp4__sm_107__tp2" / "modeling.py",
-        models_root / "minimax_m3" / "minimax_m3_1_flash_nvfp4__sm_107__tp4" / "modeling.py",
-        models_root / "minimax_m3" / "minimax_m3_1_flash_nvfp4__sm_107__tp8" / "modeling.py",
+        models_root / "qwen4_exp" / "qwen3_8_flash_next_fp8__sm_10x__default" / "modeling.py",
+        models_root / "qwen4_exp" / "qwen3_8_flash_next_nvfp4__sm_10x__default" / "modeling.py",
+        models_root / "qwen4_exp" / "qwen4_35b_a3b_bf16__sm_103__default" / "modeling.py",
+        models_root / "qwen4_exp" / "qwen4_35b_a3b_fp8__sm_103__default" / "modeling.py",
+        models_root / "qwen4_exp" / "qwen4_35b_a3b_nvfp4__sm_10x__default" / "modeling.py",
     )
-    from tensorrt_llm._torch.modeling_v2 import _fmha_selection as fmha_selection_mod
-
-    for path in wired_targets:
+    for path in thop_targets:
         src = path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(path))
-        imported_from_fmha_selection: list[str] = []
-        load_calls: list[ast.Call] = []
+        has_attn_metadata_kw = any(
+            isinstance(node, ast.keyword) and node.arg == "attn_metadata" for node in ast.walk(tree)
+        )
+        assert has_attn_metadata_kw, f"Missing attn_metadata= forwarding in {path}"
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("_fmha_selection"):
-                for alias in node.names:
-                    assert hasattr(fmha_selection_mod, alias.name), (
-                        f"{path} imports nonexistent symbol {alias.name!r} from _fmha_selection"
-                    )
-                    imported_from_fmha_selection.append(alias.name)
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "load_target_fmha_config"
-            ):
-                load_calls.append(node)
-        assert "load_target_fmha_config" in imported_from_fmha_selection, (
-            f"Missing load_target_fmha_config import in {path}"
-        )
-        assert load_calls, f"Missing load_target_fmha_config() call in {path}"
-        for call in load_calls:
-            if call.args:
-                first_arg = call.args[0]
-                assert not (isinstance(first_arg, ast.Name) and first_arg.id == "__file__"), (
-                    f"{path} passes __file__ directly to load_target_fmha_config(); "
-                    "pass Path(__file__).resolve().parent instead"
+                raise AssertionError(
+                    f"Unexpected _fmha_selection import in {path}; thop_attention dispatches automatically"
                 )
-        if "thop_attention(" in src or "thop_attention_kwargs()" in src:
-            assert "attn_metadata=" in src, f"Missing attn_metadata forwarding in {path}"
-        cfg = load_target_fmha_config(path.parent, missing_ok=True)
-        assert isinstance(cfg.attention_kwargs(), dict)
-        assert isinstance(cfg.thop_attention_kwargs(), dict)

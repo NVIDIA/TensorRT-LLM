@@ -30,10 +30,8 @@ input at admission and continues serving text requests.
 from __future__ import annotations
 
 import copy
-import functools
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 import torch
@@ -54,7 +52,6 @@ from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import (
 from tensorrt_llm._torch.attention.backends.utils import create_attention
 from tensorrt_llm._torch.distributed import AllReduceStrategy
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._fmha_selection import load_target_fmha_config
 from tensorrt_llm._torch.models.checkpoints.hf.glm5_next_weight_mapper import glm5_next_is_quantized
 from tensorrt_llm._torch.models.modeling_deepseekv3 import DeepseekV3Gate
 from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
@@ -85,14 +82,6 @@ from . import weights as _weights
 # The GPU architecture this target IS. Routing will not send another one here, but a direct instantiation could,
 # and the certification is per arch.
 _SM = (10, 0)
-
-
-@functools.lru_cache(maxsize=1)
-def _target_fmha_kwargs() -> dict[str, Any]:
-    return load_target_fmha_config(
-        Path(__file__).resolve().parent, missing_ok=True
-    ).attention_kwargs()
-
 
 #: Stock code the generic path runs outside the catalog, declared so it is not consumed silently: every
 #: tensorrt_llm import of this module that computes (this target's unit tests check the list both ways, with
@@ -1020,7 +1009,6 @@ class Glm5NextSparseAttention(nn.Module):
                 index_always_select_tail=self.indexer.always_select_tail,
                 index_head_dim=self.indexer.head_dim,
             ),
-            **_target_fmha_kwargs(),
         )
 
     def project_inputs(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

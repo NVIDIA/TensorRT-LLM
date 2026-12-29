@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Modeling V2 helpers for FMHA library sets, offline perf-table selectors, and op dispatch."""
+"""Modeling V2 dispatcher bridging stateless ``thop_attention`` calls to ``FmhaManager``."""
 
 from __future__ import annotations
 
@@ -21,18 +21,12 @@ import os
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Optional
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
-    FMHA_GLOBAL_SELECTOR_ENV,
-    GlobalFmhaSelector,
-    resolve_perf_table_path,
-)
-from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaCompileCost
+from tensorrt_llm._torch.attention.backends.fmha.global_selector import FMHA_GLOBAL_SELECTOR_ENV
+from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
 from tensorrt_llm._torch.attention.backends.fmha.selection import FmhaSelector
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -46,8 +40,6 @@ from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.functional import AttentionMaskType, PositionEmbeddingType
 from tensorrt_llm.quantization.mode import QuantMode
 
-FMHA_MAX_COMPILE_COST_ENV = "TRTLLM_FMHA_MAX_COMPILE_COST"
-
 _MAX_THOP_DISPATCHER_ENTRIES = 512
 _THOP_DISPATCHER_LOCK = threading.Lock()
 _THOP_DISPATCHER_CACHE: OrderedDict[tuple[Any, ...], tuple[_FlatLayerAdapter, FmhaManager]] = (
@@ -59,156 +51,15 @@ def _env_flag_enabled(env_name: str) -> bool:
     return os.environ.get(env_name, "").strip().lower() in ("1", "true", "yes")
 
 
-def _resolve_compile_cost(
-    max_compile_cost: FmhaCompileCost | str | None,
-) -> FmhaCompileCost:
-    if isinstance(max_compile_cost, FmhaCompileCost):
-        return max_compile_cost
-    raw = (
-        max_compile_cost
-        if max_compile_cost is not None
-        else os.environ.get(FMHA_MAX_COMPILE_COST_ENV, "").strip()
-    )
-    if not raw:
-        return FmhaCompileCost.FAST_JIT
-    normalized = raw.strip().lower()
-    mapping = {
-        "prebuilt": FmhaCompileCost.PREBUILT,
-        "fast_jit": FmhaCompileCost.FAST_JIT,
-        "slow_jit": FmhaCompileCost.SLOW_JIT,
-    }
-    if normalized not in mapping:
-        raise ValueError(
-            f"Unsupported FMHA max_compile_cost {raw!r}; expected one of {sorted(mapping)}."
-        )
-    return mapping[normalized]
-
-
-@dataclass(frozen=True)
-class ModelingV2FmhaConfig:
-    """Resolved FMHA candidate library set and optional global selector for a Modeling V2 target.
-
-    Unpack :meth:`attention_kwargs` into ``create_attention(...)`` or
-    ``TrtllmAttention(...)``, or unpack :meth:`thop_attention_kwargs` into
-    ``thop_attention(...)`` alongside ``attn_metadata`` to configure both the
-    candidate library set and the optional :class:`GlobalFmhaSelector` in one step.
-    """
-
-    fmha_libs: tuple[str | type[Fmha], ...] | None = None
-    fmha_selector: FmhaSelector | None = None
-    use_fmha_libs_env: bool = True
-
-    @property
-    def has_selector(self) -> bool:
-        """Whether this configuration carries an active FMHA selector."""
-        return self.fmha_selector is not None
-
-    def attention_kwargs(self) -> dict[str, Any]:
-        """Return keyword arguments accepted by ``create_attention`` and ``TrtllmAttention``."""
-        return {
-            "fmha_libs": None if self.fmha_libs is None else list(self.fmha_libs),
-            "use_fmha_libs_env": self.use_fmha_libs_env,
-            "fmha_selector": self.fmha_selector,
-        }
-
-    def thop_attention_kwargs(self) -> dict[str, Any]:
-        """Return keyword arguments accepted by ``catalog.attention.thop_attention``."""
-        return {"fmha_config": self}
-
-
-def load_target_fmha_config(
-    target_path: str | Path | None = None,
-    *,
-    fmha_libs: Sequence[str | type[Fmha]] | None = None,
-    extra_libs: Sequence[str | type[Fmha]] = (),
-    use_global_selector: bool | None = None,
-    max_compile_cost: FmhaCompileCost | str | None = None,
-    compile_cost_tie_break_margin: float = 0.02,
-    allow_extrapolation: bool = True,
-    env_fingerprint: str | None = None,
-    use_fmha_libs_env: bool = True,
-    missing_ok: bool = True,
-) -> ModelingV2FmhaConfig:
-    """Build a Modeling V2 target's FMHA library set and optional ``GlobalFmhaSelector``.
-
-    Args:
-        target_path: Optional target directory (accepted for caller symmetry).
-        fmha_libs: Explicit base FMHA candidate list.
-        extra_libs: Target-owned unregistered ``Fmha`` subclasses or library names
-            prepended ahead of ``fmha_libs`` (deduplicated).
-        use_global_selector: Controls wrapping into :class:`GlobalFmhaSelector`
-            (loading packaged default perf tables or ``TRTLLM_FMHA_PERF_TABLE_PATH``
-            when set). ``None`` (default) follows ``TRTLLM_FMHA_GLOBAL_SELECTOR=1``;
-            ``True`` forces it; ``False`` disables it even when env flags are set.
-        max_compile_cost: Maximum allowed JIT compile cost for ``GlobalFmhaSelector``
-            (``FmhaCompileCost`` or ``"prebuilt"`` / ``"fast_jit"`` / ``"slow_jit"``).
-            Defaults to ``TRTLLM_FMHA_MAX_COMPILE_COST`` or ``FmhaCompileCost.FAST_JIT``.
-        compile_cost_tie_break_margin: Relative latency margin within which
-            lower compile-cost backends win ties in ``GlobalFmhaSelector``.
-        allow_extrapolation: Whether ``GlobalFmhaSelector`` may extrapolate beyond
-            sampled ``(batch_size, kv_len)`` table bounds.
-        env_fingerprint: Optional hardware/software fingerprint for perf-table
-            validation.
-        use_fmha_libs_env: Whether ``TLLM_FMHA_LIBS`` environment overrides apply.
-        missing_ok: Reserved compatibility flag (ignored).
-    """
-    del target_path, missing_ok
-
-    enable_global = (
-        _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV)
-        if use_global_selector is None
-        else bool(use_global_selector)
-    )
-
-    base_libs: tuple[str | type[Fmha], ...] | None = (
-        tuple(fmha_libs) if fmha_libs is not None else None
-    )
-
-    if extra_libs:
-        combined: list[str | type[Fmha]] = list(extra_libs)
-        if base_libs is not None:
-            combined.extend(base_libs)
-        deduped: tuple[str | type[Fmha], ...] | None = tuple(dict.fromkeys(combined))
-    else:
-        deduped = base_libs
-
-    selector: FmhaSelector | None = None
-    if enable_global:
-        selector_lib_names = (
-            tuple(lib for lib in deduped if isinstance(lib, str))
-            if deduped is not None and all(isinstance(lib, str) for lib in deduped)
-            else None
-        )
-        selector = GlobalFmhaSelector(
-            perf_table_path=resolve_perf_table_path(),
-            max_compile_cost=_resolve_compile_cost(max_compile_cost),
-            compile_cost_tie_break_margin=compile_cost_tie_break_margin,
-            allow_extrapolation=allow_extrapolation,
-            fmha_libs=selector_lib_names,
-            env_fingerprint=env_fingerprint,
-        )
-
-    return ModelingV2FmhaConfig(
-        fmha_libs=deduped,
-        fmha_selector=selector,
-        use_fmha_libs_env=use_fmha_libs_env,
-    )
-
-
 def should_dispatch_thop_fmha(
     attn_metadata: Any,
-    fmha_config: ModelingV2FmhaConfig | None,
-    fmha_selector: FmhaSelector | None,
-    fmha_libs: Sequence[str | type[Fmha]] | None,
+    fmha_selector: FmhaSelector | None = None,
+    fmha_libs: Sequence[str | type[Fmha]] | None = None,
 ) -> bool:
     """Return True when ``thop_attention`` should dispatch through ``FmhaManager``."""
     if attn_metadata is None:
         return False
     if fmha_selector is not None or fmha_libs is not None:
-        return True
-    if fmha_config is not None and (
-        fmha_config.fmha_selector is not None or fmha_config.fmha_libs is not None
-    ):
         return True
     return _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV)
 
@@ -449,7 +300,6 @@ def dispatch_thop_attention(
     output: torch.Tensor,
     output_sf: Optional[torch.Tensor],
     attn_metadata: Any,
-    fmha_config: ModelingV2FmhaConfig | None,
     fmha_selector: FmhaSelector | None,
     fmha_libs: Sequence[str | type[Fmha]] | None,
     local_layer_idx: int,
@@ -551,19 +401,9 @@ def dispatch_thop_attention(
         else AttentionInputType(attention_input_type)
     )
 
-    resolved_selector = (
-        fmha_selector
-        if fmha_selector is not None
-        else (fmha_config.fmha_selector if fmha_config is not None else None)
+    resolved_libs: tuple[str | type[Fmha], ...] | None = (
+        tuple(fmha_libs) if fmha_libs is not None else None
     )
-    resolved_libs: tuple[str | type[Fmha], ...] | None
-    if fmha_libs is not None:
-        resolved_libs = tuple(fmha_libs)
-    elif fmha_config is not None:
-        resolved_libs = fmha_config.fmha_libs
-    else:
-        resolved_libs = None
-    use_env = fmha_config.use_fmha_libs_env if fmha_config is not None else True
 
     rope_params = RopeParams(
         dim=rope_dim,
@@ -598,8 +438,8 @@ def dispatch_thop_attention(
         skip_correction_threshold=skip_correction_threshold,
         device=q.device,
         fmha_libs=resolved_libs,
-        fmha_selector=resolved_selector,
-        use_fmha_libs_env=use_env,
+        fmha_selector=fmha_selector,
+        use_fmha_libs_env=True,
     )
 
     # Refresh per-call tensor handles on the adapter before selection & launch.
@@ -686,10 +526,7 @@ def dispatch_thop_attention(
 
 
 __all__ = [
-    "FMHA_MAX_COMPILE_COST_ENV",
-    "ModelingV2FmhaConfig",
     "clear_thop_fmha_dispatcher_cache",
     "dispatch_thop_attention",
-    "load_target_fmha_config",
     "should_dispatch_thop_fmha",
 ]

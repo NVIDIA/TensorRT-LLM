@@ -23,32 +23,31 @@ from .flashinfer_sparse_mla import FlashInferSparseMlaFmha
 from .fmha_v2 import FmhaV2Fmha
 from .fp4_mla import Fp4MlaFmha
 from .global_selector import (
-    BUILTIN_FMHA_PERF_TABLES_DIR,
-    FMHA_GLOBAL_BATCH_SIZE_BUCKETS,
-    FMHA_GLOBAL_CACHE_SCHEMA_VERSION,
-    FMHA_GLOBAL_KV_LEN_BUCKETS,
     FMHA_GLOBAL_SELECTOR_ENV,
-    FMHA_PERF_TABLE_PATH_ENV,
-    FMHA_PERF_TABLE_SCHEMA_VERSION,
-    BackendPerfTable,
+    FMHA_MAX_COMPILE_COST_ENV,
     FmhaGlobalDecision,
-    FmhaLatencyCache,
-    FmhaPerfTableStore,
-    FmhaProfileKey,
-    FmhaStaticSignature,
     GlobalFmhaSelector,
-    LatencyPrediction,
-    default_env_fingerprint,
-    default_perf_tables_dir,
-    normalize_batch_size_bucket,
-    normalize_kv_len_bucket,
-    resolve_perf_table_path,
+    resolve_max_compile_cost,
 )
 from .gqa_decode import GqaDecodeFmha
 from .interface import Fmha, FmhaCompileCost, FmhaPhase
 from .mmha import MmhaFmha
 from .msa_decode import MsaDecodeFmha
 from .msa_prefill import MsaPrefillFmha
+from .perf_table import (
+    BUILTIN_FMHA_PERF_TABLES_DIR,
+    FMHA_GLOBAL_BATCH_SIZE_BUCKETS,
+    FMHA_GLOBAL_KV_LEN_BUCKETS,
+    FMHA_PERF_TABLE_PATH_ENV,
+    FMHA_PERF_TABLE_SCHEMA_VERSION,
+    BackendPerfTable,
+    FmhaPerfTableStore,
+    FmhaStaticSignature,
+    LatencyPrediction,
+    default_env_fingerprint,
+    default_perf_tables_dir,
+    resolve_perf_table_path,
+)
 from .phased import FmhaParams, PhasedFmha
 from .prims_ts import PrimsTSFmha
 from .prims_ts_block_sparse import PrimsTSBlockSparseFmha  # noqa: F401
@@ -85,11 +84,11 @@ __all__ = [
     "DEFAULT_FMHA_LIBS",
     "FMHA_BYPASS_PERF_GATE_ENV",
     "FMHA_GLOBAL_BATCH_SIZE_BUCKETS",
-    "FMHA_GLOBAL_CACHE_SCHEMA_VERSION",
     "FMHA_GLOBAL_KV_LEN_BUCKETS",
     "FMHA_GLOBAL_SELECTOR_ENV",
     "FMHA_LIBS",
     "FMHA_LIB_GROUPS",
+    "FMHA_MAX_COMPILE_COST_ENV",
     "FMHA_PERF_TABLE_PATH_ENV",
     "FMHA_PERF_TABLE_SCHEMA_VERSION",
     "FallbackFmha",
@@ -99,11 +98,9 @@ __all__ = [
     "FmhaCls",
     "FmhaCompileCost",
     "FmhaGlobalDecision",
-    "FmhaLatencyCache",
     "FmhaParams",
     "FmhaPerfTableStore",
     "FmhaPhase",
-    "FmhaProfileKey",
     "FmhaSelectionContext",
     "FmhaSelectionTrace",
     "FmhaSelector",
@@ -131,7 +128,6 @@ __all__ = [
     "fmha_lib_name",
     "get_enabled_fmha_lib_classes",
     "is_fmha_perf_gate_bypassed",
-    "normalize_batch_size_bucket",
-    "normalize_kv_len_bucket",
+    "resolve_max_compile_cost",
     "resolve_perf_table_path",
 ]

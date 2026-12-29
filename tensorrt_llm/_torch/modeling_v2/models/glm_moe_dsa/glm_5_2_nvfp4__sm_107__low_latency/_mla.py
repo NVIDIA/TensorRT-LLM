@@ -8,7 +8,6 @@ import functools
 import math
 import os
 import weakref
-from pathlib import Path
 from typing import Dict, Optional, cast
 
 import torch
@@ -53,17 +52,9 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
-from ...._fmha_selection import load_target_fmha_config
 from ._dsa import _get_short_seq_mha_threshold, forward_sparse_attn, forward_sparse_attn_custom_op
 from ._dsa_backend import Glm52DSAAttention
 from ._dsa_custom_ops import create_mla_outputs
-
-
-@functools.lru_cache(maxsize=1)
-def _target_fmha_kwargs() -> dict:
-    return load_target_fmha_config(
-        Path(__file__).resolve().parent, missing_ok=True
-    ).attention_kwargs()
 
 
 def _create_attention(
@@ -132,7 +123,6 @@ def _create_attention(
         sparse_params=sparse_params,
         kv_cache_dtype=kv_cache_dtype,
         skip_correction_threshold=skip_correction_threshold,
-        **_target_fmha_kwargs(),
     )
 
     return attn_cls(

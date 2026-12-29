@@ -31,10 +31,8 @@ A pure decode step of at most 8 requests of at most 8 tokens runs the K3 decode 
 from __future__ import annotations
 
 import copy
-import functools
 import math
 import weakref
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
@@ -43,10 +41,6 @@ from torch import nn
 
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._fmha_selection import (
-    ModelingV2FmhaConfig,
-    load_target_fmha_config,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.attention.mla_rope_append_paged_kv_assign_q import (  # noqa: E501
     mla_rope_append_paged_kv_assign_q,
 )
@@ -89,12 +83,6 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 from .norm import RMSNorm, run_in_parallel
 from .step import DecodeStep
-
-
-@functools.lru_cache(maxsize=1)
-def _family_fmha_config() -> ModelingV2FmhaConfig:
-    return load_target_fmha_config(Path(__file__).resolve().parent, missing_ok=True)
-
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -739,7 +727,6 @@ class K3DecodeMLA(nn.Module):
             max_num_sequences=md.max_num_sequences,
             trtllm_gen_jit_warmup=bool(getattr(md, "trtllm_gen_jit_warmup", False)),
             attn_metadata=md,
-            **_family_fmha_config().thop_attention_kwargs(),
         )
 
     # -- context ------------------------------------------------------------------------------------------------

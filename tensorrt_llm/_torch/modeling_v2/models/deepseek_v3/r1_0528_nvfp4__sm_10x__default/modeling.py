@@ -54,7 +54,6 @@ is the residual the second slot returns.
 import functools
 import math
 import os
-from pathlib import Path
 from typing import Callable, NamedTuple, cast
 
 import torch
@@ -66,10 +65,6 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.attention.weights.mla import MlaAttentionWeights
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
-from tensorrt_llm._torch.modeling_v2._fmha_selection import (
-    ModelingV2FmhaConfig,
-    load_target_fmha_config,
-)
 from tensorrt_llm._torch.modeling_v2._router_index import (
     disable_v2_by_default,
     step_contract_enabled,
@@ -164,11 +159,6 @@ _CACHED_CTX_FIELDS = (
 )
 
 
-@functools.lru_cache(maxsize=1)
-def _target_fmha_config() -> ModelingV2FmhaConfig:
-    return load_target_fmha_config(Path(__file__).resolve().parent, missing_ok=True)
-
-
 def _build_step_args(md: TrtllmAttentionMetadata) -> dict:
     """Project the prepared metadata onto the batch state both MLA attention calls of one
     forward share."""
@@ -196,7 +186,6 @@ def _build_step_args(md: TrtllmAttentionMetadata) -> dict:
         max_num_sequences=md.max_num_sequences,
         force_prepare_spec_dec_tree_mask=md.force_prepare_spec_dec_tree_mask,
         attn_metadata=md,
-        **_target_fmha_config().thop_attention_kwargs(),
     )
 
 

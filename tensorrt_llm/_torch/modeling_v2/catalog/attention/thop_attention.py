@@ -17,7 +17,6 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
 from tensorrt_llm._torch.modeling_v2._fmha_selection import (
-    ModelingV2FmhaConfig,
     dispatch_thop_attention,
     should_dispatch_thop_fmha,
 )
@@ -494,7 +493,6 @@ class ThopAttention(OpWrapper):
         kv_norm_eps: float = 1e-6,
         skip_correction_threshold: float = 0.0,
         attn_metadata: Optional[Any] = None,
-        fmha_config: Optional[ModelingV2FmhaConfig] = None,
         fmha_selector: Optional[Any] = None,
         fmha_libs: Optional[Sequence[Any]] = None,
     ) -> torch.Tensor:
@@ -503,7 +501,7 @@ class ThopAttention(OpWrapper):
         has to have kept its own copy beforehand."""
         if is_mla_enable and q_lora_rank is None:
             raise ValueError("q_lora_rank must be an int for MLA; use 0 when there is no q-LoRA.")
-        if should_dispatch_thop_fmha(attn_metadata, fmha_config, fmha_selector, fmha_libs):
+        if should_dispatch_thop_fmha(attn_metadata, fmha_selector, fmha_libs):
             if dispatch_thop_attention(
                 q=q,
                 k=k,
@@ -511,7 +509,6 @@ class ThopAttention(OpWrapper):
                 output=output,
                 output_sf=output_sf,
                 attn_metadata=attn_metadata,
-                fmha_config=fmha_config,
                 fmha_selector=fmha_selector,
                 fmha_libs=fmha_libs,
                 local_layer_idx=local_layer_idx,

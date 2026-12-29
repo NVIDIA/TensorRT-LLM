@@ -18,7 +18,6 @@ import math
 import os
 import weakref
 from contextlib import nullcontext
-from pathlib import Path
 from typing import Dict, Optional, cast
 
 import torch
@@ -85,15 +84,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.utils.fp4_utils import NVFP4_SF_VEC_SIZE
 
-from ...._fmha_selection import load_target_fmha_config
 from ...._native import namespace_of
-
-
-@functools.lru_cache(maxsize=1)
-def _target_fmha_kwargs() -> dict:
-    return load_target_fmha_config(
-        Path(__file__).resolve().parent, missing_ok=True
-    ).attention_kwargs()
 
 
 def _create_attention(
@@ -165,7 +156,6 @@ def _create_attention(
         sparse_params=sparse_params,
         kv_cache_dtype=kv_cache_dtype,
         skip_correction_threshold=skip_correction_threshold,
-        **_target_fmha_kwargs(),
     )
 
     return attn_cls(
