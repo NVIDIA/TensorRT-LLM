@@ -569,6 +569,10 @@ def test_a_measured_lend_needs_its_sockets_memory(tmp_path, logs):
     donor._meminfo, meminfo = (lambda _node: {}), donor._meminfo
     held = donor._auto_pass()  # a node budget is no room on the socket: retried
     assert held["amount"] == 0 and held["lend_failed"] and donor._auto_lent == 0
+    donor._measured_lending = True  # nor at the final check, read again before the allocation
+    with pytest.raises(shd._NoRoom, match="unreadable"):
+        donor._check_headroom(0, GIB)
+    donor._measured_lending = False
     donor._meminfo = meminfo
     for _ in range(9):  # the first pass is over: a lend needs a slope again
         donor._auto_sample()
@@ -602,11 +606,12 @@ def test_a_reused_pid_and_a_forked_child_do_not_keep_an_entry(tmp_path):
         os._exit(0)
     try:
         os.close(read_end)
+        os.close(ready_write)  # a child that exits early ends the read
         assert os.read(ready_read, 1) == b"1"
         assert "owner" in registry.units()
         os.close(shd.NodeRegistry._held.pop(registry._live_path(unit["live"])))
         assert "owner" not in registry.units()  # while the child still runs
     finally:
-        for fd in (write_end, ready_read, ready_write):
+        for fd in (write_end, ready_read):
             os.close(fd)
         os.waitpid(child, 0)
