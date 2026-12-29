@@ -3118,6 +3118,42 @@ def test_null_layouts_preserve_strict_graph_modes(
 
 
 @pytest.mark.parametrize(
+    ("section", "role"), [("context_servers", "ctx"), ("generation_servers", "gen")]
+)
+@pytest.mark.parametrize("encode_only", [True, False])
+def test_disagg_inherited_graph_mode(
+    schemas: dict[str, dict], tmp_path: Path, section: str, role: str, encode_only: bool
+) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    graph = {"multi_item_seq_lens": None, "sampling_variants": None}
+    values = {"encode_only": encode_only, section: {"cuda_graph_config": graph}}
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    assert validator.is_valid(values) is not encode_only
+
+    workers = extract_disagg_cfg(**copy.deepcopy(values)).server_configs
+    args = next(worker.other_args for worker in workers if worker.type == role)
+    if encode_only:
+        with pytest.raises(ValidationError, match="sampling_variants"):
+            TorchLlmArgs(model=tmp_path, gpus_per_node=1, **args)
+    else:
+        config = TorchLlmArgs(model=tmp_path, gpus_per_node=1, **args).cuda_graph_config
+        assert config is not None and config.mode == "decode"
+
+
+def test_disagg_conflicting_encode_only(schemas: dict[str, dict]) -> None:
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    values = {"encode_only": True, "context_servers": {"encode_only": False}}
+    assert not Draft202012Validator(schemas[generator.DISAGG_SCHEMA]).is_valid(values)
+    with pytest.raises(ValueError, match="Parameter encode_only"):
+        extract_disagg_cfg(**values)
+
+
+@pytest.mark.parametrize(
     ("layouts", "valid"),
     [
         ([[65535, 4]], True),

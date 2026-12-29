@@ -286,6 +286,14 @@ def _encoder_parallel_launch_rules() -> list[dict]:
     ]
 
 
+def _multi_item_encoder_graph() -> dict:
+    """With encode_only, even a null layout selects the encoder graph validator."""
+    return {
+        "if": {"type": "object", "required": ["multi_item_seq_lens"]},
+        "then": {"$ref": "#/$defs/EncodeCudaGraphConfig"},
+    }
+
+
 def _launch_rules() -> list[dict]:
     """Top-level rules for DWDP, encoder parallelism, graph mode and deferred release.
 
@@ -375,14 +383,7 @@ def _launch_rules() -> list[dict]:
         },
         {
             "if": _is_set_to("encode_only", {"const": True}),
-            "then": {
-                "properties": {
-                    "cuda_graph_config": {
-                        "if": {"type": "object", "required": ["multi_item_seq_lens"]},
-                        "then": {"$ref": "#/$defs/EncodeCudaGraphConfig"},
-                    }
-                }
-            },
+            "then": {"properties": {"cuda_graph_config": _multi_item_encoder_graph()}},
         },
         {
             "if": _is_set_to("kv_cache_config", defer),
@@ -1101,7 +1102,8 @@ def generate_disagg_schema() -> dict:
 
     orchestrator = _schema_for(extract_disagg_cfg, schema)["properties"]
     # Update these refinements when extract_disagg_cfg() changes its untyped mapping inputs.
-    for name in ("context_servers", "generation_servers"):
+    roles = ("context_servers", "generation_servers")
+    for name in roles:
         orchestrator[name] = _nullable({"$ref": "#/$defs/DisaggServerBlock"})
     # PooledLoadBalancingRouter refuses the context role.
     orchestrator["context_servers"]["anyOf"][0] = {
@@ -1127,6 +1129,20 @@ def generate_disagg_schema() -> dict:
         "maximum": (1 << DISAGG_NODE_ID_BITS) - 1,
     }
     properties.update(orchestrator)
+    # extract_disagg_cfg inherits top-level options and rejects conflicting duplicates.
+    schema["$defs"]["DisaggEncoderOptions"] = {
+        "properties": {
+            "encode_only": {"const": True},
+            "cuda_graph_config": _multi_item_encoder_graph(),
+        }
+    }
+    encoder_options = {"$ref": "#/$defs/DisaggEncoderOptions"}
+    schema["allOf"].append(
+        {
+            "if": _is_set_to("encode_only", {"const": True}),
+            "then": {"properties": {role: encoder_options for role in roles}},
+        }
+    )
     # Mirror extract_disagg_cfg(): output-length prediction needs the context-first schedule.
     schema.setdefault("allOf", []).append(
         {
