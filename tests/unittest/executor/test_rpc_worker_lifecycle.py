@@ -46,6 +46,24 @@ def _client(app: object) -> Iterator[RPCClient]:
             yield client
 
 
+def test_rpc_reply_authenticates_before_restoring_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.executor.ipc import HmacVerificationError
+    from tensorrt_llm.executor.rpc import rpc_server
+
+    with _client(object()) as client:
+        channel = client._client_socket
+        error = rpc_server._handler_error(FileNotFoundError("missing"), RPCError)
+        frame = channel._prepare_data(RPCResponse("req", result=None, error=error))
+        restore = Mock(wraps=rpc_server._restore_cause)
+        monkeypatch.setattr(rpc_server, "_restore_cause", restore)
+        with pytest.raises(HmacVerificationError):
+            channel._parse_data(frame[:-1] + bytes([frame[-1] ^ 1]))
+        restore.assert_not_called()
+        reply = channel._parse_data(frame)
+        restore.assert_called_once()
+        assert isinstance(reply.error.cause, FileNotFoundError)
+
+
 @pytest.mark.asyncio
 async def test_only_registered_controls_receive_callbacks_and_errors_decode() -> None:
     class App:

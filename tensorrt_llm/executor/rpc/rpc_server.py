@@ -4,7 +4,7 @@
 import asyncio
 import inspect
 import os
-import pickle
+import pickle  # nosec B403
 import threading
 import time
 import traceback
@@ -33,9 +33,10 @@ def _error_message(error: BaseException) -> str:
 
 def _restore_cause(data: bytes, message: str) -> Exception:
     """Decode the cause separately so a broken constructor cannot lose the reply."""
+    # Only trusted peers may hold the RPC key. ZeroMqQueue authenticates
+    # the entire reply before decoding it, including these nested bytes.
     try:
-        error = pickle.loads(
-            data)  # nosec B301 - part of the authenticated RPC reply
+        error = pickle.loads(data)  # nosec B301
         if isinstance(error, Exception):
             return error
     except (Exception, asyncio.CancelledError):
