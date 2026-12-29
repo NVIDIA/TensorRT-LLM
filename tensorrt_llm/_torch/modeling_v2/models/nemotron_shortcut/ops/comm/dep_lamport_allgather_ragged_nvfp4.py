@@ -16,7 +16,7 @@ from ...kernels.comm.dep_lamport import dep_lamport_allgather_ragged_nvfp4 as _l
 
 
 class DepLamportAllgatherRaggedNvfp4(OpWrapper):
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="ragged DEP NVFP4 AG", spec=dict(sizes=[3, 1], latent=128, topk=6)),
         Cell(why="ragged DEP NVFP4 AG empty rank", spec=dict(sizes=[4, 0], latent=128, topk=6)),

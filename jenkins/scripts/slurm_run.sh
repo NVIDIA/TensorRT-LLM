@@ -14,6 +14,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Wrap the script body in a brace group so Bash parses the full file before execution.
+# This prevents mid-script read errors if the shared filesystem changes while pytest runs.
+{
 # Set up error handling
 set -xEeuo pipefail
 trap 'rc=$?; echo "Error in file ${BASH_SOURCE[0]} on line $LINENO: $BASH_COMMAND (exit $rc)"; exit $rc' ERR
@@ -42,7 +45,7 @@ cd $resourcePathNode
 llmSrcNode=$resourcePathNode/TensorRT-LLM/src
 
 # Only the first process will set the git config
-if [ $SLURM_PROCID -eq 0 ]; then
+if [ $SLURM_PROCID -eq 0 ] && command -v git >/dev/null 2>&1; then
     # Update HOME/.gitconfig
     if ! git config --global --get-all safe.directory | grep -Fxq "*"; then
         git config --global --add safe.directory "*"
@@ -128,6 +131,14 @@ if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || \
             unset "$v"
         fi
     done
+fi
+
+if [[ -n "${SANITY_MODE:-}" ]]; then
+    export OMPI_ALLOW_RUN_AS_ROOT=1
+    export OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export PRTE_ALLOW_RUN_AS_ROOT=1
+    export PRTE_ALLOW_RUN_AS_ROOT_CONFIRM=1
+    export PMIX_HOSTNAME=mpi-node0
 fi
 
 # The install lock in slurm_install.sh lives under $resourcePathNode (/tmp), so it
@@ -242,3 +253,4 @@ fi
 
 echo "Rank${SLURM_PROCID} Final Slurm run finished execution with exit code $pytest_exit_code"
 exit $pytest_exit_code
+}

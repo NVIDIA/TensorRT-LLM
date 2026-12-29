@@ -83,6 +83,7 @@ def _bare_executor():
     )
     executor._perf_metrics = PerfMetricsCollector()
     executor.perf_manager = SimpleNamespace(take_encoder_gpu_times_ms=lambda: [])
+    executor._mm_encoder_reuse_cache = None
     executor._profile_manager = PyExecutorProfileManager(executor)
     return executor
 

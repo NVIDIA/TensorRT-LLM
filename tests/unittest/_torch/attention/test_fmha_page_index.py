@@ -65,6 +65,7 @@ def test_phased_fmha_uses_v2_page_index_upper_bound(per_layer: bool, expansion: 
     assert calls == [(7, Role.KEY), (7, Role.KEY)]
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("kv_factor", [1, 2])
 def test_phased_fmha_uses_remaining_v1_selected_pool_extent(kv_factor: int) -> None:
     calls: list[int] = []
@@ -101,6 +102,7 @@ def test_phased_fmha_uses_remaining_v1_selected_pool_extent(kv_factor: int) -> N
     assert calls == [4]
 
 
+@pytest.mark.cpu_only
 def test_phased_fmha_rejects_unknown_kv_cache_manager_type() -> None:
     fmha = object.__new__(TrtllmGenFmha)
     fmha.kv_factor = 2
@@ -112,6 +114,7 @@ def test_phased_fmha_rejects_unknown_kv_cache_manager_type() -> None:
         fmha._get_total_num_blocks(metadata)
 
 
+@pytest.mark.cpu_only
 def test_multi_ctas_kv_counter_size_covers_beam_expanded_batch() -> None:
     # The kernel keeps one counter per head per decoder sequence. Sizing off the
     # request count alone under-allocates under beam search, but only once the
@@ -122,6 +125,7 @@ def test_multi_ctas_kv_counter_size_covers_beam_expanded_batch() -> None:
     assert get_multi_ctas_kv_counter_size(num_heads, batch * beam, sm_count) >= needed
 
 
+@pytest.mark.cpu_only
 def test_multi_ctas_kv_counter_size_keeps_multi_processor_floor() -> None:
     num_heads, batch, sm_count = 6, 1, 148
     assert get_multi_ctas_kv_counter_size(num_heads, batch, sm_count) >= (
@@ -274,6 +278,7 @@ def _cute_dsl_mla_helix_support(
     return fmha._is_supported_with_reason(q, attn, metadata, forward_args)
 
 
+@pytest.mark.cpu_only
 def test_cute_dsl_mla_rejects_h96_mixed_batch(monkeypatch: pytest.MonkeyPatch) -> None:
     """The generation slice of a mixed H96 batch must decline CuTe DSL."""
     q = torch.empty((1, 96 * 576), dtype=torch.bfloat16)
@@ -311,6 +316,7 @@ def test_cute_dsl_mla_rejects_h96_mixed_batch(monkeypatch: pytest.MonkeyPatch) -
     assert reason == "CuTe DSL MLA FMHA only supports decode-only batches."
 
 
+@pytest.mark.cpu_only
 def test_cute_dsl_mla_accepts_single_token_helix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -321,6 +327,7 @@ def test_cute_dsl_mla_accepts_single_token_helix(
     assert supported, reason
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("seq_len_q", "softmax_stats", "reason"),
     [
