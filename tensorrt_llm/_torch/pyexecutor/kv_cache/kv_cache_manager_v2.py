@@ -981,6 +981,25 @@ def _prefix_digests(words: bytes, prefix_lengths: Iterable[int]) -> Dict[int, by
     return digests
 
 
+def _has_droppable_lifecycles(init_config: KVCacheManagerConfigPy) -> bool:
+    """Return True if native planCommittedBlockDrop can plan a page drop.
+
+    Mirrors native ``KvCache::planCommittedBlockDrop``, which skips private
+    and full-attention lifecycles. Request regions are always ``PRIVATE``.
+    """
+    for layer in init_config.layers:
+        is_full_attn = isinstance(layer, AttentionLayerConfig) and layer.sliding_window_size is None
+        for buf in layer.buffers:
+            effective_policy = (
+                buf.reuse_policy if buf.reuse_policy is not None else layer.reuse_policy
+            )
+            if effective_policy == ReusePolicy.PRIVATE:
+                continue
+            if not is_full_attn:
+                return True
+    return False
+
+
 @dataclass(slots=True)
 class _RetainedTurn:
     """A completed conversation turn whose committed state is still retained."""
@@ -4626,17 +4645,30 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"is disabled: {blocker}"
                 )
 
-        enable_conversation_manager = (
+        per_conversation_requested = (
             self.enable_block_reuse
             and self.block_reuse_policy == BlockReusePolicy.PER_CONVERSATION
             and self._can_publish_block_reuse
         )
+        has_droppable_lifecycles = per_conversation_requested and _has_droppable_lifecycles(
+            self.kv_cache_manager_py_config
+        )
+        if (
+            per_conversation_requested
+            and not has_droppable_lifecycles
+            and not self.is_draft
+            and not self.is_estimating_kv_cache
+        ):
+            logger.info(
+                "block_reuse_config.policy=per_conversation has no effect without "
+                "sliding-window or recurrent lifecycles; skipping ConversationManager."
+            )
         self.conversation_manager = (
             ConversationManager(
                 block_reuse_config.max_num_turns,
                 drop_extended_turns=block_reuse_config.drop_extended_turns,
             )
-            if enable_conversation_manager
+            if has_droppable_lifecycles
             else None
         )
         # Commit the SWA window where a prompt leaves the radix tree; see
