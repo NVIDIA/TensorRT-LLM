@@ -147,7 +147,9 @@ def test_reuse_acquires_both_credits_even_on_probe_hits(module: ast.Module) -> N
         )
     ]
     pv, source, meta = map(_statement_call, drain.body[-3:])
-    assert [_barrier_base(c.args[0]) for c in (pv, source, meta)] == ["11", "6", "DS_BAR_META_FREE"]
+    assert _arg(pv, 0) == "bars.subview(ctm.Int32(11) + pair_id)"
+    assert _arg(source, 0) == "bars.subview(6)"
+    assert _arg(meta, 0) == "bars.subview(DS_BAR_META_FREE)"
     assert all(_arg(c, 1) == "drain_phase" for c in (pv, source, meta))
     assert _callee(meta) == "_ds_wait_cluster"
     allowed_spins.update((pv, source))
