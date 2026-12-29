@@ -284,6 +284,8 @@ CASES = [
           model=dict(moe_backend="MEGAMOE_CUTEDSL"), args=_megamoe()),
     _case("sm107-dep16-unresolved", "dep8", "resolved MEGAMOE_CUTEDSL", spec=None, mapping=_DEP16,
           sm=_SM107, model=dict(moe_backend="TRTLLM"), args=_megamoe()),
+    _case("sm103-tep16", "tep8", spec=_EMBEDDED, mapping=_TEP16),
+    _case("sm103-tep16-unbound-draft", "tep8", "embedded DSpark", mapping=_TEP16),
     _case("sm107-tep16", "tep8", spec=_EMBEDDED, mapping=_TEP16, sm=_SM107),
     _case("sm107-dep16-fused-shared", "dep8", "separate shared expert", spec=None,
           mapping=_DEP16, sm=_SM107, model=dict(moe_backend="MEGAMOE_CUTEDSL"),
@@ -572,9 +574,10 @@ def test_routing(case, monkeypatch, tmp_path):
     monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
     for name, value in case["env"].items():
         monkeypatch.setenv(name, value)
-    if case["sm"] == _SM107:
+    if case["sm"] == _SM107 or case["mapping"] == _TEP16:
         monkeypatch.setattr("tensorrt_llm._utils.mpi_disabled", lambda: False)
         monkeypatch.setattr("tensorrt_llm.mapping.mpi_disabled", lambda: False)
+    if case["sm"] == _SM107:
         monkeypatch.setattr(
             "tensorrt_llm._torch.cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE", True
         )

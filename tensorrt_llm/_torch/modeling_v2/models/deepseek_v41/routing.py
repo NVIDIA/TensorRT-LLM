@@ -18,8 +18,10 @@ with the encoder on. With ``disable_mm_encoder`` on, every target routes to its
 text class, which refuses a context request that carries image input
 (``image_input.py``).
 
-SM103 and SM107 run the NVFP4 checkpoint. RTX PRO 6000 (sm120) runs the native
-release, whose routed experts are MXFP4, on one target: four ranks of one node,
+SM103 and SM107 run the NVFP4 checkpoint. On both, ``tep8_moe_tp4_ep2`` also serves
+TP16 as two TP8 attention replicas over MoE TP4 x EP4 (four GPUs a tray, text input,
+speculative decoding only with an embedded DSpark draft). RTX PRO 6000 (sm120) runs the
+native release, whose routed experts are MXFP4, on one target: four ranks of one node,
 tensor-parallel attention, the experts split moe_tp2 x moe_ep2.
 """
 
@@ -203,13 +205,23 @@ def route(
     )
     # Which target the layout names; then that target's refusal list (``limits.py``) decides whether it runs this
     # deployment: every engine setting it does not implement is a reason, and ``NoTarget`` names them all.
-    if sm107:
-        from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+    # TP16 as two TP8 attention replicas over MoE TP4 x EP4: the tep8 target, on SM103 and SM107
+    attention_replicas = (
+        not sm120
+        and not mapping.enable_attention_dp
+        and mapping.world_size == mapping.tp_size == 16
+        and mapping.moe_tp_size == mapping.moe_ep_size == 4
+        and mapping.gpus_per_node == 4
+    )
+    if sm107 or attention_replicas:
+        platform = "SM107" if sm107 else "SM103 TP16"
+        if sm107:
+            from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 
-        if not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
-            raise NoTarget("SM107 requires the Rubin CuTe DSL helpers")
+            if not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+                raise NoTarget("SM107 requires the Rubin CuTe DSL helpers")
         if images or bounded_replay_on_generation(model_config, llm_args):
-            raise NoTarget("SM107 requires text input without remote-tail replay")
+            raise NoTarget(f"{platform} requires text input without remote-tail replay")
         # The engine quantization policy normalizes block sizes. Use the checkpoint metadata here.
         quant = text.to_dict().get("quantization_config") or {}
         if (
@@ -217,32 +229,27 @@ def route(
             or quant.get("weight_block_size") not in (None, [32, 32], (32, 32))
             or quant.get("scale_fmt") not in (None, "ue8m0")
         ):
-            raise NoTarget("SM107 requires 32x32 UE8M0 checkpoint scales")
+            raise NoTarget(f"{platform} requires 32x32 UE8M0 checkpoint scales")
         spec = model_config.spec_config
         if spec is not None:
             if not spec.spec_dec_mode.is_dspark() or not spec.draft_is_embedded_in_target:
-                raise NoTarget("SM107 requires an embedded DSpark draft")
+                raise NoTarget(f"{platform} requires an embedded DSpark draft")
             if (
                 model_config.quant_config is None
                 or model_config.quant_config.quant_algo != QuantAlgo.FP8_BLOCK_SCALES
             ):
-                raise NoTarget("SM107 DSpark requires native FP8 block scales")
+                raise NoTarget(f"{platform} DSpark requires native FP8 block scales")
         if adp and mapping.world_size == 2:
             name, refused = "dep2", dep2_refused(model_config, llm_args, sm_version=107)
         elif adp and mapping.world_size == 16 and _is_megamoe(model_config, llm_args):
             if not _is_megamoe(model_config, None):
                 raise NoTarget("SM107 DEP16 requires a resolved MEGAMOE_CUTEDSL backend")
             name, refused = "dep", dep_refused(model_config, llm_args, sm_version=107)
-        elif (
-            not mapping.enable_attention_dp
-            and mapping.world_size == mapping.tp_size == 16
-            and mapping.moe_tp_size == mapping.moe_ep_size == 4
-            and mapping.gpus_per_node == 4
-        ):
+        elif attention_replicas:
             from tensorrt_llm._utils import mpi_disabled
 
             if mpi_disabled():
-                raise NoTarget("SM107 attention replicas require MPI")
+                raise NoTarget(f"{platform} attention replicas require MPI")
             name, refused = "tep8", tep8_refused(model_config, llm_args)
         else:
             raise NoTarget(f"Unsupported SM107 layout or MoE backend for {split}")

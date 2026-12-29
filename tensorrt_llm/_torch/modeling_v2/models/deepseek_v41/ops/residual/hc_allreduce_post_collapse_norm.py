@@ -38,9 +38,10 @@ class HcAllreducePostCollapseNorm(OpWrapper):
     then reduces it as a bf16 partial, so the result is bit-equal to that GEMM followed by this op. SM107's fused launch
     (1..6 rows, 2, 4 or 8 ranks) sums the O-B's products in another FP32 order (within a bf16 ulp of the GEMM's).
 
-    On SM103 a workspace with `sm103_six_rows` (`MnnvlLamportAllReduce.enable_sm103_six_rows`, eight ranks over the
+    On SM103 a workspace with `sm103_six_rows` (`MnnvlLamportAllReduce.enable_sm103_six_rows`: 8 or 16 ranks over the
     fabric) runs six rows on the same fused kernels: the MoE partial on the rsar launch (within a bf16 ulp of the
-    family's launch) and the deferred O-B with the NVFP4 copy on the obar launch (its O-B K over two warps).
+    family's launch) and, on 8 ranks, the deferred O-B with the NVFP4 copy on the obar launch (its O-B K over two
+    warps).
     """
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
@@ -95,6 +96,10 @@ class HcAllreducePostCollapseNorm(OpWrapper):
         Cell(
             why="SM103 TP8 LL decode: six MoE rows on the six-row MoE-finalize launch, 8 ranks over two trays",
             spec=dict(n=6, d=5120, world=16, tp=8, moe=True, sm103_six_rows=True, arch=Arch.SM_103),
+        ),
+        Cell(
+            why="SM103 TP16 LL decode: six MoE rows on the six-row MoE-finalize launch, 16 ranks over four trays",
+            spec=dict(n=6, d=5120, world=16, moe=True, sm103_six_rows=True, arch=Arch.SM_103),
         ),
         Cell(
             why=(

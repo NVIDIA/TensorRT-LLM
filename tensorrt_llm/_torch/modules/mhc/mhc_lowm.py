@@ -499,21 +499,22 @@ class MnnvlLamportAllReduce:
         self.obar_ring = _obar_ring(mapping) if _obar_capable(self.nranks) else None
 
     def enable_sm103_six_rows(self) -> None:
-        """Let this SM103 group of eight ranks take the six-row MoE-finalize (rsar) and deferred-O-B (obar) boundaries:
-        compiled now on every rank, collectively, before any capture."""
+        """Let this SM103 group of 8 or 16 ranks take the six-row MoE-finalize boundary (rsar), and a group of 8 also
+        the deferred-O-B one (obar): compiled now on every rank, collectively, before any capture."""
         from ...distributed.ops import _mnnvl_workspace_all_succeeded
         from ...kernels.blackwell.mhc import rsar
 
-        if self.nranks != 8 or get_sm_version() != 103:
-            raise ValueError("the six-row boundaries need SM103 and eight ranks")
-        ring = _obar_ring(self.mapping)
+        if self.nranks not in (8, 16) or get_sm_version() != 103:
+            raise ValueError("the six-row boundaries need SM103 and 8 or 16 ranks")
+        ring = _obar_ring(self.mapping) if self.nranks == 8 else None
+        comm = ring["comm"] if ring is not None else self._workspace["comm"]
         error = None
         try:
             for bf16 in (True, False):
                 rsar.prime(self.nranks, 6, bf16, _ENABLE_PDL)
         except RuntimeError as exc:
             error = exc
-        if not _mnnvl_workspace_all_succeeded(ring["comm"], error is None):
+        if not _mnnvl_workspace_all_succeeded(comm, error is None):
             raise RuntimeError("a rank failed to compile the six-row MoE boundary") from error
         self.obar_ring = ring
         self.sm103_six_rows = True
@@ -1052,8 +1053,8 @@ def _rsar_boundary(
         from tensorrt_llm.logger import logger
 
         logger.info_once(
-            f"SM103 mHC captured the six-row TP8 MoE boundary with {scales.dtype} scales",
-            key="sm103_tp8_rsar",
+            f"SM103 mHC captured the six-row TP{allreduce.nranks} MoE boundary with {scales.dtype} scales",
+            key=f"sm103_tp{allreduce.nranks}_rsar",
         )
     return True
 

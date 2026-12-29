@@ -21,6 +21,10 @@ experts and the engram tables are sharded, and each rank runs its share of the s
 TP piece of its intermediate width, or a shard scaled by `shards / tp`) and adds it to its routed partial sum before
 the layer's one all-reduce, which sums both.
 
+The same ModelCore serves TP16 on SM103 and SM107 (`tensor_parallel_size: 16`, `moe_expert_parallel_size: 4`): two
+identical TP8 attention replicas (`ModelingV2Core.attn_mapping`), each with its own attention, head and draft, over
+the experts split 4-way tensor x 4-way expert parallel, whose MoE-finalize boundary sums all 16 ranks.
+
 Composition. Attention (`attention.py`), the routed experts, the shared expert, the Hyper-Connection mixes,
 the clamped SwiGLU and the engram gate are built from entries: the family's own (`models/deepseek_v41/ops/
 {attention,residual,moe,engram}`: `csa2_*`, `hc_*`, `dsv4_router_logits`, `dsv4_route_nvfp4_quant`,
@@ -1107,15 +1111,16 @@ class _Layer(nn.Module):
         lamport_fc2: Optional[torch.Tensor] = None,
         dd_cluster16: bool = False,
         sm103: bool = False,
+        tp16_ll_decode: bool = False,
     ) -> None:
         """`lamport_fc2`: the model's Lamport FC2 buffer (`lowm_lamport_buffer`), or None. `sm103`: the GPU is SM103
-        (`ModelingV2Core.sm103`)."""
+        (`ModelingV2Core.sm103`). `tp16_ll_decode`: the low-latency decode of the TP16 layout on SM103
+        (`ModelingV2Core.tp16_replicas` and `ll_decode`)."""
         if isinstance(self.shared, _SharedExpert):
             self.shared.post_load()
-        if (
-            not self.count_shared
-            and isinstance(self.shared, K32SharedExpert)
-            and self.shared.piece is not None
+        if not self.count_shared and (
+            (isinstance(self.shared, K32SharedExpert) and self.shared.piece is not None)
+            or (isinstance(self.shared, _SharedExpert) and tp16_ll_decode)
         ):
             self._zero_shared = torch.zeros(
                 SHARED_LOWM_MAX_ROWS,
@@ -1770,11 +1775,22 @@ class ModelingV2Core(DecoderModel):
 
     def _configure_mhc_boundaries(self, lamport, attn_lamport) -> None:
         """At load, before any capture: an SM103 generation server whose decode graphs run six rows takes the six-row
-        MoE-finalize (rsar) and deferred O-B (obar) boundary kernels on the fabric workspace of its TP8 group."""
+        MoE-finalize (rsar) and deferred O-B (obar) boundary kernels on the fabric workspace of its TP8 group; in TP16,
+        the low-latency decode takes them on the 16 ranks of the experts and the 8 of each attention replica."""
         if not (self.sm103 and self.generation_role and self.six_rows):
             return
-        if lamport is attn_lamport and lamport.mnnvl and lamport.nranks == 8:
+        if lamport is attn_lamport:
+            if lamport.mnnvl and lamport.nranks == 8:
+                lamport.enable_sm103_six_rows()
+        elif (
+            self.tp16_replicas
+            and self.ll_decode
+            and lamport is not None
+            and lamport.mnnvl
+            and attn_lamport.mnnvl
+        ):
             lamport.enable_sm103_six_rows()
+            attn_lamport.enable_sm103_six_rows()
 
     def serve_images(self) -> None:
         """Called by the image model (`DeepseekV41ImageModel`) before the weights load: allocate `gate_bias_vl`."""
@@ -1830,7 +1846,14 @@ class ModelingV2Core(DecoderModel):
             else None
         )
         for layer in self.layers:
-            layer.post_load(lamport, attn_lamport, lamport_fc2, dd_cluster16, self.sm103)
+            layer.post_load(
+                lamport,
+                attn_lamport,
+                lamport_fc2,
+                dd_cluster16,
+                self.sm103,
+                self.tp16_replicas and self.ll_decode,
+            )
             if layer.engram is not None:
                 layer.engram.table.post_load_weights()  # an importer of a node-shared table waits for its owner
         logger.info(
