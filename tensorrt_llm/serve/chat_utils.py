@@ -239,7 +239,7 @@ async def _load_request_media(media_io: BaseMediaIO, url: str) -> Any:
     """
     if is_local_media_url(url):
         return await media_io.async_load_allowed_local_file(url)
-    return await media_io.async_load(url)
+    return await media_io.with_base64_limit().async_load(url)
 
 
 def _parse_chat_message_content_mm_part(
@@ -329,9 +329,10 @@ def parse_chat_message_content_part(
         audio_io = _make_media_io("audio",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
-        return MultimodalData(modality="audio",
-                              data=audio_io.async_load(audio_url),
-                              is_embedding=False)
+        return MultimodalData(
+            modality="audio",
+            data=audio_io.with_base64_limit().async_load(audio_url),
+            is_embedding=False)
 
     raise NotImplementedError(f"Unknown part type: {part_type}")
 

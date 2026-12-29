@@ -17,6 +17,7 @@ import grpc
 from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.inputs.media_io import (
     AudioMediaIO,
+    BaseMediaIO,
     ImageMediaIO,
     MediaFetchError,
     VideoMediaIO,
@@ -526,8 +527,9 @@ async def _load_media_item(
             raise ValueError(f"media[{index}].raw_bytes could not be decoded: {error}") from error
 
     value = item.url if source == "url" else item.data_uri
+    loader = media_io.with_base64_limit() if isinstance(media_io, BaseMediaIO) else media_io
     try:
-        return await media_io.async_load(value)
+        return await loader.async_load(value)
     except MediaFetchError as error:
         raise MediaUnavailableError(
             f"media[{index}].{source} is temporarily unavailable: {error}"

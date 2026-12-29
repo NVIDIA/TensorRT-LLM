@@ -2168,6 +2168,10 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
         """Decode media from raw bytes."""
         ...
 
+    def with_base64_limit(self) -> Self:
+        """Return a loader whose `load_base64` enforces `_MAX_RESPONSE_BYTES`."""
+        return self
+
     def load_base64(self, media_type: str, data: str) -> _MediaT:
         """Decode base64 media of at most the encoded size limit."""
         return self.load_bytes(_decode_base64_with_limit(data))
@@ -2294,6 +2298,8 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
 
     # Whether a loaded image carries the digest of its encoded bytes.
     _sourced = False
+    # Whether `load_base64` enforces `_MAX_RESPONSE_BYTES`.
+    _limit_base64 = False
 
     def sourced(self) -> Self:
         """Return a copy whose images carry the digest of their encoded bytes.
@@ -2303,6 +2309,12 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
         """
         loader = copy.copy(self)
         loader._sourced = True
+        return loader
+
+    def with_base64_limit(self) -> Self:
+        """Return a copy whose `load_base64` enforces `_MAX_RESPONSE_BYTES`."""
+        loader = copy.copy(self)
+        loader._limit_base64 = True
         return loader
 
     def load_bytes(self, data: bytes) -> Union[Image.Image, torch.Tensor, np.ndarray, ImageData]:
@@ -2324,6 +2336,8 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
     def load_base64(
         self, media_type: str, data: str
     ) -> Union[Image.Image, torch.Tensor, np.ndarray]:
+        if self._limit_base64:
+            return super().load_base64(media_type, data)
         return self.load_bytes(base64.b64decode(data))
 
 
