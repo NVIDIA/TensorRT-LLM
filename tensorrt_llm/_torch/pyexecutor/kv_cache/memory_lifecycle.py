@@ -70,6 +70,12 @@ class MemoryRegionLifecycle:
         for entry in self._participants.values():
             entry.validate_sleep_ownership()
 
+    def check_sleep_peers(self) -> None:
+        for entry in self._participants.values():
+            check = getattr(entry, "check_sleep_peers", None)
+            if check is not None:
+                check()
+
     def prepare(self) -> None:
         for entry in self._participants.values():
             entry.prepare_sleep()

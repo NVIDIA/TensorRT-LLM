@@ -1485,7 +1485,11 @@ class BaseWorker(GenerationExecutor):
                     if (action == _SleepWakeupAction.SLEEP
                             and len(prepare_acks) == len(prepared_ranks)):
                         self._validate_sleep_config(tags)
-                        self._validate_memory_release(tags)
+                        if errors and getattr(self.engine, "check_sleep_peers",
+                                              None) is not None:
+                            self.engine.check_sleep_peers(tags)
+                        else:
+                            self._validate_memory_release(tags)
 
                 if not errors and (has_mnnvl_resources or rebuild_regions
                                    ) and action == _SleepWakeupAction.WAKEUP:

@@ -53,6 +53,9 @@ class KvTransportSleepAdapter:
     def validate_sleep_ownership(self) -> None:
         self._tx.validate_sleep_ownership()
 
+    def check_sleep_peers(self) -> None:
+        self._tx._transfer_worker.check_sleep_peers()
+
     def prepare_sleep(self) -> None:
         """Run with the executor parked, before any irreversible resource release."""
         self.validate_sleep_ownership()
@@ -404,7 +407,7 @@ class SleepWriterTracker:
     def wait_for_retirement(self, receiver: Receiver, deadline: float) -> None:
         while True:
             if self.pending:
-                receiver._drain_writer_rejections()
+                receiver._drain_writer_rejections(drain_all=True)
             with self._changed:
                 self.check_overflow()
                 if not self.pending:

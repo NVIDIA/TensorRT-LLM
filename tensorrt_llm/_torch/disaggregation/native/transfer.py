@@ -5935,14 +5935,18 @@ class Receiver(ReceiverBase):
 
     _next_rejection_poll = 0.0
 
-    def _drain_writer_rejections(self) -> None:
+    def _drain_writer_rejections(self, *, drain_all: bool = False) -> None:
         """Process stale-writer replies on the executor-owned publication sockets."""
-        now = time.monotonic()
-        if now < self._next_rejection_poll:
-            return
-        self._next_rejection_poll = now + 0.05
+        if not drain_all:
+            now = time.monotonic()
+            if now < self._next_rejection_poll:
+                return
+            self._next_rejection_poll = now + 0.05
         for endpoint, dealer in list(self._dealers.items()):
-            for _ in range(32):
+            remaining = None if drain_all else 32
+            while remaining is None or remaining > 0:
+                if remaining is not None:
+                    remaining -= 1
                 frames = dealer.try_receive()
                 if not frames or not isinstance(frames, list):
                     break
@@ -8148,13 +8152,20 @@ class TransferWorker:
             or getattr(sender, "_shutdown_requested", False) is True
         )
 
-    def _require_no_fabric_export(self, refusal: type[Exception] = RuntimeError) -> None:
+    def _require_no_fabric_export(
+        self, refusal: type[Exception] = RuntimeError, *, latch: bool = True
+    ) -> None:
         """Refuse KV sleep if this rank's KV pools were exported for peer fabric imports."""
         receiver = self._receiver
         with receiver._fabric_export_lock:
             if receiver._registrar.self_rank_info.fabric_export:
                 raise refusal("KV sleep refused while peers may hold imported KV fabric mappings")
-            receiver._fabric_export_done = True
+            if latch:
+                receiver._fabric_export_done = True
+
+    def check_sleep_peers(self) -> None:
+        with self._receiver._sessions_lock:
+            self._receiver.require_shared_progress_locked()
 
     def has_pending_sleep_work(self) -> bool:
         tracker = self._receiver._sleep_tracker
@@ -8175,12 +8186,11 @@ class TransferWorker:
             fanout = max((len(peer.sender_endpoints) for peer in peers), default=0)
         if error := kv_refresh_fd_error(fanout):
             raise RuntimeError(error)
-        self._require_no_fabric_export()
+        self._require_no_fabric_export(latch=False)
         if tracker:
             tracker.retry(self._receiver, force=True)
         sender = self._sender
-        retired_unused_infos: list[RecvReqInfo] = []
-        with sender._loaded_remote_agents_lock, sender._sessions_lock, sender._peer_requests_lock:
+        with sender._loaded_remote_agents_lock, sender._sessions_lock:
             if (
                 sender._shutdown_requested
                 or sender._agent_failed
@@ -8189,17 +8199,49 @@ class TransferWorker:
                 or sender._pending_session_quiescence
             ):
                 raise RuntimeError("KV transfer worker has unretired sends or peer publications")
-            sender._sleep_fenced = True
-            if sender._peer_requests:
-                now = time.monotonic()
-                for rid in tuple(sender._peer_requests):
-                    req_info_map = sender._peer_requests.pop(rid)
-                    sender._peer_requests_timestamps.pop(rid, None)
-                    if rid not in sender._retired_rids:
-                        for info in req_info_map.values():
-                            sender._fence_unused_publication_locked(rid, now)
-                            retired_unused_infos.append(info)
+        deadline = time.monotonic() + _SLEEP_DRAIN_TIMEOUT_S
         try:
+            if tracker:
+                tracker.wait_for_retirement(self._receiver, deadline)
+                self._receiver.reap_dealers(force=True)
+            with self._receiver._sessions_lock:
+                if tracker:
+                    raise RuntimeError("KV writer retirement unconfirmed during sleep preparation")
+                if getattr(self._receiver, "_registrations", None):
+                    raise RuntimeError("KV transfer worker has unretired rank registrations")
+                self._receiver.require_shared_progress_locked()
+                if self._receiver._sessions or self._receiver._ownership_poisoned is not None:
+                    raise RuntimeError("KV transfer worker has unretired receives")
+                self._receiver._sleep_fenced = True
+            if self._retirement_watchdog is not None:
+                self._retirement_watchdog.require_retired()
+            self._require_no_fabric_export(latch=True)
+            retired_unused_infos: list[RecvReqInfo] = []
+            with (
+                sender._loaded_remote_agents_lock,
+                sender._sessions_lock,
+                sender._peer_requests_lock,
+            ):
+                if (
+                    sender._shutdown_requested
+                    or sender._agent_failed
+                    or sender._ownership_poisoned is not None
+                    or sender._sessions
+                    or sender._pending_session_quiescence
+                ):
+                    raise RuntimeError(
+                        "KV transfer worker has unretired sends or peer publications"
+                    )
+                sender._sleep_fenced = True
+                if sender._peer_requests:
+                    now = time.monotonic()
+                    for rid in tuple(sender._peer_requests):
+                        req_info_map = sender._peer_requests.pop(rid)
+                        sender._peer_requests_timestamps.pop(rid, None)
+                        if rid not in sender._retired_rids:
+                            for info in req_info_map.values():
+                                sender._fence_unused_publication_locked(rid, now)
+                                retired_unused_infos.append(info)
             single_dp_group = Sender._is_single_dp_group(sender)
             for info in retired_unused_infos:
                 terminal_unclaimed = info.context_first or single_dp_group
@@ -8227,7 +8269,6 @@ class TransferWorker:
                 barrier = threading.Event()
                 task_queue.put(barrier)
                 barriers.append(barrier)
-            deadline = time.monotonic() + _SLEEP_DRAIN_TIMEOUT_S
             if not all(barrier.wait(max(0.0, deadline - time.monotonic())) for barrier in barriers):
                 raise RuntimeError("KV transfer workers did not drain before sleep")
             if (
@@ -8236,20 +8277,6 @@ class TransferWorker:
                 or sender._agent_failed
             ):
                 raise RuntimeError("KV transfer worker has unretired transfer handles")
-            if tracker:
-                tracker.wait_for_retirement(self._receiver, deadline)
-                self._receiver.reap_dealers(force=True)
-            with self._receiver._sessions_lock:
-                if tracker:
-                    raise RuntimeError("KV writer retirement unconfirmed during sleep preparation")
-                if getattr(self._receiver, "_registrations", None):
-                    raise RuntimeError("KV transfer worker has unretired rank registrations")
-                self._receiver.require_shared_progress_locked()
-                if self._receiver._sessions or self._receiver._ownership_poisoned is not None:
-                    raise RuntimeError("KV transfer worker has unretired receives")
-                self._receiver._sleep_fenced = True
-            if self._retirement_watchdog is not None:
-                self._retirement_watchdog.require_retired()
         except BaseException:
             self.resume_transfers()
             raise

@@ -944,6 +944,39 @@ class TestMultiRankAckErrorPropagation:
         assert receiver._refresh_registrations == {"old"}
         release.assert_not_called()
 
+    def test_peer_error_ack_uses_check_sleep_peers_without_fencing(self):
+        """A follower PREPARE refusal should only check rank 0 peers, not fence rank 0."""
+        import threading
+        from unittest.mock import patch
+
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+        responses = [
+            {"status": "ok"},
+            {"status": "error", "error": "rank 2 exploded"},
+        ]
+        w, _ = _make_proto_worker(responses)
+        from tensorrt_llm._torch.disaggregation.native.transfer import Receiver
+
+        receiver = object.__new__(Receiver)
+        receiver._shutdown = True
+        receiver._sessions_lock = threading.Lock()
+        receiver._refresh_registrations = set()
+        receiver._sender_ep_instance_map = {"old": SimpleNamespace(shared_ucx_progress=False)}
+        w.engine.prepare_memory_release = MagicMock()
+        w.engine.check_sleep_peers = lambda tags: receiver.require_shared_progress_locked()
+
+        with (
+            patch("tensorrt_llm._torch.virtual_memory.release_with_tag") as release,
+            patch("torch.cuda.synchronize"),
+            pytest.raises(RuntimeError, match="rank 2 exploded") as exc,
+        ):
+            w._multi_rank_sleep_wakeup("sleep", [ExecutorMemoryType.KV_CACHE])
+        assert "TRTLLM_NIXL_NUM_THREADS" in str(exc.value)
+        assert receiver._refresh_registrations == {"old"}
+        w.engine.prepare_memory_release.assert_not_called()
+        release.assert_not_called()
+
     def test_multiple_peer_errors_aggregated(self):
         """Errors from several peers must all appear in the raised message."""
         from unittest.mock import patch

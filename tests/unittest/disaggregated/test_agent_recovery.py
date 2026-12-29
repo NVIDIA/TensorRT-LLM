@@ -2990,3 +2990,90 @@ def test_clear_session_atomic_retirement_and_prepare_sleep_skips_retired_rids() 
     assert sender_sleep._expired_bounce_requests == {}
     assert len(task_queue.items) == 1
     assert isinstance(task_queue.items[0], threading.Event) and task_queue.items[0].is_set()
+
+
+@pytest.mark.parametrize("reason", ["incompatible_peer", "active_receive", "watchdog_unretired"])
+def test_prepare_sleep_refusal_preserves_peer_requests_and_fabric_export(reason: str) -> None:
+    rid = 805
+    info = _make_recv_req_info(
+        rid,
+        b"5555555555555555",
+        aux_slot=1,
+        context_first=False,
+        wants_no_submission_result=False,
+    )
+    tw, sender, task_queue = _make_sleep_worker(dp_size=1, peer_requests={rid: {0: info}})
+    tw._receiver._fabric_export_done = False
+    tw._receiver._sleep_fenced = False
+
+    if reason == "incompatible_peer":
+        tw._receiver.require_shared_progress_locked.side_effect = RuntimeError(
+            "TRTLLM_NIXL_NUM_THREADS=0 required"
+        )
+        expected = "TRTLLM_NIXL_NUM_THREADS"
+    elif reason == "active_receive":
+        tw._receiver._sessions = {999: object()}
+        expected = "unretired receives"
+    else:
+        tw._retirement_watchdog = Mock(
+            require_retired=Mock(side_effect=RuntimeError("watchdog still retiring"))
+        )
+        expected = "watchdog still retiring"
+
+    with pytest.raises(RuntimeError, match=expected):
+        tw.prepare_sleep()
+
+    assert sender._sleep_fenced is False
+    assert tw._receiver._sleep_fenced is False
+    assert tw._receiver._fabric_export_done is False
+    assert sender._peer_requests == {rid: {0: info}}
+    assert sender._pre_cancelled_rids == {}
+    assert sender._routed_cancels == {}
+    assert sender._expired_publication_fences == {}
+    assert task_queue.items == []
+
+
+def test_wait_for_retirement_drains_burst_writer_rejections_without_throttling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    count = 100
+    tracker = SleepWriterTracker()
+    frames = []
+    for rid in range(1, count + 1):
+        token = f"{rid:016d}".encode()
+        tracker.track(
+            {(rid, 0): {(transfer.WriteMetaType.KV, token)}}, ("gen", 0), set(), ("old", ("ctx",))
+        )
+        frames.append(
+            transfer._make_kv_result_msg(
+                0, rid, 0, True, transfer.AgentResult.NOT_SUBMITTED, kv_result_report_token=token
+            )
+        )
+
+    dealer = Mock()
+    dealer.try_receive.side_effect = [*frames, None]
+    receiver = object.__new__(transfer.Receiver)
+    receiver.__dict__.update(
+        _shutdown=True,
+        _sessions_lock=threading.Lock(),
+        _sessions={},
+        _sleep_tracker=tracker,
+        _dealers={"ctx": dealer},
+        _sender_ep_instance_map={
+            "boot": SimpleNamespace(instance_name="old", sender_endpoints=["ctx"])
+        },
+        _refresh_registrations=set(),
+        _next_rejection_poll=transfer.time.monotonic() + 60.0,
+    )
+    monkeypatch.setattr(tracker, "_WAIT_SECONDS", 60.0)
+    monkeypatch.setattr(
+        tracker._changed,
+        "wait_for",
+        Mock(side_effect=AssertionError("burst rejections should drain before waiting")),
+    )
+
+    tracker.wait_for_retirement(receiver, transfer.time.monotonic() + 2.0)
+
+    assert not tracker
+    assert not receiver._sender_ep_instance_map
+    assert dealer.try_receive.call_count == count + 1

@@ -4563,6 +4563,10 @@ class PyExecutor:
         if ExecutorMemoryType.KV_CACHE in tags and self.kv_region is not None:
             self.kv_region.prepare()
 
+    def check_sleep_peers(self, tags: list[ExecutorMemoryType]) -> None:
+        if ExecutorMemoryType.KV_CACHE in tags and self.kv_region is not None:
+            self.kv_region.check_sleep_peers()
+
     def _sleep_graph_runners(self) -> list[CUDAGraphRunner]:
         runners = []
         for engine in (getattr(self, "model_engine",
