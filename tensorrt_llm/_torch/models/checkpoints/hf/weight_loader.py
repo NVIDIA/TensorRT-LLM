@@ -20,6 +20,7 @@ import os
 import re
 import threading
 import time
+import zipfile
 from collections import OrderedDict
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -1384,20 +1385,23 @@ class HfWeightLoader(BaseWeightLoader):
 
     @staticmethod
     def _load_bin_or_path_file(file):
+        if not zipfile.is_zipfile(file):
+            raise ModelLoadError(
+                f"Unsupported checkpoint format in {file}. Use a ZIP-format "
+                "PyTorch checkpoint or safetensors.")
+
         try:
-            part_weights = torch.load(file,
-                                      weights_only=True,
-                                      map_location='cpu',
-                                      mmap=True)
-        except Exception:
+            return torch.load(file,
+                              weights_only=True,
+                              map_location='cpu',
+                              mmap=True)
+        except (OSError, RuntimeError):
             logger.warning(
                 f"Failed to load {file} with mmap=True, fallback to mmap=False")
-            part_weights = torch.load(file,
-                                      weights_only=True,
-                                      map_location='cpu',
-                                      mmap=False)
-        finally:
-            return part_weights
+            return torch.load(file,
+                              weights_only=True,
+                              map_location='cpu',
+                              mmap=False)
 
     def _prefetch_one_file(
             self,

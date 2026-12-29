@@ -21,7 +21,9 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import torch
 
+from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.models.checkpoints import HfWeightLoader
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.models.checkpoints.hf import weight_loader as wl
@@ -40,6 +42,26 @@ def clean_weight_cache():
     HfWeightLoader._clear_weight_cache()
     yield
     HfWeightLoader._clear_weight_cache()
+
+
+def test_load_zip_checkpoint_from_bin_file(tmp_path):
+    weight = torch.tensor([1.0])
+    torch.save({"weight": weight}, tmp_path / "pytorch_model.bin")
+
+    weights = HfWeightLoader().load_weights(str(tmp_path), Mapping())
+
+    torch.testing.assert_close(weights["weight"], weight)
+
+
+def test_reject_legacy_bin_checkpoint(tmp_path):
+    torch.save(
+        {"weight": torch.tensor([1.0])},
+        tmp_path / "pytorch_model.bin",
+        _use_new_zipfile_serialization=False,
+    )
+
+    with pytest.raises(ModelLoadError, match="Use a ZIP-format PyTorch checkpoint or safetensors"):
+        HfWeightLoader().load_weights(str(tmp_path), Mapping())
 
 
 @pytest.mark.parametrize(
