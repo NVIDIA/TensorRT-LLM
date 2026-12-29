@@ -1289,6 +1289,7 @@ async def test_per_request_fallback_clock_calibration_and_single_pass_header_par
         _iteration_stats_collector_task=None,
         generator=SimpleNamespace(_executor=proxy),
         _is_external_grpc_engine=lambda: True,
+        _keeps_metrics_record=lambda request: True,
     )
 
     perf = SimpleNamespace(

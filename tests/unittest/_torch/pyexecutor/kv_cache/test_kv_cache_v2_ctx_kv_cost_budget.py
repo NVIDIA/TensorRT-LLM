@@ -139,6 +139,7 @@ def test_runtime_hooks_disagg_adp_wiring(
     )
     engine = SimpleNamespace(
         mm_encoder_item_scheduling_enabled=False,
+        disagg_gen_prefetch_requests=0,
         model=SimpleNamespace(
             runtime_hooks=RuntimeHooks(context_chunk_cost_policy=DEFAULT_POLICY),
             model_config=SimpleNamespace(
