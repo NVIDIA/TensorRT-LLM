@@ -1165,6 +1165,7 @@ class _Layer(nn.Module):
             sm103_decode=sm103_decode,
             tp16_ll_decode=tp16_ll_decode,
             single_request_generation=single_request_generation,
+            ll_decode=ll_decode,
         )
         if hc_boundary.supported(self.dim):
             # The single-pass boundary's fragments keep the stored FP32 mixer, which its kernel rounds itself.

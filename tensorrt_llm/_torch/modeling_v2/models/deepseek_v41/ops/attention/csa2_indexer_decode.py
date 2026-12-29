@@ -52,6 +52,12 @@ def _sm107_split_rows() -> bool:
 
 
 @functools.lru_cache(maxsize=None)
+def _is_sm103(device_index: int) -> bool:
+    """Whether the device is SM103; fixed for the process."""
+    return torch.cuda.get_device_capability(device_index) == (10, 3)
+
+
+@functools.lru_cache(maxsize=None)
 def csa2_full_logits_capable(device_index: int) -> bool:
     """Whether a one-request decode batch (at most `full_logits_sm107.MAX_ROWS` rows, 32 index heads) on this device
     scores with the CSA2 full-logits kernel (SM107); fixed for the process, the batch's shape decides the rest."""
@@ -624,11 +630,13 @@ class Csa2IndexerTopkDecode(OpWrapper):
 
     A one-request decode batch with `desc` scores with the CSA2 full-logits kernel where the device has it (SM107);
     `full_logits_required` refuses a call that kernel does not take, `full_logits_evict_first` / `_holes` /
-    `_early_loads` pick its load forms, and `reindex_pdl_hoist` promises the select's inputs are final at launch.
+    `_early_loads` pick its load forms, and `reindex_pdl_hoist` promises the select's inputs are final at launch. On
+    SM103 the attention-TP chain's one request of six rows (32 heads, top-512) with `full_logits_required` takes that
+    kernel too, and its selection runs `_GVR_FOLD_ROW_CTAS` CTAs per row (the same picks).
     `reindex_warp_counts` (the caller's load-time choice): a consumer's SM103 one-launch select of six rows counts its
     keys with warp votes (`consume_candidates`' `warp_counts`); the same picks. `short_owner_scan` (the caller's
-    load-time choice): the deterministic folded selection of one request's six rows (32 heads, top-512, ratio 1 or 2)
-    takes the shorter SM103 owner scan of the self-sampling engine where it is compiled; the same picks.
+    load-time choice): the deterministic folded selection of those SM103 six rows (ratio 1 or 2) takes the shorter
+    owner scan of the self-sampling engine where it is compiled; the same picks.
 
     `deterministic` (identical attention replicas): the GVR engine's deterministic build and, where an exact radix
     kernel would select, `stable_topk_`, so two replicas holding the same scores pick the same keys.
@@ -667,6 +675,17 @@ class Csa2IndexerTopkDecode(OpWrapper):
         Cell(
             why="TP16 attention replicas: deterministic candidate source then consumer, 24 requests of two rows",
             spec=dict(ratio=1, nreq=24, rows=2, cand=True, deterministic=True),
+        ),
+        Cell(
+            why=(
+                "tep8 SM103 LL decode: one request of six rows, top-512, the TP chain's full-logits scorer "
+                "(`full_logits_required`, eight CTAs per row) and the short owner scan (`short_owner_scan`)"
+            ),
+            spec=dict(ratio=1, nreq=1, rows=6, cand=False, ll=True),
+        ),
+        Cell(
+            why="tep8 SM103 LL decode, ratio 2: the six-row full-logits scorer and the short owner scan",
+            spec=dict(ratio=2, nreq=1, rows=6, cand=False, ll=True),
         ),
         Cell(
             why="SM107 K4B (dep16 decode): 51 requests of five rows padded to six, block selection, poisoned pages",
@@ -829,12 +848,21 @@ class Csa2IndexerTopkDecode(OpWrapper):
             and block_select_rows(n, width, topk, publish_k, w.device)
         ):
             block_max = torch.empty(n, -(-width // 256) * 8, dtype=torch.float32, device=w.device)
+        # SM103's one-request six-row selection of the attention-TP chain whose store released the full-logits kernel
+        six_row_owner = (
+            full_logits_required
+            and tp_chain
+            and n == rpr == 6
+            and heads == 32
+            and topk == 512
+            and _is_sm103(w.device.index)
+        )
         logits = None
         if (
             not (split or k4)
             and blocks is not None
             and valid is not None
-            and csa2_full_logits_capable(w.device.index)
+            and (six_row_owner or csa2_full_logits_capable(w.device.index))
         ):
             # one request's decode rows: the CSA2 full-logits kernel (logits + page mask in one launch, DeepGEMM's bits)
             logits = _full_logits(
@@ -970,16 +998,14 @@ class Csa2IndexerTopkDecode(OpWrapper):
                     fold = dict(valid=valid, visible=clen_i32, width=width, page=64, done=False)
                     if (
                         short_owner_scan
+                        and six_row_owner
                         and deterministic
                         and launch["pdl"]
                         and ratio in (1, 2)
-                        and n == rpr == 6
-                        and heads == 32
-                        and topk == 512
                     ):
                         fold["short_scan"] = True
                     launch["finalize"] = fold
-                    if deterministic and n <= _GVR_FOLD_MAX_ROWS:
+                    if six_row_owner or (deterministic and n <= _GVR_FOLD_MAX_ROWS):
                         launch["r_cap"] = _GVR_FOLD_ROW_CTAS
             if rpr > 1 and ratio in (1, 4) and not tp_chain:
                 # the self-sampling engine's compression ratios (ratio-2 layers: per row); as the engine's decode

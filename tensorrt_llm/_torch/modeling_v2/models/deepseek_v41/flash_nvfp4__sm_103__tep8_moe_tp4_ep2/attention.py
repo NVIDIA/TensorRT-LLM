@@ -638,13 +638,15 @@ class _Attention(nn.Module):
         tp16_ll_decode: bool = False,
         *,
         single_request_generation: bool = False,
+        ll_decode: bool = False,
     ) -> None:
         """After the weights are loaded: the fused q_a | kv weight, the swizzled scales and the compressor's weights;
         `cluster16`: every rank of the group can place the direct decode's 16-CTA clusters; `sm103`: the GPU is SM103
         (`ModelingV2Core.sm103`); `sm103_decode`: an SM103 generation server whose decode graphs run six rows (its
         `sm103`, `generation_role` and `six_rows`); `tp16_ll_decode`: the low-latency decode of the TP16 layout (its
         `tp16_replicas` and `ll_decode`); `single_request_generation`: a generation server of one request per step
-        (`ModelingV2Core.single_request_generation`)."""
+        (`ModelingV2Core.single_request_generation`); `ll_decode`: the low-latency decode
+        (`ModelingV2Core.ll_decode`)."""
         self._prep_projections(self.wq_a.device)
         if self.is_owner and self.ratio == 2:
             self.c_wkvg_bf16 = torch.cat([self.c_wkv, self.c_wgate], 0).to(torch.bfloat16)
@@ -734,6 +736,20 @@ class _Attention(nn.Module):
         )
         if self._fl_holes:
             csa2_indexer_holes.prepare(self.wq_a.device)
+        # SM103's low-latency decode: an index source scores its six rows with the CSA2 full-logits kernel, released
+        # early by its store under PDL, and selects with eight CTAs per row (`six_row_owner`); fixed at load
+        self._sm103_full_logits = bool(
+            ll_decode
+            and sm103_h8
+            and self.tp == 8
+            and self.is_index_source
+            and not self.uses_cands
+            and self.index_heads == 32
+            and self.index_topk == 512
+            and self.heuristic_topk
+            and (not self.deterministic_select or tp16_ll_decode)
+            and get_env_enable_pdl()
+        )
         # a candidate consumer's store may release its reindex select early (`_store_releases_reindex`), PDL on SM107
         self._reindex_early = bool(
             self.uses_cands
@@ -1026,7 +1042,7 @@ class _Attention(nn.Module):
         one-request decode batch, which reads before its wait only rows written earlier. Timing only."""
         return bool(
             ctx.paged
-            and self._fl_early
+            and (self._fl_early or (self._sm103_full_logits and n == _SM103_FORM_ROWS))
             and self.ratio
             and not self.uses_cands
             and 0 < n <= 8
@@ -1503,10 +1519,11 @@ class _Attention(nn.Module):
                 # ahead waits for the compressed rows alone (the same kernels and bits either way)
                 if wstream is not None and self._weights_at_indexer:
                     torch.cuda.current_stream().wait_event(self._weights_done)
-                # multi-stream steps built the descriptors, hole flags and head weights ahead of the store
+                # multi-stream steps built the descriptors, hole flags and head weights ahead of the store; SM107 only
+                # (`_fl_early`): the SM103 six-row scorer joins its head weights here and loads nothing before its wait
                 self._index_topk(
                     ctx, x, packed_q, pos, side_w, full_logits_required=logits_early,
-                    early_loads=logits_early and side is not None,
+                    early_loads=logits_early and side is not None and self._fl_early,
                 )  # fmt: skip
             o = self.owner
             main_pool, main_table, topk = _pool(ctx, o, GLOBAL), _table(ctx, o, GLOBAL), ctx.topk
@@ -1611,6 +1628,7 @@ class _Attention(nn.Module):
             ("+inverse-rope", rotate_oa),
             ("+ready-rows", ready_rows),
             ("+ready-swa", ready_swa_only),
+            ("+owner-full", self._sm103_full_logits and logits_early),
             ("+o-rope", o_rope),
             ("+carveout0", self._direct_decode_carveout == 0),
         )

@@ -77,6 +77,30 @@ def _decode_cell(spec):
     return _inputs(ratio, pp, lens, seed=5 if spec["cand"] else 0), max(lens) // ratio + 8
 
 
+def _check_ll_cell(s):
+    """A cell as the tep8 SM103 low-latency decode calls the op: one request of six rows, top-512, the step's
+    descriptors and the deterministic attention-TP GVR chain, with the six-row full-logits scorer and the short owner
+    scan, over a history past the width the folded selection needs. The picks are the plain chain's (up to their
+    order) and agree with the reference."""
+    ratio = s["ratio"]
+    lens = [((1 << 18) + 2600) * ratio]
+    pp = [[lens[0] - 6 + j for j in range(6)]]
+    pool, table, pos, rid, q, w = _inputs(ratio, pp, lens, seed=3)
+    mp = lens[0] // ratio + 8
+    visible = ((pos.long() + 1) // ratio).contiguous()
+    desc = csa2_indexer_descriptors(table, rid.long().contiguous(), visible, ratio)
+    args = (q, w, pos, rid, pool, table, ratio, K4_TOPK, mp, None, None, desc, True)
+    kw = dict(mask_unmapped=True, tp_chain=True, rows_per_request=6, deterministic=True)
+    got, _ = csa2_indexer_topk_decode(*args, full_logits_required=True, short_owner_scan=True, **kw)
+    plain, _ = csa2_indexer_topk_decode(*args, **kw)
+    assert torch.equal(got.sort(dim=-1).values, plain.sort(dim=-1).values)
+    ref, _ = csa2_indexer_topk_decode.reference(*args[:9])
+    k = min(got.shape[1], ref.shape[1])
+    assert got.shape[0] == ref.shape[0]
+    assert torch.equal(got[:, :k] < 0, ref[:, :k] < 0), "unreachable picks must agree exactly"
+    assert overlap(got[:, :k], ref[:, :k]) > 0.97
+
+
 def _check_k4_cell(s):
     """A K4B cell as the dep16 target decodes on SM107: the step's descriptors, five rows a request, split rows and
     block selection, top-512. Every pool byte no key fills is 0xFF, which no visible column may read; a `holes`
@@ -141,6 +165,9 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     s = cell.spec
     if s.get("k4"):
         _check_k4_cell(s)
+        return
+    if s.get("ll"):
+        _check_ll_cell(s)
         return
     (pool, table, pos, rid, q, w), mp = _decode_cell(s)
     ratio = s["ratio"]
