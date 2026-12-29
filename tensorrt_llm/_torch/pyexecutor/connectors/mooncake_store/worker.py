@@ -2207,8 +2207,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         submits a transfer, and it refuses every page of a get at once when they
         do not fit its staging together. Such pages are read again after each
         pause of `OWNER_STAGING_RETRY_DELAYS_S`, in gets of half the previous
-        size, the last one page by page, so a load whose pages each fit an idle
-        owner completes. Pages that are still refused stay refused, which is a
+        size or of the pages still refused, the last one page by page, so a load
+        whose pages each fit an idle owner completes. Pages that are still refused stay refused, which is a
         clean miss. Returns the results and the store calls made.
         """
         keys, addresses, sizes, *flags = get_args
@@ -2222,7 +2222,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 return results, calls
             time.sleep(delay)
             last = attempt == len(OWNER_STAGING_RETRY_DELAYS_S)
-            chunk = 1 if last else max(1, (chunk + 1) // 2)
+            chunk = 1 if last else max(1, (min(chunk, len(redo)) + 1) // 2)
             for start in range(0, len(redo), chunk):
                 part = redo[start : start + chunk]
                 calls += 1

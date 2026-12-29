@@ -3566,7 +3566,7 @@ def test_pages_refused_for_full_owner_staging_are_read_again(monkeypatch) -> Non
     memory, calls = {}, []
 
     def get(keys, addresses, sizes, *flags):  # the owner stages two pages at most
-        calls.append(len(keys))
+        calls.append("".join(keys))
         assert flags == (True,)
         if len(keys) > 2 or "x" in keys:
             return [-10] * len(keys)
@@ -3581,7 +3581,7 @@ def test_pages_refused_for_full_owner_staging_are_read_again(monkeypatch) -> Non
     )
     assert results == [16] * 5 + [-10] and store_calls == len(calls)
     assert memory == {i: pages[key] for i, key in enumerate("abcde")}
-    assert calls[0] == 6 and calls[-1] == 1
+    assert calls == ["abcdex", "abc", "dex", "ab", "cd", "ex", "e", "x"]
     assert worker_module._OWNER_STAGING_FULL in worker_module._QUIESCENT_GET_FAILURES
 
 
