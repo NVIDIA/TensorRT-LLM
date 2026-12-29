@@ -33,39 +33,54 @@ namespace kernels
 namespace
 {
 
-inline int getCachedDeviceSmMajor()
+struct CachedDeviceQuantProps
+{
+    int sm_major{0};
+    int sm_count{0};
+};
+
+inline CachedDeviceQuantProps getCachedDeviceQuantProps()
 {
     constexpr int kMaxCudaDevices = 64;
     static std::array<std::atomic<int>, kMaxCudaDevices> cachedMajor{};
+    static std::array<std::atomic<int>, kMaxCudaDevices> cachedSmCount{};
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxCudaDevices)
     {
-        return 0;
+        return {};
     }
     int major = cachedMajor[device].load(std::memory_order_relaxed);
-    if (major == 0)
+    int smCount = cachedSmCount[device].load(std::memory_order_relaxed);
+    if (major == 0 || smCount == 0)
     {
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major > 0)
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess
+            && cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, device) == cudaSuccess && major > 0
+            && smCount > 0)
         {
             cachedMajor[device].store(major, std::memory_order_relaxed);
+            cachedSmCount[device].store(smCount, std::memory_order_relaxed);
         }
         else
         {
-            return 0;
+            return {};
         }
     }
-    return major;
+    return {major, smCount};
 }
 
-inline int selectVectorizedPerTokenBlockSize(int hidden_size)
+inline int selectVectorizedPerTokenBlockSize(int hidden_size, int64_t num_tokens)
 {
     if (hidden_size <= 2048)
     {
         return 128;
     }
-    if (hidden_size >= 16384 && getCachedDeviceSmMajor() >= 9)
+    if (hidden_size >= 16384)
     {
-        return 512;
+        auto const props = getCachedDeviceQuantProps();
+        if (props.sm_major >= 9 && num_tokens <= static_cast<int64_t>(props.sm_count) * 2)
+        {
+            return 512;
+        }
     }
     return 256;
 }
@@ -81,7 +96,7 @@ void invokeVectorizedPerTokenFP8Quant(
         return;
     }
     dim3 const grid(static_cast<unsigned>(num_tokens));
-    int const block_size = selectVectorizedPerTokenBlockSize(hidden_size);
+    int const block_size = selectVectorizedPerTokenBlockSize(hidden_size, num_tokens);
     auto launch = [&](auto block_tag)
     {
         constexpr int kBlockSize = decltype(block_tag)::value;
@@ -104,10 +119,6 @@ template <typename T_IN>
 void invokeWarpPerTokenFP8Quant(void* output, float* scales, T_IN const* input, int hiddenSize, int64_t numTokens,
     bool enablePdl, cudaStream_t stream)
 {
-    if (numTokens <= 0)
-    {
-        return;
-    }
     constexpr int kVectorElements = 16 / sizeof(T_IN);
     if (hiddenSize % kVectorElements != 0 || reinterpret_cast<uintptr_t>(input) % 16 != 0
         || reinterpret_cast<uintptr_t>(output) % kVectorElements != 0)
@@ -118,23 +129,9 @@ void invokeWarpPerTokenFP8Quant(void* output, float* scales, T_IN const* input, 
     dim3 const grid(
         static_cast<unsigned>((numTokens + detail::kFp8QuantRowsPerBlock - 1) / detail::kFp8QuantRowsPerBlock));
     dim3 const block(detail::kFp8QuantBlockSize);
-    size_t const dynamicSmemBytes = static_cast<size_t>(detail::kFp8QuantRowsPerBlock) * hiddenSize * sizeof(T_IN);
-    bool const useSmem = hiddenSize > 0 && hiddenSize < detail::kFp8QuantWarpSmemMaxHiddenSize
-        && dynamicSmemBytes <= detail::kFp8QuantMaxDefaultDynamicSmemBytes;
-    if (useSmem)
-    {
-        tensorrt_llm::common::launchWithPdl("warpPerTokenFp8Quant", enablePdl,
-            enablePdl ? detail::warpPerTokenFp8QuantKernel<T_IN, true, true>
-                      : detail::warpPerTokenFp8QuantKernel<T_IN, false, true>,
-            grid, block, dynamicSmemBytes, stream, static_cast<uint8_t*>(output), scales, input, hiddenSize, numTokens);
-    }
-    else
-    {
-        tensorrt_llm::common::launchWithPdl("warpPerTokenFp8Quant", enablePdl,
-            enablePdl ? detail::warpPerTokenFp8QuantKernel<T_IN, true, false>
-                      : detail::warpPerTokenFp8QuantKernel<T_IN, false, false>,
-            grid, block, 0, stream, static_cast<uint8_t*>(output), scales, input, hiddenSize, numTokens);
-    }
+    tensorrt_llm::common::launchWithPdl("warpPerTokenFp8Quant", enablePdl,
+        enablePdl ? detail::warpPerTokenFp8QuantKernel<T_IN, true> : detail::warpPerTokenFp8QuantKernel<T_IN, false>,
+        grid, block, 0, stream, static_cast<uint8_t*>(output), scales, input, hiddenSize, numTokens);
 }
 
 template void invokeWarpPerTokenFP8Quant<__nv_bfloat16>(

@@ -17,7 +17,6 @@
 #pragma once
 
 #include "tensorrt_llm/common/config.h"
-#include <cstddef>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -33,8 +32,6 @@ namespace detail
 constexpr int kFp8QuantWarpSize = 32;
 constexpr int kFp8QuantRowsPerBlock = 8;
 constexpr int kFp8QuantBlockSize = kFp8QuantWarpSize * kFp8QuantRowsPerBlock;
-constexpr int kFp8QuantWarpSmemMaxHiddenSize = 2048;
-constexpr size_t kFp8QuantMaxDefaultDynamicSmemBytes = 48 * 1024;
 
 template <typename T>
 struct alignas(16) Fp8QuantInputVector
@@ -48,7 +45,7 @@ struct alignas(kElements) Fp8QuantOutputVector
     uint16_t pairs[kElements / 2];
 };
 
-template <typename T, bool kUsePdl, bool kUseSmem = false>
+template <typename T, bool kUsePdl>
 __global__ __launch_bounds__(kFp8QuantBlockSize, 8) void warpPerTokenFp8QuantKernel(uint8_t* __restrict__ output,
     float* __restrict__ scales, T const* __restrict__ input, int hiddenSize, int64_t numTokens)
 {
@@ -59,12 +56,9 @@ __global__ __launch_bounds__(kFp8QuantBlockSize, 8) void warpPerTokenFp8QuantKer
         cudaTriggerProgrammaticLaunchCompletion();
     }
 #endif
-    extern __shared__ __align__(16) unsigned char smemRaw[];
     constexpr int kVectorElements = 16 / sizeof(T);
-    static_assert(sizeof(Fp8QuantInputVector<T>) == 16, "Fp8QuantInputVector must be 16 bytes");
     int const lane = threadIdx.x % kFp8QuantWarpSize;
-    int const warpId = threadIdx.x / kFp8QuantWarpSize;
-    int64_t const row = static_cast<int64_t>(blockIdx.x) * kFp8QuantRowsPerBlock + warpId;
+    int64_t const row = static_cast<int64_t>(blockIdx.x) * kFp8QuantRowsPerBlock + threadIdx.x / kFp8QuantWarpSize;
     if (row >= numTokens)
     {
         return;
@@ -72,19 +66,10 @@ __global__ __launch_bounds__(kFp8QuantBlockSize, 8) void warpPerTokenFp8QuantKer
     auto const* rowInput = reinterpret_cast<Fp8QuantInputVector<T> const*>(input + row * hiddenSize);
     auto* rowOutput = reinterpret_cast<Fp8QuantOutputVector<kVectorElements>*>(output + row * hiddenSize);
     int const vectors = hiddenSize / kVectorElements;
-    [[maybe_unused]] Fp8QuantInputVector<T>* warpSmem = nullptr;
-    if constexpr (kUseSmem)
-    {
-        warpSmem = reinterpret_cast<Fp8QuantInputVector<T>*>(smemRaw) + static_cast<size_t>(warpId) * vectors;
-    }
     float maxAbs = 0.0F;
     for (int col = lane; col < vectors; col += kFp8QuantWarpSize)
     {
         auto const values = rowInput[col];
-        if constexpr (kUseSmem)
-        {
-            warpSmem[col] = values;
-        }
 #pragma unroll
         for (int i = 0; i < kVectorElements; ++i)
         {
@@ -106,15 +91,7 @@ __global__ __launch_bounds__(kFp8QuantBlockSize, 8) void warpPerTokenFp8QuantKer
     }
     for (int col = lane; col < vectors; col += kFp8QuantWarpSize)
     {
-        Fp8QuantInputVector<T> values;
-        if constexpr (kUseSmem)
-        {
-            values = warpSmem[col];
-        }
-        else
-        {
-            values = rowInput[col];
-        }
+        auto const values = rowInput[col];
         Fp8QuantOutputVector<kVectorElements> packed;
 #pragma unroll
         for (int i = 0; i < kVectorElements; i += 2)

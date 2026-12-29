@@ -417,15 +417,16 @@ def test_warp_fp8_quant_graph_replay(monkeypatch, compile_model):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-# Exercise all dynamic block-size regimes: <=2048 (128), (2048, 16384) (256), >=16384 (512 on SM90+),
-# including unaligned/odd widths that exercise scalar prefix/tail handling.
+# Exercise all dynamic block-size regimes: <=2048 (128), (2048, 16384) (256), >=16384 (512 on SM90+
+# when num_tokens <= 2 * sm_count, 256 for larger batches), including odd widths.
+@pytest.mark.parametrize("num_tokens", [17, 512])
 @pytest.mark.parametrize("hidden_size", [136, 513, 2048, 4096, 16384, 20480])
-def test_vectorized_fp8_quant_dynamic_block_sizes(dtype, hidden_size):
+def test_vectorized_fp8_quant_dynamic_block_sizes(dtype, num_tokens, hidden_size):
     """Vectorized per-token FP8 quantization matches FP32 reference across all block-size regimes."""
     import tensorrt_llm  # noqa: F401
 
     torch.manual_seed(61)
-    x = torch.randn(17, hidden_size, device="cuda", dtype=dtype)
+    x = torch.randn(num_tokens, hidden_size, device="cuda", dtype=dtype)
     x[0].zero_()
     x[1].fill_(1e-6)
     expected_scale = (x.float().abs().amax(-1, keepdim=True) / 448).clamp_min(1 / (448 * 512))
@@ -435,23 +436,6 @@ def test_vectorized_fp8_quant_dynamic_block_sizes(dtype, hidden_size):
     torch.testing.assert_close(scale, expected_scale, rtol=1e-6, atol=0)
     assert torch.equal(q[:2].view(torch.uint8), expected_q[:2].view(torch.uint8))
     _assert_quantized_parity(q.float() * scale, expected_q.float() * expected_scale)
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("enable_pdl", [False, True])
-# Cover both warp smem (<2048 and <=48KB/CTA) and non-smem (>=2048 or >48KB/CTA, e.g. 1540 FP32) paths.
-@pytest.mark.parametrize("width", [512, 1024, 1536, 1540, 2040, 2048])
-def test_warp_fp8_quant_smem_and_fallback_bitwise_equal(dtype, enable_pdl, width):
-    """Warp smem caching and non-smem paths remain bitwise identical to the vectorized kernel."""
-    import tensorrt_llm  # noqa: F401
-
-    torch.manual_seed(62)
-    x = torch.randn(37, width, device="cuda", dtype=dtype)
-    x[0].zero_()
-    x[1].fill_(1e-6)
-    q, scale = torch.ops.tensorrt_llm.warp_per_token_fp8_quant(x, enable_pdl)
-    reference_q, reference_scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(x)
-    _assert_bitwise_equal(q, scale, reference_q, reference_scale)
 
 
 if __name__ == "__main__":
