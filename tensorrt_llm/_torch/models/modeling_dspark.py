@@ -130,7 +130,13 @@ from ..speculative.dspark_ring_metadata import dspark_ring_metadata
 from ..speculative.interface import SpeculativeDecodingMode
 from ..speculative.spec_tail_kernels import DraftBlockPlacement
 from ..speculative.vocab_parallel import markov_chain_logits
-from ..utils import AuxStreamType, mxfp8_scale_infer_shape, swizzle_sf, unswizzle_sf
+from ..utils import (
+    AuxStreamType,
+    decode_stream_priority,
+    mxfp8_scale_infer_shape,
+    swizzle_sf,
+    unswizzle_sf,
+)
 from .modeling_deepseekv4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
@@ -2774,6 +2780,8 @@ class DSv4DSparkDraftModel(nn.Module):
     captures_batch_one_graph = False
     # Set when the draft is built: a batch-one graph and an executor batch of one request.
     serves_batch_one_only = False
+    # Set by _prepare_ffn_coeff_stream: the stream of the one-request TP stages' FFN coefficients.
+    _draft_ffn_coeff_stream: Optional[torch.cuda.Stream] = None
     # The batch-one Markov bias table (prepare_markov_table).
     _markov_table: "MarkovTable | None" = None
     # Whether the deployment builds that table: the same on every rank, also where it does not fit.
@@ -2985,6 +2993,7 @@ class DSv4DSparkDraftModel(nn.Module):
                 self._draft_lamport = _draft_lamport_setup(self.mtp_layers)
         self._prepare_tp_attention()
         self._prepare_draft_streams()
+        self._prepare_ffn_coeff_stream()
         if weights is None:
             return
         if self._use_bf16_linear:
@@ -3076,6 +3085,33 @@ class DSv4DSparkDraftModel(nn.Module):
         if stage._mhc_coeff_stream is None or self._draft_coeff_stream is None:
             return stage._mhc_coeff_stream
         return self._draft_coeff_stream
+
+    def _prepare_ffn_coeff_stream(self) -> None:
+        """On SM103, a draft that serves one request at a time computes its attention-TP stages' FFN coefficients on
+        a private stream at the decode graphs' priority, apart from the coefficient stream it shares with the target."""
+        self._draft_ffn_coeff_stream = None
+        if not (
+            self.serves_batch_one_only
+            and self._tp_attention_ready
+            and get_sm_version() == 103
+            and all(stage._mhc_coeff_stream is not None for stage in self.mtp_layers)
+        ):
+            return
+        priority = decode_stream_priority(self.model_config.max_num_tokens)
+        self._draft_ffn_coeff_stream = private_stream(
+            torch.cuda.current_device(), "dspark_ffn_coeff", priority=priority
+        )
+        logger.info(
+            f"[DSpark] one-request draft FFN coefficients on a private stream, priority {priority}"
+        )
+
+    def _ffn_coeff_stream(
+        self, stage: DSv4DSparkBlock, rows: int, deferred_tp: bool
+    ) -> Optional[torch.cuda.Stream]:
+        """The stream of ``stage``'s FFN coefficients for a step of ``rows`` rows."""
+        if self._draft_ffn_coeff_stream is not None and rows == self.block_size and deferred_tp:
+            return self._draft_ffn_coeff_stream
+        return self._coeff_stream(stage)
 
     def _prepare_tp_attention(self) -> None:
         """Ready every stage's attention module for :func:`dspark_attention_forward_tp`.
@@ -4291,7 +4327,9 @@ class DSv4DSparkDraftModel(nn.Module):
                     attn_pre,
                     stage.post_attention_layernorm.weight,
                     stage.post_attention_layernorm.variance_epsilon,
-                    coeff_stream=self._coeff_stream(stage),
+                    coeff_stream=self._ffn_coeff_stream(
+                        stage, T * block, defer_out and tp_step is not None
+                    ),
                     events=stage._mhc_ffn_events,
                     allreduce=attn_allreduce,
                 )

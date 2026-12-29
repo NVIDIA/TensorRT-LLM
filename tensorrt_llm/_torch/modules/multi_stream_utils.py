@@ -74,12 +74,20 @@ def _record_stream(obj: Any, stream: torch.cuda.Stream) -> None:
 
 
 @functools.cache
-def private_stream(device: int, purpose: str) -> torch.cuda.ExternalStream:
-    """A non-blocking stream per ``purpose``: a ``torch.cuda.Stream`` comes from a
-    pool and can alias the execution stream."""
+def private_stream(device: int,
+                   purpose: str,
+                   *,
+                   priority: int = 0) -> torch.cuda.ExternalStream:
+    """A non-blocking stream per ``purpose`` and CUDA stream ``priority``: a
+    ``torch.cuda.Stream`` comes from a pool and can alias the execution stream."""
     with torch.cuda.device(device):
-        (stream, ) = CUASSERT(
-            cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking))
+        if priority:
+            (stream, ) = CUASSERT(
+                cudart.cudaStreamCreateWithPriority(
+                    cudart.cudaStreamNonBlocking, priority))
+        else:
+            (stream, ) = CUASSERT(
+                cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking))
     return torch.cuda.ExternalStream(int(stream), device=device)
 
 
