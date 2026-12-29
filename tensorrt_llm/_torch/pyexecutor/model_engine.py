@@ -599,7 +599,9 @@ class ModelEngine:
         self, config_cls: type[DecoderRunnerConfig] = DecoderRunnerConfig, **extra_fields: Any
     ) -> DecoderRunnerConfig:
         from ._util import is_disagg_enabled
+        from .config_utils import disagg_role
 
+        is_disagg = is_disagg_enabled(self.llm_args.cache_transceiver_config)
         return config_cls(
             max_batch_size=self.batch_size,
             max_num_tokens=self.max_num_tokens,
@@ -651,8 +653,13 @@ class ModelEngine:
             spec_samples_sharded_temperature=self.spec_samples_sharded_temperature,
             guided_decoding_enabled=self.llm_args.guided_decoding_backend is not None,
             watermark_config=self.llm_args.watermark_config,
-            is_disagg=is_disagg_enabled(self.llm_args.cache_transceiver_config),
+            is_disagg=is_disagg,
             steady_decode_prepare=runtime_hooks_of(self.model).steady_decode_prepare,
+            autotune_full_generation_batch=(
+                is_disagg
+                and disagg_role(self.llm_args) == "generation"
+                and runtime_hooks_of(self.model).autotune_full_generation_batch
+            ),
             **extra_fields,
         )
 

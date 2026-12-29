@@ -65,3 +65,6 @@ class DecoderRunnerConfig(RunnerConfig):
     is_disagg: bool = field(kw_only=True)
     # The model opts into loads-first MTP staging, CUDA graph padding and admissions.
     steady_decode_prepare: bool = field(default=False, kw_only=True)
+    # The autotuner warmup tunes a max_batch_size generation batch: the model opts in
+    # (RuntimeHooks.autotune_full_generation_batch) on a disaggregated generation server.
+    autotune_full_generation_batch: bool = field(default=False, kw_only=True)

@@ -74,7 +74,9 @@ class AutotunerWarmupMode(Enum):
     # A context batch, then a single generation request.
     CONTEXT_AND_SINGLE_GENERATION = auto()
     # A context batch, then a max_batch_size generation batch: aggregated
-    # helix ranks both prefill and decode full batches.
+    # helix ranks both prefill and decode full batches, and so do the
+    # disaggregated generation servers of a model that opts in
+    # (RuntimeHooks.autotune_full_generation_batch).
     CONTEXT_AND_FULL_GENERATION = auto()
     # Only a max_batch_size generation batch: helix ranks on a disaggregated
     # generation server never prefill.
@@ -669,7 +671,7 @@ class DecoderWarmup:
             ):
                 if generation_only:
                     mode = AutotunerWarmupMode.GENERATION_ONLY
-                elif self.mapping.has_cp_helix():
+                elif self.mapping.has_cp_helix() or self._config.autotune_full_generation_batch:
                     mode = AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
                 else:
                     mode = AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION

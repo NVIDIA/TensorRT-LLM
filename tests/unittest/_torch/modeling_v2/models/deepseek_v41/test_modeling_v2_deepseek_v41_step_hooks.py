@@ -66,6 +66,7 @@ def _expected(name, spec):
     elif name == "dep":
         hooks = dataclasses.replace(
             hooks,
+            autotune_full_generation_batch=True,
             decode_batch_at_graph_cap=True,
             disagg_gen_join_every=4,
             executor_thread_pin_cores=1 if get_sm_version() == 107 else 0,

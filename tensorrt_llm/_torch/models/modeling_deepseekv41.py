@@ -4741,6 +4741,7 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
             steady_decode_prepare=is_blackwell_datacenter(),
             merge_tuned_tactics_across_ranks=True,
             decode_batch_at_graph_cap=True,
+            autotune_full_generation_batch=True,
         )
 
     def __pp_init__(self) -> None:

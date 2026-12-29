@@ -2014,6 +2014,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep(
         spec_config = getattr(self, "spec_config", None)
         return dataclasses.replace(
             step_hooks(spec_config),
+            autotune_full_generation_batch=True,
             decode_batch_at_graph_cap=True,
             disagg_gen_join_every=_GEN_JOIN_EVERY,
             executor_thread_pin_cores=1 if get_sm_version() == 107 else 0,

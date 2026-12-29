@@ -583,6 +583,13 @@ class RuntimeHooks:
     # After autotuning, keep the fastest profiled tactic per shape on every
     # tensor-parallel rank, so the ranks capture the same kernels.
     merge_tuned_tactics_across_ranks: bool = False
+    # On a disaggregated generation server, the autotuner warmup tunes a max_batch_size generation batch after the
+    # context batch, as helix ranks do, instead of one generation request: generation-only ops whose shapes grow with
+    # the decode batch then run tuned tactics at full batch. Other servers keep their warmup. Read once, when the
+    # engine builds its decoder runner config.
+    # MV2-EXCEPTION(modelcore): engine executor warmup - autotune_full_generation_batch: the batches the autotuner
+    # warmup tunes on; the warmup is the engine's.
+    autotune_full_generation_batch: bool = False
     # Scheduling passes between two agreements of the ranks on KV-cache admission failures (at least 64); a failed
     # admission is released at the next agreement, so a longer interval trades that delay for fewer collectives.
     scheduler_failure_vote_every: int = 64
