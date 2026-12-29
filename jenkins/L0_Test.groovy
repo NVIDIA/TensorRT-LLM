@@ -2584,7 +2584,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     String llmTarfile = null
     String testListPathLocal = null
     boolean hasCbtsTestList = false
-    boolean hasReuseTestList = false
 
     try {
         // Run ssh command to start node in desired cluster via SLURM
@@ -2773,7 +2772,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     def makoOptsJson = transformMakoArgsToJson(["Mako options:"] + makoArgs)
                     testListPathLocal = renderTestDB(pipeline, testList, llmSrcLocal, stageName, makoOptsJson)
                     hasCbtsTestList = fileExists("${testListPathLocal}.cbts")
-                    hasReuseTestList = reuseActions[stageName]?.filter && fileExists("${testListPathLocal}.reuse")
 
                     if (infraDryRun) {
                         sh "mkdir -p ${llmPath} && : > ${waivesListPathLocal}"
@@ -2789,9 +2787,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 jobFiles += [[local: testListPathLocal, remote: testListPathNode, mode: "644", atomic: true]]
                 if (hasCbtsTestList) {
                     jobFiles += [[local: "${testListPathLocal}.cbts", remote: "${testListPathNode}.cbts", mode: "644", atomic: true]]
-                }
-                if (hasReuseTestList) {
-                    jobFiles += [[local: "${testListPathLocal}.reuse", remote: "${testListPathNode}.reuse", mode: "644", atomic: true]]
                 }
                 jobFiles += [[local: waivesListPathLocal, remote: waivesListPathNode, mode: "644"]]
 
@@ -3183,9 +3178,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 ]
                 if (hasCbtsTestList) {
                     filesToKeepWhenRetry += ["${testListPathNode}.cbts"]
-                }
-                if (hasReuseTestList) {
-                    filesToKeepWhenRetry += ["${testListPathNode}.reuse"]
                 }
                 if (ENABLE_UPLOAD_TEST_RESULTS) {
                     filesToKeepWhenRetry += [
@@ -3953,30 +3945,35 @@ def filterCbtsStageJobs(parallelJobsFiltered, testFilter) {
     return filtered
 }
 
-// Only these stages use the frozen plan. All other stages keep the legacy decision.
+// The parent selects the mode once for all test jobs and retries.
 @Field
 def reuseActions = [:]
+
+boolean isResidualStage(String stageName) {
+    return testFilter[REUSE_PLAN]?.mode == "residual" && testStageConfigs.containsKey(stageName)
+}
+
+boolean canReuseHistoricalPasses(String stageName) {
+    if (!isResidualStage(stageName)) {
+        return true
+    }
+    // An old wrapper pass can hide an unwaived inner test. Same-build attempts remain valid.
+    def plan = testFilter[REUSE_PLAN]
+    def family = stageName.replaceFirst(/-\d+(-cbts)?$/, "")
+    return plan.families && !(family in (plan.unwaived ?: []))
+}
 
 def applyReusePlan(Map jobs) {
     reuseActions.clear()
     def plan = testFilter[REUSE_PLAN]
-    def mode = env.TRTLLM_TEST_REUSE_MODE ?: plan?.mode
-    if (!plan?.families || !(mode in ["shadow", "residual"]) || isInfraDryRun() ||
+    if (!plan?.families || !(plan.mode in ["shadow", "residual"]) || isInfraDryRun() ||
         testFilter[REUSE_TEST] == false || plan.artifact != "${UPLOAD_PATH}/reuse_plan/plan.json" ||
-        !(plan.sha256 ==~ /[0-9a-f]{64}/)) {
+        preserveCbtsShardScope()) {
         return
     }
-    // A child job can opt out, but cannot promote a shadow PR to residual.
-    boolean residual = mode == "residual" && plan.mode == "residual"
+    boolean residual = plan.mode == "residual"
     def legacy = testFilter[REUSE_STAGE_LIST] ?: []
-    def selected = jobs.keySet().findAll { testStageConfigs.containsKey(it) }
-    // Never change the meaning of an explicit shard number or a cadence slot.
-    // These stages split the original list and use only runtime test-case reuse.
-    def fixed = selected.findAll { preserveCbtsShardScope() || it.contains("_of_") }
-    if (residual) {
-        fixed.each { reuseActions[it] = [filter: false] }
-    }
-    selected = selected - fixed
+    def selected = jobs.keySet().findAll { testStageConfigs.containsKey(it) && !it.contains("_of_") }
     selected.groupBy { it.replaceFirst(/-\d+(-cbts)?$/, "") }.each { family, names ->
         if (!plan.families.containsKey(family)) {
             return
@@ -3985,36 +3982,31 @@ def applyReusePlan(Map jobs) {
         int k = testStageConfigs[ordered.first()][3]
         int splits = plan.families[family]
         if (ordered.size() != k || splits < 0 || splits > k) {
-            if (residual) {
-                ordered.each { reuseActions[it] = [filter: false] }
-            }
             return
         }
         def skipped = ordered.findAll { it in legacy }.size()
         echo "[REUSE-PLAN] family=${family} legacy_skipped=${skipped}/${k} plan=${splits == 0 ? 'skip' : splits}"
-        def counts = plan.counts[family]
         ordered.eachWithIndex { name, index ->
             if (residual && index >= splits) {
+                def counts = plan.counts[family]
                 def reason = "${counts[0] - counts[1] - counts[2]}/${counts[0]} remaining; " +
                     "${counts[1]} done, ${counts[2]} waived; using ${splits}/${k} shards"
-                reuseActions[name] = [filter: false, skip: reason]
+                reuseActions[name] = [skip: reason]
             } else {
-                if (residual && splits < k) {
+                if (residual) {
                     testStageConfigs[name][2] = index + 1
                     testStageConfigs[name][3] = splits
                 }
-                // Shadow checks every launched family. At unchanged size, keep
-                // the original list but never skip a shard by its old name.
-                reuseActions[name] = [filter: !residual || splits < k, shadow: !residual, splits: splits]
+                reuseActions[name] = [filter: true, shadow: !residual, splits: splits]
             }
         }
     }
 }
 
 def reuseSkipReason(String stageName) {
-    def action = reuseActions[stageName]
-    if (action != null && !action.shadow) {
-        return action.skip
+    // A previous success can refer to a different split, even when planning fails.
+    if (isResidualStage(stageName)) {
+        return reuseActions[stageName]?.skip
     }
     return stageName in testFilter[REUSE_STAGE_LIST] ? "Passed in the previous pipelines." : null
 }
@@ -4031,7 +4023,7 @@ def filterReusePlan(pipeline, String llmSrc, String stageName, String testList, 
             fetchOrUsePrefetched(pipeline, prefetched, plan.artifact, localPlan)
             sh(label: "Check test reuse plan for ${stageName}", script:
                 "python3 -B '${llmSrc}/jenkins/scripts/reuse_plan.py' filter " +
-                "--plan='${localPlan}' --sha256=${plan.sha256} --stage='${stageName}' " +
+                "--plan='${localPlan}' --stage='${stageName}' " +
                 "--list='${testList}' ${action.shadow ? '--shadow' : ''}")
         }
     } catch (InterruptedException e) {
@@ -5852,7 +5844,7 @@ def renderTestDB(pipeline, testContext, llmSrc, stageName, preDefinedMakoOpts=nu
         "'${makoOpts}'"
     ].join(" ")
 
-    sh "rm -f ${testList}.cbts ${testList}.reuse"
+    sh "rm -f ${testList}.cbts"
     sh(label: "Render test list from test-db", script: testDBQueryCmd)
     if (preserveCbtsShardScope() && testDBPath != "${llmSrc}/tests/integration/test_lists/test-db") {
         // The source tree can belong to the test container's UID. Jenkins
@@ -6068,19 +6060,19 @@ def reusePassedTestResults(pipeline, llmSrc, stageName, waivesTxt, String postTa
         //    are merged only at testcase granularity.
         def passedTestListFile = "${workDir}/passed_test_list.txt"
         def stageNamePattern = getTestReuseStagePattern(stageName)
-        def queryStatus = sh(returnStatus: true, script: """
+        def queryStatus = canReuseHistoricalPasses(stageName) ? sh(returnStatus: true, script: """
             python3 ${llmSrc}/jenkins/scripts/open_search_query.py \
             --commit-id ${env.gitlabCommit} \
             --stage-name-pattern '${stageNamePattern}' \
             --output-file ${passedTestListFile}
-        """)
+        """) : null
         // Exit code 3 indicates validated partial output from an incomplete query.
         if (queryStatus in [0, 3] && fileExists(passedTestListFile)) {
             if (queryStatus == 3) {
                 echo "OpenSearch passed-test lookup incomplete; reusing only results from successful pages"
             }
             reusedTests += readFile(file: passedTestListFile).readLines().collect { it.trim() }.findAll { it }
-        } else if (queryStatus != 0) {
+        } else if (queryStatus != null && queryStatus != 0) {
             echo "OpenSearch passed-test lookup failed; ignoring DB reuse results and continuing with prior-attempt recovery"
         }
 

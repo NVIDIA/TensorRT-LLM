@@ -39,21 +39,20 @@ def settings = [
     DYNAMIC_SPLIT_COUNTS: 'dynamic_split_counts',
     env: [JOB_NAME: 'L0_MergeRequest_PR'], runMode: 'full', botRequestedTestReuse: true,
     UPLOAD_PATH: 'build', testStageConfigs: [:], reuseActions: [:], testFilter: [:],
-    stageInfraScope: ['GPU-1': 'SLURM'], echo: { println it }, _cbtsPrNumber: { '123' },
+    stageInfraScope: ['GPU-1': 'SLURM'], echo: { println it },
 ]
 def shell = new GroovyShell(new Binding(settings))
 def parent = shell.parse(methods('jenkins/L0_MergeRequest.groovy', ['reusePlanMode', 'computeReusePlan']))
-assert parent.reusePlanMode([:], [:]) == 'legacy'
+assert parent.reusePlanMode([:]) == 'legacy'
+settings.env.TRTLLM_TEST_REUSE_MODE = 'shadow'
+assert parent.reusePlanMode([:]) == 'shadow'
 settings.env.TRTLLM_TEST_REUSE_MODE = 'residual'
-assert parent.reusePlanMode([reuse_test: false], [:]) == 'legacy'
-assert parent.reusePlanMode([infra_dry_run: true], [:]) == 'legacy'
+assert parent.reusePlanMode([reuse_test: false]) == 'legacy'
+assert parent.reusePlanMode([infra_dry_run: true]) == 'legacy'
 settings.botRequestedTestReuse = false
-assert parent.reusePlanMode([:], [:]) == 'legacy'
+assert parent.reusePlanMode([:]) == 'legacy'
 settings.botRequestedTestReuse = true
-settings.env.TRTLLM_TEST_REUSE_RESIDUAL_PERCENT = '0'
-assert parent.reusePlanMode([:], [:]) == 'shadow'
-settings.env.TRTLLM_TEST_REUSE_RESIDUAL_PERCENT = '100'
-assert parent.reusePlanMode([:], [:]) == 'residual'
+assert parent.reusePlanMode([:]) == 'residual'
 def summary = [:]
 def uploads = []
 settings.putAll([
@@ -66,15 +65,16 @@ settings.putAll([
         if (uploads.size() == 1) throw new IOException('upload failed')
     }],
 ])
-def inputs = [dynamic_split_counts: [GPU: 4]]
-parent.computeReusePlan(inputs, 'residual')
-assert uploads.empty && !inputs.reuse_plan
-summary = [families: [GPU: 0], counts: [GPU: [2, 2, 0]], sha256: 'a' * 64]
-parent.computeReusePlan(inputs, 'residual')
-assert uploads.size() == 1 && !inputs.reuse_plan
-parent.computeReusePlan(inputs, 'shadow')
-assert inputs.reuse_plan.artifact == uploads.last() && inputs.reuse_plan.mode == 'shadow'
-settings.env.clear()
+def inputs = [dynamic_split_counts: [GPU: 4], reuse_plan: [mode: parent.reusePlanMode([:])]]
+parent.computeReusePlan(inputs)
+assert uploads.empty && inputs.reuse_plan == [mode: 'residual']
+summary = [families: [GPU: 0], counts: [GPU: [2, 2, 0]]]
+parent.computeReusePlan(inputs)
+assert uploads.size() == 1 && inputs.reuse_plan == [mode: 'residual']
+def failedPlan = inputs.reuse_plan
+parent.computeReusePlan(inputs)
+assert inputs.reuse_plan.artifact == uploads.last() && inputs.reuse_plan.mode == 'residual'
+settings.env.TRTLLM_TEST_REUSE_MODE = 'legacy'
 
 def child = shell.parse('''
     class LocalTimeout {
@@ -90,13 +90,14 @@ def child = shell.parse('''
 ''' + methods('jenkins/L0_Test.groovy', [
     'isInfraDryRun', 'isExtraStage', 'stageMatchesPattern', 'preserveCbtsShardScope',
     'stageKeyForSplit', 'buildStageConfigs', 'cbtsResizeSplits', 'filterCbtsStageJobs',
-    'sortShardNames', 'applyReusePlan', 'reuseSkipReason', 'filterReusePlan',
+    'sortShardNames', 'applyReusePlan', 'isResidualStage', 'canReuseHistoricalPasses',
+    'reuseSkipReason', 'filterReusePlan',
 ]))
 def filters = settings.testFilter
 filters.reuse_stage_list = ['GPU-1', 'GPU-1-cbts', 'CPU-Build_Docs']
 def configure = { int splits, String mode ->
     settings.testStageConfigs.clear()
-    filters.reuse_plan = [mode: mode, artifact: 'build/reuse_plan/plan.json', sha256: 'a' * 64,
+    filters.reuse_plan = [mode: mode, artifact: 'build/reuse_plan/plan.json',
                           families: [GPU: splits], counts: [GPU: [10, 8, 1]]]
     def configs = child.cbtsResizeSplits(child.buildStageConfigs('GPU', 'gpu', 'db', 4))
     def jobs = child.filterCbtsStageJobs(configs, filters)
@@ -107,6 +108,7 @@ def configure = { int splits, String mode ->
 def jobs = configure(2, 'shadow')
 assert jobs['GPU-1'][2..3] == [1, 4]
 assert child.reuseSkipReason('GPU-1')
+assert child.canReuseHistoricalPasses('GPU-1')
 assert !child.reuseSkipReason('GPU-4')
 child.filterReusePlan(child, 'src', 'GPU-2', 'list', null)
 
@@ -126,12 +128,18 @@ configure(1, 'residual')
 child.filterReusePlan(child, 'src', 'GPU-1', 'list', null)
 assert configure(0, 'residual').keySet().every { child.reuseSkipReason(it) }
 configure(4, 'residual')
-assert !settings.reuseActions['GPU-1'].filter && !child.reuseSkipReason('GPU-1')
+assert settings.reuseActions['GPU-1'].filter && !child.reuseSkipReason('GPU-1')
+assert child.canReuseHistoricalPasses('GPU-1')
+filters.reuse_plan = failedPlan
+child.applyReusePlan(jobs)
+assert !child.reuseSkipReason('GPU-1') && !child.canReuseHistoricalPasses('GPU-1')
+assert child.reuseSkipReason('CPU-Build_Docs')
+configure(4, 'residual')
 def cadence = child.cbtsResizeSplits(child.buildStageConfigs('GPU-{split}_of_2', 'gpu', 'db', 2))
 filters.reuse_stage_list << 'GPU-1_of_2'
 child.applyReusePlan(cadence)
 assert cadence['GPU-1_of_2'][2..3] == [1, 2]
-assert !child.reuseSkipReason('GPU-1_of_2') && !settings.reuseActions['GPU-1_of_2'].filter
+assert !child.reuseSkipReason('GPU-1_of_2') && settings.reuseActions.isEmpty()
 
 filters.cbts_result = [cbts_test_db_artifact_path: 'db.tgz', affected_stages: jobs.keySet(),
                        affected_stage_split_counts: jobs.collectEntries { k, v -> [(k): 3] }]
@@ -139,15 +147,17 @@ jobs = configure(2, 'residual')
 assert jobs.keySet().toList() == ['GPU-1-cbts', 'GPU-2-cbts', 'GPU-3-cbts']
 assert jobs['GPU-2-cbts'][2..3] == [2, 2]
 assert !child.reuseSkipReason('GPU-1-cbts') && child.reuseSkipReason('GPU-3-cbts')
+filters.reuse_plan.unwaived = ['GPU']
+assert !child.canReuseHistoricalPasses('GPU-1-cbts')
 filters.stage_list = ['GPU-1']
 jobs = configure(0, 'residual')
 assert jobs['GPU-1-cbts'][2..3] == [1, 4]
-assert !child.reuseSkipReason('GPU-1-cbts') && !settings.reuseActions['GPU-1-cbts'].filter
+assert !child.reuseSkipReason('GPU-1-cbts') && settings.reuseActions.isEmpty()
 filters.stage_list = null
 filters.extra_stage = ['GPU-1']
 jobs = configure(0, 'residual')
 assert jobs['GPU-1'][2..3] == [1, 4]
-assert !child.reuseSkipReason('GPU-1') && !settings.reuseActions['GPU-1'].filter
+assert !child.reuseSkipReason('GPU-1') && settings.reuseActions.isEmpty()
 filters.reuse_plan = null
 child.applyReusePlan(jobs)
 assert child.reuseSkipReason('GPU-1') && settings.reuseActions.isEmpty()

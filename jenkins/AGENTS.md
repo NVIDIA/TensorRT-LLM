@@ -48,12 +48,13 @@ is outside this setting's scope; a shared pod CPU limit is not a per-rank budget
 - `TRTLLM_TEST_REUSE_MODE` defaults to `legacy`. Set it on the parent L0 job.
   `shadow` logs the proposed splits and checks rendered lists without changing execution.
   `residual` applies the plan after stage selection, CBTS and cadence filters.
-- Set `TRTLLM_TEST_REUSE_RESIDUAL_PERCENT` on the parent to select a percentage of PRs.
-  The other PRs use `shadow`. A test job can select `shadow` or `legacy` to limit rollout.
-- Preparation publishes `reuse_plan/plan.json` only after the waive merge succeeds.
-  All shards and retries of a resized family must use that build's plan before collection.
-  If the plan is unavailable, only a single shard can safely use the full list.
-  Leave runtime test-case reuse after this step. It must not change the split.
+- Publish `reuse_plan/plan.json` once per build after merging the waivers. Do not replace it.
+  All planned shards and retries filter before collection, even when the shard count stays the same.
+  Only a single shard can use the full list if it cannot read the plan.
+  Explicit stage selection keeps the original splits for the entire run. Cadence stages also keep their splits.
+- In `residual` mode, do not skip test shards by name if planning fails.
+  Do not reuse historical passes for a family with removed waivers. Same-build retries can still reuse passes.
+  When returning to `legacy`, use `--disable-reuse-test` for commits that ran in `residual` mode.
 - Check `[REUSE-PLAN]` for the legacy and proposed shard counts. Investigate
   `[REUSE-PLAN-DRIFT]` before enabling `residual`.
 

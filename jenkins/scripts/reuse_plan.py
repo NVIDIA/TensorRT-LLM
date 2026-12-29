@@ -15,7 +15,6 @@
 """Freeze test reuse before scheduling and apply the same exclusions on every shard."""
 
 import argparse
-import hashlib
 import json
 import math
 import re
@@ -82,6 +81,23 @@ def _waived(waives: dict[str, set[str]], family: str) -> set[str]:
     if gpu in _SM:
         scopes.append(f"sm{_SM[gpu]}")
     return set().union(*(waives.get(scope, set()) for scope in scopes))
+
+
+def _unwaived(entries: set[str], removed: set[str]) -> set[str]:
+    """Restore outer entries that can run a previously waived unittest."""
+    affected = entries & removed
+    inner = {test for test in removed if test.startswith("unittest/")}
+    if inner:
+        for entry in entries:
+            # A wrapper can select a directory, a file with options, or several node IDs.
+            if entry.startswith("unittest/") and any(
+                blocks._entry_matches_filter(target, test)
+                for target in entry.split()
+                if target.startswith("unittest/")
+                for test in inner
+            ):
+                affected.add(entry)
+    return affected
 
 
 def _read_waives(build: tuple[str, str]) -> str | None:
@@ -169,7 +185,7 @@ def _history(
         composite["after"] = cursor
 
 
-def _families(root: Path, config: dict) -> dict[str, tuple[set[str], int]]:
+def _families(root: Path, config: dict) -> dict[str, tuple[list[str], int]]:
     stages = blocks.parse_stages(
         root / "jenkins/scripts/test_stage_configs.json",
         include_post_merge=True,
@@ -192,12 +208,12 @@ def _families(root: Path, config: dict) -> dict[str, tuple[set[str], int]]:
         if stage.split_id != 1 or "_of_" in name:
             continue
         # A context can serve multiple families. Match each family's own mako.
-        entries = {
+        entries = [
             normalize_test_spec(entry)
             for block in narrowed.get(stage.yaml_stem, source.blocks)
             if block.yaml_stem == stage.yaml_stem and blocks.block_matches_stage(block, stage)
             for entry in block.tests
-        }
+        ]
         if entries:
             k = min(stage.total_splits, max(1, overrides.get(name, stage.total_splits)))
             families[stage_family(name)] = (entries, k)
@@ -235,20 +251,24 @@ def compute_plan(root: Path, config: dict, waives: Path) -> dict:
     by_stage = blocks.load_stage_durations(defs / STAGE_DURATIONS_FILE)
     avg = sum(shared.values()) / len(shared) if shared else None
     plans = {}
-    for family, (entries, k) in families.items():
-        waived = entries & _waived(current, family)
-        unwaived = _waived(old, family) - waived
+    for family, (tests, k) in families.items():
+        entries = set(tests)
+        current_waives = _waived(current, family)
+        waived = entries & current_waives
+        unwaived = _unwaived(entries, _waived(old, family) - current_waives)
         completed = (entries & done[family]) - unwaived - waived
         remaining = entries - completed - waived
         durations = blocks.durations_for_family(shared, by_stage, family)
         seconds, _ = blocks.estimate_entries_duration(sorted(remaining), durations, avg)
-        splits = min(k, max(1, math.ceil(seconds / blocks.TARGET_SHARD_SECONDS))) if shared else k
+        splits = max(1, math.ceil(seconds / blocks.TARGET_SHARD_SECONDS)) if shared else k
         plans[family] = {
-            "tests": sorted(entries),
+            "tests": tests,
             "done": sorted(completed),
             "waived": sorted(waived),
+            "unwaived": sorted(unwaived),
             "k": k,
-            "splits": splits if remaining else 0,
+            # split_by_model can separate tests of one model, but cannot split a single test.
+            "splits": min(k, splits, len(remaining)),
         }
     return {
         "commit": commit,
@@ -259,15 +279,14 @@ def compute_plan(root: Path, config: dict, waives: Path) -> dict:
 
 
 def write_plan(plan: dict, output: Path) -> dict:
-    """Keep large test lists out of Jenkins parameters and pin each read to these bytes."""
+    """Keep large test lists in the build artifact, not in Jenkins parameters."""
     if not plan:
         return {}
-    data = json.dumps(plan, separators=(",", ":")).encode()
-    output.write_bytes(data)
+    output.write_text(json.dumps(plan, separators=(",", ":")))
     families = plan["families"]
     return {
-        "sha256": hashlib.sha256(data).hexdigest(),
         "families": {name: item["splits"] for name, item in families.items()},
+        "unwaived": [name for name, item in families.items() if item["unwaived"]],
         "counts": {
             name: [len(item[key]) for key in ("tests", "done", "waived")]
             for name, item in families.items()
@@ -276,30 +295,32 @@ def write_plan(plan: dict, output: Path) -> dict:
     }
 
 
-def filter_list(plan: Path, digest: str, stage: str, path: Path, shadow: bool) -> None:
-    """Check the rendered list and remove only the build's frozen exclusions."""
-    data = plan.read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError("Reuse plan checksum mismatch")
-    item = json.loads(data)["families"][stage_family(stage)]
+def filter_list(plan: Path, stage: str, path: Path, shadow: bool) -> None:
+    """Check the same residual input in both modes. Only residual changes the list."""
+    item = json.loads(plan.read_text())["families"][stage_family(stage)]
+    excluded = set(item["done"]) | set(item["waived"])
+    expected = [test for test in item["tests"] if test not in excluded]
     lines = path.read_text().splitlines()
-    tests = {normalize_test_spec(line) for line in lines if line.strip()}
-    extra = tests.difference(item["tests"])
-    if extra:
+    kept = [line for line in lines if line.strip() and normalize_test_spec(line) not in excluded]
+    actual = [normalize_test_spec(line) for line in kept]
+    # Model grouping depends on list order as well as membership.
+    if actual != expected:
+        extra = set(actual) - set(expected)
+        missing = set(expected) - set(actual)
         print(
-            f"[REUSE-PLAN-DRIFT] stage={stage} unexpected={len(extra)} examples={sorted(extra)[:3]}"
+            f"[REUSE-PLAN-DRIFT] stage={stage} unexpected={len(extra)} missing={len(missing)} "
+            f"order_or_count_changed={not extra and not missing} examples={sorted(extra | missing)[:3]}"
         )
+        if not shadow and item["splits"] > 1:
+            raise ValueError(f"Inconsistent residual shard input for {stage}")
     if shadow:
         return
-    excluded = set(item["done"]) | set(item["waived"])
-    if item["splits"] > 1 and tests - excluded != set(item["tests"]) - excluded:
-        raise ValueError(f"Inconsistent residual shard input for {stage}")
-    kept = [line for line in lines if line.strip() and normalize_test_spec(line) not in excluded]
-    print(f"[REUSE-PLAN] stage={stage} remaining={len(kept)}/{len(tests)}")
+    if len(kept) < item["splits"] or not kept:
+        raise ValueError(f"Too few tests for the planned shards of {stage}")
+    print(f"[REUSE-PLAN] stage={stage} remaining={len(kept)}/{len(lines)}")
     # Do not truncate the full list if a single-shard attempt has to fall back.
     temp = Path(f"{path}.tmp")
     temp.write_text("\n".join(kept))
-    Path(f"{path}.reuse").write_text(f"{digest}\n")
     temp.replace(path)
 
 
@@ -311,13 +332,12 @@ def main() -> None:
     plan.add_argument("--input", type=Path, required=True)
     node = commands.add_parser("filter")
     node.add_argument("--plan", type=Path, required=True)
-    node.add_argument("--sha256", required=True)
     node.add_argument("--stage", required=True)
     node.add_argument("--list", type=Path, required=True)
     node.add_argument("--shadow", action="store_true")
     args = parser.parse_args()
     if args.command == "filter":
-        filter_list(args.plan, args.sha256, args.stage, args.list, args.shadow)
+        filter_list(args.plan, args.stage, args.list, args.shadow)
         return
     start = time.monotonic()
     result = compute_plan(

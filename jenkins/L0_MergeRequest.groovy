@@ -818,7 +818,7 @@ def getMaintenanceStageList(pipeline, globalVars, Map targetBranchInfo)
     echo "Effective maintenance entries: ${globalVars[MAINTENANCE_ENTRIES]}"
 }
 
-def reusePlanMode(testFilter, globalVars)
+def reusePlanMode(testFilter)
 {
     def mode = env.TRTLLM_TEST_REUSE_MODE
     if (!(mode in ["shadow", "residual"]) || !botRequestedTestReuse ||
@@ -826,19 +826,12 @@ def reusePlanMode(testFilter, globalVars)
         runMode != "full" || env.JOB_NAME.contains("PostMerge")) {
         return "legacy"
     }
-    def percent = env.TRTLLM_TEST_REUSE_RESIDUAL_PERCENT
-    if (mode == "residual" && percent) {
-        def pr = _cbtsPrNumber(globalVars)
-        if (!(percent ==~ /[0-9]{1,2}|100/) || !(pr ==~ /[0-9]+/) ||
-            (pr.toLong() * 31L) % 100 >= percent.toInteger()) {
-            return "shadow"
-        }
-    }
     return mode
 }
 
-def computeReusePlan(testFilter, String mode)
+def computeReusePlan(testFilter)
 {
+    def mode = testFilter[REUSE_PLAN].mode
     def netrc = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID()}"
     try {
         // Keep this optional dependency out of dynamic sizing, including in shadow mode.
@@ -863,7 +856,7 @@ def computeReusePlan(testFilter, String mode)
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
-        echo "[REUSE-PLAN] Planning failed; using legacy reuse: ${e.message}"
+        echo "[REUSE-PLAN] Planning failed; no plan for ${mode}: ${e.message}"
     } finally {
         sh(label: "Remove Artifactory netrc", script: "rm -f '${netrc}'")
     }
@@ -925,10 +918,14 @@ def preparation(pipeline, testFilter, globalVars)
                 targetBranchInfo = mergeWaiveList(pipeline, globalVars)
             }
         }
-        def mode = reusePlanMode(testFilter, globalVars)
-        if (mode != "legacy" && targetBranchInfo.waivesReady) {
-            stage("Compute Test Reuse Plan") {
-                computeReusePlan(testFilter, mode)
+        def mode = reusePlanMode(testFilter)
+        if (mode != "legacy") {
+            // A missing plan must not restore name-based skips for residual shards.
+            testFilter[REUSE_PLAN] = [mode: mode]
+            if (targetBranchInfo.waivesReady) {
+                stage("Compute Test Reuse Plan") {
+                    computeReusePlan(testFilter)
+                }
             }
         }
         stage("Get Maintenance Stage List") {

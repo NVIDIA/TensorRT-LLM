@@ -927,7 +927,6 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
         "tar -zxf",
         "renderTestDB(",
         'fileExists("${testListPathLocal}.cbts")',
-        'fileExists("${testListPathLocal}.reuse")',
         "mergeWaivesTxt(",
         "reusePassedTestResults(",
     ):
@@ -953,7 +952,6 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     assert atomic == {
         "testListPathNode",
         '"${testListPathNode}.cbts"',
-        '"${testListPathNode}.reuse"',
         '"${enrootConfigDirNode}/.credentials"',
     }
     # The main registry file has an early upload and a no-builder upload.

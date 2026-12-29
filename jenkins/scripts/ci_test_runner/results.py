@@ -100,25 +100,21 @@ def create_empty_results_xml(output_dir, stage_name):
     Path(output_dir, "results.xml").write_text(content)
 
 
-def create_skipped_shard_xml(output_dir: str, stage_name: str, *, reuse: bool = False) -> None:
-    """Report one skipped case for an intentionally empty shard."""
+def create_cbts_empty_results_xml(output_dir, stage_name):
+    """Record a successful CBTS intersection that removed the entire original shard."""
     root = ET.Element("testsuites")
     suite = ET.SubElement(
         root, "testsuite", name=stage_name, tests="1", failures="0", errors="0", skipped="1"
     )
-    if reuse:
-        filename = "results.xml"
-        case = ET.SubElement(suite, "testcase", classname="reuse", name="empty-residual-shard")
-        ET.SubElement(case, "skipped", message="No remaining tests belong to this shard")
-    else:
-        filename = "results-cbts-empty.xml"
-        case = ET.SubElement(
-            suite, "testcase", classname="cbts", name="original-shard-empty-intersection"
-        )
-        ET.SubElement(
-            case, "skipped", message="No CBTS-selected cases belong to this original shard"
-        )
-    ET.ElementTree(root).write(Path(output_dir, filename), encoding="utf-8", xml_declaration=True)
+    case = ET.SubElement(
+        suite, "testcase", classname="cbts", name="original-shard-empty-intersection"
+    )
+    ET.SubElement(case, "skipped", message="No CBTS-selected cases belong to this original shard")
+    ET.ElementTree(root).write(
+        Path(output_dir, "results-cbts-empty.xml"),
+        encoding="utf-8",
+        xml_declaration=True,
+    )
 
 
 def _name_testsuites_after_stage(xml_files, stage_name):

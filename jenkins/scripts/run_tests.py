@@ -45,8 +45,8 @@ from ci_test_runner.execution import (  # noqa: E402
 from ci_test_runner.render import render_test_list  # noqa: E402
 from ci_test_runner.results import (  # noqa: E402
     count_xml_results,
+    create_cbts_empty_results_xml,
     create_empty_results_xml,
-    create_skipped_shard_xml,
     merge_results,
     print_xml_failure_summary,
 )
@@ -158,15 +158,9 @@ def run(args):
     )
     if regular_count == 0 and isolate_count == 0:
         if cbts_empty:
-            create_skipped_shard_xml(output_dir, stage_name)
+            create_cbts_empty_results_xml(output_dir, stage_name)
             print(
                 f"CBTS: {stage_name} has an empty intersection with its original shard; successful no-op"
-            )
-            return 0
-        if Path(f"{args.test_db_list}.reuse").is_file():
-            create_skipped_shard_xml(output_dir, stage_name, reuse=True)
-            print(
-                f"[REUSE-PLAN] {stage_name} has no remaining tests in this shard; successful no-op"
             )
             return 0
         create_empty_results_xml(output_dir, stage_name)

@@ -15,10 +15,6 @@
 """CPU tests for build-level reuse and the shard inputs that the runners consume."""
 
 import json
-import os
-import subprocess
-import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -79,7 +75,8 @@ def test_cbts_shards_share_one_plan_but_not_sibling_results(
     entries = ["a TIMEOUT (10)", "b", "c", "d", selector + " ISOLATION"]
     (cbts / "l0_shared.yml").write_text(json.dumps({"l0_shared": [{"tests": entries}]}))
     (defs / ".test_durations").write_text(json.dumps({"c": 20, selector: 30}))
-    (defs / ".test_durations_by_stage").write_text(json.dumps({family: {"c": 3600}}))
+    # Even a very long test must not produce more shards than remaining entries.
+    (defs / ".test_durations_by_stage").write_text(json.dumps({family: {"c": 10800}}))
     current = root / "waives.txt"
     current.write_text("full:sm90/d SKIP (reason)")
     config = {
@@ -121,12 +118,16 @@ def test_cbts_shards_share_one_plan_but_not_sibling_results(
                     {"key": {"stage": f"{family}-1", "test": "c"}},
                     {"key": {"stage": f"{family}-4", "test": "b"}},
                     {"key": {"stage": f"{family}-7-cbts", "test": "a"}},
+                    {"key": {"stage": f"{family}-2", "test": selector}},
                 ]
                 result["aggregations"] = {"tests": {"buckets": tests}}
         return Mock(json=lambda: result)
 
     monkeypatch.setattr(reuse.OpenSearchDB, "queryFromOpenSearchDB", search)
-    history = {("L0", "1"): "full:DGX_H100/c SKIP", ("L0", "2"): None}
+    history = {
+        ("L0", "1"): "full:DGX_H100/c SKIP\nfull:sm90/unittest/a/test_x.py::test_case SKIP",
+        ("L0", "2"): None,
+    }
     monkeypatch.setattr(reuse, "_read_waives", history.__getitem__)
     plan = reuse.compute_plan(root, config, current)
     assert not plan["complete"]
@@ -136,31 +137,43 @@ def test_cbts_shards_share_one_plan_but_not_sibling_results(
     summary = reuse.write_plan(plan, artifact)
     assert summary["families"] == {family: 2, sibling: 0}
     assert summary["counts"][family] == [5, 2, 1]
+    assert summary["unwaived"] == [family]
     for stage in (f"{family}-1-cbts", f"{family}-2-cbts"):
         path = root / f"{stage}.txt"
         path.write_text("\n".join(entries))
-        reuse.filter_list(artifact, summary["sha256"], stage, path, False)
+        reuse.filter_list(artifact, stage, path, False)
         assert path.read_text().splitlines() == ["c", selector + " ISOLATION"]
-        assert Path(f"{path}.reuse").is_file()
 
 
-def test_drift_and_corruption_do_not_modify_the_rendered_list(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("rendered", ["a\nb", "a\nb\nc\nextra", "a\nc\nb"])
+def test_shadow_reports_the_same_drift_that_stops_multiple_shards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], rendered: str
 ) -> None:
     artifact = tmp_path / "plan.json"
     path = tmp_path / "list.txt"
-    path.write_text("a\nunexpected")
-    item = {"tests": ["a", "b"], "done": ["a"], "waived": [], "k": 3, "splits": 2}
-    digest = reuse.write_plan({"families": {"GPU": item}}, artifact)["sha256"]
-    reuse.filter_list(artifact, digest, "GPU-1", path, True)
+    path.write_text(rendered)
+    item = {"tests": ["a", "b", "c"], "done": ["a"], "waived": [], "k": 2, "splits": 2}
+    artifact.write_text(json.dumps({"families": {"GPU": item}}))
+    reuse.filter_list(artifact, "GPU-1", path, True)
     assert "[REUSE-PLAN-DRIFT]" in capsys.readouterr().out
+    assert path.read_text() == rendered
     with pytest.raises(ValueError, match="Inconsistent"):
-        reuse.filter_list(artifact, digest, "GPU-1", path, False)
-    artifact.write_bytes(b"{}")
-    with pytest.raises(ValueError, match="checksum"):
-        reuse.filter_list(artifact, digest, "GPU-1", path, False)
-    assert path.read_text() == "a\nunexpected"
-    assert not Path(f"{path}.reuse").exists()
+        reuse.filter_list(artifact, "GPU-1", path, False)
+    assert path.read_text() == rendered
+
+
+def test_single_shard_filters_but_keeps_the_original_if_empty(tmp_path: Path) -> None:
+    artifact = tmp_path / "plan.json"
+    path = tmp_path / "list.txt"
+    item = {"tests": ["a", "b"], "done": ["a"], "waived": [], "k": 1, "splits": 1}
+    artifact.write_text(json.dumps({"families": {"GPU": item}}))
+    path.write_text("a\nb TIMEOUT (10)")
+    reuse.filter_list(artifact, "GPU-1", path, False)
+    assert path.read_text() == "b TIMEOUT (10)"
+    path.write_text("a")
+    with pytest.raises(ValueError, match="Too few tests"):
+        reuse.filter_list(artifact, "GPU-1", path, False)
+    assert path.read_text() == "a"
 
 
 def test_incomplete_search_is_not_a_plan(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -170,46 +183,7 @@ def test_incomplete_search_is_not_a_plan(monkeypatch: pytest.MonkeyPatch) -> Non
         reuse._query([])
 
 
-@pytest.mark.parametrize(("marked", "expected"), [(True, 0), (False, 2)])
-def test_real_empty_shard_needs_reuse_marker(tmp_path: Path, marked: bool, expected: int) -> None:
-    """Exercise the real collection subprocess, split plugin, runner exit code and JUnit."""
-    repo = Path(__file__).resolve().parents[3]
-    (tmp_path / "conftest.py").write_text(
-        "from test_common import split_by_model\n"
-        "def pytest_addoption(parser):\n"
-        "    parser.addoption('--test-list')\n"
-        "    parser.addoption('--output-dir')\n"
-        "    split_by_model.add_option(parser)\n"
-        "def pytest_configure(config):\n"
-        "    split_by_model.register_if_enabled(config)\n"
-    )
-    (tmp_path / "test_sample.py").write_text("def test_one(): pass\n")
-    path = tmp_path / "list.txt"
-    path.write_text("test_sample.py::test_one")
-    if marked:
-        Path(f"{path}.reuse").touch()
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(repo / "jenkins/scripts/run_tests.py"),
-            f"--test-db-list={path}",
-            "--splits=2",
-            "--group=2",
-            "--pytest-base-cmd=pytest",
-            "--stage-name=GPU-2",
-            f"--output-dir={tmp_path}",
-        ],
-        cwd=tmp_path,
-        env={
-            **os.environ,
-            "PYTHONPATH": str(repo / "tests"),
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-        },
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert proc.returncode == expected, proc.stdout + proc.stderr
-    assert "Running 0 items in this shard" in proc.stdout + proc.stderr
-    if marked:
-        assert ET.parse(tmp_path / "results.xml").find(".//testcase/skipped") is not None
+def test_unwaive_respects_wrapper_path_boundaries_and_multiple_targets() -> None:
+    wrapper = "unittest/y.py::test_y unittest/x.py::test_x[0]"
+    entries = {wrapper, "unittest/x", "unittest/xy.py", "unittest/x.py::test_other"}
+    assert reuse._unwaived(entries, {"unittest/x.py::test_x[0]"}) == {wrapper}
