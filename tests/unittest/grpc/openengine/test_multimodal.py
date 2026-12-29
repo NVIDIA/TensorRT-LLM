@@ -1249,7 +1249,7 @@ def test_media_capability_rejects_a_malformed_placeholder_at_startup(image_llm, 
 async def test_handler_table_drives_capability_and_mapping(image_llm, monkeypatch):
     llm, _ = image_llm
 
-    def video_loader_factory(_llm, _budget):
+    def video_loader_factory(_llm, _budget, _prepared):
         async def load(item, index):
             return f"video-{index}:{bytes(item.raw_bytes).decode()}"
 
@@ -1351,6 +1351,245 @@ def test_only_the_server_can_enable_fast_seek(image_llm, monkeypatch, source):
                 llm.input_processor, "get_preferred_media_io_kwargs", lambda: options
             )
             request_mapping._media_io_for_model(llm, "video", media_io.VideoMediaIO)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("override", "frames", "fps"),
+    [({"num_frames": 2}, 2, 30), ({"fps": 0.5}, 10, 0.5), ({"fps": 2, "num_frames": 8}, 8, 2)],
+)
+async def test_video_request_overrides_model_sampling(
+    image_video_llm, monkeypatch, override, frames, fps
+):
+    async def load(loader, data):
+        assert type(loader._num_frames) is int
+        assert callable(loader._decoded_memory_reserver)
+        return loader._num_frames, loader._fps
+
+    monkeypatch.setattr(media_io.VideoMediaIO, "async_load_bytes", load)
+    request = generation_pb2.GenerateRequest(prompt="<video_1>")
+    request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+    request.extra.update({"media_io_kwargs": {"video": override}})
+    mapped = await request_mapping._input_from_request(request, image_video_llm)
+    assert mapped["multi_modal_data"]["video"] == [(frames, fps)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frame_count", "options"),
+    [(1000, {"num_frames": 0, "fps": 0}), (2**31 - 1, {"num_frames": 0})],
+)
+async def test_video_budget_precedes_index_allocation(
+    image_video_llm, monkeypatch, frame_count: int, options: dict[str, int]
+) -> None:
+    cv2 = pytest.importorskip("cv2")
+    properties = {
+        cv2.CAP_PROP_FRAME_COUNT: frame_count,
+        cv2.CAP_PROP_FPS: 30,
+        cv2.CAP_PROP_FRAME_WIDTH: 640,
+        cv2.CAP_PROP_FRAME_HEIGHT: 360,
+    }
+    capture = SimpleNamespace(isOpened=lambda: True, get=properties.get, release=lambda: None)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *_: capture)
+    monkeypatch.setattr(media_io, "_select_cv2_stream_buffered_backend", lambda: cv2.CAP_FFMPEG)
+    monkeypatch.setattr(media_io, "uniform_video_frame_indices", lambda *_: pytest.fail("indices"))
+    llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
+    server = OpenEngineInferenceServicer(llm, "test")
+    request = generation_pb2.GenerateRequest(request_id="video", model="test", prompt="<video_1>")
+    request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+    request.extra.update({"media_io_kwargs": {"video": options}})
+    context = FakeServicerContext()
+    with pytest.raises(AbortError):
+        async for _ in server.Generate(request, context):
+            pass
+    assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
+    assert "limit" in context.abort_details
+    assert llm.generate_kwargs is None
+
+
+@pytest.mark.asyncio
+async def test_video_byte_limit_applies_to_selected_frames(image_video_llm, monkeypatch) -> None:
+    cv2 = pytest.importorskip("cv2")
+    frame = np.zeros((1, 1, 3), dtype=np.uint8)
+    capture = SimpleNamespace(
+        isOpened=lambda: True,
+        get=lambda key: 10 if key == cv2.CAP_PROP_FRAME_COUNT else 1,
+        grab=lambda: True,
+        retrieve=lambda _: (True, frame),
+        release=lambda: None,
+    )
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *_: capture)
+    monkeypatch.setattr(media_io, "_select_cv2_stream_buffered_backend", lambda: cv2.CAP_FFMPEG)
+
+    indices = [0, 3, 6, 9]
+
+    def select_frames(count: int, fps: float, cap: int) -> list[int]:
+        assert (count, fps, cap) == (10, 1, 5)
+        return indices
+
+    monkeypatch.setattr(
+        request_mapping.INPUT_PROCESSOR_REGISTRY, "video_frame_selector", lambda _: select_frames
+    )
+    request = generation_pb2.GenerateRequest(prompt="<video_1>")
+    request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+    options = {"num_frames": 10, "max_decoded_frame_bytes": 4 * 2 * frame.nbytes}
+    request.extra.update({"media_io_kwargs": {"video": options}})
+    mapped = await request_mapping._input_from_request(request, image_video_llm)
+    assert mapped["multi_modal_data"]["video"][0].metadata["frames_indices"] == [0, 3, 6, 9]
+    indices.append(9)
+    with pytest.raises(ValueError, match="Decoded video frame buffers"):
+        await request_mapping._input_from_request(request, image_video_llm)
+
+
+@pytest.mark.asyncio
+async def test_video_server_defaults_are_request_local(image_video_llm, monkeypatch):
+    async def load(loader, data):
+        return loader._num_frames, loader._fps, loader._enable_fast_seek
+
+    monkeypatch.setattr(media_io.VideoMediaIO, "async_load_bytes", load)
+    llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
+    server = OpenEngineInferenceServicer(
+        llm,
+        "test",
+        media_io_kwargs={"video": {"num_frames": 6, "fps": 3, "enable_fast_seek": True}},
+    )
+    defaults = (6, 3, True)
+    for phase, override, expected in [
+        ("aggregated", {"num_frames": 2}, (2, 30, True)),
+        ("aggregated", {}, defaults),
+        ("prefill", {}, defaults),
+        ("decode", {"num_frames": 2}, defaults),
+    ]:
+        request = generation_pb2.GenerateRequest(
+            request_id="video", model="test", prompt="<video_1>"
+        )
+        request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+        if phase == "prefill":
+            request.extra.update({"request_type": "context_only"})
+        elif phase == "decode":
+            request.kv.session.session_id = "42"
+            request.kv.session.attributes_struct.update({"opaque_state": "a3Y="})
+        if override:
+            request.extra.update({"media_io_kwargs": {"video": override}})
+        llm.generate_kwargs = None
+        async for _ in server.Generate(request, FakeServicerContext()):
+            pass
+        assert llm.generate_kwargs["inputs"]["multi_modal_data"]["video"] == [expected]
+
+    request = generation_pb2.GenerateRequest(request_id="text", model="test", prompt="hello")
+    request.extra.update({"media_io_kwargs": {"video": {"num_frames": 2}}})
+    async for _ in server.Generate(request, FakeServicerContext()):
+        pass
+    assert llm.generate_kwargs["inputs"] == "hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        "invalid",
+        {"video": 2},
+        {"other": {}},
+        {"image": 1},
+        {"video": {"num_frames": 2**53}},
+        {"video": {"max_decoded_frame_bytes": 2**53}},
+        {"video": {"num_frames": 1.5}},
+        {"video": {"fps": True}},
+        {"video": {"extract_audio": "false"}},
+        {"video": {"max_decoded_frame_bytes": 0}},
+        {"video": {"unknown": 1}},
+    ],
+)
+async def test_unusable_media_options_are_invalid_before_loading(image_llm, options):
+    model, _ = image_llm
+    llm = _ImageLlm(model.input_processor, model._hf_model_config)
+    server = OpenEngineInferenceServicer(llm, "test")
+    request = generation_pb2.GenerateRequest(request_id="options", model="test", prompt="hello")
+    request.extra.update({"media_io_kwargs": options})
+    context = FakeServicerContext()
+    with pytest.raises(AbortError):
+        async for _ in server.Generate(request, context):
+            pass
+    assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
+    assert "media_io_kwargs" in context.abort_details
+    assert llm.generate_kwargs is None
+
+
+@pytest.mark.asyncio
+async def test_video_options_do_not_change_text_decode(image_video_llm) -> None:
+    llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
+    server = OpenEngineInferenceServicer(llm, "test")
+    request = generation_pb2.GenerateRequest(request_id="text", model="test", prompt="hello")
+    request.kv.session.session_id = "42"
+    request.kv.session.attributes_struct.update({"opaque_state": "a3Y="})
+    request.extra.update({"media_io_kwargs": {"video": {"fps": 2}}})
+    async for _ in server.Generate(request, FakeServicerContext()):
+        pass
+    assert llm.generate_kwargs["inputs"] == "hello"
+    assert llm.generate_kwargs["disaggregated_params"].ctx_request_id == 42
+
+
+@pytest.mark.parametrize("options", [None, {"video": {"fps": 2}}, "invalid"])
+def test_video_session_keeps_server_defaults_for_fallback(image_video_llm, options) -> None:
+    request = generation_pb2.GenerateRequest(prompt="<video_1>")
+    request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+    request.kv.session.SetInParent()
+    if options is not None:
+        request.extra.update({"media_io_kwargs": options})
+    defaults = {"video": {"num_frames": 6}}
+    prepared = request_mapping._prepare_input_from_request(
+        request, image_video_llm, media_defaults=defaults
+    )
+    assert prepared.media_defaults == defaults
+    assert prepared.media_kwargs is None
+
+
+@pytest.mark.asyncio
+async def test_video_prefill_rejects_request_options_before_loading(
+    image_video_llm, monkeypatch
+) -> None:
+    load = AsyncMock()
+    monkeypatch.setattr(media_io.VideoMediaIO, "async_load_bytes", load)
+    llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
+    server = OpenEngineInferenceServicer(llm, "test")
+    request = generation_pb2.GenerateRequest(
+        request_id="video",
+        model="test",
+        prompt="<video_1>",
+        extra={"request_type": "context_only", "media_io_kwargs": {"video": {"num_frames": 2}}},
+    )
+    request.media.add(modality=generation_pb2.MODALITY_VIDEO, raw_bytes=b"clip")
+    context = FakeServicerContext()
+    with pytest.raises(AbortError):
+        async for _ in server.Generate(request, context):
+            pass
+    assert context.abort_code == grpc.StatusCode.UNIMPLEMENTED
+    assert "media_io_kwargs.video" in context.abort_details
+    load.assert_not_called()
+    assert llm.generate_kwargs is None
+
+
+@pytest.mark.asyncio
+async def test_media_options_only_apply_to_matching_loaders(
+    image_video_audio_llm, monkeypatch
+) -> None:
+    options = {"image": {"mode": "L"}, "audio": {"sample_rate": 8000}}
+    request = generation_pb2.GenerateRequest(prompt="hello", extra={"media_io_kwargs": options})
+    assert await request_mapping._input_from_request(request, image_video_audio_llm) == "hello"
+    request.prompt = "<image_1>"
+    item = request.media.add(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"image")
+    with pytest.raises(ValueError, match="media_io_kwargs.image"):
+        await request_mapping._input_from_request(request, image_video_audio_llm)
+    request.prompt = "<audio_1>"
+    item.modality = generation_pb2.MODALITY_AUDIO
+    warnings = []
+    monkeypatch.setattr(media_io.logger, "warning", lambda msg, *args: warnings.append(msg % args))
+    monkeypatch.setattr(
+        media_io.AudioMediaIO, "async_load_bytes", AsyncMock(return_value=(np.zeros(1), 16000))
+    )
+    mapped = await request_mapping._input_from_request(request, image_video_audio_llm)
+    assert mapped["multi_modal_data"]["audio"][0][1] == 16000
+    assert any("sample_rate" in warning for warning in warnings)
 
 
 @pytest.mark.asyncio
@@ -1547,7 +1786,11 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
     video_modality, video_defaults, video_runtime = created_with[0]
     assert video_modality == "video"
     assert video_defaults == {"num_frames": 4}
-    assert set(video_runtime) == {"decoded_memory_reserver"}
+    assert set(video_runtime) == {"decoded_memory_reserver", "max_decoded_frame_bytes"}
+    assert (
+        video_runtime["max_decoded_frame_bytes"]
+        == 2 * request_mapping._MAX_TOTAL_DECODED_MEDIA_BYTES
+    )
     assert callable(video_runtime["decoded_memory_reserver"])
     assert created_with[1] == ("image", None, None)
     audio_modality, audio_defaults, audio_runtime = created_with[2]
