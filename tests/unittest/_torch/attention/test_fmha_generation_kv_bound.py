@@ -136,3 +136,27 @@ def test_bounded_capture_ends_with_its_context(capturing):
     with bound_capture_by_max_seq_len():
         assert _generation_params(354, 16384).max_past_kv_length == 16383
     assert _generation_params(354, 16384).max_past_kv_length == 354
+
+
+@pytest.mark.parametrize(
+    "host_len,max_seq_len,cap,tokens_per_row,window,expected",
+    [
+        (1024, 131072, 2054, 1, None, 2053),  # short-family cap bounds full cache max_seq_len
+        (1024, 131072, 2054, 4, None, 2050),  # subtracts query width for multi-token verify/step-0
+        (1024, 1024, 2054, 1, None, 1024),  # cap never exceeds cache max_seq_len or host_len
+        (500, 1000, 2054, 1, None, 999),  # smaller max_seq_len wins over larger cap
+        (500, 131072, 2054, 1, 1024, 1023),  # shorter attention window still wins over cap
+        (500, 131072, 2054, 1, 4096, 2053),  # shorter cap wins over larger attention window
+        (2100, 131072, 2054, 1, None, 2100),  # longer host maximum is kept
+    ],
+)
+def test_bounded_capture_with_seq_len_cap(
+    capturing, host_len, max_seq_len, cap, tokens_per_row, window, expected
+):
+    capturing(True)
+    with bound_capture_by_max_seq_len(cap):
+        params = _generation_params(host_len, max_seq_len, tokens_per_row, window)
+    assert params.max_past_kv_length == expected
+    # Cap does not leak to an uncapped capture after the context exits.
+    with bound_capture_by_max_seq_len():
+        assert _generation_params(500, 16384).max_past_kv_length == 16383

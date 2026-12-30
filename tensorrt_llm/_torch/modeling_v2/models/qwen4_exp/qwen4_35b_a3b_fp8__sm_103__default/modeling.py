@@ -6185,7 +6185,7 @@ class PrefillTarget:
         pad_rows = _draft_pad_rows(core, all_rank_num_tokens, rows)
         batch = md.num_seqs
         # Keep the loop-entry host KV length bound so every draft step takes the trunk's branch.
-        draft_max_kv = getattr(md, "qsa_draft_loop_max_kv_len", None)
+        draft_max_kv = md.qsa_draft_loop_max_kv_len
         sparse = (
             batch > 0
             and (
@@ -6944,7 +6944,7 @@ class DecodeTarget:
         pad_rows = _draft_pad_rows(core, all_rank_num_tokens, rows)
         # Keep the loop-entry host KV length bound so later draft steps match the trunk's branch
         # even as the worker advances `kv_lens_runtime` for dense FMHA sizing.
-        draft_max_kv = getattr(md, "qsa_draft_loop_max_kv_len", None)
+        draft_max_kv = md.qsa_draft_loop_max_kv_len
         sparse = (
             gen_seqs > 0
             and (

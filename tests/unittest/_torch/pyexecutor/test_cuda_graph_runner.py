@@ -427,7 +427,50 @@ class CaptureStateTestCase(unittest.TestCase):
             with self.subTest(mode=mode):
                 spec_config = SimpleNamespace(spec_dec_mode=mode)
                 self.assertEqual(_draft_loop_advances_host_lens(spec_config), expected)
+        # Eagle3 with dynamic_tree_max_topK=1 dispatches to the linear
+        # Eagle3OneModelWorker (even though is_linear_tree is False), while
+        # topK > 1 dispatches to Eagle3OneModelDynamicTreeWorker and MTP-Eagle
+        # with use_dynamic_tree=True always dispatches to MTPEagleDynamicTreeWorker.
+        for mode, topk, expected in (
+            (SpeculativeDecodingMode.EAGLE3_ONE_MODEL, 1, True),
+            (SpeculativeDecodingMode.EAGLE3_ONE_MODEL, 4, False),
+            (SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, 1, False),
+            (SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, 4, False),
+        ):
+            with self.subTest(mode=mode, dynamic_tree_max_topK=topk):
+                self.assertEqual(
+                    _draft_loop_advances_host_lens(
+                        SimpleNamespace(
+                            spec_dec_mode=mode,
+                            is_linear_tree=False,
+                            use_dynamic_tree=True,
+                            dynamic_tree_max_topK=topk,
+                        )
+                    ),
+                    expected,
+                )
         self.assertFalse(_draft_loop_advances_host_lens(None))
+
+    def test_capture_seq_len_cap_bounds_only_short_family_graphs(self) -> None:
+        runner = SimpleNamespace(
+            short_seq_len_limit=2045,
+            spec_config=SimpleNamespace(max_draft_len=3),
+        )
+        short_key = KeyType(batch_size=8, draft_len=3, short_seq_len_mode=True)
+        long_key = KeyType(batch_size=8, draft_len=3, short_seq_len_mode=False)
+        # max_kv_len = 2045 + 2*3 - 1 = 2050; + one generation step (3 + 1) = 2054.
+        cap = CUDAGraphRunner._capture_seq_len_cap(runner, short_key)
+        self.assertEqual(cap, 2054)
+        # Covers trunk/step-0 (q=4 -> 2050 >= 2045 + 3) and last chained step (q=1 -> 2053 >= 2050).
+        self.assertGreaterEqual(cap - 4, 2045 + 3)
+        self.assertGreaterEqual(cap - 1, 2045 + 2 * 3 - 1)
+        self.assertIsNone(CUDAGraphRunner._capture_seq_len_cap(runner, long_key))
+
+        runner_no_split = SimpleNamespace(
+            short_seq_len_limit=None,
+            spec_config=SimpleNamespace(max_draft_len=3),
+        )
+        self.assertIsNone(CUDAGraphRunner._capture_seq_len_cap(runner_no_split, short_key))
 
     def test_spec_decode_capture_without_host_lengths_restores_the_device_lengths(self) -> None:
         attn_metadata = Mock()

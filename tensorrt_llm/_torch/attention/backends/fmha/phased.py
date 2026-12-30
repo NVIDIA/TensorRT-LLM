@@ -163,8 +163,9 @@ def _generation_kv_bound(
     loop of a one-model drafter appends tokens beyond the dummy requests of a capture. Inside
     ``bound_capture_by_max_seq_len``, raise it during a capture to the longest past length before
     this call's query tokens: the cache's longest sequence, or the layer's attention window when
-    that is shorter, less the call's ``input_seq_length``. That keeps ``max_past_kv_length + 1``
-    within the window. Any other call keeps the host maximum.
+    that is shorter (and capped by the active capture bound, such as a short-family graph's
+    ceiling, when one is set), less the call's ``input_seq_length``. That keeps
+    ``max_past_kv_length + 1`` within the window. Any other call keeps the host maximum.
     """
     if (
         max_seq_len is not None
@@ -172,6 +173,9 @@ def _generation_kv_bound(
         and torch.cuda.is_current_stream_capturing()
     ):
         longest = int(max_seq_len)
+        cap = _CAPTURE_SEQ_LEN_CAP.get()
+        if cap is not None:
+            longest = min(longest, int(cap))
         if attention_window_size:
             longest = min(longest, int(attention_window_size))
         return max(host_max, longest - input_seq_length)
@@ -179,20 +183,27 @@ def _generation_kv_bound(
 
 
 _BOUND_CAPTURE = contextvars.ContextVar("fmha_bound_capture_by_max_seq_len", default=False)
+_CAPTURE_SEQ_LEN_CAP: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar(
+    "fmha_capture_seq_len_cap", default=None
+)
 
 
 @contextlib.contextmanager
-def bound_capture_by_max_seq_len():
+def bound_capture_by_max_seq_len(max_seq_len: Optional[int] = None):
     """Bound the generation calls of a CUDA graph capture by ``max_seq_len`` (see ``_generation_kv_bound``).
 
     The one-model drafters whose draft loop advances the host KV lengths need this. Any other
-    capture keeps the bound of the dummy requests.
+    capture keeps the bound of the dummy requests. When ``max_seq_len`` is given, the capture
+    bound is further capped at that length (for example, the ceiling of a short-sequence graph
+    family).
     """
-    token = _BOUND_CAPTURE.set(True)
+    bound_token = _BOUND_CAPTURE.set(True)
+    cap_token = _CAPTURE_SEQ_LEN_CAP.set(max_seq_len)
     try:
         yield
     finally:
-        _BOUND_CAPTURE.reset(token)
+        _CAPTURE_SEQ_LEN_CAP.reset(cap_token)
+        _BOUND_CAPTURE.reset(bound_token)
 
 
 def _capture_max_seq_len(metadata: "TrtllmAttentionMetadata") -> Optional[int]:

@@ -79,7 +79,14 @@ def test_no_operand_without_the_switch(monkeypatch):
     assert core._mtp_attn_in is None
 
 
-def _pass(monkeypatch, cont):
+def _pass(
+    monkeypatch,
+    cont,
+    *,
+    dense_threshold=1 << 30,
+    kv_lens_runtime=None,
+    qsa_draft_loop_max_kv_len=None,
+):
     """Run `DecodeTarget.mtp_forward` at a dep8 rank with the packed form on, every helper a
     recorder; returns the calls."""
     calls = []
@@ -91,7 +98,7 @@ def _pass(monkeypatch, cont):
         tep_draft_layer=False,
         dp_mtp_attn_pack=True,
         _mtp_attn_in=torch.zeros(4, 6),
-        dense_threshold=1 << 30,
+        dense_threshold=dense_threshold,
         mtp_index_share=False,
         _mtp=SimpleNamespace(),
         decode_mm="decode_mm",
@@ -107,7 +114,7 @@ def _pass(monkeypatch, cont):
         return "proj", "q_index"
 
     def tp(md, step, draft, layer_idx, proj, q_index, n, g, p, sparse, share, reuse, c):
-        calls.append(("core", proj, q_index, layer_idx, c is cont))
+        calls.append(("core", proj, q_index, layer_idx, c is cont, sparse))
         return "attn"
 
     target._mtp_attn_front = front
@@ -134,9 +141,12 @@ def _pass(monkeypatch, cont):
     md = SimpleNamespace(
         num_seqs=gen,
         num_tokens=rows,
-        kv_lens_runtime=torch.zeros(gen, dtype=torch.int32),
+        kv_lens_runtime=(
+            kv_lens_runtime if kv_lens_runtime is not None else torch.zeros(gen, dtype=torch.int32)
+        ),
         qsa_in_mtp_draft_loop=False,
         qsa_indexer_skip_topk=False,
+        qsa_draft_loop_max_kv_len=qsa_draft_loop_max_kv_len,
         qsa_req_idx_per_token=torch.zeros(rows, dtype=torch.int32),
         qsa_logical_positions=torch.zeros(rows, dtype=torch.int32),
         qsa_block_table=None,
@@ -158,7 +168,7 @@ def test_generic_pass_takes_the_packed_front(monkeypatch):
     calls, out = _pass(monkeypatch, None)
     assert calls == [
         ("front", 8, "decode_mm"),
-        ("core", "proj", "q_index", 7, True),
+        ("core", "proj", "q_index", 7, True, False),
         ("tail", 8, "attn"),
     ]
     assert out.shape == (8, 4)
@@ -167,7 +177,30 @@ def test_generic_pass_takes_the_packed_front(monkeypatch):
 def test_generic_pass_packed_continuing_rows(monkeypatch):
     cont = SimpleNamespace(rows=torch.tensor([3, 7]), counts=[2] * 8)
     calls, out = _pass(monkeypatch, cont)
-    assert calls[1] == ("core", "proj", "q_index", 7, True)
+    assert calls[1] == ("core", "proj", "q_index", 7, True, False)
     assert calls[2] == ("tail", 2, "attn")
     # The worker reads the continuing rows only.
     assert out.shape == (8, 4) and out[3].tolist() == [1.0] * 4 and out[7].tolist() == [1.0] * 4
+
+
+def test_mtp_forward_uses_qsa_draft_loop_snapshot(monkeypatch):
+    """Keep the dense branch when the loop-entry snapshot is at dense_threshold even after
+    `kv_lens_runtime` advances past it."""
+    advanced = torch.tensor([9, 9], dtype=torch.int32)
+    calls_dense, _ = _pass(
+        monkeypatch,
+        None,
+        dense_threshold=8,
+        kv_lens_runtime=advanced,
+        qsa_draft_loop_max_kv_len=8,
+    )
+    assert calls_dense[1][-1] is False
+
+    calls_live, _ = _pass(
+        monkeypatch,
+        None,
+        dense_threshold=8,
+        kv_lens_runtime=advanced,
+        qsa_draft_loop_max_kv_len=None,
+    )
+    assert calls_live[1][-1] is True

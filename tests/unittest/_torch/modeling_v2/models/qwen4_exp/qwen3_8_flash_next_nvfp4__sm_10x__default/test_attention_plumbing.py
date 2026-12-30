@@ -827,6 +827,7 @@ def _draft_stubs(monkeypatch, core, rows: int, contexts: list, requests: int, rp
         kv_lens_runtime=torch.ones(seqs, dtype=torch.int32),
         seq_lens_cuda=torch.tensor(contexts + [rpr] * requests, dtype=torch.int32),
         qsa_in_mtp_draft_loop=False, qsa_indexer_skip_topk=False,
+        qsa_draft_loop_max_kv_len=None,
         qsa_req_idx_per_token=torch.arange(rows, dtype=torch.int32),
         qsa_logical_positions=z.long(), qsa_block_table=torch.zeros(64, 8, dtype=torch.int32),
         tokens_per_block=_TPB, qsa_topk_indices=topk, qsa_visible_blocks=z, qsa_sequence_lengths=z,

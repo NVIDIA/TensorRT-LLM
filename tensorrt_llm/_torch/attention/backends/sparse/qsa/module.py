@@ -707,8 +707,8 @@ class QSASparseHooks(AttentionSparseHooks):
             # device-resident selection kernel as ordinary decode.  In
             # particular, do not derive its visible cache range from the host
             # KV-length mirror: speculative decoding advances the authoritative
-            # lengths on device and the host mirror is not updated between its
-            # sub-steps.
+            # lengths on device, whereas the host mirror is only an upper-bound
+            # estimate across speculative sub-steps.
             sequence_lengths = attn_metadata.qsa_sequence_lengths[:num_tokens]
             mtp_share_slot = None
             if params.mtp_index_share and attn_metadata.qsa_in_mtp_draft_loop:
