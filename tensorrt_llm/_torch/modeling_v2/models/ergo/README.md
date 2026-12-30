@@ -471,7 +471,7 @@ experts with the most routes per copy, at most four copies an expert, and places
 every copy and primary on the least loaded rank with room. A rebalance moves at
 most 4,096 primaries and copies. Cooperative steps compute the same results bit for
 bit. Steps of up to five requests route to the primaries. If a rank cannot run the
-launch with replica slots, every rank keeps the plain launch.
+launch with replica slots, loading stops with the reason.
 
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
 it for 1–16 requests per rank and DP16 for 2–9. For 1–10 requests, TP8 passes
