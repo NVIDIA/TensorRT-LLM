@@ -3385,6 +3385,15 @@ class GenerationExecutorProxy(GenerationExecutor):
         sender = getattr(self, "_request_sender", None)
         if sender is not None and sender.gen_disconnected:
             return False
+        if not self._check_offload_feedin_ready(force_refresh):
+            return False
+        # Direct ingress can disconnect while the feed-in RPC is in flight.
+        if getattr(self, "_uses_direct_meta_coordinator", False):
+            coord = self._direct_meta_coordinator
+            return coord is not None and coord.gen_ready
+        return True
+
+    def _check_offload_feedin_ready(self, force_refresh: bool) -> bool:
         required, _ = _offload_readiness_required(self)
         if not required:
             return True

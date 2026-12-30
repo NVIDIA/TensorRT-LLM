@@ -454,7 +454,6 @@ def resolve_frontend_launch(
     local_cfg_file = coordinator_config_file or dl["disagg_config_file"]
     fe_spec_dict: dict[str, Any] = {
         "disagg_config_file": local_cfg_file,
-        "instance_idx": dl["instance_idx"],
         "model": eff_model,
         "skip_tokenizer_init": skip_tok,
         "host": "127.0.0.1",

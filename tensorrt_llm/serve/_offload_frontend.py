@@ -885,7 +885,8 @@ def run_offload_attached_frontend() -> None:
         raw_args = serve_mod._build_llm_args_from_disagg_server_cfg(other)
         llm_args = {k: v for k, v in raw_args.items() if k not in ("router", "disagg_cluster")}
     else:
-        sc = dcfg.server_configs[int(spec["instance_idx"])]
+        # A GEN-only MPI launch can use a different index. Each YAML has one GEN entry.
+        (sc,) = (server for server in dcfg.server_configs if server.type == "gen")
         role = serve_mod._DISAGG_SERVER_ROLES.get(sc.type, "")
         os.environ[serve_mod.DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
         other = {**(sc.other_args or {}), "gpus_per_node": int(spec["gpus_per_node"])}

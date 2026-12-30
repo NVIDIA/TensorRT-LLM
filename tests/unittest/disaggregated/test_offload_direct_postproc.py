@@ -59,6 +59,7 @@ from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
 from tensorrt_llm.llmapi.engine_client._offload_output import LauncherOutput
 from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
 from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.serve._offload_config import resolve_frontend_launch
 from tensorrt_llm.serve._offload_frontend import (
     install_offload_readiness_gate,
     maybe_rewrite_offloaded_gen_urls,
@@ -176,24 +177,35 @@ def test_offload_config_validation_url_rewrite_and_cpu_frontend(tmp_path, monkey
     assert all(s.hostname == "ctx0" for s in cfg_on.server_configs if s.type == "ctx")
 
     cfg_yaml = tmp_path / "disagg.yaml"
-    cfg_yaml.write_text(yaml.safe_dump(_base_cfg()), encoding="utf-8")
+    coord_cfg = _base_cfg()
+    coord_cfg["offload_generation_frontend"] = True
+    coord_cfg["context_servers"]["max_batch_size"] = 8
+    coord_cfg["generation_servers"]["max_batch_size"] = 32
+    cfg_yaml.write_text(yaml.safe_dump(coord_cfg), encoding="utf-8")
     captured: dict = {}
     monkeypatch.setattr(
         torch.cuda, "device_count", lambda: (_ for _ in ()).throw(AssertionError("no CUDA"))
     )
     monkeypatch.setattr(serve_mod, "launch_server", lambda **kw: captured.update(kw))
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
-    fe_spec = {
-        "disagg_config_file": str(cfg_yaml),
-        "instance_idx": 1,
-        "model": "/dummy",
-        "host": "127.0.0.1",
-        "port": 19677,
-        "gpus_per_node": 4,
-    }
+    # A GEN-only MPI launcher publishes index zero. CTX occupies that slot on the coordinator.
+    fe_spec, _ = resolve_frontend_launch(
+        {
+            "disagg_launch": {"disagg_config_file": "gen.yaml", "instance_idx": 0},
+            "model": str(tmp_path),
+            "gpus_per_node": 4,
+        },
+        local_port=19677,
+        coordinator_config_file=str(cfg_yaml),
+        fallback_model=None,
+        fallback_tokenizer_dir=None,
+        fallback_postprocess_tokenizer_dir=None,
+    )
     monkeypatch.setenv("TLLM_OFFLOAD_FE_SPEC", json.dumps(fe_spec))
     try:
         run_offload_attached_frontend()
+        assert captured["llm_args"]["max_batch_size"] == 32
+        assert os.environ["TRTLLM_DISAGG_ROLE"] == "generation"
     finally:
         monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     assert captured["llm_args"]["gpus_per_node"] == 4 and captured["port"] == 19677
@@ -600,6 +612,7 @@ def test_multi_rank_adp_direct_push_e2e_logprobs_launcher_and_zero_leak(tmp_path
             except Exception:
                 pass
         ppw_t.join(timeout=5.0)
+        assert not ppw_t.is_alive(), "PostprocWorker did not stop"
         ex0._close_direct_postproc()
         ex1._close_direct_postproc()
         ctrl_srv.close()
@@ -607,6 +620,7 @@ def test_multi_rank_adp_direct_push_e2e_logprobs_launcher_and_zero_leak(tmp_path
             if q.socket is not None:
                 q.socket.setsockopt(zmq.LINGER, 0)
             q.close()
+        assert not ppw_errs
 
 
 def _capture_stream(fallback: bool) -> tuple[DirectPostprocSender, int, bytes, list[bytes]]:

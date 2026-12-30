@@ -126,6 +126,11 @@ class _DirectMetaGrantCoordinator:
             return self._submissions_closed
 
     @property
+    def gen_ready(self) -> bool:
+        with self._lock:
+            return not self._gen_disconnected and not self._submissions_closed
+
+    @property
     def fatal_error(self) -> BaseException | None:
         return self._fatal_error
 

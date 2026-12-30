@@ -201,38 +201,8 @@ def _ctx_handoff_has_local_handles(params: Optional[DisaggregatedParams]) -> boo
     )
 
 
-def _offload_gen_block_reuse_enabled(service: object) -> Optional[bool]:
-    """Return whether GEN workers enable KV-cache block reuse, if known."""
-    gen_infos = _iter_router_server_infos(getattr(service, "_gen_router", None))
-    reported = [
-        bool(info["kv_cache_enable_block_reuse"])
-        for info in gen_infos
-        if "kv_cache_enable_block_reuse" in info and info["kv_cache_enable_block_reuse"] is not None
-    ]
-    if reported:
-        return any(reported)
-    cfg = getattr(service, "_config", None)
-    server_configs = getattr(cfg, "server_configs", None) or ()
-    configured: list[bool] = []
-    for sc in server_configs:
-        if getattr(sc, "type", None) == "ctx":
-            continue
-        other = getattr(sc, "other_args", None) or {}
-        kv_cfg = other.get("kv_cache_config") if isinstance(other, dict) else None
-        if isinstance(kv_cfg, dict):
-            if kv_cfg.get("enable_block_reuse") is not None:
-                configured.append(bool(kv_cfg["enable_block_reuse"]))
-        elif kv_cfg is not None:
-            val = getattr(kv_cfg, "enable_block_reuse", None)
-            if val is not None:
-                configured.append(bool(val))
-    if configured:
-        return any(configured)
-    return None
-
-
-def _check_offload_multimodal_portable_ctx(
-    service: object, request: UCompletionRequest
+async def _check_offload_multimodal_portable_ctx(
+    service: "OpenAIDisaggregatedService", request: UCompletionRequest
 ) -> Optional[str]:
     """Return a 400 rejection reason if offloaded GEN cannot take a portable CTX handoff."""
     if envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:
@@ -248,14 +218,27 @@ def _check_offload_multimodal_portable_ctx(
         )
     if _request_has_prompt_embeds(request):
         return "prompt_embeds requests are not supported when offload_generation_frontend=True."
-    gen_infos = _iter_router_server_infos(getattr(service, "_gen_router", None))
+    gen_router = service._gen_router
+    if isinstance(gen_router, CoordinatorDelegatingRouter) and not gen_router._local.server_infos():
+        # Fleet workers mirror addresses. Prepare GEN on the first media request.
+        try:
+            await asyncio.wait_for(
+                gen_router._local.prepare_servers(), timeout=gen_router._request_timeout_s
+            )
+        except asyncio.TimeoutError as exc:
+            raise ServerPreparationPending("Timed out fetching offloaded GEN capabilities") from exc
+    gen_infos = _iter_router_server_infos(gen_router)
     ctx_infos = _iter_router_server_infos(getattr(service, "_ctx_router", None))
     if any(bool(info.get("use_mrope")) for info in (*gen_infos, *ctx_infos)):
         return (
             "Raw multimodal media requires mRoPE position state on decode, which "
             "cannot cross nodes when offload_generation_frontend=True."
         )
-    if _offload_gen_block_reuse_enabled(service) is True:
+    if not gen_infos or any(
+        not isinstance(info.get("kv_cache_enable_block_reuse"), bool) for info in gen_infos
+    ):
+        raise ServerPreparationPending("Waiting for offloaded GEN to report KV-cache block reuse")
+    if any(info["kv_cache_enable_block_reuse"] for info in gen_infos):
         return (
             "Raw multimodal media cannot use a portable CTX handoff while generation "
             "KV-cache block reuse is enabled (multimodal content hashes are not "
@@ -767,7 +750,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         )
         has_raw_media = offload_gen_enabled and _request_has_raw_media(request)
         if has_raw_media:
-            rejection = _check_offload_multimodal_portable_ctx(self, request)
+            rejection = await _check_offload_multimodal_portable_ctx(self, request)
             if rejection is not None:
                 raise HTTPException(status_code=400, detail=rejection)
             bypass_conditional_gen_prefill = self.conditional_disagg_config is not None

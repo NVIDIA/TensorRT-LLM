@@ -48,7 +48,7 @@ from tensorrt_llm.executor.ipc import HmacVerificationError, ZeroMqQueue
 from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
 from tensorrt_llm.executor.utils import ErrorResponse, OffloadWorkerConfig, namespace_client_id
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
-from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+from tensorrt_llm.llmapi.disagg_utils import ServerRole, extract_disagg_cfg
 from tensorrt_llm.llmapi.engine_client._offload_output import FrontendOutput, LauncherOutput
 from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
 from tensorrt_llm.llmapi.engine_client.proxy import (
@@ -67,6 +67,11 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponse,
     CompletionRequest,
     DisaggScheduleStyle,
+)
+from tensorrt_llm.serve.router import (
+    CoordinatorDelegatingRouter,
+    LoadBalancingRouter,
+    ServerPreparationPending,
 )
 
 
@@ -183,6 +188,17 @@ def test_cancel_or_timeout_settles_with_the_owner(phase):
             ctx.term()
 
 
+def _remote_frontend_proxy() -> Any:
+    proxy: Any = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    proxy._is_remote_offload_frontend = True
+    proxy._engine_dead = False
+    proxy._fatal_error = None
+    proxy._offload_ready_lock = threading.Lock()
+    proxy.rpc_client = Mock()
+    proxy.rpc_client.get_offload_feedin_status.return_value.remote.return_value = {"ready": True}
+    return proxy
+
+
 @pytest.mark.cpu_only
 def test_gen_reset_routes_pending_cancel_to_reconnected_peer(tmp_path):
     gen = ZeroMqQueue(("tcp://127.0.0.1:*", b"key"), is_server=True, socket_type=zmq.PULL)
@@ -190,11 +206,11 @@ def test_gen_reset_routes_pending_cancel_to_reconnected_peer(tmp_path):
     ingress = ZeroMqQueue(
         address, is_server=False, socket_type=zmq.PUSH, socket_options={zmq.IMMEDIATE: 1}
     )
-    proxy = SimpleNamespace(
-        _handle_remote_gen_disconnect=lambda: writer.cancel_request(7),
-        _set_fatal_error=lambda exc: pytest.fail(str(exc)),
-    )
-    writer = _DirectMetaGrantCoordinator(
+    proxy = _remote_frontend_proxy()
+    proxy._handle_remote_gen_disconnect = lambda: writer.cancel_request(7)
+    proxy._set_fatal_error = lambda exc: pytest.fail(str(exc))
+    proxy._uses_direct_meta_coordinator = True
+    writer = proxy._direct_meta_coordinator = _DirectMetaGrantCoordinator(
         proxy, [f"ipc://{tmp_path}/meta.sock"], b"key", ingress, frontend_id=1
     )
     try:
@@ -203,10 +219,18 @@ def test_gen_reset_routes_pending_cancel_to_reconnected_peer(tmp_path):
         assert writer.try_reserve_slot(8)
         gen.close()
         _wait_until(lambda: writer.is_lane_degraded(8))
+        # Drain the pending cancel before asserting the readiness samples.
+        feedin_ready = proxy._probe_offload_readiness_once()
+        cached_ready = proxy.check_offload_generation_ready()
+        refreshed_ready = proxy.check_offload_generation_ready(force_refresh=True)
         gen = ZeroMqQueue(address, is_server=True, socket_type=zmq.PULL)
         cancel = gen.get(timeout=3)
         assert isinstance(cancel, CancellingRequest) and cancel.id == 7
+        assert feedin_ready and not cached_ready and not refreshed_ready
+        assert proxy.check_offload_generation_ready()
         assert not writer.submit_prepared_request(8, b"old", b"old", None, reserved_slot=True)
+        writer.close_submissions()
+        assert not proxy.check_offload_generation_ready()
     finally:
         try:
             writer.close()
@@ -413,13 +437,7 @@ def test_direct_registration_failure_is_service_unavailable() -> None:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("batch_requests", [False, True])
 def test_remote_gen_reset_discards_failed_submissions(batch_requests: bool) -> None:
-    proxy: Any = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
-    proxy._is_remote_offload_frontend = True
-    proxy._engine_dead = False
-    proxy._fatal_error = None
-    proxy._offload_ready_lock = threading.Lock()
-    proxy.rpc_client = Mock()
-    proxy.rpc_client.get_offload_feedin_status.return_value.remote.return_value = {"ready": True}
+    proxy = _remote_frontend_proxy()
     # Request 1 may already be at GEN. Request 5 has a reservation but has not queued yet.
     results = [SimpleNamespace(request_id=i, queue=Queue()) for i in range(1, 6)]
     proxy._results = {r.request_id: r for r in results}
@@ -1083,6 +1101,41 @@ async def test_offload_rejects_nonportable_prefill(
 
 @pytest.mark.cpu_only
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reuse", [True, False])
+async def test_offload_fleet_image_admission(offload_service, reuse: bool) -> None:
+    service = offload_service
+    local = LoadBalancingRouter(ServerRole.GENERATION, [])
+    router = CoordinatorDelegatingRouter("http://localhost", local, "generation")
+    service._gen_router = router
+    await router.sync_servers(["gen:8002"])
+    service._coordinator.get_disagg_request_id.side_effect = StopAsyncIteration
+
+    async def admit() -> None:
+        await service._send_disagg_request_ctx_first_impl(_image_request(), None, None)
+
+    with patch.object(
+        local,
+        "_fetch_server_info",
+        side_effect=[RuntimeError(), {"kv_cache_enable_block_reuse": reuse}],
+    ) as fetch:
+        with pytest.raises(ServerPreparationPending):
+            await admit()
+        service._coordinator.get_disagg_request_id.assert_not_awaited()
+        if reuse:
+            with pytest.raises(HTTPException, match="block reuse") as exc:
+                await admit()
+            assert exc.value.status_code == 400
+            service._coordinator.get_disagg_request_id.assert_not_awaited()
+        else:
+            with pytest.raises(StopAsyncIteration):
+                await admit()
+            service._coordinator.get_disagg_request_id.assert_awaited_once()
+        assert fetch.await_count == 2
+    service._ctx_client.send_request.assert_not_awaited()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.asyncio
 async def test_offload_gen_first_rejects_media_only(offload_service) -> None:
     service = offload_service
     with pytest.raises(HTTPException, match="generation_first") as exc:
@@ -1110,6 +1163,7 @@ async def test_offload_gen_first_rejects_media_only(offload_service) -> None:
 )
 async def test_offload_image_ctx_handoff(offload_service, finish, tail, tokens, expected) -> None:
     service = offload_service
+    service._gen_router._server_info = {"gen": {"kv_cache_enable_block_reuse": False}}
     choice = {
         "index": 0,
         "message": {"role": "assistant", "content": "ok"},
