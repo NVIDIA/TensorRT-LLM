@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from tensorrt_llm._torch.distributed import all_to_all_4d
+from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op
 
 from ....catalog.moe.cutlass_bf16_moe import cutlass_bf16_moe
 from .functional import biased_swiglu, rms_norm
@@ -73,14 +74,18 @@ class Experts(nn.Module):
         out = torch.empty_like(x)
         for head, rows in enumerate(x[0].unbind(1)):
             rows = rows.contiguous()
-            scores = torch.sigmoid(F.linear(rows.float(), self.router[head]))
             # The load-balancing bias picks the experts but does not weigh their outputs.
-            ids = (scores + self.router_bias[head]).topk(self.num_experts_per_token).indices
-            scores = scores.gather(1, ids)
-            scores = scores / scores.sum(-1, keepdim=True) * self.output_scale
+            scores, ids = noaux_tc_op(
+                F.linear(rows.float(), self.router[head]),
+                self.router_bias[head],
+                n_group=1,
+                topk_group=1,
+                topk=self.num_experts_per_token,
+                routed_scaling_factor=self.output_scale,
+            )
             out[0, :, head] = cutlass_bf16_moe(
                 rows,
-                ids.int(),
+                ids,
                 scores,
                 self.up_gate[head],
                 self.down[head],

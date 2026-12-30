@@ -184,7 +184,7 @@ class Magi2PreviewPipeline(BasePipeline):
         if "text_encoder" not in skip_components:
             text_dir = str(Path(checkpoint_dir) / "text_encoder")
             self.tokenizer = load_tokenizer(text_dir)
-            # The encoder is larger than the transformer share of one rank, so only one rank has it.
+            # The encoder takes about 50 GB, so only one rank holds it and broadcasts the features.
             if self.rank == 0:
                 self.text_encoder = load_text_encoder(text_dir, device)
         if "vae" not in skip_components:

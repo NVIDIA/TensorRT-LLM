@@ -23,7 +23,7 @@ trtllm-serve "$MAGI2_CHECKPOINT" \
 | Part | Component | Catalog entry |
 | --- | --- | --- |
 | Attention with one learned sink per head | [attention.py](components/attention.py), [attention_backends.py](components/attention_backends.py) | [catalog/attention/](../../catalog/attention/), one entry per backend |
-| Multi-head experts | [feed_forward.py](components/feed_forward.py) | [cutlass_bf16_moe.py](../../catalog/moe/cutlass_bf16_moe.py) |
+| Multi-head experts | [feed_forward.py](components/feed_forward.py) | [cutlass_bf16_moe.py](../../catalog/moe/cutlass_bf16_moe.py), and the router [noaux_tc_op.py](../../../../modeling_v2/catalog/moe/noaux_tc_op.py) of the LLM catalog |
 | Four residual streams mixed by Sinkhorn matrices | [hyper_connection.py](components/hyper_connection.py) | [hyper_connection.py](../../catalog/residual/hyper_connection.py) |
 
 `CUDNN` and `TRTLLM` take the sinks in the kernel, and `VANILLA` in its softmax. `FA4`, `CUTEDSL` and `FLASHINFER` return the log-sum-exp of each query, and the component rescales the output with it.

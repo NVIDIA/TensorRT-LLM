@@ -80,7 +80,7 @@ def load_vae(checkpoint_dir: str, device: torch.device, dtype: torch.dtype) -> W
     vae = WanVAE(VAE_CONFIG)
     vae.load_state_dict({_native_name(name): value for name, value in tensors.items()})
     vae.to(device).eval().requires_grad_(False)
-    # The encoder stays in FP32: its output conditions every step, and BF16 visibly moves the result.
+    # The encoder runs in FP32 like the official code: its output conditions every step.
     vae.decoder.to(dtype)
     vae.post_quant_conv.to(dtype)
     return vae
