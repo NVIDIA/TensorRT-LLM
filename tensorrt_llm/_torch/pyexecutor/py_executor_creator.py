@@ -5,7 +5,6 @@ import copy
 import functools
 import gc
 import importlib
-import json
 import os
 import platform
 import threading
@@ -2258,25 +2257,21 @@ def _donor_environ(llm_args: TorchLlmArgs) -> Optional[dict]:
 def _connector_protocol(llm_args: TorchLlmArgs) -> Optional[str]:
     """The protocol this server's `mooncake-store` connector will use, if known.
 
-    The connector reads it from its client config, where an absent protocol
-    means rdma. None when the server runs no such connector or its config is
-    not there yet.
+    Resolved as the connector resolves it (`MooncakeStoreConnectorConfig.resolve`),
+    from `MOONCAKE_CONFIG_PATH` or the config rendered into
+    `mooncake_store.run_dir`, where an absent protocol means rdma. None when
+    the server runs no such connector or its config cannot be read yet; the
+    connector then reports that itself.
     """
-    from .connectors.mooncake_store.config import (CONFIG_PATH_ENV, pool_config,
-                                                   provisioned_config_path)
-    pool = pool_config(llm_args)
-    if pool is None:
+    if not uses_connector(llm_args.kv_connector_config, "mooncake-store"):
         return None
-    path = os.environ.get(CONFIG_PATH_ENV) or provisioned_config_path(
-        pool.run_dir)
+    from .connectors.mooncake_store.config import MooncakeStoreConnectorConfig
     try:
-        with open(path or "") as handle:
-            document = json.load(handle)
-    except (OSError, ValueError):
+        return MooncakeStoreConnectorConfig.resolve(llm_args).protocol
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        # Read before the startup vote: a config the connector cannot use is
+        # reported by the connector, not here on one rank.
         return None
-    if not isinstance(document, dict):
-        return None
-    return str(document.get("protocol") or "rdma")
 
 
 def _start_store_host_donor(
