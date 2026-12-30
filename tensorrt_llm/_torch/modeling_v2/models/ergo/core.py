@@ -1941,6 +1941,8 @@ class PagedTarget(LayerTarget):
 
 class ErgoModel(SpecDecOneEngineForCausalLM[ErgoDecoder, PretrainedConfig]):
     step_targets = (PlainPrefillTarget, PlainDecodeTarget)
+    # A request whose prefetched KV lands late waits for a free slot instead of pausing a running one.
+    runtime_hooks = replace(DEFAULT_RUNTIME_HOOKS, landed_generation_last=True)
 
     @classmethod
     def get_model_defaults(cls, llm_args: TorchLlmArgs) -> dict:
@@ -2163,14 +2165,14 @@ class BreakableModel(ErgoModel):
 
 
 class MixedGlobalModel(BreakableModel):
-    runtime_hooks = replace(DEFAULT_RUNTIME_HOOKS, kv_cache_manager_cls=ErgoKVCacheManager)
+    runtime_hooks = replace(ErgoModel.runtime_hooks, kv_cache_manager_cls=ErgoKVCacheManager)
     mixed_global = True
 
 
 class PagedModel(ErgoModel):
     """A disaggregated worker with a common target and draft KV allocator."""
 
-    runtime_hooks = replace(DEFAULT_RUNTIME_HOOKS, kv_cache_manager_cls=ErgoKVCacheManager)
+    runtime_hooks = replace(ErgoModel.runtime_hooks, kv_cache_manager_cls=ErgoKVCacheManager)
 
     def __init__(self, model_config: ModelConfig) -> None:
         from .kernels.paged_verify_launch import PAGE

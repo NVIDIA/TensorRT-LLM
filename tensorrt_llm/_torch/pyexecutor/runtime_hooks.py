@@ -791,6 +791,8 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - disagg_gen_overlap_prefetch: the engine sizes
     # the pools before the executor checks the model's default and transfer eligibility.
     disagg_gen_overlap_prefetch: Optional[OverlapPrefetch] = field(default=None, kw_only=True)
+    # With dedicated KV prefetch, schedule a request whose KV just landed after the running decodes.
+    landed_generation_last: bool = field(default=False, kw_only=True)
     # A disaggregated generation worker's KV cache manager V2 with no tier below GPU reserves each admitted
     # generation-only request's completion headroom (and frees a failed admission's matched pages). The KV cache
     # creator passes it to the target manager; TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1 / 0 overrides it either way.
