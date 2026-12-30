@@ -1123,30 +1123,95 @@ def test_direct_transfer_group_shares_single_retirement_deadline(
         )
     )
 
-    # A 9s wait on member 0 leaves 1s (not 10s) of a 10s budget for member 1.
+    # on_submitted (0.25s) + member 0 wait (8.75s) + member 1 submit (0.375s) leave 0.625s of a 10s budget.
     now = [100.0]
     monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: now[0])
     observed_timeouts: list[int] = []
+
+    def on_submitted_0_25s() -> None:
+        now[0] += 0.25
+
+    def wait_8_75s(*, timeout_ms: int, stop_requested: Any) -> bool:
+        observed_timeouts.append(timeout_ms)
+        now[0] += 8.75
+        return True
+
+    def wait_remaining(*, timeout_ms: int, stop_requested: Any) -> bool:
+        observed_timeouts.append(timeout_ms)
+        now[0] += 0.25
+        return True
+
+    member0_status = Mock(in_progress=False, wait=wait_8_75s, release=Mock(return_value=True))
+    member1_status = Mock(in_progress=False, wait=wait_remaining, release=Mock(return_value=True))
+    submit_count = [0]
+
+    def submit_with_delay(_member: Any) -> Mock:
+        idx = submit_count[0]
+        submit_count[0] += 1
+        if idx == 0:
+            return member0_status
+        now[0] += 0.375
+        return member1_status
+
+    sender = _make_sender(10.0)
+    sender._agent.submit_transfer_requests.side_effect = submit_with_delay
+    task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=710))
+    assert sender._submit_transfer(
+        task, 0, group, on_submitted=on_submitted_0_25s, agent_generation=0
+    ) == (True, None)
+    assert observed_timeouts == [9750, 625]
+    assert sender._peer_disconnect_failures == {}
+
+    # Exhausting the 10s budget during member 1 submission skips wait() and retains status for retirement.
+    now[0] = 150.0
+    observed_timeouts.clear()
 
     def wait_9s(*, timeout_ms: int, stop_requested: Any) -> bool:
         observed_timeouts.append(timeout_ms)
         now[0] += 9.0
         return True
 
-    def wait_remaining(*, timeout_ms: int, stop_requested: Any) -> bool:
-        observed_timeouts.append(timeout_ms)
-        now[0] += 0.5
-        return True
+    posted_member0 = Mock(in_progress=False, wait=wait_9s, release=Mock(return_value=True))
+    posted_member1 = Mock(in_progress=True, wait=Mock(), release=Mock(return_value=True))
+    submit_count[0] = 0
 
-    sender = _make_sender(10.0)
-    sender._agent.submit_transfer_requests.side_effect = [
-        Mock(in_progress=False, wait=wait_9s, release=Mock(return_value=True)),
-        Mock(in_progress=False, wait=wait_remaining, release=Mock(return_value=True)),
-    ]
-    task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=710))
-    assert sender._submit_transfer(task, 0, group, agent_generation=0) == (True, None)
-    assert observed_timeouts == [10000, 1000]
-    assert sender._peer_disconnect_failures == {}
+    def submit_overrunning_deadline(_member: Any) -> Mock:
+        idx = submit_count[0]
+        submit_count[0] += 1
+        if idx == 0:
+            return posted_member0
+        now[0] += 2.0
+        return posted_member1
+
+    sender_overrun = _make_sender(10.0)
+    sender_overrun._agent.submit_transfer_requests.side_effect = submit_overrunning_deadline
+    retired_handles: list[tuple[Any, int]] = []
+
+    def retire_unreleased(gen: int) -> None:
+        assert gen == 0
+        for handle, queued_task, event in list(sender_overrun._unreleased_statuses):
+            retired_handles.append((handle, queued_task._native_inflight))
+            with queued_task.lock:
+                queued_task._native_inflight -= 1
+            event.set()
+        sender_overrun._unreleased_statuses.clear()
+
+    recover_agent = Mock(side_effect=retire_unreleased)
+    sender_overrun._recover_agent = recover_agent
+    task_overrun = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=712))
+    assert sender_overrun._submit_transfer(task_overrun, 0, group, agent_generation=0) == (
+        False,
+        "NIXL request awaits agent teardown",
+    )
+    assert observed_timeouts == [10000]
+    assert sender_overrun._agent.submit_transfer_requests.call_count == 2
+    posted_member1.wait.assert_not_called()
+    posted_member1.release.assert_not_called()
+    recover_agent.assert_called_once_with(0)
+    assert retired_handles == [(posted_member1, 1)]
+    assert task_overrun._native_inflight == 0
+    assert "gen0" in sender_overrun._deferred_remote_agents
+    assert sender_overrun._peer_disconnect_failures == {"gen0": 2}
 
     # Exhausting the 10s budget on member 0 skips posting member 1 and fails the group.
     now[0] = 200.0

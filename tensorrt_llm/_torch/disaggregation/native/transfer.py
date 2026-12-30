@@ -1877,11 +1877,9 @@ class Sender(SenderBase):
                                 break
                         if index == 0:
                             submit_started_at = group_started_at
-                            wait_budget_s = self._retirement_timeout_s
                         else:
                             submit_started_at = time.monotonic()
-                            wait_budget_s = group_deadline - submit_started_at
-                            if wait_budget_s <= 0.0:
+                            if group_deadline - submit_started_at <= 0.0:
                                 failed_peers.add(member.remote_name)
                                 completed, detail = (
                                     False,
@@ -1899,17 +1897,27 @@ class Sender(SenderBase):
                             if index == 0 and on_submitted is not None:
                                 with disagg_diagnostics.suppress_diagnostic_errors():
                                     on_submitted()
-                            completed = status.wait(
-                                timeout_ms=max(1, int(wait_budget_s * 1000)),
-                                stop_requested=lambda: self._agent_failed,
-                            )
-                            wait_s = max(0.0, time.monotonic() - submit_started_at)
-                            poll_slice_s = min(0.1, wait_budget_s / 2.0)
-                            fenced_during_wait = (
-                                self._agent_failed and wait_s < wait_budget_s - poll_slice_s
-                            )
-                            if not completed:
-                                detail = status.last_status_str()
+                            wait_started_at = time.monotonic()
+                            wait_budget_s = group_deadline - wait_started_at
+                            if wait_budget_s <= 0.0:
+                                wait_s = max(0.0, wait_started_at - submit_started_at)
+                                completed = False
+                                detail = "NIXL transfer group timed out after submission"
+                            else:
+                                completed = status.wait(
+                                    timeout_ms=max(1, int(wait_budget_s * 1000)),
+                                    stop_requested=lambda: self._agent_failed,
+                                )
+                                wait_ended_at = time.monotonic()
+                                wait_s = max(0.0, wait_ended_at - submit_started_at)
+                                wait_elapsed_s = max(0.0, wait_ended_at - wait_started_at)
+                                poll_slice_s = min(0.1, wait_budget_s / 2.0)
+                                fenced_during_wait = (
+                                    self._agent_failed
+                                    and wait_elapsed_s < wait_budget_s - poll_slice_s
+                                )
+                                if not completed:
+                                    detail = status.last_status_str()
                         except RuntimeError as error:
                             wait_s = max(0.0, time.monotonic() - submit_started_at)
                             completed, detail = False, str(error)
