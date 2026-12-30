@@ -3492,3 +3492,186 @@ def test_multimodal_contract_parses_legacy_and_current_payloads() -> None:
         mrope_position_deltas_handle=nixl,
     )
     assert pb.output_pb2.RowExtra.FromString(extra.SerializeToString()) == extra
+
+
+def _live_file_descriptor_protos() -> dict[str, descriptor_pb2.FileDescriptorProto]:
+    mods = (
+        pb.capabilities_pb2,
+        pb.common_pb2,
+        pb.control_pb2,
+        pb.disagg_pb2,
+        pb.output_pb2,
+        pb.request_pb2,
+        pb.session_pb2,
+        pb.stats_pb2,
+    )
+    out: dict[str, descriptor_pb2.FileDescriptorProto] = {}
+    for mod in mods:
+        fd_proto = descriptor_pb2.FileDescriptorProto()
+        mod.DESCRIPTOR.CopyToProto(fd_proto)
+        out[str(fd_proto.name)] = fd_proto
+    return out
+
+
+def test_disagg_surface_golden_matches_proto_descriptors() -> None:
+    gen = _load_contract_generator()
+    golden_path = _PROTO_ROOT / "engine" / "v1" / "disagg_surface_golden.json"
+    diff = gen.diff_disagg_surface_golden(golden_path, _live_file_descriptor_protos())
+    if diff is not None:
+        pytest.fail(
+            "Disaggregated contract surface drifted from contracts/engine/v1/disagg_surface_golden.json.\n"
+            "Regenerate with: python3 scripts/generate_contract_protos.py --update-disagg-surface\n"
+            f"{diff}"
+        )
+
+
+def test_disagg_surface_golden_allowlist_sensitivity_and_isolation() -> None:
+    gen = _load_contract_generator()
+    base_fds = _live_file_descriptor_protos()
+    baseline = gen.render_disagg_surface_json(base_fds)
+
+    def _clone_fds() -> dict[str, descriptor_pb2.FileDescriptorProto]:
+        cloned: dict[str, descriptor_pb2.FileDescriptorProto] = {}
+        for name, fd in base_fds.items():
+            copy = descriptor_pb2.FileDescriptorProto()
+            copy.CopyFrom(fd)
+            cloned[name] = copy
+        return cloned
+
+    def _add_optional_field(
+        fds: dict[str, descriptor_pb2.FileDescriptorProto],
+        proto_file: str,
+        msg_name: str,
+        field_name: str,
+        number: int,
+        field_type: int,
+    ) -> None:
+        msg = next(m for m in fds[proto_file].message_type if m.name == msg_name)
+        msg.field.add(
+            name=field_name,
+            number=number,
+            label=descriptor_pb2.FieldDescriptorProto.LABEL_OPTIONAL,
+            type=field_type,
+        )
+
+    # Positive control 1: mutating DisaggParams triggers disagg surface drift.
+    fds_dp = _clone_fds()
+    _add_optional_field(
+        fds_dp,
+        "engine/v1/request.proto",
+        "DisaggParams",
+        "synthetic_disagg_field",
+        89,
+        descriptor_pb2.FieldDescriptorProto.TYPE_BOOL,
+    )
+    assert gen.render_disagg_surface_json(fds_dp) != baseline
+
+    # Positive control 2: mutating disagg.proto (all_symbols) triggers drift.
+    fds_kh = _clone_fds()
+    _add_optional_field(
+        fds_kh,
+        "engine/v1/disagg.proto",
+        "KvHandoff",
+        "synthetic_handoff_field",
+        89,
+        descriptor_pb2.FieldDescriptorProto.TYPE_UINT32,
+    )
+    assert gen.render_disagg_surface_json(fds_kh) != baseline
+
+    # Positive control 3: mutating RequestTiming disagg field triggers drift.
+    fds_rt = _clone_fds()
+    rt_msg = next(
+        m for m in fds_rt["engine/v1/output.proto"].message_type if m.name == "RequestTiming"
+    )
+    kv_bytes = next(f for f in rt_msg.field if f.name == "kv_transfer_bytes")
+    kv_bytes.type = descriptor_pb2.FieldDescriptorProto.TYPE_INT64
+    assert gen.render_disagg_surface_json(fds_rt) != baseline
+
+    # Positive control 4: mutating map<K, V> synthetic Entry nested_type triggers drift.
+    fds_map = _clone_fds()
+    props_msg = next(
+        m
+        for m in fds_map["engine/v1/common.proto"].message_type
+        if m.name == "ModelInputProperties"
+    )
+    entry_msg = next(nt for nt in props_msg.nested_type if nt.name == "ValuesEntry")
+    val_field = next(f for f in entry_msg.field if f.name == "value")
+    val_field.type = descriptor_pb2.FieldDescriptorProto.TYPE_STRING
+    val_field.type_name = ""
+    assert gen.render_disagg_surface_json(fds_map) != baseline
+
+    # Positive control 5: adding a nested enum or service in disagg.proto triggers drift.
+    fds_nested = _clone_fds()
+    kh_n = next(
+        m for m in fds_nested["engine/v1/disagg.proto"].message_type if m.name == "KvHandoff"
+    )
+    ne = kh_n.enum_type.add(name="SyntheticNestedEnum")
+    ne.value.add(name="SYNTHETIC_NESTED_ENUM_UNSPECIFIED", number=0)
+    assert gen.render_disagg_surface_json(fds_nested) != baseline
+
+    fds_svc = _clone_fds()
+    svc = fds_svc["engine/v1/disagg.proto"].service.add(name="SyntheticDisaggService")
+    svc.method.add(
+        name="Ping",
+        input_type=".trtllm.engine.v1.HandoffKey",
+        output_type=".trtllm.engine.v1.HandoffKey",
+    )
+    assert gen.render_disagg_surface_json(fds_svc) != baseline
+
+    # Positive control 6: mutating disagg ErrorCode value triggers drift.
+    fds_err = _clone_fds()
+    err_enum = next(e for e in fds_err["engine/v1/common.proto"].enum_type if e.name == "ErrorCode")
+    ho_invalid = next(v for v in err_enum.value if v.name == "ERROR_CODE_HANDOFF_INVALID")
+    ho_invalid.number = 149
+    assert gen.render_disagg_surface_json(fds_err) != baseline
+
+    # Negative control: adding non-disagg fields to Request and RequestTiming leaves the
+    # disagg surface golden completely untouched.
+    fds_non = _clone_fds()
+    _add_optional_field(
+        fds_non,
+        "engine/v1/request.proto",
+        "Request",
+        "synthetic_general_option",
+        88,
+        descriptor_pb2.FieldDescriptorProto.TYPE_BOOL,
+    )
+    _add_optional_field(
+        fds_non,
+        "engine/v1/output.proto",
+        "RequestTiming",
+        "synthetic_non_disagg_timing_us",
+        15,
+        descriptor_pb2.FieldDescriptorProto.TYPE_UINT64,
+    )
+    assert gen.render_disagg_surface_json(fds_non) == baseline
+
+
+def test_disagg_surface_cli_flags_and_conflict_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gen = _load_contract_generator()
+    live_fds = _live_file_descriptor_protos()
+    monkeypatch.setattr(gen, "_compile_file_descriptor_protos", lambda *a, **kw: live_fds)
+
+    # Conflicting check + update flag combinations fail closed with exit code 2.
+    assert gen.main(["--check-disagg-surface", "--update-disagg-surface"]) == 2
+    assert gen.main(["--check", "--update-disagg-surface"]) == 2
+    assert gen.main(["--check-disagg-surface", "--update-manifest"]) == 2
+
+    # Combined --check --check-disagg-surface verifies both manifest and golden without short-circuit.
+    assert gen.main(["--check", "--check-disagg-surface"]) == 0
+    with monkeypatch.context() as mp:
+        mp.setattr(gen, "diff_disagg_surface_golden", lambda *a, **kw: "synthetic drift")
+        assert gen.main(["--check", "--check-disagg-surface"]) == 1
+
+    # Isolated proto_root exercises --update-disagg-surface and --check-disagg-surface drift detection.
+    proto_dir = tmp_path / "engine" / "v1"
+    proto_dir.mkdir(parents=True)
+    golden = proto_dir / "disagg_surface_golden.json"
+    assert gen.main(["--proto-root", str(tmp_path), "--check-disagg-surface"]) == 1
+    assert gen.main(["--proto-root", str(tmp_path), "--update-disagg-surface"]) == 0
+    assert golden.is_file()
+    assert gen.main(["--proto-root", str(tmp_path), "--check-disagg-surface"]) == 0
+    golden.write_text("{}\n", encoding="utf-8")
+    assert gen.main(["--proto-root", str(tmp_path), "--check-disagg-surface"]) == 1

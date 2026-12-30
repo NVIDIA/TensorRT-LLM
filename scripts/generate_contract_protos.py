@@ -12,6 +12,7 @@ compiler (``grpc_tools.protoc`` or a version-checked ``protoc`` on PATH).
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import re
@@ -19,7 +20,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING, NamedTuple, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    from google.protobuf import descriptor_pb2
 
 _PROTO_NAMES = (
     "common",
@@ -396,6 +403,596 @@ def generate_to_dir(
     return artifacts
 
 
+_DISAGG_SURFACE_REL_PATH = f"{_PROTO_REL_DIR}/disagg_surface_golden.json"
+_DISAGG_SURFACE_SCHEMA_VERSION = 1
+
+
+_EMPTY_MSG_SUBSETS: Mapping[str, _MessageFieldSubset] = MappingProxyType({})
+_EMPTY_ENUM_SUBSETS: Mapping[str, _EnumValueSubset] = MappingProxyType({})
+_EMPTY_SVC_SUBSETS: Mapping[str, tuple[str, ...]] = MappingProxyType({})
+
+
+class _MessageFieldSubset(NamedTuple):
+    fields: tuple[str, ...]
+    reserved_ranges: tuple[tuple[int, int], ...] | None = None
+
+
+class _EnumValueSubset(NamedTuple):
+    values: tuple[str, ...]
+    reserved_ranges: tuple[tuple[int, int], ...] | None = None
+
+
+class _FileSurfaceSpec(NamedTuple):
+    all_symbols: bool = False
+    messages: tuple[str, ...] = ()
+    message_field_subsets: Mapping[str, _MessageFieldSubset] = _EMPTY_MSG_SUBSETS
+    enums: tuple[str, ...] = ()
+    enum_value_subsets: Mapping[str, _EnumValueSubset] = _EMPTY_ENUM_SUBSETS
+    service_method_subsets: Mapping[str, tuple[str, ...]] = _EMPTY_SVC_SUBSETS
+
+
+# Explicit Protobuf symbol allowlist defining the disaggregated-serving contract surface.
+# Any change to these symbols alters contracts/engine/v1/disagg_surface_golden.json,
+# enforced by tests/unittest/contracts/test_engine_v1_contract.py.
+DISAGG_SURFACE_ALLOWLIST: Mapping[str, _FileSurfaceSpec] = {
+    "engine/v1/disagg.proto": _FileSurfaceSpec(all_symbols=True),
+    "engine/v1/common.proto": _FileSurfaceSpec(
+        messages=(
+            "BlobLocation",
+            "CudaIpcTensorHandle",
+            "ExtensionEntry",
+            "ExternalTensorHandle",
+            "F64List",
+            "I64List",
+            "InlineTensor",
+            "LocalTensorHandle",
+            "ModelInputProperties",
+            "ModelInputValue",
+            "ModelInputValueList",
+            "NixlTensorHandle",
+            "PrefillUsage",
+            "TokenSeq",
+            "TorchShmTensorHandle",
+            "TypedExtension",
+            "TypedValue",
+            "U32List",
+        ),
+        enums=("DType", "Phase", "ScheduleStyle", "TypedValueKind"),
+        enum_value_subsets={
+            "CancelReason": _EnumValueSubset(values=("CANCEL_REASON_HANDOFF_RELEASED",)),
+            "ErrorCode": _EnumValueSubset(
+                values=(
+                    "ERROR_CODE_DISAGG_UNAVAILABLE",
+                    "ERROR_CODE_PHASE_NOT_SUPPORTED",
+                    "ERROR_CODE_HANDOFF_INVALID",
+                    "ERROR_CODE_UNSUPPORTED_IN_DISAGG",
+                    "ERROR_CODE_ALREADY_EXISTS",
+                    "ERROR_CODE_PEER_INCOMPATIBLE",
+                    "ERROR_CODE_HANDOFF_NOT_FOUND",
+                    "ERROR_CODE_PEER_UNREACHABLE",
+                    "ERROR_CODE_KV_TRANSFER_FAILED",
+                    "ERROR_CODE_KV_TRANSFER_TIMEOUT",
+                ),
+                reserved_ranges=((150, 199),),
+            ),
+            "FinishReason": _EnumValueSubset(
+                values=(
+                    "FINISH_REASON_CONTEXT_DONE",
+                    "FINISH_REASON_ENCODER_DONE",
+                )
+            ),
+            "RetryScope": _EnumValueSubset(
+                values=(
+                    "RETRY_SCOPE_NEW_DISAGG_ID",
+                    "RETRY_SCOPE_FROM_PREFILL",
+                )
+            ),
+            "RowFlag": _EnumValueSubset(values=("ROW_FLAG_OMIT_FIRST_LOGPROB",)),
+        },
+    ),
+    "engine/v1/request.proto": _FileSurfaceSpec(
+        messages=("DisaggParams",),
+        message_field_subsets={
+            "MultimodalInput": _MessageFieldSubset(
+                fields=(
+                    "mrope_position_ids",
+                    "mrope_position_deltas",
+                    "multimodal_input_layout",
+                    "multimodal_hashes",
+                    "disagg_embedding_handles",
+                    "disagg_prompt_offsets",
+                    "disagg_token_lengths",
+                    "has_empty_disagg_embedding_handles",
+                    "has_empty_multimodal_hashes",
+                )
+            ),
+            "Request": _MessageFieldSubset(
+                fields=("phase", "disagg", "encoder_handoff"),
+                reserved_ranges=((75, 79),),
+            ),
+        },
+    ),
+    "engine/v1/capabilities.proto": _FileSurfaceSpec(
+        messages=(
+            "DisaggCapabilities",
+            "ExtensionCapabilities",
+            "ExtensionKeySpec",
+            "ExtensionNamespaceSpec",
+            "IntegrityCapability",
+            "KvLayoutFingerprint",
+        ),
+        enums=("IntegrityScheme",),
+        message_field_subsets={
+            "Capabilities": _MessageFieldSubset(
+                fields=("disagg", "ext"),
+                reserved_ranges=((22, 29),),
+            ),
+        },
+    ),
+    "engine/v1/output.proto": _FileSurfaceSpec(
+        message_field_subsets={
+            "FinalInfo": _MessageFieldSubset(fields=("prefill_usage",)),
+            "PromptInfo": _MessageFieldSubset(fields=("prefill_usage",)),
+            "RequestTiming": _MessageFieldSubset(
+                fields=(
+                    "kv_transfer_start_us",
+                    "kv_transfer_end_us",
+                    "kv_transfer_bytes",
+                    "kv_transfer_local_bytes",
+                    "kv_transfer_local_duration_s",
+                    "extra",
+                ),
+                reserved_ranges=((90, 98),),
+            ),
+            "RowExtra": _MessageFieldSubset(
+                fields=(
+                    "handoff",
+                    "mm_embedding_handles",
+                    "mrope_position_ids_handle",
+                    "mrope_position_deltas_handle",
+                    "has_empty_mm_embedding_handles",
+                    "encoder_handoff",
+                )
+            ),
+        },
+    ),
+    "engine/v1/control.proto": _FileSurfaceSpec(
+        messages=(
+            "DisaggLoadInfo",
+            "GetTransceiverStateRequest",
+            "GetTransceiverStateResponse",
+            "ReleaseHandoffResult",
+            "ReleaseHandoffsRequest",
+            "ReleaseHandoffsResponse",
+        ),
+        enums=("ReleaseHandoffStatus",),
+        enum_value_subsets={
+            "RuntimeMetadataKind": _EnumValueSubset(
+                values=("RUNTIME_METADATA_KIND_DISAGGREGATED_PARAMS",)
+            ),
+        },
+        message_field_subsets={
+            "HealthResponse": _MessageFieldSubset(fields=("active_handoffs",)),
+            "LoadInfo": _MessageFieldSubset(fields=("disagg",)),
+        },
+        service_method_subsets={
+            "ControlService": ("ReleaseHandoffs", "GetTransceiverState"),
+        },
+    ),
+    "engine/v1/stats.proto": _FileSurfaceSpec(
+        messages=("DisServingRequestStats",),
+        message_field_subsets={
+            "InflightBatchingStats": _MessageFieldSubset(
+                fields=("num_queued_gen_requests", "num_queued_gen_kv_tokens")
+            ),
+            "RequestIterationStats": _MessageFieldSubset(fields=("dis_serving",)),
+        },
+        enum_value_subsets={
+            "RequestStage": _EnumValueSubset(values=("REQUEST_STAGE_ENCODER_IN_PROGRESS",)),
+        },
+    ),
+}
+
+_FIELD_LABEL_NAMES = {
+    1: "OPTIONAL",
+    2: "REQUIRED",
+    3: "REPEATED",
+}
+_FIELD_TYPE_NAMES = {
+    1: "DOUBLE",
+    2: "FLOAT",
+    3: "INT64",
+    4: "UINT64",
+    5: "INT32",
+    6: "FIXED64",
+    7: "FIXED32",
+    8: "BOOL",
+    9: "STRING",
+    10: "GROUP",
+    11: "MESSAGE",
+    12: "BYTES",
+    13: "UINT32",
+    14: "ENUM",
+    15: "SFIXED32",
+    16: "SFIXED64",
+    17: "SINT32",
+    18: "SINT64",
+}
+
+
+class _NamedProto(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+_NamedT = TypeVar("_NamedT", bound=_NamedProto)
+
+
+def _select_named_subset(
+    items: Sequence[_NamedT],
+    subset: Sequence[str] | None,
+    *,
+    kind: str,
+    owner: str,
+) -> list[_NamedT]:
+    if subset is None:
+        return list(items)
+    wanted = set(subset)
+    found = {item.name for item in items}
+    missing = sorted(wanted - found)
+    if missing:
+        raise KeyError(f"Missing allowlisted {kind} on {owner}: {missing}")
+    return [item for item in items if item.name in wanted]
+
+
+def _default_json_name(field_name: str) -> str:
+    out: list[str] = []
+    capitalize_next = False
+    for ch in field_name:
+        if ch == "_":
+            capitalize_next = True
+        elif capitalize_next:
+            out.append(ch.upper())
+            capitalize_next = False
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _serialize_field_proto(
+    field_proto: descriptor_pb2.FieldDescriptorProto,
+    oneof_names: Sequence[str],
+) -> dict[str, object]:
+    out: dict[str, object] = {
+        "label": _FIELD_LABEL_NAMES.get(field_proto.label, str(field_proto.label)),
+        "name": field_proto.name,
+        "number": field_proto.number,
+        "proto3_optional": field_proto.proto3_optional,
+        "type": _FIELD_TYPE_NAMES.get(field_proto.type, str(field_proto.type)),
+    }
+    if field_proto.type_name:
+        out["type_name"] = field_proto.type_name
+    if field_proto.HasField("oneof_index") and not field_proto.proto3_optional:
+        idx = field_proto.oneof_index
+        if 0 <= idx < len(oneof_names):
+            out["oneof"] = oneof_names[idx]
+    if field_proto.HasField("options") and field_proto.options.HasField("packed"):
+        out["packed"] = field_proto.options.packed
+    if field_proto.json_name and field_proto.json_name != _default_json_name(field_proto.name):
+        out["json_name"] = field_proto.json_name
+    return out
+
+
+def _serialize_reserved_ranges(
+    ranges: Sequence[
+        descriptor_pb2.DescriptorProto.ReservedRange
+        | descriptor_pb2.EnumDescriptorProto.EnumReservedRange
+        | descriptor_pb2.DescriptorProto.ExtensionRange
+    ],
+    *,
+    end_exclusive: bool,
+    intersect_with: Sequence[tuple[int, int]] | None = None,
+) -> list[list[int]]:
+    out: list[list[int]] = []
+    for r in ranges:
+        end_inc = r.end - 1 if end_exclusive else r.end
+        if intersect_with is not None and not any(
+            r.start <= hi and end_inc >= lo for lo, hi in intersect_with
+        ):
+            continue
+        out.append([r.start, end_inc])
+    out.sort()
+    return out
+
+
+def _serialize_message_proto(
+    msg_proto: descriptor_pb2.DescriptorProto,
+    *,
+    field_subset: Sequence[str] | None = None,
+    reserved_filter: Sequence[tuple[int, int]] | None = None,
+) -> dict[str, object]:
+    oneof_names = [o.name for o in msg_proto.oneof_decl]
+    raw_fields = _select_named_subset(
+        msg_proto.field, field_subset, kind="field(s)", owner=msg_proto.name
+    )
+    raw_fields.sort(key=lambda f: f.number)
+    entry: dict[str, object] = {
+        "fields": [_serialize_field_proto(f, oneof_names) for f in raw_fields]
+    }
+    if msg_proto.HasField("options") and msg_proto.options.map_entry:
+        entry["map_entry"] = True
+    if field_subset is None:
+        nested_msgs = sorted(msg_proto.nested_type, key=lambda m: m.name)
+        nested_enums = sorted(msg_proto.enum_type, key=lambda e: e.name)
+    else:
+        referenced_type_names = {f.type_name for f in raw_fields if f.type_name}
+        nested_msgs = sorted(
+            (
+                m
+                for m in msg_proto.nested_type
+                if any(tn.endswith(f".{msg_proto.name}.{m.name}") for tn in referenced_type_names)
+            ),
+            key=lambda m: m.name,
+        )
+        nested_enums = sorted(
+            (
+                e
+                for e in msg_proto.enum_type
+                if any(tn.endswith(f".{msg_proto.name}.{e.name}") for tn in referenced_type_names)
+            ),
+            key=lambda e: e.name,
+        )
+    if nested_msgs:
+        entry["nested_types"] = {m.name: _serialize_message_proto(m) for m in nested_msgs}
+    if nested_enums:
+        entry["nested_enums"] = {e.name: _serialize_enum_proto(e) for e in nested_enums}
+    if field_subset is None or reserved_filter is not None:
+        entry["reserved_ranges"] = _serialize_reserved_ranges(
+            msg_proto.reserved_range,
+            end_exclusive=True,
+            intersect_with=reserved_filter,
+        )
+    if field_subset is None:
+        entry["reserved_names"] = sorted(msg_proto.reserved_name)
+        if msg_proto.extension_range:
+            entry["extension_ranges"] = _serialize_reserved_ranges(
+                msg_proto.extension_range,
+                end_exclusive=True,
+            )
+    return entry
+
+
+def _serialize_enum_proto(
+    enum_proto: descriptor_pb2.EnumDescriptorProto,
+    *,
+    value_subset: Sequence[str] | None = None,
+    reserved_filter: Sequence[tuple[int, int]] | None = None,
+) -> dict[str, object]:
+    raw_values = _select_named_subset(
+        enum_proto.value, value_subset, kind="enum value(s)", owner=enum_proto.name
+    )
+    raw_values.sort(key=lambda v: v.number)
+    entry: dict[str, object] = {
+        "values": [{"name": v.name, "number": v.number} for v in raw_values],
+    }
+    if value_subset is None or reserved_filter is not None:
+        entry["reserved_ranges"] = _serialize_reserved_ranges(
+            enum_proto.reserved_range,
+            end_exclusive=False,
+            intersect_with=reserved_filter,
+        )
+    if value_subset is None:
+        entry["reserved_names"] = sorted(enum_proto.reserved_name)
+    return entry
+
+
+def _serialize_service_proto(
+    svc_proto: descriptor_pb2.ServiceDescriptorProto,
+    method_subset: Sequence[str] | None = None,
+) -> dict[str, object]:
+    raw_methods = _select_named_subset(
+        svc_proto.method, method_subset, kind="RPC method(s)", owner=svc_proto.name
+    )
+    raw_methods.sort(key=lambda m: m.name)
+    return {
+        "methods": [
+            {
+                "client_streaming": m.client_streaming,
+                "input_type": m.input_type,
+                "name": m.name,
+                "output_type": m.output_type,
+                "server_streaming": m.server_streaming,
+            }
+            for m in raw_methods
+        ]
+    }
+
+
+def _build_file_surface_entry(
+    fd: descriptor_pb2.FileDescriptorProto,
+    spec: _FileSurfaceSpec,
+) -> dict[str, object]:
+    msgs_by_name = {m.name: m for m in fd.message_type}
+    enums_by_name = {e.name: e for e in fd.enum_type}
+    svcs_by_name = {s.name: s for s in fd.service}
+
+    file_entry: dict[str, object] = {}
+    if spec.all_symbols:
+        file_entry["messages"] = {
+            name: _serialize_message_proto(msgs_by_name[name]) for name in sorted(msgs_by_name)
+        }
+        if enums_by_name:
+            file_entry["enums"] = {
+                name: _serialize_enum_proto(enums_by_name[name]) for name in sorted(enums_by_name)
+            }
+        if svcs_by_name:
+            file_entry["services"] = {
+                name: _serialize_service_proto(svcs_by_name[name]) for name in sorted(svcs_by_name)
+            }
+        return file_entry
+
+    messages_out: dict[str, object] = {
+        name: _serialize_message_proto(msgs_by_name[name]) for name in sorted(spec.messages)
+    }
+    for name in sorted(spec.message_field_subsets):
+        cfg = spec.message_field_subsets[name]
+        messages_out[name] = _serialize_message_proto(
+            msgs_by_name[name],
+            field_subset=cfg.fields,
+            reserved_filter=cfg.reserved_ranges,
+        )
+    if messages_out:
+        file_entry["messages"] = messages_out
+
+    enums_out: dict[str, object] = {
+        name: _serialize_enum_proto(enums_by_name[name]) for name in sorted(spec.enums)
+    }
+    for name in sorted(spec.enum_value_subsets):
+        ecfg = spec.enum_value_subsets[name]
+        enums_out[name] = _serialize_enum_proto(
+            enums_by_name[name],
+            value_subset=ecfg.values,
+            reserved_filter=ecfg.reserved_ranges,
+        )
+    if enums_out:
+        file_entry["enums"] = enums_out
+
+    svcs_out: dict[str, object] = {
+        name: _serialize_service_proto(svcs_by_name[name], spec.service_method_subsets[name])
+        for name in sorted(spec.service_method_subsets)
+    }
+    if svcs_out:
+        file_entry["services"] = svcs_out
+    return file_entry
+
+
+def build_disagg_surface_snapshot(
+    file_descriptor_protos: Mapping[str, descriptor_pb2.FileDescriptorProto],
+) -> dict[str, object]:
+    """Extract canonical disagg contract surface from FileDescriptorProto objects."""
+    files_out: dict[str, object] = {}
+    for rel_path in sorted(DISAGG_SURFACE_ALLOWLIST):
+        if rel_path not in file_descriptor_protos:
+            raise KeyError(f"Missing FileDescriptorProto for {rel_path}")
+        files_out[rel_path] = _build_file_surface_entry(
+            file_descriptor_protos[rel_path],
+            DISAGG_SURFACE_ALLOWLIST[rel_path],
+        )
+
+    return {
+        "contract": _CONTRACT_NAME,
+        "files": files_out,
+        "governance_note": (
+            "Disaggregated serving contract surface allowlist. "
+            "Changes require regenerating via "
+            "`python3 scripts/generate_contract_protos.py --update-disagg-surface`."
+        ),
+        "schema_version": _DISAGG_SURFACE_SCHEMA_VERSION,
+    }
+
+
+def render_disagg_surface_json(
+    file_descriptor_protos: Mapping[str, descriptor_pb2.FileDescriptorProto],
+) -> str:
+    """Render deterministic canonical JSON for the disagg contract surface snapshot."""
+    return (
+        json.dumps(build_disagg_surface_snapshot(file_descriptor_protos), indent=2, sort_keys=True)
+        + "\n"
+    )
+
+
+def diff_disagg_surface_golden(
+    golden_path: Path,
+    file_descriptor_protos: Mapping[str, descriptor_pb2.FileDescriptorProto],
+) -> str | None:
+    """Return None if golden matches descriptors, else a missing-file or unified diff message."""
+    expected = render_disagg_surface_json(file_descriptor_protos)
+    if not golden_path.is_file():
+        return f"Missing disagg surface golden: {golden_path}"
+    actual = golden_path.read_text(encoding="utf-8")
+    if actual == expected:
+        return None
+    return "".join(
+        difflib.unified_diff(
+            actual.splitlines(keepends=True),
+            expected.splitlines(keepends=True),
+            fromfile=str(golden_path),
+            tofile="expected",
+        )
+    )
+
+
+def _compile_file_descriptor_protos(
+    proto_root: Path,
+    *,
+    protoc: str | Path | None = None,
+    runtime_protobuf_floor: str | None = None,
+) -> dict[str, descriptor_pb2.FileDescriptorProto]:
+    from google.protobuf import descriptor_pb2
+
+    cmd_prefix = _resolve_protoc_cmd(
+        protoc,
+        include_grpc=False,
+        runtime_protobuf_floor=runtime_protobuf_floor,
+    )
+    proto_files = [f"{_PROTO_REL_DIR}/{name}.proto" for name in _PROTO_NAMES]
+    with tempfile.TemporaryDirectory(prefix="trtllm_engine_v1_fds_") as tmp:
+        fds_path = Path(tmp) / "fds.pb"
+        cmd = [
+            *cmd_prefix,
+            f"-I{proto_root}",
+            "--include_imports",
+            f"--descriptor_set_out={fds_path}",
+            *proto_files,
+        ]
+        subprocess.run(cmd, check=True)
+        fds = descriptor_pb2.FileDescriptorSet()
+        fds.ParseFromString(fds_path.read_bytes())
+        return {str(fd.name): fd for fd in fds.file}
+
+
+def _check_disagg_surface_cli(
+    proto_root: Path,
+    golden_path: Path,
+    *,
+    protoc: str | Path | None = None,
+    runtime_protobuf_floor: str | None = None,
+) -> int:
+    if not golden_path.is_file():
+        print(f"Missing disagg surface golden: {golden_path}", file=sys.stderr)
+        return 1
+    fds = _compile_file_descriptor_protos(
+        proto_root, protoc=protoc, runtime_protobuf_floor=runtime_protobuf_floor
+    )
+    diff = diff_disagg_surface_golden(golden_path, fds)
+    if diff is not None:
+        print(
+            "Disagg contract surface drift detected. Regenerate with:\n"
+            "  python3 scripts/generate_contract_protos.py --update-disagg-surface\n"
+            f"{diff}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"OK: disagg surface golden matches ({golden_path})")
+    return 0
+
+
+def _update_disagg_surface_cli(
+    proto_root: Path,
+    golden_path: Path,
+    *,
+    protoc: str | Path | None = None,
+    runtime_protobuf_floor: str | None = None,
+) -> int:
+    fds = _compile_file_descriptor_protos(
+        proto_root, protoc=protoc, runtime_protobuf_floor=runtime_protobuf_floor
+    )
+    rendered = render_disagg_surface_json(fds)
+    golden_path.write_text(rendered, encoding="utf-8", newline="\n")
+    print(f"Updated disagg surface golden: {golden_path}")
+    return 0
+
+
 def _read_requirements_protobuf_floor(requirements_path: Path) -> str | None:
     if not requirements_path.is_file():
         return None
@@ -420,6 +1017,16 @@ def main(argv: list[str] | None = None) -> int:
         "--update-manifest",
         action="store_true",
         help="Rewrite tensorrt_llm/contracts/engine/v1/manifest.json from contracts/engine/v1/*.proto.",
+    )
+    parser.add_argument(
+        "--update-disagg-surface",
+        action="store_true",
+        help="Rewrite contracts/engine/v1/disagg_surface_golden.json from compiled proto descriptors.",
+    )
+    parser.add_argument(
+        "--check-disagg-surface",
+        action="store_true",
+        help="Verify contracts/engine/v1/disagg_surface_golden.json matches compiled proto descriptors.",
     )
     parser.add_argument(
         "--proto-root",
@@ -457,8 +1064,41 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path = project_root / "tensorrt_llm/contracts/engine/v1/manifest.json"
     requirements_path = project_root / "requirements.txt"
 
-    per_file, tree_digest = _sha256_tree(proto_root)
     req_pb_floor = _read_requirements_protobuf_floor(requirements_path)
+    disagg_surface_path = proto_root / _DISAGG_SURFACE_REL_PATH
+
+    is_check_mode = args.check or args.check_disagg_surface
+    is_update_mode = args.update_manifest or args.update_disagg_surface
+    if is_check_mode and is_update_mode:
+        print(
+            "Conflicting flags: cannot combine check flags (--check / --check-disagg-surface) "
+            "with update flags (--update-manifest / --update-disagg-surface).",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.check_disagg_surface and not args.check:
+        return _check_disagg_surface_cli(
+            proto_root,
+            disagg_surface_path,
+            protoc=args.protoc,
+            runtime_protobuf_floor=req_pb_floor,
+        )
+
+    if (
+        args.update_disagg_surface
+        and not args.update_manifest
+        and args.out_dir is None
+        and not args.with_grpc
+    ):
+        return _update_disagg_surface_cli(
+            proto_root,
+            disagg_surface_path,
+            protoc=args.protoc,
+            runtime_protobuf_floor=req_pb_floor,
+        )
+
+    per_file, tree_digest = _sha256_tree(proto_root)
 
     if args.check:
         checked_manifest = False
@@ -529,18 +1169,25 @@ def main(argv: list[str] | None = None) -> int:
                         return 1
             scope = "manifest and generated bindings" if checked_manifest else "generated bindings"
             print(f"OK: {scope} ({len(actual_names)} files) match ({tree_digest})")
-            return 0
+        else:
+            if args.out_dir is not None:
+                print(f"Generated bindings directory not found: {out_dir}", file=sys.stderr)
+                return 1
+            if not checked_manifest:
+                print(
+                    "Nothing checked: --proto-root skipped default manifest and _generated/ is absent.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"OK: manifest matches contracts/engine/v1/*.proto ({tree_digest})")
 
-        if args.out_dir is not None:
-            print(f"Generated bindings directory not found: {out_dir}", file=sys.stderr)
-            return 1
-        if not checked_manifest:
-            print(
-                "Nothing checked: --proto-root skipped default manifest and _generated/ is absent.",
-                file=sys.stderr,
+        if args.check_disagg_surface:
+            return _check_disagg_surface_cli(
+                proto_root,
+                disagg_surface_path,
+                protoc=args.protoc,
+                runtime_protobuf_floor=req_pb_floor,
             )
-            return 1
-        print(f"OK: manifest matches contracts/engine/v1/*.proto ({tree_digest})")
         return 0
 
     runtime_floor = req_pb_floor or _RUNTIME_PROTOBUF_FLOOR
@@ -568,6 +1215,13 @@ def main(argv: list[str] | None = None) -> int:
             encoding="utf-8",
         )
     print(f"Generated {len(artifacts)} files into {out_dir} ({tree_digest})")
+    if args.update_disagg_surface:
+        return _update_disagg_surface_cli(
+            proto_root,
+            disagg_surface_path,
+            protoc=args.protoc,
+            runtime_protobuf_floor=req_pb_floor,
+        )
     return 0
 
 
