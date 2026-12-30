@@ -1670,6 +1670,10 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
         RegisterDescs const* descs{nullptr};
         bool active{false};
 
+        DramRollbackGuard() = default;
+        DramRollbackGuard(DramRollbackGuard const&) = delete;
+        DramRollbackGuard& operator=(DramRollbackGuard const&) = delete;
+
         ~DramRollbackGuard()
         {
             if (active && registry != nullptr && descs != nullptr)
@@ -1701,7 +1705,9 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
             auto verified = bounce::VerifiedDramRegistry::verify(descs, bounceDeviceId);
             nextVerifiedDramSlabs = dramRegistry->commitVerified(std::move(verified));
             dramCommitted = true;
-            dramRollback = DramRollbackGuard{dramRegistry, &descs, true};
+            dramRollback.registry = dramRegistry;
+            dramRollback.descs = &descs;
+            dramRollback.active = true;
         }
     }
 #endif

@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1049,4 +1050,90 @@ TEST(BounceTransport, ReciprocalMultiChunkSendsDoNotDeadlock)
     B->tx->shutdown();
     bounce_test::freeXferBufs(ab);
     bounce_test::freeXferBufs(ba);
+}
+
+TEST(BounceTransport, FaultedDramPinDoesNotDeadlockDeregistrationAndShutdown)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    b::BounceConfig cfg;
+    cfg.arenaSizeBytes = 256ULL << 10;
+    cfg.maxChunkSizeBytes = 128ULL << 10;
+    cfg.arenaAllocationGranularityBytes = 4096;
+    cfg.maxInflightChunksPerRequest = 4;
+    cfg.scatterWorkerCount = 1;
+    cfg.requestTimeoutMs = 5000;
+
+    auto sender = bounce_test::makeNode("btFaultS", cfg, /*maxDescs=*/1024);
+    auto receiver = bounce_test::makeNode("btFaultR", cfg, /*maxDescs=*/1024);
+    if (!sender || !receiver)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable";
+    }
+    ASSERT_TRUE(bounce_test::wirePair(*sender, *receiver));
+
+    constexpr std::size_t kBytes = 64ULL << 10;
+    void* dSrc = nullptr;
+    void* hDst = nullptr;
+    ASSERT_EQ(cudaMalloc(&dSrc, kBytes), cudaSuccess);
+    ASSERT_EQ(cudaHostAlloc(&hDst, kBytes, cudaHostAllocMapped), cudaSuccess);
+    ASSERT_EQ(cudaMemset(dSrc, 0x3C, kBytes), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    auto const hAddr = reinterpret_cast<std::uint64_t>(hDst);
+    receiver->tx->registerVerifiedDramSlab(hAddr, kBytes);
+    receiver->tx->retainFaultedDramPinForTest();
+    EXPECT_EQ(receiver->tx->verifiedDramRegistry()->faultedPinCountForTest(), 1u);
+
+    std::promise<void> deregDonePromise;
+    auto deregDone = deregDonePromise.get_future();
+    std::thread deregThread(
+        [&]()
+        {
+            receiver->tx->deregisterVerifiedDramSlab(hAddr, kBytes);
+            deregDonePromise.set_value();
+        });
+
+    struct Cleanup
+    {
+        bounce_test::Node *sender, *receiver;
+        std::thread& deregThread;
+        void *dSrc, *hDst;
+
+        ~Cleanup()
+        {
+            sender->tx->shutdown();
+            receiver->tx->shutdown();
+            if (deregThread.joinable())
+                deregThread.join();
+            (void) cudaFreeHost(hDst);
+            (void) cudaFree(dSrc);
+        }
+    } cleanup{sender.get(), receiver.get(), deregThread, dSrc, hDst};
+
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!receiver->tx->verifiedDramRegistry()->snapshotSubSlabs().empty()
+        && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(receiver->tx->verifiedDramRegistry()->snapshotSubSlabs().empty());
+    EXPECT_EQ(deregDone.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+    kvc::TransferDescs const srcDescs{
+        kvc::MemoryType::kVRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(dSrc), kBytes, 0}}};
+    kvc::TransferDescs const dstDescs{
+        kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(hDst), kBytes, 0}}};
+    auto fut = sender->tx->submit(srcDescs, dstDescs, receiver->name);
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto const res = fut.get();
+    EXPECT_EQ(res.state, kvc::TransferState::kFAILURE);
+    EXPECT_EQ(res.reason, b::BounceFailReason::kPeerNack);
+
+    auto shutdownFut = std::async(std::launch::async, [&]() { receiver->tx->shutdown(); });
+    ASSERT_EQ(shutdownFut.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    shutdownFut.get();
+    ASSERT_EQ(deregDone.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    deregThread.join();
+    EXPECT_EQ(receiver->tx->verifiedDramRegistry()->faultedPinCountForTest(), 0u);
 }

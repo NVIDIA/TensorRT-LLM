@@ -536,6 +536,33 @@ void VerifiedDramRegistry::WriterPreferringLock::unlock_shared() noexcept
     pthread_rwlock_unlock(&mLock);
 }
 
+void VerifiedDramRegistry::addFaultPin() noexcept
+{
+    std::lock_guard<std::mutex> lk(mFaultMu);
+    ++mFaultedPins;
+}
+
+void VerifiedDramRegistry::releaseFaultPin() noexcept
+{
+    std::lock_guard<std::mutex> lk(mFaultMu);
+    if (mFaultedPins > 0 && --mFaultedPins == 0)
+    {
+        mFaultCv.notify_all();
+    }
+}
+
+void VerifiedDramRegistry::waitFaultPinsDrained() const
+{
+    std::unique_lock<std::mutex> lk(mFaultMu);
+    mFaultCv.wait(lk, [this] { return mFaultedPins == 0; });
+}
+
+std::size_t VerifiedDramRegistry::faultedPinCountForTest() const
+{
+    std::lock_guard<std::mutex> lk(mFaultMu);
+    return mFaultedPins;
+}
+
 VerifiedDramSlab const* VerifiedDramRegistry::ReadGuard::findCoveringSlab(std::uint64_t addr) const noexcept
 {
     auto const& slabs = mRegistry->mSlabs;
@@ -725,21 +752,29 @@ std::vector<VramRegionMeta> VerifiedDramRegistry::remove(RegisterDescs const& de
     {
         return snapshotSubSlabs();
     }
-    std::unique_lock<WriterPreferringLock> lk(mLock);
+    std::vector<VramRegionMeta> out;
     bool changed = false;
-    for (auto const& desc : descs.getDescs())
     {
-        if (desc.getLen() > 0)
+        std::unique_lock<WriterPreferringLock> lk(mLock);
+        for (auto const& desc : descs.getDescs())
         {
-            eraseLocked(static_cast<std::uint64_t>(desc.getAddr()), desc.getLen());
-            changed = true;
+            if (desc.getLen() > 0)
+            {
+                eraseLocked(static_cast<std::uint64_t>(desc.getAddr()), desc.getLen());
+                changed = true;
+            }
         }
+        if (changed)
+        {
+            rebuildSlabsLocked();
+        }
+        out = snapshotSubSlabsLocked();
     }
     if (changed)
     {
-        rebuildSlabsLocked();
+        waitFaultPinsDrained();
     }
-    return snapshotSubSlabsLocked();
+    return out;
 }
 
 void VerifiedDramRegistry::removeSlab(std::uint64_t addr, std::size_t len)
@@ -748,9 +783,12 @@ void VerifiedDramRegistry::removeSlab(std::uint64_t addr, std::size_t len)
     {
         return;
     }
-    std::unique_lock<WriterPreferringLock> lk(mLock);
-    eraseLocked(addr, len);
-    rebuildSlabsLocked();
+    {
+        std::unique_lock<WriterPreferringLock> lk(mLock);
+        eraseLocked(addr, len);
+        rebuildSlabsLocked();
+    }
+    waitFaultPinsDrained();
 }
 
 std::vector<VramRegionMeta> VerifiedDramRegistry::snapshotSubSlabsLocked() const
@@ -1174,10 +1212,34 @@ void BounceReceiver::reclaimAndFlagDeferred(
     }
 }
 
-void BounceReceiver::releaseFaultedGuards()
+void BounceReceiver::releaseFaultedPins()
 {
-    std::lock_guard<std::mutex> lk(mDoneMu);
-    mFaultedDramGuards.clear();
+    std::vector<VerifiedDramRegistry::FaultPin> pins;
+    {
+        std::lock_guard<std::mutex> lk(mDoneMu);
+        pins.swap(mFaultedDramPins);
+    }
+}
+
+void BounceReceiver::retainFaultedDramPin(std::optional<VerifiedDramRegistry::ReadGuard>& dram)
+{
+    if (!dram.has_value())
+    {
+        return;
+    }
+    // Pin deregistration before releasing the registry rwlock so remove() waits for shutdown drain.
+    VerifiedDramRegistry::FaultPin pin(mDramRegistry);
+    {
+        std::lock_guard<std::mutex> lk(mDoneMu);
+        mFaultedDramPins.emplace_back(std::move(pin));
+    }
+    dram.reset();
+}
+
+void BounceReceiver::retainFaultedDramPinForTest()
+{
+    auto dram = std::make_optional(mDramRegistry->read());
+    retainFaultedDramPin(dram);
 }
 
 bool BounceReceiver::drainScatterDone()
@@ -1465,7 +1527,8 @@ cudaError_t BounceReceiver::waitScatter(ExecCtx* ctx, cudaStream_t launchStream,
 }
 
 void BounceReceiver::recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cudaStream_t launchStream,
-    bool eventRecorded, bool acked, bool nackSent, bool donePushed, bool destinationDrained, char const* what)
+    bool eventRecorded, bool acked, bool nackSent, bool donePushed, bool destinationDrained,
+    std::optional<VerifiedDramRegistry::ReadGuard>& dram, char const* what)
 {
     TLLM_LOG_WARNING(
         "BounceTransport(%s): scatter worker exception rid=%llu chunk=%u: %s (acked=%d nackSent=%d "
@@ -1474,11 +1537,20 @@ void BounceReceiver::recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cuda
         static_cast<int>(nackSent), static_cast<int>(donePushed));
     if (ctx != nullptr)
     {
-        // A scatter kernel may still be reading the region: drain the stream before the ScatterDone
-        // below lets the scheduler re-grant it. Best effort — the error (if any) is already logged.
+        // A scatter kernel may still be reading the region: drain the stream before letting the
+        // scheduler re-grant it. If draining fails, retain ctx, region, and a DRAM fault pin until
+        // shutdown synchronizes the device.
         destinationDrained = waitScatter(ctx, launchStream, eventRecorded) == cudaSuccess;
         (void) cudaGetLastError();
-        mCtx.exec->release(ctx);
+        if (destinationDrained)
+        {
+            mCtx.exec->release(ctx);
+        }
+        else
+        {
+            retainFaultedDramPin(dram);
+            donePushed = true;
+        }
     }
     // An ACK that was attempted (delivered or not) must never be followed by a NACK: a duplicated or
     // lost ACK is harmless (the sender times out), an ACK+NACK pair is contradictory. Likewise a NACK
@@ -2047,21 +2119,17 @@ void BounceReceiver::scatterWorkerLoop()
                     }
                 }
             }
-            if (fenceFailed)
+            auto const retainFaultedAndNack = [&]()
             {
-                // Unfenced partial DMA may still read job.offset and write the destination: do NOT
-                // release ctx, do NOT push ScatterDone (never re-grant job.offset), retain the DRAM
-                // destination guard until shutdown syncs the device, and NACK so the sender fails.
-                if (dram.has_value())
-                {
-                    std::lock_guard<std::mutex> lk(mDoneMu);
-                    mFaultedDramGuards.emplace_back(std::move(*dram));
-                    dram.reset();
-                }
+                retainFaultedDramPin(dram);
                 ctx = nullptr;
                 nackSent = true;
                 donePushed = true;
                 mCtx.sendReply(job.peer, encodeNack(job.rid, job.requestToken, job.chunkIdx, job.offset));
+            };
+            if (fenceFailed)
+            {
+                retainFaultedAndNack();
                 continue;
             }
             cudaError_t syncErr = cudaSuccess;
@@ -2074,7 +2142,19 @@ void BounceReceiver::scatterWorkerLoop()
                 syncErr = waitScatter(ctx, launchStream, eventRecorded);
             }
             destinationDrained = syncErr == cudaSuccess;
-            bool const ok = admitted && launchErr == cudaSuccess && syncErr == cudaSuccess;
+            if (!destinationDrained)
+            {
+                (void) cudaGetLastError();
+                TLLM_LOG_WARNING(
+                    "BounceTransport(%s): scatter sync failed (srcInBounds=%d dstInBounds=%d launch=%d sync=%d) "
+                    "rid=%llu chunk=%u -> retaining ctx/region and NACKing",
+                    mCtx.selfName.c_str(), static_cast<int>(srcInBounds), static_cast<int>(dstInBounds),
+                    static_cast<int>(launchErr), static_cast<int>(syncErr), static_cast<unsigned long long>(job.rid),
+                    job.chunkIdx);
+                retainFaultedAndNack();
+                continue;
+            }
+            bool const ok = admitted && launchErr == cudaSuccess;
             if (!ok)
             {
                 // Clear any non-sticky error so the next launch does not inherit it; a sticky
@@ -2119,12 +2199,12 @@ void BounceReceiver::scatterWorkerLoop()
         catch (std::exception const& e)
         {
             recoverScatterJob(
-                job, ctx, launchStream, eventRecorded, acked, nackSent, donePushed, destinationDrained, e.what());
+                job, ctx, launchStream, eventRecorded, acked, nackSent, donePushed, destinationDrained, dram, e.what());
         }
         catch (...)
         {
             recoverScatterJob(job, ctx, launchStream, eventRecorded, acked, nackSent, donePushed, destinationDrained,
-                "non-std exception");
+                dram, "non-std exception");
         }
     }
 }
@@ -3442,7 +3522,7 @@ void BounceTransport::shutdown()
     bool const deviceDrained = (devErr == cudaSuccess && syncErr == cudaSuccess);
     if (deviceDrained)
     {
-        mReceiver.releaseFaultedGuards();
+        mReceiver.releaseFaultedPins();
     }
     mSender.failAll(deviceDrained);
 }

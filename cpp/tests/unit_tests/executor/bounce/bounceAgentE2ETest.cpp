@@ -898,8 +898,6 @@ TEST(BounceAgentE2E, VramToFragmented80kDeviceMappedDramStress)
     {
         std::unique_ptr<kvc::NixlTransferAgent> recv;
         std::vector<std::unique_ptr<kvc::NixlTransferAgent>> senders;
-        bool dramRegistered{false};
-        kvc::RegisterDescs dramReg{kvc::MemoryType::kDRAM, {}};
 
         ~StressAgents()
         {
@@ -912,16 +910,6 @@ TEST(BounceAgentE2E, VramToFragmented80kDeviceMappedDramStress)
             }
             if (recv)
             {
-                if (dramRegistered)
-                {
-                    try
-                    {
-                        recv->deregisterMemory(dramReg);
-                    }
-                    catch (...)
-                    {
-                    }
-                }
                 recv->shutdown();
             }
         }
@@ -943,10 +931,9 @@ TEST(BounceAgentE2E, VramToFragmented80kDeviceMappedDramStress)
         GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
     }
 
-    agents.dramReg = kvc::RegisterDescs{
+    kvc::RegisterDescs const dramReg{
         kvc::MemoryType::kDRAM, {kvc::MemoryDesc{reinterpret_cast<std::uintptr_t>(hDst), kTotalHostBytes, 0}}};
-    agents.recv->registerMemory(agents.dramReg);
-    agents.dramRegistered = true;
+    agents.recv->registerMemory(dramReg);
     auto const recvDesc = agents.recv->getLocalAgentDesc();
     for (auto& s : agents.senders)
     {

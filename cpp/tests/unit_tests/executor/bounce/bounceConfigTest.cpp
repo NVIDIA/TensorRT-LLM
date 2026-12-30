@@ -43,17 +43,24 @@ public:
         ::setenv(name, value, /*overwrite=*/1);
     }
 
+    void unset(char const* name)
+    {
+        char const* old = std::getenv(name);
+        mSaved.emplace_back(name, old != nullptr ? std::optional<std::string>{old} : std::nullopt);
+        ::unsetenv(name);
+    }
+
     ~ScopedEnv()
     {
-        for (auto const& [name, old] : mSaved)
+        for (auto it = mSaved.rbegin(); it != mSaved.rend(); ++it)
         {
-            if (old.has_value())
+            if (it->second.has_value())
             {
-                ::setenv(name.c_str(), old->c_str(), 1);
+                ::setenv(it->first.c_str(), it->second->c_str(), 1);
             }
             else
             {
-                ::unsetenv(name.c_str());
+                ::unsetenv(it->first.c_str());
             }
         }
     }
@@ -297,6 +304,14 @@ TEST(BounceConfig, ParamsWithoutRequestTimeoutLeaveLeaseAlone)
 
 TEST(BounceConfig, CopyEngineBatchDmaKnobsResolvePerAgentAndPrecedence)
 {
+    auto clearCopyEngineEnv = [](ScopedEnv& env)
+    {
+        env.unset("TRTLLM_BOUNCE_USE_COPY_ENGINE");
+        env.unset("TRTLLM_NIXL_BOUNCE_SCATTER_COPY_ENGINE");
+        env.unset("TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE");
+        env.unset("TRTLLM_NIXL_BOUNCE_GATHER_COPY_ENGINE");
+    };
+
     // Defaults enable 1D batch DMA for verified host DRAM scatter only and keep gather on kernels.
     b::BounceConfig const defaults;
     EXPECT_TRUE(defaults.hostScatterCopyEngine);
@@ -307,6 +322,7 @@ TEST(BounceConfig, CopyEngineBatchDmaKnobsResolvePerAgentAndPrecedence)
     for (char const* falsy : {"0", "false", "FALSE", "off", "no"})
     {
         ScopedEnv env;
+        clearCopyEngineEnv(env);
         env.set("TRTLLM_BOUNCE_USE_COPY_ENGINE", falsy);
         auto const cfg = b::BounceConfig::fromEnv();
         EXPECT_FALSE(cfg.hostScatterCopyEngine) << falsy;
@@ -316,6 +332,7 @@ TEST(BounceConfig, CopyEngineBatchDmaKnobsResolvePerAgentAndPrecedence)
     // Invalid input warns and preserves the current value.
     {
         ScopedEnv env;
+        clearCopyEngineEnv(env);
         env.set("TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE", "maybe");
         env.set("TRTLLM_NIXL_BOUNCE_GATHER_COPY_ENGINE", "invalid");
         auto const cfg = b::BounceConfig::fromEnv();
@@ -326,6 +343,7 @@ TEST(BounceConfig, CopyEngineBatchDmaKnobsResolvePerAgentAndPrecedence)
     // Canonical TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE overrides compatibility alias.
     {
         ScopedEnv env;
+        clearCopyEngineEnv(env);
         env.set("TRTLLM_BOUNCE_USE_COPY_ENGINE", "off");
         env.set("TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE", "yes");
         env.set("TRTLLM_NIXL_BOUNCE_GATHER_COPY_ENGINE", "on");
@@ -337,6 +355,7 @@ TEST(BounceConfig, CopyEngineBatchDmaKnobsResolvePerAgentAndPrecedence)
     // Two agents in the same process resolve independent per-agent params over the same env.
     {
         ScopedEnv env;
+        clearCopyEngineEnv(env);
         env.set("TRTLLM_NIXL_BOUNCE_HOST_SCATTER_COPY_ENGINE", "true");
         env.set("TRTLLM_NIXL_BOUNCE_GATHER_COPY_ENGINE", "false");
         auto const base = b::BounceConfig::fromEnv();

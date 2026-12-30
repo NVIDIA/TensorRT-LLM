@@ -238,6 +238,35 @@ public:
         std::shared_lock<WriterPreferringLock> mLock;
     };
 
+    class FaultPin
+    {
+    public:
+        explicit FaultPin(std::shared_ptr<VerifiedDramRegistry> registry)
+            : mRegistry(std::move(registry))
+        {
+            if (mRegistry)
+            {
+                mRegistry->addFaultPin();
+            }
+        }
+
+        FaultPin(FaultPin&&) noexcept = default;
+        FaultPin& operator=(FaultPin&&) = delete;
+        FaultPin(FaultPin const&) = delete;
+        FaultPin& operator=(FaultPin const&) = delete;
+
+        ~FaultPin()
+        {
+            if (mRegistry)
+            {
+                mRegistry->releaseFaultPin();
+            }
+        }
+
+    private:
+        std::shared_ptr<VerifiedDramRegistry> mRegistry;
+    };
+
     struct VerifiedRegistration
     {
         std::uint64_t addr{};
@@ -276,6 +305,9 @@ public:
 
     [[nodiscard]] ReadGuard read() const;
 
+    /// Active fault-pin count (tests).
+    [[nodiscard]] std::size_t faultedPinCountForTest() const;
+
 private:
     struct Registration
     {
@@ -290,6 +322,9 @@ private:
         std::vector<VerifiedDramSlab> subSlabs;
     };
 
+    void addFaultPin() noexcept;
+    void releaseFaultPin() noexcept;
+    void waitFaultPinsDrained() const;
     void eraseLocked(std::uint64_t addr, std::size_t len);
     void rebuildSlabsLocked();
     [[nodiscard]] std::vector<VramRegionMeta> snapshotSubSlabsLocked() const;
@@ -297,6 +332,9 @@ private:
     mutable WriterPreferringLock mLock;
     std::map<Registration, RegistrationEntry> mRegistrations;
     std::vector<VerifiedDramSlab> mSlabs;
+    mutable std::mutex mFaultMu;
+    mutable std::condition_variable mFaultCv;
+    std::size_t mFaultedPins{0};
 };
 
 /// Shared dependencies used by both roles. Holds the injected channel/agent/arena/exec (borrowed,
@@ -413,9 +451,11 @@ public:
 
     void onWant(std::string const& peer, BounceMsgHeader const& h, std::string const& blob);
     void onData(std::string const& peer, BounceMsgHeader const& h, std::string const& blob, bool dstIsDram = false);
-    /// Release any destination ReadGuards retained after an unfenced partial DMA failure.
+    /// Release any destination fault pins retained after an unfenced/unproven scatter failure.
     /// Called only after shutdown's cudaDeviceSynchronize proves the device idle.
-    void releaseFaultedGuards();
+    void releaseFaultedPins();
+    /// Retain one DRAM fault pin as if a DRAM scatter failed synchronization (tests).
+    void retainFaultedDramPinForTest();
     /// Drain scatter bookkeeping completions posted by workers, release regions, and re-grant newly
     /// available space. Successful workers have already sent ACK. Returns true if any were drained.
     bool drainScatterDone();
@@ -532,9 +572,14 @@ private:
     [[nodiscard]] cudaError_t launchScatter(
         ExecCtx* ctx, std::size_t n, cudaStream_t& launchStream, bool& eventRecorded, bool* orderUnavailable = nullptr);
     /// Exception recovery for one scatter job (worker thread): release a still-held exec context,
-    /// NACK unless an ACK or NACK was already attempted, and push the ScatterDone unless already pushed.
+    /// Retain a DRAM fault pin before dropping `dram` so deregistration waits until shutdown drains
+    /// the device without holding the registry rwlock across the faulted wait.
+    void retainFaultedDramPin(std::optional<VerifiedDramRegistry::ReadGuard>& dram);
+    /// NACK unless an ACK or NACK was already attempted, and push the ScatterDone unless already pushed
+    /// or device completion is unproven.
     void recoverScatterJob(ScatterJob const& job, ExecCtx* ctx, cudaStream_t launchStream, bool eventRecorded,
-        bool acked, bool nackSent, bool donePushed, bool destinationDrained, char const* what);
+        bool acked, bool nackSent, bool donePushed, bool destinationDrained,
+        std::optional<VerifiedDramRegistry::ReadGuard>& dram, char const* what);
     /// Waits for a launched scatter: on ctx->event when it was recorded on the order stream, else on
     /// `launchStream`.
     [[nodiscard]] static cudaError_t waitScatter(ExecCtx* ctx, cudaStream_t launchStream, bool eventRecorded);
@@ -589,9 +634,9 @@ private:
     std::atomic<std::uint64_t> mCopyEngineScatters{0};
     std::atomic<bool> mWarnedCopyEngineFallback{false};
     std::shared_ptr<VerifiedDramRegistry> mDramRegistry{std::make_shared<VerifiedDramRegistry>()};
-    // Destination ReadGuards kept alive after a failed partial-DMA stream fence so deregistration
-    // cannot unmap host memory under an unfenced copy. Cleared only after shutdown syncs the device.
-    std::vector<VerifiedDramRegistry::ReadGuard> mFaultedDramGuards;
+    // Destination fault pins kept alive after an unfenced or failed-sync DRAM scatter so
+    // deregistration waits until shutdown syncs the device, without holding the registry rwlock.
+    std::vector<VerifiedDramRegistry::FaultPin> mFaultedDramPins;
 };
 
 /// Sender role ([S]): submit() announces a WRITE via WANT; GRANT -> gather into a local arena region
@@ -941,6 +986,12 @@ public:
     void deregisterVerifiedDramSlab(std::uint64_t addr, std::size_t len)
     {
         mReceiver.deregisterVerifiedDramSlab(addr, len);
+    }
+
+    /// Retain one DRAM fault pin as if a DRAM scatter failed synchronization (tests).
+    void retainFaultedDramPinForTest()
+    {
+        mReceiver.retainFaultedDramPinForTest();
     }
 
     /// Stop threads, fail any in-flight requests, and join. Idempotent.

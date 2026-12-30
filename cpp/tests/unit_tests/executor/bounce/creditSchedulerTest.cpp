@@ -940,3 +940,48 @@ TEST(CreditScheduler, GrantsCarryTheTokenOfTheWantThatCreatedTheFlow)
     EXPECT_EQ(grantsB[0].requestToken, tokenB);
     EXPECT_FALSE(s.requestToken("A").has_value());
 }
+
+TEST(CreditScheduler, TwoBlockArenaReciprocalEagerSendsDoNotDeadlock)
+{
+    auto schedA = makeSched(/*nRegions=*/2, /*maxInflightChunksPerRequest=*/4);
+    auto schedB = makeSched(/*nRegions=*/2, /*maxInflightChunksPerRequest=*/4);
+    schedA.setLocalReserveBytes(kRegion);
+    schedB.setLocalReserveBytes(kRegion);
+    std::string const flowA = std::string("A\x1f") + "1";
+    std::string const flowB = std::string("B\x1f") + "1";
+
+    schedA.beginLocalSend();
+    schedB.beginLocalSend();
+    auto eagerA0 = schedA.acquireLocal(kRegion, /*eager=*/true);
+    auto eagerB0 = schedB.acquireLocal(kRegion, /*eager=*/true);
+    ASSERT_TRUE(eagerA0.has_value());
+    ASSERT_TRUE(eagerB0.has_value());
+
+    auto grantsOnA = schedA.onWant(flowB, want(2), kToken);
+    auto grantsOnB = schedB.onWant(flowA, want(2), kToken);
+    ASSERT_EQ(grantsOnA.size(), 1u);
+    ASSERT_EQ(grantsOnB.size(), 1u);
+
+    schedA.promoteLocal(*eagerA0);
+    schedB.promoteLocal(*eagerB0);
+    auto nextOnA = schedA.onScatterDone(flowB, grantsOnA[0].offset);
+    auto nextOnB = schedB.onScatterDone(flowA, grantsOnB[0].offset);
+    ASSERT_EQ(nextOnA.size(), 1u);
+    ASSERT_EQ(nextOnB.size(), 1u);
+
+    EXPECT_TRUE(schedA.releaseLocal(*eagerA0).empty());
+    EXPECT_TRUE(schedB.releaseLocal(*eagerB0).empty());
+    auto creditedA1 = schedA.acquireLocal(kRegion, /*eager=*/false);
+    auto creditedB1 = schedB.acquireLocal(kRegion, /*eager=*/false);
+    ASSERT_TRUE(creditedA1.has_value());
+    ASSERT_TRUE(creditedB1.has_value());
+
+    EXPECT_TRUE(schedA.onScatterDone(flowB, nextOnA[0].offset).empty());
+    EXPECT_TRUE(schedB.onScatterDone(flowA, nextOnB[0].offset).empty());
+    EXPECT_TRUE(schedA.releaseLocal(*creditedA1).empty());
+    EXPECT_TRUE(schedB.releaseLocal(*creditedB1).empty());
+    EXPECT_TRUE(schedA.endLocalSend().empty());
+    EXPECT_TRUE(schedB.endLocalSend().empty());
+    checkConservation(schedA, {}, 2);
+    checkConservation(schedB, {}, 2);
+}

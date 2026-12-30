@@ -167,7 +167,8 @@ std::optional<std::uint64_t> CreditScheduler::allocForRemoteGrant(std::size_t by
     {
         return std::nullopt;
     }
-    if (mActiveLocalSends > 0 && mLocalReserveBytes > 0 && mArena.maxAllocBytes() < mLocalReserveBytes)
+    if (mActiveLocalSends > 0 && mLocalHeld.empty() && mLocalReserveBytes > 0
+        && mArena.maxAllocBytes() < mLocalReserveBytes)
     {
         mArena.free(*off);
         return std::nullopt;
