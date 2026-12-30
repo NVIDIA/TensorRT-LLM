@@ -28,6 +28,20 @@
   },
   "audio_metric": "multi_resolution_natural_log1p_stft_l1",
   "audio_log_stft_threshold": 0.10,
+  "validation": {
+    "date": "2026-12-30",
+    "trtllm_commit": "056f66dd111d6d25801bf7dfba6dd20b6e569c69",
+    "gpu": "NVIDIA B200",
+    "torch_version": "2.15.0+cu132",
+    "torch_compile": true,
+    "cuda_graph": true,
+    "measured_metrics": {
+      "bf16-1gpu": {"lpips": 0.100380077958107, "audio_log_stft": 0.007155220955610275},
+      "bf16-2gpu": {"lpips": 0.16743731498718262, "audio_log_stft": 0.009167029522359371},
+      "fp8-1gpu": {"lpips": 0.15681014955043793, "audio_log_stft": 0.010505986399948597},
+      "fp4-1gpu": {"lpips": 0.12023218721151352, "audio_log_stft": 0.016749491915106773}
+    }
+  },
   "torch_version": "2.14.0a0+b2c75dd062.nv26.09",
   "cuda_version": "13.4",
   "gpu": "NVIDIA B200",
