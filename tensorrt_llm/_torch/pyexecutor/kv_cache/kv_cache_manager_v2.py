@@ -9032,6 +9032,23 @@ class KVCacheManagerV2(BaseResourceManager):
             exclude_request_id=request_id,
         )
 
+    def can_resume_fresh_cache(self) -> bool:
+        """Return whether a fresh cache passes the GPU utilization check in native ``KvCache::resume``.
+
+        Mirrors the float32 ``unavailable / total > max_util_for_resume`` rule in
+        ``KvCache::resume``. Returns ``True`` when reclaimable disaggregated
+        preallocation blocks exist so ``_resume_with_prealloc_reclaim`` can free
+        GPU room on demand.
+        """
+        if KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+            return True
+        max_util = np.float32(self.kv_cache_manager_py_config.max_util_for_resume)
+        for stat in self._get_storage_statistics(GPU_LEVEL):
+            total = stat.total
+            if total > 0 and (np.float32(stat.unavailable) / np.float32(total)) > max_util:
+                return False
+        return True
+
     def _resize_lazy_cap(self, request_id: int, kv_cache: _KVCache, target_cpp: int) -> bool:
         """Resize a lazy-tracked cache to ``target_cpp``, fusing any pending deferred history."""
         cur_cpp = self._cpp_cap[request_id]
