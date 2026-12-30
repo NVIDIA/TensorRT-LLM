@@ -298,6 +298,8 @@ def _video(
 
 
 _MODALITY_CASES = [
+    pytest.param("audio", np.arange(8, dtype=np.float32), id="caller-samples"),
+    pytest.param("audio", (np.arange(8, dtype=np.float32), 16000), id="caller-tuple"),
     pytest.param("audio", _audio(np.linspace(-1, 1, 33, dtype=np.float32)), id="audio-array"),
     pytest.param("audio", _audio(torch.linspace(-1, 1, 33)), id="audio-tensor"),
     pytest.param("audio", _audio(np.zeros((0,), dtype=np.float32)), id="audio-empty"),
@@ -397,6 +399,17 @@ def test_float_image_hash_matches_reference(size: tuple[int, int], hash_lib: _Ha
     item = _image("F", size)
     assert MultimodalHasher.serialize_item(item) == _reference_serialize(item)
     _assert_streamed_hash_matches_reference("image", item, hash_lib, None)
+
+
+def test_video_audio_track_has_its_own_identity() -> None:
+    digest = "ab" * 32
+    samples = np.zeros(8)
+    track = AudioData(samples, 16000, digest, _video_track=True)
+    video = _video([_image("RGB", (4, 3))], raw_bytes_hash=digest, audio=track)
+    file = AudioData(samples, 16000, digest)
+    hashes, _ = MultimodalHasher.apply_mm_hashes({"audio": [track, file], "video": [video]})
+    assert len(set(hashes["audio"] + hashes["video"])) == 3
+    _assert_streamed_hash_matches_reference("video", video, blake3, None)
 
 
 def test_object_array_hash_follows_its_elements() -> None:

@@ -437,8 +437,9 @@ async def test_audio_text_prompt_survives_preparation_without_placeholders(
     assert responses[-1].HasField("finished")
     inputs = llm.generate_kwargs["inputs"]
     assert inputs["prompt"] == prompt
-    samples, rate = inputs["multi_modal_data"]["audio"][0]
-    assert samples.shape == (32,) and rate == 16000
+    audio = inputs["multi_modal_data"]["audio"][0]
+    assert audio.samples.shape == (32,) and audio.sample_rate == 16000
+    assert audio.raw_bytes_hash == media_io.MultimodalHasher.source_digest(encoded.getvalue()).hex()
     assert inference.active_request_count() == 0
 
 
@@ -721,7 +722,7 @@ async def test_audio_request_uses_one_shared_budget_without_double_charging(
     )
     request = generation_pb2.GenerateRequest(prompt="transcribe", media=[item])
     mapped = await request_mapping._input_from_request(request, image_video_audio_llm)
-    assert mapped["multi_modal_data"]["audio"][0][0].nbytes == 128
+    assert mapped["multi_modal_data"]["audio"][0].samples.nbytes == 128
     request.media.append(item)
     with pytest.raises(ValueError, match="decoded media exceeds"):
         await request_mapping._input_from_request(request, image_video_audio_llm)
@@ -1880,6 +1881,9 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
             )
 
     class _AudioIo:
+        def sourced(self):
+            return self
+
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append(("audio", defaults, runtime))

@@ -57,8 +57,9 @@ from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          _compute_mm_masks, get_multimodal_item_metadata,
                          own_storage, split_multimodal_embedding_items)
 # yapf: enable
-from .multimodal_data import (MEDIA_MODALITIES, ContentHasher, ImageData,
-                              MultimodalHasher, VideoData, _mm_data_to_counts)
+from .multimodal_data import (MEDIA_MODALITIES, AudioData, ContentHasher,
+                              ImageData, MultimodalHasher, VideoData,
+                              _mm_data_to_counts)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import MediaTokenizer, tokenize_prompt
@@ -2160,30 +2161,10 @@ def create_input_processor_with_hash(
             for m, items in (inputs.get("multi_modal_data") or {}).items()
             if m in MEDIA_MODALITIES and items is not None
         }
-        # An image that TRT-LLM decodes is identified by its encoded bytes,
-        # as a video is. A loader returned these with that digest; the
-        # processor gets the plain images.
-        images = media.get("image")
-        image_items = images if isinstance(images, (list, tuple)) else [images]
-        image_sources = {
-            i: image.raw_bytes_hash
-            for i, image in enumerate(image_items)
-            if isinstance(image, ImageData)
-        }
-        if image_sources:
-            plain = [
-                image.image if isinstance(image, ImageData) else image
-                for image in image_items
-            ]
-            media["image"] = plain if isinstance(images,
-                                                 (list, tuple)) else plain[0]
-            inputs = {
-                **inputs, "multi_modal_data": {
-                    **inputs["multi_modal_data"], "image": media["image"]
-                }
-            }
         decoded = {}
-        if isinstance(input_processor, BaseMultimodalInputProcessor):
+        is_mm_processor = isinstance(input_processor,
+                                     BaseMultimodalInputProcessor)
+        if is_mm_processor:
             for modality, payload in list(media.items()):
                 items = _media_items(modality, payload)
                 if items is not payload:
@@ -2194,12 +2175,11 @@ def create_input_processor_with_hash(
         item_counts = _mm_data_to_counts(media)
         if uuids := inputs.get("multi_modal_uuids"):
             MultimodalHasher.validate_mm_uuids(item_counts, uuids)
-        if not isinstance(input_processor, BaseMultimodalInputProcessor):
-            return input_processor(inputs, sampling_params)
         # Read once: a concurrent first request can change it meanwhile.
-        hashing_supported = input_processor.multimodal_hashing_supported
+        hashing_supported = input_processor.multimodal_hashing_supported if is_mm_processor else False
+        decodes_video_bytes = is_mm_processor and input_processor.decodes_video_bytes
         encoded_videos = {}
-        for modality, payload in media.items():
+        for modality, payload in media.items() if is_mm_processor else ():
             items = payload if isinstance(payload, list) else [payload]
             if not any(isinstance(item, (bytes, str, Path)) for item in items):
                 continue
@@ -2210,9 +2190,11 @@ def create_input_processor_with_hash(
                 preferences = get_preferences() if get_preferences else {}
                 loader = MEDIA_IO_REGISTRY[modality].create(
                     preferences.get(modality), None)
+                if hashing_supported is not False:
+                    loader = loader.sourced()
             values = []
             for item in items:
-                if (loader is None and input_processor.decodes_video_bytes and
+                if (loader is None and decodes_video_bytes and
                     (isinstance(item, Path)
                      or isinstance(item, str) and is_local_media_url(item))):
                     # The processor's decoder opens the file. Hash it in
@@ -2225,10 +2207,9 @@ def create_input_processor_with_hash(
                     # The standard video decoder rejects an item over the
                     # encoded size limit, so do not read one.
                     try:
-                        item = read_media_bytes(
-                            item,
-                            limited=loader is None
-                            and not input_processor.decodes_video_bytes)
+                        item = read_media_bytes(item,
+                                                limited=loader is None
+                                                and not decodes_video_bytes)
                     except ValueError:
                         # HF image loaders also take a bare base64 string.
                         item = decode_base64_image(
@@ -2236,10 +2217,6 @@ def create_input_processor_with_hash(
                         if item is None:
                             raise
                     if loader:
-                        if modality == "image" and hashing_supported is not False:
-                            image_sources[len(
-                                values)] = MultimodalHasher.source_digest(
-                                    item).hex()
                         item = loader.load_bytes(item)
                     else:
                         encoded_videos[len(values)] = item
@@ -2247,11 +2224,29 @@ def create_input_processor_with_hash(
             media[modality] = values
             decoded[modality] = values if isinstance(payload,
                                                      list) else values[0]
-        # Check decoded images too; encoded videos are checked once decoded.
-        for modality in ("image", "video"):
-            items = media.get(modality)
-            if isinstance(items, (list, tuple)) and len(items) > 1:
-                _validate_media_representations(modality, items)
+        # Keep the sourced items for hashing. Processors receive plain images
+        # and (samples, rate) tuples, including processors without item hashes.
+        for modality in ("image", "audio"):
+            payload = decoded.get(modality, media.get(modality))
+            if payload is None:
+                continue
+            many = isinstance(payload, list) or (modality == "image"
+                                                 and isinstance(payload, tuple))
+            items = payload if many else [payload]
+            plain = None
+            for i, item in enumerate(items):
+                if isinstance(item, ImageData):
+                    value = item.image
+                elif isinstance(item,
+                                AudioData) and item.raw_bytes_hash is not None:
+                    value = (item.samples, item.sample_rate)
+                else:
+                    continue
+                if plain is None:
+                    plain = list(items)
+                plain[i] = value
+            if plain is not None:
+                decoded[modality] = plain if many else plain[0]
         if decoded:
             inputs = {
                 **inputs, "multi_modal_data": {
@@ -2259,6 +2254,13 @@ def create_input_processor_with_hash(
                     **decoded
                 }
             }
+        if not is_mm_processor:
+            return input_processor(inputs, sampling_params)
+        # Check decoded images too; encoded videos are checked once decoded.
+        for modality in ("image", "video"):
+            items = decoded.get(modality, media.get(modality))
+            if isinstance(items, (list, tuple)) and len(items) > 1:
+                _validate_media_representations(modality, items)
         refs = tuple(
             (m, i) for m, count in item_counts.items() for i in range(count))
         manifest = inputs.get("mm_item_order")
@@ -2289,12 +2291,6 @@ def create_input_processor_with_hash(
         if identify:
             videos = inputs["multi_modal_data"].get("video")
             keyed = dict(media)
-            if image_sources:
-                keyed["image"] = [
-                    ImageData(image, image_sources[i])
-                    if i in image_sources else image
-                    for i, image in enumerate(media["image"])
-                ]
             if encoded_videos:
                 keyed["video"] = list(media["video"])
             for index, source in encoded_videos.items():

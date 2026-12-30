@@ -133,7 +133,13 @@ items of the request. The values are added to the item's hash. `inputs` is
 the request as the hashing wrapper holds it before the processor call: the
 prompt or prompt token IDs, `mm_processor_kwargs` and the decoded media. The
 hook reads the request inputs only, not the processed output. It is not
-called for audio. The default adds nothing. Qwen-VL adds the resolved
+called for audio. The audio loader keeps the file's sample rate and channels.
+No request option changes them. The loader provides `raw_bytes_hash` to
+identify the encoded audio. The processor receives the samples and rate.
+For a separate video track, the hash also identifies the first stream,
+mono layout and resolved sample rate. See [multimodal cache identification](../features/kvcache.md#multimodal-uuid-support-for-cache-identification).
+
+The default hook adds nothing. Qwen-VL adds the resolved
 `do_rescale` setting. The shared video code includes the sampling options
 and source metadata for each clip. Cosmos3-Edge adds the resize bounds
 that `per_image_kwargs` gives an image slot. Nemotron-H adds the size

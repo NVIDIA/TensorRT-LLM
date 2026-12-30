@@ -648,7 +648,7 @@ def _audio_loader_factory(
     options["decoded_memory_reserver"] = budget.reserve
     audio_io = _media_io_for_model(
         llm, "audio", AudioMediaIO, options, (prepared.media_defaults or {}).get("audio")
-    )
+    ).sourced()
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
         return await _load_media_item(item, audio_io, index, "audio")
@@ -685,6 +685,8 @@ def _decoded_audio_data_bytes(audio: AudioData) -> int:
 
 
 def _decoded_audio_bytes(audio: Any) -> int:
+    if isinstance(audio, AudioData):
+        return _decoded_audio_data_bytes(audio)
     if not isinstance(audio, tuple) or len(audio) != 2:
         raise TypeError(f"unsupported decoded audio type: {type(audio).__name__}")
     return _decoded_audio_data_bytes(AudioData(samples=audio[0], sample_rate=audio[1]))

@@ -1723,7 +1723,12 @@ def _load_video_by_cv2(
                 audio_samples, audio_sample_rate = extract_audio_from_video(
                     audio_source, decoded_memory_reserver=decoded_memory_reserver
                 )
-                video_data.audio = AudioData(samples=audio_samples, sample_rate=audio_sample_rate)
+                video_data.audio = AudioData(
+                    audio_samples,
+                    audio_sample_rate,
+                    raw_bytes_hash=raw_bytes_hash,
+                    _video_track=True,
+                )
             except ValueError as e:
                 if "No audio stream found" in str(e):
                     logger.warning("Video has no audio track, skipping audio extraction.")
@@ -2201,6 +2206,14 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
             merged.update(runtime_kwargs)
         return merged
 
+    _sourced = False
+
+    def sourced(self) -> Self:
+        """Return a copy that includes the source digest with decoded images and audio."""
+        loader = copy.copy(self)
+        loader._sourced = True
+        return loader
+
     @abstractmethod
     def load_bytes(self, data: bytes) -> _MediaT:
         """Decode media from raw bytes."""
@@ -2334,20 +2347,8 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
             .to(device=self._device)
         )
 
-    # Whether a loaded image carries the digest of its encoded bytes.
-    _sourced = False
     # Whether `load_base64` enforces `_MAX_RESPONSE_BYTES`.
     _limit_base64 = False
-
-    def sourced(self) -> Self:
-        """Return a copy whose images carry the digest of their encoded bytes.
-
-        The copy returns an internal `ImageData` for the hashing wrapper. A
-        loader that hands images to a caller stays plain.
-        """
-        loader = copy.copy(self)
-        loader._sourced = True
-        return loader
 
     def with_base64_limit(self) -> Self:
         """Return a copy whose `load_base64` enforces `_MAX_RESPONSE_BYTES`."""
@@ -2379,7 +2380,7 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
         return self.load_bytes(base64.b64decode(data))
 
 
-class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
+class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int] | AudioData]):
     """I/O for the audio modality."""
 
     _data_uri_mime_prefix: ClassVar[Optional[str]] = "audio/"
@@ -2395,11 +2396,14 @@ class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int]]):
                 sorted(kwargs),
             )
 
-    def load_bytes(self, data: bytes) -> Tuple[np.ndarray, int]:
+    def load_bytes(self, data: bytes) -> tuple[np.ndarray, int] | AudioData:
         try:
-            return self._read(BytesIO(data))
+            audio = self._read(BytesIO(data))
         except soundfile.LibsndfileError:
             raise ValueError("Invalid audio data") from None
+        if self._sourced:
+            return AudioData(*audio, raw_bytes_hash=MultimodalHasher.source_digest(data).hex())
+        return audio
 
     def _read(self, source: Union[BytesIO, str]) -> Tuple[np.ndarray, int]:
         if self._decoded_memory_reserver is None:

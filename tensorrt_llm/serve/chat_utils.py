@@ -22,8 +22,9 @@ from typing_extensions import Required
 
 from tensorrt_llm.inputs import (ContentFormat, ConversationMessage,
                                  MultimodalData, MultimodalDataTracker)
-from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
-                                          ImageMediaIO, is_local_media_url)
+from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, AudioMediaIO,
+                                          BaseMediaIO, ImageMediaIO,
+                                          is_local_media_url)
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
@@ -221,10 +222,12 @@ def _make_media_io(
     if media_io_cls is None:
         raise ValueError(f"Unsupported modality {modality!r}. "
                          f"Registered modalities: {list(MEDIA_IO_REGISTRY)}")
-    return media_io_cls.create(
+    loader = media_io_cls.create(
         server_kwargs.get(modality),
         request_kwargs.get(modality),
     )
+    return loader.sourced() if isinstance(loader, (ImageMediaIO,
+                                                   AudioMediaIO)) else loader
 
 
 async def _load_request_media(media_io: BaseMediaIO, url: str) -> Any:
@@ -284,9 +287,6 @@ def parse_chat_message_content_part(
         image_io = _make_media_io("image",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
-        if isinstance(image_io, ImageMediaIO):
-            # The image is identified by its encoded bytes.
-            image_io = image_io.sourced()
         return MultimodalData(modality="image",
                               data=_load_request_media(image_io, str_content),
                               is_embedding=False)

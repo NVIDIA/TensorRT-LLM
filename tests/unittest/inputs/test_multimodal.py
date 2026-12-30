@@ -3,6 +3,7 @@
 """Tests for MultimodalRuntimeData cumsum math and the flat-mask producer."""
 
 import asyncio
+import base64
 import copy
 import os
 import sys
@@ -525,6 +526,42 @@ def test_raw_image_locator_matches_server_pixels_and_identity(
     monkeypatch.chdir(tmp_path)
     path.rename(f"cam:1{path.suffix}")
     assert identity(Path(f"cam:1{path.suffix}")) == expected
+
+
+def test_audio_identity_uses_encoded_bytes(tmp_path, mocker) -> None:
+    import soundfile
+
+    from tensorrt_llm.inputs import media_io
+
+    path = tmp_path / "tone.wav"
+    soundfile.write(path, np.arange(8, dtype=np.int16), 16000)
+    data = path.read_bytes()
+    url = "https://example.com/tone.wav"
+    mocker.patch.object(media_io, "_safe_request_get", return_value=SimpleNamespace(content=data))
+
+    class Processor(_KwargsHashFakeProcessor):
+        def __call__(self, inputs, sampling_params):
+            (audio,) = inputs["multi_modal_data"]["audio"]
+            assert isinstance(audio, tuple) and audio[1] == 16000
+            return [10, 101, 102, 20], {"multimodal_data": {"audio": {}}}
+
+    process = create_input_processor_with_hash(Processor())
+
+    def identity(item: object) -> list:
+        _, extra = process({"prompt": "", "multi_modal_data": {"audio": [item]}}, None)
+        return extra["multimodal_input"].multimodal_hashes
+
+    loaded = media_io.AudioMediaIO().sourced().load_bytes(data)
+    assert isinstance(loaded, AudioData)
+    expected = identity(loaded)
+    assert expected == identity(path) == identity(url)
+    assert expected == identity("data:audio/wav;base64," + base64.b64encode(data).decode())
+    # Trailing bytes do not change the decoded samples.
+    assert expected != identity(data + b"extra")
+    assert expected != identity((loaded.samples, loaded.sample_rate))
+    assert loaded.samples.dtype == np.float32
+    loaded.samples = loaded.samples.astype(np.float64)
+    assert expected == identity(loaded)
 
 
 def test_plain_input_processor_gets_media_unread(tmp_path):

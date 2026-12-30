@@ -612,6 +612,8 @@ class AudioData(BaseModalityData):
 
     samples: np.ndarray | torch.Tensor
     sample_rate: int
+    raw_bytes_hash: str | None = None
+    _video_track: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.samples, (np.ndarray, torch.Tensor)):
@@ -620,7 +622,15 @@ class AudioData(BaseModalityData):
             self.sample_rate = int(self.sample_rate)
 
     def update_hash(self, hasher: ContentHasher) -> None:
-        MultimodalHasher._update_chunks(hasher, MultimodalHasher._audio_chunks(self))
+        if self.raw_bytes_hash is None:
+            MultimodalHasher._update_chunks(hasher, MultimodalHasher._audio_chunks(self))
+            return
+        chunks = (b"<audio>", b"<raw_bytes>", self.raw_bytes_hash.encode("utf-8"))
+        MultimodalHasher._update_chunks(hasher, chunks)
+        if self._video_track:
+            # The video loader extracts the first audio stream in mono.
+            hasher.update(b"<video_track:0:mono>")
+            hasher.update(MultimodalHasher.serialize_item(self.sample_rate))
 
 
 @dataclass
@@ -682,4 +692,5 @@ class VideoData(BaseModalityData):
     def update_hash(self, hasher: ContentHasher) -> None:
         MultimodalHasher._update_chunks(hasher, MultimodalHasher._video_chunks(self))
         if self.audio is not None:
-            self.audio.update_hash(hasher)
+            # A combined video item includes the decoded samples of its attached track.
+            MultimodalHasher._update_chunks(hasher, MultimodalHasher._audio_chunks(self.audio))

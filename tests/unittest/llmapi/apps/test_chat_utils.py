@@ -1131,9 +1131,10 @@ class TestRequestLocalMediaPaths:
         monkeypatch.setenv(self._ENV, str(allowed))
         path = allowed / "tone.wav"
         soundfile.write(path, np.zeros(160, dtype=np.float32), 16000)
-        samples, sample_rate = await self._load(str(path), kind="audio_url")
-        assert sample_rate == 16000
-        assert len(samples) == 160
+        audio = await self._load(str(path), kind="audio_url")
+        assert audio.sample_rate == 16000
+        assert len(audio.samples) == 160
+        assert audio.raw_bytes_hash
 
     @pytest.mark.asyncio
     async def test_video_loaded_inside_allowed_directory(self, monkeypatch, media_dirs):
