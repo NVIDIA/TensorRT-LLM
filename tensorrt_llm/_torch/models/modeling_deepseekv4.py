@@ -2253,10 +2253,10 @@ def _make_shared_expert_mlp(cls, config, gate_up_config, down_config, **kwargs) 
     shared_config = config
     mixed = gate_up_config != down_config
     if mixed or gate_up_config is not config.quant_config:
-        shared_config = copy.copy(config)
-        shared_config.quant_config = gate_up_config
-        if mixed:
-            shared_config.skip_create_weights_in_init = True
+        shared_config = config.copy_with(
+            quant_config=gate_up_config,
+            skip_create_weights_in_init=mixed or config.skip_create_weights_in_init,
+        )
     shared = cls(config=shared_config, **kwargs)
     if mixed:
         shared.down_proj.quant_config = down_config

@@ -172,6 +172,11 @@ def _static_quantize_e4m3_per_tensor(input: torch.Tensor,
     return qinput
 
 
+def _fp8_block_scales_uses_deep_gemm_layout(module) -> bool:
+    return (is_sm_100f() and not (module.use_cute_dsl_blockscaling_mm
+                                  or module.disable_deep_gemm)) or is_sm_120f()
+
+
 def _fp8_block_scales_uses_cute_dsl_sm107(module) -> bool:
     """SM107 runs the FP8 block-scale Linear through the CuTe DSL MXFP8 kernel
     (UE8M0 K32 scales); apply() and transform_weights() must agree on it."""
@@ -2075,9 +2080,7 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
                 nn.Parameter(transformed_scale, requires_grad=False),
                 module.rebuild_tensor_metadata)
             return
-        use_deep_gemm_layout = (
-            is_sm_100f() and not (module.use_cute_dsl_blockscaling_mm
-                                  or module.disable_deep_gemm)) or is_sm_120f()
+        use_deep_gemm_layout = _fp8_block_scales_uses_deep_gemm_layout(module)
         use_indexer_q_cutedsl_layout = (use_deep_gemm_layout and getattr(
             module, "use_indexer_q_cutedsl_fusion", False))
         # Consumers that read UE8M0 scales from the FP32 K128 layout (e.g. the

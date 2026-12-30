@@ -435,7 +435,7 @@ l0_cpu:
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_inference_refit
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_projection_refit
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_projection_packed_full_reload
-  - unittest/_torch/modules/test_low_m_gemm.py -k "shared_projection_mixed_load or shared_projection_scalar_and_first_update or shared_projection_global_grid or shared_projection_draft_fusion"
+  - unittest/_torch/modules/test_low_m_gemm.py -k "shared_projection_mixed_load or shared_projection_scalar_and_first_update or shared_projection_global_grid or shared_projection_global_peak or shared_projection_draft_fusion"
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tile_layout_validation
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_megamoe_floor
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_tp_invalid_refit

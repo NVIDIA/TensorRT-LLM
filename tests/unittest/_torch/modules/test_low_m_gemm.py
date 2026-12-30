@@ -1959,6 +1959,8 @@ def _shared_projection_mlp(*, deferred=False, exclude=None, tp=1, rank=0, interm
         ),
         skip_create_weights_in_init=deferred,
     )
+    config._frozen = True
+    original_quant = config.quant_config
     policies = DeepseekV4MoE._get_shared_expert_projection_quant_configs(config, 0)
     moe = torch.nn.Module()
     moe.shared_experts = _make_shared_expert_mlp(
@@ -1972,6 +1974,8 @@ def _shared_projection_mlp(*, deferred=False, exclude=None, tp=1, rank=0, interm
         use_cute_dsl_blockscaling_mm=True,
         reduce_output=False,
     )
+    assert config._frozen and config.skip_create_weights_in_init is deferred
+    assert config.quant_config is original_quant
     _configure_shared_expert_scales(moe)
     if deferred:
         apply_quant_config_exclude_modules(config, moe.named_modules(prefix="model.layers.0.mlp"))
@@ -2130,6 +2134,57 @@ def test_shared_projection_global_grid(rank: int) -> None:
         down.load_weights([{"weight_scale": numeric.T}], allow_partial_loading=True)
     assert (down.weight_scale == 1).all()
     finish_shared_refit(shared, abort=True)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("down", [False, True])
+def test_shared_projection_global_peak(rank, down, monkeypatch) -> None:
+    from tensorrt_llm._torch.modules import linear
+    from tensorrt_llm._torch.modules.shared_expert_scales import finish_shared_refit
+
+    monkeypatch.setattr(linear, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(linear, "is_sm_120f", lambda: False)
+    shared = _shared_projection_mlp(tp=2, rank=rank, intermediate=2304)
+    proj = shared.down_proj if down else shared.gate_up_proj
+    axis = int(down)
+    weight = torch.ones((128, 2304) if down else (2304, 128))
+    scale = torch.ones((1, 18) if down else (18, 1))
+    valid = {"weight": weight.to(torch.float8_e4m3fn), "weight_scale": scale.clone()}
+    # Rank 0 sees only finite local products. Both ranks must still reject
+    # the bad tile owned by rank 1 before any live buffer is modified.
+    weight.select(axis, 9 * 128).fill_(-448)
+    scale.flatten()[9] = 2.0**127
+    bad = {"weight": weight.to(torch.float8_e4m3fn), "weight_scale": scale}
+    proj.weight.view(torch.uint8).zero_()
+    proj.weight_scale.fill_(42)
+    baseline = (proj.weight.data_ptr(), proj.weight_scale.data_ptr())
+
+    def check_unchanged(value):
+        assert baseline == (proj.weight.data_ptr(), proj.weight_scale.data_ptr())
+        assert (proj.weight.float() == value).all()
+        assert (proj.weight_scale == 42).all()
+        assert not proj.shared_expert_refit.pending
+
+    with pytest.raises(ValueError, match="Nonfinite shared expert tile"):
+        proj.load_weights([bad] if down else [valid, bad])
+    check_unchanged(0)
+    assert not proj.shared_expert_refit.loaded
+    proj.load_weights([valid] if down else [valid, valid])
+    other = {key: value.T for key, value in valid.items()}
+    if down:
+        shared.gate_up_proj.load_weights([other, other])
+    else:
+        shared.down_proj.load_weights([other])
+    proj.weight_scale.fill_(42)
+    for keys in (("weight", "weight_scale"), ("weight_scale", "weight")):
+        for key in keys:
+            part = {key: bad[key]}
+            proj.load_weights([part] if down else [{}, part], allow_partial_loading=True)
+        with pytest.raises(ValueError, match="Nonfinite shared expert tile"):
+            finish_shared_refit(shared)
+        check_unchanged(1)
+        assert proj.shared_expert_refit.loaded
 
 
 @pytest.mark.cpu_only

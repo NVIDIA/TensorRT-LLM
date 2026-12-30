@@ -86,6 +86,31 @@ def test_shared_decode_extreme_product() -> None:
     xq = torch.full((m, k), 384.0, device="cuda").to(E4M3)
     xs = torch.full((m, 2), 2.0**-23, dtype=torch.float32, device="cuda")
     sw = torch.full((n, 2), 2.0**-127, dtype=torch.float32, device="cuda")
+
+    def run_down(w, limit):
+        out.fill_(float("nan"))
+        kernels._down_kernel[(1,)](
+            g,
+            w,
+            sw,
+            out,
+            m,
+            2 * k,
+            k,
+            2,
+            n,
+            448.0,
+            -448.0,
+            INTER=k,
+            TM=m,
+            BN=n,
+            HAS_LIMIT=limit > 0,
+            LIMIT=limit,
+            NUM_STAGES=2,
+            num_warps=4,
+            launch_pdl=True,
+        )
+
     for second, bits in ((0.0, 0x90), (-256.0, 0x30)):
         w = torch.full((n, k), 384.0, device="cuda")
         w[:, 128:] = second
@@ -121,26 +146,14 @@ def test_shared_decode_extreme_product() -> None:
                 assert (out.view(torch.int16) == bits).all()
                 assert not counters.any()
         for limit in (0.0, 16.0, 2.0**54, 2.0**55):
-            out.fill_(float("nan"))
-            kernels._down_kernel[(1,)](
-                g,
-                w,
-                sw,
-                out,
-                m,
-                2 * k,
-                k,
-                2,
-                n,
-                448.0,
-                -448.0,
-                INTER=k,
-                TM=m,
-                BN=n,
-                HAS_LIMIT=limit > 0,
-                LIMIT=limit,
-                NUM_STAGES=2,
-                num_warps=4,
-                launch_pdl=True,
-            )
+            run_down(w, limit)
             assert (out.view(torch.int16) == bits).all()
+
+    # With both halves at 2**57, the K128 dot times the activation
+    # scale overflows FP32 before the weight scale can bring it back.
+    # The exact sum is 256 * 448 * min(2**57, limit)**2 * 2**-127.
+    g.fill_(2.0**57)
+    w = torch.full((n, k), 448.0, device="cuda").to(E4M3)
+    for limit, expected in ((0.0, 14.0), (2.0**57, 14.0), (2.0**54, 0.21875)):
+        run_down(w, limit)
+        assert (out == expected).all()

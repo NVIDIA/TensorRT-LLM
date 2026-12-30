@@ -95,7 +95,12 @@ def prepare_shared_tiles(
     if scale.dtype != torch.float32:
         raise ValueError("Expected FP32 shared expert tile multipliers")
     scale = decode_scales(scale)
-    tiles = _tiles(weight)
+    return _prepare_blocks(weight, _tiles(weight), scale, normalize)
+
+
+def _prepare_blocks(
+    weight: torch.Tensor, tiles: torch.Tensor, scale: torch.Tensor, normalize: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
     if scale.shape != (tiles.size(0), tiles.size(2)):
         raise ValueError("Expected one shared expert scale per 128x128 block")
     peaks = tiles.abs().amax((1, 3)).double() * scale.double()
@@ -113,6 +118,23 @@ def prepare_shared_tiles(
     return _round_tiles((tiles.double() * ratio[:, None, :, None]).float(), target, *weight.shape)
 
 
+def _global_amax(weight, rows: int) -> torch.Tensor:
+    """Read lazy projections in bounded strips. Keep one peak per checkpoint tile."""
+    peaks = []
+    for start in range(0, rows, 1024):
+        strip = weight[start : min(start + 1024, rows)]
+        if strip.dtype != torch.float8_e4m3fn:
+            raise ValueError("Expected E4M3 shared expert weights")
+        # Signless E4M3 codes sort by magnitude, including NaN at 0x7f.
+        # Reduce bytes before conversion to avoid a full FP32 checkpoint copy.
+        codes = strip.view(torch.uint8) & 127
+        n, k = codes.shape
+        if n % 128 or k % 128:
+            codes = torch.nn.functional.pad(codes, (0, -k % 128, 0, -n % 128))
+        peaks.append(codes.reshape((n + 127) // 128, 128, -1, 128).amax((1, 3)))
+    return torch.cat(peaks).view(torch.float8_e4m3fn).float().cpu()
+
+
 class SharedExpertRefit:
     """Keep a projection's live tensors in place while checkpoint buckets arrive."""
 
@@ -123,7 +145,7 @@ class SharedExpertRefit:
         self.pending: dict[str, dict[str, torch.Tensor]] = {}
 
     def stage(self, module, groups: list[dict]) -> None:
-        """Check the global grid before TP slicing. Retain only owned shards."""
+        """Retain owned shards and compact validation grids across checkpoint buckets."""
         for name, group in zip(self.names, groups, strict=True):
             shard = name if len(self.names) > 1 else None
             for key in ("weight_scale_inv", "weight_scale", "weight", "input_scale"):
@@ -159,6 +181,11 @@ class SharedExpertRefit:
                     elif not isinstance(tensor, torch.Tensor):
                         tensor = tensor[:]
                     tensor = decode_scales(tensor)
+                if self.shape is not None and module.tp_size > 1:
+                    if scale:
+                        pair["global_scale"] = tensor.detach().to(device="cpu", copy=True)
+                    else:
+                        pair["global_amax"] = _global_amax(tensor, shape[0])
                 part = module.load_shard(tensor, scale_span=128 if scale else None, name=shard)
                 pair[key] = part.detach().to(device="cpu", copy=True)
                 if key == "weight_scale_inv":
@@ -197,6 +224,23 @@ class SharedExpertRefit:
             normalize = not cold and (
                 live.dtype != torch.float32 or getattr(module, "round_block_scales_to_ue8m0", False)
             )
+            if "global_amax" in pair:
+                from .linear import (
+                    _fp8_block_scales_uses_cute_dsl_sm107,
+                    _fp8_block_scales_uses_deep_gemm_layout,
+                )
+
+                # All owners must reject the same bad pair before writing or entering
+                # post-load collectives. E4M3 rounding is monotonic, so the maximum
+                # also bounds every value after the layout transform.
+                peak = pair["global_amax"]
+                will_round = (
+                    normalize
+                    or getattr(module, "round_block_scales_to_ue8m0", False)
+                    or _fp8_block_scales_uses_cute_dsl_sm107(module)
+                    or _fp8_block_scales_uses_deep_gemm_layout(module)
+                )
+                _prepare_blocks(peak, peak[:, None, :, None], pair["global_scale"], will_round)
             weight, scale = prepare_shared_tiles(pair["weight"], source, normalize=normalize)
             updates.append((module.weight[start : start + rows], weight))
             blocks = slice(start // 128, (start + rows + 127) // 128)
