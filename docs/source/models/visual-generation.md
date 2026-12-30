@@ -89,7 +89,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 
 \*\* SeaCache on Cosmos3: single-GPU base (non-distilled) checkpoints, multi-frame video generation without audio, action or transfer controls; see [SeaCache](#seacache).
 
-\*\*\* With CUDA graphs on, Cache-DiT caches blocks only on FLUX.1 and FLUX.2, which capture each block as its own graph. Other models capture the whole transformer forward, so Cache-DiT caches nothing; disable `cuda_graph_config.enable` to use Cache-DiT with them. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
+\*\*\* FLUX.1 and FLUX.2 capture each block separately, so Cache-DiT can decide which blocks to run between graph replays. LTX-2 and LTX-2.3 reject Cache-DiT with CUDA graphs. Other pipelines that capture the whole transformer forward warn that replay reuses the cache decision from capture. Set `cuda_graph_config.enable: false` to use Cache-DiT on pipelines with whole-forward graphs. See [VisualGen CUDA Graphs](../features/visualgen-cuda-graph.md).
 
 \*\*\*\* `nvidia/Cosmos3-Nano-Sim-Bimanual` generates the video chunk by chunk over a K/V cache instead of denoising the whole clip, and needs the `CUDNN` or `TRTLLM` attention backend. For this checkpoint, Ulysses parallelism, CUDA Graph and `trtllm-serve` are supported. Tensor parallelism, CFG parallelism and static FP8 checkpoints are refused at load. SeaCache and torch.compile do not apply: SeaCache rejects few-step checkpoints, and torch.compile covers a forward path the chunked generation does not run. The remaining columns have not been validated on this checkpoint.
 
@@ -217,31 +217,23 @@ The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/
 
 ## LTX-2.3 Two-Stage Generation
 
-Two-stage generation requires both `pipeline_config.spatial_upsampler_path` and
-`pipeline_config.distilled_lora_path`. Use the x2 spatial upscaler and distilled LoRA
-from [Lightricks/LTX-2.3](https://huggingface.co/Lightricks/LTX-2.3). The 1.5x
-upscaler is not supported.
+For two-stage generation, set both `pipeline_config.spatial_upsampler_path` and
+`pipeline_config.distilled_lora_path` in the YAML file for the example or server.
+Use the x2 spatial upscaler and distilled LoRA from [Lightricks/LTX-2.3](https://huggingface.co/Lightricks/LTX-2.3).
+Two-stage generation does not support the 1.5x upscaler.
 
 ```bash
 python examples/visual_gen/models/ltx23.py \
-    --model /path/to/ltx-2.3-22b-dev.safetensors \
-    --visual_gen_args examples/visual_gen/configs/ltx23-t2v-two-stage-fp8-1gpu.yaml \
-    --spatial_upsampler_path /path/to/ltx-2.3-spatial-upscaler-x2-1.1.safetensors \
-    --distilled_lora_path /path/to/ltx-2.3-22b-distilled-lora-384-1.1.safetensors
+    --visual_gen_args examples/visual_gen/configs/ltx23-t2v-two-stage-bf16-1gpu.yaml
 ```
 
-The two path options override the YAML settings in this example script. For serving,
-set both paths in `pipeline_config` in the YAML file. Use absolute paths for local
-files, or use bare filenames as in the FP8 and NVFP4 recipes. A bare filename refers
-to a file next to the local checkpoint or in the same Hugging Face repository and
-revision as the model.
+Use `ltx23-t2v-two-stage-bf16-2gpu.yaml` for two GPUs.
+The one-GPU FP8 and NVFP4 recipes are `ltx23-t2v-two-stage-fp8-1gpu.yaml` and `ltx23-t2v-two-stage-fp4-1gpu.yaml`.
+Each recipe uses exact `.safetensors` filenames relative to the local checkpoint or the same Hugging Face repository and revision.
+For other local files or shard directories, use absolute paths or paths relative to the working directory, such as `./weights.safetensors`.
 
-For NVFP4, use `ltx23-t2v-two-stage-fp4-1gpu.yaml` instead. For BF16, use
-`ltx23-t2v-bf16-1gpu.yaml` with the same two auxiliary paths.
-Omitting both paths selects single-stage generation;
-supplying only one is an error. The pipeline validates the path pair and cache settings
-before it checks `TLLM_LTX2_FORCE_ONE_STAGE_PIPELINE=1`. This flag overrides a valid
-pair and logs a warning. To use TeaCache or Cache-DiT, remove both paths.
+Omit both paths for single-stage generation, even when the directory contains both files.
+Supplying only one path is an error. Remove both paths to use Retake, TeaCache, or Cache-DiT.
 
 Pass one prompt per request. Both height and width must be multiples of 64.
 Use `output_type="pt"` for decoded tensors or `"latent"` for final latents.
@@ -251,12 +243,15 @@ Its video token count must be divisible by the sequence parallel size.
 Stage 2 doubles both dimensions and refines the video for three steps without changing the audio.
 
 The pipeline prepares LoRA-merged weights at load time and keeps both original and
-merged weights for each active precision. A mixed-precision schedule can increase
-the memory required on each GPU.
+merged weights for each active precision.
+The FP8 and NVFP4 examples exclude layers, not steps.
+Using Linear `quant_config.ignore_steps` instead adds a BF16 transformer and a BF16 merged copy of the LoRA targets.
+For the 22B dev model with distilled LoRA 384-1.1, the merged copy alone needs about 35 GiB per GPU.
+This estimate covers only the merged weights, not peak GPU memory.
 For NVFP4 layers, LTX-2.3 dequantizes the weights, merges the distilled LoRA, and requantizes the result to NVFP4.
 LTX-2 instead uses BF16 for those merged weights.
 
-Retake, caching, runtime LoRA, and CPU offloading are not supported in two-stage generation.
+Two-stage generation does not support retake, caching, runtime LoRA, or CPU offloading.
 TeaCache and Cache-DiT remain single-stage features; disable CUDA graphs when using
 Cache-DiT, as described in the feature matrix above.
 

@@ -8,6 +8,7 @@ import math
 import os
 import weakref
 from dataclasses import fields, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -26,14 +27,14 @@ from ..ltx2.ltx2_core.types import AudioLatentShape, VideoLatentShape, VideoPixe
 from ..ltx2.ltx2_core.video_vae import TilingConfig
 from ..ltx2.parallel_vae import tile_parallel_decode
 from ..ltx2.pipeline_ltx2 import (
-    LTX2_FORCE_ONE_STAGE_ENV,
+    _LTX_CACHE_DIT_GRAPH_ERROR,
     LTX2Pipeline,
     LTX2TeaCacheExtractor,
     _load_component_weights,
     _LTX2CUDAGraphRunner,
-    ltx2_force_one_stage_enabled,
 )
 from ..ltx2.text_cache import TextCache
+from .checkpoint import ltx23_auxiliary_filenames, ltx23_two_stage_paths
 from .ltx23_core.audio_vae import LTX23VocoderConfigurator
 from .ltx23_core.connector import (
     LTX23AudioConnectorConfigurator,
@@ -184,6 +185,7 @@ def detect_native_ltx_pipeline(config: dict) -> str:
         "distilled_lora_path": None,
     },
     doc="Lightricks LTX-2.3 text-to-video generation and retake with audio.",
+    router=lambda config, checkpoint_dir: LTX23Pipeline.resolve_variant(config, checkpoint_dir),
 )
 class LTX23Pipeline(BasePipeline):
     """Text-to-video pipeline for the LTX-2.3 checkpoint (native single-file safetensors)."""
@@ -195,61 +197,52 @@ class LTX23Pipeline(BasePipeline):
     _TRANSFORMER_EXCLUDE_PREFIXES = LTX2Pipeline._TRANSFORMER_EXCLUDE_PREFIXES
 
     def __init__(self, pipeline_config: "DiffusionPipelineConfig") -> None:
-        """Validate CFG and runtime-LoRA compatibility before loading components.
+        """Check CFG, Cache-DiT compatibility, and TeaCache coefficients before loading the model.
 
         Args:
             pipeline_config: Resolved generation configuration.
         """
         if pipeline_config.parallel.cfg_size != 1:
             raise NotImplementedError("LTX-2.3 generation requires parallel.cfg_size=1.")
+        if pipeline_config.cache_backend == "cache_dit" and pipeline_config.cuda_graph.enable:
+            raise ValueError(_LTX_CACHE_DIT_GRAPH_ERROR)
         if (
             pipeline_config.cache_backend == "cache_dit"
             and pipeline_config.runtime_lora is not None
         ):
             raise NotImplementedError("LTX-2.3 Cache-DiT does not support runtime LoRA adapters.")
         if pipeline_config.cache_backend == "teacache":
-            # Validate before BasePipeline allocates the transformer.
-            self.pipeline_config = pipeline_config
-            self._apply_teacache_coefficients()
+            teacache = pipeline_config.teacache
+            if teacache is None or not teacache.coefficients:
+                raise ValueError(
+                    "LTX-2.3 TeaCache requires a nonempty cache_config.coefficients list."
+                )
         super().__init__(pipeline_config)
 
     @classmethod
-    def resolve_variant(cls, config: "DiffusionPipelineConfig") -> type["LTX23Pipeline"]:
-        """Select two-stage only when both auxiliary paths are explicitly supplied."""
+    def resolve_variant(
+        cls, config: "DiffusionPipelineConfig", checkpoint_dir: str | None = None
+    ) -> type["LTX23Pipeline"]:
+        """Select the workflow and resolve bare filenames beside the loaded checkpoint.
+
+        Args:
+            config: Internal pipeline configuration.
+            checkpoint_dir: Resolved local checkpoint file or directory from the registry.
+        """
         workflow = config.extra_attrs.get("workflow", "generation")
-        upsampler = config.extra_attrs.get("spatial_upsampler_path")
-        lora = config.extra_attrs.get("distilled_lora_path")
+        paths = ltx23_two_stage_paths(config.extra_attrs, workflow, config.cache_backend)
         if workflow == "retake":
-            if any(
-                config.extra_attrs.get(key)
-                for key in ("spatial_upsampler_path", "distilled_lora_path")
-            ):
-                raise ValueError("LTX-2.3 two-stage auxiliary paths are not supported for retake.")
             from .pipeline_ltx23_retake import LTX23RetakePipeline
 
             return LTX23RetakePipeline
-        if workflow != "generation":
-            raise ValueError(f"Unsupported LTX-2.3 workflow: {workflow!r}")
-        if bool(upsampler) != bool(lora):
-            raise ValueError(
-                "LTX-2.3 two-stage requires both pipeline_config.spatial_upsampler_path "
-                "and pipeline_config.distilled_lora_path."
-            )
-        if upsampler and config.cache_backend in ("teacache", "cache_dit"):
-            raise ValueError(
-                "LTX-2.3 explicit two-stage paths cannot be combined with "
-                f"cache_backend={config.cache_backend!r}."
-            )
-        if ltx2_force_one_stage_enabled():
-            if upsampler:
-                logger.warning(
-                    f"{LTX2_FORCE_ONE_STAGE_ENV} forces LTX-2.3 single-stage mode and ignores "
-                    "spatial_upsampler_path and distilled_lora_path."
-                )
-            return cls
-        if upsampler:
+        if paths:
             from .pipeline_ltx23_two_stages import LTX23TwoStagesPipeline
 
+            if checkpoint_dir is not None:
+                checkpoint = Path(checkpoint_dir)
+                root = checkpoint if checkpoint.is_dir() else checkpoint.parent
+                for key, name in ltx23_auxiliary_filenames(paths).items():
+                    config.extra_attrs[key] = str(root / name)
             return LTX23TwoStagesPipeline
         return cls
 
@@ -267,7 +260,7 @@ class LTX23Pipeline(BasePipeline):
     _cuda_graph_runner_class = _LTX23CUDAGraphRunner
 
     def post_load_weights(self) -> None:
-        """Finish cache setup and register the LTX-2.3 TeaCache timestep extractor."""
+        """Finalize transformer weights and register the TeaCache extractor when enabled."""
         super().post_load_weights()
         if self.pipeline_config.cache_backend == "teacache":
             register_extractor(

@@ -25,14 +25,13 @@ import os
 from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
-from unittest.mock import patch
 
 import librosa
 import numpy as np
 import pytest
 import soundfile as sf
 import torch
-from defs.common import venv_check_call
+from defs.common import venv_check_call, venv_check_output
 from defs.examples.visual_gen.visual_gen_test_utils import (
     _FIXED_NVFP4_GEMM_BACKENDS,
     REPO_ROOT,
@@ -55,6 +54,8 @@ from defs.examples.visual_gen.visual_gen_test_utils import (
 if TYPE_CHECKING:
     from defs.examples.visual_gen.visual_gen_test_utils import ReusableLPIPSScorer
     from defs.local_venv import PythonVenvRunnerImpl
+
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner
 
 LTX23_GOLDEN_DIR = os.environ.get("LTX23_GOLDEN_DIR")
 
@@ -209,6 +210,19 @@ def _save_ltx23_retake_audio(
     _save_wav(audio.samples[..., : reference.frames], audio_path, audio.sample_rate)
 
 
+def _merged_graph_snapshot(runners: dict[str, "CUDAGraphRunner"]) -> dict[str, dict[tuple, int]]:
+    """Require both stage-two variants and track graph identities, not just counts."""
+    assert runners["transformer_quantized"] is not runners["transformer_bf16"]
+    snapshot = {}
+    for name in ("transformer_quantized", "transformer_bf16"):
+        runner = runners[name]
+        assert runner.enabled
+        assert any(("ltx23_two_stage_lora_state", "merged") in key for key in runner.graphs), name
+        snapshot[name] = {key: id(graph) for key, graph in runner.graphs.items()}
+        print(f"[LTX23 execution] {name}: {len(snapshot[name])} CUDA graphs")
+    return snapshot
+
+
 def _generate_ltx23_av(
     rank: int,
     world_size: int,
@@ -218,9 +232,9 @@ def _generate_ltx23_av(
     config_name: str,
     prompt: str = LTX23_LPIPS_PROMPT,
     num_frames: int = LTX23_LPIPS_NUM_FRAMES,
+    check_ignore_steps: bool = False,
 ) -> None:
     """Render configured generation output; only rank zero writes media."""
-    from tensorrt_llm._torch.visual_gen.models.ltx2.pipeline_ltx2 import LTX2_FORCE_ONE_STAGE_ENV
     from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
     from tensorrt_llm.visual_gen.args import VisualGenArgs
 
@@ -231,11 +245,8 @@ def _generate_ltx23_av(
     video = audio = audio_rate = None
     two_stage = config_name.startswith("two-stage-")
     nvfp4 = config_name.removeprefix("two-stage-").startswith("fp4-")
-    if config_name.startswith("two-stage-bf16-"):
-        config_name = config_name.removeprefix("two-stage-")
     with (
         _lpips_deterministic_algorithms(),
-        patch.dict(os.environ, {LTX2_FORCE_ONE_STAGE_ENV: "0"}),
         _fixed_nvfp4_quantization_backend(FeatureConfigState(quantization="NVFP4"))
         if nvfp4
         else nullcontext(),
@@ -243,7 +254,17 @@ def _generate_ltx23_av(
         config_path = os.path.join(
             REPO_ROOT, "examples", "visual_gen", "configs", f"ltx23-t2v-{config_name}.yaml"
         )
-        args = VisualGenArgs.from_yaml(config_path)
+        if check_ignore_steps:
+            import yaml
+
+            with open(config_path) as handle:
+                config = yaml.safe_load(handle)
+            # Layer and step exclusions are mutually exclusive. Step 9 is BF16 in stage two.
+            config["quant_config"].pop("ignore")
+            config["quant_config"]["ignore_steps"] = [9]
+            args = VisualGenArgs.from_dict(config)
+        else:
+            args = VisualGenArgs.from_yaml(config_path)
         assert args.parallel_config.n_workers == world_size
         args.model = model_path
         args.pipeline_config = {
@@ -259,11 +280,7 @@ def _generate_ltx23_av(
                 ("spatial_upsampler_path", "spatial_upsampler"),
                 ("distilled_lora_path", "distilled_lora"),
             ):
-                if config_name.startswith("bf16-"):
-                    # BF16 shares the single-stage recipe. Supply bare names as in the other recipes.
-                    args.pipeline_config[key] = reference[asset]
-                else:
-                    assert args.pipeline_config[key] == reference[asset]
+                assert args.pipeline_config[key] == reference[asset]
         pipeline = PipelineLoader(args, device=f"cuda:{rank}").load()
         try:
             from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23_two_stages import (
@@ -271,6 +288,10 @@ def _generate_ltx23_av(
             )
 
             assert isinstance(pipeline, LTX23TwoStagesPipeline) is two_stage
+            warmed_graphs = None
+            if check_ignore_steps:
+                warmed_graphs = _merged_graph_snapshot(pipeline._cuda_graph_runners)
+                pipeline.denoise_progress = []
             if nvfp4:
                 from tensorrt_llm._torch.modules.linear import Linear
 
@@ -294,6 +315,9 @@ def _generate_ltx23_av(
                     num_inference_steps=LTX23_LPIPS_NUM_INFERENCE_STEPS,
                     guidance_scale=LTX23_LPIPS_GUIDANCE_SCALE,
                 )
+            if warmed_graphs is not None:
+                assert pipeline.denoise_progress == [[8, 8], [3, 3]]
+                assert _merged_graph_snapshot(pipeline._cuda_graph_runners) == warmed_graphs
             if two_stage:
                 if pipeline.pipeline_config.torch_compile.enable:
                     assert all(
@@ -347,50 +371,57 @@ def _generate_ltx23_av(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-@pytest.mark.parametrize("cache_backend", ["teacache", "cache_dit"])
+@pytest.mark.parametrize("case", ["teacache", "cache_dit", "two-stage"])
 def test_ltx23_example(
-    cache_backend: str,
+    case: str,
     tmp_path: Path,
     llm_root: str,
     llm_venv: "PythonVenvRunnerImpl",
     _visual_gen_deps: None,
 ) -> None:
-    """Exercise the public example/YAML/generate/save chain, without cache LPIPS."""
+    """Run the public example and decode its video and audio streams."""
     import av
     import yaml
 
     model_path, text_encoder_path = _ltx23_model_paths()
-    config_path = os.path.join(
-        llm_root, "examples", "visual_gen", "configs", "ltx23-t2v-bf16-1gpu.yaml"
-    )
-    with open(config_path) as handle:
-        config = yaml.safe_load(handle)
-    config["cache_config"] = {
-        "cache_backend": cache_backend,
-        **({"coefficients": [0.0]} if cache_backend == "teacache" else {"max_warmup_steps": 0}),
-    }
-    config["cuda_graph_config"] = {"enable": False}
-    config["torch_compile_config"] = {"enable": False}
-    config.setdefault("compilation_config", {})["skip_warmup"] = True
-    config.get("pipeline_config", {}).pop("spatial_upsampler_path", None)
-    config.get("pipeline_config", {}).pop("distilled_lora_path", None)
-    temporary_config = tmp_path / f"ltx23-{cache_backend}.yaml"
-    temporary_config.write_text(yaml.safe_dump(config), encoding="utf-8")
-    video_path = _visual_gen_output_path(llm_venv, f"ltx23_cache_{cache_backend}")
-    venv_check_call(
-        llm_venv,
-        [
-            os.path.join(llm_root, "examples", "visual_gen", "models", "ltx23.py"),
-            "--visual_gen_args",
-            str(temporary_config),
-            "--model",
-            model_path,
-            "--text_encoder_path",
-            text_encoder_path,
-            "--output_path",
-            video_path,
-        ],
-    )
+    examples = Path(llm_root) / "examples" / "visual_gen"
+    if case == "two-stage":
+        config_path = examples / "configs" / "ltx23-t2v-two-stage-bf16-1gpu.yaml"
+    else:
+        with open(examples / "configs" / "ltx23-t2v-bf16-1gpu.yaml") as handle:
+            config = yaml.safe_load(handle)
+        config["cache_config"] = {
+            "cache_backend": case,
+            **({"coefficients": [0.0]} if case == "teacache" else {"max_warmup_steps": 0}),
+        }
+        config["cuda_graph_config"] = {"enable": False}
+        config["torch_compile_config"] = {"enable": False}
+        config.setdefault("compilation_config", {})["skip_warmup"] = True
+        config_path = tmp_path / f"ltx23-{case}.yaml"
+        config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    subdir = "ltx23_two_stage_example" if case == "two-stage" else f"ltx23_cache_{case}"
+    video_path = _visual_gen_output_path(llm_venv, subdir)
+    command = [
+        str(examples / "models" / "ltx23.py"),
+        "--visual_gen_args",
+        str(config_path),
+        "--model",
+        model_path,
+        "--text_encoder_path",
+        text_encoder_path,
+        "--output_path",
+        video_path,
+    ]
+    if case == "two-stage":
+        output = venv_check_output(llm_venv, command, env={"TLLM_LOG_LEVEL": "info"})
+        engines = [
+            json.loads(line.split("visual_gen_engine: ", 1)[1])
+            for line in output.splitlines()
+            if "visual_gen_engine: " in line
+        ]
+        assert [engine["pipeline"] for engine in engines] == ["LTX23TwoStagesPipeline"]
+    else:
+        venv_check_call(llm_venv, command)
     with av.open(video_path) as container:
         assert len(container.streams.video) == len(container.streams.audio) == 1
         assert container.streams.video[0].average_rate == LTX23_LPIPS_FRAME_RATE
@@ -421,6 +452,22 @@ def test_ltx23_example(
         assert expected - rate // 1000 < track_samples <= expected
         # Decoders may trim to the track or return the full 1024-sample AAC-LC frame.
         assert decoded in (track_samples, expected, (expected + 1023) // 1024 * 1024)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_ltx23_two_stage_ignore_steps_cuda_graph(tmp_path: Path, _visual_gen_deps: None) -> None:
+    """Warmup must capture both merged FP8 and BF16 graphs before the first request."""
+    from defs.examples.visual_gen.test_visual_gen_multi_gpu import run_test_in_distributed
+
+    with _lpips_deterministic_algorithms():
+        run_test_in_distributed(
+            1,
+            _generate_ltx23_av,
+            video_out_path=str(tmp_path / "video.mp4"),
+            audio_out_path=str(tmp_path / "audio.wav"),
+            config_name="two-stage-fp8-1gpu",
+            check_ignore_steps=True,
+        )
 
 
 @pytest.fixture(scope="session", params=LTX23_ACCURACY_CASES)

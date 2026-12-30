@@ -47,47 +47,38 @@ _LTX2_TEXT_ENCODER_SUBDIR = "gemma/gemma-3-12b-it"
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    ("warmup", "enable", "blockwise", "overrides", "reject"),
-    [
-        (0, True, False, {}, True),
-        (2, True, False, {}, True),
-        (3, True, False, {}, False),
-        (0, False, False, {}, False),
-        (0, True, True, {}, False),
-        (0, True, False, {"residual_diff_threshold": 0.0}, False),
-        (2, True, False, {"residual_diff_threshold": 1.0}, False),
-        (2, True, False, {"enable_separate_cfg": True}, False),
-        (0, True, False, {"max_cached_steps": 0}, False),
-    ],
-)
-def test_cache_dit_graph_capture_policy(
-    warmup: int, enable: bool, blockwise: bool, overrides: dict, reject: bool
-) -> None:
-    """Validate the graph policy at setup, before installing Cache-DiT wrappers."""
+@pytest.mark.parametrize("blockwise", [False, True], ids=["wan", "flux"])
+def test_cache_dit_graph_capture_policy(blockwise: bool) -> None:
+    """Wan warns about whole-forward replay. FLUX installs per-block graphs."""
     from tensorrt_llm._torch.visual_gen import pipeline
-    from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23 import LTX23Pipeline
+    from tensorrt_llm._torch.visual_gen.models.flux.pipeline_flux import FluxPipeline
+    from tensorrt_llm._torch.visual_gen.models.wan.pipeline_wan import WanPipeline
     from tensorrt_llm.visual_gen.args import CacheDiTConfig
 
-    pipe = LTX23Pipeline.__new__(LTX23Pipeline)
+    pipeline_class = FluxPipeline if blockwise else WanPipeline
+    pipe = pipeline_class.__new__(pipeline_class)
     torch.nn.Module.__init__(pipe)
     pipe.pipeline_config = SimpleNamespace(
         cache_backend="cache_dit",
-        cache_dit=CacheDiTConfig(max_warmup_steps=warmup, **overrides),
-        cuda_graph=SimpleNamespace(enable=enable),
+        cache_dit=CacheDiTConfig(max_warmup_steps=2),
+        cuda_graph=SimpleNamespace(enable=True),
     )
-    pipe.supports_blockwise_cuda_graphs = blockwise
-    pipe._cuda_graph_runners = {"transformer": object()}
-    with patch.object(pipeline, "CacheDiTAccelerator", autospec=True) as accelerator:
-        if reject:
-            with pytest.raises(
-                ValueError, match=r"cuda_graph_config\.enable.*cache_config\.max_warmup_steps"
-            ):
-                pipe._setup_cache_acceleration()
-            accelerator.assert_not_called()
+    pipe._cuda_graph_runners = {} if blockwise else {"transformer": object()}
+    with (
+        patch.object(pipeline, "CacheDiTAccelerator", autospec=True) as accelerator,
+        patch.object(pipe, "_setup_blockwise_cuda_graphs") as setup_blocks,
+        patch.object(pipeline.logger, "warning") as warning,
+    ):
+        pipe._setup_cache_acceleration()
+        accelerator.return_value.wrap.assert_called_once_with()
+        if blockwise:
+            setup_blocks.assert_called_once_with()
+            warning.assert_not_called()
         else:
-            pipe._setup_cache_acceleration()
-            accelerator.return_value.wrap.assert_called_once_with()
+            setup_blocks.assert_not_called()
+            warning.assert_called_once()
+            assert "whole-forward CUDA graph" in warning.call_args.args[0]
+            assert "Graph capture can fail when max_warmup_steps <= 2" in warning.call_args.args[0]
 
 
 @pytest.fixture
@@ -200,6 +191,7 @@ def test_ltx23_cache_dit_numerics_and_real_hits(
             for _ in range(4):
                 actual = cached(video, audio, text_cache=text_cache)
                 assert cached._cache_dit_video_args is cached._cache_dit_audio_args is None
+                torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1e-2)
                 for stream, value, reference in zip(
                     ("video", "audio"), actual, expected, strict=True
                 ):
@@ -209,7 +201,8 @@ def test_ltx23_cache_dit_numerics_and_real_hits(
                         assert torch.equal(value, reference), stream
         stats = {"transformer_0": cache_dit.summary(cached, details=False)}
         hits = _total_accumulated_cached_steps(stats)
-        assert hits == 0 if full_compute else hits > 0
+        # With warmup disabled, the first call fills the cache and the next three hit.
+        assert hits == (0 if full_compute else 3)
     finally:
         enabled.disable()
 
@@ -233,6 +226,8 @@ def test_ltx23_teacache_actually_skips(
         LTX2TeaCacheExtractor(LTX2Pipeline._compute_ltx2_timestep_embedding),
     )
     backend = teacache.TeaCacheBackend(TeaCacheConfig(coefficients=[0.0]))
+    with torch.inference_mode():
+        expected = model(video, audio, text_cache=text_cache)
     backend.enable(model)
     try:
         backend.refresh(4)
@@ -240,7 +235,9 @@ def test_ltx23_teacache_actually_skips(
             for _ in range(4):
                 output = model(video, audio, text_cache=text_cache)
                 assert all(value is not None and torch.isfinite(value).all() for value in output)
-        assert backend.get_stats()["cached"] > 0
+                torch.testing.assert_close(output, expected, rtol=1.6e-2, atol=1e-2)
+        # TeaCache always computes the first and last steps in the default mode.
+        assert backend.get_stats()["cached"] == 2
     finally:
         backend.disable(model)
 

@@ -106,7 +106,14 @@ def prepare_video_positions(
     frame_rate: float,
     device: torch.device,
 ) -> torch.Tensor:
-    """Return causal video RoPE bounds [batch, axes, tokens, bounds] in pixel/time units."""
+    """Return causal video RoPE bounds [batch, axes, tokens, bounds] in pixels and seconds.
+
+    Args:
+        patchifier: Maps video latents to patch grid bounds.
+        shape: Video latent dimensions before patchification.
+        frame_rate: Frames per second for converting temporal bounds to seconds.
+        device: Device for the position tensor.
+    """
     positions = patchifier.get_patch_grid_bounds(shape, device=device)
     positions = get_pixel_coords(positions.float(), VIDEO_SCALE_FACTORS, causal_fix=True)
     positions[:, 0, ...] /= frame_rate

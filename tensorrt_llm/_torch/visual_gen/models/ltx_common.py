@@ -2,18 +2,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared LTX-family LoRA loading and original/merged weight ownership."""
+"""Shared LTX-family checkpoint loading and original/merged weight ownership."""
 
 import json
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Union
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import safetensors.torch
 import torch
 from safetensors import SafetensorError
 
 from tensorrt_llm._torch.modules.linear import Linear, UnquantizedLinearMethod
+from tensorrt_llm._torch.visual_gen.checkpoints.prefetch import prefetch_files_to_host_cache
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline
 from tensorrt_llm._torch.visual_gen.quantization.ops import (
     quantize_fp8_blockwise,
@@ -28,8 +30,29 @@ from tensorrt_llm.quantization.utils.fp8_utils import (
     transform_sf_into_required_layout,
 )
 
-from .ltx2.ltx2_core.upsampler import LatentUpsampler, LatentUpsamplerConfigurator
-from .ltx2.pipeline_ltx2 import _find_safetensors_files, _prefetch_ltx2_safetensors_files
+if TYPE_CHECKING:
+    from .ltx2.ltx2_core.upsampler import LatentUpsampler
+
+
+_LTX2_PREFETCHED_SAFETENSORS: set[str] = set()
+
+
+def find_safetensors_files(directory: str) -> list[str]:
+    """Return a single safetensors file or the sorted shards in a directory."""
+    path = Path(directory)
+    if path.is_file() and path.suffix == ".safetensors":
+        return [str(path)]
+    return [str(file) for file in sorted(path.glob("*.safetensors"))]
+
+
+def prefetch_ltx_safetensors_files(file_names: list[str]) -> bool:
+    """Warm the host page cache for LTX checkpoints across local ranks."""
+    return prefetch_files_to_host_cache(
+        file_names,
+        description="LTX-2 checkpoint",
+        prefetched_paths=_LTX2_PREFETCHED_SAFETENSORS,
+        ignore_errors=True,
+    )
 
 
 class LTXTwoStageMixin(BasePipeline):
@@ -43,32 +66,53 @@ class LTXTwoStageMixin(BasePipeline):
         super()._validate_quant_ignore_steps(num_steps)
 
 
+def read_spatial_upsampler_config(checkpoint: str, *, strict: bool) -> dict[str, Any]:
+    """Read the upsampler configuration without loading weights.
+
+    Args:
+        checkpoint: First safetensors shard in sorted order.
+        strict: Require a JSON object when the checkpoint specifies a configuration.
+    """
+    with safetensors.torch.safe_open(checkpoint, framework="pt") as handle:
+        metadata = handle.metadata()
+    if not metadata or "config" not in metadata:
+        return {}
+    config = json.loads(metadata["config"])
+    if strict and not isinstance(config, dict):
+        raise ValueError(f"Expected a JSON object in upsampler config: {checkpoint}")
+    return config
+
+
 def load_spatial_upsampler(
     path: str,
     device: torch.device,
     dtype: torch.dtype,
     *,
     strict: bool = False,
-) -> LatentUpsampler:
-    """Load a spatial upsampler; strict mode rejects invalid metadata and weights."""
-    sft_paths = _find_safetensors_files(path)
+) -> "LatentUpsampler":
+    """Load a spatial upsampler from a safetensors checkpoint.
+
+    Args:
+        path: Checkpoint file or directory of shards.
+        device: Device for the loaded upsampler.
+        dtype: Floating-point dtype for the upsampler weights.
+        strict: Reject invalid metadata and duplicate, missing, or unexpected weight keys.
+    """
+    from .ltx2.ltx2_core.upsampler import LatentUpsamplerConfigurator
+
+    sft_paths = find_safetensors_files(path)
     if not sft_paths:
         raise ValueError(f"No safetensors files found at {path}")
-    _prefetch_ltx2_safetensors_files(sft_paths)
+    prefetch_ltx_safetensors_files(sft_paths)
 
-    config: Dict[str, Any] = {}
     try:
-        with safetensors.torch.safe_open(sft_paths[0], framework="pt") as handle:
-            metadata = handle.metadata()
-            if metadata and "config" in metadata:
-                config = json.loads(metadata["config"])
+        config = read_spatial_upsampler_config(sft_paths[0], strict=strict)
     except (OSError, json.JSONDecodeError, SafetensorError) as exc:
         if strict:
             raise
         logger.warning(f"Using default upsampler metadata for {path}: {exc}")
+        config = {}
 
-    if strict and not isinstance(config, dict):
-        raise ValueError(f"Expected a JSON object in upsampler config: {sft_paths[0]}")
     upsampler = LatentUpsamplerConfigurator.from_config(config)
     state_dict: Dict[str, torch.Tensor] = {}
     for checkpoint in sft_paths:
@@ -185,8 +229,17 @@ def load_lora_deltas(
     The default alpha is the number of rows in A.
     The loader removes checkpoint prefixes and maps projection names to transformer parameter names.
     Fused attention combines ``to_q``, ``to_k`` and ``to_v`` under the ``qkv_proj`` key.
+
+    Args:
+        lora_path: LoRA safetensors file or directory of shards.
+        transformer: Model whose parameters define the valid LoRA targets.
+        transformer_prefix: Checkpoint prefix to strip, including shorter suffixes.
+        strength: Multiplier for the alpha-to-rank scale.
+        strict: Require at least one factor pair and reject unpaired factors, unknown
+            targets, duplicates, invalid ranks, and incomplete or conflicting fused QKV
+            updates. Otherwise, skip unpaired factors and targets absent from the model.
     """
-    sft_paths = _find_safetensors_files(lora_path)
+    sft_paths = find_safetensors_files(lora_path)
     if not sft_paths:
         raise ValueError(f"No safetensors files found at {lora_path}")
     # This helper can run in a background thread while base components load.
@@ -428,7 +481,7 @@ def _dequantize_fp8_weight(
     Handles per-tensor scales (scalar), per-output-row (rowwise) float32
     scales, standard float32 block-scale grids, and the packed int32
     layout. Scalar-scale multiplication retains BF16; rowwise/block scales
-    promote the product to FP32. This preserves the existing LTX-2 policy.
+    promote the product to FP32.
     """
     bf16 = fp8_weight.to(torch.bfloat16)
 
@@ -809,7 +862,7 @@ class PersistentLoRAWeightCache:
 
     @property
     def applied_count(self) -> int:
-        """Return the number of parameter deltas in the cache."""
+        """Return the total number of delta entries across all cached model variants."""
         return len(self._entries)
 
     @staticmethod

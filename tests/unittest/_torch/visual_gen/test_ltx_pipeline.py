@@ -29,6 +29,9 @@ from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.models import ltx_common
 from tensorrt_llm._torch.visual_gen.models.ltx2 import pipeline_ltx2_two_stages as ltx2_two_stages
+from tensorrt_llm._torch.visual_gen.models.ltx2.ltx2_core.upsampler import (
+    LatentUpsamplerConfigurator,
+)
 from tensorrt_llm._torch.visual_gen.models.ltx2.pipeline_ltx2 import LTX2_FORCE_ONE_STAGE_ENV
 from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23_two_stages import (
     LTX23TwoStagesPipeline,
@@ -1116,10 +1119,6 @@ class TestTwoStageUpsamplerBuildingBlocks:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_latent_upsampler_configurator_default(self):
         """Default configurator creates 128-channel upsampler matching LTX-2 spec."""
-        from tensorrt_llm._torch.visual_gen.models.ltx2.ltx2_core.upsampler import (
-            LatentUpsamplerConfigurator,
-        )
-
         device = "cuda"
         model = LatentUpsamplerConfigurator.from_config({})
         model = model.to(device).to(torch.bfloat16)
@@ -2006,7 +2005,7 @@ class TestLTX2TwoStageLoRAHelpers:
         assert module.proj.weight_scale.data_ptr() == original_scale_ptr
 
     @pytest.mark.parametrize("requantize_fp4", [False, True])
-    def test_persistent_fp4_cache_swaps_quant_method_and_weight_storage(
+    def test_persistent_fp4_cache_binds_merged_state_and_restores_storage(
         self, monkeypatch: pytest.MonkeyPatch, requantize_fp4: bool
     ) -> None:
         """FP4 cache preserves the default BF16 path and supports quantized merged state."""
@@ -2568,15 +2567,7 @@ class TestLTX23TwoStagePipeline:
         auxiliary = {}
         for key in ("spatial_upsampler_path", "distilled_lora_path"):
             path = tmp_path / f"{key}.safetensors"
-            save_file(
-                {
-                    "proj.weight.lora_A.weight": torch.full((1, 2), 0.5),
-                    "proj.weight.lora_B.weight": torch.full((2, 1), 0.5),
-                }
-                if key == "distilled_lora_path"
-                else {},
-                str(path),
-            )
+            save_file({}, str(path))
             auxiliary[key] = str(path)
         config = DiffusionPipelineConfig(
             device="cpu",
@@ -2689,6 +2680,26 @@ class TestLTX23TwoStagePipeline:
                     assert metadata_state["denoise_step"] is None
                 torch.testing.assert_close(latents, original_latents)
                 torch.testing.assert_close(audio_latents, original_audio)
+
+        cache = pipeline._lora_weights
+        cache.bind_merged()
+        merged_refs = [weakref.ref(entry.merged_weight) for entry in cache._entries]
+        states_at_graph_release: list[tuple[str, int]] = []
+
+        def spy_cleanup(pipe: Pipeline) -> None:
+            weights = pipe._lora_weights
+            states_at_graph_release.append((weights.bound_state, weights.applied_count))
+
+        with patch.object(LTX23Pipeline, "cleanup", spy_cleanup):
+            for _ in range(2):
+                pipeline.cleanup()
+                assert pipeline._lora_weights is cache
+                assert cache.bound_state == "original"
+                assert cache.applied_count == 0
+                assert all(ref() is None for ref in merged_refs)
+                for model in models:
+                    assert model.proj.weight.data_ptr() == original_ptrs[id(model)]
+        assert states_at_graph_release == [("merged", len(models)), ("original", 0)]
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize(
@@ -2836,7 +2847,7 @@ def test_strict_upsampler_metadata(tmp_path: Path, config: str | None) -> None:
     metadata = {"config": config} if config is not None else None
     save_file({"weight": torch.ones(2, 2)}, str(path), metadata=metadata)
     with patch.object(
-        ltx_common.LatentUpsamplerConfigurator,
+        LatentUpsamplerConfigurator,
         "from_config",
         return_value=torch.nn.Linear(2, 2, bias=False),
     ) as build:
@@ -2859,11 +2870,11 @@ def test_strict_upsampler_shards_cannot_overwrite_weights(tmp_path: Path) -> Non
 
     from safetensors.torch import save_file
 
+    save_file({"bias": torch.zeros(2)}, str(tmp_path / "b.safetensors"), metadata={"config": "[]"})
     save_file({"weight": torch.ones(2, 2)}, str(tmp_path / "a.safetensors"))
-    save_file({"bias": torch.zeros(2)}, str(tmp_path / "b.safetensors"))
     args = str(tmp_path), torch.device("cpu"), torch.float32
     with patch.object(
-        ltx_common.LatentUpsamplerConfigurator, "from_config", return_value=torch.nn.Linear(2, 2)
+        LatentUpsamplerConfigurator, "from_config", return_value=torch.nn.Linear(2, 2)
     ):
         loaded = ltx_common.load_spatial_upsampler(*args, strict=True)
         torch.testing.assert_close(loaded.weight, torch.ones(2, 2))
@@ -3084,35 +3095,66 @@ def test_shared_video_positions_preserve_the_original_causal_recipe() -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "scale,temporal,broken",
+    "config,error",
     [
-        (2.0, False, None),
-        (1.5, False, None),
-        (2.0, True, None),
-        (2.0, False, "spatial_upsampler_path"),
-        (2.0, False, "distilled_lora_path"),
+        (None, None),
+        ("{}", None),
+        ('{"spatial_scale": 2}', None),
+        ('{"spatial_scale": 1.5}', "spatial x2"),
+        ('{"spatial_upsample": false}', "spatial x2"),
+        ('{"temporal_upsample": true}', "spatial x2"),
+        ("[]", "JSON object"),
+        ("invalid", "Expecting value"),
     ],
 )
-def test_ltx23_loads_only_spatial_x2_upscalers(
-    tmp_path: Path, scale: float, temporal: bool, broken: str | None
+def test_ltx23_checks_upsampler_before_model_initialization(
+    tmp_path: Path, config: str | None, error: str | None
 ) -> None:
     from unittest.mock import patch
 
     from safetensors.torch import save_file
 
-    from tensorrt_llm._torch.visual_gen.models.ltx2.ltx2_core.upsampler import (
-        LatentUpsamplerConfigurator,
-    )
     from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23 import LTX23Pipeline
 
-    metadata = dict(
-        in_channels=2,
-        mid_channels=32,
-        num_blocks_per_stage=0,
-        spatial_scale=scale,
-        temporal_upsample=temporal,
-        rational_resampler=scale != 2,
+    path = tmp_path / "upsampler"
+    path.mkdir()
+    save_file({}, str(path / "b.safetensors"), metadata={"config": '{"spatial_scale": 1.5}'})
+    metadata = {"config": config} if config is not None else None
+    save_file({}, str(path / "a.safetensors"), metadata=metadata)
+    lora = tmp_path / "lora.safetensors"
+    save_file({}, str(lora))
+    pipeline_config = DiffusionPipelineConfig(
+        extra_attrs={"spatial_upsampler_path": str(path), "distilled_lora_path": str(lora)}
     )
+    with (
+        patch.object(LTX23Pipeline, "__init__", return_value=None) as initialize,
+        patch.object(ltx_common, "prefetch_ltx_safetensors_files") as prefetch,
+        patch.object(LatentUpsamplerConfigurator, "from_config") as build,
+    ):
+        if error is not None:
+            with pytest.raises(
+                ValueError, match=rf"pipeline_config\.spatial_upsampler_path: .*{error}"
+            ) as exc:
+                LTX23TwoStagesPipeline(pipeline_config)
+            assert str(path) in str(exc.value)
+            initialize.assert_not_called()
+        else:
+            LTX23TwoStagesPipeline(pipeline_config)
+            initialize.assert_called_once_with(pipeline_config)
+        prefetch.assert_not_called()
+        build.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("broken", [None, "spatial_upsampler_path", "distilled_lora_path"])
+def test_ltx23_loads_only_spatial_x2_upscalers(tmp_path: Path, broken: str | None) -> None:
+    from unittest.mock import patch
+
+    from safetensors.torch import save_file
+
+    from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23 import LTX23Pipeline
+
+    metadata = dict(in_channels=2, mid_channels=32, num_blocks_per_stage=0, spatial_scale=2.0)
     upsampler = LatentUpsamplerConfigurator.from_config(metadata)
     path = tmp_path / "upscaler.safetensors"
     save_file(upsampler.state_dict(), str(path), metadata={"config": json.dumps(metadata)})
@@ -3133,13 +3175,10 @@ def test_ltx23_loads_only_spatial_x2_upscalers(
         if broken is not None:
             with pytest.raises(ValueError, match=rf"pipeline_config\.{broken}: .*safetensors"):
                 pipeline.load_standard_components(str(tmp_path), torch.device("cpu"))
-        elif scale == 2 and not temporal:
+        else:
             pipeline.load_standard_components(str(tmp_path), torch.device("cpu"))
             assert pipeline.spatial_upsampler.spatial_scale == 2
             assert len(pipeline._distilled_lora_deltas) == 1
-        else:
-            with pytest.raises(ValueError, match="spatial_upsampler_path.*spatial x2"):
-                pipeline.load_standard_components(str(tmp_path), torch.device("cpu"))
 
 
 @pytest.mark.cpu_only
@@ -3163,16 +3202,12 @@ def test_ltx23_preserves_upsampler_oom_and_reports_weight_errors(tmp_path: Path)
     )
     pipeline.transformer = torch.nn.Linear(2, 2, bias=False)
     oom = torch.OutOfMemoryError("out of memory")
-    upsampler = torch.nn.Identity()
-    upsampler.spatial_upsample = True
-    upsampler.temporal_upsample = False
-    upsampler.spatial_scale = 2
     with (
         patch.object(LTX23Pipeline, "load_standard_components"),
         patch.object(
             two_stage,
             "load_spatial_upsampler",
-            side_effect=[oom, RuntimeError("missing weight"), upsampler],
+            side_effect=[oom, RuntimeError("missing weight"), torch.nn.Identity()],
         ),
     ):
         with pytest.raises(torch.OutOfMemoryError) as exc:
@@ -3186,6 +3221,45 @@ def test_ltx23_preserves_upsampler_oom_and_reports_weight_errors(tmp_path: Path)
             ValueError, match="distilled_lora_path: .*lora.safetensors: Invalid LoRA"
         ):
             pipeline.load_standard_components(str(tmp_path), torch.device("cpu"))
+
+
+@pytest.mark.cpu_only
+def test_ltx23_lora_merge_errors_identify_path_and_variant() -> None:
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23 import LTX23Pipeline
+
+    pipeline = object.__new__(LTX23TwoStagesPipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = DiffusionPipelineConfig(
+        extra_attrs={"distilled_lora_path": "/models/refine.safetensors"}
+    )
+    model = torch.nn.Sequential(
+        torch.nn.Linear(2, 2, bias=False), torch.nn.Linear(2, 2, bias=False)
+    )
+    pipeline._distilled_lora_deltas = {"0.weight": torch.ones(2, 2), "1.weight": torch.ones(3, 2)}
+    variant = "_transformer_quant_dispatchers.transformer.variants.quantized"
+    prefix = "pipeline_config.distilled_lora_path: /models/refine.safetensors:"
+    with (
+        patch.object(LTX23Pipeline, "post_load_weights"),
+        patch.object(pipeline, "transformer_quant_models", return_value=[(variant, model)]),
+    ):
+        with pytest.raises(ValueError, match="Applied 1/2") as mismatch:
+            pipeline.post_load_weights()
+        assert str(mismatch.value).startswith(prefix)
+        assert variant in str(mismatch.value)
+
+        oom = torch.OutOfMemoryError("allocation failed")
+        with (
+            patch.object(ltx_common.PersistentLoRAWeightCache, "build", side_effect=oom),
+            pytest.raises(torch.OutOfMemoryError) as failure,
+        ):
+            pipeline.post_load_weights()
+        assert failure.value.__cause__ is oom
+        message = str(failure.value)
+        assert message.startswith(prefix)
+        assert variant in message
+        assert "each active precision keeps both original and merged weights" in message.lower()
 
 
 @pytest.mark.cpu_only

@@ -46,7 +46,6 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.visual_gen.params import MediaRole, declared_type_mismatch, is_declared_type
 
 from .cache import CacheDiTAccelerator, SeaCacheAccelerator, TeaCacheAccelerator
-from .cache.cache_dit_enablers import cache_dit_can_sync_during_capture
 from .checkpoints import WeightLoader
 from .config import clear_attention_metadata_state
 from .cuda_graph_runner import (
@@ -1586,17 +1585,6 @@ class BasePipeline(nn.Module):
             )
             cache = cfg.cache_dit
             assert cache is not None
-            # A new key runs the whole forward eagerly before capture. A dynamic
-            # residual comparison on the capture call would synchronize the GPU.
-            if whole_forward and cache_dit_can_sync_during_capture(
-                self, cache, CUDAGraphRunner.WARMUP_STEPS
-            ):
-                raise ValueError(
-                    "Cache-DiT can synchronize during whole-forward CUDA graph capture. "
-                    "Disable cuda_graph_config.enable or set cache_config.max_warmup_steps "
-                    f"above {CUDAGraphRunner.WARMUP_STEPS}."
-                )
-            # Pipelines that install their own forward-level runner (LTX-2) keep it.
             if blockwise and not self._cuda_graph_runners:
                 self._setup_blockwise_cuda_graphs()
             acc = CacheDiTAccelerator(self, cache)
@@ -1605,8 +1593,9 @@ class BasePipeline(nn.Module):
             if whole_forward:
                 logger.warning(
                     f"{type(self).__name__} has no per-block CUDA graphs: with Cache-DiT, its "
-                    "whole-forward CUDA graph freezes the capture-time cache decision. Disable "
-                    "cuda_graph_config.enable to use Cache-DiT with this pipeline."
+                    "whole-forward CUDA graph freezes the capture-time cache decision. "
+                    "Graph capture can fail when max_warmup_steps <= 2. "
+                    "Disable cuda_graph_config.enable to use Cache-DiT with this pipeline."
                 )
             return
 

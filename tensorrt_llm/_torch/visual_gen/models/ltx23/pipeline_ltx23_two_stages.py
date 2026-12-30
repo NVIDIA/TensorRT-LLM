@@ -22,12 +22,13 @@ from ..ltx2.ltx2_core.diffusion_steps import EulerDiffusionStep
 from ..ltx2.ltx2_core.patchifier import prepare_video_positions
 from ..ltx2.ltx2_core.types import AudioLatentShape, VideoLatentShape, VideoPixelShape
 from ..ltx2.ltx2_core.upsampler import upsample_video
-from ..ltx2.pipeline_ltx2 import _find_safetensors_files
 from ..ltx_common import (
     LTXTwoStageMixin,
     PersistentLoRAWeightCache,
+    find_safetensors_files,
     load_lora_deltas,
     load_spatial_upsampler,
+    read_spatial_upsampler_config,
 )
 from .ltx23_core.modality import LTX23Modality
 from .pipeline_ltx23 import LTX23Pipeline
@@ -77,8 +78,24 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
             path = pipeline_config.extra_attrs.get(key)
             if not path or not Path(path).exists():
                 raise FileNotFoundError(f"pipeline_config.{key}: path does not exist: {path}")
-            if not _find_safetensors_files(str(path)):
+            shards = find_safetensors_files(str(path))
+            if not shards:
                 raise ValueError(f"pipeline_config.{key}: no safetensors files at {path}")
+            if key == "spatial_upsampler_path":
+                try:
+                    config = read_spatial_upsampler_config(shards[0], strict=True)
+                    scale = float(config.get("spatial_scale", 2.0))
+                except (OSError, TypeError, ValueError, OverflowError, SafetensorError) as exc:
+                    raise ValueError(f"pipeline_config.{key}: {path}: {exc}") from exc
+                if (
+                    not config.get("spatial_upsample", True)
+                    or config.get("temporal_upsample", False)
+                    or scale != 2
+                ):
+                    raise ValueError(
+                        f"pipeline_config.{key}: expected spatial x2 without temporal "
+                        f"upsampling: {path}"
+                    )
         self._lora_weights = PersistentLoRAWeightCache([])
         self._distilled_lora_deltas: dict[str, torch.Tensor] = {}
         super().__init__(pipeline_config)
@@ -134,15 +151,6 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
                 raise ValueError(
                     f"pipeline_config.spatial_upsampler_path: {upsampler_path}: {exc}"
                 ) from exc
-            if (
-                not self.spatial_upsampler.spatial_upsample
-                or self.spatial_upsampler.temporal_upsample
-                or self.spatial_upsampler.spatial_scale != 2
-            ):
-                raise ValueError(
-                    f"pipeline_config.spatial_upsampler_path: expected spatial x2 without "
-                    f"temporal upsampling: {upsampler_path}"
-                )
             try:
                 self._distilled_lora_deltas = lora.result()
             except (OSError, ValueError, SafetensorError) as exc:
@@ -154,14 +162,30 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
         """Build merged LoRA weights in each transformer variant's final layout."""
         super().post_load_weights()
         deltas = self._distilled_lora_deltas
+        lora_path = self.pipeline_config.extra_attrs["distilled_lora_path"]
+        prefix = f"pipeline_config.distilled_lora_path: {lora_path}:"
         for name, model in self.transformer_quant_models("transformer"):
-            cache = PersistentLoRAWeightCache.build(model, deltas, requantize_fp4=True)
+            try:
+                cache = PersistentLoRAWeightCache.build(model, deltas, requantize_fp4=True)
+            except torch.OutOfMemoryError as exc:
+                raise torch.OutOfMemoryError(
+                    f"{prefix} Out of memory merging LoRA into {name}. "
+                    f"Each active precision keeps both original and merged weights. {exc}"
+                ) from exc
+            except RuntimeError as exc:
+                raise RuntimeError(f"{prefix} Failed to merge LoRA into {name}: {exc}") from exc
             if cache.applied_count != len(deltas):
                 raise ValueError(
-                    f"Applied {cache.applied_count}/{len(deltas)} LTX-2.3 LoRA deltas to {name}."
+                    f"{prefix} Applied {cache.applied_count}/{len(deltas)} "
+                    f"LTX-2.3 LoRA deltas to {name}."
                 )
             self._lora_weights.extend(cache)
         deltas.clear()
+
+    def cleanup(self) -> None:
+        """Release CUDA graphs before freeing the merged weights they reference."""
+        super().cleanup()
+        self._lora_weights.clear()
 
     _stage_2_sigmas = _STAGE_2_SIGMAS
 
