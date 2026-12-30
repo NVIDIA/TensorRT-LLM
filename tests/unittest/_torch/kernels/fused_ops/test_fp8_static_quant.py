@@ -139,7 +139,7 @@ def test_fp8_static_quant_torch_compile():
 
     try:
         torch._dynamo.reset()
-        compiled_quant = torch.compile(fp8_static_quant)
+        compiled_quant = torch.compile(fp8_static_quant, fullgraph=True)
         compiled_out = compiled_quant(x, scale)
     finally:
         torch._dynamo.reset()
