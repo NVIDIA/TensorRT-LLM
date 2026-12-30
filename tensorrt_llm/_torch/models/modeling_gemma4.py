@@ -81,7 +81,13 @@ from ..modules.rms_norm import RMSNorm
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from ..speculative.interface import SpecMetadata
 from ..utils import ActivationType, Fp4QuantizedTensor, is_torch_compiling
-from .modeling_gemma3 import build_gemma_attention_mask, build_gemma_context_variable_window
+from .modeling_gemma3 import (
+    _use_compact_image_mask_for_lengths,
+    build_gemma_attention_mask,
+    build_gemma_context_variable_window,
+    check_dense_mask_fits_int32,
+    dense_mask_exceeds_int32,
+)
 from .modeling_speculative import (
     _SPECULATIVE_POSITION_HEADROOM,
     SpecDecOneEngineForCausalLM,
@@ -1657,8 +1663,30 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         model_config.set_kv_cache_layer_specs(
             _get_gemma4_kv_cache_layer_specs(model_config.pretrained_config)
         )
+        self._check_attn_backend(model_config)
         super().__init__(Gemma4TextModel(model_config), model_config)
         self.logits_processor.allow_context_logits_plan = False
+
+    @staticmethod
+    def _check_attn_backend(model_config: ModelConfig[Gemma4TextConfig]) -> None:
+        """Warn when the TRTLLM backend is selected on a GPU that Gemma4 does not target.
+
+        Outside SM100f, the TRTLLM fallback kernels support head sizes up to 256.
+        Gemma4 full-attention layers use larger heads. FlashInfer is the default there.
+        """
+        if str(model_config.attn_backend).upper() != "TRTLLM" or is_sm_100f():
+            return
+        config = model_config.pretrained_config
+        max_head_dim = max(
+            getattr(config, "head_dim", 0) or 0,
+            getattr(config, "global_head_dim", 0) or 0,
+        )
+        if max_head_dim > 256:
+            logger.warning(
+                f"Gemma4 with head_dim={max_head_dim} is not supported by the TRTLLM "
+                f"attention backend on SM{get_sm_version()}; use "
+                "attn_backend='FLASHINFER' (the default)."
+            )
 
     @classmethod
     def get_model_defaults(cls, llm_args: "TorchLlmArgs") -> dict:
@@ -1746,6 +1774,7 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
         else:
             cached_token_lens = [0] * num_contexts
 
+        check_dense_mask_fits_int32(attn_metadata, context_lens, cached_token_lens)
         return build_gemma_attention_mask(
             mm_token_type_ids, context_lens, cached_token_lens, effective_sliding_window
         )
@@ -1860,6 +1889,41 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             metadata=attn_metadata,
         )
 
+    def _context_and_cached_lens(self, attn_metadata: AttentionMetadata) -> Tuple[list, list]:
+        num_contexts = attn_metadata.num_contexts
+        context_lens = attn_metadata.context_lens[:num_contexts].tolist()
+        params = attn_metadata.kv_cache_params
+        if params is not None and params.num_cached_tokens_per_seq is not None:
+            cached_lens = list(params.num_cached_tokens_per_seq[:num_contexts])
+        else:
+            cached_lens = [0] * num_contexts
+        return context_lens, cached_lens
+
+    def _use_variable_window_attention(self, attn_metadata: AttentionMetadata) -> bool:
+        """Return True if sliding layers use per-query bounds instead of a dense mask.
+
+        A dense mask has sum(q * (p + q)) elements. Its memory grows with the
+        square of the context length. FlashInfer cannot index it past int32.
+        """
+        if attn_metadata.is_cuda_graph or is_torch_compiling():
+            return False
+        if isinstance(attn_metadata, (TrtllmAttentionMetadata, TrtllmCoreMetadata)):
+            return is_sm_100f() and self._supports_variable_window_attention(attn_metadata)
+        if isinstance(attn_metadata, FlashInferAttentionMetadata):
+            sliding_layers = [layer for layer in self.model.layers if layer.is_sliding]
+            if not sliding_layers or not all(
+                layer.self_attn.attn.supports_variable_window(attn_metadata)
+                for layer in sliding_layers
+            ):
+                return False
+            context_lens, cached_lens = self._context_and_cached_lens(attn_metadata)
+            # Use bounds when the dense mask is large. Require them when
+            # FlashInfer cannot index the dense mask.
+            return dense_mask_exceeds_int32(
+                context_lens, cached_lens
+            ) or _use_compact_image_mask_for_lengths(context_lens)
+        return False
+
     @torch.inference_mode()
     def forward(
         self,
@@ -1889,13 +1953,7 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             and attn_metadata.num_contexts > 0
         )
         if needs_bidir:
-            use_variable_window = (
-                is_sm_100f()
-                and isinstance(attn_metadata, (TrtllmAttentionMetadata, TrtllmCoreMetadata))
-                and not attn_metadata.is_cuda_graph
-                and not is_torch_compiling()
-                and self._supports_variable_window_attention(attn_metadata)
-            )
+            use_variable_window = self._use_variable_window_attention(attn_metadata)
             if use_variable_window:
                 starts, ends = self.get_attention_variable_window(
                     mm_token_type_ids=mm_token_type_ids,

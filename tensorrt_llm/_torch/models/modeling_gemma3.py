@@ -76,6 +76,41 @@ def _write_mask(
     tl.store(output + offsets, allowed, valid)
 
 
+_INT32_MAX = 2**31 - 1
+
+
+def dense_mask_exceeds_int32(context_lengths: list[int],
+                             prefix_lengths: list[int]) -> bool:
+    """Return True if the flattened dense masks overflow int32 offsets.
+
+    FlashInfer indexes the packed dense masks with int32 cumulative offsets.
+    The total element count of a batch must therefore fit in int32.
+    """
+    return sum(q * (p + q) for q, p in zip(
+        context_lengths, prefix_lengths, strict=True)) > _INT32_MAX
+
+
+def check_dense_mask_fits_int32(attn_metadata: AttentionMetadata,
+                                context_lengths: list[int],
+                                prefix_lengths: list[int]) -> None:
+    """Reject dense masks that FlashInfer cannot index.
+
+    FlashInfer packs the dense mask with int32 cumulative offsets. The TRTLLM
+    Triton custom-mask kernel uses int64 offsets and has no such limit.
+    """
+    if isinstance(attn_metadata, FlashInferAttentionMetadata
+                  ) and dense_mask_exceeds_int32(context_lengths,
+                                                 prefix_lengths):
+        total = sum(q * (p + q)
+                    for q, p in zip(context_lengths, prefix_lengths))
+        raise ValueError(
+            f"A dense attention mask with {total} elements exceeds the int32 "
+            f"offset range ({_INT32_MAX}) of FlashInfer. Context lengths: "
+            f"{context_lengths}. Cached prefix lengths: {prefix_lengths}. "
+            "Use per-query variable windows, reduce the multimodal context "
+            "length, or use the TRTLLM attention backend.")
+
+
 def build_gemma_attention_mask(
     token_types: torch.Tensor,
     context_lengths: list[int],
@@ -564,6 +599,8 @@ class Gemma3ForCausalLM(DecoderModelForCausalLM[Gemma3TextModel,
 
         context_lens = self._get_image_context_lengths(attn_metadata)
         cached_token_lens = [0] * len(context_lens)
+        check_dense_mask_fits_int32(attn_metadata, context_lens,
+                                    cached_token_lens)
 
         # Create masks for context requests.
         return build_gemma_attention_mask(image_token_mask, context_lens,

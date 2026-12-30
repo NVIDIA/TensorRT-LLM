@@ -3341,5 +3341,90 @@ def test_gemma4_vision_pooler_matches_one_hot_reference(
         assert lg_tracker.max_numel < 2 * lg_n * lg_len
 
 
+@pytest.mark.cpu_only
+def test_dense_mask_int32_guard_applies_to_flashinfer_only() -> None:
+    from tensorrt_llm._torch.attention.backends import FlashInferAttentionMetadata
+    from tensorrt_llm._torch.models import modeling_gemma4
+    from tensorrt_llm._torch.models.modeling_gemma3 import (
+        check_dense_mask_fits_int32,
+        dense_mask_exceeds_int32,
+    )
+
+    # 46340**2 fits in int32. 46341**2 does not.
+    assert not dense_mask_exceeds_int32([46340], [0])
+    assert dense_mask_exceeds_int32([46341], [0])
+    # The limit covers the whole batch and the cached prefix.
+    assert dense_mask_exceeds_int32([40000, 40000], [0, 0])
+    assert dense_mask_exceeds_int32([4096], [1 << 30])
+
+    flashinfer_metadata = mock.Mock(spec=FlashInferAttentionMetadata)
+    with pytest.raises(ValueError, match="int32 offset range"):
+        check_dense_mask_fits_int32(flashinfer_metadata, [46341], [0])
+    check_dense_mask_fits_int32(flashinfer_metadata, [46340], [0])
+    # The TRTLLM Triton custom-mask kernel indexes the mask with int64.
+    trtllm_metadata = mock.Mock(spec=modeling_gemma4.TrtllmAttentionMetadata)
+    check_dense_mask_fits_int32(trtllm_metadata, [46341], [0])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "context_lens, supported, expected",
+    [
+        ([2048], True, False),  # Short context: the dense mask is cheap.
+        ([16384], True, True),  # Long context: use per-query bounds.
+        ([46341], True, True),  # The dense mask would overflow int32.
+        ([46341], False, False),  # Unsupported layer: keep the dense mask.
+    ],
+)
+def test_gemma4_flashinfer_variable_window_selection(context_lens, supported, expected) -> None:
+    from tensorrt_llm._torch.attention.backends import FlashInferAttentionMetadata
+    from tensorrt_llm._torch.models import modeling_gemma4
+    from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
+
+    layer = SimpleNamespace(
+        is_sliding=True,
+        self_attn=SimpleNamespace(
+            attn=SimpleNamespace(supports_variable_window=lambda _: supported)
+        ),
+    )
+    model = SimpleNamespace(
+        model=SimpleNamespace(layers=[layer]),
+        _context_and_cached_lens=lambda m: Gemma4ForCausalLM._context_and_cached_lens(None, m),
+    )
+    metadata = mock.Mock(spec=FlashInferAttentionMetadata)
+    metadata.is_cuda_graph = False
+    metadata.num_contexts = len(context_lens)
+    metadata.context_lens = torch.tensor(context_lens, dtype=torch.int32)
+    metadata.kv_cache_params = None
+    with mock.patch.object(modeling_gemma4, "is_torch_compiling", return_value=False):
+        assert Gemma4ForCausalLM._use_variable_window_attention(model, metadata) is expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "backend, sm100f, head_dim, warns",
+    [
+        ("TRTLLM", False, 512, True),
+        ("TRTLLM", False, 256, False),
+        ("TRTLLM", True, 512, False),
+        ("FLASHINFER", False, 512, False),
+    ],
+)
+def test_gemma4_trtllm_backend_warning(backend, sm100f, head_dim, warns) -> None:
+    from tensorrt_llm._torch.models import modeling_gemma4
+    from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
+
+    model_config = SimpleNamespace(
+        attn_backend=backend,
+        pretrained_config=SimpleNamespace(head_dim=head_dim, global_head_dim=head_dim),
+    )
+    with (
+        mock.patch.object(modeling_gemma4, "is_sm_100f", return_value=sm100f),
+        mock.patch.object(modeling_gemma4.logger, "warning") as warning,
+    ):
+        Gemma4ForCausalLM._check_attn_backend(model_config)
+    assert warning.called is warns
+
+
 if __name__ == "__main__":
     unittest.main()
