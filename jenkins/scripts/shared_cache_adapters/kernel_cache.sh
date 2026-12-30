@@ -15,7 +15,21 @@
 # limitations under the License.
 
 # Sourced by each test rank after the load barrier.
-# The pilot manages only Triton. Leave other runtimes and per-worker caches alone.
-if [[ -z "${TRITON_CACHE_DIR:-}" && -z "${TRTLLM_LOCAL_CACHE_DIR:-}" ]]; then
-    export TRITON_CACHE_DIR="$1/triton"
-fi
+[[ -f "$1/.runtime-env" ]] || return 0
+while read -r cache_var cache_path; do
+    case "$cache_var" in
+        FLASHINFER_INPUTS)
+            [[ "$cache_path" =~ ^[0-9a-f]{16}$ ]] || continue
+            for flag in FLASHINFER_EXTRA_CFLAGS FLASHINFER_EXTRA_CUDAFLAGS; do
+                export "$flag=${!flag:-} -DTRTLLM_FLASHINFER_INPUTS=$cache_path"
+            done
+            continue ;;
+        TRITON_CACHE_DIR|TORCHINDUCTOR_CACHE_DIR)
+            [[ -z "${TRTLLM_LOCAL_CACHE_DIR:-}" ]] || continue ;;
+        FLASHINFER_WORKSPACE_BASE|TRTLLM_CUTE_DSL_CACHE_DIR|CUDA_CACHE_PATH|TRTLLM_GEN_JIT_CACHE_DIR|DG_JIT_CACHE_DIR) ;;
+        *) continue ;;
+    esac
+    [[ "$cache_path" =~ ^[a-z0-9_-]+(/[a-z0-9_-]+)?$ && -z "${!cache_var:-}" ]] || continue
+    export "$cache_var=$1/$cache_path"
+done < "$1/.runtime-env"
+unset cache_var cache_path flag

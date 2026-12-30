@@ -229,11 +229,72 @@ def test_bundle_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert (
         "published" not in adapter.inspect_local(root, second, app, runtime, "102_B_2_0")["triton"]
     )
-    quarantine = root / rel / "quarantine"
-    quarantine.mkdir()
-    (quarantine / hashlib.sha256(b"jit").hexdigest()).touch()
+    request = dict(
+        app=app, pool=str(rel), sha256=hashlib.sha256(b"jit").hexdigest(), reason="suspect"
+    )
+    preview = adapter.maintain(root, "quarantine", dict(request, dry_run=True))
+    assert preview["affected_units"] == ["hash/"]
+    assert not (root / rel / "quarantine").exists()
+    adapter.maintain(root, "quarantine", request)
     assert adapter.load(root, root.parent / "third", app, runtime)["state"] == "cold"
     next((root / rel).glob("*.tar.zst")).write_bytes(b"invalid")
     assert adapter.load(root, root.parent / "fourth", app, runtime)["state"] == "cold"
     monkeypatch.setenv(env, "/custom/triton")
     assert not adapter.pools(runtime, root, first)
+
+
+def test_compaction_snapshot_and_retention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = registry.load_and_validate_registry()["apps"][0]
+    root = tmp_path.resolve() / "store"
+    root.mkdir()
+    rel = Path("sm100-abi/triton/key")
+    request = dict(app=app, pool=str(rel))
+    sample = root.parent / "data"
+    sample.write_bytes(b"one")
+    clock = 1800000000
+    monkeypatch.setattr(adapter.time, "time", lambda: clock)
+    publish = adapter.publish
+    publish(root, rel, app, "triton", {"group/file": sample}, "1")
+    publish(root, rel, app, "triton", {"group/file": sample}, "2")
+
+    def concurrent(*args, **kwargs):
+        publish(root, rel, app, "triton", {"late/file": sample}, "3")
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "publish", concurrent)
+    assert adapter.maintain(root, "compact", request)["kept_files"] == 1
+    monkeypatch.setattr(adapter, "publish", publish)
+    assert [r.stem for r in adapter.snapshot(root / rel)[0]] == ["base", "delta_3"]
+    assert (root / rel / "delta_1.tar.zst").exists()
+    clock += 11 * 86400
+    assert adapter.maintain(root, "prune", request)["kept_files"] == 2
+    assert not (root / rel / "delta_1.tar.zst").exists()
+    request.update(usage_complete=True, last_used={adapter.digest(sample): clock})
+    assert adapter.maintain(root, "prune", request)["kept_files"] == 2
+    assert (
+        adapter.maintain(root, "prune", dict(request, dry_run=True, last_used={}))["kept_files"]
+        == 0
+    )
+    clock += 20 * 86400
+    request["last_used"][adapter.digest(sample)] = clock
+    assert adapter.maintain(root, "prune", request)["kept_files"] == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "outputs"),
+    [
+        ("inductor", ["code.py"]),
+        ("flashinfer", ["mod.so"]),
+        ("deep_gemm", [".committed", "meta.json", "kernel.cubin"]),
+        ("trtllm_gen", ["code.cache"]),
+        ("cuda", ["code.bin"]),
+        ("trtllm_cute_dsl", ["code.mlir"]),
+    ],
+)
+def test_runtime_unit_filter(tmp_path: Path, name: str, outputs: list[str]) -> None:
+    files = {f: tmp_path / f for f in [*outputs, "worker.log", "build.ninja", "mod.lock"]}
+    runtime = SimpleNamespace(_cache_units=lambda *_: {"unit/": files})
+    assert set(adapter.local_units(tmp_path, runtime, None, name)["unit/"]) == set(outputs)
+    if name in ("flashinfer", "deep_gemm"):
+        del files[outputs[0]]
+        assert not adapter.local_units(tmp_path, runtime, None, name)
