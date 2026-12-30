@@ -10,8 +10,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.custom_ops import inplace_slice_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import (CopySiteEnum,
+                                                        DeviceCopyBuffer,
+                                                        Direction)
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -44,6 +46,11 @@ from .vocab_parallel import is_vocab_sharded_lm_head
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import EagleDecodingConfig, MTPDecodingConfig
+
+
+class Eagle3CopySite(CopySiteEnum):
+    BATCH_INDICES = ("eagle3.batch_indices", Direction.H2D)
+    SLOT_IDS = ("eagle3.slot_ids", Direction.H2D)
 
 
 def _reset_mtp_index_share(attn_metadata: MTPIndexShareMetadata) -> None:
@@ -345,8 +352,11 @@ class Eagle3OneModelSpecMetadata(SpecMetadata):
             device='cuda',
         )
         self._batch_indices_upload = DeviceCopyBuffer(
-            self.batch_indices_cuda, pin_memory=prefer_pinned())
+            self.batch_indices_cuda,
+            site=Eagle3CopySite.BATCH_INDICES,
+            pin_memory=prefer_pinned())
         self._slot_ids_upload = DeviceCopyBuffer(self.slot_ids,
+                                                 site=Eagle3CopySite.SLOT_IDS,
                                                  pin_memory=prefer_pinned())
 
         # Set tree flags based on config

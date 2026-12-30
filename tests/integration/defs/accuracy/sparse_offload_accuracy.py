@@ -3,6 +3,7 @@
 """Strict comparisons shared by the sparse offload model tests and their CPU guards."""
 
 import json
+import math
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -156,14 +157,19 @@ def wait_for_generation_stats(
     Final responses can arrive before their iteration stats. Each read keeps its own
     timeout, since a read drains the worker's buffer; the 10 s budget only bounds how
     long to keep polling for a late record.
+
+    The stats end at the record that counts the last completion. With speculative decoding
+    under the overlap scheduler, the step already running at that point reports one more
+    record, and only timing decides whether a read catches it.
     """
     deadline = time.monotonic() + 10
     stats = []
     completed = 0
     while True:
-        batch = read_stats()
-        stats.extend(batch)
-        completed += sum(stat.get("numCompletedRequests", 0) for stat in batch)
+        for stat in read_stats():
+            if completed < expected_requests:
+                stats.append(stat)
+            completed += stat.get("numCompletedRequests", 0)
         if completed >= expected_requests or time.monotonic() >= deadline:
             break
         time.sleep(0.1)
@@ -177,16 +183,29 @@ def assert_concurrent_decode(
     stats: list[dict],
     *,
     min_batched_steps: int,
+    min_batched_tokens: int = 0,
     require_retirement: bool = False,
     expected_initial_batch_size: int | None = None,
     expected_batch_sizes: list[int] | None = None,
 ) -> list[int]:
-    """Check sustained overlap and any expected decode schedule."""
+    """Check sustained overlap, retirement, and any expected decode schedule.
+
+    A batched step decodes one token per request plus, with speculative decoding, its
+    share of the step's accepted drafts. ``min_batched_steps`` bounds the batched steps
+    and ``min_batched_tokens`` the tokens a request decoded in them.
+    """
     active_counts = [
         stat.get("inflightBatchingStats", {}).get("numGenRequests", 0) for stat in stats
     ]
     batched = [i for i, count in enumerate(active_counts) if count > 1]
     assert len(batched) >= min_batched_steps, f"Only {len(batched)} batched decode iterations"
+    batched_tokens = sum(
+        1 + (stats[i].get("specDecodingStats") or {}).get("numAcceptedTokens", 0) / active_counts[i]
+        for i in batched
+    )
+    assert batched_tokens >= min_batched_tokens, (
+        f"Only {batched_tokens} tokens decoded in batched steps; need {min_batched_tokens}"
+    )
     if require_retirement:
         assert 1 in active_counts[batched[-1] + 1 :], (
             "Mixed-length wave did not decode after one request retired: "
@@ -214,8 +233,13 @@ def assert_host_fetches(
     world_size: int,
     index_topk: int,
     unit_tokens: int,
+    queries_per_request: int = 1,
 ) -> None:
     """Require fetch participation and positive native misses on every rank.
+
+    A request's selectable history at its first fetch is its prompt plus the
+    ``queries_per_request`` tokens that step feeds. A backend may count the block
+    those tokens only partly fill.
 
     Counters are per native Batch. Serial requests get individual evidence;
     concurrent requests have overlapping counter intervals, which must not be
@@ -239,7 +263,10 @@ def assert_host_fetches(
             )
             assert row["index_topk"] == index_topk and row["unit_tokens"] == unit_tokens
             assert any(
-                abs(units - length // unit_tokens) <= 1 for units in row["selectable_units"]
+                (length - 1) // unit_tokens
+                <= units
+                <= math.ceil((length + queries_per_request) / unit_tokens)
+                for units in row["selectable_units"]
             ), (
                 f"rank {rank}: selectable history {row['selectable_units']} does not match prompt {length}"
             )
