@@ -1132,8 +1132,22 @@ def test_a_unit_that_drafts_with_an_earlier_units_drafter_is_held_to_its_floor()
     # `multimodal` comes after `mtp` and runs its drafter: mtp's floor holds it.
     assert resolve(accuracy, "multimodal", ["mtp", "multimodal"]).value == 1.5
     assert resolve(accuracy, "multimodal", ["multimodal"]) is None
+    accuracy["acceptance"]["multimodal"] = {"max_tokens": 128}
+    assert resolve(accuracy, "multimodal", ["mtp", "multimodal"]).value == 1.5
     accuracy["acceptance"]["multimodal"] = 1.8
     assert resolve(accuracy, "multimodal", ["mtp", "multimodal"]).value == 1.8
+    accuracy["acceptance"]["multimodal"] = {"measured_reference": 2.0}
+    assert resolve(accuracy, "multimodal", ["mtp", "multimodal"]).value == pytest.approx(1.9)
+
+
+def test_acceptance_uses_the_most_specific_prompt_source():
+    resolve = acceptance_checks.resolve_acceptance_workload
+    block = {"prompts": ["shared"], "default": {"dataset": "local/data"}, "mtp": {"num_prompts": 2}}
+    workload = resolve({"acceptance": block}, "mtp")
+    assert not workload.prompts and workload.dataset is not None
+    assert workload.dataset["source"] == "local/data" and workload.dataset["num"] == 2
+    block["mtp"] = {"prompts": ["custom"]}
+    assert resolve({"acceptance": block}, "mtp").prompts == ("custom",)
 
 
 _LAYOUT_PACKAGE = "tensorrt_llm/_torch/modeling_v2"

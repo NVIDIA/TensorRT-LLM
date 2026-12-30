@@ -507,8 +507,9 @@ iteration, iteration-weighted over the
 workload (32 prompts and 32 draft iterations by default), in one load. It
 fails at or below 1.0 and under the floor of the unit's `accuracy.acceptance`
 entry (`min_absolute`, or `measured_reference`, with its `floor_source`). A
-unit with no entry of its own takes that of the speculator it builds on, then
-`default`; with none of them it is held to 1.0 alone.
+unit without its own floor inherits the speculator's floor, then `default`.
+Workload settings alone do not change the floor. If the workload changes,
+check that the reference still applies. With no floor, acceptance must exceed 1.0.
 
 **Blind spots.** Boot and accuracy: rejection sampling preserves the output
 distribution, so a wrong draft path yields correct text, slower. The floor is

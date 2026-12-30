@@ -55,8 +55,8 @@ def resolve_acceptance_floor_spec(
 ) -> AcceptanceFloor | None:
     """The absolute floor ``accuracy.acceptance`` sets for ``unit``, if any.
 
-    ``unit``'s own entry; else that of the last speculator among ``features``
-    (the units it builds on), whose drafter it runs; else ``default``.
+    Use the first declared floor from the unit, its speculators in reverse order,
+    then ``default``. A workload setting alone does not replace a floor.
     ``min_absolute`` is the floor itself. ``measured_reference`` is what a
     reference drafter measured on this workload; with no ``min_absolute``
     the floor is that times :data:`MIN_ACCEPTANCE_RATIO`. ``floor_source``
@@ -66,15 +66,12 @@ def resolve_acceptance_floor_spec(
     if not isinstance(block, dict):
         return None
     drafters = [str(f) for f in features or () if str(f) in SPECULATORS]
-    chosen = next(
-        (
-            b
-            for name in (unit, *reversed(drafters), "default")
-            if (b := block.get(name)) is not None
-        ),
-        None,
-    )
-    if isinstance(chosen, dict):
+    for name in (unit, *reversed(drafters), "default"):
+        chosen = block.get(name)
+        if chosen is None:
+            continue
+        if not isinstance(chosen, dict):
+            chosen = {"min_absolute": chosen}
         source = chosen.get("floor_source")
         measured = chosen.get("measured_reference")
         measured = float(measured) if isinstance(measured, (int, float)) else None
@@ -85,11 +82,7 @@ def resolve_acceptance_floor_spec(
                 return None
         if measured is not None:
             return AcceptanceFloor(measured * MIN_ACCEPTANCE_RATIO, source, measured)
-        return None
-    try:
-        return AcceptanceFloor(float(chosen))
-    except (TypeError, ValueError):
-        return None
+    return None
 
 
 @dataclass(frozen=True)
@@ -159,8 +152,8 @@ def resolve_acceptance_workload(
 
     Read from ``accuracy.acceptance``, most specific level first: the unit's
     own entry, then its ``default`` entry, then the block's top level.
-    ``prompts`` and ``prompts_file`` are one setting, so the level that states
-    either wins for both. With neither, the workload is the first
+    The first level with ``prompts``, ``prompts_file`` or ``dataset`` selects
+    the source. Without an explicit source, the workload is the first
     ``num_prompts`` questions of the accuracy dataset (:func:`acceptance_dataset`).
 
     Raises :class:`~.task_schema.TaskSchemaError` when a declared prompts
@@ -187,6 +180,8 @@ def resolve_acceptance_workload(
     source = ""
     dataset: dict[str, Any] | None = None
     for where, entry in levels:
+        if entry.get("dataset") is not None:
+            break
         if entry.get("prompts") is not None:
             prompts = tuple(str(p) for p in entry["prompts"])
             source = f"{where}.prompts"

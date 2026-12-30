@@ -766,6 +766,27 @@ def test_the_trees_runner_reads_the_cases_the_flow_writes(tmp_path, acceptance):
     assert [case["id"] for case in parsed] == ["core-e2e-dep4", "mtp-e2e-dep4"]
 
 
+def test_acceptance_workload_override_keeps_the_default_floor(tmp_path):
+    spec = _spec(tmp_path, features=["mtp"])
+    spec["accuracy"]["acceptance"] = {
+        "prompts": ["Count to ten."],
+        "default": {"min_absolute": 2.0, "floor_source": "reference run"},
+        "mtp": {"min_draft_iterations": 16},
+    }
+    data = _load(tmp_path, spec)
+    case = e2e.build_case(_environment(), data, _test(data, "mtp", "e2e"), "dep4", ["mtp"])
+    runner = _tree_runner()
+    parsed = runner.parse_cases(e2e.build_cases(data, "Qwen/Qwen3-8B", [case]))[0]
+    acceptance = next(d for d in parsed["datasets"] if d["kind"] == "acceptance")
+    assert acceptance["min_draft_iterations"] == 16
+    assert acceptance["floor_source"] == "reference run"
+    reading = runner.read_acceptance([{"tokens": 150, "iterations": 100}])
+    outcome = runner.judge_acceptance(
+        reading, min_draft_iterations=acceptance["min_draft_iterations"], floor=acceptance["floor"]
+    )
+    assert not outcome.passed and outcome.threshold == 2.0
+
+
 def test_e2e_cases_carry_per_unit_model_key_and_tree_runner_reads_each(tmp_path):
     from agent_flow.workflows.trtllm_modeling_v2.run.startup import e2e_tests
 

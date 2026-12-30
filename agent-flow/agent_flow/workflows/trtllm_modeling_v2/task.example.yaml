@@ -236,11 +236,13 @@ accuracy:
 
   # The ACCEPTANCE dataset of a speculator's e2e test: accepted tokens per iteration over the
   # workload, in one load, held to 1.0 (every draft rejected) and to the floor the unit declares:
-  # `measured_reference` (floor 0.95 x it) or `min_absolute`, with its `floor_source`. A unit that
-  # declares none is held to 1.0 alone, and its verdict says so.
+  # `measured_reference` (floor 0.95 x it) or `min_absolute`, with its `floor_source`.
+  # A workload override keeps the drafter's floor, then the `default` floor if available.
+  # Without a floor, acceptance must still exceed 1.0.
   # acceptance:
   #   # Default: the first `num_prompts` questions of the accuracy dataset, from the local cache.
   #   # Each workload key below also works inside a unit's entry, for that unit alone.
+  #   # Select one source (prompts, prompts_file or dataset) per level: unit, default, then global.
   #   # dataset: /data/gsm8k        # or a cached id; dataset_config, split, text_field pick them
   #   num_prompts: 32               # default
   #   prompt_template: "{text} Solve it step by step, then give the answer."
