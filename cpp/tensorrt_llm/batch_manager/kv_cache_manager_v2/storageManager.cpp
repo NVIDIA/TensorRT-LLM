@@ -254,7 +254,9 @@ bool hasFinalContent(Page const& page) noexcept
         return false;
     }
     auto const& committed = static_cast<CommittedPage const&>(page);
-    return committed.block != nullptr && committed.numTokensInBlock >= committed.block->tokensPerBlock();
+    // An orphan block has left the tree: no reuse can find its page, and it no longer knows its size.
+    return committed.block != nullptr && !committed.block->isOrphan()
+        && committed.numTokensInBlock >= committed.block->tokensPerBlock();
 }
 
 } // namespace

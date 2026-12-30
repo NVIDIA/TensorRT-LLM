@@ -12939,6 +12939,33 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
         self.manager.clear_reusable_blocks()
 
 
+class TestOrphanBlockDiskCopy(TestKVCacheManagerV2):
+    def test_restore_page_whose_block_left_the_tree(self) -> None:
+        # clear_reusable_blocks() takes the committed blocks of a suspended request out of the radix tree, but the
+        # request keeps their pages. Restoring such a page from disk must not ask its orphan block for its size.
+        self.disk_tier_options = {"keep_copy_after_restore": True}
+        self.prepare(4 << 20, 0, 64 << 20, 1, None, 0, tokens_per_block=4, kv_buf_size=1 << 17)
+        num_tokens = 4 * 12
+        with TemporaryCudaStream([]) as s:
+            stream = cast(CudaStream, s.handle)
+            caches = []
+            for _ in range(2):
+                # The second request takes the GPU pages of the first, suspended one, which move to disk.
+                kv_cache = self.manager.create_kv_cache()
+                self.assertTrue(kv_cache.resume(stream))
+                self.assertTrue(kv_cache.resize(num_tokens))
+                kv_cache.commit([self.next_token() for _ in range(num_tokens)])
+                kv_cache.suspend()
+                caches.append(kv_cache)
+            suspended, other = caches
+            other.close()
+            self.manager.clear_reusable_blocks()
+            self.assertTrue(suspended.resume(stream))
+            suspended.close()
+        s.take_finish_event().synchronize()
+        self.assertEqual(_introspection.disk_copy_counters(self.manager)["created"], 0)
+
+
 class TestResizeQuotaDiskOptions(TestResizeQuota):
     disk_tier_options = _ALL_DISK_OPTIONS
 
