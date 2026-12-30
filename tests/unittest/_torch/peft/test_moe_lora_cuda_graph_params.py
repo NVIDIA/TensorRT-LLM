@@ -479,6 +479,7 @@ def test_update_weight_pointers_waits_for_in_flight_cuda_graph_replay(
         torch.cuda.Stream(device=device) if use_side_stream else torch.cuda.current_stream(device)
     )
     input_copy_event = torch.cuda.Event()
+    orig_sync = torch.cuda.Stream.synchronize
 
     with torch.cuda.stream(exec_stream):
         for trial in range(6):
@@ -489,12 +490,32 @@ def test_update_weight_pointers_waits_for_in_flight_cuda_graph_replay(
 
             # Step t+1 waits only on input_copy_event and immediately updates slots.
             input_copy_event.synchronize()
-            if trial % 2 == 0:
-                params.update_weight_pointers(peft_b, (task_b, None))
-                expected_next = expected_b
-            else:
-                params.update_weight_pointers({}, (None, None))
-                expected_next = (0, 0, 0)
+            synced: list[tuple[int, tuple[int, int, int]]] = []
+
+            def _record_sync(stream: torch.cuda.Stream) -> None:
+                synced.append(
+                    (
+                        stream.cuda_stream,
+                        (
+                            int(ranks_host[0].item()),
+                            int(packed_host[0, 0].item()),
+                            int(packed_host[0, 1].item()),
+                        ),
+                    )
+                )
+                orig_sync(stream)
+
+            with patch.object(torch.cuda.Stream, "synchronize", _record_sync):
+                if trial % 2 == 0:
+                    params.update_weight_pointers(peft_b, (task_b, None))
+                    expected_next = expected_b
+                else:
+                    params.update_weight_pointers({}, (None, None))
+                    expected_next = (0, 0, 0)
+
+            assert synced == [(exec_stream.cuda_stream, expected_a)], (
+                f"trial {trial}: expected pre-mutation sync on replay stream, got {synced}"
+            )
 
             exec_stream.synchronize()
             got_t = (
@@ -551,14 +572,27 @@ def test_update_sorted_indices_waits_for_in_flight_cuda_graph_replay():
         d_t2s.copy_(token_to_slot_host, non_blocking=True)
     torch.cuda.synchronize(device)
 
+    replay_stream = torch.cuda.current_stream(device)
     input_copy_event = torch.cuda.Event()
+    orig_sync = torch.cuda.Stream.synchronize
     for trial in range(6):
         params.update_sorted_indices(slots_a)
-        input_copy_event.record(torch.cuda.current_stream(device))
+        input_copy_event.record(replay_stream)
         graph.replay()
 
         input_copy_event.synchronize()
-        params.update_sorted_indices(slots_b)
+        synced: list[tuple[int, list[int]]] = []
+
+        def _record_sync(stream: torch.cuda.Stream) -> None:
+            synced.append((stream.cuda_stream, token_to_slot_host.tolist()))
+            orig_sync(stream)
+
+        with patch.object(torch.cuda.Stream, "synchronize", _record_sync):
+            params.update_sorted_indices(slots_b)
+
+        assert synced == [(replay_stream.cuda_stream, slots_a)], (
+            f"trial {trial}: expected pre-mutation sync on replay stream, got {synced}"
+        )
 
         torch.cuda.synchronize(device)
         assert d_t2s.cpu().tolist() == slots_a, f"trial {trial}: step t token_to_slot corrupted"
@@ -665,9 +699,9 @@ def test_wait_for_moe_slot_reads_is_noop_during_graph_capture():
     _populate_pointers(params, key, module_ids, rank=8)
     assert params.get_moe_slot_inputs(layer_idx=0, module_id=module_ids[0]) is not None
 
+    buf = torch.zeros(4, device=device)
     cap_stream = torch.cuda.Stream(device=device)
     cap_stream.wait_stream(torch.cuda.current_stream(device))
-    buf = torch.zeros(4, device=device)
     with torch.cuda.stream(cap_stream):
         buf.add_(1)
     torch.cuda.synchronize(device)
