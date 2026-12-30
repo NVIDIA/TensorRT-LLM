@@ -48,7 +48,7 @@ def k4_pad_slots_ready(n: int, heads: int, rows_per_request: int, device) -> boo
 
 def k4_pad_slots(n: int, heads: int, rows_per_request: int, device) -> torch.Tensor:
     """int64 `[n * heads]`: flat (row, head) `r * heads + i` -> `((r // L) * (L + 1) + r % L) * heads + i`, its row in
-    the padded buffer; one map per (heads, L, device), 2,048 rows or more, built on an eager step only."""
+    the padded buffer; one map per (heads, L, device), its rows doubling from 2,048, built on an eager step only."""
     # MV2-EXCEPTION(op): a value fixed at first use (an eager step of the warm-up), kept for the process
     dev = torch.device(device)
     key = (int(heads), int(rows_per_request), _dev_index(dev))
@@ -60,7 +60,8 @@ def k4_pad_slots(n: int, heads: int, rows_per_request: int, device) -> torch.Ten
         if t is not None:
             _PAD_SLOTS_REPLACED.append(t)
         L = int(rows_per_request)
-        rows = -(-max(int(n), _PAD_SLOTS_MIN_ROWS) // L) * L
+        # doubling keeps the replaced maps, together, smaller than the new one
+        rows = -(-(1 << (max(int(n), _PAD_SLOTS_MIN_ROWS) - 1).bit_length()) // L) * L
         r = torch.arange(rows, dtype=torch.int64, device=dev)
         dst = (r // L) * (L + 1) + r % L
         t = (

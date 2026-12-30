@@ -188,7 +188,8 @@ def test_store_certified_cells(cell, certifying):  # noqa: F811
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA graphs")
 def test_a_graph_keeps_its_pad_slot_map_after_a_longer_eager_step():
-    """A graph captured over the destination-row map still reads it after a longer eager step replaces the map."""
+    """A graph captured over the destination-row map still reads it after longer eager steps replace the map, and the
+    maps kept for graphs stay smaller than the current one."""
     heads, rows_per_request, n = 3, 7, 14  # a key no store cell uses
     # the eager step that builds the map
     expected = k4_pad_slots(n, heads, rows_per_request, DEV).clone()
@@ -197,8 +198,11 @@ def test_a_graph_keeps_its_pad_slot_map_after_a_longer_eager_step():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out.copy_(k4_pad_slots(n, heads, rows_per_request, DEV))
-    # past the map's rows: an eager step replaces it
-    k4_pad_slots(4096, heads, rows_per_request, DEV)
+    # past the map's rows: eager steps one request longer each replace it
+    kept = torch.cuda.memory_allocated(DEV)
+    for n in range(2051 + rows_per_request, 8191, rows_per_request):
+        current = k4_pad_slots(n, heads, rows_per_request, DEV).untyped_storage().nbytes()
+    assert torch.cuda.memory_allocated(DEV) - kept < 2 * current
     # an allocation of the replaced map's size takes its block unless something keeps the map alive
     _reuse = torch.full((map_bytes // 8,), -1, dtype=torch.int64, device=DEV)
     out.zero_()
