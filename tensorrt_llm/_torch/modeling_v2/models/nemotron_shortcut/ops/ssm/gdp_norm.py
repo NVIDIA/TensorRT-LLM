@@ -157,7 +157,7 @@ def gdp_gated_rmsnorm_fast(
     eps: float,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run CuTe DSL ``gdp_gated_rmsnorm`` on sm_100/sm_103, Triton, or per-head Torch fallback."""
+    """Run CuTe DSL ``gdp_gated_rmsnorm`` on sm_100/sm_103/sm_107, Triton, or Torch fallback."""
     if _supports_cute_gated_rmsnorm(x, z, weight, eps, out):
         flat = x.flatten(1) if x.ndim == 3 else x
         z_2d = z.flatten(1) if z.ndim == 3 else z

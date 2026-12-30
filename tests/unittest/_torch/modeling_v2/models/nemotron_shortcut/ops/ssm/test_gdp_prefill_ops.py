@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -206,18 +207,24 @@ def test_gdp_replay_provider_vendor_lock_and_copy_sites(monkeypatch):
     with pytest.raises(ModuleNotFoundError, match="missing dependency"):
         gdp_chunked_kernels._resolve_cudnn_gdp_fwd()
 
-    # Installed FlashInfer public API takes precedence over private submodules and bundled fallback.
-    fake_public = SimpleNamespace(
-        gdp_conv_replay=object(),
-        gdp_gated_rmsnorm=object(),
-        hist_slots=lambda t: 8 + t,
-        conv_state_rows=lambda t: 8,
-        ring_start_modulus=lambda r, c: c,
-        workspace_bytes=lambda t, b, h: 1024,
+    # Bundled replay kernels take precedence over installed FlashInfer until upstream includes
+    # local softplus, launcher seed-lifetime, silu_gate, row-inverse, and SM107 fixes.
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm import (
+        gdp_norm as gdp_norm_op,
     )
-    fake_submodule = SimpleNamespace(
+    from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay import (
+        gdp_conv_replay_kernels as bundled_mod,
+    )
+    from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay.gdp_conv_replay_kernels import (
+        host as bundled_host,
+    )
+
+    def _reject_sm107(*_a, **_kw):
+        raise ValueError("SM107 unsupported by external flashinfer")
+
+    fake_flashinfer = SimpleNamespace(
         gdp_conv_replay=object(),
-        gdp_gated_rmsnorm=object(),
+        gdp_gated_rmsnorm=_reject_sm107,
         hist_slots=lambda t: 8 + t,
         conv_state_rows=lambda t: 8,
         ring_start_modulus=lambda r, c: c,
@@ -225,62 +232,15 @@ def test_gdp_replay_provider_vendor_lock_and_copy_sites(monkeypatch):
     )
     gdp_replay_state.get_gdp_replay_kernels.cache_clear()
     try:
-        monkeypatch.setattr(
-            gdp_replay_state.importlib,
-            "import_module",
-            lambda name: (
-                fake_public if name == "flashinfer" else (_ for _ in ()).throw(AssertionError(name))
-            ),
-        )
+        monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer)
+        monkeypatch.setitem(sys.modules, "flashinfer.gdp_conv_replay_kernels", fake_flashinfer)
         op_mod, geom = gdp_replay_state.get_gdp_replay_kernels()
-        assert op_mod is fake_public
-        assert geom == gdp_replay_state.GDP_REPLAY_GEOMETRY
-
-        # Package lacking required symbols falls back to flashinfer.gdp_conv_replay_kernels.
-        gdp_replay_state.get_gdp_replay_kernels.cache_clear()
-        monkeypatch.setattr(
-            gdp_replay_state.importlib,
-            "import_module",
-            lambda name: (
-                SimpleNamespace()
-                if name == "flashinfer"
-                else (fake_submodule if name == "flashinfer.gdp_conv_replay_kernels" else None)
-            ),
-        )
-        op_mod, _ = gdp_replay_state.get_gdp_replay_kernels()
-        assert op_mod is fake_submodule
-
-        # Absent replay submodule falls back to bundled gdp_conv_replay_kernels.
-        gdp_replay_state.get_gdp_replay_kernels.cache_clear()
-
-        def _missing_submod(name):
-            if name == "flashinfer":
-                return SimpleNamespace()
-            if name == "flashinfer.gdp_conv_replay_kernels":
-                raise ModuleNotFoundError("no submod", name="flashinfer.gdp_conv_replay_kernels")
-            raise AssertionError(name)
-
-        monkeypatch.setattr(gdp_replay_state.importlib, "import_module", _missing_submod)
-        op_mod, _ = gdp_replay_state.get_gdp_replay_kernels()
-        from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay import (
-            gdp_conv_replay_kernels as bundled_mod,
-        )
-
         assert op_mod is bundled_mod
-
-        # Unrelated ModuleNotFoundError inside replay submodule import must propagate.
-        gdp_replay_state.get_gdp_replay_kernels.cache_clear()
-
-        def _broken_submod(name):
-            if name == "flashinfer":
-                return SimpleNamespace()
-            if name == "flashinfer.gdp_conv_replay_kernels":
-                raise ModuleNotFoundError("missing inner dep", name="unrelated_dep")
-            raise AssertionError(name)
-
-        monkeypatch.setattr(gdp_replay_state.importlib, "import_module", _broken_submod)
-        with pytest.raises(ModuleNotFoundError, match="missing inner dep"):
-            gdp_replay_state.get_gdp_replay_kernels()
+        assert geom == gdp_replay_state.GDP_REPLAY_GEOMETRY
+        resolved_norm = gdp_norm_op._resolve_fast_gated_rmsnorm()
+        assert resolved_norm is bundled_mod.gdp_gated_rmsnorm
+        assert gdp_norm_op._FAST_GATED_RMSNORM is bundled_mod.gdp_gated_rmsnorm
+        assert bundled_host.compile_arch((10, 7)) == "sm_107a"
     finally:
         gdp_replay_state.get_gdp_replay_kernels.cache_clear()
 
@@ -508,8 +468,6 @@ def test_gdp_gated_rmsnorm_cells(cell):
             dim=1,
         )
         z = torch.ones((rows, heads * dv), dtype=torch.bfloat16, device=dev)
-    elif dv == 64 and rows >= 2:
-        z[0, :dv] = -88.0
     out_buf = torch.empty((rows, heads * dv), dtype=torch.bfloat16, device=dev)
     gdp_gated_rmsnorm.is_valid(x, z, w, 1e-6, out=out_buf)
     got = gdp_gated_rmsnorm(x, z, w, 1e-6, out=out_buf)
@@ -520,8 +478,31 @@ def test_gdp_gated_rmsnorm_cells(cell):
         regrouped = gdp_gated_rmsnorm.reference(x.reshape(rows, 3, 64), z, w, 1e-6)
         assert not torch.allclose(got, regrouped, atol=2e-2, rtol=2e-2)
     if dv == 64:
+        from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm import (
+            gdp_norm as gdp_norm_op,
+        )
+
         fast = gdp_gated_rmsnorm_fast(x, z, w, 1e-6)
         torch.testing.assert_close(fast, ref, atol=2e-2, rtol=2e-2)
+        # Scaled silu_gate avoids FTZ underflow at x=2^120, z=-88 (result is -1, not 0).
+        x_ext = torch.full((1, 1, 64), float(2**120), dtype=torch.bfloat16, device=dev)
+        z_ext = torch.full((1, 64), -88.0, dtype=torch.bfloat16, device=dev)
+        w_ext = torch.ones((64,), dtype=torch.bfloat16, device=dev)
+        expected_ext = torch.full((1, 64), -1.0, dtype=torch.bfloat16, device=dev)
+        if torch.cuda.get_device_capability(dev) in ((10, 0), (10, 3), (10, 7)):
+            assert gdp_norm_op._supports_cute_gated_rmsnorm(x_ext, z_ext, w_ext, 1e-6)
+        torch.testing.assert_close(
+            gdp_gated_rmsnorm(x_ext, z_ext, w_ext, 1e-6).view(1, 64),
+            expected_ext,
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        torch.testing.assert_close(
+            gdp_gated_rmsnorm_fast(x_ext, z_ext, w_ext, 1e-6).view(1, 64),
+            expected_ext,
+            atol=2e-2,
+            rtol=2e-2,
+        )
         # Partially overlapping out buffer must not corrupt reads and must preserve destination.
         shared = torch.randn((rows + 1, heads * dv), dtype=torch.bfloat16, device=dev)
         x_ovl = shared[:-1].view(rows, heads, dv)
@@ -1372,8 +1353,13 @@ def test_gdp_replay_extreme_negative_softplus_and_fp16_t1_padding(mode: str):
     """Verify B-07 stable softplus on all bundled replay gate paths and P-09 T=1 [0, -1] padding."""
     import math
 
+    from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay import (
+        gdp_conv_replay_kernels as bundled_gdp_op,
+    )
+
     dev = torch.device("cuda")
     gdp_op, geom = gdp_replay_state.get_gdp_replay_kernels()
+    assert gdp_op is bundled_gdp_op
     heads, dv, dk, m = 4, geom.DV, geom.DK, geom.NU
     conv_ch = geom.C_HEAD * heads
     tokens = 1
@@ -1466,8 +1452,13 @@ def test_gdp_replay_launcher_releases_caller_seed_storage():
     import importlib
     import weakref
 
+    from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay import (
+        gdp_conv_replay_kernels as bundled_gdp_op,
+    )
+
     dev = torch.device("cuda")
     gdp_op, geom = gdp_replay_state.get_gdp_replay_kernels()
+    assert gdp_op is bundled_gdp_op
     op_mod = importlib.import_module(f"{gdp_op.__name__}.op")
     heads, dv, dk, m = 4, geom.DV, geom.DK, geom.NU
     conv_ch = geom.C_HEAD * heads

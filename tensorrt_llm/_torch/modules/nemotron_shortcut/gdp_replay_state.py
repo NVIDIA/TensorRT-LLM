@@ -19,7 +19,6 @@ in FP16 over an FP32 native state, and an FP16 native state
 from __future__ import annotations
 
 import functools
-import importlib
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -64,14 +63,6 @@ class GdpReplayGeometry:
 GDP_REPLAY_GEOMETRY = GdpReplayGeometry()
 
 _OPTIONAL_REPLAY_BACKENDS = ("cutlass", "cutlass.cute")
-_REQUIRED_REPLAY_SYMBOLS = (
-    "gdp_conv_replay",
-    "gdp_gated_rmsnorm",
-    "hist_slots",
-    "conv_state_rows",
-    "ring_start_modulus",
-    "workspace_bytes",
-)
 
 
 def is_missing_replay_backend(error: ModuleNotFoundError) -> bool:
@@ -98,24 +89,7 @@ _CHECKPOINT_DTYPES = {"fp32": torch.float32, "fp16": torch.float16}
 
 @functools.cache
 def get_gdp_replay_kernels():
-    """Return ``(replay_module, GDP_REPLAY_GEOMETRY)``, preferring public FlashInfer APIs."""
-    flashinfer_pkg = None
-    try:
-        flashinfer_pkg = importlib.import_module("flashinfer")
-    except ModuleNotFoundError as error:
-        if error.name != "flashinfer":
-            raise
-    if flashinfer_pkg is not None:
-        if all(hasattr(flashinfer_pkg, sym) for sym in _REQUIRED_REPLAY_SYMBOLS):
-            return flashinfer_pkg, GDP_REPLAY_GEOMETRY
-        try:
-            gdp_op = importlib.import_module("flashinfer.gdp_conv_replay_kernels")
-        except ModuleNotFoundError as error:
-            if error.name != "flashinfer.gdp_conv_replay_kernels":
-                raise
-        else:
-            if all(hasattr(gdp_op, sym) for sym in _REQUIRED_REPLAY_SYMBOLS):
-                return gdp_op, GDP_REPLAY_GEOMETRY
+    """Return ``(replay_module, GDP_REPLAY_GEOMETRY)`` from the bundled replay kernels."""
     from ._gdp_conv_replay import gdp_conv_replay_kernels as gdp_op
 
     return gdp_op, GDP_REPLAY_GEOMETRY
