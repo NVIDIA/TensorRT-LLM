@@ -3651,12 +3651,19 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
         def __init__(self, fail_on_call: int | None = None) -> None:
             self._n = 0
             self._fail_on_call = fail_on_call
+            self.tokens: list[int] = []
 
         def call(self, method: ControlMethod, req_msg: object, timeout: float = 1.0) -> object:
             self._n += 1
             calls.append((req_msg.max_count, timeout))
+            self.tokens.append(int(req_msg.consume_token))
             if self._fail_on_call == self._n:
                 raise TimeoutError("Control RPC GET_ITERATION_STATS timed out")
+            if self._fail_on_call == 1 and self._n == 2:
+                return control_pb2.GetIterationStatsResponse(
+                    stats=[stats_pb2.IterationStats(iter=0), stats_pb2.IterationStats(iter=1)],
+                    remaining_count=0,
+                )
             if self._fail_on_call == 2 and self._n == 1:
                 return control_pb2.GetIterationStatsResponse(
                     stats=[stats_pb2.IterationStats(iter=0)],
@@ -3673,6 +3680,21 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
     assert proxy2.get_stats(timeout=0) == []
     assert proxy2.get_stats(timeout=None) == []
     assert len(calls) == 2
+
+    # First-page timeout raises immediately, preserves the initial nonzero consume_token,
+    # and recovers the page exactly once on retry.
+    stub_p1 = _TimeoutStubClient(fail_on_call=1)
+    proxy2._proto_control_client = stub_p1
+    with pytest.raises(TimeoutError, match="GET_ITERATION_STATS"):
+        proxy2.get_stats(timeout=2.0)
+    recovered_p1 = proxy2.get_stats(timeout=2.0)
+    assert [r["iter"] for r in recovered_p1] == [0, 1]
+    assert proxy2.get_stats(timeout=0) == []
+    assert stub_p1.tokens[0] > 0
+    assert stub_p1.tokens[0] == stub_p1.tokens[1]
+    assert stub_p1.tokens[2] > 0
+    assert stub_p1.tokens[2] != stub_p1.tokens[1]
+    assert proxy2._inflight_stats_page is None
 
     # Mid-drain failure on page 4 delivers pages 1-3 immediately (zero client row buffering)
     # and replays only page 4's consume_token on the next call.

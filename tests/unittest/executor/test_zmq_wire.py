@@ -11514,6 +11514,17 @@ def test_prompt_embeds_validation_and_malformed_rejections() -> None:
     with pytest.raises(ValueError, match="finite"):
         decode_request_proto(p)
 
+    # Finite payload that differs from the unchanged identity is rejected on decode
+    decoded_control = decode_request_proto(_clone())
+    assert decoded_control.prompt_embeds is not None
+    assert torch.equal(decoded_control.prompt_embeds.embeds, rows)
+    p = _clone()
+    changed_rows = rows.clone()
+    changed_rows[1, 0] = 9.0
+    p.prompt_embeds.embeds.inline_bytes = changed_rows.numpy().tobytes()
+    with pytest.raises(ValueError, match="row_digests"):
+        decode_request_proto(p)
+
     # Prompt-tail omitted tokens with prompt_embeds rejected on decode
     p = _clone()
     p.phase = pb.common_pb2.PHASE_GENERATION_ONLY
