@@ -18,6 +18,7 @@ def test_decoders_bind_the_per_step_convolution_unless_a_target_opts_in() -> Non
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
         ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
         ShortcutDecoder,
@@ -53,6 +54,7 @@ def test_decoders_bind_the_per_step_convolution_unless_a_target_opts_in() -> Non
         (ShortcutMxfp8ForCausalLM, _verify_conv),
         (ShortcutNvfp4ForCausalLM, _verify_conv),
         (ShortcutBf16Sm90ForCausalLM, _verify_conv),
+        (ShortcutBf16Sm90Tp8ForCausalLM, causal_conv_verify),
         (ShortcutMxfp8Sm90ForCausalLM, _verify_conv),
         (ShortcutNvfp4Sm90ForCausalLM, _verify_conv),
     ):

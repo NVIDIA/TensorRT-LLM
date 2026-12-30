@@ -16,7 +16,7 @@ def _decoders() -> tuple[tuple[type, ...], tuple[type, ...]]:
         ShortcutBf16ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
-        ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
         ShortcutDecoder,
@@ -37,7 +37,7 @@ def _decoders() -> tuple[tuple[type, ...], tuple[type, ...]]:
 
     family = (ShortcutDecoder, Sm90ShortcutDecoder)
     blackwell = (ShortcutBf16ForCausalLM.decoder_cls, Mxfp8Decoder, Nvfp4Decoder)
-    hopper = (ShortcutBf16Sm90ForCausalLM.decoder_cls, Mxfp8Sm90Decoder, Nvfp4Sm90Decoder)
+    hopper = (ShortcutBf16Sm90Tp8ForCausalLM.decoder_cls, Mxfp8Sm90Decoder, Nvfp4Sm90Decoder)
     return (*family, *blackwell), hopper
 
 

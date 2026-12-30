@@ -22,7 +22,7 @@ import torch
 #: The SM90 targets of this tree that bind `gdp_chunk_prefill` as their prefill recurrence. A
 #: target that binds it adds its precision here, so that the test fails if the binding is lost.
 #: A target outside the table also keeps the family prefill layout, `pack_substeps`.
-_CHUNK_SM90_TARGETS: frozenset[str] = frozenset()
+_CHUNK_SM90_TARGETS: frozenset[str] = frozenset({"bf16"})
 
 _PRECISIONS = ("bf16", "mxfp8", "nvfp4")
 _HEADS, _M, _DK, _DV = 2, 3, 16, 8
@@ -36,7 +36,7 @@ _SM100 = (True, True)
 
 def _sm90_targets() -> dict[str, type]:
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
-        ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.modeling import (
         ShortcutMxfp8Sm90ForCausalLM,
@@ -45,8 +45,9 @@ def _sm90_targets() -> dict[str, type]:
         ShortcutNvfp4Sm90ForCausalLM,
     )
 
+    # The BF16 entry is the class with the small-batch decoder. The family BF16 class binds nothing.
     return {
-        "bf16": ShortcutBf16Sm90ForCausalLM.decoder_cls,
+        "bf16": ShortcutBf16Sm90Tp8ForCausalLM.decoder_cls,
         "mxfp8": ShortcutMxfp8Sm90ForCausalLM.decoder_cls,
         "nvfp4": ShortcutNvfp4Sm90ForCausalLM.decoder_cls,
     }

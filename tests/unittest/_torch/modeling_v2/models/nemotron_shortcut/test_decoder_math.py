@@ -751,6 +751,7 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
         ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
         ShortcutDecoder,
@@ -780,7 +781,12 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
         qsa_paged_sparse_gqa_nvfp4_sm90,
     )
 
-    hopper_decoders = (ShortcutBf16Sm90ForCausalLM.decoder_cls, Mxfp8Sm90Decoder, Nvfp4Sm90Decoder)
+    hopper_decoders = (
+        ShortcutBf16Sm90ForCausalLM.decoder_cls,
+        ShortcutBf16Sm90Tp8ForCausalLM.decoder_cls,
+        Mxfp8Sm90Decoder,
+        Nvfp4Sm90Decoder,
+    )
     blackwell_decoders = (ShortcutBf16ForCausalLM.decoder_cls, Mxfp8Decoder, Nvfp4Decoder)
     for cls in hopper_decoders:
         assert issubclass(cls, Sm90ShortcutDecoder)
@@ -836,6 +842,7 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
         assert decode.nvfp4_kv_store is store_op and decode.nvfp4_sparse_gqa is gqa_op
     for causal_cls in (
         ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
         ShortcutMxfp8Sm90ForCausalLM,
         ShortcutNvfp4Sm90ForCausalLM,
     ):
@@ -925,6 +932,7 @@ def test_index_scores_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
         ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__default.modeling import (
         ShortcutMxfp8ForCausalLM,
@@ -956,6 +964,7 @@ def test_index_scores_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -
         (ShortcutMxfp8ForCausalLM, index_scores),
         (ShortcutNvfp4ForCausalLM, index_scores),
         (ShortcutBf16Sm90ForCausalLM, index_scores),
+        (ShortcutBf16Sm90Tp8ForCausalLM, index_scores),
         (ShortcutMxfp8Sm90ForCausalLM, index_scores),
         (ShortcutNvfp4Sm90ForCausalLM, index_scores),
     ):
@@ -1032,6 +1041,7 @@ def test_index_topk_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -> 
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
         ShortcutBf16Sm90ForCausalLM,
+        ShortcutBf16Sm90Tp8ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__default.modeling import (
         ShortcutMxfp8ForCausalLM,
@@ -1064,6 +1074,7 @@ def test_index_topk_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -> 
         (ShortcutMxfp8ForCausalLM, index_topk_rows),
         (ShortcutNvfp4ForCausalLM, index_topk_rows),
         (ShortcutBf16Sm90ForCausalLM, index_topk_rows),
+        (ShortcutBf16Sm90Tp8ForCausalLM, index_topk_rows_sm90),
         (ShortcutMxfp8Sm90ForCausalLM, index_topk_rows),
         (ShortcutNvfp4Sm90ForCausalLM, index_topk_rows),
     ):

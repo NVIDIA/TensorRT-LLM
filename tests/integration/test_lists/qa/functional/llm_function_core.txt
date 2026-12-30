@@ -636,6 +636,7 @@ accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::
 accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_10x__default/test_accuracy.py::TestShortcutMxfp8::test_gsm8k
 # Hopper (SM90) Nemotron Shortcut targets: BF16 on 8xH200, MXFP8 and NVFP4 on 4xH200 (tp4) or 8xH100 (tp8).
 accuracy/modeling_v2/nemotron_shortcut/bf16__sm_90__default/test_accuracy.py::TestShortcutBf16Sm90::test_gsm8k
+accuracy/modeling_v2/nemotron_shortcut/bf16__sm_90__default/test_accuracy.py::TestShortcutBf16Sm90::test_gsm8k_mtp
 accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_90__default/test_accuracy.py::TestShortcutMxfp8Sm90::test_gsm8k[tp4]
 accuracy/modeling_v2/nemotron_shortcut/mxfp8__sm_90__default/test_accuracy.py::TestShortcutMxfp8Sm90::test_gsm8k[tp8]
 accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_90__default/test_accuracy.py::TestShortcutNvfp4Sm90::test_gsm8k[tp4]

@@ -12,24 +12,57 @@ Other values make each rounding step visible. The FP32 router output gets a
 weight of 2**-9, which BF16 cannot hold next to an integer. The expert clamp of
 16 keeps tanh in its unsaturated range, and the routing weights are not powers
 of two. One expert cell holds a NaN, which must reach the output as in PyTorch.
+
+The tests at the end check the ops that the target's decoder binds at load. They also
+check the chunked GDP prefill recurrence that the decoder binds, on prefill steps of the
+target's deployments.
 """
 
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default import (
+    modeling as bf16_modeling,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.modeling import (
+    Bf16Sm90Decoder,
+)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.ops.gemm.small_m_projection import (  # noqa: E501
     bf16_small_m_projection,
     prepare_small_m_projection,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.ops.moe.small_batch_experts import (  # noqa: E501
+    SMALL_BATCH_MAX_TOKENS,
     bf16_small_batch_experts,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutDecoder
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp import pack_substeps
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import _ACT_ROWS
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows_sm90 import (  # noqa: E501
+    index_topk_rows_sm90,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.grouped_mm_sm90 import (
+    grouped_mm_sm90,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.causal_conv_verify import (
+    causal_conv_verify,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp import gdp_recurrent
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_chunk_prefill import (
+    RECURRENT_ROWS,
+    gdp_chunk_prefill,
+)
 
-__extra_import_path__ = ["../../.."]
+__extra_import_path__ = ["../../..", "../ops/ssm"]
+# The shared op test: its inputs (`_case`), its band of the chunked form against the FP32
+# recurrence and the check of that band (`_assert_close`).
+import test_gdp_chunk_prefill as shared_chunk  # noqa: E402
 from _validating import certifying  # noqa: E402,F401
 
 hopper = pytest.mark.skipif(
@@ -245,3 +278,168 @@ def test_steps_above_the_token_bounds_keep_the_activation_bound(
             x, ids, ids.float(), up, down, 0, 16.0, max_tokens=32, act_rows=act_rows
         )
     assert bounds == [None, 16]
+
+
+# Prefill steps of the served deployment on one rank, packed as `_prefill` packs them. They have
+# the checkpoint's GDP geometry (3 Householder updates, 128 key and 64 value columns) and the
+# FP32 state pool. A rank of 8-way tensor parallelism holds 5 of the 40 heads. Each step has more
+# than RECURRENT_ROWS rows, so the bound op runs in chunks. The prompts are short to keep the
+# FP32 reference fast.
+CHUNK_PREFILL_TARGET_CELLS = (
+    Cell(
+        why="rank of 8-way tensor parallelism: a resumed 150-token chunk, a new 37-token prompt",
+        # A fixed input seed, so that the inputs do not follow the wording of `why`.
+        seed=2196881902,
+        spec=dict(lengths=(150, 37), heads=5, resumed=(True, False), m=3, dk=128, dv=64),
+    ),
+    Cell(
+        why="rank of 8-way tensor parallelism: a new 300-token prompt",
+        # A fixed input seed, so that the inputs do not follow the wording of `why`.
+        seed=2387348554,
+        spec=dict(lengths=(300,), heads=5, resumed=(False,), m=3, dk=128, dv=64),
+    ),
+)
+
+
+@hopper
+@pytest.mark.parametrize("cell", CHUNK_PREFILL_TARGET_CELLS, ids=lambda c: c.why)
+def test_bound_prefill_recurrence_stays_in_the_shared_band_on_an_fp32_pool(cell: Cell) -> None:
+    """The prefill recurrence the decoder binds runs these steps in chunks. Its outputs and final
+    FP32 states stay within the shared op test's band of the FP32 recurrence. They also stay
+    within that band of the family default `gdp_recurrent`. The inputs are the shared test's."""
+    bound = Bf16Sm90Decoder.gdp_prefill_recurrence
+    *args, state, slots, bounds = shared_chunk._case(cell, "cuda")
+    assert state.dtype == torch.float32 and args[0].shape[1] > RECURRENT_ROWS
+    expected_state, actual_state, recurrent_state = state.clone(), state.clone(), state.clone()
+    expected = bound.reference(*args, expected_state, slots, bounds)
+    actual = bound(*args, actual_state, slots, bounds)
+    recurrent = gdp_recurrent(*args, recurrent_state, slots, bounds)
+
+    def kept(out: torch.Tensor) -> torch.Tensor:
+        # Only the last substep of a token reads its query.
+        return out.unflatten(1, (-1, cell.spec["m"]))[:, :, -1]
+
+    # The chunked form rounds differently from `gdp_recurrent`, so its outputs on these fixed cells
+    # differ from those of the recurrence. This tells the two forms apart on these inputs only. The
+    # bands below are the contract of the bound op.
+    assert not torch.equal(kept(actual), kept(recurrent))
+    output_band = (shared_chunk.OUTPUT_RTOL, shared_chunk.OUTPUT_ATOL, shared_chunk.OUTPUT_RMS)
+    state_band = (shared_chunk.STATE_RTOL, shared_chunk.STATE_ATOL, shared_chunk.STATE_RMS)
+    for out, final in ((expected, expected_state), (recurrent, recurrent_state)):
+        shared_chunk._assert_close(kept(actual), kept(out), *output_band)
+        shared_chunk._assert_close(actual_state[slots], final[slots], *state_band)
+
+
+def _load_decoder(monkeypatch: pytest.MonkeyPatch, *, batch_invariant: bool, ep_size: int) -> Any:
+    """A target decoder with one BF16 projection and one expert bank, as its load builds the
+    views. The family MoE views stand in for the views of a loaded checkpoint."""
+    dense = torch.arange(48 * 64, dtype=torch.float32).reshape(48, 64).remainder(7).bfloat16()
+    bank = torch.zeros((2, 128, 64), dtype=torch.bfloat16)
+    base_views = {"experts_up": bank, "experts_down": bank.transpose(1, 2).contiguous()}
+    monkeypatch.setattr(ShortcutDecoder, "_moe_views", lambda self, prefix: dict(base_views))
+    decoder = Bf16Sm90Decoder.__new__(Bf16Sm90Decoder)
+    torch.nn.Module.__init__(decoder)
+    decoder.w = torch.nn.ParameterDict(
+        {
+            "l0_up": torch.nn.Parameter(dense, requires_grad=False),
+            "l0_experts_up": torch.nn.Parameter(bank, requires_grad=False),
+        }
+    )
+    decoder.batch_invariant = batch_invariant
+    decoder.moe_ep_size = ep_size
+    return decoder
+
+
+@pytest.mark.cpu_only
+def test_target_binds_the_small_m_projection_at_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Outside FORCE_DETERMINISTIC=1 each projection matrix runs the small-M op with the PDL
+    setting of the decoder's load; under it, the family projection runs.
+
+    Decoders that one process loads after each other with opposite settings keep their own
+    values.
+    """
+    calls: list[tuple[torch.Tensor, bool, Any]] = []
+
+    def small_m(x: torch.Tensor, weight: torch.Tensor, *, use_pdl: bool, out_dtype=None):
+        calls.append((weight, use_pdl, out_dtype))
+        return x.new_zeros(x.shape[0], weight.shape[0], dtype=out_dtype or x.dtype)
+
+    def cpu_mm(x: torch.Tensor, w: torch.Tensor, *, out_dtype=None) -> torch.Tensor:
+        return (x.float() @ w.float()).to(out_dtype or x.dtype)
+
+    monkeypatch.setattr(bf16_modeling, "bf16_small_m_projection", small_m)
+    monkeypatch.setattr(dec_mod, "cublas_mm", cpu_mm)
+    x = torch.ones((3, 64), dtype=torch.bfloat16)
+    for order in (("1", "0", "1"), ("0", "1", "0")):
+        decoders = []
+        for setting in order:
+            monkeypatch.setenv("TRTLLM_ENABLE_PDL", setting)
+            decoders.append(_load_decoder(monkeypatch, batch_invariant=False, ep_size=1))
+            decoders[-1]._matrix_view("l0_up")(x, out_dtype=torch.float32)
+        # A view built after the variable changed keeps the setting of its decoder's load.
+        for decoder in decoders:
+            decoder._matrix_view("l0_up")(x)
+        assert [(w is d.w["l0_up"], pdl) for (w, pdl, _), d in zip(calls, decoders * 2)] == [
+            (True, setting == "1") for setting in order * 2
+        ]
+        assert [dtype for *_, dtype in calls] == [torch.float32] * 3 + [None] * 3
+        calls.clear()
+    decoder = _load_decoder(monkeypatch, batch_invariant=False, ep_size=1)
+    # An expert bank keeps its weight; the expert view reads it.
+    assert decoder._matrix_view("l0_experts_up") is decoder.w["l0_experts_up"]
+
+    decoder = _load_decoder(monkeypatch, batch_invariant=True, ep_size=1)
+    out = decoder._matrix_view("l0_up")(x)
+    assert not calls
+    assert torch.equal(out, (x.float() @ decoder.w["l0_up"].float().t()).bfloat16())
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("batch_invariant", "ep_size", "path"),
+    ((False, 1, "small_batch"), (False, 8, "family"), (True, 1, "family")),
+    ids=("ep1", "ep8", "force-deterministic"),
+)
+def test_target_binds_the_small_batch_experts_with_the_activation_bound(
+    monkeypatch: pytest.MonkeyPatch, batch_invariant: bool, ep_size: int, path: str
+) -> None:
+    """With an MoE expert-parallel size of 1 and outside FORCE_DETERMINISTIC=1, the routed experts
+    run the small-batch op with the family's bound of the activation rows. The op picks its
+    kernels by token count, so a step above its GEMV bound also runs the op. Other expert-parallel
+    sizes and FORCE_DETERMINISTIC=1 run the family view, with the same bound."""
+    tokens = SMALL_BATCH_MAX_TOKENS + 1
+    runs: list[tuple[str, dict[str, Any]]] = []
+
+    def small_batch(x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        runs.append(("small_batch", kwargs))
+        return x.float()
+
+    def family(x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        runs.append(("family", kwargs))
+        return x.float()
+
+    monkeypatch.setattr(bf16_modeling, "bf16_small_batch_experts", small_batch)
+    # The layer views bind the experts that the decoder module names at load.
+    monkeypatch.setattr(dec_mod, "grouped_experts", family)
+    decoder = _load_decoder(monkeypatch, batch_invariant=batch_invariant, ep_size=ep_size)
+    views = decoder._moe_views("l0_")
+    x = torch.zeros(tokens, 64, dtype=torch.bfloat16)
+    ids, weights = torch.zeros(tokens, 2, dtype=torch.int32), torch.ones(tokens, 2)
+    views["expert_op"](x, ids, weights, views["experts_up"], views["experts_down"], 0, 16.0)
+    if path == "small_batch":
+        bounds = {"max_tokens": SMALL_BATCH_MAX_TOKENS, "act_rows": _ACT_ROWS}
+        assert runs == [("small_batch", bounds)]
+    else:
+        gemm = {"mm_fn": grouped_mm_sm90} if batch_invariant else {}
+        assert runs == [("family", {**gemm, "act_rows": _ACT_ROWS})]
+
+
+@pytest.mark.cpu_only
+def test_target_binds_three_family_options() -> None:
+    """The decoder binds the SM90 index top-k, verify convolution and chunked prefill ops, and
+    keeps the family's prefill layout. The instance reads each op unbound."""
+    decoder = object.__new__(Bf16Sm90Decoder)
+    assert decoder.index_topk_op is index_topk_rows_sm90
+    assert decoder.gdp_verify_conv is causal_conv_verify
+    assert decoder.gdp_prefill_recurrence is gdp_chunk_prefill
+    assert decoder.gdp_prefill_pack is pack_substeps
