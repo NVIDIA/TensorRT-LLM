@@ -29,6 +29,7 @@ from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm.commands.serve_cli._net import _listener_address_family
 from tensorrt_llm.grpc._protobuf import _warn_if_python_protobuf
+from tensorrt_llm.inputs.media_budget import _MediaPolicy
 from tensorrt_llm.inputs.media_io import _close_aiohttp_session
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._frontend_processes import (
@@ -135,7 +136,10 @@ class OpenEngineServer:
                 )
         if max_media_preparations is None:
             max_media_preparations = int(
-                os.getenv("TRTLLM_OPENENGINE_MEDIA_PREPARATION_LIMIT", "4")
+                os.getenv(
+                    "TRTLLM_OPENENGINE_MEDIA_PREPARATION_LIMIT",
+                    str(_MediaPolicy.max_media_preparations),
+                )
             )
         if type(max_media_preparations) is not int or max_media_preparations < 1:
             raise ValueError("max_media_preparations must be a positive integer")

@@ -43,7 +43,7 @@ from tensorrt_llm.grpc.openengine.control import OpenEngineControlServicer  # no
 from tensorrt_llm.grpc.openengine.encoding import OpenEngineEncoderServicer  # noqa: E402
 from tensorrt_llm.grpc.openengine.errors import UnsupportedFeatureError  # noqa: E402
 from tensorrt_llm.grpc.openengine.servicer import OpenEngineInferenceServicer  # noqa: E402
-from tensorrt_llm.inputs import media_io  # noqa: E402
+from tensorrt_llm.inputs import media_budget, media_io  # noqa: E402
 from tensorrt_llm.inputs.media_io import MediaFetchError  # noqa: E402
 from tensorrt_llm.inputs.multimodal import MultimodalParams  # noqa: E402
 from tensorrt_llm.inputs.multimodal_data import AudioData, ImageData, VideoData  # noqa: E402
@@ -64,22 +64,6 @@ def _stub_image_decode(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def _ignore_synthetic_decoded_size(monkeypatch) -> None:
-    handler = request_mapping._MEDIA_HANDLERS[generation_pb2.MODALITY_IMAGE]
-    monkeypatch.setitem(
-        request_mapping._MEDIA_HANDLERS,
-        generation_pb2.MODALITY_IMAGE,
-        request_mapping._MediaHandler(
-            handler.name,
-            handler.validate,
-            handler.loader_factory,
-            lambda _decoded: 0,
-            handler.runtime_available,
-            handler.reserves_decoded_bytes,
-        ),
-    )
-
-
 def _set_video_runtime_available(monkeypatch, available: bool) -> None:
     handler = request_mapping._MEDIA_HANDLERS[generation_pb2.MODALITY_VIDEO]
     monkeypatch.setitem(
@@ -89,9 +73,7 @@ def _set_video_runtime_available(monkeypatch, available: bool) -> None:
             handler.name,
             handler.validate,
             handler.loader_factory,
-            handler.decoded_bytes,
             lambda: available,
-            handler.reserves_decoded_bytes,
         ),
     )
 
@@ -523,7 +505,7 @@ async def test_media_support_agrees_between_discovery_and_generate(
     assert list(info.extra["trtllm_supported_modalities"]) == sorted(expected)
     if not expected:
         load = AsyncMock()
-        monkeypatch.setattr(request_mapping, "_load_media_item", load)
+        monkeypatch.setattr(request_mapping, "_fetch_media_item", load)
         context = FakeServicerContext()
         request = generation_pb2.GenerateRequest(
             request_id="disabled-encoder",
@@ -572,7 +554,7 @@ def test_video_runtime_unavailable_when_opencv_fails_to_load(monkeypatch, error)
 
 def test_unknown_decoded_image_type_is_rejected():
     with pytest.raises(TypeError, match="unsupported decoded image type"):
-        request_mapping._decoded_image_bytes(object())
+        media_budget._decoded_image_bytes(object())
 
 
 def test_decoded_video_bytes_include_frames_and_audio():
@@ -582,15 +564,15 @@ def test_decoded_video_bytes_include_frames_and_audio():
         audio=AudioData(samples=np.zeros(8, dtype=np.float32), sample_rate=16000),
     )
 
-    assert request_mapping._decoded_video_bytes(video) == 2 * 3 * 4 * 3 + 8 * 4
+    assert media_io._decoded_video_bytes(video) == 2 * 3 * 4 * 3 + 8 * 4
     with pytest.raises(TypeError, match="unsupported decoded video type"):
-        request_mapping._decoded_video_bytes(object())
+        media_io._decoded_video_bytes(object())
 
 
 def test_decoded_audio_bytes_count_samples_and_reject_unknown_types():
-    assert request_mapping._decoded_audio_bytes((np.zeros(8, dtype=np.float32), 16000)) == 8 * 4
+    assert media_budget._decoded_audio_bytes((np.zeros(8, dtype=np.float32), 16000)) == 8 * 4
     with pytest.raises(TypeError, match="unsupported decoded audio type"):
-        request_mapping._decoded_audio_bytes(object())
+        media_budget._decoded_audio_bytes(object())
 
 
 @pytest.mark.parametrize("audio_format", ["FLAC", "MP3"])
@@ -610,7 +592,7 @@ def test_audio_reserves_before_decoding_and_preserves_samples(
     expected, _ = soundfile.read(BytesIO(data), dtype="float32")
     with soundfile.SoundFile(BytesIO(data)) as audio:
         reserved_bytes = audio.frames * audio.channels * np.dtype(np.float32).itemsize
-    budget = request_mapping._DecodedMediaBudget(reserved_bytes)
+    budget = media_budget._DecodedMediaBudget(reserved_bytes)
     original_read = soundfile.SoundFile.read
 
     def checked_read(audio, *args, **kwargs):
@@ -650,7 +632,7 @@ def test_audio_budget_rejects_before_allocation_and_cleans_up(outcome, monkeypat
 
     encoded = BytesIO()
     soundfile.write(encoded, np.zeros((32, 2)), 16000, format="FLAC")
-    budget = request_mapping._DecodedMediaBudget(255 if outcome == "oversized" else 256)
+    budget = media_budget._DecodedMediaBudget(255 if outcome == "oversized" else 256)
     loader = media_io.AudioMediaIO(decoded_memory_reserver=budget.reserve)
 
     def read(audio, *args, **kwargs):
@@ -687,7 +669,7 @@ def test_audio_short_read_preserves_samples_and_accounts_for_owning_storage(
     samples = np.arange(32 * channels, dtype=np.float32).reshape(32, channels) / 128
     soundfile.write(encoded, samples, 16000, format="FLAC")
     expected, _ = soundfile.read(BytesIO(encoded.getvalue()), dtype="float32")
-    budget = request_mapping._DecodedMediaBudget(samples.nbytes)
+    budget = media_budget._DecodedMediaBudget(samples.nbytes)
     original_read = soundfile.SoundFile.read
 
     def short_read(audio, *args, **kwargs):
@@ -711,29 +693,33 @@ def test_audio_short_read_preserves_samples_and_accounts_for_owning_storage(
 
 @pytest.mark.asyncio
 async def test_audio_request_uses_one_shared_budget_without_double_charging(
-    image_video_audio_llm, monkeypatch
+    image_video_audio_llm,
 ):
     import soundfile
 
     encoded = BytesIO()
     soundfile.write(encoded, np.zeros(32), 16000, format="FLAC")
-    monkeypatch.setattr(request_mapping, "_MAX_TOTAL_DECODED_MEDIA_BYTES", 128)
+    policy = media_budget._MediaPolicy(max_decoded_media_bytes=128)
     item = generation_pb2.MediaItem(
         modality=generation_pb2.MODALITY_AUDIO, raw_bytes=encoded.getvalue(), mime_type="audio/flac"
     )
     request = generation_pb2.GenerateRequest(prompt="transcribe", media=[item])
-    mapped = await request_mapping._input_from_request(request, image_video_audio_llm)
+    mapped = await request_mapping._input_from_request(
+        request, image_video_audio_llm, policy=policy
+    )
     audio = mapped["multi_modal_data"]["audio"][0]
     assert audio.samples.nbytes == 128
     assert audio.raw_bytes_hash == media_io.MultimodalHasher.source_digest(encoded.getvalue()).hex()
 
     request.media.append(item)
     with pytest.raises(ValueError, match="decoded media exceeds"):
-        await request_mapping._input_from_request(request, image_video_audio_llm)
+        await request_mapping._input_from_request(request, image_video_audio_llm, policy=policy)
 
     request.media.pop()
     image_video_audio_llm.input_processor.multimodal_hashing_supported = False
-    mapped = await request_mapping._input_from_request(request, image_video_audio_llm)
+    mapped = await request_mapping._input_from_request(
+        request, image_video_audio_llm, policy=policy
+    )
     audio = mapped["multi_modal_data"]["audio"][0]
     assert isinstance(audio, tuple) and audio[0].nbytes == 128
 
@@ -863,7 +849,7 @@ def test_default_input_processor_declares_token_ids_supported():
 
 
 def test_decoded_media_budget_settles_peak_to_retained_bytes():
-    budget = request_mapping._DecodedMediaBudget(20, peak_limit=20)
+    budget = media_budget._DecodedMediaBudget(20, peak_limit=20)
 
     first = budget.reserve(15, 5)
     first.commit(5)
@@ -886,7 +872,7 @@ def test_decoded_media_budget_settles_peak_to_retained_bytes():
     ],
 )
 def test_embedded_audio_reserves_chunks_and_concatenation(outcome, monkeypatch):
-    budget = request_mapping._DecodedMediaBudget(27 if outcome == "oversized" else 35)
+    budget = media_budget._DecodedMediaBudget(27 if outcome == "oversized" else 35)
     converted = []
     concatenated = []
     grabs = iter([True])
@@ -986,7 +972,7 @@ def test_embedded_audio_reserves_chunks_and_concatenation(outcome, monkeypatch):
 
 
 def test_video_retained_limit_does_not_reject_1080p_conversion_peak():
-    budget = request_mapping._DecodedMediaBudget(256 * 1024 * 1024)
+    budget = media_budget._DecodedMediaBudget(256 * 1024 * 1024)
     values = 10 * 1080 * 1920 * 3
     reservation = budget.reserve(values * 5, values * 4)
     reservation.commit(values * 4)
@@ -994,7 +980,7 @@ def test_video_retained_limit_does_not_reject_1080p_conversion_peak():
 
 @pytest.mark.parametrize("workers", [1, 8])
 def test_three_720p_videos_fit_independently_of_load_concurrency(workers):
-    budget = request_mapping._DecodedMediaBudget(512 * 1024 * 1024)
+    budget = media_budget._DecodedMediaBudget(512 * 1024 * 1024)
     values = 10 * 720 * 1280 * 3
 
     def decode(_index):
@@ -1007,7 +993,7 @@ def test_three_720p_videos_fit_independently_of_load_concurrency(workers):
 
 @pytest.mark.parametrize("cancel_during", ["grab", "retrieve", "convert"])
 def test_video_cancellation_stops_between_frame_operations(cancel_during, monkeypatch):
-    budget = request_mapping._DecodedMediaBudget(1024)
+    budget = media_budget._DecodedMediaBudget(1024)
     operations = []
 
     def grab():
@@ -1065,7 +1051,7 @@ def test_video_cancellation_stops_between_frame_operations(cancel_during, monkey
 
 @pytest.mark.parametrize("cancel", [False, True])
 def test_video_peak_reservation_waits_for_settlement_or_cancellation(cancel, monkeypatch):
-    budget = request_mapping._DecodedMediaBudget(20, peak_limit=20)
+    budget = media_budget._DecodedMediaBudget(20, peak_limit=20)
     first = budget.reserve(15, 5)
     waiting = threading.Event()
     wait = budget._condition.wait
@@ -1271,7 +1257,10 @@ async def test_handler_table_drives_capability_and_mapping(image_llm, monkeypatc
 
     def video_loader_factory(_llm, _budget, _prepared):
         async def load(item, index):
-            return f"video-{index}:{bytes(item.raw_bytes).decode()}"
+            async def decode() -> str:
+                return f"video-{index}:{bytes(item.raw_bytes).decode()}"
+
+            return decode
 
         return load
 
@@ -1282,7 +1271,6 @@ async def test_handler_table_drives_capability_and_mapping(image_llm, monkeypatc
             "video",
             lambda _item, _index: None,
             video_loader_factory,
-            lambda decoded: len(decoded),
         ),
     )
     monkeypatch.setattr(
@@ -1437,7 +1425,7 @@ async def test_video_request_overrides_model_sampling(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("frame_count", "options"),
-    [(1000, {"num_frames": 0, "fps": 0}), (2**31 - 1, {"num_frames": 0})],
+    [(8000, {"num_frames": 0, "fps": 0}), (2**31 - 1, {"num_frames": 0})],
 )
 async def test_video_budget_precedes_index_allocation(
     image_video_llm, monkeypatch, frame_count: int, options: dict[str, int]
@@ -1463,7 +1451,11 @@ async def test_video_budget_precedes_index_allocation(
         async for _ in server.Generate(request, context):
             pass
     assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
-    assert "limit" in context.abort_details
+    if frame_count == 8000:
+        assert "11059200000 bytes" in context.abort_details
+        assert "8589934592 bytes" in context.abort_details
+    else:
+        assert "index limit" in context.abort_details
     assert llm.generate_kwargs is None
 
 
@@ -1735,23 +1727,27 @@ async def test_image_sources_preserve_order_and_uuid(image_llm, monkeypatch):
     llm, _ = image_llm
     created_with = []
 
-    class _ImageIo(_ImageLoader):
+    class _ImageIo(media_io.ImageMediaIO):
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append((defaults, runtime))
             return cls()
 
-        async def async_load(self, source):
+        async def _fetch_request_bytes(self, source: str) -> bytes:
             # Finish in the opposite order to prove gather preserves request order.
             if source.startswith("https"):
                 await asyncio.sleep(0.01)
-            return f"decoded:{source}"
+            return source.encode()
 
-        async def async_load_bytes(self, data):
+        async def async_load(self, url: str) -> str:
+            return f"decoded:{url}"
+
+        async def async_load_bytes(self, data: bytes) -> str:
+            if data.startswith(b"https"):
+                return f"decoded:{data.decode()}"
             return f"decoded-bytes:{data.decode()}"
 
     monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
-    _ignore_synthetic_decoded_size(monkeypatch)
     request = generation_pb2.GenerateRequest(
         prompt="<image_1><image_2><image_3> describe",
         media=[
@@ -1775,7 +1771,8 @@ async def test_image_sources_preserve_order_and_uuid(image_llm, monkeypatch):
 
     mapped = await request_mapping._input_from_request(request, llm)
 
-    assert created_with == [(None, None)]
+    assert len(created_with) == 1
+    assert callable(created_with[0][1]["decoded_memory_reserver"])
     assert mapped["prompt"] == request.prompt
     assert mapped["multi_modal_data"] == {
         "image": [
@@ -1880,16 +1877,22 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
         async def async_load_bytes(self, data):
             return np.full((1, 1, 3), data[0], dtype=np.uint8)
 
-    class _VideoIo:
+    class _VideoIo(media_io.VideoMediaIO):
         @classmethod
         def create(cls, defaults, runtime):
             created_with.append(("video", defaults, runtime))
             return cls()
 
-        async def async_load(self, source):
+        async def _fetch_request_bytes(self, source: str) -> bytes:
+            return source.encode()
+
+        async def async_load(self, url: str) -> VideoData:
+            return await self.async_load_bytes(url.encode())
+
+        async def async_load_bytes(self, data: bytes) -> VideoData:
             return VideoData(
                 frames=np.zeros((1, 1, 1, 3), dtype=np.uint8),
-                metadata={"source": source},
+                metadata={"source": data.decode()},
             )
 
     class _AudioIo:
@@ -1901,8 +1904,11 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
             created_with.append(("audio", defaults, runtime))
             return cls()
 
-        async def async_load(self, source):
-            audio_sources.append(source)
+        async def _fetch_request_bytes(self, source: str) -> bytes:
+            return source.encode()
+
+        async def async_load_bytes(self, data: bytes) -> tuple[np.ndarray, int]:
+            audio_sources.append(data.decode())
             return np.zeros(8, dtype=np.float32), 16000
 
     monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
@@ -1942,10 +1948,14 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
     assert set(video_runtime) == {"decoded_memory_reserver", "max_decoded_frame_bytes"}
     assert (
         video_runtime["max_decoded_frame_bytes"]
-        == 2 * request_mapping._MAX_TOTAL_DECODED_MEDIA_BYTES
+        == 2 * media_budget._MediaPolicy.max_decoded_media_bytes
     )
     assert callable(video_runtime["decoded_memory_reserver"])
-    assert created_with[1] == ("image", None, None)
+    assert created_with[1] == (
+        "image",
+        None,
+        {"decoded_memory_reserver": video_runtime["decoded_memory_reserver"]},
+    )
     audio_modality, audio_defaults, audio_runtime = created_with[2]
     assert audio_modality == "audio"
     assert audio_defaults is None
@@ -2138,7 +2148,6 @@ async def test_image_loading_has_a_bounded_concurrency(image_llm, monkeypatch):
                 type(self).active -= 1
 
     monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
-    _ignore_synthetic_decoded_size(monkeypatch)
     request = generation_pb2.GenerateRequest(
         prompt="images",
         media=[
@@ -2146,15 +2155,15 @@ async def test_image_loading_has_a_bounded_concurrency(image_llm, monkeypatch):
                 modality=generation_pb2.MODALITY_IMAGE,
                 raw_bytes=str(index).encode(),
             )
-            for index in range(request_mapping._MAX_CONCURRENT_MEDIA_LOADS * 2 + 1)
+            for index in range(media_budget._MAX_CONCURRENT_MEDIA_LOADS * 2 + 1)
         ],
     )
 
     mapped = await request_mapping._input_from_request(request, llm)
 
-    assert _ImageIo.maximum_active == request_mapping._MAX_CONCURRENT_MEDIA_LOADS
+    assert _ImageIo.maximum_active == media_budget._MAX_CONCURRENT_MEDIA_LOADS
     assert mapped["multi_modal_data"]["image"] == [
-        str(index).encode() for index in range(request_mapping._MAX_CONCURRENT_MEDIA_LOADS * 2 + 1)
+        str(index).encode() for index in range(media_budget._MAX_CONCURRENT_MEDIA_LOADS * 2 + 1)
     ]
 
 
@@ -2214,7 +2223,7 @@ async def test_image_count_is_bounded_before_decoding(image_llm, monkeypatch):
                 modality=generation_pb2.MODALITY_IMAGE,
                 raw_bytes=b"image",
             )
-            for _ in range(request_mapping._MAX_MEDIA_ITEMS + 1)
+            for _ in range(media_budget._MediaPolicy.max_media_items + 1)
         ],
     )
 
@@ -2231,7 +2240,7 @@ async def test_model_capability_is_checked_before_media_count_limit():
                 modality=generation_pb2.MODALITY_IMAGE,
                 raw_bytes=b"image",
             )
-            for _ in range(request_mapping._MAX_MEDIA_ITEMS + 1)
+            for _ in range(media_budget._MediaPolicy.max_media_items + 1)
         ],
     )
 
@@ -2239,34 +2248,56 @@ async def test_model_capability_is_checked_before_media_count_limit():
         await request_mapping._input_from_request(request, SimpleNamespace())
 
 
+def test_image_reservation_precedes_pixel_decode(monkeypatch):
+    from tensorrt_llm.inputs.media_io import ImageMediaIO
+
+    budget = media_budget._DecodedMediaBudget(12)
+
+    class ImageHeader:
+        width = height = 2
+
+        def load(self):
+            assert budget._used == 24 and budget._reserved_retained == 12
+            self.width = 3
+
+    monkeypatch.setattr("PIL.Image.open", lambda source: ImageHeader())
+    with pytest.raises(ValueError, match="18 bytes.*12 bytes"):
+        ImageMediaIO(decoded_memory_reserver=budget.reserve).load_bytes(b"image")
+    assert budget._used == budget._reserved_retained == budget._retained == 0
+
+
 @pytest.mark.asyncio
-async def test_total_decoded_image_bytes_are_bounded(image_llm, monkeypatch):
-    llm, _ = image_llm
+@pytest.mark.parametrize(
+    "items,limit,error",
+    [(2, 24, None), (1, 24, "at most 1 media items"), (2, 23, "limit of 23 bytes")],
+)
+async def test_total_decoded_image_bytes_are_bounded(image_llm, items, limit, error):
+    from PIL import Image
 
-    class _ImageIo(_ImageLoader):
-        @classmethod
-        def create(cls, defaults, runtime):
-            return cls()
-
-        async def async_load_bytes(self, data):
-            # As the sourced loader returns it: the image inside is charged.
-            return ImageData(np.zeros((2, 2, 3), dtype=np.uint8), "00")
-
-    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
-    monkeypatch.setattr(request_mapping, "_MAX_TOTAL_DECODED_MEDIA_BYTES", 20)
-    request = generation_pb2.GenerateRequest(
-        prompt="images",
-        media=[
-            generation_pb2.MediaItem(
-                modality=generation_pb2.MODALITY_IMAGE,
-                raw_bytes=b"image",
-            )
-            for _ in range(2)
-        ],
+    model, _ = image_llm
+    llm = _ImageLlm(model.input_processor, model._hf_model_config)
+    image = BytesIO()
+    Image.new("RGB", (2, 2)).save(image, "PNG")
+    item = generation_pb2.MediaItem(
+        modality=generation_pb2.MODALITY_IMAGE, raw_bytes=image.getvalue()
     )
-
-    with pytest.raises(ValueError, match="decoded media exceeds"):
-        await request_mapping._input_from_request(request, llm)
+    request = generation_pb2.GenerateRequest(
+        request_id="images", model="test", prompt="<image_1> <image_2>", media=[item, item]
+    )
+    server = OpenEngineInferenceServicer(
+        llm, "test", _media_policy=media_budget._MediaPolicy(items, limit)
+    )
+    context = FakeServicerContext()
+    stream = server.Generate(request, context)
+    if error is None:
+        assert [event async for event in stream]
+        assert len(llm.generate_kwargs["inputs"]["multi_modal_data"]["image"]) == 2
+    else:
+        with pytest.raises(AbortError):
+            await stream.__anext__()
+        assert context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
+        assert error in context.abort_details
+        assert llm.generate_kwargs is None
 
 
 @pytest.mark.asyncio
@@ -2290,7 +2321,7 @@ async def test_concurrent_video_loads_share_budget_before_allocation(image_video
                 reservation.release()
 
     monkeypatch.setattr(request_mapping, "VideoMediaIO", _VideoIo)
-    monkeypatch.setattr(request_mapping, "_MAX_TOTAL_DECODED_MEDIA_BYTES", 20)
+    policy = media_budget._MediaPolicy(max_decoded_media_bytes=20)
     request = generation_pb2.GenerateRequest(
         prompt="videos",
         media=[
@@ -2303,7 +2334,7 @@ async def test_concurrent_video_loads_share_budget_before_allocation(image_video
     )
 
     with pytest.raises(ValueError, match="decoded media exceeds"):
-        await request_mapping._input_from_request(request, image_video_llm)
+        await request_mapping._input_from_request(request, image_video_llm, policy=policy)
 
     assert allocations == [b"first"]
 
@@ -2321,7 +2352,6 @@ async def test_image_mapping_supports_token_ids(image_llm, monkeypatch):
             return "decoded"
 
     monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
-    _ignore_synthetic_decoded_size(monkeypatch)
     request = generation_pb2.GenerateRequest(
         token_ids=generation_pb2.TokenIds(ids=[10, 20]),
         media=[
@@ -2356,7 +2386,6 @@ async def test_generate_submits_image_and_reports_expanded_prompt_usage(image_ll
             return "decoded"
 
     monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
-    _ignore_synthetic_decoded_size(monkeypatch)
     servicer = OpenEngineInferenceServicer(llm, model="image-model")
     request = generation_pb2.GenerateRequest(
         request_id="image-request",
@@ -2991,7 +3020,7 @@ async def test_generate_maps_transient_media_fetch_to_failed_precondition(
         def create(cls, defaults, runtime):
             return cls()
 
-        async def async_load(self, source):
+        async def _fetch_request_bytes(self, source: str) -> bytes:
             raise MediaFetchError(message)
 
     monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
@@ -3550,7 +3579,12 @@ async def test_openengine_image_data_uri_enforces_base64_limit(monkeypatch):
     loader = media_io.ImageMediaIO().sourced()
 
     monkeypatch.setattr(media_io, "_MAX_RESPONSE_BYTES", len(png))
-    loaded = await request_mapping._load_media_item(item, loader, 0, "image")
+    submitted = []
+    with media_io.BaseMediaIO.use_executor(None, on_submit=submitted.append):
+        decode = await request_mapping._fetch_media_item(item, loader, 0)
+        assert not submitted
+        loaded = await decode()
+    assert len(submitted) == 1
     assert isinstance(loaded, ImageData)
     assert loaded.image.size == (4, 3)
 
@@ -3561,5 +3595,21 @@ async def test_openengine_image_data_uri_enforces_base64_limit(monkeypatch):
         ValueError,
         match="Base64 media input exceeds maximum allowed size of 8 decoded bytes.",
     ):
-        await request_mapping._load_media_item(item, loader, 0, "image")
+        decode = await request_mapping._fetch_media_item(item, loader, 0)
+        await decode()
     decode_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_server_reads_media_preparation_limit(image_llm, monkeypatch) -> None:
+    from tensorrt_llm.grpc.openengine.server import OpenEngineServer
+
+    monkeypatch.setenv("TRTLLM_OPENENGINE_MEDIA_PREPARATION_LIMIT", "2")
+    model, _ = image_llm
+    server = OpenEngineServer(
+        "127.0.0.1", 0, _ImageLlm(model.input_processor, model._hf_model_config), "test"
+    )
+    try:
+        assert server._inference._media_admission._value == 2
+    finally:
+        await server.stop(grace=0)

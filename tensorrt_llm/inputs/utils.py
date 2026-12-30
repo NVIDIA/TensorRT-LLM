@@ -53,6 +53,8 @@ from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
 
+from .media_budget import (_MAX_CONCURRENT_MEDIA_LOADS, _DecodedMediaBudget,
+                           _MediaPolicy)
 from .media_io import (_AUDIO_DTYPE, MEDIA_IO_REGISTRY, VideoFrameSelector,
                        VideoMediaIO, _decode_base64_with_limit,
                        _load_and_convert_image, _normalize_file_uri,
@@ -344,6 +346,25 @@ def close_pending_loads(items: Iterable[Any]) -> None:
     for item in items:
         if asyncio.iscoroutine(item):
             item.close()
+
+
+async def _load_media(budget: _DecodedMediaBudget,
+                      loads: list[Any]) -> List[Any]:
+    """Cancel the request budget if any load fails."""
+    try:
+        if len(loads) <= _MAX_CONCURRENT_MEDIA_LOADS:
+            return await gather_or_cancel(*loads)
+        slots = asyncio.Semaphore(_MAX_CONCURRENT_MEDIA_LOADS)
+
+        async def load(item: Any) -> Any:
+            async with slots:
+                return await item
+
+        return await gather_or_cancel(*(load(item) for item in loads))
+    except BaseException:
+        budget.cancel()
+        close_pending_loads(loads)
+        raise
 
 
 def _raise_embedding_limit(max_bytes: int, setting: Optional[str],
