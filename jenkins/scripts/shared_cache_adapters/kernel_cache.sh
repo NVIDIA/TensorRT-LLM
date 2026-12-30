@@ -31,5 +31,14 @@ while read -r cache_var cache_path; do
     esac
     [[ "$cache_path" =~ ^[a-z0-9_-]+(/[a-z0-9_-]+)?$ && -z "${!cache_var:-}" ]] || continue
     export "$cache_var=$1/$cache_path"
+    if [[ $cache_var == FLASHINFER_WORKSPACE_BASE ]]; then
+        # Let the launcher and MPI workers allocate rank-specific workspaces.
+        TRTLLM_KERNEL_CACHE_MANAGED=$(python3 -I -S -c '
+import json, os
+managed = json.loads(os.environ.get("TRTLLM_KERNEL_CACHE_MANAGED") or "{}")
+managed["FLASHINFER_WORKSPACE_BASE"] = os.environ["FLASHINFER_WORKSPACE_BASE"]
+print(json.dumps(managed))') || return 1
+        export TRTLLM_KERNEL_CACHE_MANAGED
+    fi
 done < "$1/.runtime-env"
 unset cache_var cache_path flag

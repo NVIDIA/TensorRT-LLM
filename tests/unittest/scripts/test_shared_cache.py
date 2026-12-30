@@ -283,8 +283,16 @@ def test_compaction_snapshot_and_retention(tmp_path: Path, monkeypatch: pytest.M
 @pytest.mark.parametrize(
     ("name", "outputs"),
     [
-        ("inductor", ["code.py"]),
-        ("flashinfer", ["mod.so"]),
+        (
+            "inductor",
+            [
+                "code.py",
+                "a.best_config",
+                "fxgraph/35/f" + "a" * 51 + "/" + "b" * 51,
+                "aotautograd/a" + "a" * 51 + "/" + "b" * 51,
+            ],
+        ),
+        ("flashinfer", ["mod.so", ".ninja_log", ".ninja_deps"]),
         ("deep_gemm", [".committed", "meta.json", "kernel.cubin"]),
         ("trtllm_gen", ["code.cache"]),
         ("cuda", ["code.bin"]),
@@ -298,3 +306,21 @@ def test_runtime_unit_filter(tmp_path: Path, name: str, outputs: list[str]) -> N
     if name in ("flashinfer", "deep_gemm"):
         del files[outputs[0]]
         assert not adapter.local_units(tmp_path, runtime, None, name)
+
+
+def test_ninja_mtime_survives_compaction(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "store"
+    root.mkdir()
+    rel = Path("sm100-abi/flashinfer/key")
+    app = registry.load_and_validate_registry()["apps"][0]
+    obj = root.parent / "kernel.o"
+    obj.write_bytes(b"object")
+    adapter.publish(root, rel, app, "flashinfer", {obj.name: obj}, "1")
+    adapter.maintain(root, "compact", dict(app=app, pool=str(rel)))
+    out = root.parent / "loaded"
+    out.mkdir()
+    pool = root / rel
+    adapter.unpack(
+        pool, pool / "records/base.json", out, None, None, app["sub_caches"]["flashinfer"]
+    )
+    assert (out / obj.name).stat().st_mtime_ns == obj.stat().st_mtime_ns

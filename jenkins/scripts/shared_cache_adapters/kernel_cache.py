@@ -150,7 +150,7 @@ def quarantine_hashes(pool):
         return set()
 
 
-def unpack(pool, record, dest, module, cache, policy, blocked=()):
+def unpack(pool, record, dest, module, cache, policy, blocked=(), created_at=None):
     """Validate the archive before making any of its files visible to the test."""
     check_path(record, pool)
     info = json.loads(record.read_text())
@@ -186,7 +186,11 @@ def unpack(pool, record, dest, module, cache, policy, blocked=()):
             checksum = digest(path)
             if policy and (entry.mtime < cutoff or checksum in blocked):
                 excluded.add(key)
-            os.utime(path, (entry.mtime, entry.mtime))
+            if created_at is not None:
+                created_at[path] = entry.mtime
+            # Ninja checks object mtimes against its dependency log at nanosecond precision.
+            mtime_ns = int(entry.pax_headers.get("TRTLLM.mtime_ns", entry.mtime * 10**9))
+            os.utime(path, ns=(mtime_ns, mtime_ns))
             groups.setdefault(key, {})[entry.name] = checksum
     return {k: v for k, v in groups.items() if k not in excluded}
 
@@ -292,7 +296,7 @@ def capacity(root: Path, name: str, app: dict, size: int) -> bool:
     )
 
 
-def publish(root, rel, app, name, files, identity, *, keys=None, retired=None):
+def publish(root, rel, app, name, files, identity, *, keys=None, retired=None, created_at=None):
     """Link the completed archive first, then publish its small visibility record."""
     pool = root / rel
     records = pool / "records"
@@ -315,7 +319,9 @@ def publish(root, rel, app, name, files, identity, *, keys=None, retired=None):
             for item, path in files.items():
                 info = tarfile.TarInfo(item)
                 info.size = path.stat().st_size
-                info.mtime = int(path.stat().st_mtime if base else time.time())
+                info.mtime = int(created_at[path] if base else time.time())
+                if name == "flashinfer":
+                    info.pax_headers["TRTLLM.mtime_ns"] = str(path.stat().st_mtime_ns)
                 if keys:
                     info.pax_headers["TRTLLM.unit"] = keys[item]
                 with path.open("rb") as stream:
@@ -385,7 +391,7 @@ def local_units(directory, module, cache, name):
         "cuda": (".bin",),
         "trtllm_cute_dsl": (".mlir", ".facts"),
         "trtllm_gen": (".cache",),
-        "inductor": (".py", ".cpp", ".so", ".cubin", ".json", ".h"),
+        "inductor": (".py", ".cpp", ".so", ".cubin", ".json", ".h", ".best_config"),
         "flashinfer": (".so", ".cubin", ".mlir", ".facts", ".o", ".json", ".cu", ".cuh", ".inc"),
         "deep_gemm": (".cu", ".cubin", ".json", ".committed"),
     }
@@ -404,7 +410,23 @@ def local_units(directory, module, cache, name):
         files = {
             item: p
             for item, p in group.items()
-            if item.endswith(allowed[name])
+            if (
+                item.endswith(allowed[name])
+                # Inductor stores extensionless AOT and FX graph results by hash.
+                or (
+                    name == "inductor"
+                    and re.fullmatch(
+                        r"(?:fxgraph/[a-z0-9]{2}/f|aotautograd/a)[a-z0-9]{51}/[a-z0-9]{51}", item
+                    )
+                )
+                # Ninja validates command hashes and dependencies before using objects.
+                # Regenerate build.ninja locally to avoid inheriting launcher paths.
+                or (
+                    name == "flashinfer"
+                    and key.endswith("/")
+                    and p.name in {".ninja_log", ".ninja_deps"}
+                )
+            )
             and not any(part.startswith(("tmp.", "tmp_")) for part in Path(item).parts)
         }
         names = {p.name for p in files.values()}
@@ -530,10 +552,13 @@ def rebuild(root, rel, operation, request, policy, dry, work):
     affected = set()
     quarantine = pool / "quarantine"
     blocked = quarantine_hashes(pool)
+    created_at = {}
     for i, record in enumerate(records):
         dest = work / str(i)
         dest.mkdir()
-        for key, hashes in unpack(pool, record, dest, None, None, None).items():
+        for key, hashes in unpack(
+            pool, record, dest, None, None, None, created_at=created_at
+        ).items():
             if operation == "quarantine":
                 if request["sha256"] in hashes.values():
                     affected.add(key)
@@ -544,8 +569,7 @@ def rebuild(root, rel, operation, request, policy, dry, work):
                     conflicts.add(key)
                 else:
                     for item, path in paths.items():
-                        created = min(path.stat().st_mtime, (dest / item).stat().st_mtime)
-                        os.utime(path, (created, created))
+                        created_at[path] = min(created_at[path], created_at[dest / item])
             else:
                 groups[key] = (hashes, {item: dest / item for item in hashes})
         if operation == "quarantine":
@@ -568,7 +592,7 @@ def rebuild(root, rel, operation, request, policy, dry, work):
     for key, (hashes, paths) in groups.items():
         if key in conflicts or not blocked.isdisjoint(hashes.values()):
             continue
-        created = min(p.stat().st_mtime for p in paths.values())
+        created = min(created_at[p] for p in paths.values())
         if operation == "prune":
             if now - created >= policy["max_ttl_days"] * 86400:
                 continue
@@ -606,6 +630,7 @@ def rebuild(root, rel, operation, request, policy, dry, work):
             uuid.uuid4().hex,
             keys=keys,
             retired=retired,
+            created_at=created_at,
         )
     return {
         "dry_run": dry,
