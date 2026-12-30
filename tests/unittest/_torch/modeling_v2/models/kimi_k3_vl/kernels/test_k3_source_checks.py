@@ -19,6 +19,8 @@ router-logits kernel and ``k3r_moe/k3_router_exact.py``.
   pytest test_k3_source_checks.py
 """
 
+import ast
+
 import _k3_source_checks as sc
 import pytest
 
@@ -92,6 +94,19 @@ def test_router_logits_mailbox_waits_acquire_at_cluster_scope():
     )
 
 
-def test_k3_router_exact_mailbox_waits_acquire_at_cluster_scope():
+def test_k3_router_exact_mailbox_waits_acquire_at_cluster_scope() -> None:
     """The Kimi K3 VL exact router kernel acquires its cross-CTA mailbox at cluster scope."""
-    sc.check_mailbox_waits(sc.FAMILY_SOURCE / "kernels/k3r_moe/k3_router_exact.py", ("mbox_full",))
+    path = sc.FAMILY_SOURCE / "kernels/k3r_moe/k3_router_exact.py"
+    sc.check_mailbox_waits(path, ("mbox_full",))
+    (helper,) = (
+        node
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_mbar_wait_cluster_acquire"
+    )
+    wait, fence = helper.body[-2:]
+    assert isinstance(wait, ast.While)
+    assert ast.unparse(wait.test) == (
+        "not prims.mbarrier_try_wait_parity(mbar_ptr, phase, "
+        "scope=prims.MBarrierScope.CLUSTER, order=prims.MemOrder.RELAXED)"
+    )
+    assert ast.unparse(fence) == "prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)"

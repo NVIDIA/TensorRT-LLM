@@ -15,11 +15,10 @@
 """Source checks of the synchronization in Kimi K3 kernels, shared by the per-kernel ``test_*_source_checks.py``
 files. No test of values can see these orderings, so the kernels' sources are read.
 
-Cluster-scope mailbox waits: a barrier that other CTAs complete with st.async releases at cluster scope (complete_tx),
-so the waiting CTA must acquire at cluster scope (``mbarrier.{test,try}_wait.parity.acquire.cluster`` or a relaxed
-cluster wait with a cluster acquire fence, via ``_test_wait_cluster`` / ``_try_wait_cluster`` /
-``_mbar_wait_cluster_acquire``); the DSL's ``mbarrier_wait`` / ``mbarrier_test_wait`` / ``mbarrier_try_wait`` acquire
-at CTA scope, which the PTX memory model does not let synchronize with another CTA's release.
+Peer CTAs complete mailbox barriers with st.async at cluster scope. The waiting CTA must acquire at cluster scope.
+``_test_wait_cluster`` and ``_try_wait_cluster`` use ``mbarrier.{test,try}_wait.parity.acquire.cluster``.
+``_mbar_wait_cluster_acquire`` uses a relaxed cluster wait followed by a cluster acquire fence.
+The DSL's CTA-scope waits cannot synchronize with another CTA's release.
 
 tcgen05 thread-sync fences (PTX ISA, tcgen05 memory consistency, canonical sync patterns): a tcgen05 operation issued
 after an mbarrier wait follows ``tcgen05.fence::after_thread_sync``, and a thread whose TMEM loads another thread's
