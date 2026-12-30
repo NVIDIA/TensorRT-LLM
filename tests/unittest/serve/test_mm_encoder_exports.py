@@ -8,6 +8,7 @@ embedding handles alone. The exports here are CPU tensors: each lives in a ``/de
 file until its handles are consumed.
 """
 
+import asyncio
 import base64
 import gc
 import json
@@ -36,7 +37,16 @@ def _export(tensor: torch.Tensor) -> tuple[dict, Path]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "count, failure", [(1, None), (2, None), (2, "send"), (2, "disconnected"), (2, "metrics")]
+    "count, failure",
+    [
+        (1, None),
+        (2, None),
+        (2, "send_error"),
+        (2, "disconnected"),
+        (2, "metrics"),
+        (2, "cancel"),
+        (2, "cancel_error"),
+    ],
 )
 async def test_encoder_export_delivery(
     serve_env: ServeTestEnv, count: int, failure: str | None
@@ -99,6 +109,33 @@ async def test_encoder_export_delivery(
         raw_request.is_disconnected = AsyncMock(return_value=True)
 
     with patch("tensorrt_llm.serve.chat_utils._load_request_media", return_value=object()):
+        if failure in ("cancel", "cancel_error"):
+            started = asyncio.Event()
+            aborted = asyncio.Event()
+            params = promise.disaggregated_params
+            promise.disaggregated_params = None
+
+            async def finish_after_abort() -> None:
+                started.set()
+                await aborted.wait()
+                promise.disaggregated_params = params
+                if failure == "cancel_error":
+                    raise RuntimeError("encoder stopped")
+
+            promise.aresult.side_effect = finish_after_abort
+            promise.abort = Mock(side_effect=aborted.set)
+            task = asyncio.create_task(server.openai_mm_encoder(request, raw_request))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+            promise.abort.assert_called_once_with()
+            assert task.cancelled()
+            assert not any(
+                path.exists() for path in (*files, position_ids_file, position_deltas_file)
+            )
+            return
+
         response = await server.openai_mm_encoder(request, raw_request)
     gc.collect()
 
@@ -119,7 +156,7 @@ async def test_encoder_export_delivery(
         assert not any(path.exists() for path in files)
         return
 
-    if failure == "send":
+    if failure == "send_error":
         send = AsyncMock(side_effect=[None, ConnectionError()])
         with pytest.raises(ConnectionError):
             await response({"type": "http"}, AsyncMock(), send)
