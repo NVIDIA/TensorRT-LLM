@@ -76,6 +76,10 @@ class Nvfp4LowMGemm(OpWrapper):
         alpha: torch.Tensor,
         act_table: Optional[torch.Tensor] = None,
         tactic: Optional[tuple[int, int, int]] = None,
+        *,
+        out_features: Optional[int] = None,
+        enable_pdl: Optional[bool] = None,
+        use_fi_gemm: bool = True,
     ) -> Optional[torch.Tensor]:
         if tactic is not None:
             return nvfp4_low_m(
@@ -94,6 +98,9 @@ class Nvfp4LowMGemm(OpWrapper):
             inverse_input_scale,
             alpha,
             act_table=act_table,
+            out_features=out_features,
+            enable_pdl=enable_pdl,
+            use_fi_gemm=use_fi_gemm,
         )
 
     def reference(
@@ -105,8 +112,13 @@ class Nvfp4LowMGemm(OpWrapper):
         alpha: torch.Tensor,
         act_table: Optional[torch.Tensor] = None,
         tactic: Optional[tuple[int, int, int]] = None,
+        *,
+        out_features: Optional[int] = None,
+        enable_pdl: Optional[bool] = None,
+        use_fi_gemm: bool = True,
     ) -> torch.Tensor:
         """Compute reference NVFP4 matmul in true FP32 with optional BF16 activation table; ignores tactic."""
+        del tactic, out_features, enable_pdl, use_fi_gemm
         act = nvfp4_roundtrip(x, inverse_input_scale)
         mat = nvfp4_gemm._dequantize(weight, weight_scale)
         with true_fp32_matmul():
@@ -122,7 +134,12 @@ class Nvfp4LowMGemm(OpWrapper):
         alpha: torch.Tensor,
         act_table: Optional[torch.Tensor] = None,
         tactic: Optional[tuple[int, int, int]] = None,
+        *,
+        out_features: Optional[int] = None,
+        enable_pdl: Optional[bool] = None,
+        use_fi_gemm: bool = True,
     ) -> None:
+        del out_features, enable_pdl, use_fi_gemm
         assert x.ndim == 2 and x.dtype == torch.bfloat16 and x.is_cuda, (
             "x must be a 2-D CUDA BF16 tensor"
         )

@@ -539,7 +539,7 @@ def test_helix_generation_dummy_fields_match_allocated_cache(rank: int) -> None:
     "cp_type, backend, use_v2, estimates, skip_est",
     [
         ("HELIX", "TRTLLM", True, False, True),
-        ("HELIX", "TRTLLM", False, False, False),
+        pytest.param("HELIX", "TRTLLM", False, False, False, marks=pytest.mark.post_merge),
         ("RING", "TRTLLM", True, False, False),
         ("ULYSSES", "TRTLLM", True, True, False),
         ("ULYSSES", "VANILLA", True, False, True),

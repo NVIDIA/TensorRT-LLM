@@ -1233,7 +1233,10 @@ def test_dynamic_warmup_graphs_match_replay_schedule(schedule: dict[int, int]) -
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("manager_cls", [KVCacheManager, KVCacheManagerV2])
+@pytest.mark.parametrize(
+    "manager_cls",
+    [pytest.param(KVCacheManager, marks=pytest.mark.post_merge), KVCacheManagerV2],
+)
 @pytest.mark.parametrize(("max_seq_len", "threshold"), [(1024, 128), (2051, 2048)])
 def test_helix_graph_warmup_uses_cache_token_units(
     manager_cls, max_seq_len: int, threshold: int
