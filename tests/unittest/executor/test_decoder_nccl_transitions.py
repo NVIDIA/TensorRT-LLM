@@ -13,7 +13,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -71,6 +71,22 @@ def decoder(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         "prepare_attn_metadata_for_draft_replay": lambda *_: None,
         "restore_attn_metadata_after_draft_replay": lambda *_: None,
     }
+    steady_source = source.parents[3] / "steady_graph.py"
+    steady_stage = next(
+        node
+        for node in ast.parse(steady_source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "SteadyStage"
+    )
+    namespace["NamedTuple"] = NamedTuple
+    namespace["current_cuda_stream"] = namespace["torch"].cuda.current_stream
+    steady_module = ast.fix_missing_locations(ast.Module(body=[steady_stage], type_ignores=[]))
+    exec(
+        compile(
+            steady_module, str(steady_source), "exec", flags=__future__.annotations.compiler_flag
+        ),
+        namespace,
+    )
+    state.steady_stage = namespace["SteadyStage"]
     exec(
         compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace
     )
@@ -86,6 +102,7 @@ def decoder(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     runner._nccl_forward_sync = helper.NcclForwardSync()
     state.new_sync = helper.NcclForwardSync
     runner.breakable_cuda_graph_runner = None
+    runner._inputs = None
     runner._capturing_in_one_pass = False
     runner._torch_compile_bypass = contextlib.nullcontext
     runner.cuda_graph_runner = SimpleNamespace(
@@ -294,8 +311,14 @@ def test_graph_miss_orders_eager_warmup_before_capture_and_replay(
         enable_spec_decode=False,
         gather_context_logits=False,
         position_id_offsets=None,
+        pre_replay_staged=decoder.steady_stage(
+            (),
+            lambda: decoder.events.append(("stage",)),
+            SimpleNamespace(record=lambda _: decoder.events.append(("stage_ready",))),
+            (0, 0),
+        ),
     )
-    expected = [("sync", 1), ("eager", 1)]
+    expected = [("stage",), ("stage_ready",), ("sync", 1), ("eager", 1)]
     if not warmup_only:
         expected += [("sync", 1), ("graph", 1)]
     assert decoder.events == expected
