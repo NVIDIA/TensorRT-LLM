@@ -244,6 +244,8 @@ def _verify(batch, pdl):
     from tensorrt_llm._torch.modeling_v2.models.ergo.speculative.tray_chain import TrayState
 
     rank, device, gen, plan, _ = _member(batch, pdl, 36 + batch)
+    # Start beside the int32 wrap: no verification, state or bans epoch may take the 0xFF fill's tag -1.
+    plan.ctl[:3] = torch.tensor([-2, -2, 2**31 - 2], dtype=torch.int32, device=device)
     engine = _engine()
     owners = [_owner(batch, m, gen, device) for m in range(MEMBERS)]
     columns = slice(rank * NCOL, (rank + 1) * NCOL)

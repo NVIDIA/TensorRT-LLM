@@ -44,6 +44,9 @@ def _ranks(worlds: dict, world: int) -> tuple[list[ShardExchange], list[torch.cu
         buffers = [torch.zeros(size, dtype=torch.uint8, device=device) for _ in range(world)]
         peers = [b.data_ptr() for b in buffers]
         exchanges = [ShardExchange(r, peers, device, buffers) for r in range(world)]
+        for exchange in exchanges:
+            # Start at the wrap: the first call epoch must skip 0, the zero-filled flags' value.
+            exchange.ctl[:, 0] = -1
         streams = [torch.cuda.Stream(device) for _ in range(world)]
         torch.cuda.synchronize()
         worlds[world] = exchanges, streams

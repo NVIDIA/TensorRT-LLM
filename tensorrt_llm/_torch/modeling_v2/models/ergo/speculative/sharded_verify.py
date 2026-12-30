@@ -73,6 +73,12 @@ def _trap():
 
 
 @triton.jit
+def _next_epoch(epoch):
+    """The epoch after ``epoch`` within [0, 2^31): never the 0xFF fill's tag -1, and halves keep alternating."""
+    return (epoch + 1) & 0x7FFFFFFF
+
+
+@triton.jit
 def _packet(words, epoch):
     tag = epoch.to(tl.uint32, bitcast=True).to(tl.uint64) << 32
     return (tag | words.to(tl.uint32, bitcast=True).to(tl.uint64)).to(tl.int64, bitcast=True)
@@ -187,7 +193,7 @@ def _shard_edit_rows(
     start_program(PDL)
     row = tl.program_id(0)
     if (row == 0) & (tl.program_id(1) == 0):
-        tl.store(ctl, tl.load(ctl) + 1)
+        tl.store(ctl, _next_epoch(tl.load(ctl)))
     peak_ptr = peaks + row * tl.num_programs(1) + tl.program_id(1)
     start = col0 + tl.program_id(1) * TILE
     tokens = start + tl.arange(0, TILE)

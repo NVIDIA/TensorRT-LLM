@@ -118,6 +118,13 @@ def _fence():
     )
 
 
+@triton.jit
+def _next_call(epoch):
+    """The call epoch after ``epoch``; a wrap skips 0, the zero-filled buffer's flag value."""
+    n = epoch + 1
+    return tl.where(n == 0, 1, n)
+
+
 @triton.jit(do_not_specialize=["rows", "flag", "first", "member"])
 def _push_kernel(
     src,
@@ -143,7 +150,7 @@ def _push_kernel(
     """
     k = tl.program_id(0)
     d = tl.program_id(1)
-    epoch = tl.load(ctl) + 1
+    epoch = _next_call(tl.load(ctl))
     base = tl.load(peers + first + d).to(tl.uint64).to(tl.pointer_type(tl.int64))
     base = tl.multiple_of(base, 16)
     out = base + dst_offset + member.to(tl.int64) * dst_block
@@ -174,7 +181,7 @@ def _wait_kernel(
     MAXP: tl.constexpr,
 ):
     """Wait for every program of every member of this call, then advance the call epoch."""
-    epoch = tl.load(ctl) + 1
+    epoch = _next_call(tl.load(ctl))
     s = tl.arange(0, G)
     k = tl.arange(0, P)
     offs = flag + (first + s[:, None]) * MAXP + k[None, :]

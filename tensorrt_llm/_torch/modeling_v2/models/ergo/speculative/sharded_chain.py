@@ -108,7 +108,7 @@ class ShardedSampling:
         self.peers = torch.tensor(peers, dtype=torch.int64, device=device)
         self.local = peers[rank]
         self.regions, _ = _regions(max_rows)
-        # The exchange epoch: each verification opens the next one; the 0xFF fill never matches.
+        # The exchange epoch: each verification opens the next one in [0, 2^31); the 0xFF fill's tag -1 never matches.
         self.ctl = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device)
         rows = 9 * max_rows
         f32 = dict(dtype=torch.float32, device=device)

@@ -89,7 +89,7 @@ def packet_bytes(max_rows: int) -> int:
 @triton.jit
 def _share_open(ctl, CAP: tl.constexpr, RANKS: tl.constexpr):
     """The state exchange's own epoch (``ctl[1]``, one program per exchange) and its half's offset."""
-    epoch = tl.load(ctl + 1, volatile=True) + 1
+    epoch = K._next_epoch(tl.load(ctl + 1, volatile=True))
     return epoch, (epoch & 1).to(tl.int64) * (RANKS * CAP * 32)
 
 
@@ -194,7 +194,7 @@ def _share_state(
     tl.store(out_offsets + q, _wide(got, w, 15), mask=ok)
     tl.store(ctl + 1, epoch)
     # The bans epoch _push_bans just sent under (ctl[2]).
-    tl.store(ctl + 2, tl.load(ctl + 2) + 1)
+    tl.store(ctl + 2, K._next_epoch(tl.load(ctl + 2)))
 
 
 @triton.jit(do_not_specialize=["region", "member", "timeout", "batch"])
@@ -265,7 +265,7 @@ def _push_bans(
     row = tl.program_id(0)
     request = row // 9
     position = row % 9
-    epoch = tl.load(ctl + 2, volatile=True) + 1
+    epoch = K._next_epoch(tl.load(ctl + 2, volatile=True))
     offset = _bans_offset(epoch, member, request, position, CAP, RANKS, BANS)
     slot = tl.load(slots + request).to(tl.int64)
     valid = (slot >= 0) & (slot < slot_count)
@@ -317,7 +317,7 @@ def _open_rows(
     start_program(PDL)
     row = tl.program_id(0)
     if row == 0:
-        tl.store(ctl, tl.load(ctl) + 1)
+        tl.store(ctl, K._next_epoch(tl.load(ctl)))
     request = row // 9
     k = tl.arange(0, BANS)
     # This step's bans epoch (advanced by its state exchange).
@@ -408,7 +408,7 @@ class TraySampling:
         self.local = peers[member]
         self.regions, _ = _regions(self.cap)
         # [verification epoch, state-exchange epoch, bans epoch, -, then the claim and done counters of the proposal
-        # and mass launches]; the 0xFF fill never matches an epoch.
+        # and mass launches]; epochs stay in [0, 2^31) (K._next_epoch), so the 0xFF fill's tag -1 never matches.
         self.ctl = torch.tensor([1, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32, device=device)
         rows = 9 * self.cap
         f32 = dict(dtype=torch.float32, device=device)
