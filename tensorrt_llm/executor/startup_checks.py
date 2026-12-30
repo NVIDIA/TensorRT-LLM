@@ -105,11 +105,14 @@ def check_visible_gpus(parallel_config: _ParallelConfig, all_ranks_local: bool) 
         needed, placement = parallel_config.world_size_per_node, f"over {nodes} node(s)"
     if visible >= needed:
         return
+    factors = "tensor_parallel_size x pipeline_parallel_size x context_parallel_size"
+    sizes = f"{parallel_config.tp_size} x {parallel_config.pp_size} x {parallel_config.cp_size}"
+    if parallel_config.moe_replica_size > 1:
+        factors += " x moe_replica_size"
+        sizes += f" x {parallel_config.moe_replica_size}"
     raise ResourceError(
         f"Only {visible} GPUs are available, but {needed} are required on this node: "
-        "tensor_parallel_size x pipeline_parallel_size x context_parallel_size = "
-        f"{parallel_config.tp_size} x {parallel_config.pp_size} x "
-        f"{parallel_config.cp_size} = {world_size} ranks {placement} "
+        f"{factors} = {sizes} = {world_size} ranks {placement} "
         f"({_visible_devices_env()}).",
         hint=(
             "Make more GPUs visible (CUDA_VISIBLE_DEVICES, docker --gpus) "

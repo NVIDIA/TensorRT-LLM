@@ -345,10 +345,30 @@ def _dkg_obar_interleaved():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         outputs = run()
-    for _ in range(5):
+    # Grow the workspace between captures. Both reductions must keep the same
+    # flag buffer within each graph, including when the older graph runs again.
+    old_flags = workspace.dkg_buffers()[2]
+    workspace.prepare(int(old_flags[2].item()) + 1)
+    new_flags = workspace.dkg_buffers()[2]
+    assert old_flags.data_ptr() != new_flags.data_ptr()
+    check(*run())
+    new_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(new_graph):
+        new_outputs = run()
+
+    graphs = ((graph, outputs), (new_graph, new_outputs))
+    flags = (old_flags, new_flags)
+    for index in (0, 1, 0, 1, 0, 1):
+        active, inactive = flags[index], flags[1 - index]
+        slot = active[0].item()
+        saved = inactive.clone()
         latent.normal_(generator=gen)
-        graph.replay()
-        check(*outputs)
+        captured, result = graphs[index]
+        captured.replay()
+        check(*result)
+        # The reference and DKG each advance the active triple buffer once.
+        assert active[0].item() == (slot + 2) % 3
+        assert torch.equal(inactive, saved)
 
     # Normal BF16 operands cancel to the smallest BF16 subnormal. Test
     # both the TP sum and the two K halves, independently of the reference.

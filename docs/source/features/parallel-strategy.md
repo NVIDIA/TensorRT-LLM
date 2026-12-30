@@ -224,10 +224,13 @@ disable_mm_encoder: true
 For the built-in V1 text model, set `modeling_v2: "off"` instead.
 Select the model explicitly. Automatic fallback is disabled for three replicas.
 
-Use one pipeline stage and one context-parallel rank. In a six-row decode step for a single request,
-each group computes two FFN rows and shares them with all three groups before the next layer.
-The last FFN and steps with other row counts use full rows. For DSpark, corresponding TP ranks
-share the first replica's accepted tokens, lengths and draft tokens before advancing to the next step.
+Use one pipeline stage and one context-parallel rank.
+Enable multi-stream CUDA Graph execution for single-request decode.
+The split mHC boundary requires a coefficient stream and six rows.
+Each group computes two FFN rows and shares them with all three groups before the next layer.
+Eager execution, bounded decoder replay and the final FFN use all rows.
+Prefill, multiple requests and other row counts also use all rows.
+For DSpark, corresponding TP ranks share the first replica's accepted tokens, lengths and draft tokens before the next step.
 Warm up before graph capture. The three groups use per-hop TP gathers for Markov sampling.
 An attached frontend can run without MPI. The engine workers still require MPI and validate their
 actual topology. The frontend's GPU count does not describe the engine's placement.

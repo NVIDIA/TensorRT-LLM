@@ -231,7 +231,7 @@ def test_too_few_mpi_ranks_is_a_launch_input_error():
     info = se.classify_startup_error(e.value)
     assert info.category == "config_input"
     assert info.summary.startswith("ConfigInputError: Cannot instantiate an executor")
-    assert "srun -n / mpirun -np" in info.summary
+    assert "Launch 4 MPI ranks (srun -n / mpirun -np)" in info.summary
 
 
 @pytest.mark.parametrize(

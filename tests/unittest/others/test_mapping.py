@@ -134,6 +134,16 @@ def test_moe_replica_pipeline_neighbors_stay_local():
     assert mapping.prev_pp_rank() == mapping.next_pp_rank() == 4
 
 
+@pytest.mark.parametrize("count", [True, 1.0, 3.0, 0, -1])
+def test_invalid_moe_replica_count(count) -> None:
+    for disabled in (False, True):
+        with patch("tensorrt_llm.mapping.mpi_disabled", return_value=disabled):
+            with pytest.raises(
+                    ValueError,
+                    match="moe_replica_size must be a positive integer"):
+                Mapping(moe_replica_size=count)
+
+
 def test_moe_replica_unsupported_layouts_fail_early():
     with pytest.raises(ValueError, match="world_size must equal"):
         Mapping(world_size=8, tp_size=8, moe_replica_size=3)

@@ -33,6 +33,11 @@ class CpType(StrEnum):
     HELIX = "HELIX"
 
 
+def _validate_moe_replica_size(size: int) -> None:
+    if not isinstance(size, int) or isinstance(size, bool) or size < 1:
+        raise ValueError("moe_replica_size must be a positive integer")
+
+
 class MappingBase:
     """Base class for distributed mapping configurations"""
 
@@ -65,8 +70,7 @@ class MappingBase:
             helix_repurposed_cp_size=1,
             helix_adp_local_tp: bool = False,
             moe_replica_size: int = 1):
-        if moe_replica_size < 1:
-            raise ValueError("moe_replica_size must be positive")
+        _validate_moe_replica_size(moe_replica_size)
         if moe_replica_size > 1 and (enable_attention_dp or dwdp_size > 1):
             raise ValueError(
                 "MoE replication requires attention TP without DWDP")
@@ -957,6 +961,7 @@ class DeviceMeshTopology(DeviceMeshTopologyImpl, Mapping):
     """PyTorch DeviceMesh-based mapping implementation"""
 
     def __init__(self, *args, moe_replica_size: int = 1, **kwargs):
+        _validate_moe_replica_size(moe_replica_size)
         if moe_replica_size != 1:
             raise ValueError("MoE replication currently requires MPI")
         assert mpi_disabled(
