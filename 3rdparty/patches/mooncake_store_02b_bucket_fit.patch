@@ -1,0 +1,248 @@
+diff --git a/mooncake-store/include/storage_backend.h b/mooncake-store/include/storage_backend.h
+index 4311dcca..f95598ac 100644
+--- a/mooncake-store/include/storage_backend.h
++++ b/mooncake-store/include/storage_backend.h
+@@ -1162,6 +1162,17 @@ class BucketStorageBackend : public StorageBackendInterface {
+     // On-disk bytes of admitted writes not yet committed (WriteFootprint).
+     int64_t pending_write_physical_ GUARDED_BY(mutex_) = 0;
+     std::atomic<int> active_offloads_{0};  // BatchOffloads writing files
++    // Upper bound on the disk bytes of one object in a bucket: data, its key
++    // in the data file and in the metadata, and its protobuf fields.
++    static int64_t ObjectCost(const std::string& key, int64_t size) {
++        return size + 2 * static_cast<int64_t>(key.size()) + 40;
++    }
++    // Per-bucket bytes beyond its objects: block padding of its two files
++    // (WriteFootprint) and the metadata header.
++    static constexpr int64_t kBucketOverheadBytes = (8 << 10) + 32;
++    // Whether an object above the packing target fits a bucket of its own
++    // under the hard cap (physical; logical too with eviction).
++    bool FitsAlone(const std::string& key, int64_t size) const;
+     // On-disk bytes of a bucket of @p bytes (data + metadata): each of its
+     // two files may end in a partial 4 KiB block (O_DIRECT pads the data).
+     static int64_t WriteFootprint(int64_t bytes) {
+diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
+index 01f08a05..5e03bd4b 100644
+--- a/mooncake-store/src/storage_backend.cpp
++++ b/mooncake-store/src/storage_backend.cpp
+@@ -2446,8 +2446,106 @@ tl::expected<void, ErrorCode> BucketStorageBackend::AllocateOffloadingBuckets(
+     const std::unordered_map<std::string, int64_t>& offloading_objects,
+     std::vector<std::vector<std::string>>& buckets_keys,
+     std::vector<std::string>* deferred_keys) {
+-    return GroupOffloadingKeysByBucket(offloading_objects, buckets_keys,
+-                                       deferred_keys);
++    const int64_t cap = bucket_backend_config_.max_physical_bytes;
++    const bool fit = cap > 0 && bucket_backend_config_.eviction_policy ==
++                                    BucketEvictionPolicy::NONE;
++    std::unordered_map<std::string, int64_t> sizes;  // carried keys too
++    if (fit) {
++        MutexLocker locker(&offloading_mutex_);
++        sizes = ungrouped_offloading_objects_;
++    }
++    auto res = GroupOffloadingKeysByBucket(offloading_objects, buckets_keys,
++                                           deferred_keys);
++    if (!res || !fit || buckets_keys.empty()) return res;
++    std::unordered_set<std::string> carried;
++    for (const auto& entry : sizes) carried.insert(entry.first);
++    for (const auto& [key, size] : offloading_objects) sizes[key] = size;
++    // Without eviction, each bucket keeps the keys that fit the space left on
++    // disk. Cut keys wait: fresh ones are released (unbucketed), carried ones
++    // go back to the pool their tasks expect. When nothing fits, the usage is
++    // rescanned once and a fitting key of the deferred tail is tried; only
++    // then do the buckets stay as grouped (KEYS_ULTRA_LIMIT: a full disk).
++    std::vector<std::vector<std::string>> fitted;
++    std::vector<std::string> cut;
++    int64_t room = 0;
++    for (int pass = 0; pass < 2 && fitted.empty(); ++pass) {
++        {
++            SharedMutexLocker lock(&mutex_);
++            if (pass > 0) cached_disk_bytes_ = -1;
++            room = cap - ActualDiskBytesUsedLocked() - pending_write_physical_;
++        }
++        cut.clear();
++        for (const auto& keys : buckets_keys) {
++            std::vector<std::string> kept;
++            int64_t left = room - kBucketOverheadBytes;
++            for (const auto& key : keys) {
++                const int64_t cost = ObjectCost(key, sizes[key]);
++                if (cost <= left) {
++                    left -= cost;
++                    kept.push_back(key);
++                } else {
++                    cut.push_back(key);
++                }
++            }
++            if (!kept.empty()) {
++                room = left;
++                fitted.push_back(std::move(kept));
++            }
++        }
++    }
++    MutexLocker locker(&offloading_mutex_);
++    if (fitted.empty()) {
++        std::vector<std::string> kept;
++        int64_t left = room - kBucketOverheadBytes;
++        auto& pool = ungrouped_offloading_objects_;
++        for (auto it = pool.begin(); it != pool.end();) {
++            const int64_t cost = ObjectCost(it->first, it->second);
++            if (cost > left) {
++                ++it;
++                continue;
++            }
++            left -= cost;
++            kept.push_back(it->first);
++            it = pool.erase(it);
++        }
++        if (kept.empty()) return res;
++        if (deferred_keys != nullptr) {
++            const std::unordered_set<std::string> taken(kept.begin(),
++                                                        kept.end());
++            std::erase_if(*deferred_keys,
++                          [&](const auto& k) { return taken.count(k) > 0; });
++        }
++        fitted.push_back(std::move(kept));
++    }
++    buckets_keys = std::move(fitted);
++    for (const auto& key : cut) {
++        if (carried.count(key) == 0) continue;
++        ungrouped_offloading_objects_.emplace(key, sizes[key]);
++        if (deferred_keys != nullptr) deferred_keys->push_back(key);
++    }
++    return res;
++}
++
++bool BucketStorageBackend::FitsAlone(const std::string& key,
++                                     int64_t size) const {
++    // The same two checks as admission: block-padded bytes against the
++    // physical cap, bytes against the logical cap (with eviction).
++    const int64_t cost = ObjectCost(key, size);
++    const int64_t physical = bucket_backend_config_.max_physical_bytes;
++    const int64_t logical =
++        bucket_backend_config_.eviction_policy == BucketEvictionPolicy::NONE
++            ? 0
++            : bucket_backend_config_.max_total_size;
++    if (physical <= 0 && logical <= 0) return false;
++    // It must also be restorable (one staging allocation) and written by one
++    // pwritev (Linux moves at most 0x7ffff000 bytes per call).
++    const int64_t staging = file_storage_config_.local_buffer_size;
++    if ((staging > 0 && size > staging) ||
++        cost + kBucketOverheadBytes > 0x7ffff000) {
++        return false;
++    }
++    return (physical <= 0 || cost + kBucketOverheadBytes <= physical) &&
++           (logical <= 0 || cost <= logical);
+ }
+ 
+ void BucketStorageBackend::ClearUngroupedOffloadingObjects() {
+@@ -2538,7 +2636,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
+                 continue;
+             }
+ 
+-            if (it->second > bucket_backend_config_.bucket_size_limit) {
++            const bool above_target =
++                it->second > bucket_backend_config_.bucket_size_limit;
++            if (above_target && !FitsAlone(it->first, it->second)) {
+                 VLOG(1) << "Object size exceeds bucket size limit: "
+                         << "key=" << it->first << ", object_size=" << it->second
+                         << ", limit="
+@@ -2560,8 +2660,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
+                 continue;
+             }
+ 
+-            if (bucket_data_size + it->second >
+-                bucket_backend_config_.bucket_size_limit) {
++            if (!bucket_keys.empty() &&
++                bucket_data_size + it->second >
++                    bucket_backend_config_.bucket_size_limit) {
+                 break;
+             }
+ 
+@@ -2570,7 +2671,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
+             bucket_objects.emplace(it->first, it->second);
+             ++it;
+ 
+-            if (bucket_data_size == bucket_backend_config_.bucket_size_limit) {
++            if (bucket_data_size >= bucket_backend_config_.bucket_size_limit) {
+                 break;
+             }
+         }
+diff --git a/mooncake-store/tests/storage_backend_test.cpp b/mooncake-store/tests/storage_backend_test.cpp
+index 74a37c7f..2ed5532d 100644
+--- a/mooncake-store/tests/storage_backend_test.cpp
++++ b/mooncake-store/tests/storage_backend_test.cpp
+@@ -1394,6 +1394,76 @@ TEST_F(StorageBackendTest, BucketCapsCountEveryWrite) {
+     }
+ }
+ 
++TEST_F(StorageBackendTest, NoEvictionBucketsFitTheSpaceLeft) {
++    // NONE, 128 MiB cap, 48 MiB stored, partial flush: twelve 8 MiB pages are
++    // cut to the nine that fit the space left; the others wait.
++    FileStorageConfig config;
++    config.storage_filepath = data_path;
++    BucketBackendConfig bucket_config;
++    bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
++    bucket_config.max_physical_bytes = 128 << 20;
++    bucket_config.flush_partial_buckets = true;
++    BucketStorageBackend backend(config, bucket_config);
++    ASSERT_TRUE(backend.Init());
++    std::string page(48 << 20, 'p');
++    auto offload = [&](const std::vector<std::string>& keys, size_t bytes) {
++        std::unordered_map<std::string, std::vector<Slice>> batch;
++        for (const auto& key : keys) {
++            batch.emplace(key, std::vector<Slice>{{page.data(), bytes}});
++        }
++        return backend.BatchOffload(batch, nullptr);
++    };
++    ASSERT_TRUE(offload({"stored"}, 48 << 20));
++    std::unordered_map<std::string, int64_t> sizes;
++    for (int i = 0; i < 12; ++i) {
++        sizes.emplace("k" + std::to_string(i), 8 << 20);
++    }
++    std::vector<std::vector<std::string>> buckets;
++    ASSERT_TRUE(backend.AllocateOffloadingBuckets(sizes, buckets, nullptr));
++    ASSERT_EQ(buckets.size(), 1U);
++    EXPECT_EQ(buckets[0].size(), 9U);
++    EXPECT_TRUE(offload(buckets[0], 8 << 20));
++    // Full now: no page fits, the bucket stays as grouped and is refused.
++    buckets.clear();
++    ASSERT_TRUE(backend.AllocateOffloadingBuckets(
++        {{"k12", 8 << 20}, {"k13", 8 << 20}}, buckets, nullptr));
++    ASSERT_EQ(buckets.size(), 1U);
++    ASSERT_EQ(buckets[0].size(), 2U);
++    auto refused = offload(buckets[0], 8 << 20);
++    ASSERT_FALSE(refused);
++    EXPECT_EQ(refused.error(), ErrorCode::KEYS_ULTRA_LIMIT);
++}
++
++TEST_F(StorageBackendTest, PageAboveTheTargetFitsAlone) {
++    // An 8 MiB page above the packing target gets a bucket of its own when
++    // its disk footprint fits the cap: NONE at 8.5 MiB (target 7.5 MiB) and
++    // FIFO at 12 MiB (target 6 MiB). A page over the cap is still skipped.
++    for (auto policy :
++         {BucketEvictionPolicy::NONE, BucketEvictionPolicy::FIFO}) {
++        const bool none = policy == BucketEvictionPolicy::NONE;
++        fs::remove_all(data_path);
++        FileStorageConfig config;
++        config.storage_filepath = data_path;
++        BucketBackendConfig bucket_config;
++        bucket_config.eviction_policy = policy;
++        bucket_config.max_physical_bytes = none ? 17 << 19 : 12 << 20;
++        bucket_config.max_total_size = none ? 0 : 12 << 20;
++        bucket_config.bucket_size_limit = none ? 15 << 19 : 6 << 20;
++        bucket_config.flush_partial_buckets = true;
++        BucketStorageBackend backend(config, bucket_config);
++        ASSERT_TRUE(backend.Init());
++        std::vector<std::vector<std::string>> buckets;
++        ASSERT_TRUE(backend.AllocateOffloadingBuckets(
++            {{"page", 8 << 20}, {"huge", 13 << 20}}, buckets, nullptr));
++        ASSERT_EQ(buckets.size(), 1U) << none;
++        ASSERT_EQ(buckets[0], std::vector<std::string>{"page"});
++        std::string page(8 << 20, 'p');
++        std::unordered_map<std::string, std::vector<Slice>> batch;
++        batch.emplace("page", std::vector<Slice>{{page.data(), page.size()}});
++        EXPECT_TRUE(backend.BatchOffload(batch, nullptr)) << none;
++    }
++}
++
+ TEST_F(StorageBackendTest, AdaptorKeepsTheOwnerReservation) {
+     for (bool evict : {true, false}) {
+         FileStorageConfig config;
