@@ -21,10 +21,10 @@ index 4311dcca..f95598ac 100644
      // two files may end in a partial 4 KiB block (O_DIRECT pads the data).
      static int64_t WriteFootprint(int64_t bytes) {
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 01f08a05..5e03bd4b 100644
+index 01f08a05..0ae18c70 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
-@@ -2446,8 +2446,106 @@ tl::expected<void, ErrorCode> BucketStorageBackend::AllocateOffloadingBuckets(
+@@ -2446,8 +2446,110 @@ tl::expected<void, ErrorCode> BucketStorageBackend::AllocateOffloadingBuckets(
      const std::unordered_map<std::string, int64_t>& offloading_objects,
      std::vector<std::vector<std::string>>& buckets_keys,
      std::vector<std::string>* deferred_keys) {
@@ -121,10 +121,14 @@ index 01f08a05..5e03bd4b 100644
 +            ? 0
 +            : bucket_backend_config_.max_total_size;
 +    if (physical <= 0 && logical <= 0) return false;
-+    // It must also be restorable (one staging allocation) and written by one
-+    // pwritev (Linux moves at most 0x7ffff000 bytes per call).
++    // It must also be restorable (one staging allocation, padded for direct
++    // I/O as the restore asks for it with io_uring) and written by one pwritev
++    // (Linux moves at most 0x7ffff000 bytes per call).
 +    const int64_t staging = file_storage_config_.local_buffer_size;
-+    if ((staging > 0 && size > staging) ||
++    const int64_t restore = file_storage_config_.use_uring
++                                ? ((size + 4095) & ~int64_t{4095}) + 8192
++                                : size;
++    if ((staging > 0 && restore > staging) ||
 +        cost + kBucketOverheadBytes > 0x7ffff000) {
 +        return false;
 +    }
@@ -133,7 +137,7 @@ index 01f08a05..5e03bd4b 100644
  }
  
  void BucketStorageBackend::ClearUngroupedOffloadingObjects() {
-@@ -2538,7 +2636,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
+@@ -2538,7 +2640,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
                  continue;
              }
  
@@ -144,7 +148,7 @@ index 01f08a05..5e03bd4b 100644
                  VLOG(1) << "Object size exceeds bucket size limit: "
                          << "key=" << it->first << ", object_size=" << it->second
                          << ", limit="
-@@ -2560,8 +2660,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
+@@ -2560,8 +2664,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
                  continue;
              }
  
@@ -156,7 +160,7 @@ index 01f08a05..5e03bd4b 100644
                  break;
              }
  
-@@ -2570,7 +2671,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
+@@ -2570,7 +2675,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
              bucket_objects.emplace(it->first, it->second);
              ++it;
  
@@ -166,10 +170,10 @@ index 01f08a05..5e03bd4b 100644
              }
          }
 diff --git a/mooncake-store/tests/storage_backend_test.cpp b/mooncake-store/tests/storage_backend_test.cpp
-index 74a37c7f..2ed5532d 100644
+index 74a37c7f..554faadf 100644
 --- a/mooncake-store/tests/storage_backend_test.cpp
 +++ b/mooncake-store/tests/storage_backend_test.cpp
-@@ -1394,6 +1394,76 @@ TEST_F(StorageBackendTest, BucketCapsCountEveryWrite) {
+@@ -1394,6 +1394,89 @@ TEST_F(StorageBackendTest, BucketCapsCountEveryWrite) {
      }
  }
  
@@ -240,6 +244,19 @@ index 74a37c7f..2ed5532d 100644
 +        std::unordered_map<std::string, std::vector<Slice>> batch;
 +        batch.emplace("page", std::vector<Slice>{{page.data(), page.size()}});
 +        EXPECT_TRUE(backend.BatchOffload(batch, nullptr)) << none;
++        // An io_uring restore pads the page for direct I/O: 8 MiB of staging
++        // fits a buffered restore only.
++        config.local_buffer_size = 8 << 20;
++        for (bool uring : {false, true}) {
++            fs::remove_all(data_path);
++            config.use_uring = uring;
++            BucketStorageBackend tight(config, bucket_config);
++            ASSERT_TRUE(tight.Init());
++            buckets.clear();
++            ASSERT_TRUE(tight.AllocateOffloadingBuckets({{"page2", 8 << 20}},
++                                                        buckets, nullptr));
++            EXPECT_EQ(buckets.size(), uring ? 0U : 1U) << none << uring;
++        }
 +    }
 +}
 +
