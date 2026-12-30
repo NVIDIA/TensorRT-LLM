@@ -1054,7 +1054,11 @@ A. Yes, but it's not recommended. TRT-LLM does not implement optimal scheduling 
 
 For CSA2 remote-tail replay on a mixed worker, admission checks the KV pages
 needed for the current step. It does not reserve space for every decoder's
-maximum output length. With a GPU-only cache, recomputation disabled and no
+maximum output length. With PP1 and attention DP off, the worker fails
+before dispatch if differences in free KV pages make TP ranks select
+different forward batches.
+
+With a GPU-only cache, recomputation disabled and no
 completion reservation, concurrent requests can stall or fail if they outgrow
 the pool. Size the pool for concurrent growth, reduce concurrency, or run
 context and generation on separate workers.

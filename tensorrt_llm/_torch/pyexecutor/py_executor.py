@@ -8244,6 +8244,7 @@ class PyExecutor:
             admission_controller=getattr(
                 self, "_disagg_transfer_admission_controller", None),
             is_kv_manager_v2=is_kv_manager_v2,
+            check_csa2_schedule=getattr(self, "_check_csa2_schedule", False),
             skip_gen_sync=ctx_only_skip_gen_sync_enabled(
                 configured_disagg_role(getattr(self, "llm_args", None))),
             defer_unready_gen_receives=defer_unready_gen_receives,
@@ -18296,8 +18297,7 @@ class PyExecutor:
                     new_active_requests.append(request)
                     continue
 
-                is_cancelled = self.disagg.request_cancellation(request,
-                                                                failed=True)
+                is_cancelled = self.disagg.cancel_timed_out_transfer(request)
                 if is_cancelled:
                     # _handle_errors enters response collectives under ADP.
                     # Defer it until the rank-uniform vote below.
