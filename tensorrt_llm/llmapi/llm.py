@@ -297,6 +297,27 @@ def _context_first_decode(params: DisaggregatedParams | None) -> bool:
             and params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST)
 
 
+def _normalize_decode_inputs(
+    inputs: GenerationInputs | PreprocessedInputs,
+    params: DisaggregatedParams | None,
+) -> GenerationInputs | PreprocessedInputs:
+    """Keep expanded IDs on the token path when the caller sends no media."""
+    if (not _context_first_decode(params) or not isinstance(inputs, dict)
+            or inputs.get("prompt") is not None
+            or inputs.get("prompt_token_ids") is None):
+        return inputs
+    for key in ("multi_modal_data", "multi_modal_embeddings"):
+        if key not in inputs:
+            continue
+        media = inputs[key]
+        if media is None or (isinstance(media, Mapping) and all(
+                items is None or isinstance(items, (list, tuple)) and not items
+                for items in media.values())):
+            inputs = dict(inputs)
+            del inputs[key]
+    return inputs
+
+
 def _context_mrope(params: DisaggregatedParams, prompt_len: int) -> dict:
     """Check the context positions before the worker imports them."""
     ids = params.mrope_position_ids_handle
@@ -1225,6 +1246,7 @@ class BaseLLM:
             the multimodal exports carried by ``disaggregated_params`` (or
             ``inputs.multimodal_params``) are released; do not resubmit or release them.
         """
+        restored_mrope = False
         multimodal_params = (inputs.multimodal_params if isinstance(
             inputs, PreprocessedInputs) else None)
         try:
@@ -1250,6 +1272,7 @@ class BaseLLM:
                     sampling_params.max_tokens = 1
                 self._configure_bart_decoder_prefix(sampling_params)
 
+            inputs = _normalize_decode_inputs(inputs, disaggregated_params)
             prompt_embeds = None
             submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):
@@ -1300,7 +1323,28 @@ class BaseLLM:
                  encoder_input_token_ids) = self._preprocess(
                      inputs, sampling_params, disaggregated_params)
 
-            restored_mrope = False
+            if prompt_embeds is not None:
+                prompt_embeds = _place_prompt_embeds(prompt_embeds,
+                                                     submitted_ids,
+                                                     prompt_token_ids,
+                                                     multimodal_params,
+                                                     disaggregated_params)
+            if is_gen_only and disaggregated_params.prompt_embeds is not None:
+                # The worker needs only the matching context identity.
+                identity = disaggregated_params.prompt_embeds
+                if (prompt_embeds is not None
+                        and prompt_embeds.digest != identity.digest):
+                    raise ValueError(
+                        "prompt_embeds of a generation-only request must match "
+                        "the context request's.")
+                prompt_embeds = identity
+            elif (is_gen_only and prompt_embeds is not None
+                  and disaggregated_params.first_gen_tokens is not None):
+                # The context result came from a plain-token prompt.
+                raise ValueError(
+                    "prompt_embeds of a generation-only request must match "
+                    "the context request's.")
+
             if _context_first_decode(disaggregated_params):
                 assert disaggregated_params is not None
                 if (is_text_only_handoff(disaggregated_params) and
@@ -1321,7 +1365,8 @@ class BaseLLM:
                             multimodal_lengths=None)
                 # An HTTP frontend can preprocess the expanded IDs before submission.
                 elif (multimodal_params is None and prompt is None
-                      and prompt_embeds is None
+                      and (prompt_embeds is None
+                           or disaggregated_params.prompt_embeds is not None)
                       and encoder_input_token_ids is None
                       and (not isinstance(inputs, dict) or
                            (inputs.get("multi_modal_data") is None
@@ -1355,29 +1400,6 @@ class BaseLLM:
                     if restored_mrope:
                         disaggregated_params.mrope_position_ids_handle = None
                         disaggregated_params.mrope_position_deltas_handle = None
-
-            if prompt_embeds is not None:
-                prompt_embeds = _place_prompt_embeds(prompt_embeds,
-                                                     submitted_ids,
-                                                     prompt_token_ids,
-                                                     multimodal_params,
-                                                     disaggregated_params)
-            if is_gen_only and disaggregated_params.prompt_embeds is not None:
-                # The context result carries the identity; resent rows must match
-                # it, and the worker gets only the identity.
-                identity = disaggregated_params.prompt_embeds
-                if (prompt_embeds is not None
-                        and prompt_embeds.digest != identity.digest):
-                    raise ValueError(
-                        "prompt_embeds of a generation-only request must match "
-                        "the context request's.")
-                prompt_embeds = identity
-            elif (is_gen_only and prompt_embeds is not None
-                  and disaggregated_params.first_gen_tokens is not None):
-                # The context result came from a plain-token prompt.
-                raise ValueError(
-                    "prompt_embeds of a generation-only request must match "
-                    "the context request's.")
 
             if (disaggregated_params is not None and not restored_mrope
                     and disaggregated_params.mrope_position_ids_handle is None
@@ -1432,7 +1454,7 @@ class BaseLLM:
                 _postproc_params.postproc_args.num_prompt_tokens = len(
                     prompt_token_ids)
         except BaseException:
-            if (isinstance(inputs, PreprocessedInputs)
+            if (not restored_mrope and isinstance(inputs, PreprocessedInputs)
                     and inputs.prompt_embeds is not None):
                 multimodal_params = inputs.multimodal_params
             _release_unsubmitted_exports(multimodal_params,
@@ -1909,6 +1931,7 @@ class BaseLLM:
                     and not _has_mm_handoff(disaggregated_params)):
                 # Only generate_async accepts prepared text prompts.
                 prompt_inputs(inputs)
+            inputs = _normalize_decode_inputs(inputs, disaggregated_params)
             prompt_embeds = None
             submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):

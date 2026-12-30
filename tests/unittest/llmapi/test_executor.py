@@ -530,6 +530,67 @@ def _context_handoff(mrope: bool) -> DisaggregatedParams:
     return params
 
 
+@pytest.mark.parametrize("resend", [False, True])
+def test_decode_restores_context_with_empty_media_or_prompt_embeds(
+        resend: bool) -> None:
+    import torch
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor()
+    llm.args.backend = "pytorch"
+    handoff = _context_handoff(True)
+    handoff.request_type = "generation_only"
+    handoff.multimodal_input = MultimodalInput([[1] * 8], [1], [2])
+    inputs: dict = {"prompt_token_ids": [10, 101, 102, 20]}
+    if resend:
+        inputs.update(prompt_embeds=torch.ones(1, 8),
+                      prompt_embeds_mask=[True, False, False, False])
+        snapshot = llm.preprocess(inputs).prompt_embeds
+        assert snapshot is not None
+        handoff.prompt_embeds = snapshot.identity_only()
+    else:
+        inputs["multi_modal_data"] = {"image": None}
+    prepared = llm.preprocess(inputs, disaggregated_params=handoff)
+    for prompt in (inputs, prepared):
+        with patch.object(RequestOutput, "_from_generation_result"):
+            llm.generate_async(prompt, disaggregated_params=handoff)
+        submitted = llm._executor.generate_async.call_args.kwargs
+        assert submitted["cache_salt"] is None
+        assert submitted["prompt_embeds"] is handoff.prompt_embeds
+        media = submitted["multimodal_params"]
+        assert media.multimodal_input == handoff.multimodal_input
+        assert media.multimodal_data["mrope_config"] == {
+            "mrope_position_ids": handoff.mrope_position_ids_handle,
+            "mrope_position_deltas": handoff.mrope_position_deltas_handle,
+        }
+
+
+def test_decode_releases_restored_handles_on_rejection() -> None:
+    import torch
+
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+    llm = _decode_llm()
+    llm.args.backend = "pytorch"
+    prompt = llm.preprocess({"prompt_embeds": torch.ones(4, 8)})
+    handoff = _context_handoff(False)
+    handoff.request_type = "generation_only"
+    assert prompt.prompt_embeds is not None
+    handoff.prompt_embeds = prompt.prompt_embeds.identity_only()
+    ids = SharedTensorContainer.from_tensor(torch.zeros(3, 1, 4)).dump_to_dict()
+    delta = SharedTensorContainer.from_tensor(torch.zeros(1, 1)).dump_to_dict()
+    handoff.mrope_position_ids_handle = ids
+    handoff.mrope_position_deltas_handle = delta
+    llm._check_arguments.side_effect = ValueError("reject")
+    with patch.object(SharedTensorContainer,
+                      "release_dict",
+                      wraps=SharedTensorContainer.release_dict) as release:
+        with pytest.raises(ValueError, match="reject"):
+            llm.generate_async(prompt, disaggregated_params=handoff)
+    assert [call.args[0] for call in release.call_args_list] == [ids, delta]
+
+
 @pytest.mark.parametrize("reply_mrope", [False, True])
 def test_prepared_decode_mrope_handles(reply_mrope: bool) -> None:
     llm = _decode_llm()

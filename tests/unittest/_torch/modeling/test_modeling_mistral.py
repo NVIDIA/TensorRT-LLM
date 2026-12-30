@@ -999,6 +999,8 @@ def test_typed_image_delimiter_stays_out_of_the_image() -> None:
 def test_text_only_native_checkpoint_reports_no_encoder_geometry() -> None:
     proc = _make_text_only_native_processor()
 
+    assert proc.get_mm_token_ids() is None
+    assert proc.get_mm_special_token_ids() is None
     assert proc.get_mm_max_tokens_per_item() == {}
     assert proc.get_max_mm_encoder_output_embeddings(8192) is None
     assert proc.get_mm_encoder_attention_metadata_capacity(8192) is None
