@@ -597,11 +597,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 disaggregated_params is not None
                 and disaggregated_params.request_type == "context_only"
             )
-            if (
-                prepared_input.media
-                and prepared_input.mm_processor_kwargs
-                and (is_prefill or encoder_action == "consume")
-            ):
+            if prepared_input.mm_processor_kwargs and (is_prefill or encoder_action == "consume"):
                 raise UnsupportedFeatureError(
                     "Media prefill and encoder handoff do not support mm_processor_kwargs."
                 )
@@ -638,7 +634,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                     raise UnsupportedFeatureError(
                         "encoder handoffs require a prefill or aggregated request"
                     )
-                if disaggregated_params.request_type == "context_only" and not callable(
+                if is_prefill and not callable(
                     getattr(self._llm.input_processor, "capture_decode_state", None)
                 ):
                     raise UnsupportedFeatureError(
@@ -722,11 +718,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 capture_decode_state = getattr(
                     self._llm.input_processor, "capture_decode_state", None
                 )
-                if (
-                    disaggregated_params is not None
-                    and disaggregated_params.request_type == "context_only"
-                    and callable(capture_decode_state)
-                ):
+                if is_prefill and callable(capture_decode_state):
                     with capture_decode_state() as capture:
                         result = prepare()
                     try:
@@ -745,8 +737,14 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
 
             async def prepare_inputs() -> Any:
                 nonlocal disaggregated_params
-                if not prepared_input.media and not prepared_input.mm_processor_kwargs:
-                    return await _load_prepared_input(prepared_input, self._llm)
+                if not prepared_input.media:
+                    inputs = await _load_prepared_input(prepared_input, self._llm)
+                    if not prepared_input.mm_processor_kwargs:
+                        return inputs
+                    work = local_request.preprocessing = _PreprocessingWork()
+                    return work.run(
+                        partial(self._llm.preprocess, inputs, sampling_params, disaggregated_params)
+                    )
                 await self._media_admission.acquire()
                 lease = _PreparationLease(self._media_admission)
                 try:

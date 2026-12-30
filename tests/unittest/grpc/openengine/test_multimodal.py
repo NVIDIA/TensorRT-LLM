@@ -1330,7 +1330,7 @@ async def test_processor_options_without_media(
     prepared = PreprocessedInputs(prompt_token_ids=[42])
     preprocess = Mock(return_value=prepared)
     monkeypatch.setattr(llm, "preprocess", preprocess)
-    server = OpenEngineInferenceServicer(llm, "test")
+    server = OpenEngineInferenceServicer(llm, "test", max_media_preparations=1)
     request = generation_pb2.GenerateRequest(request_id="text", model="test")
     if isinstance(prompt, str):
         request.prompt = prompt
@@ -1338,8 +1338,9 @@ async def test_processor_options_without_media(
         request.token_ids.ids.extend(prompt)
     request.extra.update({"mm_processor_kwargs": '{"max_pixels": 4096}'})
 
-    async for _ in server.Generate(request, FakeServicerContext()):
-        pass
+    async with server._media_admission, asyncio.timeout(2):
+        async for _ in server.Generate(request, FakeServicerContext()):
+            pass
 
     preprocess.assert_called_once()
     assert preprocess.call_args.args[0]["mm_processor_kwargs"] == {"max_pixels": 4096}
@@ -1604,20 +1605,23 @@ async def test_unusable_media_options_are_invalid_before_loading(image_llm, opti
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["invalid", "prefill", "encoded"])
-async def test_processor_options_rejected_before_loading(image_video_llm, case) -> None:
+@pytest.mark.parametrize("case", ["invalid", "prefill", "text-prefill", "encoded"])
+async def test_processor_options_rejected_before_loading(
+    image_video_llm: SimpleNamespace, case: str
+) -> None:
     llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
     server = OpenEngineInferenceServicer(llm, "test")
     request = generation_pb2.GenerateRequest(
         request_id=case,
         model="test",
-        prompt="<image_1>",
+        prompt="hello" if case == "text-prefill" else "<image_1>",
         extra={"mm_processor_kwargs": '{"max_pixels": 4096}'},
     )
-    request.media.add(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"unread")
+    if case != "text-prefill":
+        request.media.add(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"unread")
     if case == "invalid":
         request.extra.update({"mm_processor_kwargs": {"max_pixels": 4096}})
-    elif case == "prefill":
+    elif case in ("prefill", "text-prefill"):
         request.extra.update({"request_type": "context_only"})
     else:
         server.encoder_role = "consume"
