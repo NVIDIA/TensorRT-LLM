@@ -443,7 +443,7 @@ Each GPU must have 152 SMs and support 76 resident two-block clusters.
 All ranks check support before they reserve the workspace. It uses about
 320 MiB per GPU before multicast alignment.
 With 512 MiB alignment the allocation and pointer tables use about 514 MiB.
-The exchange for other graph sizes remains available. A rank group that
+The exchange for other graph sizes remains available. A DP16 rank group that
 cannot use the cooperative kernel keeps the standard exchange.
 
 With the cooperative kernel and the overlap scheduler, DP16 generation
@@ -464,8 +464,8 @@ cooperative expert kernel with eight routed experts per rank, the paired shared
 expert, the online placement, the vocabulary shards (all 32 ranks for 1–4 requests
 per rank, one tray for 5–12), the tray-split draft MLP and tray sampling.
 
-With the cooperative kernel and the overlap scheduler, each DP32 rank also holds
-one replica slot per routed layer, about 2.1 GiB of expert weights. The placement
+Each DP32 rank also holds one replica slot per routed layer, about 2.1 GiB of
+expert weights. The placement
 copies hot experts that other ranks own into these slots. The router reads a copy
 table: row `t` of rank `r` goes to copy `(t + r) mod n` of an expert with `n`
 copies. A rebalance repacks a layer once its busiest rank has drifted by twice the
@@ -475,6 +475,22 @@ every copy and primary on the least loaded rank with room. A rebalance moves at
 most 4,096 primaries and copies. Cooperative steps compute the same results bit for
 bit. Steps of up to five requests route to the primaries. If a rank cannot run the
 launch with replica slots, loading stops with the reason.
+
+DP32 has no fallback to the standard exchange or to a launch without replica
+slots. Routing declines a DP32 deployment that lacks any of these and names
+each one it lacks:
+
+* aarch64 hosts, GPUs with 152 SMs (GB300) and MPI.
+* Programmatic dependent launch (`TRTLLM_ENABLE_PDL` unset or 1), the overlap
+  scheduler and the native CUDA allocator.
+* A decode CUDA graph of 6–16 requests per rank.
+* No deterministic or fault-tolerance mode, and `TRTLLM_FORCE_COMM_METHOD` unset.
+* `TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL` unset, `auto` or `sentinel`, and
+  `TRTLLM_NVLINK_ONE_SIDED_A2A_WORKSPACE_MB` unset.
+* `TRTLLM_NVLINK_ONE_SIDED_A2A_SENTINEL_MAX_TOKENS` unset or at least
+  `9 * min(max(12, max_batch_size), 16)`, the rows of the largest verification step.
+* `moe_config.tactic` unset and `use_low_precision_moe_combine` off.
+* A checkpoint with `shared_intermediate_size` 8192 and `moe_intermediate_size` 4096.
 
 The two layouts share a kernel for 512-token sliding attention. TP8 uses
 it for 1–16 requests per rank and DP16 for 2–9. For 1–10 requests, TP8 passes
@@ -591,9 +607,10 @@ speculative_config:
   speculative_model: /path/to/Ergo-dspark
 ```
 
-On mixed-KV generation workers, `FORCE_DETERMINISTIC=1` or deterministic
-PyTorch algorithms disable direct slot verification, batched DP16 Markov
-sampling and DP16 projection sharding.
+On TP8 and DP16 mixed-KV generation workers, `FORCE_DETERMINISTIC=1` or
+deterministic PyTorch algorithms disable direct slot verification, batched
+DP16 Markov sampling and DP16 projection sharding. Routing declines DP32 in
+these modes. The single-request TP16 worker keeps its slot verification.
 
 ### Chat serving
 
