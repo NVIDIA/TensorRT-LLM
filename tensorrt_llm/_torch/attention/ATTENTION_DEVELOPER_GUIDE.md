@@ -402,6 +402,46 @@ change over time.
 Sparse subclasses inherit the base backend family and then add sparse-specific
 metadata and cache behavior.
 
+### 2.5 AttentionLayerConfig
+
+FMHA libraries previously required a `TrtllmAttention` instance to read layer settings.
+This tied kernel selection to one attention implementation.
+[`FmhaManager`](backends/fmha/manager.py) and its libraries now accept an
+[`AttentionLayerConfig`](backends/layer_config.py) directly.
+The goal is to let models keep their own attention implementation and reuse TensorRT-LLM's FMHA libraries.
+
+**What belongs in the config**
+
+Store a setting in `AttentionLayerConfig` when it describes one layer and stays constant across forward calls.
+A forward pass should leave both the fields and the contents of their tensors unchanged.
+
+- Put common layer settings such as `layer_idx` and `head_dim` directly on the config.
+- Put feature-specific settings in an `AttentionLayerConfigExtension`.
+  For example, [`DeepSeekV4LayerConfig`](backends/sparse/deepseek_v4/layer_config.py) holds the layer's `compress_ratio`.
+- Use metadata for values shared across layers, including fixed limits and batch inputs prepared before each step.
+- Use `AttentionForwardArgs` for inputs to one layer call and values the backend computes during that call.
+
+A fixed KV cache scale can serve as a layer default. A caller can override it for one call.
+If `forward_args.kv_scale_quant_orig` is `None`, [`TrtllmAttention.forward`](backends/trtllm.py)
+fills it from `attn_layer_config.kv_scale_quant_orig`.
+
+**Next step**
+
+Extend `AttentionLayerConfig` to attention backends beyond `TrtllmAttention` and its subclasses.
+Each backend can reuse the common fields and define an `AttentionLayerConfigExtension` for its own settings.
+
+Some FMHA readers still use the config for values that change during forward.
+Update each field's producer and its FMHA readers together.
+
+- Keep fixed RoPE settings in the config.
+  Pass the active RoPE tensors and their current position limit through `AttentionForwardArgs`.
+- Update native FMHA to read the per-call `skip_softmax_stat` buffer from `AttentionForwardArgs`.
+- Keep `layer_idx` in the config.
+  Resolve `local_layer_idx` from the KV cache mapping in metadata during FMHA selection.
+
+The target is to reuse one unchanged layer config for prefill and decode across batches.
+FMHA should never need to read private state from the model's attention implementation.
+
 ## 3. Runtime Contract Reference
 
 ### 3.1 Metadata families
