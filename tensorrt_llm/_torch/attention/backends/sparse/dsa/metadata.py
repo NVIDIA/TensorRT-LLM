@@ -562,6 +562,8 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
 
     if TYPE_CHECKING:
         _inline_scale_pool: tuple[int, torch.Tensor]
+        _dsa_tables_byte_preserving: Optional[bool]
+        _dsa_staging_rings: dict[tuple[int, torch.dtype, torch.dtype], _DSAStagingRing]
 
     # Sparse attention redirects the selected rows of the mixed-precision high pool itself.
     mixed_precision_block_offsets_redirect: ClassVar[bool] = False

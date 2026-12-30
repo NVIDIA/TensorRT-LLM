@@ -153,6 +153,8 @@ class _DummyCacheManager:
 class _DummyPool:
     """Weak-referenceable stand-in for a private ``Buffers`` pool."""
 
+    _dsa_staging_rings: dict[tuple[int, torch.dtype, torch.dtype], _DSAStagingRing]
+
 
 def _make_metadata(
     cache_manager: _DummyCacheManager,
