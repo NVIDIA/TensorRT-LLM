@@ -4135,6 +4135,179 @@ String getTestReuseStagePattern(String stageName) {
     return "${stageNamePrefix}-[0-9]+(_of_[0-9]+)?(-cbts)?"
 }
 
+// Folder where every run of a commit records the shard count of each stage it launches. There is
+// one file for each run. The file gives the run, as stageLayoutRunId does, and maps a stage name to
+// its shard count.
+String stageLayoutFolder() {
+    return "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/stage-layouts/${env.gitlabCommit}"
+}
+
+// Identifies this run as the stage_info index of OpenSearch does: by the job and the build number
+// of the pipeline that launched it. UPLOAD_PATH ends with them. The L0_Test build number does not
+// identify the run, because each Jenkins instance that runs L0_Test numbers its builds separately.
+def stageLayoutRunId() {
+    def parts = UPLOAD_PATH.tokenize("/")
+    def root = parts.indexOf("llm-artifacts")
+    if (root < 0 || parts.size() < root + 3) {
+        return [job: JOB_NAME, build: BUILD_NUMBER as String]
+    }
+    return [job: parts.subList(root + 1, parts.size() - 1).join("/"), build: parts.last()]
+}
+
+@NonCPS
+String stageLayoutRunKey(job, build) {
+    return "${job}#${build}"
+}
+
+// Maps each launched stage of a sharded family to its shard count in this run. The count comes from
+// the resolved family specs, and from the final shard count for a stage that CBTS narrowed.
+// Stages that belong to no family, such as the build and the docs stages, are not in the map.
+def resolveStageSplitCounts(List specs, Collection launchedStages) {
+    def counts = [:]
+    specs.each { spec ->
+        int splits = spec.splits as int
+        for (int k = 1; k <= splits; k++) {
+            counts[stageKeyForSplit(spec.name, k, splits)] = splits
+        }
+    }
+    cbtsStageConfigs.each { stageName, config ->
+        counts[stageName] = config[3] as int
+    }
+    return launchedStages.findAll { counts.containsKey(it) }.collectEntries { [(it): counts[it]] }
+}
+
+// Tells whether stageName may be skipped because an earlier run passed it. A stage of a sharded
+// family holds different tests when its shard count changes. The earlier pass therefore counts only
+// when a run that passed the stage recorded the current shard count for it.
+// A stage that CBTS narrowed is never skipped by name. Its tests depend on the CBTS selection and on
+// the split mode of the run, so the same name and shard count can hold different tests.
+// currentCounts is the result of resolveStageSplitCounts. recordedLayouts is the result of
+// loadRecordedStageLayouts, and passedRuns is the result of loadPassedStageRuns. Each is null when
+// it could not be read.
+@NonCPS
+boolean stageLayoutAllowsReuse(String stageName, Map currentCounts, Map recordedLayouts, Map passedRuns) {
+    if (cbtsStageConfigs.containsKey(stageName)) {
+        return false
+    }
+    def current = currentCounts[stageName]
+    if (current == null) {
+        return true
+    }
+    if (recordedLayouts == null || passedRuns == null) {
+        return false
+    }
+    return (passedRuns[stageName] ?: []).any { run ->
+        def count = recordedLayouts[run]?.get(stageName)
+        count != null && (count as int) == (current as int)
+    }
+}
+
+// Reads the stage layouts that the earlier runs of this commit recorded, as a map from the key of
+// a run (stageLayoutRunKey) to its map from a stage name to its shard count. Returns null when they
+// cannot be read, so that no stage is skipped by name.
+def loadRecordedStageLayouts(pipeline) {
+    try {
+        def folder = stageLayoutFolder()
+        def localDir = "${pipeline.pwd(tmp: true)}/stage-layouts"
+        pipeline.sh "mkdir -p '${localDir}'"
+        def names = fetchBuildArtifact(pipeline, folder, "", "list").readLines().collect { it.trim() }
+            .findAll { it.endsWith(".json") }
+        def recorded = [:]
+        names.each { name ->
+            def local = "${localDir}/${name}"
+            fetchBuildArtifact(pipeline, "${folder}/${name}", local)
+            def layout = pipeline.readJSON(file: local, returnPojo: true)
+            if (layout instanceof Map && layout.job && layout.build && layout.stages instanceof Map) {
+                recorded[stageLayoutRunKey(layout.job, layout.build)] = layout.stages
+            }
+        }
+        return recorded
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("Could not read the recorded stage layouts (${e.message}); " +
+            "no stage is skipped by name, and passed tests are still reused one by one.")
+        return null
+    }
+}
+
+// Reads from the stage_info index of OpenSearch which earlier runs of this commit passed each stage
+// of this job. Returns a map from a stage name to the keys of those runs (stageLayoutRunKey), or
+// null when the result cannot be read whole, so that no stage is skipped by name.
+// A passed stage has s_status SUCCESS. A reused or skipped stage has s_status SKIP, so a reuse
+// never counts as a pass. s_jenkins_status is SUCCESS also for skipped stages.
+def loadPassedStageRuns(pipeline) {
+    try {
+        def dir = pipeline.pwd(tmp: true)
+        def queryFile = "${dir}/passed-stages-query.json"
+        def resultFile = "${dir}/passed-stages-result.json"
+        def query = [
+            size: 10000,
+            track_total_hits: true,
+            _source: ["s_stage_name", "s_job_name", "s_build_id", "s_sub_job_name"],
+            query: [bool: [filter: [
+                [term: [s_trigger_mr_commit: env.gitlabCommit]],
+                [term: [s_stage_type: "TopParallelBranch"]],
+                [term: [s_status: "SUCCESS"]],
+            ]]],
+        ]
+        pipeline.writeFile(file: queryFile, text: groovy.json.JsonOutput.toJson(query))
+        pipeline.sh(label: "Query the stages that earlier runs passed", script: """
+            curl -q --silent --show-error --fail --globoff --retry 3 --connect-timeout 30 --max-time 120 \\
+                -X GET -H 'Content-Type: application/json' --data-binary @'${queryFile}' -o '${resultFile}' \\
+                "\$OPEN_SEARCH_DB_BASE_URL/opensearch/df-swdl-trtllm-infra-ci-prod-stage_info-*/_search"
+        """)
+        def hits = pipeline.readJSON(file: resultFile, returnPojo: true)?.hits
+        def documents = hits?.hits
+        def total = hits?.total
+        if (!(documents instanceof List) || !(total instanceof Map) || total.relation != "eq" ||
+                (total.value as int) != documents.size()) {
+            pipeline.echo("The stage_info result is incomplete; no stage is skipped by name.")
+            return null
+        }
+        def passed = [:]
+        documents.each { document ->
+            def source = document._source ?: [:]
+            if (source.s_sub_job_name == JOB_NAME && source.s_stage_name && source.s_job_name && source.s_build_id) {
+                if (!passed.containsKey(source.s_stage_name)) {
+                    passed[source.s_stage_name] = [] as Set
+                }
+                passed[source.s_stage_name] << stageLayoutRunKey(source.s_job_name, source.s_build_id)
+            }
+        }
+        return passed
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("Could not read the stages that earlier runs passed (${e.message}); " +
+            "no stage is skipped by name, and passed tests are still reused one by one.")
+        return null
+    }
+}
+
+// Records the shard counts of the stages that this run launches, for the retries of the commit.
+// A run without a record does not make a later run skip a stage by name, because only the record
+// of a run that passed the stage can allow that.
+def recordStageLayout(pipeline, Map counts) {
+    if (counts.isEmpty()) {
+        return
+    }
+    try {
+        def runId = stageLayoutRunId()
+        def local = "${pipeline.pwd(tmp: true)}/stage-layout-${BUILD_NUMBER}.json"
+        pipeline.writeFile(file: local, text: groovy.json.JsonOutput.toJson(
+            [job: runId.job, build: runId.build, stages: counts]))
+        def name = "${runId.job.replace('/', '_')}-${runId.build}.json"
+        trtllm_utils.uploadArtifacts(local,
+            "${trtllm_utils.llmArtifactsRepoPath('aws', stageLayoutFolder())}/${name}", "aws")
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        pipeline.echo("Could not record the stage layout (${e.message}); a later run will not skip " +
+            "the stages that this run passes by name.")
+    }
+}
+
 def failMaintenanceStage(String stageName, String reason) {
     GlobalState.maintenanceSkips.add(stageName)
     echo "Skip - Resource maintenance is in progress. No test agent was launched."
@@ -7766,14 +7939,15 @@ def runKubernetesPodWithInfraRetry(Map opts = [:], pipeline, podSpec, containerN
 
 // Stage key of shard k: a {split} placeholder is replaced by k (Stage-{split}_of_8 -> Stage-3_of_8),
 // a single-shard name that already ends in -k_of_N is used as is, and any other name gets a -k suffix.
-def stageKeyForSplit(stageName, k, splitCount) {
+// The key is always a String. A GString key does not match a String key in a map or a set.
+String stageKeyForSplit(stageName, k, splitCount) {
     if (stageName.contains("{split}")) {
         return stageName.replace("{split}", "${k}")
     }
     if (splitCount == 1 && (stageName =~ /-\d+_of_\d+$/).find()) {
         return stageName
     }
-    return "${stageName}-${k}"
+    return "${stageName}-${k}".toString()
 }
 
 // Expands a compact Slurm test config spec into the shard-keyed map format
@@ -8353,12 +8527,30 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     def slurmSanityStages = sanityCheckConfigs.findAll { _, values ->
         values.size() > 6 && values[6]
     }.collectEntries { key, values -> [toStageName(values[0], key), null] }.keySet()
+
+    // A stage that an earlier run passed is skipped by name only when it ran with the shard count
+    // of this run. Read the earlier layouts before this run records its own.
+    def stageLayoutCounts = resolveStageSplitCounts(allTestConfigs, parallelJobsFiltered.keySet())
+    def recordedStageLayouts = testFilter[REUSE_STAGE_LIST] ? loadRecordedStageLayouts(pipeline) : null
+    def passedStageRuns = testFilter[REUSE_STAGE_LIST] ? loadPassedStageRuns(pipeline) : null
+    if (!testFilter[(INFRA_DRY_RUN)]) {
+        recordStageLayout(pipeline, stageLayoutCounts)
+    }
     parallelJobsFiltered = parallelJobsFiltered.collectEntries { key, values ->
         def stageOpts = (values instanceof List && values.size() >= 3 && values[2] instanceof Map) ? values[2] : [:]
         stageInfraScope[key] = (stageOpts.slurmDispatcher || key in slurmSanityStages) ? InfraFailure.SLURM : InfraFailure.K8S
         [key, {
         stage(key) {
-            if (key in testFilter[REUSE_STAGE_LIST]) {
+            def reuseByName = key in testFilter[REUSE_STAGE_LIST]
+            if (reuseByName && !stageLayoutAllowsReuse(key, stageLayoutCounts, recordedStageLayouts, passedStageRuns)) {
+                def reason = cbtsStageConfigs.containsKey(key)
+                    ? "its shards in that run can hold other tests"
+                    : "no run that passed it recorded its current shard layout"
+                echo "Stage ${key} passed in an earlier run, but ${reason}. " +
+                    "It runs again, and its passed tests are reused one by one."
+                reuseByName = false
+            }
+            if (reuseByName) {
                 stage("Skip - Reused") {
                     echo "Skip - Passed in the previous pipelines."
                 }
