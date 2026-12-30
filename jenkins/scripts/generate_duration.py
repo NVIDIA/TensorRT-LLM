@@ -95,9 +95,9 @@ def load_test_list_specs(test_list_dir):
     import yaml
 
     specs = set()
-    list_files = sorted(glob.glob(os.path.join(test_list_dir, "*.yml")))
-    list_files += sorted(glob.glob(os.path.join(test_list_dir, "*.txt")))
-    for path in list_files:
+    yml_files = sorted(glob.glob(os.path.join(test_list_dir, "*.yml")))
+    yml_files += sorted(glob.glob(os.path.join(test_list_dir, "*.txt")))
+    for path in yml_files:
         with open(path) as f:
             if path.endswith(".txt"):
                 for line in f:
@@ -121,7 +121,7 @@ def load_test_list_specs(test_list_dir):
                 for test in block.get("tests", []) or []:
                     if isinstance(test, str):
                         specs.add(normalize_test_spec(test))
-    return specs, list_files
+    return specs, yml_files
 
 
 def load_registered_durations(test_lists_dir, registered_specs):
@@ -523,9 +523,9 @@ def main():
     if args.no_filter:
         print("Filtering disabled (--no-filter); writing all turtle names.")
     else:
-        specs, list_files = load_test_list_specs(args.test_list_dir)
+        specs, yml_files = load_test_list_specs(args.test_list_dir)
         print(
-            f"Loaded {len(specs)} test specs from {len(list_files)} list(s) in {args.test_list_dir}"
+            f"Loaded {len(specs)} test specs from {len(yml_files)} list(s) in {args.test_list_dir}"
         )
         if not specs:
             print("  Warning: no test specs loaded; writing all turtle names unfiltered.")
