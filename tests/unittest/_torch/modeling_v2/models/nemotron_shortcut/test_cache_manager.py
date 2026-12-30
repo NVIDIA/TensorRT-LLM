@@ -91,7 +91,8 @@ def test_nvfp4_index_key_and_auto_fp16_env_controls(monkeypatch: pytest.MonkeyPa
     monkeypatch.delenv("TLLM_SHORTCUT_GDP_STATE_FP16", raising=False)
     monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
 
-    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
     assert nvfp4_index_key_enabled() is True
     assert nvfp4_index_key_supported(128, 32, is_disagg=False) is True
     assert nvfp4_index_key_supported(128, 32, is_disagg=True) is False
@@ -116,15 +117,15 @@ def test_nvfp4_index_key_and_auto_fp16_env_controls(monkeypatch: pytest.MonkeyPa
     assert index_key_bytes_per_token(128, tokens_per_block=32) == 256
     assert auto_fp16_gdp_state_enabled() is False
 
-    # Unsupported architectures (SM90, SM107, CPU) keep both flags off even when env vars are "1".
+    # SM90 keeps both flags off even when the environment enables them.
     monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
-    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
     assert nvfp4_index_key_enabled() is False
     assert index_key_bytes_per_token(128, tokens_per_block=32) == 256
     assert auto_fp16_gdp_state_enabled() is False
 
     # Disaggregated servers keep auto GDP state in FP32 so context and generation layouts agree.
-    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
     auto_cache = KvCacheConfig(mamba_ssm_cache_dtype="auto")
     fp32_cache = KvCacheConfig(mamba_ssm_cache_dtype="float32")
     probe = object()
@@ -429,7 +430,6 @@ def _stub_replay_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", raising=False)
     monkeypatch.delenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY_CHECKPOINT", raising=False)
     monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
-    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=0: (10, 3))
@@ -444,6 +444,7 @@ def test_constructor_fp16_promotion_refusal_exemptions_and_index_key_gating(
     from types import SimpleNamespace
 
     cm_mod, replay_mod = _stub_replay_env(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=0: (10, 7))
     captured = {}
 
     def fake_super_init(self, *args, **kwargs):

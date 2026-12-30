@@ -794,6 +794,20 @@ def _run_mpi_worker() -> None:
     _assert_nvfp4_unswizzled_close(wq_wide, wsf_wide, rwq, rwsf, float(inv_s.item()))
     assert torch.equal(wi_wide.cpu(), rwi.cpu())
     torch.testing.assert_close(wwt_wide.cpu(), rww.cpu(), atol=0.0, rtol=0.0)
+    if world == 4 and torch.cuda.get_device_capability(device) == (10, 7):
+        # MV2-EXCEPTION(unit-test): the wide FP8 path failed at the publisher FFI in #24567.
+        partials = [
+            torch.full((sum(w_sizes), wide_lat), float(r + 1), device=device) for r in range(world)
+        ]
+        weight = torch.linspace(-1, 1, wide_lat, dtype=torch.bfloat16, device=device)
+        actual, codes = dep_lamport_reducescatter_ragged_rmsnorm_fp8(
+            partials[rank], w_sizes, weight, 1e-6, fp8_s, wide_rlam, wire_bf16=True
+        )
+        expected, ref_codes = dep_lamport_reducescatter_ragged_rmsnorm_fp8.reference(
+            partials, w_sizes, weight, 1e-6, fp8_s, rank, wire_bf16=True
+        )
+        torch.testing.assert_close(actual, expected)
+        _assert_fp8_equal(codes, ref_codes)
     wide_rlam.close(mapping)
     small_rlam = k_lam.build_dep_lamport_ragged(mapping, lat, topk, 1, world, device)
     assert all(comm.allgather(small_rlam is not None))

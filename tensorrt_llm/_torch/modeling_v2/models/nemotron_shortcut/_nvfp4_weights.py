@@ -47,6 +47,17 @@ class Projection:
     def is_bank(self) -> bool:
         return len(self.shape) == 3
 
+    def is_replicated_tp_part(self, tp_size: int, heads_kv_global: int) -> bool:
+        """Check the source windows of one part, not the combined projection."""
+        if tp_size <= 1 or self.is_bank:
+            return False
+        if self.windows and all(src is None for src, _ in self.windows):
+            return True
+        # Adjacent ranks can share a KV head even when Q has a distinct window per rank.
+        return heads_kv_global < tp_size and self.source.endswith(
+            (".k_proj.weight", ".v_proj.weight")
+        )
+
     @property
     def suffixes(self) -> tuple[str, ...]:
         if self.algorithm == "BF16" or self.quantize_from_bf16:
@@ -569,34 +580,5 @@ def load(model: Any, weights: Mapping[str, Any]) -> None:
     head.inv_input_scale.copy_(head.input_scale.reciprocal())
     head.kv_scales.fill_(1)
     head.inv_kv_scales.fill_(1)
-    place_weights_die_alternating(model)
     if head.weight.is_cuda:
         torch.cuda.current_stream(head.weight.device).synchronize()
-
-
-def place_weights_die_alternating(model: Any) -> None:
-    """Pre-warm SM107 die table and remap NVFP4 expert banks onto 2 MiB dual-die HBM4 pages."""
-    from .kernels.rubin_tcgen05 import (
-        die_alternating_place,
-        rubin_die_locality_enabled,
-        sm_die_info_tensor,
-    )
-
-    core = model.model
-    if not core.w:
-        return
-    dev = next(iter(core.w.values())).device
-    if not dev.type == "cuda" or not rubin_die_locality_enabled(dev):
-        return
-    sm_die_info_tensor(dev)
-    for parts in core.projections.values():
-        for part in parts:
-            if part.is_bank and part.algorithm == "NVFP4":
-                prefix = part.name.removesuffix("experts_up").removesuffix("experts_down")
-                eplb = core.expert_placements.get(prefix)
-                if eplb is not None and eplb.online:
-                    continue
-                param = core.w[part.name]
-                if param.is_cuda:
-                    param.data = die_alternating_place(param.data)
-    torch.cuda.current_stream(dev).synchronize()

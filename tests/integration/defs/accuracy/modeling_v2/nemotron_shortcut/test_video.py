@@ -8,6 +8,7 @@ import pytest
 from PIL import Image
 
 from tensorrt_llm import SamplingParams
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm.inputs.multimodal_data import VideoData
 
 from ._engine import shared_precision_params, shortcut_text_engine
@@ -104,21 +105,18 @@ def test_evs_conditioned_video(model_root, precision_tp, rate, record_property):
             "enable_block_reuse": False,
         },
     ) as llm:
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "video"},
-                    {
-                        "type": "text",
-                        "text": "Is the foreground subject a person or a cat? Answer with one word.",
-                    },
-                ],
-            }
-        ]
-        prompt = llm.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
-        )
+        # Check the Rubin image path with the same labels and model load as the EVS video case.
+        modalities = ("video", "image") if rate and archs.is_sm107() else ("video",)
+        question = "Is the foreground subject a person or a cat? Answer with one word."
+        prompts = {}
+        for modality in modalities:
+            content = [{"type": modality}, {"type": "text", "text": question}]
+            prompts[modality] = llm.tokenizer.apply_chat_template(
+                [{"role": "user", "content": content}],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
         assets = Path(__file__).resolve().parents[6] / "examples/visual_gen"
         for name, filename in (
             ("cat", "cat_piano.png"),
@@ -131,11 +129,13 @@ def test_evs_conditioned_video(model_root, precision_tp, rate, record_property):
             frames = np.stack([np.roll(frame, shift, axis=1) for shift in range(8)])
             video = VideoData(frames=frames, metadata={"fps": 2.0, "total_num_frames": 8})
             sampling = SamplingParams(temperature=0, top_k=1, max_tokens=16)
-            output = llm.generate(
-                {"prompt": prompt, "multi_modal_data": {"video": [video]}},
-                sampling,
-            )
-            reply = output.outputs[0]
-            record_property(f"{name}_video", (reply.text, list(reply.token_ids)))
             labels = {"person", "woman", "human"} if name == "person" else {"cat", "kitten"}
-            assert reply.text.strip().casefold().rstrip(".!") in labels, reply.text
+            for modality, prompt in prompts.items():
+                item = video if modality == "video" else image
+                output = llm.generate(
+                    {"prompt": prompt, "multi_modal_data": {modality: [item]}},
+                    sampling,
+                )
+                reply = output.outputs[0]
+                record_property(f"{name}_{modality}", (reply.text, list(reply.token_ids)))
+                assert reply.text.strip().casefold().rstrip(".!") in labels, (modality, reply.text)

@@ -45,7 +45,7 @@ class Nvfp4Sm107Decoder(ShortcutDecoder):
         # disaggregated servers run only prefills and skip decode-row autotuning.
         ctx_only = os.getenv("TRTLLM_DISAGG_ROLE") == "context"
         self.nvfp4_low_m = not self.batch_invariant and not ctx_only and nvfp4_low_m_available()
-        self.merge_fp8_inputs = not self.batch_invariant and not ctx_only
+        self.merge_fp8_inputs = not self.batch_invariant and not ctx_only and self.tp_size <= 1
 
     def _declare_matrix(
         self,
@@ -66,12 +66,18 @@ class Nvfp4Sm107Decoder(ShortcutDecoder):
     def _matrix_view(self, name: str) -> Any:
         if name not in self.projections:
             return super()._matrix_view(name)
-        parts = [part.view(self.w) for part in self.projections[name]]
-        for part in parts:
+        parts = []
+        for spec in self.projections[name]:
+            part = spec.view(self.w, fp8_cls=Fp8Projection, nvfp4_cls=Nvfp4Projection)
             if isinstance(part, (Fp8Projection, Nvfp4Projection)) and part.weight.dim() == 2:
-                part.low_m = self.nvfp4_low_m
-                part.high_m_preq = self.nvfp4_low_m and ("shared" not in name)
-                part.deterministic = self.batch_invariant
+                # Independent K splits can round the same replicated output to different BF16 bits.
+                replicated = spec.is_replicated_tp_part(self.tp_size, self.heads_kv_global)
+                part.low_m = self.nvfp4_low_m and not replicated
+                part.high_m_preq = part.low_m and "shared" not in name
+                part.deterministic = self.batch_invariant or replicated
+                if isinstance(part, Nvfp4Projection):
+                    part.fixed_cutlass = replicated
+            parts.append(part)
         view = parts[0] if len(parts) == 1 else parts
         return bind_projection(view) if len(self.logical_shapes[name]) == 2 else view
 
@@ -107,7 +113,7 @@ class Nvfp4Sm107Decoder(ShortcutDecoder):
 
     def _merge_input_projections(self, views: dict[str, Any]) -> None:
         """Merge FP8 QKV and index projections when they share one input scale."""
-        if not self.merge_fp8_inputs:
+        if not self.merge_fp8_inputs or self.tp_size > 1:
             return
         qkv_bound, idx_bound = views.get("qkv"), views.get("idx")
         qkv_parts = self._fp8_parts(qkv_bound)
@@ -153,7 +159,12 @@ class Nvfp4Sm107Decoder(ShortcutDecoder):
     ) -> torch.Tensor:
         up_kw = getattr(up, "keywords", None)
         up_weight = up_kw.get("weight") if isinstance(up_kw, dict) else up
-        if self.nvfp4_low_m and not lora_params and isinstance(up_weight, Nvfp4Projection):
+        if (
+            self.nvfp4_low_m
+            and not lora_params
+            and isinstance(up_weight, Nvfp4Projection)
+            and up_weight.low_m
+        ):
             h, h_q = up_weight.apply(x, quantized=x_q, relu2_clamp=self.clamp, plan=plan_down)
             return tp_reduce(self._adapted_mm(h, down, "down", layer, lora_params, quantized=h_q))
         return super()._mlp(

@@ -29,7 +29,8 @@ from ..kernels.rubin_tcgen05 import (
 from ..moe import clamped_relu2_q, grouped_quantized_experts, soft_clamped_relu2
 from ..ops.gemm.fp8 import fp8_projection
 from ..ops.gemm.fp8_merged_gemm import fp8_merged_gemm
-from ..ops.gemm.nvfp4 import nvfp4_masked_gemm
+from ..ops.gemm.fp8_preq import fp8_preq_projection
+from ..ops.gemm.nvfp4 import nvfp4_fixed_cutlass_gemm, nvfp4_masked_gemm
 from ..ops.gemm.nvfp4_low_m_gemm import build_activation_table as _build_nvfp4_activation_table
 from ..ops.gemm.nvfp4_low_m_gemm import nvfp4_low_m_gemm
 from ..ops.gemm.nvfp4_preq_low_m_gemm import nvfp4_preq_low_m_gemm
@@ -360,6 +361,10 @@ class Fp8Projection:
             return x.new_empty((0, self.weight.shape[0]))
         x = x.contiguous()
         if self.deterministic:
+            if quantized is not None:
+                return fp8_preq_projection(
+                    quantized, self.weight, self.input_scale, self.weight_scale, out_dtype=x.dtype
+                )
             return fp8_projection(x, self.weight, self.input_scale, self.weight_scale)
         if self.low_m:
             sm107_out = _tuned_sm107_fp8_low_m(
@@ -519,6 +524,7 @@ class Nvfp4Projection:
     low_m: bool = False
     high_m_preq: bool = False
     deterministic: bool = False
+    fixed_cutlass: bool = False
 
     def apply(
         self,
@@ -592,7 +598,11 @@ class Nvfp4Projection:
                 packed, scales = fp4_quantize(x, self.inverse_input_scale, 16)
         fused = out is not None and fuse_clamp is not None
         if out is None:
-            if self.deterministic:
+            if self.fixed_cutlass:
+                out = nvfp4_fixed_cutlass_gemm(
+                    packed, self.weight, scales, self.block_scales, self.alpha, out_dtype
+                )
+            elif self.deterministic:
                 out = nvfp4_gemm(
                     packed, self.weight, scales, self.block_scales, self.alpha, out_dtype
                 )

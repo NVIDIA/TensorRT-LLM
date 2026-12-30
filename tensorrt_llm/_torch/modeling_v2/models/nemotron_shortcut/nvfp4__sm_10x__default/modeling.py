@@ -61,30 +61,21 @@ class Nvfp4Decoder(ShortcutDecoder):
         for part in parts:
             part.declare(weights, P)
 
-    def _is_replicated_tp_part(self, spec: Any) -> bool:
-        """Return True when a 2-D projection part is duplicated across TP ranks."""
-        if self.tp_size <= 1:
-            return False
-        if bool(spec.windows) and all(window is None for window, _ in spec.windows):
-            return True
-        return spec.source.endswith((".k_proj.weight", ".v_proj.weight")) and (
-            self.heads_kv_global < self.tp_size
-        )
-
     def _matrix_view(self, name: str) -> Any:
         if name not in self.projections:
             return super()._matrix_view(name)
-        specs = self.projections[name]
-        parts = [spec.view(self.w) for spec in specs]
-        for spec, part in zip(specs, parts, strict=True):
+        parts = []
+        for spec in self.projections[name]:
+            part = spec.view(self.w, fp8_cls=Fp8Projection, nvfp4_cls=Nvfp4Projection)
             if isinstance(part, Nvfp4Projection) and part.weight.dim() == 2:
-                replicated = self._is_replicated_tp_part(spec)
+                replicated = spec.is_replicated_tp_part(self.tp_size, self.heads_kv_global)
                 part.low_m = self.nvfp4_low_m and not replicated
                 part.high_m_preq = part.low_m and ("shared" not in name)
                 part.deterministic = self.batch_invariant or replicated
                 part.fixed_cutlass = replicated
                 part.enable_pdl = self.enable_pdl
                 part.fi_gemm_eligible = nvfp4_fi_gemm_device_supported(part.weight.device)
+            parts.append(part)
         view = parts[0] if len(parts) == 1 else parts
         return bind_projection(view) if len(self.logical_shapes[name]) == 2 else view
 

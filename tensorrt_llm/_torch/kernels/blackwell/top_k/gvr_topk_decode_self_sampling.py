@@ -159,15 +159,22 @@ def fused_canonical_store(
     layer_off: cutlass.Int32 = cutlass.Int32(0),
     bs_shift: cutlass.Constexpr = 0,
 ):
-    active = min(fk, blk, 512)
-    items = fk // active
-    log_k = fk.bit_length() - 1  # Python int: hoisted out of the dynamic region below
+    # The shuffle mask names a full warp. Pad short rows in registers, not in staging.
+    sort_k = max(fk, 32)
+    active = min(sort_k, blk, 512)
+    items = sort_k // active
+    log_k = sort_k.bit_length() - 1
     cute.arch.barrier()
     if tid < cutlass.Int32(active):
         keys = cute.make_rmem_tensor((items,), cutlass.Uint32)
         next_keys = cute.make_rmem_tensor((items,), cutlass.Uint32)
-        for item in cutlass.range_constexpr(items):
-            keys[item] = cutlass.Uint32(staging[tid + cutlass.Int32(item * active)])
+        if cutlass.const_expr(fk < 32):
+            keys[0] = cutlass.Uint32(0xFFFFFFFF)
+            if tid < cutlass.Int32(fk):
+                keys[0] = cutlass.Uint32(staging[tid])
+        else:
+            for item in cutlass.range_constexpr(items):
+                keys[item] = cutlass.Uint32(staging[tid + cutlass.Int32(item * active)])
         for level in cutlass.range_constexpr(log_k):
             for step in cutlass.range_constexpr(level + 1):
                 distance = 1 << (level - step)
@@ -215,7 +222,11 @@ def fused_canonical_store(
                     layer_off,
                     bs_shift,
                 )
-            output[tid + cutlass.Int32(item * active)] = out_val
+            if cutlass.const_expr(fk < 32):
+                if tid < cutlass.Int32(fk):
+                    output[tid] = out_val
+            else:
+                output[tid + cutlass.Int32(item * active)] = out_val
     cute.arch.barrier()
 
 
@@ -11080,7 +11091,7 @@ class GvrMainKernel:
                                                 out[row, lbm_pos] = lbm_out
                         if lbm_use == cutlass.Int32(0):
                             if cutlass.const_expr(
-                                self.split
+                                self.split and self.fused_k >= 32
                             ):  # DET WIDE SORT: 1024-thread subgroup on the SPLIT merge CTA
                                 fused_canonical_store_wide(
                                     out_row,

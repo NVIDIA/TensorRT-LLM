@@ -237,6 +237,21 @@ def _check_replay(
         graph.reset()
 
 
+@pytest.mark.parametrize("k", [4, 12])
+@_rubin_gpu
+def test_deterministic_prefill_subwarp(k: int) -> None:
+    """A full-mask shuffle must not wait for lanes outside the top-K output."""
+    scores = torch.zeros((2, 4096), device="cuda", dtype=torch.float32)
+    scores[0, 1::2] = 1
+    scores[1, -k:] = 1
+    starts = torch.zeros(2, device="cuda", dtype=torch.int32)
+    ends = torch.full_like(starts, scores.shape[1])
+    out = torch.full((2, k), -1, device="cuda", dtype=torch.int32)
+    gvr.run_prefill(scores, starts, ends, out, deterministic=True)
+    expected = scores.argsort(descending=True, stable=True)[:, :k]
+    assert torch.equal(out.sort().values, expected.sort().values.int())
+
+
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("k,rows,n", [(512, 4, 262127), (1024, 16, 65539), (2048, 1, 131075)])
 @_rubin_gpu

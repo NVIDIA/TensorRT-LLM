@@ -9,24 +9,35 @@ from typing import Any
 
 import torch
 
-from .._nvfp4_weights import Projection as _BaseProjection
 from .._nvfp4_weights import load as _load_base
-from .._nvfp4_weights import place_weights_die_alternating
-from .._nvfp4_weights import plan_weights as _plan_base
-from .ops import Fp8Projection, Nvfp4Projection
+from .._nvfp4_weights import plan_weights as plan_weights
+from ..kernels.rubin_tcgen05 import (
+    die_alternating_place,
+    rubin_die_locality_enabled,
+    sm_die_info_tensor,
+)
 
 
-class _Sm107Projection(_BaseProjection):
-    def view(self, w: Mapping[str, torch.Tensor]) -> Fp8Projection | Nvfp4Projection:  # type: ignore[override]
-        return super().view(w, fp8_cls=Fp8Projection, nvfp4_cls=Nvfp4Projection)
-
-
-def plan_weights(model_config: Any):
-    manifest, shapes, projs = _plan_base(model_config)
-    wrapped = {k: [_Sm107Projection(**vars(p)) for p in parts] for k, parts in projs.items()}
-    return manifest, shapes, wrapped
-
-
+@torch.no_grad()
 def load(model: Any, weights: Mapping[str, Any]) -> None:
+    """Load the checkpoint, then place static NVFP4 expert banks on alternating dies."""
     _load_base(model, weights)
-    place_weights_die_alternating(model)
+    core = model.model
+    if not core.w:
+        return
+    dev = next(iter(core.w.values())).device
+    if dev.type != "cuda" or not rubin_die_locality_enabled(dev):
+        return
+    sm_die_info_tensor(dev)
+    for parts in core.projections.values():
+        for part in parts:
+            if not part.is_bank or part.algorithm != "NVFP4":
+                continue
+            prefix = part.name.removesuffix("experts_up").removesuffix("experts_down")
+            eplb = core.expert_placements.get(prefix)
+            if eplb is not None and eplb.online:
+                continue
+            param = core.w[part.name]
+            if param.is_cuda:
+                param.data = die_alternating_place(param.data)
+    torch.cuda.current_stream(dev).synchronize()

@@ -150,8 +150,8 @@ class DraftLayer:
         attn_in, attn_in_q = core._norm_rounded_q(x, weights["norm_in"], weights.get("plan_x"))
         use_pick_attn = (
             _MTP_PICK_ATTN
-            and md.num_contexts > 0
             and pick_rows is not None
+            and md.num_contexts > 0
             and core.nvfp4_kv
             and not core.batch_invariant
             and not torch.cuda.is_current_stream_capturing()

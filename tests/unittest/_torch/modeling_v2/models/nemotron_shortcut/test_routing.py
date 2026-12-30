@@ -211,7 +211,7 @@ def _route(
             1,
             1,
             (10, 7),
-            "nvfp4__sm_10x__default",
+            "nvfp4__sm_107__default",
         ),
         (
             QuantAlgo.MIXED_PRECISION,
@@ -220,7 +220,7 @@ def _route(
             2,
             2,
             (10, 7),
-            "nvfp4__sm_10x__default",
+            "nvfp4__sm_107__default",
         ),
         (
             QuantAlgo.MIXED_PRECISION,
@@ -229,7 +229,7 @@ def _route(
             4,
             2,
             (10, 7),
-            "nvfp4__sm_10x__default",
+            "nvfp4__sm_107__default",
         ),
         (None, None, "auto", 8, 2, (9, 0), "bf16__sm_90__default"),
         (QuantAlgo.MXFP8, None, "auto", 4, 2, (9, 0), "mxfp8__sm_90__default"),
@@ -891,6 +891,7 @@ def test_sm107_retains_nvfp4_kv_cache_for_nvfp4_target(
         settings=settings,
         disable_mm_encoder=media,
     )
+    assert target_cls.__module__.split(".")[-2] == "nvfp4__sm_107__default"
     assert getattr(target_cls, "supports_nvfp4_kv_cache", False) is True
     assert not getattr(_route(None, 4, 2, capability=(10, 7)), "supports_nvfp4_kv_cache", False)
     assert not getattr(

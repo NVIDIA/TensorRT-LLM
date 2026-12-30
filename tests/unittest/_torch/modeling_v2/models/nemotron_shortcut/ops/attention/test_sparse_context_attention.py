@@ -45,19 +45,32 @@ def _assert_rowwise_close(out: torch.Tensor, ref: torch.Tensor, rel_tol: float =
         assert float(err.max()) < rel_tol, f"max rowwise relative L2 error {float(err.max()):.2e}"
 
 
-def _selection(lengths, gen):
+def _selection(lengths, gen, topk):
     rows = []
     for n in lengths:
-        chosen = torch.randperm(n, generator=gen, device=DEV)[:TOPK]
-        row = torch.full((TOPK,), -1, dtype=torch.int32, device=DEV)
+        chosen = torch.randperm(n, generator=gen, device=DEV)[:topk]
+        row = torch.full((topk,), -1, dtype=torch.int32, device=DEV)
         row[: chosen.numel()] = chosen.to(torch.int32)
         rows.append(row)
     return torch.stack(rows)
 
 
-@pytest.mark.parametrize("cell", cute_attention.sparse_context_attention.CELLS, ids=lambda c: c.why)
-def test_sparse_context_attention_certified_cells(cell, certifying):  # noqa: F811
-    certifying(cute_attention.sparse_context_attention)
+@pytest.mark.parametrize(
+    "op,cell",
+    [
+        pytest.param(op, cell, id=cell.why)
+        for op in (
+            cute_attention.sparse_context_attention,
+            cute_attention.fused_sparse_context_attention,
+        )
+        for cell in op.CELLS
+    ],
+)
+def test_sparse_context_attention_certified_cells(op, cell, certifying):  # noqa: F811
+    fused = op is cute_attention.fused_sparse_context_attention
+    if fused and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("Fused context packing requires SM107")
+    certifying(op)
     spec = cell.spec
     heads, kv_heads = spec["heads"], spec["kv_heads"]
     starts, new_rows = list(spec["prefix"]), list(spec["rows"])
@@ -80,24 +93,33 @@ def test_sparse_context_attention_certified_cells(cell, certifying):  # noqa: F8
 
     row0, size, kv_base = t(row0), t(size), t(kv_base)
     length = t(lengths)
-    indices = _selection(lengths, gen)
+    indices = _selection(lengths, gen, spec.get("topk", TOPK))
+    kv = (torch.randn(2, sum(kv_lengths), kv_heads, D, device=DEV, generator=gen) * 0.5).half()
+    pad = int(fused and kv_heads > 1)
+    q = torch.randn(len(lengths), heads * kv_heads + pad, D, device=DEV, generator=gen)
+    q = q.to(torch.bfloat16)[:, : heads * kv_heads]
+    scales = torch.tensor([1.0, 0.5, 0.25], dtype=torch.float32, device=DEV)
+    out = torch.empty_like(q)
+    if fused:
+        args = (q, kv, scales, row0, size, kv_base, indices, length, max(lengths), D**-0.5)
+        ref = op.reference(*args, out, use_pdl=spec["pdl"])
+        op(*args, out, use_pdl=spec["pdl"])
+        _assert_rowwise_close(out, ref)
+        return
+
     words = (max(lengths) + 31) // 32
     bits = torch.empty(len(lengths), words, dtype=torch.int32, device=DEV)
     scratch = torch.empty(row0.numel(), 2 * words, dtype=torch.int32, device=DEV)
     union = torch.empty(row0.numel(), words * 32, dtype=torch.int32, device=DEV)
     count = torch.empty(row0.numel(), dtype=torch.int32, device=DEV)
     index_union(indices, length, row0, size, bits, scratch, union, count)
-    kv = (torch.randn(2, sum(kv_lengths), kv_heads, D, device=DEV, generator=gen) * 0.5).half()
-    q = torch.randn(len(lengths), heads * kv_heads, D, device=DEV, generator=gen).to(torch.bfloat16)
-    scales = torch.tensor([1.0, 0.5, 0.25], dtype=torch.float32, device=DEV)
-    out = torch.empty_like(q)
     args = (q, kv, scales, row0, size, kv_base, union, count, bits, D**-0.5)
-    cute_attention.sparse_context_attention(*args, out)
-    ref = cute_attention.sparse_context_attention.reference(*args, out)
+    ref = op.reference(*args, out)
+    op(*args, out)
     _assert_rowwise_close(out, ref)
     order = torch.arange(row0.numel() - 1, -1, -1, device=DEV)
     reordered = torch.empty_like(q)
-    cute_attention.sparse_context_attention(
+    op(
         q,
         kv,
         scales,

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import itertools
-import math
 import os
 import weakref
 from dataclasses import dataclass
@@ -52,8 +51,6 @@ _SCORE_COLS = 64
 _PREFILL_SCORE_BYTES_ENV = int(os.environ.get("TLLM_SHORTCUT_PREFILL_SCORE_BYTES", "0"))
 _PREFILL_SCORE_BYTES = 1 << 30
 _LARGE_GPU_PREFILL_SCORE_BYTES = 6 << 30
-# Diagnostic A/B switch (default on): fuse context index union and pack into one launch on SM107.
-_SM107_FUSED_UNION_PACK = os.environ.get("TLLM_SHORTCUT_SM107_FUSED_UNION_PACK", "1") != "0"
 _DECODE_SCORE_BYTES = 1400 * (1 << 20)
 _UNION_BLOCK_N = 64
 _CONTEXT_BLOCK_N = 128
@@ -63,7 +60,8 @@ _DENSE_KV_ALL_TOKENS = 1 << 19
 _DENSE_KV_TOKENS = 1 << 21
 
 
-def _logits_stride(width: int, align: int, sm107: bool) -> int:
+def _logits_stride(width: int, fp16: bool, sm107: bool) -> int:
+    align = (64 if fp16 else 32) if sm107 else (8 if fp16 else 4)
     w = triton.cdiv(width, align) * align
     if sm107 and width >= 4096 and (w // align) % 2 == 0:
         w += align
@@ -129,6 +127,7 @@ class _Tiles:
     kv_base: torch.Tensor | None = None
     block_n: int = _UNION_BLOCK_N
     items: bool = False
+    fused: bool = False
 
 
 _PER_ROW_TILES = _Tiles(None, None, None, 1, per_row=True)
@@ -343,8 +342,6 @@ class IndexPlan:
         self.buffers = buffers
         self.batch_invariant = batch_invariant
         self.verify_width = verify_width
-        self.heads_per_kv = 1
-        self.head_dim = 0
         self.context_rows = context_rows
         self.decode_split = decode_split
         self.fp16_logits = fp16_logits
@@ -463,13 +460,9 @@ class IndexPlan:
             rows = slice(work.start, work.end)
             if self.buffers is None:
                 l_dtype = torch.float16 if self.fp16_logits else torch.float32
-                sm107_q = archs.is_sm107(q.device)
-                l_align = (
-                    (64 if self.fp16_logits else 32) if sm107_q else (8 if self.fp16_logits else 4)
-                )
                 logits = torch.empty(
                     work.end - work.start,
-                    _logits_stride(work.width, l_align, sm107_q),
+                    _logits_stride(work.width, self.fp16_logits, archs.is_sm107(q.device)),
                     dtype=l_dtype,
                     device=q.device,
                 )[:, : work.width]
@@ -549,63 +542,36 @@ class IndexPlan:
             q_p = q if q_picked is not None else q.index_select(0, pick_rows)
             reqs_p = self.requests.index_select(0, pick_rows)
             lens_p = self.lengths.index_select(0, pick_rows)
-            max_len_p = max((w.width for w in self.passes), default=0) or int(lens_p.max().item())
+            # Without a score pass the plan already fits every causal key in top-k.
+            max_len_p = max((w.width for w in self.passes), default=self.topk)
             if max_len_p <= self.topk:
                 cols = torch.arange(self.topk, dtype=torch.int32, device=q.device)
                 sel_p = torch.where(cols[None, :] < lens_p[:, None], cols[None, :], -1)
             else:
                 iq_p = index_q if iq_picked else index_q.index_select(0, pick_rows)
-                use_f16 = (
-                    self.layout.nvfp4_index
-                    and max_len_p >= _FP16_INDEX_MIN_SEQ
-                    and not self.batch_invariant
-                )
-                l_dtype = torch.float16 if use_f16 else torch.float32
-                l_align = 64 if use_f16 else 32
-                l_stride = _logits_stride(max_len_p, l_align, archs.is_sm107(q.device))
+                l_dtype = torch.float16 if self.fp16_logits else torch.float32
+                l_stride = _logits_stride(max_len_p, self.fp16_logits, archs.is_sm107(q.device))
                 logits_p = torch.empty((m, l_stride), dtype=l_dtype, device=q.device)[:, :max_len_p]
                 splits_p = min(
                     triton.cdiv(16 * 212, max(1, m)), triton.cdiv(max_len_p, _SCORE_COLS)
                 )
-                if self.layout.nvfp4_index:
-                    t_row0 = torch.arange(m, dtype=torch.int32, device=q.device)
-                    t_rows = torch.ones((m,), dtype=torch.int32, device=q.device)
-                    index_scores_nvfp4(
-                        iq_p,
-                        self.layout.views[layer],
-                        self.offsets[:, 0],
-                        self.layout.slot_scale,
-                        reqs_p,
-                        lens_p,
-                        t_row0,
-                        t_rows,
-                        logits_p,
-                        splits_p,
-                        8,
-                        is_decode=True,
-                    )
-                else:
-                    t_row0 = torch.arange(0, m, _DECODE_ROWS, dtype=torch.int32, device=q.device)
-                    t_rows = torch.minimum(
-                        torch.full_like(t_row0, _DECODE_ROWS),
-                        torch.tensor(m, dtype=torch.int32, device=q.device) - t_row0,
-                    )
-                    index_scores(
-                        iq_p,
-                        self.layout.views[layer],
-                        self.offsets[:, 0],
-                        self.layout.slot_scale,
-                        reqs_p,
-                        lens_p,
-                        t_row0,
-                        t_rows,
-                        logits_p,
-                        splits_p,
-                        _DECODE_ROWS,
-                    )
+                # Both scorers use the first row's page table for the entire tile.
+                # Adjacent picked rows can belong to different requests.
+                self._score_pass(
+                    layer,
+                    iq_p,
+                    reqs_p,
+                    lens_p,
+                    torch.arange(m, dtype=torch.int32, device=q.device),
+                    torch.ones(m, dtype=torch.int32, device=q.device),
+                    logits_p,
+                    splits_p,
+                    8 if self.layout.nvfp4_index else _DECODE_ROWS,
+                    is_decode=True,
+                )
                 sel_p = torch.empty((m, self.topk), dtype=torch.int32, device=q.device)
-                if self.batch_invariant and not use_f16:
-                    index_topk_rows(logits_p, lens_p, sel_p)
+                if self.batch_invariant:
+                    _run_sorted_topk(logits_p, lens_p, sel_p)
                 else:
                     _run_unsorted_topk(logits_p, lens_p, sel_p, None)
             flat_p = self.nvfp4_sparse_gqa(
@@ -694,29 +660,12 @@ class IndexPlan:
         k_data, v_data, k_scales, v_scales = planes[:4]
         out: torch.Tensor | None = None
         scale = head_dim**-0.5
-        decoded = q_items = None
+        decoded = None
         if self.dense_kv is not None and (
             self.causal_tiles is not None
             or any(work.attn is not None and work.attn.items for work in self.passes)
         ):
             dense = self.dense_kv
-            max_item_end = max(
-                (work.end for work in self.passes if work.attn is not None and work.attn.items),
-                default=0,
-            )
-            natural = max_item_end > 0
-            if natural:
-                if (
-                    q.device.type == "cuda"
-                    and torch.cuda.get_device_capability(q.device) == archs.SM_107
-                ):
-                    from .kernels.attention.fast_cast import fast_bf16_to_fp16_contiguous
-
-                    q_items = fast_bf16_to_fp16_contiguous(q[:max_item_end])
-                else:
-                    q_items = q[:max_item_end].to(
-                        torch.float16, memory_format=torch.contiguous_format
-                    )
             decoded = decode_kv_nvfp4(
                 k_data,
                 v_data,
@@ -728,7 +677,7 @@ class IndexPlan:
                 dense.bases,
                 dense.total,
                 dense.max_length,
-                natural,
+                self.causal_tiles is None,
             )
         tiles = self.causal_tiles
         if tiles is not None:
@@ -757,13 +706,11 @@ class IndexPlan:
         if self.buffers is None and self.passes:
             step_scratch = getattr(self, "_step_scratch", None)
             if step_scratch is None:
-                use_f16 = self.fp16_logits
-                l_dtype = torch.float16 if use_f16 else torch.float32
+                l_dtype = torch.float16 if self.fp16_logits else torch.float32
                 sm107_q = archs.is_sm107(q.device)
-                l_align = (64 if use_f16 else 32) if sm107_q else (8 if use_f16 else 4)
                 max_n = max(w.end - w.start for w in self.passes)
                 max_logits_elems = max(
-                    (w.end - w.start) * _logits_stride(w.width, l_align, sm107_q)
+                    (w.end - w.start) * _logits_stride(w.width, self.fp16_logits, sm107_q)
                     for w in self.passes
                 )
                 max_bits_elems = 0
@@ -772,7 +719,7 @@ class IndexPlan:
                 max_union_tiles = 0
                 for w in self.passes:
                     wt = w.attn
-                    if wt.per_row:
+                    if wt.per_row or wt.fused:
                         continue
                     wn = w.end - w.start
                     w_tiles = wt.row0.numel()
@@ -799,7 +746,6 @@ class IndexPlan:
                     torch.empty(max_union_tiles, dtype=torch.int32, device=q.device)
                     if max_union_tiles
                     else None,
-                    l_align,
                 )
                 self._step_scratch = step_scratch
             (
@@ -810,7 +756,6 @@ class IndexPlan:
                 step_scr,
                 step_union,
                 step_ucnt,
-                l_align,
             ) = step_scratch
 
         for work in self.passes:
@@ -821,8 +766,7 @@ class IndexPlan:
             buffers = self.buffers
             if buffers is None:
                 sm107_q = archs.is_sm107(q.device)
-                eff_align = (64 if self.fp16_logits else 32) if sm107_q else l_align
-                aligned_w = _logits_stride(work.width, eff_align, sm107_q)
+                aligned_w = _logits_stride(work.width, self.fp16_logits, sm107_q)
                 logits = step_logits[: n * aligned_w].view(n, aligned_w)[:, : work.width]
                 indices = step_indices[:n]
                 row_starts = zero_rs[:n]
@@ -834,16 +778,6 @@ class IndexPlan:
                 sp = self.decode_split
                 n_local = sp.own_rows.numel()
                 iq_local = index_q.index_select(0, sp.own_rows)
-                sp_bm = (
-                    8
-                    if (
-                        self.layout.nvfp4_index
-                        and work.block_m == _DECODE_ROWS
-                        and archs.is_sm107(index_q.device)
-                        and (n_local // max(1, sp.tile_starts.numel())) <= 8
-                    )
-                    else work.block_m
-                )
                 self._score_pass(
                     layer,
                     iq_local,
@@ -853,7 +787,7 @@ class IndexPlan:
                     sp.tile_sizes,
                     logits[:n_local],
                     sp.splits,
-                    sp_bm,
+                    work.block_m,
                     is_decode=True,
                 )
                 _run_unsorted_topk(logits[:n_local], sp.lengths, indices[:n_local], None)
@@ -874,17 +808,6 @@ class IndexPlan:
                 )
                 return result.flatten(1), None
 
-            dec_bm = (
-                8
-                if (
-                    work.is_decode
-                    and self.layout.nvfp4_index
-                    and work.block_m == _DECODE_ROWS
-                    and archs.is_sm107(index_q.device)
-                    and (n // max(1, work.tile_starts.numel())) <= 8
-                )
-                else work.block_m
-            )
             self._score_pass(
                 layer,
                 index_q[rows],
@@ -894,7 +817,7 @@ class IndexPlan:
                 work.tile_sizes,
                 logits[:n],
                 work.splits,
-                dec_bm,
+                work.block_m,
                 is_decode=work.is_decode,
             )
             _run_unsorted_topk(logits[:n], lengths, indices, None if work.is_decode else row_starts)
@@ -938,73 +861,25 @@ class IndexPlan:
 
             if out is None:
                 out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+            if tiles.fused:
+                _context_kernel.fused_sparse_context_attention(
+                    q[rows],
+                    decoded,
+                    planes[4],
+                    tiles.row0,
+                    tiles.rows,
+                    tiles.kv_base,
+                    indices,
+                    lengths,
+                    work.width,
+                    scale,
+                    out[rows],
+                    use_pdl=self.enable_pdl,
+                )
+                continue
             words = triton.cdiv(work.width, 32)
             num_tiles = tiles.row0.numel()
             union_count = step_ucnt[:num_tiles]
-            item_rows = _context_kernel.rows_per_item(self.heads_per_kv) if tiles.items else 0
-            if (
-                tiles.items
-                and _SM107_FUSED_UNION_PACK
-                and q.device.type == "cuda"
-                and torch.cuda.get_device_capability(q.device) == archs.SM_107
-            ):
-                from .kernels.attention.fused_context_union_pack import (
-                    fused_context_union_pack,
-                    supports_fused_union_pack,
-                )
-                from .kernels.attention.sparse_context_attention import _BN as _SCTX_BN
-
-                if supports_fused_union_pack(item_rows, self.topk):
-                    tiles_cap = max(
-                        1, triton.cdiv(min(words * 32, tiles.max_rows * self.topk), _SCTX_BN)
-                    )
-                    k_rows = torch.empty(
-                        (num_tiles, tiles_cap * _SCTX_BN), dtype=torch.int32, device=q.device
-                    )
-                    v_rows = torch.empty_like(k_rows)
-                    mask = torch.empty(
-                        (num_tiles, tiles_cap * item_rows * 4), dtype=torch.int32, device=q.device
-                    )
-                    n_tiles_t = torch.empty((num_tiles,), dtype=torch.int32, device=q.device)
-                    fused_context_union_pack(
-                        indices[:n, : self.topk],
-                        lengths,
-                        tiles.row0,
-                        tiles.rows,
-                        tiles.kv_base,
-                        k_rows,
-                        v_rows,
-                        mask,
-                        n_tiles_t,
-                        decoded.shape[2],
-                        decoded.shape[1] * decoded.shape[2],
-                        item_rows,
-                        max_width=work.width,
-                    )
-                    q_sub = q_items[rows].view(n, -1)
-                    out_sub = out[rows].view(n, -1)
-                    scale_log2 = scale * math.log2(math.e)
-                    fn = _context_kernel.compiled(self.heads_per_kv, self.head_dim)
-                    for h_kv in range(decoded.shape[2]):
-                        col = slice(
-                            h_kv * self.heads_per_kv * self.head_dim,
-                            (h_kv + 1) * self.heads_per_kv * self.head_dim,
-                        )
-                        fn(
-                            q_sub[:, col],
-                            out_sub[:, col],
-                            decoded.data_ptr() + h_kv * self.head_dim * decoded.element_size(),
-                            tiles.row0,
-                            tiles.rows,
-                            k_rows,
-                            v_rows,
-                            mask,
-                            n_tiles_t,
-                            planes[4],
-                            num_tiles,
-                            scale_log2,
-                        )
-                    continue
             bits = step_bits[: n * words].view(n, words)
             scratch = step_scr[: num_tiles * 2 * words].view(num_tiles, 2 * words)
             cap = min(words * 32, tiles.max_rows * self.topk)
@@ -1024,7 +899,7 @@ class IndexPlan:
             )
             if tiles.items:
                 _context_kernel.sparse_context_attention(
-                    q_items[rows],
+                    q[rows],
                     decoded,
                     planes[4],
                     tiles.row0,
@@ -1187,12 +1062,9 @@ class IndexState:
         logits_dtype = torch.float16 if use_fp16_logits else torch.float32
         logits_elem = 2 if use_fp16_logits else 4
         sm107_dev = archs.is_sm107(device)
-        logits_align = (64 if sm107_dev else 8) if use_fp16_logits else (32 if sm107_dev else 4)
-        score_rows = max(
-            1,
-            min(rows, max_width),
-            min(rows, _DECODE_SCORE_BYTES // (logits_elem * width)),
-        )
+        logits_stride = _logits_stride(width, use_fp16_logits, sm107_dev)
+        # A request wider than the buffer uses the unit-row tiles in decode_plan.
+        score_rows = max(1, min(rows, _DECODE_SCORE_BYTES // (logits_elem * logits_stride)))
         from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host import (
             warmup_prefill,
         )
@@ -1214,7 +1086,6 @@ class IndexState:
                     warmup_varlen,
                 )
 
-                logits_stride = _logits_stride(width, logits_align, sm107_dev)
                 max_warm_rows = min(rows, score_rows, 512)
                 warm_rows = sorted(
                     {
@@ -1287,7 +1158,7 @@ class IndexState:
             else torch.empty(1, rows, 2, self.topk, dtype=torch.int32, device=device),
             torch.empty(
                 score_rows,
-                _logits_stride(width, logits_align, sm107_dev),
+                logits_stride,
                 dtype=logits_dtype,
                 device=device,
             )[:, :width],
@@ -1375,6 +1246,7 @@ class IndexState:
             self.head_dim,
             device.index,
             self.enable_pdl,
+            self.topk,
         )
         ok = _WARMED.get(key)
         if ok is None:
@@ -1386,12 +1258,9 @@ class IndexState:
                     self.kv_heads,
                     self.head_dim,
                     device,
+                    topk=self.topk,
                     use_pdl=self.enable_pdl,
                 )
-                if archs.is_sm107(device):
-                    from .kernels.attention.fused_context_union_pack import warm_fused_union_pack
-
-                    warm_fused_union_pack(self.item_rows, self.topk)
                 ok = True
             except (RuntimeError, ValueError, ImportError, triton.OutOfResources) as error:
                 ok = False
@@ -1401,6 +1270,12 @@ class IndexState:
                 )
             _WARMED[key] = ok
         return ok
+
+    def _decode_block_m(self, max_tile_rows: int, device: torch.device, nvfp4_index: bool) -> int:
+        # A short tail does not reduce the required capacity of a full tile.
+        if self.union and nvfp4_index and max_tile_rows <= 8 and archs.is_sm107(device):
+            return 8
+        return _DECODE_ROWS
 
     def _prefill_passes(
         self,
@@ -1414,7 +1289,9 @@ class IndexState:
         force_per_row: bool = False,
         tile_m: int = _PREFILL_ROWS,
         is_decode: bool = False,
-        nvfp4_index: bool | None = None,
+        *,
+        nvfp4_index: bool,
+        fp16_logits: bool,
     ) -> list[_Pass]:
         """Partition contiguous rows of each request without exceeding the score-buffer budget."""
         tiles = []
@@ -1434,8 +1311,9 @@ class IndexState:
         )
         per_row = self.union and (force_per_row or not items)
         height = 1 if per_row else (self.item_rows if items else self.context_rows)
+        fused = items and _context_kernel.supports_fused(device, height, self.topk)
         prefix = [kv - n for kv, n in zip(kv_lens, seq_lens)] if items else []
-        prefill_elem = 2 if self._use_fp16_logits(width, nvfp4_index=nvfp4_index) else 4
+        stride = _logits_stride(width, fp16_logits, archs.is_sm107(device))
         score_bytes = (
             _PREFILL_SCORE_BYTES_ENV
             if _PREFILL_SCORE_BYTES_ENV > 0
@@ -1448,7 +1326,7 @@ class IndexState:
                 else _PREFILL_SCORE_BYTES
             )
         )
-        budget = max(tile_m, score_bytes // (prefill_elem * width))
+        budget = max(tile_m, score_bytes // ((2 if fp16_logits else 4) * stride))
         passes = []
         first = 0
         while first < len(tiles):
@@ -1486,7 +1364,7 @@ class IndexState:
                 grid[n : 2 * n],
                 splits,
                 width,
-                tile_m,
+                self._decode_block_m(max(columns[1]), device, nvfp4_index) if is_decode else tile_m,
                 is_decode=is_decode,
             )
             if self.union:
@@ -1503,6 +1381,7 @@ class IndexState:
                         block_n=_CONTEXT_BLOCK_N,
                     )
                     work.attn.items = items
+                    work.attn.fused = fused
                     if kv_bases is not None:
                         work.attn.kv_base = tiles_at[3]
             passes.append(work)
@@ -1522,6 +1401,8 @@ class IndexState:
         rows = torch.arange(n_rows, dtype=torch.int32, device=seq.device)
         positions = (kv - seq)[requests] + rows - starts[requests]
         width = int(md.kv_lens_runtime[: md.num_seqs].max()) if n_rows else 0
+        # Context and generation passes can have different widths but share one score buffer.
+        fp16_logits = self._use_fp16_logits(width, nvfp4_index=nvfp4_index)
         passes: list[_Pass] = []
         causal_tiles = None
         seq_lens = md.seq_lens[: md.num_seqs].tolist()
@@ -1585,6 +1466,7 @@ class IndexState:
                     tile_m=prefill_tile_m,
                     is_decode=False,
                     nvfp4_index=nvfp4_index,
+                    fp16_logits=fp16_logits,
                 )
             else:
                 if num_ctx > 0:
@@ -1602,6 +1484,7 @@ class IndexState:
                             tile_m=prefill_tile_m,
                             is_decode=False,
                             nvfp4_index=nvfp4_index,
+                            fp16_logits=fp16_logits,
                         )
                     )
                 if num_ctx < len(seq_lens):
@@ -1620,11 +1503,12 @@ class IndexState:
                             tile_m=_DECODE_ROWS,
                             is_decode=True,
                             nvfp4_index=nvfp4_index,
+                            fp16_logits=fp16_logits,
                         )
                     )
         elif self.union and n_rows:
             causal_tiles = self._host_tiles(seq_lens, seq.device, kv_bases)
-        _plan = IndexPlan(
+        return IndexPlan(
             layout,
             md.kv_cache_block_offsets[layout.pool],
             requests,
@@ -1639,14 +1523,11 @@ class IndexState:
             causal_tiles=causal_tiles,
             dense_kv=dense_kv,
             context_rows=self.context_rows,
-            fp16_logits=self._use_fp16_logits(width, nvfp4_index=nvfp4_index),
+            fp16_logits=fp16_logits,
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
         )
-        _plan.heads_per_kv = self.heads_per_kv
-        _plan.head_dim = self.head_dim
-        return _plan
 
     def plan(self, md: Any, n_rows: int) -> IndexPlan:
         if md.num_contexts:
@@ -1693,6 +1574,10 @@ class IndexState:
                 tiles_per_req = w
                 group_size = score_rows
                 unit_tiles = True
+            # The Lamport split assigns whole requests, so it has the same row bound.
+            block_m = self._decode_block_m(
+                1 if unit_tiles else min(w, _DECODE_ROWS), rows.device, self._nvfp4_index
+            )
             for start in range(0, n_rows, group_size):
                 end = min(n_rows, start + group_size)
                 size = end - start
@@ -1707,7 +1592,7 @@ class IndexState:
                     tile_rows[:n_tiles],
                     splits,
                     width,
-                    _DECODE_ROWS,
+                    block_m,
                     is_decode=True,
                 )
                 if self.union:
@@ -1746,7 +1631,7 @@ class IndexState:
                     splits=local_splits,
                     gathered=buffers.gathered[:n_rows],
                 )
-        _plan = IndexPlan(
+        return IndexPlan(
             layout,
             md.kv_cache_block_offsets[layout.pool],
             requests,
@@ -1764,6 +1649,3 @@ class IndexState:
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
         )
-        _plan.heads_per_kv = self.heads_per_kv
-        _plan.head_dim = self.head_dim
-        return _plan
