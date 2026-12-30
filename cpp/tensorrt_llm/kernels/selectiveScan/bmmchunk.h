@@ -186,24 +186,24 @@ __global__ std::enable_if_t<std::is_same_v<Tp_, half> || std::is_same_v<Tp_, __n
         for (Rn<UNROLL, div_up(tileM_ * tileK_, warpM_ * warpN_ * 256)> iStep; iStep.var < iStep.size; iStep.var++)
             if (thread(iStep) < cn<tileM_ * tileK_>
                 && thread(iStep) / cn<tileK_> < L - blockIdx_y * Q - mStart * cn<tileM_>)
-                cp_shared_global<16>(b_mxL + swizzle<tileK_ * 2, tileK_ * 2>(thread(iStep) * cn<2>, baseL(iK) * cn<2>),
+                cp_shared_global<16>(b_mxL + swizzle<tileK_ * 2, (tileK_ * 2 < 128 ? 128 : tileK_ * 2)>(thread(iStep) * cn<2>, baseL(iK) * cn<2>),
                     g_mxX
                         + get((mStart * cn<tileM_> + thread(iStep) / cn<tileK_>) *X_stride + H * P + cn<1> * G * N
                             + gStart * N + iK * cn<tileK_> + thread(iStep) % cn<tileK_>));
             else if (thread(iStep) < cn<tileM_ * tileK_>)
-                *(int4*) ((char*) s_mxL + swizzle<tileK_ * 2, tileK_ * 2>(thread(iStep) * cn<2>, baseL(iK) * cn<2>))
+                *(int4*) ((char*) s_mxL + swizzle<tileK_ * 2, (tileK_ * 2 < 128 ? 128 : tileK_ * 2)>(thread(iStep) * cn<2>, baseL(iK) * cn<2>))
                     = int4{0, 0, 0, 0};
 
 #pragma unroll
         for (Rn<UNROLL, div_up(tileN_ * tileK_, warpM_ * warpN_ * 256)> iStep; iStep.var < iStep.size; iStep.var++)
             if (thread(iStep) < cn<tileN_ * tileK_>
                 && thread(iStep) / cn<tileK_> < L - blockIdx_y * Q - nStart * cn<tileN_>)
-                cp_shared_global<16>(b_mxR + swizzle<tileK_ * 2, tileK_ * 2>(thread(iStep) * cn<2>, baseR(iK) * cn<2>),
+                cp_shared_global<16>(b_mxR + swizzle<tileK_ * 2, (tileK_ * 2 < 128 ? 128 : tileK_ * 2)>(thread(iStep) * cn<2>, baseR(iK) * cn<2>),
                     g_mxX
                         + get((nStart * cn<tileN_> + thread(iStep) / cn<tileK_>) *X_stride + H * P + cn<0> * G * N
                             + gStart * N + iK * cn<tileK_> + thread(iStep) % cn<tileK_>));
             else if (thread(iStep) < cn<tileN_ * tileK_>)
-                *(int4*) ((char*) s_mxR + swizzle<tileK_ * 2, tileK_ * 2>(thread(iStep) * cn<2>, baseR(iK) * cn<2>))
+                *(int4*) ((char*) s_mxR + swizzle<tileK_ * 2, (tileK_ * 2 < 128 ? 128 : tileK_ * 2)>(thread(iStep) * cn<2>, baseR(iK) * cn<2>))
                     = int4{0, 0, 0, 0};
 
         cp_commit_group();
@@ -236,7 +236,7 @@ __global__ std::enable_if_t<std::is_same_v<Tp_, half> || std::is_same_v<Tp_, __n
                                     r_mxL[k % pipeR_][y1][2], r_mxL[k % pipeR_][y1][3],
                                     b_mxL + iK % pipeS_ * (tileM_ * tileK_ * 2)
                                         + 2
-                                            * swz<tileK_ * 2, tileK_>(y1 * warpM_ * wmmaM_ * tileK_ + k * wmmaK_
+                                            * swz<tileK_ * 2, (tileK_ < 64 ? 64 : tileK_)>(y1 * warpM_ * wmmaM_ * tileK_ + k * wmmaK_
                                                 + threadIdx.z * wmmaM_ * tileK_ + threadIdx.x % 16 * tileK_
                                                 + threadIdx.x / 16 * 8));
                         }
@@ -248,7 +248,7 @@ __global__ std::enable_if_t<std::is_same_v<Tp_, half> || std::is_same_v<Tp_, __n
                                     r_mxR[k % pipeR_][x1 + 1][0], r_mxR[k % pipeR_][x1 + 1][1],
                                     b_mxR + iK % pipeS_ * (tileK_ * tileN_ * 2)
                                         + 2
-                                            * swz<tileK_ * 2, tileK_>(x1 * warpN_ * wmmaN_ * tileK_ + k * wmmaK_
+                                            * swz<tileK_ * 2, (tileK_ < 64 ? 64 : tileK_)>(x1 * warpN_ * wmmaN_ * tileK_ + k * wmmaK_
                                                 + threadIdx.y * wmmaN_ * tileK_ + threadIdx.x % 8 * tileK_
                                                 + threadIdx.x / 8 % 2 * 8
                                                 + threadIdx.x / wmmaK_ * warpN_ * wmmaN_ * tileK_));
@@ -286,12 +286,12 @@ __global__ std::enable_if_t<std::is_same_v<Tp_, half> || std::is_same_v<Tp_, __n
                 if (thread(iStep) < cn<tileM_ * tileK_>
                     && thread(iStep) / cn<tileK_> < L - blockIdx_y * Q - mStart * cn<tileM_>)
                     cp_shared_global<16>(
-                        b_mxL + swizzle<tileK_ * 2, tileK_ * 2>(thread(iStep) * cn<2>, baseL(jK) * cn<2>),
+                        b_mxL + swizzle<tileK_ * 2, (tileK_ * 2 < 128 ? 128 : tileK_ * 2)>(thread(iStep) * cn<2>, baseL(jK) * cn<2>),
                         g_mxX
                             + get((mStart * cn<tileM_> + thread(iStep) / cn<tileK_>) *X_stride + H * P + cn<1> * G * N
                                 + gStart * N + jK * cn<tileK_> + thread(iStep) % cn<tileK_>));
                 else if (thread(iStep) < cn<tileM_ * tileK_>)
-                    *(int4*) ((char*) s_mxL + swizzle<tileK_ * 2, tileK_ * 2>(thread(iStep) * cn<2>, baseL(jK) * cn<2>))
+                    *(int4*) ((char*) s_mxL + swizzle<tileK_ * 2, (tileK_ * 2 < 128 ? 128 : tileK_ * 2)>(thread(iStep) * cn<2>, baseL(jK) * cn<2>))
                         = int4{0, 0, 0, 0};
 
 #pragma unroll
@@ -299,12 +299,12 @@ __global__ std::enable_if_t<std::is_same_v<Tp_, half> || std::is_same_v<Tp_, __n
                 if (thread(iStep) < cn<tileN_ * tileK_>
                     && thread(iStep) / cn<tileK_> < L - blockIdx_y * Q - nStart * cn<tileN_>)
                     cp_shared_global<16>(
-                        b_mxR + swizzle<tileK_ * 2, tileK_ * 2>(thread(iStep) * cn<2>, baseR(jK) * cn<2>),
+                        b_mxR + swizzle<tileK_ * 2, (tileK_ * 2 < 128 ? 128 : tileK_ * 2)>(thread(iStep) * cn<2>, baseR(jK) * cn<2>),
                         g_mxX
                             + get((nStart * cn<tileN_> + thread(iStep) / cn<tileK_>) *X_stride + H * P + cn<0> * G * N
                                 + gStart * N + jK * cn<tileK_> + thread(iStep) % cn<tileK_>));
                 else if (thread(iStep) < cn<tileN_ * tileK_>)
-                    *(int4*) ((char*) s_mxR + swizzle<tileK_ * 2, tileK_ * 2>(thread(iStep) * cn<2>, baseR(jK) * cn<2>))
+                    *(int4*) ((char*) s_mxR + swizzle<tileK_ * 2, (tileK_ * 2 < 128 ? 128 : tileK_ * 2)>(thread(iStep) * cn<2>, baseR(jK) * cn<2>))
                         = int4{0, 0, 0, 0};
         }
 
@@ -346,13 +346,13 @@ __global__ std::enable_if_t<std::is_same_v<Tp_, half> || std::is_same_v<Tp_, __n
         {
             asm volatile("st.shared.b32 [%0], %1;\n" ::"r"(b_mxAcc
                              + 2
-                                 * swz<tileN_ * 2, tileN_>(y * warpM_ * wmmaM_ * tileN_ + x * warpN_ * wmmaN_
+                                 * swz<tileN_ * 2, (tileN_ < 64 ? 64 : tileN_)>(y * warpM_ * wmmaM_ * tileN_ + x * warpN_ * wmmaN_
                                      + (threadIdx.z * wmmaM_ + threadIdx.x / 4) * tileN_
                                      + (threadIdx.y * wmmaN_ + threadIdx.x % 4 * 2))),
                 "r"(*(unsigned*) &r_mxAcc[y][x][0]));
             asm volatile("st.shared.b32 [%0], %1;\n" ::"r"(b_mxAcc
                              + 2
-                                 * swz<tileN_ * 2, tileN_>(y * warpM_ * wmmaM_ * tileN_ + 8 * tileN_
+                                 * swz<tileN_ * 2, (tileN_ < 64 ? 64 : tileN_)>(y * warpM_ * wmmaM_ * tileN_ + 8 * tileN_
                                      + x * warpN_ * wmmaN_ + (threadIdx.z * wmmaM_ + threadIdx.x / 4) * tileN_
                                      + (threadIdx.y * wmmaN_ + threadIdx.x % 4 * 2))),
                 "r"(*(unsigned*) &r_mxAcc[y][x][2]));
@@ -366,7 +366,7 @@ __global__ std::enable_if_t<std::is_same_v<Tp_, half> || std::is_same_v<Tp_, __n
             *(int4*) (g_mxCB
                 + get(gStart * Q * Q + (mStart * cn<tileM_> + thread(iStep) / cn<tileN_>) *Q + nStart * cn<tileN_>
                     + thread(iStep) % cn<tileN_>))
-                = *(int4*) ((char*) s_mxAcc + swizzle<tileN_ * 2, tileN_ * 2>(thread(iStep) * cn<2>));
+                = *(int4*) ((char*) s_mxAcc + swizzle<tileN_ * 2, (tileN_ * 2 < 128 ? 128 : tileN_ * 2)>(thread(iStep) * cn<2>));
 #endif
 }
 
@@ -624,7 +624,7 @@ __global__ std::enable_if_t<std::is_same_v<Tp_, half> || std::is_same_v<Tp_, __n
             asm volatile(
                 "st.shared.b32 [%0], %1;\n" ::"r"(b_mxAcc
                     + 2
-                        * swz<tileN_ * 2, tileN_>(y * warpM_ * wmmaM_ * tileN_ + x * warpN_ * wmmaN_
+                        * swz<tileN_ * 2, (tileN_ < 64 ? 64 : tileN_)>(y * warpM_ * wmmaM_ * tileN_ + x * warpN_ * wmmaN_
                             + (threadIdx.y / 4 * 8 + threadIdx.y % 4 * (warpM_ / 4 * wmmaM_) + +threadIdx.x / 4)
                                 * tileN_
                             + (threadIdx.z * wmmaN_ + threadIdx.x % 4 * 2))),
@@ -632,7 +632,7 @@ __global__ std::enable_if_t<std::is_same_v<Tp_, half> || std::is_same_v<Tp_, __n
             asm volatile(
                 "st.shared.b32 [%0], %1;\n" ::"r"(b_mxAcc
                     + 2
-                        * swz<tileN_ * 2, tileN_>(y * warpM_ * wmmaM_ * tileN_ + warpM_ / 4 * 8 * tileN_
+                        * swz<tileN_ * 2, (tileN_ < 64 ? 64 : tileN_)>(y * warpM_ * wmmaM_ * tileN_ + warpM_ / 4 * 8 * tileN_
                             + x * warpN_ * wmmaN_
                             + (threadIdx.y / 4 * 8 + threadIdx.y % 4 * (warpM_ / 4 * wmmaM_) + +threadIdx.x / 4)
                                 * tileN_
@@ -648,7 +648,7 @@ __global__ std::enable_if_t<std::is_same_v<Tp_, half> || std::is_same_v<Tp_, __n
             *(int4*) (g_mxCB
                 + get(gStart * Q * Q + (mStart * cn<tileM_> + thread(iStep) / cn<tileN_>) *Q + nStart * cn<tileN_>
                     + thread(iStep) % cn<tileN_>))
-                = *(int4*) ((char*) s_mxAcc + swizzle<tileN_ * 2, tileN_ * 2>(thread(iStep) * cn<2>));
+                = *(int4*) ((char*) s_mxAcc + swizzle<tileN_ * 2, (tileN_ * 2 < 128 ? 128 : tileN_ * 2)>(thread(iStep) * cn<2>));
 #endif
 }
 
