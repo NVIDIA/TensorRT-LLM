@@ -271,7 +271,7 @@ def write_timeout_results(stage_name, nodeids, output, test_timeouts=None, prese
                 os.remove(output)
         return
     parent = os.path.dirname(output) or "."
-    fd, tmp = tempfile.mkstemp(suffix=".xml", dir=parent)
+    fd, tmp = tempfile.mkstemp(suffix=".xml.tmp", dir=parent)
     os.close(fd)
     try:
         generate_timeout_xml(stage_name or "", nodeids, tmp, test_timeouts)
@@ -326,9 +326,14 @@ def _finalize_timeouts(stage_dir, stage_name, evidence_file):
 
     print(f"[timeout_snapshot] {len(remaining)} timeout record(s) without a real result")
     test_timeouts = _load_evidence(stage_dir, evidence_file, remaining) if remaining else {}
-    write_timeout_results(
-        stage_name, remaining, output, test_timeouts, preserve_existing=not complete
-    )
+    try:
+        write_timeout_results(
+            stage_name, remaining, output, test_timeouts, preserve_existing=not complete
+        )
+    except (OSError, ET.ParseError, ValueError) as e:
+        print(
+            f"[timeout_snapshot] WARNING: cannot update {output}; keeping existing report and snapshots: {e}"
+        )
     return remaining
 
 
@@ -381,7 +386,7 @@ def prune_unfinished_results(stage_dir, stage_name):
         if not removed:
             continue
         update_junit_counts(tree.getroot())
-        fd, tmp = tempfile.mkstemp(suffix=".xml", dir=stage_dir)
+        fd, tmp = tempfile.mkstemp(suffix=".xml.tmp", dir=stage_dir)
         try:
             with os.fdopen(fd, "wb") as f:
                 tree.write(f, encoding="utf-8", xml_declaration=True)

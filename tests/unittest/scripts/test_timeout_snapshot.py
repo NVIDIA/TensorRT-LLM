@@ -491,7 +491,10 @@ def test_new_timeout_joins_preserved_records_from_a_corrupted_snapshot(tmp_path:
     assert [_case.get("name") for _case in _parsed_timeout_cases(stage_dir)] == ["test_old"]
 
 
-def test_in_process_retry_crash_keeps_timeout_despite_earlier_failure(tmp_path: Path) -> None:
+@pytest.mark.parametrize("report_error", [None, "OSError"])
+def test_in_process_retry_crash_keeps_timeout_despite_earlier_failure(
+    tmp_path: Path, report_error: str | None
+) -> None:
     stage_dir = tmp_path / STAGE
     stage_dir.mkdir()
     xml = stage_dir / "rerun" / "regular" / "rerun_results_2.xml"
@@ -503,6 +506,8 @@ def test_in_process_retry_crash_keeps_timeout_despite_earlier_failure(tmp_path: 
     test_file.parent.mkdir(parents=True)
     test_file.write_text(
         "import os\nfrom pathlib import Path\n"
+        "def test_completed():\n"
+        "    pass\n"
         "def test_retry():\n"
         "    state = Path(__file__).with_suffix('.started')\n"
         "    if state.exists():\n"
@@ -513,9 +518,21 @@ def test_in_process_retry_crash_keeps_timeout_despite_earlier_failure(tmp_path: 
     (suite / "conftest.py").write_text(
         "import pytest\n"
         "from periodic_junit import PeriodicJUnitXML\n"
+        "class RetryReporter(PeriodicJUnitXML):\n"
+        "    def pytest_runtest_logstart(self, nodeid, location):\n"
+        "        self.starting_retry = nodeid in self._active_nodeids or nodeid in self.finished_nodeids\n"
+        "        try:\n"
+        "            super().pytest_runtest_logstart(nodeid, location)\n"
+        "        finally:\n"
+        "            self.starting_retry = False\n"
+        "    def _generate_report(self, *args, **kwargs):\n"
+        f"        error = {report_error!r}\n"
+        "        if getattr(self, 'starting_retry', False) and error:\n"
+        "            raise {'OSError': OSError, 'RuntimeError': RuntimeError}[error]('retry report failed')\n"
+        "        return super()._generate_report(*args, **kwargs)\n"
         "def pytest_configure(config):\n"
         "    global reporter\n"
-        "    reporter = PeriodicJUnitXML(\n"
+        "    reporter = RetryReporter(\n"
         f"        xmlpath={str(xml)!r}, batch_size=1, save_unfinished_test=True,\n"
         f"        unfinished_test_path={str(stage_dir / 'unfinished_test.txt')!r})\n"
         "    config.pluginmanager.register(reporter, 'periodic_junit')\n"
@@ -526,11 +543,15 @@ def test_in_process_retry_crash_keeps_timeout_despite_earlier_failure(tmp_path: 
         "def pytest_runtest_logreport(report):\n"
         "    yield\n"
         "    if report.outcome == 'rerun':\n"
+        "        reporter._active_nodeids.discard(report.nodeid)\n"
+        "        reporter.finished_nodeids.add(report.nodeid)\n"
+        "        reporter._completed_unfinished_tests.add(report.nodeid)\n"
         "        reporter._generate_report()\n"
     )
     env = {
         **os.environ,
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTHONUNBUFFERED": "1",
         "PYTHONPATH": os.pathsep.join(
             [
                 str(_REPO_ROOT / "tests" / "integration" / "defs" / "utils"),
@@ -563,11 +584,18 @@ def test_in_process_retry_crash_keeps_timeout_despite_earlier_failure(tmp_path: 
     )
     assert result.returncode == 17, result.stdout + result.stderr
     old_cases = list(ET.parse(xml).getroot().iter("testcase"))
-    assert old_cases and all(tc.get("unfinished_test") == "1" for tc in old_cases)
-    assert any(tc.find("failure") is not None for tc in old_cases)
+    retry_cases = [tc for tc in old_cases if tc.get("name") == "test_retry"]
+    assert any(tc.find("failure") is not None for tc in retry_cases)
+    completed = [tc for tc in old_cases if tc.get("name") == "test_completed"]
+    assert len(completed) == 1 and completed[0].get("unfinished_test") is None
+    assert completed[0].find("failure") is None
+    if report_error:
+        assert "Error generating retry report: retry report failed" in result.stdout
+    assert not list(xml.parent.glob("*.tmp"))
     assert nodeid in (stage_dir / "unfinished_test.txt").read_text().splitlines()
     assert timeout_snapshot.end_step(str(stage_dir), "regular-rerun")
     assert timeout_snapshot.finalize(str(stage_dir), STAGE) == [nodeid]
+    assert retry_cases and all(tc.get("unfinished_test") == "1" for tc in retry_cases)
 
     from ci_test_runner.execution import RunOutcome
     from ci_test_runner.results import merge_results
@@ -587,7 +615,12 @@ def test_in_process_retry_crash_keeps_timeout_despite_earlier_failure(tmp_path: 
         assert timeout_snapshot.finalize(str(stage_dir), STAGE) == [nodeid]
 
     cases = _result_cases(stage_dir)
-    assert sorted(tc.get("name") for tc in cases) == ["test_iso", "test_ok", "test_retry"]
+    assert sorted(tc.get("name") for tc in cases) == [
+        "test_completed",
+        "test_iso",
+        "test_ok",
+        "test_retry",
+    ]
     final = next(tc for tc in cases if tc.get("name") == "test_retry")
     assert final.find("failure") is None and final.find("error") is not None
 
@@ -599,7 +632,10 @@ def test_in_process_retry_crash_keeps_timeout_despite_earlier_failure(tmp_path: 
     (sub_stage / f"unfinished-sub-unittests-{case_fn}.txt").write_text(nodeid + "\n")
     assert timeout_snapshot.end_step(str(sub_stage), "regular-rerun")
     assert timeout_snapshot.finalize(str(sub_stage), STAGE) == [nodeid]
-    assert not list(ET.parse(sub_stage / f"results-sub-unittests-{case_fn}.xml").iter("testcase"))
+    assert [
+        tc.get("name")
+        for tc in ET.parse(sub_stage / f"results-sub-unittests-{case_fn}.xml").iter("testcase")
+    ] == ["test_completed"]
 
 
 @pytest.mark.parametrize("rerun_tag", ["regular", "isolated"])
@@ -685,3 +721,102 @@ def test_unfinished_result_is_kept_when_no_replacement_is_available(tmp_path: Pa
 
     assert timeout_snapshot.finalize(str(tmp_path), STAGE) == []
     assert ET.parse(xml).find(".//testcase/failure") is not None
+
+
+def test_corrupted_timeout_report_does_not_block_result_merging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    import run_tests
+    from ci_test_runner.execution import RunOutcome
+
+    stage_dir = tmp_path / STAGE
+    snap_dir = stage_dir / "timeout_snapshots"
+    snap_dir.mkdir(parents=True)
+    nodeid = f"{STAGE}/examples/test_hang.py::test_hang"
+    damaged = snap_dir / "regular-run.txt"
+    damaged.write_bytes(b"\xff")
+    (snap_dir / "isolated-run.txt").write_text(nodeid + "\n")
+    output = stage_dir / "results-timeout.xml"
+    output.write_text("<testsuites>")
+    regular = stage_dir / "results.xml"
+    isolated = stage_dir / "results_isolated_0.xml"
+    _write_junit_xml(regular, [(f"{STAGE}.examples.test_ok", "test_ok", "pass")])
+    _write_junit_xml(isolated, [(f"{STAGE}.examples.test_iso", "test_iso", "pass")])
+    monkeypatch.setattr(run_tests, "render_test_list", lambda *a, **kw: ("r", "i", 1, 1, False))
+    monkeypatch.setattr(
+        run_tests, "run_regular_tests", lambda *a, **kw: RunOutcome(str(regular), not_rerun=True)
+    )
+    monkeypatch.setattr(
+        run_tests, "run_isolated_tests", lambda *a, **kw: [RunOutcome(str(isolated))]
+    )
+    rc = run_tests.main(
+        [
+            "--test-db-list",
+            str(tmp_path / "tests.txt"),
+            "--pytest-base-cmd",
+            "pytest",
+            "--stage-name",
+            STAGE,
+            "--output-dir",
+            str(stage_dir),
+        ]
+    )
+
+    assert rc == run_tests.EXIT_TESTS_NOT_RERUN
+    assert not isolated.exists()
+    assert {tc.get("name") for tc in ET.parse(regular).iter("testcase")} == {"test_ok", "test_iso"}
+    assert output.read_text() == "<testsuites>"
+    assert damaged.read_bytes() == b"\xff"
+    assert (snap_dir / "isolated-run.txt").read_text() == nodeid + "\n"
+    assert not list(stage_dir.glob("tmp*"))
+    assert "WARNING: cannot update" in capsys.readouterr().out
+    # A later retry can recover the report once every snapshot can be read.
+    damaged.write_text("")
+    assert timeout_snapshot.finalize(str(stage_dir), STAGE) == [nodeid]
+    assert _parsed_timeout_cases(stage_dir)[0].get("name") == "test_hang"
+
+
+def test_temporary_reports_are_not_rewritten_by_progress_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nodeid = f"{STAGE}/examples/test_hang.py::test_hang"
+    snap_dir = tmp_path / "timeout_snapshots"
+    snap_dir.mkdir()
+    (snap_dir / "regular-rerun.txt").write_text(nodeid + "\n")
+    ordinary = tmp_path / "results.xml"
+    _write_junit_xml(ordinary, [(f"{STAGE}.examples.test_hang", "test_hang", "fail")])
+    replace = os.replace
+    observed = []
+
+    def snapshot_before_replace(src, dst):
+        source = Path(src)
+        inode = source.stat().st_ino
+        subprocess.run(
+            [
+                "find",
+                str(tmp_path),
+                "-name",
+                "*.xml",
+                "-exec",
+                "sed",
+                "-i",
+                's|testsuite name="pytest"|testsuite name="stage"|g',
+                "{}",
+                "+",
+            ],
+            check=True,
+            timeout=10,
+        )
+        assert source.stat().st_ino == inode
+        observed.append(Path(dst).name)
+        replace(src, dst)
+
+    monkeypatch.setattr(timeout_snapshot.os, "replace", snapshot_before_replace)
+    output = tmp_path / "results-timeout.xml"
+    timeout_snapshot.write_timeout_results(STAGE, [nodeid], str(output))
+    timeout_snapshot.prune_unfinished_results(str(tmp_path), STAGE)
+
+    assert observed == ["results-timeout.xml", "results.xml"]
+    assert _parsed_timeout_cases(tmp_path)[0].get("name") == "test_hang"
+    assert not list(ET.parse(ordinary).iter("testcase"))
+    assert not list(tmp_path.glob("tmp*"))

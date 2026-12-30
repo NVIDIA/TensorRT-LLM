@@ -52,6 +52,7 @@ except ImportError:
     # Fallback for different pytest versions
     Config = None  # type: ignore
     LogXML = None  # type: ignore
+    mangle_test_address = None  # type: ignore
 
 _TIMEOUT_EVIDENCE_MARKER = "TRTLLM_PYTEST_TIMEOUT "
 _TIMEOUT_ATTEMPT_MARKER = "TRTLLM_PYTEST_ATTEMPT "
@@ -984,9 +985,6 @@ class PeriodicJUnitXML:
             self._replace_unfinished_tests(unfinished_test_path,
                                            recorded + started,
                                            temp_suffix=".start.tmp")
-            if is_retry:
-                # Publish the active attempt before setup can terminate the process.
-                self._generate_report()
         except OSError as e:
             self._log_warning(
                 f"Error writing unfinished test {nodeid} to {unfinished_test_path}: {e}"
@@ -994,6 +992,45 @@ class PeriodicJUnitXML:
         finally:
             self._file_io_seconds["unfinished_start"] += (time.perf_counter() -
                                                           start)
+
+        if is_retry:
+            # Publish the active attempt before setup can terminate the process.
+            try:
+                self._generate_report()
+            except Exception as e:
+                self._log_warning(f"Error generating retry report: {e}")
+                self._mark_published_retry_unfinished(nodeid)
+
+    def _mark_published_retry_unfinished(self, nodeid: str) -> None:
+        """Invalidate the retry's previous result when full report generation fails."""
+        if mangle_test_address is None:
+            return
+        temp_path = self.xmlpath + ".retry.tmp"
+        try:
+            tree = ET.parse(self.xmlpath)
+            names = mangle_test_address(nodeid)
+            if not names:
+                return
+            key = (".".join(names[:-1]), names[-1])
+            changed = False
+            for testcase in tree.iter("testcase"):
+                if (testcase.get("classname", ""), testcase.get("name",
+                                                                "")) == key:
+                    testcase.set("unfinished_test", "1")
+                    changed = True
+            if not changed:
+                return
+            tree.write(temp_path, encoding="utf-8", xml_declaration=True)
+            os.replace(temp_path, self.xmlpath)
+        except FileNotFoundError:
+            pass
+        except (OSError, ET.ParseError, ValueError) as e:
+            self._log_warning(f"Error marking retry result unfinished: {e}")
+        finally:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
     def pytest_runtest_logreport(self, report: "TestReport") -> None:
         """Handle test reports and trigger periodic saving."""
