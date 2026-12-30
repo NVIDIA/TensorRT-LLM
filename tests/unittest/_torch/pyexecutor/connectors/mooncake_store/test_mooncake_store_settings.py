@@ -332,6 +332,28 @@ def test_an_inherited_config_alone_decides_the_chain(monkeypatch, tmp_path, chai
     assert args.kv_cache_config.host_cache_size == (4 * GIB if chain else 0)
 
 
+@pytest.mark.parametrize("stated", [None, False], ids=["left_out", "stated_off"])
+def test_a_client_config_without_the_chain_keys_keeps_the_blocks_chain(
+    monkeypatch, tmp_path, stated
+):
+    """A launcher that predates the chain keys does not turn off the block's host tier.
+
+    A config that leaves them out takes the block's chain settings; a value it
+    states wins.
+    """
+    keys = {} if stated is None else {"host_tier_chain": stated}
+    monkeypatch.setenv(
+        CONFIG_PATH_ENV, str(write_client_config(tmp_path / "external.json", role="both", **keys))
+    )
+    args = llm_args(
+        pool=mooncake_store_config(role="both", host_tier_chain=True), host_cache_size=4 * GIB
+    )
+
+    settings.apply_effective_settings(args)
+
+    assert args.kv_cache_config.host_cache_size == (4 * GIB if stated is None else 0)
+
+
 def test_the_tiers_go_off_before_any_pool_has_been_provisioned():
     """There is no client config yet, and the role comes off the block."""
     args = llm_args(pool=mooncake_store_config(role="consumer"), host_cache_size=4 * GIB)
