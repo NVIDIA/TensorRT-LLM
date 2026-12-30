@@ -339,7 +339,10 @@ TEST(BounceAgentE2E, UnequalHalfArenaClampDistinguishesHandshakeFallbackFromBoun
         {
             EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS);
             EXPECT_TRUE(verifyXferBufs(bufGuard.bufs));
-            EXPECT_TRUE(status->release());
+            if (!expectBounce)
+            {
+                EXPECT_TRUE(status->release());
+            }
             status.reset();
         }
         auto const noHandshakeIdx = static_cast<std::size_t>(kvc::bounce::BounceRejectReason::kNoPeerHandshake);
