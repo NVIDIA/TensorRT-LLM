@@ -49,7 +49,7 @@ from .primitives import (
     get_lt_mask,
     ldtm_x32_nowait,
     subset_barrier,
-    tcgen05_commit_mbar,
+    tmem_fence_after,
     tmem_wait_and_arrive,
     utccp_smem_warp_transpose,
 )
@@ -687,6 +687,7 @@ class GvrV2FusedStream7Q:
                     utccp_smem_warp_transpose(sSF_Q.iterator + q_off)
                     utccp_smem_warp_transpose(sSF_Q.iterator + q_off + 128)
                     cute.arch.fence_view_async_shared()
+                    cute.arch.sync_warp(-1)
                     tCtSFB = cute.make_tensor(
                         cute.recast_ptr(
                             tmem_ptr + sfb_base + qs * self.sfb_cols, dtype=Float8E8M0FNU
@@ -718,6 +719,7 @@ class GvrV2FusedStream7Q:
                             um_st = FixedStage(um_s, um_ph)
                             kv_pipe.consumer_wait(kv_st)
                             umma_pipe.producer_acquire(um_st)
+                            tmem_fence_after()
                             cute.copy(s2t_cp[um_s], s2t_src[_u], s2t_dst[um_s])
                             tAcc = tCtAcc_s[um_s]
                             tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -733,8 +735,8 @@ class GvrV2FusedStream7Q:
                         kv_ph = kv_ph ^ 1
                         kv_base = kv_base + chunk_stride
 
-                    if lane == 0:
-                        tcgen05_commit_mbar(q_empty_base + qs)
+                    with cute.arch.elect_one():
+                        tcgen05.commit(q_empty_base + qs)
                 else:
                     if lane == 0:
                         cute.arch.mbarrier_arrive(q_empty_base + qs)
@@ -800,6 +802,7 @@ class GvrV2FusedStream7Q:
                         st = cutlass.const_expr(_u & 1)
                         ph = cutlass.Int32((_u >> 1) & 1)
                         cute.arch.mbarrier_wait(umma_full + st, ph)
+                        tmem_fence_after()
                         a_col = addr_0 if st == 0 else addr_1
                         f = ldtm_x32_nowait(a_col)
                         tmem_wait_and_arrive(umma_empty + st, is_lane0)
@@ -824,6 +827,7 @@ class GvrV2FusedStream7Q:
                         st = cutlass.const_expr(_u & 1)
                         ph = cutlass.Int32((_u >> 1) & 1)
                         cute.arch.mbarrier_wait(umma_full + st, ph)
+                        tmem_fence_after()
                         a_col = addr_0 if st == 0 else addr_1
                         f = ldtm_x32_nowait(a_col)
                         tmem_wait_and_arrive(umma_empty + st, is_lane0)

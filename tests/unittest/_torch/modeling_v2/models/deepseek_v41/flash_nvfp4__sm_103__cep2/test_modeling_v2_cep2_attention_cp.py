@@ -16,6 +16,7 @@ Asserts both ranks hold bit-identical SWA, GLOBAL, INDEX and ratio-2 compressor-
 every layer, and that their outputs match a single-rank unsplit run of the same layers.
 """
 
+import copy
 import dataclasses
 import importlib
 import pickle
@@ -289,6 +290,11 @@ def _check_fused_prefix(att, mod, cp_plan, mapping, device: torch.device) -> Non
     with pytest.MonkeyPatch.context() as env:
         env.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
         layer = _build_layer(att, 2, mapping, device, cfg)
+        att.reserve_gvr_v2([layer], chunk, span - 1)
+        assert layer._gvr_v2 is None
+        peer = copy.copy(layer)
+        att.reserve_gvr_v2([layer, peer], chunk, span)
+        assert layer._gvr_v2 is not None and layer._gvr_v2 is peer._gvr_v2
     plan = cp_plan.build_attention_cp_plan(
         [span - chunk],
         [chunk],
@@ -321,11 +327,18 @@ def _check_fused_prefix(att, mod, cp_plan, mapping, device: torch.device) -> Non
         ctx.cp_prompt_len = length
         assert layer._use_gvr_v2(ctx, plan[0]) == (length >= span)
     ctx.cp_prompt_len = span
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kvm.kvm, "batch_intervals_mapped", lambda *args, **kwargs: False)
+        assert not layer._use_gvr_v2(ctx, plan[0])
+    assert layer._use_gvr_v2(ctx, plan[0])
     x = torch.randn(chunk, cfg.hidden_size, device=device, dtype=torch.bfloat16)[rows]
     q = torch.randn(chunk, 32, 128, device=device, dtype=torch.bfloat16)[rows]
+    arena = layer._gvr_v2.pool
     layer._index_topk(ctx, x, q, ctx.pos)
+    assert layer._gvr_v2._cache.pool is arena
     ref = dataclasses.replace(ctx, cp_mapping=None, cache={}, topk=None)
     layer._index_topk(ref, x, q, ref.pos)
+    assert layer._gvr_v2._cache.pool is arena
     picks = ctx.topk
     assert picks.shape == (len(rows), 512)
     assert (picks >= 0).all() and (picks < ((ctx.pos + 1) // 2)[:, None]).all()

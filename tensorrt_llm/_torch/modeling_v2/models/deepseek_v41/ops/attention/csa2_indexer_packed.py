@@ -16,7 +16,7 @@ and the logits budget, all descriptors in one upload.
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -29,6 +29,12 @@ from tensorrt_llm._utils import maybe_pin_memory
 from .csa2_indexer_decode import _is_valid_queries, dequantize_queries, pack_queries
 from .csa2_pack_rows import csa2_unpack_rows
 from .csa2_rows_io import csa2_gather_rows_footer, csa2_row_addr
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused.prefill import (
+        PrefillWorkspace,
+    )
+
 
 _SPARSE_BLOCK = 8  # the sparse-logits kernel's block: candidate ids are 8-key blocks
 _SELF_SAMPLING_MIN_COLUMNS = (
@@ -119,6 +125,15 @@ def load_gvr_v2_prefill(device: torch.device) -> bool:
     return prefill.supports_device(device)
 
 
+def reserve_gvr_v2_prefill(device: torch.device, max_rows: int) -> PrefillWorkspace:
+    """Reserve at most one packed group for all index layers on this rank."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused.prefill import (
+        PrefillWorkspace,
+    )
+
+    return PrefillWorkspace(device, min(max_rows, 32768))
+
+
 def gvr_v2_group_supported(group: tuple) -> bool:
     """Check the staged prefix limits and the cost of materializing dense logits."""
     first, last, width, keys, p0, p1 = group
@@ -150,7 +165,7 @@ def _run_group(
     want_cand,
     heuristic,
     scheds,
-    fused_prefix: bool = False,
+    fused_prefix: PrefillWorkspace | None = None,
 ) -> int:
     """One packed group (stock's `_run_packed_group`): its picks into `out` (and candidates into `cands`) rows. A
     function of its own, as stock's, so a group's gathered keys and logits are freed before the next group allocates
@@ -177,7 +192,7 @@ def _run_group(
     )
     row_starts, row_ends, row_lengths, row_widths, zeros = bounds.unbind(0)
     if (
-        fused_prefix
+        fused_prefix is not None
         and exact_heads
         and heuristic
         and cands is None
@@ -187,10 +202,7 @@ def _run_group(
         and data.shape[1:] == (32, 64)
         and gvr_v2_group_supported(group)
     ):
-        from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill_topk
-
-        picks = out[first:last]
-        ids = prefill_topk(
+        ids = fused_prefix.try_topk(
             data[first:last].contiguous().view(torch.int8),
             scale[first:last].contiguous().view(torch.int32).reshape(rows, 32),
             ww[first:last].contiguous(),
@@ -198,11 +210,13 @@ def _run_group(
             kscale,
             row_ends,
         )
-        picks.copy_(ids)
-        finalize_selection_(
-            picks, width, valid=valid, row_starts=row_starts, row_lengths=row_lengths
-        )
-        return -(-width // 8) * 8
+        if ids is not None:
+            picks = out[first:last]
+            picks.copy_(ids)
+            finalize_selection_(
+                picks, width, valid=valid, row_starts=row_starts, row_lengths=row_lengths
+            )
+            return -(-width // 8) * 8
     sched = None
     if (
         p1 - p0 > 1 and exact_heads
@@ -273,7 +287,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
     pool's position bound. `want_cand=(block, blocks)` (the candidate source) also returns `(positions [n, cw],
     block_ids [n, cw // 8], counts [n, 1])` int32 as `csa2_publish_candidates`. `scheds` (optional dict) keeps the
     multi-request groups' DeepGEMM schedules for the step's other layers over the same plan and `visible`.
-    Set `fused_prefix` only for an eligible CEP2 request whose entire visible prefix is mapped. Returns
+    Pass the reserved `fused_prefix` workspace only for a fully mapped CEP2 prefix. Returns
     `(picks [n, min(topk, columns)], candidates or None)`, `columns` the widest group's logits width; eager only.
     """
 
@@ -323,7 +337,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
         want_cand: Optional[Tuple[int, int]] = None,
         heuristic: bool = True,
         scheds: Optional[dict] = None,
-        fused_prefix: bool = False,
+        fused_prefix: PrefillWorkspace | None = None,
     ) -> tuple:
         groups, desc = plan
         data, scale = pack_queries(q)
@@ -392,7 +406,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
         want_cand=None,
         heuristic=True,
         scheds=None,
-        fused_prefix: bool = False,
+        fused_prefix: PrefillWorkspace | None = None,
     ) -> torch.Tensor:
         """Dense fp32 scores of every row over its request's visible positions (unmapped pages -inf), the best
         `topk` ascending, -1 padded to the op's width. The plan's descriptors give each row's request."""
@@ -447,7 +461,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
         want_cand=None,
         heuristic=True,
         scheds=None,
-        fused_prefix: bool = False,
+        fused_prefix: PrefillWorkspace | None = None,
     ) -> None:
         _is_valid_queries(q, w, visible, visible, index_pool, table, ratio, topk)
         groups, desc = plan

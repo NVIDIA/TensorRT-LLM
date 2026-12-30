@@ -773,19 +773,6 @@ def fence_mbar_init(*, loc=None, ip=None):
 
 
 @dsl_user_op
-def tcgen05_commit_mbar(mbar_ptr, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [mbar_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
-        "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [$0];",
-        "r,~{memory}",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def tmem_wait_and_arrive(mbar_ptr, is_lane0, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
@@ -797,6 +784,7 @@ def tmem_wait_and_arrive(mbar_ptr, is_lane0, *, loc=None, ip=None):
         "  .reg .pred p0;\n"
         "  .reg .b64 dummy;\n"
         "  tcgen05.wait::ld.sync.aligned;\n"
+        "  tcgen05.fence::before_thread_sync;\n"
         "  bar.warp.sync 0xffffffff;\n"
         "  setp.ne.s32 p0, $1, 0;\n"
         "  @p0 mbarrier.arrive.shared::cta.b64 dummy, [$0];\n"

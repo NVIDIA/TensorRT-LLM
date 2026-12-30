@@ -104,12 +104,11 @@ def _reference_four_chain_scores(
     k_scaled = (k_f * ks_f).reshape(-1, 128)
     # Match verify_refine.py's 4-chain accumulation over heads h=4*i+c (i=0..7, c=0..3).
     dots = torch.einsum("qhd,kd->qhk", q_scaled, k_scaled).relu()
-    weighted = dots * w.unsqueeze(-1)
-    c0 = weighted[:, 0::4, :].sum(dim=1)
-    c1 = weighted[:, 1::4, :].sum(dim=1)
-    c2 = weighted[:, 2::4, :].sum(dim=1)
-    c3 = weighted[:, 3::4, :].sum(dim=1)
-    return (c0 + c1) + (c2 + c3)
+    chains = torch.zeros_like(dots[:, :4])
+    for h in range(0, 32, 4):
+        chains = torch.addcmul(chains, dots[:, h : h + 4], w[:, h : h + 4, None])
+    c0, c1, c2, c3 = chains.unbind(1)
+    return (c0 + c2) + (c1 + c3)
 
 
 def _pack_tau16(row_tau16: list[int], qb_alloc: int, device: torch.device) -> torch.Tensor:
@@ -155,9 +154,10 @@ def test_gvr_v2_fused_device_support() -> None:
                     entry(*args)
 
 
-def test_gvr_v2_fused_four_chain_random_mxfp4_parity() -> None:
+@pytest.mark.parametrize("wide_scales", [False, True])
+def test_gvr_v2_fused_four_chain_random_mxfp4_parity(wide_scales: bool) -> None:
     """Verify exact 0-ULP selected-score match on random MXFP4 queries, keys, and scales."""
-    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill_topk
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import make
 
     rows, keys = 32, 16384
     rng = torch.Generator(device="cuda").manual_seed(2026)
@@ -167,16 +167,24 @@ def test_gvr_v2_fused_four_chain_random_mxfp4_parity() -> None:
     k = torch.randint(0, 256, (keys, 64), device="cuda", dtype=torch.uint8, generator=rng).view(
         torch.int8
     )
-    qs = torch.randint(123, 132, (rows, 32, 4), device="cuda", dtype=torch.uint8, generator=rng)
+    low, high = (123, 132) if wide_scales else (126, 129)
+    qs = torch.randint(low, high, (rows, 32, 4), device="cuda", dtype=torch.uint8, generator=rng)
     qs = qs.contiguous().view(torch.int32).reshape(rows, 32)
-    ks = torch.randint(123, 132, (keys, 4), device="cuda", dtype=torch.uint8, generator=rng)
+    ks = torch.randint(low, high, (keys, 4), device="cuda", dtype=torch.uint8, generator=rng)
     ks = ks.contiguous().view(torch.int32).reshape(keys)
     w = torch.randn((rows, 32), device="cuda", dtype=torch.float32, generator=rng).abs() * 0.125
+    if not wide_scales:
+        w.mul_(0.0625)
     ends = torch.linspace(512, keys, rows, device="cuda").to(torch.int32)
     ends[0] = 0
     ends[1] = 257
 
-    ids = prefill_topk(q, qs, w, k, ks, ends)
+    handle = make(q, qs, w, k, ks, ends)
+    ids = handle()
+    if not wide_scales:
+        # Ensure the parity check exercises streaming and refinement on nontrivial rows.
+        assert not handle.pipeline.row_bad[:rows].any()
+        assert handle.recovery_queue[0].item() < rows - 2
     scores = _reference_four_chain_scores(q, qs, w, k, ks)
     mask = torch.arange(keys, device="cuda")[None, :] >= ends[:, None]
     masked = scores.masked_fill(mask, -torch.inf)
@@ -289,6 +297,63 @@ def test_gvr_v2_fused_minimum_and_finite_high_scores() -> None:
         assert torch.equal(got.sort(1).values, expected), (qs_byte, ks_byte)
 
 
+def test_gvr_v2_fused_forced_recovery_rounding() -> None:
+    """The last two keys swap rank under either serial addition or adjacent pairings."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import make
+
+    q, qs, w, k, ks, ends = _exact_inputs(2, 8192, seed=17)
+    q.zero_()
+    q[0, 0, 0], q[0, 1, 0], q[0, 2, 1], q[0, 3, 1] = 0x02, 0x20, 0x02, 0x20
+    q[1].copy_(q[0])
+    w.zero_()
+    w[0, 0], w[0, 1:4] = 2**24, 1
+    w[1].copy_(w[0] * (2.0**-24))
+    k.zero_()
+    k[:511, 0] = 0x04
+    k[511:513, 0] = 0x32
+    k[511, 1], k[512, 1] = 0x05, 0x52
+    ends.fill_(len(k))
+    scores = _reference_four_chain_scores(q, qs, w, k, ks)
+    assert scores[0, 511:513].tolist() == [16777222, 16777220]
+    handle = make(q, qs, w, k, ks, ends)
+    # Only the scaled row refines the 513 nonzero keys. The large weights force recovery.
+    pipeline = handle.pipeline
+    sample = pipeline.sample
+
+    def sample_with_cutoff(cs):
+        sample(cs)
+        pipeline.w_meta[0, 112] = 0x38000000  # FP16 threshold 0.5 for row one.
+
+    with patch.object(pipeline, "sample", sample_with_cutoff):
+        ids = handle()
+    assert handle.recovery_queue[:2].tolist() == [1, 0]
+    expected = torch.arange(512, dtype=torch.int32, device=q.device).expand(2, -1)
+    assert torch.equal(ids.sort(dim=1).values, expected)
+
+
+def test_gvr_v2_fused_bound_weight_strides() -> None:
+    """Rebind one allocation as two distinct weight matrices and check each selection."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import make
+
+    q, qs, w, k, ks, ends = _exact_inputs(32, 8192, seed=42)
+    q.zero_()
+    q[:, 0, 0], q[:, 1, 0] = 0x02, 0x20
+    w.zero_()
+    w[0, 0], w[0, 1], w[1, 0] = 1, 2, 0.5
+    k.zero_()
+    k[:512, 0], k[512:1024, 0] = 0x02, 0x20
+    ends.fill_(len(k))
+    direct = make(q, qs, w, k, ks, ends)
+    transposed = make(q, qs, w.T, k, ks, ends)
+    for handle, weights in ((direct, w), (transposed, w.T)):
+        ids = handle()
+        scores = _reference_four_chain_scores(q, qs, weights, k, ks)
+        selected = scores.gather(1, ids.long())
+        torch.testing.assert_close(
+            selected.sort(descending=True).values, scores.topk(512).values, atol=0, rtol=0
+        )
+
+
 @pytest.mark.parametrize("keys", [65536, 524288])
 def test_gvr_v2_fused_forced_recovery(keys: int) -> None:
     from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import make
@@ -353,6 +418,31 @@ def test_gvr_v2_fused_forced_recovery(keys: int) -> None:
                 assert row_overflow[12:].all()
     finally:
         del pipeline.sample, pipeline.stream_filter
+
+
+def test_gvr_v2_fused_reserved_workspace() -> None:
+    """A forward stream can use the load-time arena without growing the direct-call cache."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill
+
+    workspace = prefill.PrefillWorkspace(torch.device("cuda"), 32)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        previous = prefill.graph_stats()["plans"]
+        args = _exact_inputs(32, 8192, seed=67)
+        ids = workspace.try_topk(*args)
+        assert ids is not None
+        _check_exact_output(ids, args)
+        assert workspace.try_topk(*_exact_inputs(33, 8192, seed=67)) is None
+        assert prefill.graph_stats()["plans"] == previous
+
+        def other_worker():
+            with torch.cuda.device(stream.device), torch.cuda.stream(stream):
+                return workspace.try_topk(*args)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            assert executor.submit(other_worker).result() is None
+    assert workspace.try_topk(*_exact_inputs(32, 8192, seed=67)) is None
+    assert workspace.pool.capacity == 32
 
 
 def test_gvr_v2_fused_lifetime_and_concurrent_streams() -> None:

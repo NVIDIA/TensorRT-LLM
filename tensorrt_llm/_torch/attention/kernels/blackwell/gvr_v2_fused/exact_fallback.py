@@ -53,7 +53,6 @@ from .primitives import (
     relu_f32_keep_nan,
     smem_atomic_add_i32,
     smem_atomic_add_ret_i32,
-    tcgen05_commit_mbar,
     tmem_alloc_cols,
     tmem_dealloc_cols,
     tmem_fence_after,
@@ -305,6 +304,7 @@ class GvrV2ExactStreamFallback:
                         if warp == 0:
                             utccp_smem_warp_transpose(s_qs.iterator)
                             cute.arch.fence_view_async_shared()
+                            cute.arch.sync_warp(-1)
                             cute.copy(cp_b, src_b, dst_b)
                             tmem_fence_before()
                         cute.arch.sync_threads()
@@ -348,8 +348,10 @@ class GvrV2ExactStreamFallback:
                             cute.arch.sync_threads()
 
                             if warp == 0:
+                                tmem_fence_after()
                                 utccp_smem_warp_transpose(s_ks.iterator)
                                 cute.arch.fence_view_async_shared()
+                                cute.arch.sync_warp(-1)
                                 cute.copy(cp_a, src_a, dst_a)
                                 tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                                 tiled_mma.set(tcgen05.Field.SFA, tCtSFA_k0)
@@ -371,8 +373,8 @@ class GvrV2ExactStreamFallback:
                                     tCrB[None, None, 1, 0],
                                     tCtAcc,
                                 )
-                                if lane == 0:
-                                    tcgen05_commit_mbar(s_mbar.iterator)
+                                with cute.arch.elect_one():
+                                    tcgen05.commit(s_mbar.iterator)
                             mbar_wait(s_mbar.iterator, mbar_phase)
                             mbar_phase = mbar_phase ^ 1
                             tmem_fence_after()
@@ -383,10 +385,17 @@ class GvrV2ExactStreamFallback:
                             tmem_wait_ld()
                             tmem_fence_before()
 
-                            acc = cutlass.Float32(0.0)
-                            for h in cutlass.range_constexpr(32):
-                                dh = relu_f32_keep_nan(dots[h])
-                                acc = acc + dh * s_w[h]
+                            # Match refinement at the cutoff, including the final FP32 pairing.
+                            acc0 = cutlass.Float32(0.0)
+                            acc1 = cutlass.Float32(0.0)
+                            acc2 = cutlass.Float32(0.0)
+                            acc3 = cutlass.Float32(0.0)
+                            for h in cutlass.range_constexpr(0, 32, 4):
+                                acc0 = acc0 + relu_f32_keep_nan(dots[h]) * s_w[h]
+                                acc1 = acc1 + relu_f32_keep_nan(dots[h + 1]) * s_w[h + 1]
+                                acc2 = acc2 + relu_f32_keep_nan(dots[h + 2]) * s_w[h + 2]
+                                acc3 = acc3 + relu_f32_keep_nan(dots[h + 3]) * s_w[h + 3]
+                            acc = (acc0 + acc2) + (acc1 + acc3)
 
                             ord32 = f32_to_ord32_nan_low(acc)
                             valid_k = (k_base + tid) < end

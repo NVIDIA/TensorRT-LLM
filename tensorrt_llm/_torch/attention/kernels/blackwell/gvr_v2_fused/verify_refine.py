@@ -67,9 +67,9 @@ from .primitives import (
     relu_f32,
     smem_atomic_add_i32,
     smem_atomic_add_ret_i32,
-    tcgen05_commit_mbar,
     tmem_alloc_cols,
     tmem_dealloc_cols,
+    tmem_fence_after,
     tmem_fence_before,
     tmem_relinquish_alloc,
     tmem_wait_ld,
@@ -635,6 +635,7 @@ class GvrV2VerifyAndRefine:
                     if warp == 0:
                         utccp_smem_warp_transpose(sSFB.iterator)
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp(-1)
                         sSFB_u8 = cute.recast_tensor(sSFB, Float8E8M0FNU)
                         sSFB_ch = cute.make_tensor(sSFB_u8.iterator, sfb_c)
                         tCsSFB_f = cute.filter_zeros(sSFB_ch)
@@ -707,8 +708,10 @@ class GvrV2VerifyAndRefine:
                                 cute.arch.sync_threads()
 
                                 if warp == 0:
+                                    tmem_fence_after()
                                     utccp_smem_warp_transpose(sSFA.iterator)
                                     cute.arch.fence_view_async_shared()
+                                    cute.arch.sync_warp(-1)
                                     sSFA_u8 = cute.recast_tensor(sSFA, Float8E8M0FNU)
                                     sSFA_ch = cute.make_tensor(sSFA_u8.iterator, sfa_c)
                                     tCsSFA_f = cute.filter_zeros(sSFA_ch)
@@ -740,10 +743,11 @@ class GvrV2VerifyAndRefine:
                                             tCtAcc,
                                         )
                                         tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                                    if lane == 0:
-                                        tcgen05_commit_mbar(s_mbar.iterator)
+                                    with cute.arch.elect_one():
+                                        tcgen05.commit(s_mbar.iterator)
 
                                 mbar_wait(s_mbar.iterator, mbar_phase)
+                                tmem_fence_after()
                                 mbar_phase = mbar_phase ^ 1
 
                                 # UMMA is done reading sA + sSFA: immediately prefetch tile t+1
@@ -787,6 +791,7 @@ class GvrV2VerifyAndRefine:
                                     acc3 = acc3 + relu_f32(d_lo[h + 3]) * s_w[h + 3]
                                 d_hi = ldtm_x16_nowait(t_ld_hi)
                                 tmem_wait_ld()
+                                tmem_fence_before()
                                 for h in cutlass.range_constexpr(0, 16, 4):
                                     acc0 = acc0 + relu_f32(d_hi[h + 0]) * s_w[h + 16]
                                     acc1 = acc1 + relu_f32(d_hi[h + 1]) * s_w[h + 17]

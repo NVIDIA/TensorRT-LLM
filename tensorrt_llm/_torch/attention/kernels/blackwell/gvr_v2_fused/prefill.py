@@ -143,6 +143,22 @@ class _Workspace:
         self.cand_banks = zeros(p_cap, _ROW_WORDS)
         self.output = empty(capacity, _TOP_K)
 
+    def record_stream(self, stream: torch.cuda.Stream) -> None:
+        """Keep all buffers alive until the forward stream finishes its work."""
+        for tensor in (
+            *self.inputs,
+            self.ks_utccp,
+            self.bad_key,
+            self.miss_q,
+            self.w_meta,
+            self.ladder_meta,
+            self.q_max_end,
+            self.row_bad,
+            self.cand_banks,
+            self.output,
+        ):
+            tensor.record_stream(stream)
+
 
 class _Staging:
     """Keep only workspace views for the most recent unpadded shape."""
@@ -561,8 +577,8 @@ class _Cache:
     ) -> _Pipeline:
         padded_rows = (rows + 7) // 8 * 8
         pool = self._ensure_pool(padded_rows)
-        ptrs = tuple(t.data_ptr() for t in tensors)
-        key = ("bound", rows, keys, ptrs)
+        views = tuple((t.data_ptr(), t.stride()) for t in tensors)
+        key = ("bound", rows, keys, views)
         plan = self.plans.get(key)
         if plan is not None:
             self.hits += 1
@@ -751,8 +767,53 @@ def prefill_topk(
         ends: Nondecreasing int32 exclusive bounds [M]. The caller guarantees values in [0, N].
     """
     tensors, rows, keys = _validate(q, q_scale, weights, k, k_scale, ends, None)
-    stream = torch.cuda.current_stream()
-    cache = _cache(stream)
+    return _run_staged(_cache(torch.cuda.current_stream()), tensors, rows, keys)
+
+
+class PrefillWorkspace:
+    """Reserve one fixed arena per model before the engine sizes the KV cache."""
+
+    def __init__(self, device: torch.device, max_rows: int) -> None:
+        if not 1 <= max_rows <= _MAX_ROWS:
+            raise ValueError(f"Unsupported prefill capacity {max_rows}")
+        self._init_stream = torch.cuda.current_stream(device)
+        with torch.inference_mode(False):
+            self.pool = _Workspace(self._init_stream.device, (max_rows + 7) // 8 * 8)
+        self._lock = threading.Lock()
+        self._owner: object | None = None
+        self._cache: _Cache | None = None
+
+    def try_topk(
+        self,
+        q: torch.Tensor,
+        q_scale: torch.Tensor,
+        weights: torch.Tensor,
+        k: torch.Tensor,
+        k_scale: torch.Tensor,
+        ends: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Use the first forward worker and stream. Other callers keep the dense selector."""
+        tensors, rows, keys = _validate(q, q_scale, weights, k, k_scale, ends, None)
+        stream = torch.cuda.current_stream()
+        if rows > self.pool.capacity or stream.device != self.pool.device:
+            return None
+        with self._lock:
+            cache = self._cache
+            if cache is None:
+                if stream != self._init_stream:
+                    stream.wait_stream(self._init_stream)
+                    self.pool.record_stream(stream)
+                self._owner = _token()
+                self._cache = cache = _Cache(stream)
+                cache.pool = self.pool
+            elif self._owner is not _token() or cache.execution.stream != stream:
+                return None
+        return _run_staged(cache, tensors, rows, keys)
+
+
+def _run_staged(
+    cache: _Cache, tensors: tuple[torch.Tensor, ...], rows: int, keys: int
+) -> torch.Tensor:
     padded_rows = (rows + 7) // 8 * 8
     padded_keys = (keys + 255) // 256 * 256
     plan = cache.plan_staged(padded_rows, padded_keys)

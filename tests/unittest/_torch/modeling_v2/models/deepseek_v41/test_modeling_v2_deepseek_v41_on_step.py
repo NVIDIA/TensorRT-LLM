@@ -71,6 +71,43 @@ def _stepper(mod, core):
     return step
 
 
+def test_cep2_prompt_length_follows_the_current_step():
+    mod = _mod("cep2")
+    core = _core(mod)
+    core._swa_tables, core.rope, core.mapping = None, {}, NS()
+    rows = torch.arange(2, device=DEV)
+    long = _Req(11, [1, 2], context=True)
+    other = _Req(12, [3, 4], context=True)
+    long.orig_prompt_len = 262144
+
+    def check(context, generation, expected):
+        requests = NS(context_requests=context, generation_requests=generation)
+        mod.ModelingV2Core.on_step(core, requests, None)
+        assert core._cp_prompt_len == expected
+        for cp_rows in (rows, None):
+            step = mod._Step(
+                n=2,
+                nreq=len(context) + len(generation),
+                positions=rows,
+                tok_req=rows,
+                cs=rows,
+                ce=rows,
+                bounds=[],
+                uniform=True,
+                capturing=False,
+                cp_rows=cp_rows,
+            )
+            ctx = mod.ModelingV2Core._step_ctx(core, step, NS(kv_cache_manager=None), [], False)
+            assert ctx.cp_prompt_len == (expected if cp_rows is not None else 0)
+
+    check([long], [], 262144)
+    check([other], [], 0)
+    check([long], [], 262144)
+    check([long, other], [], 0)
+    check([long], [], 262144)
+    check([], [long], 0)
+
+
 @pytest.mark.parametrize("target", ALL)
 @pytest.mark.parametrize("history", [1, 1000003])
 @pytest.mark.parametrize("context", [False, True])

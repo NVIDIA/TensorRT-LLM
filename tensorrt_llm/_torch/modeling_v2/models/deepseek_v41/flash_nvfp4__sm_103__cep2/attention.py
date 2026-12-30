@@ -43,6 +43,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
     csa2_indexer_topk_packed,
     gvr_v2_group_supported,
     load_gvr_v2_prefill,
+    reserve_gvr_v2_prefill,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (
     csa2_mxfp8_linear,
@@ -487,6 +488,33 @@ def _pool(ctx: StepCtx, layer: int, role: str) -> torch.Tensor:
     return ctx.cache[key]
 
 
+def reserve_gvr_v2(layers, max_rows: int, max_seq_len: Optional[int]) -> None:
+    """Share a single prefill arena across the eligible layers before KV cache sizing."""
+    layers = tuple(layers)
+    for layer in layers:
+        layer._gvr_v2 = None
+    if os.getenv("TLLM_CSA2_PREFILL_TOPK") != "GVR_V2_Fused":
+        return
+    if max_seq_len is not None and max_seq_len < _GVR_V2_MIN_PROMPT_TOKENS:
+        return
+    workspace = None
+    for layer in layers:
+        if (
+            layer.is_index_source
+            and layer.prefill_self_sampling
+            and not layer.is_cand_source
+            and not layer.uses_cands
+            and (layer.ratio, layer.index_heads, layer.index_hd, layer.index_topk)
+            == (2, 32, 128, 512)
+        ):
+            if workspace is None:
+                device = layer.wq_a.device
+                if not load_gvr_v2_prefill(device):
+                    return
+                workspace = reserve_gvr_v2_prefill(device, max_rows)
+            layer._gvr_v2 = workspace
+
+
 class _Attention(nn.Module):
     # The engine's `enable_heuristic_topk` (`sparse_attention_config`): wide selections run the hint-free self-sampling
     # GVR top-k when set, the exact radix top-k otherwise (exact either way, up to ties). Set by the layer from the
@@ -523,7 +551,7 @@ class _Attention(nn.Module):
         )
         # Fixed at load so per-step code does not re-read TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET.
         self.indexer_mqa_budget = get_indexer_mqa_logits_elem_budget()
-        self._gvr_v2 = False
+        self._gvr_v2 = None
         # attention context parallelism (routing's cep2 layout): the block is replicated on both ranks, every rank runs
         # all the heads (64: `cep2_refused` declines another count)
         self.tp, self.tp_rank = 1, 0
@@ -586,15 +614,6 @@ class _Attention(nn.Module):
     def prep_projections(self, dev):
         """At load (the core's `post_load`, after the weights are read): the fused q_a | kv weight, the swizzled scales
         the quantized GEMM reads and the ratio-2 compressor's bf16 value | gate weight."""
-        self._gvr_v2 = (
-            self.is_index_source
-            and self.prefill_self_sampling
-            and not self.is_cand_source
-            and not self.uses_cands
-            and (self.ratio, self.index_heads, self.index_hd, self.index_topk) == (2, 32, 128, 512)
-            and os.getenv("TLLM_CSA2_PREFILL_TOPK") == "GVR_V2_Fused"
-            and load_gvr_v2_prefill(self.wq_a.device)
-        )
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]
@@ -676,7 +695,7 @@ class _Attention(nn.Module):
     def _use_gvr_v2(self, ctx: StepCtx, groups: list[tuple]) -> bool:
         """Require one local slice and a fully mapped prefix before unmasked scoring."""
         if (
-            not self._gvr_v2
+            self._gvr_v2 is None
             or ctx.cp_mapping is None
             or ctx.nreq != 1
             or ctx.cp_prompt_len < _GVR_V2_MIN_PROMPT_TOKENS
@@ -756,7 +775,7 @@ class _Attention(nn.Module):
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
                 self.prefill_self_sampling,
                 scheds,
-                fused_prefix=self._use_gvr_v2(ctx, plan[0]),
+                fused_prefix=self._gvr_v2 if self._use_gvr_v2(ctx, plan[0]) else None,
             )
         else:
             span = -(-max(s[3] for s in ctx.segs) // self.ratio)

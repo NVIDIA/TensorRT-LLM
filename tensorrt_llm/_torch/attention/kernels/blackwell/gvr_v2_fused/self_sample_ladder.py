@@ -52,9 +52,9 @@ from .primitives import (
     relu_f32,
     smem_atomic_add_i32,
     sqrt_approx_f32,
-    tcgen05_commit_mbar,
     tmem_alloc_cols,
     tmem_dealloc_cols,
+    tmem_fence_after,
     tmem_fence_before,
     tmem_relinquish_alloc,
     tmem_wait_ld,
@@ -367,6 +367,7 @@ class GvrV2SelfSampleAndLadder:
                 utccp_smem_warp_transpose(sSFB.iterator)
                 utccp_smem_warp_transpose(sSFB.iterator + 128)
                 cute.arch.fence_view_async_shared()
+                cute.arch.sync_warp(-1)
                 sSFB_u8 = cute.recast_tensor(sSFB, Float8E8M0FNU)
                 sSFB_c = cute.make_tensor(sSFB_u8.iterator, sfb_c)
                 tCsSFB_f = cute.filter_zeros(sSFB_c)
@@ -390,9 +391,11 @@ class GvrV2SelfSampleAndLadder:
                 st = tile & 1
                 # 1. Warp 0 issues UMMA for current tile from sA[st] + sSFA[st]
                 if warp_idx == 0:
+                    tmem_fence_after()
                     if st == 0:
                         utccp_smem_warp_transpose(sSFA0.iterator)
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp(-1)
                         sSFA_u8 = cute.recast_tensor(sSFA0, Float8E8M0FNU)
                         sSFA_ch = cute.make_tensor(sSFA_u8.iterator, sfa_c)
                         tCsSFA_f = cute.filter_zeros(sSFA_ch)
@@ -421,6 +424,7 @@ class GvrV2SelfSampleAndLadder:
                     else:
                         utccp_smem_warp_transpose(sSFA1.iterator)
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp(-1)
                         sSFA_u8 = cute.recast_tensor(sSFA1, Float8E8M0FNU)
                         sSFA_ch = cute.make_tensor(sSFA_u8.iterator, sfa_c)
                         tCsSFA_f = cute.filter_zeros(sSFA_ch)
@@ -446,8 +450,8 @@ class GvrV2SelfSampleAndLadder:
                                 tCtAcc,
                             )
                             tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                    if lane == 0:
-                        tcgen05_commit_mbar(s_mbar_full.iterator)
+                    with cute.arch.elect_one():
+                        tcgen05.commit(s_mbar_full.iterator)
 
                 # 2. All 512 threads prefetch next K-tile into the OTHER sA stage while UMMA runs!
                 nxt = tile + 1
@@ -476,6 +480,7 @@ class GvrV2SelfSampleAndLadder:
 
                 # 3. Wait for UMMA -> exact FP32 score for q_a (all WGs) and q_b (WGs 0..2)
                 mbar_wait(s_mbar_full.iterator, full_phase)
+                tmem_fence_after()
                 full_phase = full_phase ^ 1
 
                 s_pos = tile * 128 + ltid
@@ -530,6 +535,7 @@ class GvrV2SelfSampleAndLadder:
                             tmax_b = sc_b
                         tcnt_b = tcnt_b + 1
 
+                tmem_fence_before()
                 if nxt < self.num_sample_tiles:
                     cp_async_wait_0()
                 cute.arch.sync_threads()

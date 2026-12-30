@@ -23,6 +23,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_packed import (  # noqa: E501
     csa2_indexer_plan,
     csa2_indexer_topk_packed,
+    reserve_gvr_v2_prefill,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_pack_rows import (  # noqa: E501
     csa2_pack_rows,
@@ -72,7 +73,7 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     plan = csa2_indexer_plan(segs, ratio, mp, s.get("budget", BUDGET), DEV)
     want = (8, 50) if s.get("cand") else None
     args = (q, w, vis, pool, table, ratio, TOPK, plan, mp, want)
-    fused = s.get("fused_prefix", False)
+    fused = reserve_gvr_v2_prefill(q.device, len(q)) if s.get("fused_prefix") else None
     with validating(csa2_indexer_topk_packed):
         got, cand = csa2_indexer_topk_packed(*args, fused_prefix=fused)
     ref = csa2_indexer_topk_packed.reference(*args, fused_prefix=fused)

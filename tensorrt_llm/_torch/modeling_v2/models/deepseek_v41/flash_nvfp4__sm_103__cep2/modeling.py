@@ -170,7 +170,7 @@ from ..loaders import dequant_block32, load_head
 from ..shared_expert import SharedExpertFp8
 from ..swa_tables import engine_swa_tables
 from . import weights as _weights
-from .attention import StepCtx, _Attention
+from .attention import StepCtx, _Attention, reserve_gvr_v2
 
 _BLOCK = 32  # FP8 block edge of the checkpoint's dense weights
 _HC_POST_MULT = 2.0  # post-mix scale of the Hyper-Connections (`post = 2 * sigmoid(.)`)
@@ -697,6 +697,7 @@ class ModelingV2Core(DecoderModel):
             torch.ones(cfg.hidden_size, dtype=torch.bfloat16), requires_grad=False
         )
         self._a2a_rows = int(model_config.max_num_tokens)
+        self._max_seq_len = model_config.max_seq_len
         self.a2a: Optional[MoeA2AWorkspace] = None  # built in `post_load` (`_build_a2a`)
         # Bounded decoder replay (see `_replay_policy`). The executor reads these two names to decide whether the
         # cache manager's PRIVATE decoder pages and the replay recovery apply to this model.
@@ -782,6 +783,9 @@ class ModelingV2Core(DecoderModel):
         dev = torch.device("cuda")
         for layer in self.layers:
             layer.attn.prep_projections(dev)
+        # A split can round the midpoint down by up to one alignment unit.
+        max_rows = (self._a2a_rows + 1) // 2 + _CP_ALIGNMENT - 1
+        reserve_gvr_v2((layer.attn for layer in self.layers), max_rows, self._max_seq_len)
         c = self.cfg
         rs = c.rope_scaling
         n_pos = c.max_position_embeddings
