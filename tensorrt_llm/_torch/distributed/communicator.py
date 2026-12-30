@@ -23,7 +23,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from enum import Enum, IntEnum
 from functools import lru_cache, wraps
 from typing import (TYPE_CHECKING, Any, Callable, List, Literal, Optional,
-                    Tuple, TypeVar, cast)
+                    Protocol, Tuple, TypeVar, cast)
 
 import numpy as np
 import torch
@@ -213,9 +213,31 @@ def reduce_op_to_mpi(op: ReduceOp) -> MPI.Op:
     return _reduce_op_to_mpi_dict[op]
 
 
+class _ObjectSendHandle(Protocol):
+
+    def wait(self) -> object:
+        """Wait until the object send completes."""
+        ...
+
+
 class Distributed(ABC):
 
     if TYPE_CHECKING:
+
+        def isend(self,
+                  buf: np.ndarray,
+                  dest: int,
+                  tag: int = 0) -> "MPIRequest | dist.Work | None":
+            ...
+
+        def recv(self,
+                 buf: np.ndarray,
+                 src: int,
+                 tag: int = 0) -> np.ndarray | None:
+            ...
+
+        def send_object(self, obj: object, dest: int, tag: int = 0) -> None:
+            ...
 
         def recv_object(self, src: int, tag: int = 0) -> Any:
             ...
@@ -337,6 +359,18 @@ class Distributed(ABC):
     @abstractmethod
     def tp_barrier(self):
         pass
+
+    def isend_object(self,
+                     obj: object,
+                     dest: int,
+                     tag: int = 0) -> Optional[_ObjectSendHandle]:
+        """Start sending a Python object on backends with point-to-point transport."""
+        raise NotImplementedError("This backend does not support object sends")
+
+    def recv_object(self, src: int, tag: int = 0) -> Any:
+        """Receive a Python object on backends with point-to-point transport."""
+        raise NotImplementedError(
+            "This backend does not support object receives")
 
     @abstractmethod
     def broadcast(self, obj, root=0, prefer_cpu=False):
@@ -486,22 +520,38 @@ class Distributed(ABC):
         gathered = self.tp_allgather(vec.tolist(), small_payload=True)
         return np.asarray(gathered, dtype=np.int64).reshape(len(gathered), -1)
 
-    def cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def cp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
         """All-gather a fixed-size int64 vector across the CP group; rows are
-        ordered by CP rank."""
+        ordered by CP rank.
+
+        ``prefer_cpu`` keeps the gather on the CPU transport (see
+        :meth:`tp_allgather_int64`). Every rank must pass the same value.
+        """
         vec = np.asarray(values, dtype=np.int64).reshape(-1)
         gathered = self.cp_allgather(vec.tolist(), small_payload=True)
         return np.asarray(gathered, dtype=np.int64).reshape(len(gathered), -1)
 
-    def tp_cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def tp_cp_allgather_int64(self,
+                              values: ArrayLike,
+                              *,
+                              prefer_cpu: bool = False) -> np.ndarray:
         """Fixed-size int64 all-gather across TP x CP; rows are ordered like
-        :meth:`tp_cp_allgather` (tp-major, cp-minor)."""
+        :meth:`tp_cp_allgather` (tp-major, cp-minor).
+
+        ``prefer_cpu`` keeps both CP and TP gathers on the CPU transport so
+        error votes still run after a CUDA error.
+        """
         vec = np.asarray(values, dtype=np.int64).reshape(-1)
         n = vec.size
         if self.cp_size > 1:
-            vec = self.cp_allgather_int64(vec).reshape(-1)
+            vec = (self.cp_allgather_int64(vec, prefer_cpu=True)
+                   if prefer_cpu else self.cp_allgather_int64(vec)).reshape(-1)
         if self.tp_size > 1:
-            vec = self.tp_allgather_int64(vec).reshape(-1)
+            vec = (self.tp_allgather_int64(vec, prefer_cpu=True)
+                   if prefer_cpu else self.tp_allgather_int64(vec)).reshape(-1)
         return vec.reshape(-1, n)
 
     def broadcast_int64(self,
@@ -1301,7 +1351,11 @@ class MPIDist(Distributed):
         with self._record_mpi("tp_allgather_int64", "tp", payload=values):
             return self._allgather_int64_comm(self.tp_comm, values)
 
-    def cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def cp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
+        # prefer_cpu is a no-op here: MPI buffer collectives are host-side.
         with self._record_mpi("cp_allgather_int64", "cp", payload=values):
             return self._allgather_int64_comm(self.cp_comm, values)
 
@@ -2107,6 +2161,21 @@ class TorchDist(Distributed):
                                    obj,
                                    group=self.mapping.tp_group_pg)
             return output_list
+
+    def cp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
+        """Use the CP group's CPU backend for host-only votes."""
+        if not prefer_cpu:
+            return super().cp_allgather_int64(values)
+        group = self.mapping.cp_group_pg
+        vec = torch.from_numpy(
+            np.ascontiguousarray(
+                np.asarray(values, dtype=np.int64).reshape(-1)))
+        rows = [torch.empty_like(vec) for _ in range(group.size())]
+        dist.all_gather(rows, vec, group=group)
+        return torch.stack(rows).numpy()
 
     def tp_allgather_int64(self,
                            values: ArrayLike,

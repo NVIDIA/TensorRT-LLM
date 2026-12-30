@@ -9,15 +9,75 @@ from torch.nn import functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SM10X_ARCHS
+from tensorrt_llm.quantization.utils.fp4_utils import FP4GemmType
 
 from .block_scaled import nvfp4_roundtrip
+
+
+class Nvfp4FixedCutlassGemm(OpWrapper):
+    """Untuned default CUTLASS NVFP4 GEMM with stream-local workspace and fixed tactic."""
+
+    ARCHS = SM10X_ARCHS
+    CELLS = (
+        Cell(why="decode replicated projection at M=1", spec=dict(rows=1, n=128, k=512)),
+        Cell(
+            why="prefill replicated projection across the 128-row scale tile",
+            spec=dict(rows=129, n=256, k=512),
+        ),
+    )
+
+    def __call__(
+        self,
+        packed: torch.Tensor,
+        weight: torch.Tensor,
+        scales: torch.Tensor,
+        block_scales: torch.Tensor,
+        alpha: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        if packed.shape[0] == 0:
+            return packed.new_empty((0, weight.shape[0]), dtype=out_dtype)
+        return torch.ops.trtllm.fp4_gemm(
+            packed,
+            weight,
+            scales,
+            block_scales,
+            alpha,
+            int(FP4GemmType.W4A4_NVFP4_NVFP4),
+            out_dtype,
+        )
+
+    def reference(
+        self,
+        packed: torch.Tensor,
+        weight: torch.Tensor,
+        scales: torch.Tensor,
+        block_scales: torch.Tensor,
+        alpha: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        return nvfp4_gemm.reference(packed, weight, scales, block_scales, alpha, out_dtype)
+
+    def is_valid(
+        self,
+        packed: torch.Tensor,
+        weight: torch.Tensor,
+        scales: torch.Tensor,
+        block_scales: torch.Tensor,
+        alpha: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        nvfp4_gemm.is_valid(packed, weight, scales, block_scales, alpha, out_dtype)
+
+
+nvfp4_fixed_cutlass_gemm = Nvfp4FixedCutlassGemm()
 
 
 class Nvfp4MaskedGemm(OpWrapper):
     """Project each expert's active prefix; inactive output rows are unspecified."""
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = SM10X_ARCHS
     CELLS = (
         Cell(
             why="64-value K tile with empty experts and distinct calibration scalars",

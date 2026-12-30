@@ -348,6 +348,11 @@ class RemoteCacheTierConfig:
     expected_donors: int = 0  # 0: unknown
     pool_ratio: list[float] = ...  # empty: the hot level's split
     transfer: RemoteTransferConfig = ...
+    num_io_threads: int = 0
+    keep_copy_after_restore: bool = False
+    write_through: bool = False
+    protected_copy_fraction: float = 1.0
+    staging_buffer_bytes: int = 0
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -661,6 +666,7 @@ class KVCacheManagerConfig:
     # Rounds each match candidate down to a multiple of this; must divide
     # tokens_per_block. 1 keeps token-granular reuse.
     reuse_match_alignment: int = 1
+    _batch_host_restores: bool = False
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 
@@ -1010,6 +1016,7 @@ class _KVCache:
     @property
     def committed_tokens(self) -> list[TokenIdExt]: ...
     def _get_committed_prefix_key(self, num_tokens: int, /) -> bytes | None: ...
+    def _get_committed_prefix_keys(self, token_counts: Sequence[int], /) -> list[bytes | None]: ...
     @property
     def reuse_scope(self) -> ReuseScope: ...
     @property
@@ -2075,7 +2082,36 @@ class KVCacheManager:
         reuse_scope: ReuseScope | None = None,
         input_tokens: Sequence[TokenIdExt] | None = None,
     ) -> bytes | None: ...
-    def resize(self, cache_level: CacheLevel, quota: int, best_efforts: bool = False) -> bool: ...
+    def resize(
+        self,
+        cache_level: CacheLevel,
+        quota: int,
+        best_efforts: bool = False,
+        min_batch_constraints: Sequence[BatchDesc] = ...,
+    ) -> bool:
+        """Resize ``cache_level`` toward ``quota`` bytes.
+
+        When ``best_efforts`` is False, all KvCaches must be SUSPENDED and ``quota`` is quantized
+        (rounded up for one locality domain, down per domain when localized). When ``best_efforts``
+        is True, ACTIVE KvCaches are allowed without relocating HELD/LOCKED pages, and ``quota`` is
+        rounded down to the allocation granularity (keeping the target at or below the request and
+        giving repeated unaligned calls the same target, without making the shrink reach that target
+        or making a repeat a no-op). Per locality domain, each call splits that domain's equal share
+        of the request by the domain's current pool-group ratio, with floors (min-slot constraints
+        and any optional hot-level ``min_batch_constraints``, computed like
+        ``KVCacheManagerConfig.constraints`` divided by ``max_util_for_resume``) taken off the top.
+        Tail DROPPABLE pages are discarded by slot position regardless of retention priority without
+        offloading (erasing any retained disk copies). A group that cannot shrink to its share (a
+        HELD/LOCKED tail slot, a live host registration, or a committed chain spanning another
+        level, pool group, or domain or having descendants below the cut) keeps the excess for that
+        call without another group or domain taking it over; a repeated call re-splits by the new
+        ratio and cuts again down to floors. Host-backed pools shrink only at existing CUDA
+        registration chunk boundaries. Expanding zeroes newly exposed
+        GPU slots; partial restores scale saved pre-shrink targets proportionally, falling back to
+        pool-group order on OOM or pinned-tail overshoot. Must not run while pool memory is exported
+        or registered for transfers; lockstep TP ranks must reconcile rank-local outcomes. Returns
+        True if the level reached ``quota`` or made progress toward it.
+        """
     def get_quota(self, cache_level: CacheLevel) -> int: ...
     def get_storage_statistics(self, cache_level: CacheLevel = ...) -> list[StorageStatistics]: ...
     def set_gil_fast_path(self, enabled: bool) -> None: ...

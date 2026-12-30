@@ -17,22 +17,23 @@
 # https://github.com/vllm-project/vllm/blob/4db5176d9758b720b05460c50ace3c01026eb158/vllm/entrypoints/openai/protocol.py
 
 import math
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from openai.types.responses import ResponseFormatTextConfig
+from typing_extensions import TypeAlias
 
 from tensorrt_llm.llmapi import GuidedDecodingParams
-from tensorrt_llm.llmapi.reasoning_parser import (IdentityReasoningParser,
-                                                  ReasoningParserFactory)
 from tensorrt_llm.sampling_params import EmbeddingBias, SamplingParams
 from tensorrt_llm.serve.openai_protocol.common import (EarlyStopping,
                                                        OpenAIBaseModel,
                                                        ResponseFormat)
-from tensorrt_llm.serve.serving_extensions import structured_output_format_for
 
 _LOGIT_BIAS_MIN = -100.0
 
 _LOGIT_BIAS_MAX = 100.0
+
+StructuredOutputFormat: TypeAlias = Callable[
+    [Dict[str, Any], Optional[Dict[str, Any]]], Optional[Dict[str, Any]]]
 
 
 def _early_stopping_to_int(value: Optional[EarlyStopping]) -> Optional[int]:
@@ -103,7 +104,7 @@ def _logit_bias_to_embedding_bias(
 
 def _response_format_to_guided_decoding_params(
     response_format: Optional[ResponseFormat],
-    reasoning_parser: Optional[str] = None,
+    structured_output_format: Optional[StructuredOutputFormat] = None,
     chat_template_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Optional[GuidedDecodingParams]:
     if response_format is None:
@@ -154,7 +155,7 @@ def _response_format_to_guided_decoding_params(
     else:
         raise ValueError(f"Unsupported response format: {response_format.type}")
 
-    if guided_decoding_params is None or reasoning_parser is None:
+    if guided_decoding_params is None or structured_output_format is None:
         return guided_decoding_params
 
     if guided_decoding_params.structural_tag is not None:
@@ -175,43 +176,9 @@ def _response_format_to_guided_decoding_params(
     else:
         return guided_decoding_params
 
-    extension_format = structured_output_format_for(reasoning_parser)
-    if extension_format is not None:
-        # A registered per-model serving extension owns the placement of the
-        # constraint relative to this model's reasoning markup.
-        stag_format = extension_format(content, chat_template_kwargs)
-        if stag_format is None:
-            return guided_decoding_params
-    else:
-        kwargs = chat_template_kwargs if isinstance(chat_template_kwargs,
-                                                    dict) else None
-        parser = ReasoningParserFactory.create_reasoning_parser(
-            reasoning_parser, chat_template_kwargs=kwargs)
-        vals = ((kwargs or {}).get("thinking"), (kwargs
-                                                 or {}).get("enable_thinking"))
-        starts_in_reasoning = getattr(parser, "reasoning_at_start", True)
-        if isinstance(getattr(parser, "_parser", None),
-                      IdentityReasoningParser):
-            starts_in_reasoning = False
-        if (any(v is False for v in vals) and not any(v is True for v in vals)
-                and not starts_in_reasoning):
-            return guided_decoding_params
-        # Force thinking and then trigger user constraint
-        stag_format = {
-            "type":
-            "sequence",
-            "elements": [
-                {
-                    "type": "tag",
-                    "begin": parser.reasoning_start,
-                    "content": {
-                        "type": "any_text"
-                    },
-                    "end": parser.reasoning_end,
-                },
-                content,
-            ],
-        }
+    stag_format = structured_output_format(content, chat_template_kwargs)
+    if stag_format is None:
+        return guided_decoding_params
 
     stag_format = ResponseFormat(type="structural_tag", format=stag_format)
     return GuidedDecodingParams(structural_tag=stag_format.model_dump_json(
@@ -220,7 +187,7 @@ def _response_format_to_guided_decoding_params(
 
 def _response_format_text_config_to_guided_decoding_params(
     text_format: Optional[ResponseFormatTextConfig],
-    reasoning_parser: Optional[str] = None,
+    structured_output_format: Optional[StructuredOutputFormat] = None,
     chat_template_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Optional[GuidedDecodingParams]:
     if text_format is None:
@@ -231,7 +198,7 @@ def _response_format_text_config_to_guided_decoding_params(
                                                      None))
     return _response_format_to_guided_decoding_params(
         resp_format,
-        reasoning_parser=reasoning_parser,
+        structured_output_format=structured_output_format,
         chat_template_kwargs=chat_template_kwargs)
 
 

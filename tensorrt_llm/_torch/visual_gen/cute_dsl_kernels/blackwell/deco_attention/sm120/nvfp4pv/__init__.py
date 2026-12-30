@@ -27,7 +27,7 @@ import torch
 
 from ...constants import QK_ROW_BYTES, QK_SCALE_ATOMS, Lens
 from ...inputs import Compensation
-from ...runtime import Layout
+from ...runtime import Layout, k_mean_buffer
 from . import launch, prep
 from .layout import STAGE, key_tiles
 
@@ -52,6 +52,8 @@ def layout(
         "v4_scale": (torch.float32, (1,)),
         **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing),
         **launch.scratch(b, s, sk, h, nsm),
+        # last: the other buffers keep their offsets with and without it
+        **k_mean_buffer(b, h, qk_smoothing),
     }
 
 
@@ -77,8 +79,9 @@ def attention(
     sk: int,
     lens: Lens | None,
     rescale_threshold: float,
+    lse: torch.Tensor | None = None,
 ) -> None:
     """Run the attention: BF16 o from the buffers of a call that prepare has filled; sk: the sequence length of k and
     v; lens: those of prepare, or None; rescale_threshold: the rescale threshold of the softmax, one of
-    constants.RESCALE_THRESHOLDS["nvfp4"]."""
-    launch.run(buffers, o, sk, lens, rescale_threshold)
+    constants.RESCALE_THRESHOLDS["nvfp4"]; lse: None, or FP32 [B, SQ, H] for the log2 LSE of every query row."""
+    launch.run(buffers, o, sk, lens, rescale_threshold, lse)

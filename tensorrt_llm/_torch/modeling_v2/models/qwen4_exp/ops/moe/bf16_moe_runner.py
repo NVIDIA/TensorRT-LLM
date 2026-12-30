@@ -21,7 +21,8 @@ import functools
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 from tensorrt_llm.quantization.utils.fp4_utils import (
     get_reorder_rows_for_gated_act_gemm_row_indices,
     get_shuffle_matrix_a_row_indices,
@@ -158,7 +159,7 @@ class Bf16MoeRunner(OpWrapper):
     factor, SwiGLU, finalized.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = SERVED_ARCHS
 
     # The ModelCore's calls. Routing in the call: an attention-TP decode step (tp1, tp2 / tep2,
     # tp4 / tep4) at 1 to 256 rows (one request, MTP-1 / MTP-3 verify, the BF16 example config's
@@ -235,7 +236,7 @@ class Bf16MoeRunner(OpWrapper):
     note = """
     Source: compiled-in trtllm-gen BF16 x BF16 cubins (`torch.classes.trtllm.Bf16MoERunner`,
     `cpp/tensorrt_llm/thop/moe/trtllmGen/bf16Moe.cpp`), reached through the AutoTuner of
-    `torch.ops.trtllm.bf16_moe_runner`; no JIT. Driven on GB300 (sm_103).
+    `torch.ops.trtllm.bf16_moe_runner`; no JIT. Driven on GB300 (sm_103) and Vera Rubin (sm_107).
 
     Tactics: outside AutoTuner tuning a call runs the runner's default config (tile from the average
     expert load); the engine's warmup tunes each power-of-two row bucket up to 8192 and, when

@@ -18,11 +18,12 @@ from tensorrt_llm._torch.kernels.blackwell.top_k import (
     gvr_topk_decode_self_sampling_host as gvr_host,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_gvr_topk_prefill import (  # noqa: E501
-    cute_dsl_gvr_topk_prefill as op,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_gvr_topk_prefill import (  # noqa: E501
+    _tier_rows_for_device,
     gvr_warmup,
     gvr_workspace,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_gvr_topk_prefill import (  # noqa: E501
+    cute_dsl_gvr_topk_prefill as op,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.fp8_mqa_logits import (
     fp8_mqa_logits,
@@ -225,10 +226,12 @@ def test_warmup_leaves_nothing_to_compile(engine, monkeypatch) -> None:
     widths = [2049, 3000, 4096, 4097, 8192, 8448, 8449, 16384, 16385, 32768, 65280, 65281,
               65536, 98304, 131072, 131073, 225000, 262144, 262145, 450000, 524288, 557056,
               1015808, 1048559, 1048576]  # fmt: skip
+    t0, t1, t2 = _tier_rows_for_device(dev)
+    tier_probes = {t0, max(t0, t1 // 2), t1 - 1, t1, t2 - 1, t2}
     shapes = []
     for width in (w for w in widths if w <= max_cols):
         full = max(1, budget // width)
-        for rows in {full, 1, 75, 148, 149, 296, 297}:
+        for rows in {full, *tier_probes}:
             if rows <= full:
                 shapes.append((rows, width))
     for rows, width in shapes:

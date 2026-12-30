@@ -40,6 +40,9 @@ from benchmark_utils import (  # noqa: E402
     gen_only_no_context_world_size,
     is_gen_only_no_context,
     parse_positive_concurrency,
+    reject_share_nodes_device_mask,
+    share_nodes_exports,
+    share_nodes_layout,
 )
 from cluster_env import get_ucx_tls_cmd, gpu_type_from_supported_gpus  # noqa: E402
 
@@ -340,6 +343,20 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, test_name=None):
             # One MPI step hosts every single-GPU ctx server, packed per node.
             _, ctx_nodes, _ = dwdp_ctx_layout(config)
         total_nodes = ctx_nodes + num_gen_servers * nodes_per_gen_server
+        shared_layout = None
+        if hardware.get("share_nodes", False):
+            if dwdp_size:
+                raise ValueError("hardware.share_nodes does not support a DWDP ctx group")
+            if hardware.get("single_node", False):
+                raise ValueError("hardware.share_nodes and hardware.single_node exclude each other")
+            shared_layout = share_nodes_layout(
+                gpus_per_node,
+                num_gen_servers,
+                gpus_per_gen_server,
+                num_ctx_servers,
+                gpus_per_ctx_server,
+            )
+            total_nodes = shared_layout["total_nodes"]
         total_gpus = total_nodes * gpus_per_node
 
         return {
@@ -356,6 +373,7 @@ def get_hardware_config(config, runtime_mode, benchmark_mode, test_name=None):
             "ctx_nodes": ctx_nodes,
             "total_nodes": total_nodes,
             "total_gpus": total_gpus,
+            "shared_layout": shared_layout,
         }
 
 
@@ -1077,6 +1095,16 @@ def main():
         if _kv.strip()
     )
     _extra_inline_prefix = f"{_extra_inline_exports} " if _extra_inline_exports else ""
+    reject_share_nodes_device_mask(
+        hardware_config.get("shared_layout"),
+        {
+            "EXTRA_CONTAINER_EXPORTS": _extra_inline_exports,
+            "environment.worker_env_var or ctx_worker_env_var": env_config["ctx_worker_env_var"],
+            "environment.worker_env_var or gen_worker_env_var": env_config["gen_worker_env_var"],
+        },
+        config,
+        llm_src,
+    )
 
     nsys_prefix = ""
     tllm_profile_start_stop = ""
@@ -1249,6 +1277,7 @@ def main():
                 f"export dwdpCtxNodes={hardware_config.get('ctx_nodes', '')}",
                 f"export totalNodes={hardware_config.get('total_nodes', '')}",
                 f"export totalGpus={hardware_config.get('total_gpus', '')}",
+                *share_nodes_exports(hardware_config.get("shared_layout")),
                 f"export testOutputDir={test_output_dir}",
             ]
         )

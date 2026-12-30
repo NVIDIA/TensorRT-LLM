@@ -11,6 +11,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._errors import ConfigInputError, UnsupportedError
+from tensorrt_llm._utils import env_switch
 from tensorrt_llm.llmapi.llm_args import is_dflash2_checkpoint, is_lilicorr_checkpoint
 from tensorrt_llm.logger import logger
 
@@ -22,6 +23,7 @@ try:
 except ImportError:
     _flashinfer_rope = None
 from ..distributed import AllReduce
+from ..modules.embedding import LMHead
 from ..modules.logits_processor import scale_and_soft_cap_logits
 from ..pyexecutor.config_utils import (
     _is_sliding_attention_layer,
@@ -163,7 +165,7 @@ def dflash_trtllm_windowed_block_attention(
         max_q_len=None,
         cum_seq_lens_q=None,
         kv_cache_sf=None,
-        uses_shared_paged_kv_idx=True,
+        uses_shared_paged_kv_idx=block_tables.ndim == 2,
         bmm1_scale_log2=None,
         return_lse=merge_future,
         multi_ctas_kv_counter_buffer=counters,
@@ -657,11 +659,11 @@ class DFlashForCausalLM(nn.Module):
         The TRTLLM block decode takes only the page sizes its trtllm-gen
         kernels support; at any other size the drafter keeps its own pool.
         """
-        from ..attention.backends.fmha.flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
+        from ..speculative.dflash_attention import _TRTLLM_GEN_TOKENS_PER_BLOCK
 
         return (
             self.dflash_attention_backend == "TRTLLM"
-            and tokens_per_block in FlashInferTrtllmGenFmha.SUPPORTED_TOKENS_PER_BLOCK
+            and tokens_per_block in _TRTLLM_GEN_TOKENS_PER_BLOCK
         )
 
     @property
@@ -688,6 +690,11 @@ class DFlashForCausalLM(nn.Module):
     _dflash_fused_indices = None
     _dflash_fused_qk_norm_rope = None
     _dflash_fused_qk_norm_rope_append = None
+    # A worker can bind projections after loading weights and handle strided block rows.
+    _dflash_projection_binder: Optional[Callable] = None
+    _dflash_ctx_kv_linear: Optional[Callable] = None
+    _dflash_block_store: Optional[Callable] = None
+    _dflash_decode_table: Optional[Callable] = None
     # Launch the TRTLLM-backend block attention with programmatic dependent launch.
     _dflash_attn_pdl = False
     # Fused AR + norm (see DFlashWorker.enable_fused_ar_norm): each row-parallel o_proj / down_proj skips its own
@@ -732,10 +739,8 @@ class DFlashForCausalLM(nn.Module):
     def _attention_backend_unavailability_reason(cls, backend: str) -> Optional[str]:
         """Why this build cannot run ``backend``, or None. Overridden per family.
 
-        The same backend NAME resolves to different kernels per drafter family
-        -- GQA TRTLLM is the trtllm-gen FMHA op set, MLA TRTLLM is flashinfer's
-        absorbed-MLA paged decode -- so the probe belongs to the class rather
-        than to the resolver, which only knows the name.
+        The GQA and absorbed-MLA drafters use different kernels for the same
+        backend name, so each family checks its own dependencies.
         """
         if backend == "TRTLLM":
             return dflash_trtllm_gen_unavailability_reason()
@@ -770,7 +775,8 @@ class DFlashForCausalLM(nn.Module):
         - input_adapter maps the target's token embeddings to hidden_size
           before the first draft layer.
         - output_adapter maps the draft's output to target_hidden_size after
-          the final norm, so the target's LM head can read it.
+          the final norm, so the target's LM head can read it. On one GPU, a
+          folded LM head can replace both (see _build_folded_lm_head).
         Only generic DFlash drafters support them.
         """
         target_hidden_size = getattr(pretrained_config, "target_hidden_size", None)
@@ -954,6 +960,11 @@ class DFlashForCausalLM(nn.Module):
         # Built in load_weights() for a drafter of another width than the target.
         self.input_adapter = None
         self.output_adapter = None
+        # The target's LM head with output_adapter folded in.
+        # load_weights_from_target_model() sets it and cache_derived_state() fills it.
+        # It is not a submodule, so checkpoint loading and refit do not look for
+        # its weight.
+        self._folded_lm_head: Optional[LMHead] = None
 
         self.logits_processor = None  # Set by caller after construction
 
@@ -1544,10 +1555,123 @@ class DFlashForCausalLM(nn.Module):
             )
 
     def load_weights_from_target_model(self, target_model: torch.nn.Module) -> None:
-        """Share embed_tokens and lm_head from the target model."""
+        """Share embed_tokens and lm_head from the target, and make or keep the folded LM head.
+
+        For a narrower draft on one GPU, the folded LM head is a new
+        [vocab_size, hidden_size] tensor in GPU memory.
+        """
         self.draft_model_full.model.embed_tokens = target_model.model.embed_tokens
         self.draft_model_full.lm_head = target_model.lm_head
         self.lm_head = target_model.lm_head
+        self._build_folded_lm_head()
+
+    @property
+    def draft_lm_head(self) -> nn.Module:
+        """The LM head that makes the draft logits from the draft's output."""
+        return self.lm_head if self._folded_lm_head is None else self._folded_lm_head
+
+    def _fold_blocker(self) -> Optional[str]:
+        """Give the reason why the drafter cannot fold ``output_adapter`` into the LM head, or None.
+
+        The fold supports only a draft narrower than the target on one GPU, a
+        dense bfloat16 LM head without a bias, and a bfloat16 ``output_adapter``.
+        """
+        if self.config.hidden_size >= self.target_hidden_size:
+            return "the draft is not narrower than the target"
+        world_size = self.model_config.mapping.world_size
+        if world_size != 1:
+            return f"the model runs on {world_size} GPUs"
+        lm_head = self.lm_head
+        if not isinstance(lm_head, LMHead):
+            return f"the LM head is a {type(lm_head).__name__}, not an LMHead"
+        if lm_head.has_any_quant:
+            return "the LM head is quantized"
+        if lm_head.weight.dtype != torch.bfloat16:
+            return f"the LM head is {lm_head.weight.dtype}, not torch.bfloat16"
+        if self.output_adapter.weight.dtype != torch.bfloat16:
+            return f"output_adapter is {self.output_adapter.weight.dtype}, not torch.bfloat16"
+        if lm_head.bias is not None:
+            return "the LM head has a bias"
+        if lm_head.lora is not None:
+            return "the LM head has LoRA"
+        if lm_head._locality_domain_weight_shards is not None:
+            return "the LM head has locality-domain weight shards"
+        return None
+
+    def _build_folded_lm_head(self) -> None:
+        """Make or keep the folded LM head of a draft narrower than the target.
+
+        The draft logits are ``lm_head(output_adapter(h)) = (W_head @ W_out) h``.
+        A head that holds ``W_head @ W_out`` [vocab, hidden_size] gives them in
+        one GEMM, and it reads hidden_size instead of target_hidden_size.
+        A new head has an empty weight until cache_derived_state() fills it.
+        A head that still fits stays, because captured CUDA graphs read its weight.
+        When the fold does not apply, ``_folded_lm_head`` is None and the drafter
+        keeps ``output_adapter``.
+
+        ``TRTLLM_DFLASH_FOLD_LM_HEAD=0`` keeps the two GEMMs.
+        """
+        if self.output_adapter is None or env_switch("TRTLLM_DFLASH_FOLD_LM_HEAD") is False:
+            object.__setattr__(self, "_folded_lm_head", None)
+            return
+        reason = self._fold_blocker()
+        if reason is not None:
+            logger.info(
+                f"{type(self).__name__}: output_adapter is not folded into the LM head, "
+                f"because {reason}."
+            )
+            object.__setattr__(self, "_folded_lm_head", None)
+            return
+        lm_head = self.lm_head
+        shape = (lm_head.num_embeddings, self.config.hidden_size)
+        # Keep a folded head that still fits. Captured CUDA graphs read its weight.
+        folded = self._folded_lm_head
+        if (
+            folded is not None
+            and tuple(folded.weight.shape) == shape
+            and folded.weight.device == lm_head.weight.device
+            and folded.use_custom_cublas_mm == lm_head.use_custom_cublas_mm
+            and folded.output_dtype == lm_head.output_dtype
+        ):
+            return
+        with torch.device(lm_head.weight.device):
+            folded = LMHead(
+                *shape,
+                dtype=torch.bfloat16,
+                use_custom_cublas_mm=lm_head.use_custom_cublas_mm,
+                output_dtype=lm_head.output_dtype,
+            )
+        folded.weight.requires_grad_(False)
+        # object.__setattr__ keeps it out of the submodules.
+        object.__setattr__(self, "_folded_lm_head", folded)
+        logger.info(
+            f"{type(self).__name__}: output_adapter is folded into the LM head "
+            f"(weight {list(shape)}, {folded.weight.nbytes / 1e6:.0f} MB)."
+        )
+
+    # Rows of the LM head that each FP32 product of the fold reads.
+    _FOLD_ROWS = 8192
+
+    def cache_derived_state(self) -> None:
+        """Fill the folded LM head from the current LM head and output_adapter.
+
+        The product is in FP32 with one rounding to the head's dtype. This
+        method writes it in place, so captured CUDA graphs read the new weight
+        after a refit.
+        """
+        folded = self._folded_lm_head
+        if folded is None:
+            return
+        lm_weight = self.lm_head.weight
+        out_weight = self.output_adapter.weight.float()
+        with torch.no_grad():
+            for start in range(0, lm_weight.shape[0], self._FOLD_ROWS):
+                rows = lm_weight[start : start + self._FOLD_ROWS].float()
+                folded.weight[start : start + self._FOLD_ROWS].copy_(rows @ out_weight)
+
+    def post_load_weights(self) -> None:
+        """Refill the folded LM head from the loaded weights."""
+        self.cache_derived_state()
 
     def precompute_context_kv(
         self,
@@ -1577,7 +1701,8 @@ class DFlashForCausalLM(nn.Module):
         elif projected_hidden.dtype != weight_dtype:
             projected_hidden = projected_hidden.to(weight_dtype)
 
-        kv_flat = F.linear(projected_hidden, self._fused_kv_weight, self._fused_kv_bias)
+        project = self._dflash_ctx_kv_linear or F.linear
+        kv_flat = project(projected_hidden, self._fused_kv_weight, self._fused_kv_bias)
         # Per-layer layout [L0_K|L0_V|L1_K|L1_V|...] keeps K and V contiguous
         # after the select() splits — no extra copy required.
         kv = kv_flat.view(N, L, 2, nkv, hd)
@@ -2039,6 +2164,7 @@ class DFlashForCausalLM(nn.Module):
         ctx_kv_cache: Optional[torch.Tensor] = None,
         ctx_page_table: Optional[torch.Tensor] = None,
         block_placement: Optional[DraftBlockPlacement] = None,
+        block_mlp: Optional[Callable] = None,
     ) -> torch.Tensor:
         """DFlash draft forward with cross-attention over a pooled K/V buffer.
 
@@ -2051,10 +2177,12 @@ class DFlashForCausalLM(nn.Module):
             ctx_k_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
             ctx_v_cache: [pool_batch, L, max_ctx+block_size, nkv, hd]
             ctx_cache_batch_idx: [B] — slot index into the pool per batch entry
+            block_mlp: optional projection for a layer's MLP and its [B * block_size, H] input.
             block_placement: where the block's own positions sit in the
                 context pages, from the worker's paged single-latent
                 preparation; a drafter that appends the block itself ignores it
         Returns:
+            [B * block_size, hidden_size] when the folded LM head exists, else
             [B * block_size, target_hidden_size]
         """
         if self.input_adapter is not None:
@@ -2109,9 +2237,11 @@ class DFlashForCausalLM(nn.Module):
         # Precompute RoPE cos/sin for the pure-PyTorch fallback path only.
         # The fused flashinfer path reads self._get_cos_sin_cache() inline.
         rope_dtype = hidden_states.dtype
-        q_rope = (
-            None if use_fused_rope else self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
-        )
+        q_rope = None
+        if not use_fused_rope and not (
+            self._dflash_projection_binder is not None and use_fused_qk_norm_rope
+        ):
+            q_rope = self._get_rope_cos_sin(query_positions, dtype=rope_dtype)
         _rope = RotaryEmbedding.apply_rotary_pos_emb
 
         # cache_seqlens BEFORE the block's K/V are stored.
@@ -2201,6 +2331,7 @@ class DFlashForCausalLM(nn.Module):
                 (cache_seqlens_i32.view(-1, 1) + self._dflash_block_offsets).reshape(-1).long()
             )
 
+        decode_table = None
         residual = None
         has_block_conv = self.has_block_conv
         fuse_ar_norm = self._dflash_fused_ar_norm and not has_block_conv
@@ -2365,25 +2496,41 @@ class DFlashForCausalLM(nn.Module):
                 )
                 layer_cache = ctx_kv_cache[layer_idx]
                 if not kv_appended:
+                    k_rows = k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
                     v_rows = v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim)
-                    trtllm_gen_ops.append_paged_kv_cache(
-                        append_key=k_noise_bshd.reshape(
-                            -1, num_kv_heads_per_rank, head_dim
-                        ).contiguous(),
-                        append_value=v_rows if self._dflash_lean_glue else v_rows.contiguous(),
-                        batch_indices=append_batch_indices,
-                        positions=append_positions,
-                        paged_kv_cache=layer_cache,
-                        kv_indices=kv_indices,
-                        kv_indptr=kv_indptr,
-                        kv_last_page_len=kv_last_page_len,
-                        kv_layout="HND",
-                    )
+                    if self._dflash_block_store is None or not self._dflash_block_store(
+                        k_rows,
+                        v_rows,
+                        append_batch_indices,
+                        append_positions,
+                        kv_indices,
+                        kv_indptr,
+                        layer_cache,
+                        page_size,
+                    ):
+                        trtllm_gen_ops.append_paged_kv_cache(
+                            append_key=k_rows.contiguous(),
+                            append_value=v_rows if self._dflash_lean_glue else v_rows.contiguous(),
+                            batch_indices=append_batch_indices,
+                            positions=append_positions,
+                            paged_kv_cache=layer_cache,
+                            kv_indices=kv_indices,
+                            kv_indptr=kv_indptr,
+                            kv_last_page_len=kv_last_page_len,
+                            kv_layout="HND",
+                        )
                 out = torch.empty_like(Q_bshd)
                 q_flat = Q_bshd.reshape(-1, num_heads_per_rank, head_dim)
                 out_flat = out.reshape(-1, num_heads_per_rank, head_dim)
                 window_left = window_size[0]
                 if causal or window_left >= 0:
+                    if self._dflash_decode_table is not None and causal and window_left >= 0:
+                        if decode_table is None:
+                            # Keep the original shared indices for block appends on this stream.
+                            decode_table = self._dflash_decode_table(
+                                trtllm_gen_ops, q_flat, ctx_kv_cache, block_tables, seq_lens_after
+                            )
+                        block_tables = decode_table
                     dflash_trtllm_windowed_block_attention(
                         trtllm_gen_ops,
                         q_flat.view_as(Q_bshd),
@@ -2543,6 +2690,8 @@ class DFlashForCausalLM(nn.Module):
                 # down_proj's partial sum is reduced into the next norm (next layer or the final norm).
                 hidden_out = layer.mlp(hidden_out, final_all_reduce_params=_NO_ALLREDUCE)
                 pending_ar = layer.mlp.down_proj
+            elif block_mlp is not None:
+                hidden_out = block_mlp(layer.mlp, hidden_out)
             else:
                 hidden_out = layer.mlp(hidden_out)
             if has_block_conv:
@@ -2567,7 +2716,8 @@ class DFlashForCausalLM(nn.Module):
                 hidden_states.reshape(-1, hidden_states.shape[-1]),
                 residual.reshape(-1, residual.shape[-1]),
             )
-        if self.output_adapter is not None:
+        # The folded LM head reads the draft's output at hidden_size.
+        if self.output_adapter is not None and self._folded_lm_head is None:
             hidden_states_out = self.output_adapter(hidden_states_out)
         return hidden_states_out
 

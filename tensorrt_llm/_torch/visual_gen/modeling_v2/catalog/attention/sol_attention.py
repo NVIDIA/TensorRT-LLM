@@ -5,9 +5,9 @@ import math
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell
 
-from ._key_padding import KeyPadding
+from ._key_padding import AttentionOpWrapper
 from .prims_routed_attention import prims_routed_attention
 from .sol_predictor import SOL_BLOCK_SIZE, sol_predictor
 
@@ -32,22 +32,29 @@ def sol_attention_ineligible_reason(q, k, v) -> str | None:
     return None
 
 
-class SolAttention(OpWrapper):
+class SolAttention(AttentionOpWrapper):
     """Noncausal attention with exact 64-token tiles and pooled K/V for the other tiles."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_120})
     CELLS = (
         Cell("diagonal threshold and partial final tile", dict(tokens=321, thresh_type="diag")),
         Cell("exact score variance", dict(tokens=384, thresh_type="exact")),
+        Cell(
+            "second 64-block route group, its K/V handoff and a partial final tile",
+            dict(tokens=4161, thresh_type="diag"),
+        ),
+        Cell(
+            "batch of two, as CFG runs it on one GPU", dict(tokens=321, thresh_type="diag", batch=2)
+        ),
     )
-
-    def key_padding(self) -> KeyPadding:
-        return KeyPadding.NONE
 
     @torch.compiler.disable
     def __call__(self, q, k, v, *, tau: float, thresh_type: str, sm_scale: float):
+        from tensorrt_llm._torch.cute_dsl_utils import install_cutlass_dsl_compatibility
         from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.sol_attn import sol_attn
 
+        # The kernels import ``flash_attn.cute``, which needs these CuTe aliases.
+        install_cutlass_dsl_compatibility()
         return sol_attn(
             q.contiguous(),
             k.contiguous(),

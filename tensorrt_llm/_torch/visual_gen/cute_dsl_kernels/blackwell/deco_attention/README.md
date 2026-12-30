@@ -53,7 +53,7 @@ attention(operands, out)                   # BF16 [B, SQ, H, 128] out
 | `min_seq_len(pv)` | On SM120 the default FP8 kernel requires 128 tokens. Explicit NVFP4 on SM120 and FP8 on the other supported GPUs take as few as one token. |
 | `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases, qk, qk_smoothing, seq_len_kv)` | The bytes of workspace of a call, which grow with the query length and with the key length `seq_len_kv` (that of `k` and `v` in cross-attention) at the head count of `q`. |
 | `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis, qk, qk_smoothing, k_mean, valid_kv_lens, valid_q_lens)` | The operands of the attention, views into the workspace that hold until it is written again. |
-| `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
+| `attention(operands, out, *, rescale_threshold, lse)` | `out`, written by the attention kernel, and with `lse` (FP32 `[B, SQ, H]`, disjoint from `out`) the log2 LSE of every query row. With `qk_smoothing` the LSE is that of the scores of `K - Operands.k_mean`. |
 | `sample_count(s, rank=None, rate=None, min_rows=None, *, qk=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
 | `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, qk)` | Basis row indices for `prepare`. A mask describes each sample's valid prefix by its token count. |
 | `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight, kv_token_tags)` | FP32 Q and K mean outer products with the caller's modality weights, ready for `prepare(..., grams=...)`. `k` may hold grouped heads. `kv_token_tags` `[SK]`: the tags of the keys when SK differs from SQ. |
@@ -214,8 +214,11 @@ preparation rotates the 128 head channels of Q and K with a fixed sign-randomize
 basis rows the directions that hold most of the energy of Q and K, and appends r_q + r_k compensation channels: the
 rounding residual of one operand, projected on the directions of its term, against the projection of the other
 operand. The QK is then one block-scaled product over 192 or 256 channels in NVFP4 and over 128, 160 or 192 channels
-in MXFP8. With `qk_smoothing=True` the preparation first subtracts the sampled K channel mean and equalizes the
-per-channel RMS of Q and K with a factor clamped to [1/32, 32].
+in MXFP8. Standalone `prepare` defaults to `qk_smoothing=False`; VisualGen's `DeCoQuantAttentionConfig` defaults to
+`qk_smoothing=True`. With `qk_smoothing=True`, preparation draws up to 512 stratified valid rows on chip and moves the
+sampled K mean toward zero, at most to the sampled midrange (`0` when their signs differ). It then equalizes the
+per-channel token-normalized peaks of Q and K within `[1/32, 32]`. A supplied K Gram whose uncentered trace is below
+`MIN_GRAM_TRACE` still counts as zero.
 
 The attention runs the online softmax over tiles of 128 keys. It forms P without an exponential instruction: a fused
 multiply-add puts the scaled score on the subnormal grid of FP32, and a hardware conversion rounds it to E4M3 or

@@ -304,6 +304,17 @@ void RoutingKernelTest<T>::verifyExpertRoutingIndices(RoutingKernelTestParam con
         EXPECT_EQ(checkSetEqual(ie, tokenIdx, tokenIdxTest, "token idx"), true);
     }
 
+    int32_t const permutedIdxSize = mPtrPermutedIdxSizeHost->getBufferPtr<int32_t>()[0];
+    int32_t const* hostPermToTokRef = mPtrPermutedIdxToTokenIdxHost->getBufferPtr<int32_t>();
+    for (int32_t ii = 0; ii < permutedIdxSize; ++ii)
+    {
+        if (hostPermToTokRef[ii] == -1)
+        {
+            EXPECT_EQ(hostPermToTokTest[ii], -1)
+                << "permutedIdxToTokenIdx[" << ii << "] padding slot should be -1 but got " << hostPermToTokTest[ii];
+        }
+    }
+
     // Verify that invalid expert entries produce expandedIdxToPermutedIdx == -1.
     // The loop above only checks valid experts (0..numExperts-1) and skips invalid entries.
     if (param.hasInvalidTopKInput)
@@ -392,6 +403,7 @@ void RoutingKernelTest<T>::runTest(RoutingKernelTestParam const& param)
     resetToTimeBasedSeed();
     // Allocate buffers
     allocateBuffers(param);
+    mBufferManager->setZero(*mPtrPermutedIdxToTokenIdxDevice);
     // Setup buffers
     setupBuffers(param);
     // Call host function

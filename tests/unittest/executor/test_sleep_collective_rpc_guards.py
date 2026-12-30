@@ -184,12 +184,12 @@ class TestV1PrefixCacheInvalidation:
     @pytest.mark.parametrize(
         "use_v2,enable_reuse,tags,restore_mode,should_reset",
         [
-            (False, True, ["kv_cache"], "NONE", True),
-            (False, True, ["kv_cache"], "MEMSET", True),
-            (False, True, ["kv_cache"], "CPU", False),
-            (False, True, ["model"], "NONE", False),
+            pytest.param(False, True, ["kv_cache"], "NONE", True, marks=pytest.mark.post_merge),
+            pytest.param(False, True, ["kv_cache"], "MEMSET", True, marks=pytest.mark.post_merge),
+            pytest.param(False, True, ["kv_cache"], "CPU", False, marks=pytest.mark.post_merge),
+            pytest.param(False, True, ["model"], "NONE", False, marks=pytest.mark.post_merge),
             (True, True, ["kv_cache"], "NONE", False),
-            (False, False, ["kv_cache"], "NONE", False),
+            pytest.param(False, False, ["kv_cache"], "NONE", False, marks=pytest.mark.post_merge),
         ],
     )
     def test_invalidation_conditions(self, use_v2, enable_reuse, tags, restore_mode, should_reset):
@@ -953,6 +953,69 @@ class TestMnnvlSleepWakeupCoordination:
         resources[0].checkpoint_prepare.assert_called_once_with()
         resources[1].checkpoint_prepare.assert_not_called()
         assert not executor._has_mnnvl_checkpoint_resources([ExecutorMemoryType.KV_CACHE])
+
+    @pytest.mark.parametrize("draft", [False, True], ids=["main", "draft"])
+    def test_live_megamoe_workspace_blocks_sleep_without_mnnvl_hooks(self, draft: bool) -> None:
+        from torch import nn
+
+        from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+        # The fused layer holds a workspace directly, without an external comm.
+        workspace = object.__new__(SymmWorkspace)
+        workspace._providers = {32: Mock()}
+        workspace._buckets = {}
+        workspace._weight_cache = {}
+        layer = nn.Module()
+        layer.workspace = workspace
+        model = nn.ModuleList([layer])
+        executor = object.__new__(PyExecutor)
+        executor.model_engine = SimpleNamespace(model=nn.Module() if draft else model)
+        executor.draft_model_engine = SimpleNamespace(model=model) if draft else None
+        executor.llm_args = SimpleNamespace(sleep_config=None)
+        executor._validate_moe_a2a_checkpoint_support()
+
+        executor.llm_args.sleep_config = SleepConfig()
+        assert not executor._has_mnnvl_checkpoint_resources(list(ExecutorMemoryType))
+        with pytest.raises(ValueError, match="sleep_config.*MegaMoE symmetric workspace"):
+            executor._validate_moe_a2a_checkpoint_support()
+
+        workspace.close()
+        executor._validate_moe_a2a_checkpoint_support()
+
+    def test_sleep_checks_external_communication_but_not_v1_megamoe_buffers(self) -> None:
+        from torch import nn
+
+        from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl, MegaMoEDeepGemm
+        from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+        from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+        # Both leaves bypass external communication and own their workspace.
+        cute = MegaMoECuteDsl.__new__(MegaMoECuteDsl)
+        nn.Module.__init__(cute)
+        cute._symm_providers = {32: object()}
+        dg = MegaMoEDeepGemm.__new__(MegaMoEDeepGemm)
+        nn.Module.__init__(dg)
+        dg._symm_buffer = object()
+        dg.ep_size = 2
+        executor = object.__new__(PyExecutor)
+        executor.model_engine = SimpleNamespace(model=nn.ModuleList([cute]))
+        executor.draft_model_engine = SimpleNamespace(model=nn.ModuleList([dg]))
+        executor.llm_args = SimpleNamespace(sleep_config=object())
+        executor._validate_moe_a2a_checkpoint_support()
+        assert not executor._mnnvl_checkpoint_resources(list(ExecutorMemoryType))
+
+        external = nn.Module()
+        external.comm = SimpleNamespace(
+            checkpoint_resource_key=lambda: "external",
+            checkpoint_prepare=Mock(),
+            checkpoint_restore=Mock(),
+            checkpoint_blocked_reason=lambda: "blocked external communication",
+        )
+        executor.draft_model_engine.model.append(external)
+        with pytest.raises(ValueError, match="blocked external communication"):
+            executor._validate_moe_a2a_checkpoint_support()
 
     def test_mnnvl_commit_reaches_peer_before_rank_zero_hook(self):
         from unittest.mock import patch

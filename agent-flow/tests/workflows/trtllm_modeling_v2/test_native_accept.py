@@ -8,7 +8,9 @@ import os
 import shlex
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -93,6 +95,89 @@ def test_a_boot_image_outside_the_checkout_is_a_check_input(tmp_path, task_file)
     before = inputs()
     image.write_bytes(b"two")
     assert inputs() != before
+
+
+def test_same_stat_overwrite_still_updates_external_check_input(
+    tmp_path: Path, task_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = native_accept.load_run_task(task_file, tmp_path / "evidence")
+    image = tmp_path / "images" / "probe.png"
+    image.parent.mkdir()
+    image.write_bytes(b"one")
+    task["accuracy"]["boot"] = {"prompts": [{"prompt": "Describe it.", "images": [str(image)]}]}
+    resolved = image.resolve()
+    frozen_stat = resolved.stat()
+    real_stat = Path.stat
+
+    def same_tick_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if self == image or self == resolved:
+            return frozen_stat
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", same_tick_stat)
+
+    def inputs() -> list[str]:
+        return [c.inputs for c in contract.compile_contract(task, 1).required()]
+
+    [test] = contract.run_tests(task, 1)
+    before = inputs()
+    direct_before = contract.check_inputs(task, test, "tp1", ())
+    assert inputs() == before
+    assert contract.check_inputs(task, test, "tp1", ()) == direct_before
+    image.write_bytes(b"two")
+    assert inputs() != before
+    assert contract.check_inputs(task, test, "tp1", ()) != direct_before
+
+
+def test_mid_compile_external_input_replacement_updates_later_member(
+    tmp_path: Path, task_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task = native_accept.load_run_task(task_file, tmp_path / "evidence")
+    task["parallel"] = "unified"
+    task["members"] = ["tep4", "dep4"]
+    image = tmp_path / "images" / "probe.png"
+    image.parent.mkdir()
+    image.write_bytes(b"old-content")
+    task["accuracy"]["boot"] = {"prompts": [{"prompt": "Describe it.", "images": [str(image)]}]}
+
+    before = contract.compile_contract(task, 4)
+    first, second = before.required()
+    verdicts = [
+        contract.Verdict(
+            unit=c.unit,
+            gate=c.gate,
+            member=c.member,
+            passed=True,
+            marker="m1",
+            inputs=c.inputs,
+            measured=85.6,
+        )
+        for c in (first, second)
+    ]
+    assert contract.evaluate(before, verdicts, marker="m1").holds
+
+    resolved = image.resolve()
+    real_open = Path.open
+    reads = 0
+
+    @contextlib.contextmanager
+    def replace_after_first_read(self: Path, *args: Any, **kwargs: Any) -> Iterator[Any]:
+        nonlocal reads
+        with real_open(self, *args, **kwargs) as handle:
+            yield handle
+        if self == resolved:
+            reads += 1
+            if reads == 1:
+                replacement = image.with_suffix(".new")
+                replacement.write_bytes(b"new")
+                replacement.replace(image)
+
+    monkeypatch.setattr(Path, "open", replace_after_first_read)
+    after = contract.compile_contract(task, 4)
+    evaluation = contract.evaluate(after, verdicts, marker="m1")
+    assert not evaluation.holds
+    assert [c.key for c in evaluation.passed] == [first.key]
+    assert [c.key for c in evaluation.missing] == [second.key]
 
 
 def test_workspace_ownership_is_shared_with_planner(tmp_path: Path) -> None:

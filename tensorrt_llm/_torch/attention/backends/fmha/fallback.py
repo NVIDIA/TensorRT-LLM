@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import fields
 from types import SimpleNamespace
 from typing import Mapping, Optional
@@ -37,7 +38,7 @@ from .flash_mla import FlashMlaFmha
 from .fmha_v2 import FmhaV2Fmha
 from .mmha import MmhaFmha
 from .native import NativeFmha
-from .phased import FmhaParams
+from .phased import FmhaParams, _generation_kv_bound
 from .trtllm_gen import TrtllmGenFmha
 from .unfused import UnfusedFmha
 from .xqa import XqaFmha
@@ -78,6 +79,9 @@ def _legacy_forward_args(
 class _FlatAttention(SimpleNamespace):
     """The flat arguments of `FallbackFmha.attention` under the attention layer's attribute names."""
 
+    def get_local_layer_idx(self, metadata: object) -> int:
+        return self.layer_idx
+
     def out_head_size(self, is_gen_only: bool) -> int:
         if not self.is_mla_enable:
             return self.head_dim
@@ -107,6 +111,45 @@ class FallbackFmha(NativeFmha):
 
     run_mla_context = run_context
     run_mla_generation = run_generation
+
+    @classmethod
+    def bind_context(
+        cls, **fixed: object
+    ) -> Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]:
+        """Bind the host arguments of one packed self-attention step and one window.
+
+        The first layer uses the full attention path. A context-only batch can
+        share its parameters across layers, even with different request lengths.
+        The native runner still selects and validates the library for each layer.
+        """
+        params: FmhaParams | None = None
+        launch: Callable[..., None] = cls.attention
+
+        def remember(phase: FmhaParams) -> None:
+            nonlocal params
+            phase.qkv_input = phase.output = phase.fwd.output = None
+            params = phase
+
+        @torch.compiler.disable
+        def attend(q: torch.Tensor, output: torch.Tensor, layer: int) -> torch.Tensor:
+            if (
+                params is None
+                or q.size(0) != params.num_tokens
+                or output.size(0) != params.num_tokens
+            ):
+                launch(q=q, output=output, local_layer_idx=layer, _bind_context=remember, **fixed)
+                return output
+            params.attn.layer_idx = params.local_layer_idx = layer
+            params.qkv_input = q
+            params.output = params.fwd.output = output
+            try:
+                thop.run_context(params)
+            finally:
+                # Do not retain the layer's activations through the step.
+                params.qkv_input = params.output = params.fwd.output = None
+            return output
+
+        return attend
 
     @classmethod
     def attention(
@@ -228,6 +271,8 @@ class FallbackFmha(NativeFmha):
         kv_norm_eps: float = 1e-6,
         skip_correction_threshold: float = 0.0,
         uses_spcompress: Optional[bool] = None,
+        *,
+        _bind_context: Callable[[FmhaParams], None] | None = None,
     ) -> None:
         """Shared MHA/MLA replacement for the removed monolithic ``thop.attention``.
 
@@ -320,6 +365,8 @@ class FallbackFmha(NativeFmha):
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_size,
+            context_fmha_head_dim_per_stage_kv=0,
+            context_last_rows_only=False,
             is_mla_enable=is_mla_enable,
             v_head_dim=v_head_dim if v_head_dim is not None else head_size,
             rope_params=RopeParams(
@@ -347,7 +394,6 @@ class FallbackFmha(NativeFmha):
             skip_softmax_stat=skip_softmax_stat,
             quant_mode=quant_mode,
             attention_chunk_size=attention_chunk_size,
-            get_local_layer_idx=lambda metadata: local_layer_idx,
             uses_dsa_sparse_mla=False,
             use_fp8_ds_mla=False,
         )
@@ -366,7 +412,6 @@ class FallbackFmha(NativeFmha):
             trtllm_gen_jit_warmup=trtllm_gen_jit_warmup,
             helix_position_offsets=helix_position_offsets,
             helix_spec_tokens_valid=False,
-            uses_trtllm_gen_only_page_size=False,
             helix_is_inactive_rank=helix_is_inactive_rank,
             kv_cache_block_offsets=kv_cache_block_offsets,
             block_ids_per_seq=block_ids_per_seq,
@@ -383,6 +428,8 @@ class FallbackFmha(NativeFmha):
         )
         fwd = _legacy_forward_args(
             arguments,
+            bmm1_scale=mla_bmm1_scale,
+            bmm2_scale=mla_bmm2_scale,
             chunked_prefill_buffer_batch_size=chunked_prefill_buffer_batch_size or 1,
         )
 
@@ -442,14 +489,29 @@ class FallbackFmha(NativeFmha):
             # The context call reserves the generation phase's workspace as well.
             params.num_gen_tokens = num_gen_tokens if has_generation else 0
             thop.run_context(params)
+            if (
+                _bind_context is not None
+                and num_contexts == total_seqs
+                and num_ctx_tokens == num_tokens == output.size(0)
+                and not is_cross
+                and not is_mla_enable
+                and not enable_dsv4_epilogue_fusion
+                and is_fused_qkv
+                and k is None
+                and v is None
+            ):
+                _bind_context(params)
 
         if has_generation:
             params = phase_params(num_ctx_tokens, num_tokens, num_contexts, total_seqs)
             params.input_seq_length = (
                 num_gen_tokens // num_generations if num_generations > 0 else 1
             )
-            params.max_past_kv_length = int(
-                host_past_key_value_lengths[num_contexts:total_seqs].max()
+            params.max_past_kv_length = _generation_kv_bound(
+                int(host_past_key_value_lengths[num_contexts:total_seqs].max()),
+                max_seq_len,
+                params.input_seq_length,
+                attention_window_size,
             )
             params.num_requests = num_generations // effective_beam_width
             params.num_gen_tokens = num_gen_tokens

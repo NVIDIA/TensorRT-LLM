@@ -21,11 +21,10 @@ from transformers.configuration_utils import PretrainedConfig
 from utils.util import getSMVersion
 
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod, SimpleActivation
+from tensorrt_llm._torch.moe.fused_moe import Relu2Activation, RenormalizeMoeRoutingMethod
 from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.quantization import BF16TRTLLMGenFusedMoEMethod
-from tensorrt_llm._torch.utils import ActivationType
 
 # Non-gated BF16 layers update kernel-layout slots in place. Gated layers
 # reload in creation layout and convert at finalize, preserving the storage
@@ -57,7 +56,7 @@ def _make_module(gated: bool) -> torch.nn.Module:
     pretrained_config.intermediate_size = INTERMEDIATE_SIZE
     pretrained_config.torch_dtype = torch.bfloat16
     model_config = ModelConfig(pretrained_config=pretrained_config, moe_backend="TRTLLM")
-    kwargs = {} if gated else {"activation": SimpleActivation(kind=ActivationType.Relu2)}
+    kwargs = {} if gated else {"activation": Relu2Activation()}
     module = create_moe(
         routing_method=RenormalizeMoeRoutingMethod(top_k=TOP_K),
         reduce_results=True,
@@ -266,8 +265,12 @@ def test_reload_before_the_first_finalize_loads_in_the_creation_layout() -> None
     module = _make_module(False)
     begin_moe_refit(module)
     assert module.backend.w3_w1_weight.dim() == 3, "nothing to keep before the first finalize"
-    module.load_weights([dict(update)])
+    module.load_weights([dict(update)], allow_partial_loading=True)
+    assert module.backend.w3_w1_weight.dim() == 3
+    assert module.backend.w2_weight.dim() == 3
     finalize_moe_refit(module)
+    assert module.backend.w3_w1_weight.dim() == 4
+    assert module.backend.w2_weight.dim() == 4
     _assert_matches(module, _fresh_load(False, update), "reload before the first finalize")
 
 

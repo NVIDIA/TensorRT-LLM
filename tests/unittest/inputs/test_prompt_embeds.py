@@ -7,7 +7,9 @@ import hashlib
 import pickle
 from types import SimpleNamespace
 from typing import Any, Dict
+from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -253,14 +255,21 @@ def test_positions_stay_on_cpu_under_default_device() -> None:
     original, expanded = [1, 50, 51, 52, 2, 3], [1, 50, 51, 51, 51, 52, 2, 3]
     rows = _rows(2)
     with torch.device("meta"):
-        _, pe = build_prompt_embeds(original, rows, [True, False, False, False, False, True])
-        moved = remap_prompt_embeds(pe, original, expanded, [(2, 5)])
+        with patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+            _, pe = build_prompt_embeds(original, rows, [True, False, False, False, False, True])
+            moved = remap_prompt_embeds(pe, original, expanded, [(2, 5)])
         # generate_async snapshots a prepared request's rows again.
         submitted = _submitted_prompt_embeds(
             _preprocessing_llm(original), PreprocessedInputs(original, prompt_embeds=pe)
         )
     assert pe.positions.device.type == moved.positions.device.type == "cpu"
     assert submitted.positions.device.type == "cpu"
+    assert convert.call_count == 2
+    mask, positions = (call.args[0] for call in convert.call_args_list)
+    assert isinstance(mask, np.ndarray) and mask.dtype == np.bool_
+    assert isinstance(positions, np.ndarray) and positions.dtype == np.int64
+    assert moved.positions.data_ptr() == positions.ctypes.data
+    assert moved.positions.tolist() == [0, 7]
 
 
 # Video notation: 50/52 = vision start/end, 53 = video placeholder rows,
@@ -442,6 +451,74 @@ def test_generation_only_rows_must_match_the_context_identity(gen_rows: str) -> 
     assert submitted.digest == context.digest
     # Matching rows are not resent: the generation worker reads only the identity.
     assert submitted.embeds is None and not submitted.prefillable
+
+
+@pytest.mark.parametrize("entry", ["generate_async", "preprocess"])
+@pytest.mark.parametrize(
+    "processed_ids",
+    [[10, 11, 12], [11, 12], [10, 99, 12], "in_place", "expanded_in_place"],
+    ids=["unchanged", "truncated", "replaced", "truncated_in_place", "expanded_in_place"],
+)
+def test_rows_refused_when_processing_changes_the_ids(processed_ids: Any, entry: str) -> None:
+    """Rows index the submitted ids; processing may move them only through multimodal expansion."""
+    from unittest.mock import MagicMock, patch
+
+    from tensorrt_llm.llmapi.llm import BaseLLM, RequestOutput
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    llm = MagicMock(_encode_only=False)
+    llm._executor.is_shutdown.return_value = False
+    llm._prepare_sampling_params.return_value = SamplingParams(truncate_prompt_tokens=2)
+    llm._split_prompt_embeds.side_effect = _split_prompt_embeds
+    llm.args.return_perf_metrics = False
+    # Qwen4-Exp's processor truncates this way when the media dict is empty.
+    llm._preprocess.return_value = (processed_ids, None, None, None)
+    if processed_ids == "in_place":
+
+        def truncate_in_place(inputs: Dict[str, Any], *args: Any) -> tuple:
+            del inputs["prompt_token_ids"][0]
+            return inputs["prompt_token_ids"], None, None, None
+
+        llm._preprocess.side_effect = truncate_in_place
+    if processed_ids == "expanded_in_place":
+        # Image placeholder 11 expands to three rows in place.
+        image = SimpleNamespace(
+            multimodal_item_run_cu_offsets=None,
+            multimodal_run_positions=None,
+            multimodal_run_lengths=None,
+            multimodal_positions=[1],
+            multimodal_lengths=[3],
+        )
+
+        def expand_in_place(inputs: Dict[str, Any], *args: Any) -> tuple:
+            inputs["prompt_token_ids"][1:2] = [11, 11, 11]
+            media = SimpleNamespace(multimodal_input=image, multimodal_data=None)
+            return inputs["prompt_token_ids"], None, media, None
+
+        llm._preprocess.side_effect = expand_in_place
+    inputs = {
+        "prompt_token_ids": [10, 11, 12],
+        "prompt_embeds": _rows(1),
+        "prompt_embeds_mask": [False, False, True],
+        "multi_modal_data": {},
+    }
+
+    def submit() -> Any:
+        if entry == "preprocess":
+            return BaseLLM.preprocess(llm, inputs).prompt_embeds
+        with patch.object(RequestOutput, "_from_generation_result"):
+            BaseLLM.generate_async(llm, inputs)
+        llm._executor.generate_async.assert_called_once()
+        return llm._executor.generate_async.call_args.kwargs["prompt_embeds"]
+
+    if processed_ids == "expanded_in_place":
+        assert submit().positions.tolist() == [4]
+    elif processed_ids == inputs["prompt_token_ids"]:
+        assert submit().positions.tolist() == [2]
+    else:
+        with pytest.raises(ValueError, match="truncate_prompt_tokens"):
+            submit()
+        llm._executor.generate_async.assert_not_called()
 
 
 @pytest.mark.parametrize("field", ["prompt_embeds", "prompt_embeds_mask"])

@@ -14,12 +14,10 @@ read the TensorRT-LLM bindings, and `checkpoint_quant_algo` the engine's model c
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
-from functools import lru_cache
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    import torch
     from transformers import PretrainedConfig
 
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -352,46 +350,13 @@ def mla_tp_declines(pretrained_config: PretrainedConfig, mapping: MappingBase) -
 
 
 def mla_unknown_attention_backend(backend: str) -> str | None:
-    """Why `K3MLADSparkDrafter` does not run the block decode ``backend`` (AUTO resolved to
-    `MLA_DEFAULT_ATTENTION_BACKEND`), or None (``ValueError`` in the constructor)."""
-    if backend not in MLA_ATTENTION_BACKENDS:
+    """Validate the MLA backend name. The constructor checks CuTe DSL availability."""
+    if backend != "AUTO" and backend not in MLA_ATTENTION_BACKENDS:
         return (
             f"K3MLADSparkDrafter attention backend must be one of {list(MLA_ATTENTION_BACKENDS)}, got "
             f"{backend!r}."
         )
     return None
-
-
-@lru_cache(maxsize=1)
-def mla_paged_decode_kernel() -> Callable[..., torch.Tensor] | None:
-    """flashinfer's absorbed-MLA paged decode (``flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla``), the kernel
-    of `K3MLADSparkDrafter`'s TRTLLM block decode, or None where it is not importable."""
-    try:
-        import flashinfer
-
-        return flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla
-    except (ImportError, AttributeError):
-        return None
-
-
-def mla_paged_decode_unavailability_reason() -> str | None:
-    """Why this build cannot run `K3MLADSparkDrafter`'s TRTLLM block decode, or None."""
-    if mla_paged_decode_kernel() is None:
-        return "flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla is not importable"
-    return None
-
-
-def mla_attention_backend_refusal(requested: str) -> str | None:
-    """Why `K3MLADSparkDrafter` refuses ``attention_backend`` ``requested``, or None, as far as this module can tell:
-    an unknown name, or an explicit TRTLLM without flashinfer's MLA decode. CUTEDSL (AUTO's pick) needs the CuTe DSL
-    MLA decode registered with per-token KV bounds; only the constructor probes it, through the target's op."""
-    backend = MLA_DEFAULT_ATTENTION_BACKEND if requested == "AUTO" else requested
-    reason = mla_unknown_attention_backend(backend)
-    if reason is None and backend == "TRTLLM":
-        unavailable = mla_paged_decode_unavailability_reason()
-        if unavailable is not None:
-            reason = requested_backend_unavailable("K3MLADSparkDrafter", backend, unavailable)
-    return reason
 
 
 def mla_markov_head_declines(pretrained_config: PretrainedConfig) -> str | None:
@@ -466,7 +431,7 @@ def declines(
             or quantized_weights_declines(quant_algo)
             or mla_cp_declines(mapping)
             or mla_tp_declines(cfg, mapping)
-            or mla_attention_backend_refusal(attention_backend)
+            or mla_unknown_attention_backend(attention_backend)
             or logit_transform_declines(cfg)
             or mla_markov_head_declines(cfg)
             or mla_causal_declines(cfg)
@@ -516,6 +481,7 @@ def external_drafter_config_kwargs(
         **drafter_moe_selection(model_config, spec_config),
         mapping=model_config.mapping.mapping_for_full_rows(),
         spec_config=None,
+        is_speculative_draft=True,
         max_num_tokens=model_config.max_num_tokens,
         moe_max_num_tokens=model_config.moe_max_num_tokens,
         use_cute_dsl_blockscaling_mm=model_config.use_cute_dsl_blockscaling_mm,

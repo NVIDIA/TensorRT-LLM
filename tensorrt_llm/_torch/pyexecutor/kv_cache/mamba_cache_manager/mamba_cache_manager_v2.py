@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -715,6 +716,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             extra_state_bytes_per_rank=cls._extra_state_bytes_per_rank(
                 model_config, mapping, **kwargs
             ),
+            states_bytes_per_layer=lambda params: cls._states_bytes_per_layer(
+                params, mapping, kv_cache_config=kv_cache_config
+            ),
             include_explicit_snapshots=True,
             cap_partial_attention_snapshots=True,
             attention_slope_override=attention_slope_override,
@@ -729,7 +733,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             kv_cache_config=kv_cache_config,
             **kwargs,
         )
-        return slope, intercept + attention_intercept + fixed_region_bytes
+        reserved_bytes = cls._estimate_reserved_device_bytes(
+            model_config,
+            mapping,
+            max_batch_size=max_batch_size,
+            kv_cache_config=kv_cache_config,
+            **kwargs,
+        )
+        return slope, intercept + attention_intercept + fixed_region_bytes + reserved_bytes
 
     @classmethod
     def _estimate_attention_cache_cost(
@@ -768,6 +779,17 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return 0
 
     @classmethod
+    def _states_bytes_per_layer(
+        cls,
+        params: RecurrentStateSpec | MambaKVCacheParams,
+        mapping: Mapping,
+        *,
+        kv_cache_config: KvCacheConfig,
+    ) -> int | None:
+        """Override one recurrent layer's base storage size, or use the model declaration."""
+        return None
+
+    @classmethod
     def _estimate_fixed_region_bytes(
         cls,
         model_config,
@@ -783,6 +805,19 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         bytes those regions will take; the cost estimate adds them to its fixed
         cost as they are, like the quota does.
         """
+        return 0
+
+    @classmethod
+    def _estimate_reserved_device_bytes(
+        cls,
+        model_config,
+        mapping: Mapping,
+        *,
+        max_batch_size: int,
+        kv_cache_config: KvCacheConfig,
+        **kwargs,
+    ) -> int:
+        """Estimated ``_get_reserved_device_bytes()`` of a manager not yet built."""
         return 0
 
     def _recurrent_role_geometry(self) -> tuple[tuple[int, ...], int]:
@@ -1205,10 +1240,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         )
         return live_quota + self._fixed_region_quota()
 
-    @override
-    def _build_cache_config(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:
-        kv_cache_config = self.kv_cache_config
-        gpu_quota = config.cache_tiers[0].quota
+    def _validate_minimum_live_gpu_quota(self, gpu_quota: int) -> None:
+        """Validate that ``gpu_quota`` covers live states, one attention page, and fixed regions."""
         minimum_live_quota = self._minimum_live_gpu_quota()
         if minimum_live_quota > gpu_quota:
             raise ValueError(
@@ -1220,6 +1253,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                     self._largest_max_batch_size_for_gpu_quota(gpu_quota),
                 )
             )
+
+    @override
+    def _build_cache_config(self, config: KVCacheManagerConfigPy) -> KVCacheManagerConfigPy:
+        kv_cache_config = self.kv_cache_config
+        gpu_quota = config.cache_tiers[0].quota
+        self._validate_minimum_live_gpu_quota(gpu_quota)
         # _build_base_config already constructed every attention layer,
         # including dtype-specific scale and subclass-provided side buffers.
         # Preserve those configs and replace only the local Mamba layers.
@@ -1314,7 +1353,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._last_dummy_flags = None
 
         state_index_capacity = self.max_batch_size + self._num_reserved_dummy_slots
-        self._state_indices_buffer = DeviceCopyBuffer(
+        self._state_indices_buffer: DeviceCopyBuffer = DeviceCopyBuffer(
             torch.zeros([state_index_capacity], dtype=torch.int32, device="cuda"),
             site=CopySite.RECURRENT_STATE_INDICES,
             pin_memory=prefer_pinned(),
@@ -1323,7 +1362,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             [state_index_capacity], dtype=torch.int32, pin_memory=prefer_pinned()
         )
 
-        self._dummy_request_mask_buffer = DeviceCopyBuffer(
+        self._dummy_request_mask_buffer: DeviceCopyBuffer | None = DeviceCopyBuffer(
             torch.zeros(state_index_capacity, dtype=torch.bool, device="cuda"),
             site=CopySite.RECURRENT_DUMMY_MASK,
             pin_memory=prefer_pinned(),
@@ -1805,7 +1844,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @override
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         kv_cache = self.kv_cache_map.get(request.py_request_id)
-        if kv_cache is not None and kv_cache.is_active:
+        if (
+            kv_cache is not None
+            and kv_cache.is_active
+            and not self._received_prompt_unverified(request)
+        ):
             self.try_commit_blocks(request, kv_cache)
         self._forget_state_index(request.py_request_id)
         self._request_id_to_is_dummy.pop(request.py_request_id, None)

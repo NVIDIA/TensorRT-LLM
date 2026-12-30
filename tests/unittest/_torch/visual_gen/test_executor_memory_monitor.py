@@ -24,6 +24,7 @@ import threading
 import time
 from collections.abc import Iterator
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -111,6 +112,101 @@ def test_a_failed_request_is_reported_after_its_error_response(monkeypatch):
     response = executor.response_queue.get_nowait()
     assert response.request_id == 7 and "CUDA out of memory" in response.error_msg
     assert seen == [(torch.OutOfMemoryError, 1)]
+
+
+@pytest.mark.cpu_only
+def test_unrecoverable_ce_failure_exits_worker_after_error_response() -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+
+    monitor = MagicMock()
+    executor = _executor(monitor)
+    failure = CeTransportUnrecoverableError("restart the process group")
+    executor.pipeline.run_inference = MagicMock(side_effect=failure)
+    request = SimpleNamespace(
+        request_id=7, batch_info=None, params=SimpleNamespace(extra_params=None)
+    )
+
+    with pytest.raises(CeTransportUnrecoverableError, match="restart the process group"):
+        executor.process_request(request)
+
+    response = executor.response_queue.get_nowait()
+    assert response.request_id == 7 and response.error_msg == str(failure)
+    monitor.report_error.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failure_stage", ["inference", "handoff"])
+def test_deferred_error_after_ce_retires_worker(failure_stage: str) -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+
+    monitor = MagicMock()
+    executor = _executor(monitor)
+    executor.in_client_process = False
+    executor.pipeline.ulysses_ce_use_count = 0
+
+    def run_inference(_: object) -> object:
+        executor.pipeline.ulysses_ce_use_count += 1
+        if failure_stage == "inference":
+            raise RuntimeError("deferred CUDA failure")
+        return SimpleNamespace(
+            to_handle=MagicMock(side_effect=RuntimeError("CUDA handoff failed")),
+            release_handles=MagicMock(),
+        )
+
+    executor.pipeline.run_inference = run_inference
+    request = SimpleNamespace(
+        request_id=7, batch_info=None, params=SimpleNamespace(extra_params=None)
+    )
+
+    with pytest.raises(CeTransportUnrecoverableError, match="restart the process group"):
+        executor.process_request(request)
+
+    response = executor.response_queue.get_nowait()
+    assert response.request_id == 7 and "restart the process group" in response.error_msg
+    monitor.report_error.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_ce_batch_handoff_failure_publishes_no_stale_ipc_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
+
+    monitor = MagicMock()
+    executor = _executor(monitor)
+    executor.in_client_process = False
+    executor.pipeline.ulysses_ce_use_count = 0
+    first = SimpleNamespace(to_handle=MagicMock(), release_handles=MagicMock())
+    second = SimpleNamespace(
+        to_handle=MagicMock(side_effect=RuntimeError("CUDA handoff failed")),
+        release_handles=MagicMock(),
+    )
+    monkeypatch.setattr(executor_module, "split_batch_output", lambda *_: [first, second])
+
+    def run_inference(_: object) -> object:
+        executor.pipeline.ulysses_ce_use_count += 1
+        return object()
+
+    executor.pipeline.run_inference = run_inference
+    request = SimpleNamespace(
+        request_id=7,
+        batch_info=SimpleNamespace(request_ids=(7, 8)),
+        params=SimpleNamespace(extra_params=None),
+    )
+
+    with pytest.raises(CeTransportUnrecoverableError, match="restart the process group"):
+        executor.process_request(request)
+
+    assert first.to_handle.call_count == second.to_handle.call_count == 1
+    assert first.release_handles.call_count >= 1
+    assert second.release_handles.call_count >= 1
+    responses = [executor.response_queue.get_nowait() for _ in range(2)]
+    assert [response.request_id for response in responses] == [7, 8]
+    assert all(
+        response.output is None and "restart the process group" in response.error_msg
+        for response in responses
+    )
+    monitor.report_error.assert_not_called()
 
 
 @pytest.mark.cpu_only

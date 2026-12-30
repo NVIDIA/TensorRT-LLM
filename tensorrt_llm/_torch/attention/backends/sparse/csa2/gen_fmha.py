@@ -32,8 +32,8 @@ def gen_fmha_device_supported(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index) == (10, 3)
 
 
-def _gen_fmha_sm103_op_supported(device_index: int) -> bool:
-    """Whether the precompiled SM103 exact-softmax ``csa2_sparse_gen_fmha`` op is available.
+def sm103_engine_supported(device_index: int) -> bool:
+    """Whether the SM103 exact-softmax engine shared by context and generation is available.
 
     Relies on the C++ per-(device, CUDA context generation) cache rather than a duplicate Python cache.
     """
@@ -160,7 +160,7 @@ def _can_use_sm103_op(
     but the native epilogue rejects (16B-only ``out_fp8`` or 4B-only ``rope_table``).
     C++ ``TORCH_CHECK`` validates all other operands so invalid inputs fail closed.
     """
-    if not _gen_fmha_sm103_op_supported(device_index):
+    if not sm103_engine_supported(device_index):
         return False
     if mxfp8 is not None:
         out_fp8, _out_scale, _positions, rope_table = mxfp8
@@ -369,7 +369,11 @@ def gen_sparse_attention(
     """Attend ``q8`` (E4M3 ``[T, 64, 512]``) over each token's published staging rows into ``output``
     (BF16 ``[T, 64, 512]``), reading the tile's ``prepared_indices`` / ``prepared_lens`` (bank rows)
     and BMM scales. With ``mxfp8`` = (E4M3 ``[8, T, 4096]``, UE8M0 scales, int32 positions, inverse-RoPE
-    cos / sin), the core writes the grouped MXFP8 O-A input there instead (``epi="rope_mxfp8"``)."""
+    cos / sin), the core writes the grouped MXFP8 O-A input there instead (``epi="rope_mxfp8"``).
+
+    Bank staging must clear ``metadata.prepared_counter`` before each call, including graph replays.
+    The dynamic CuTe schedule reuses that reset. Metadata without a counter selects static scheduling.
+    """
     from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
 
     tokens = q8.shape[0]
@@ -443,6 +447,8 @@ def gen_sparse_attention(
             if mxfp8 is None
             else dict(
                 epi="rope_mxfp8",
+                work_counter=getattr(metadata, "prepared_counter", None),
+                counter_is_zero=True,
                 out_fp8=mxfp8[0],
                 out_scale=mxfp8[1],
                 positions=mxfp8[2],

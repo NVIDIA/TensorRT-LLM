@@ -42,20 +42,23 @@ AGENT_FLOW_STAGE = "CPU-AgentFlow-UnitTest"
 
 # Every changed file under this prefix is claimed by the rule.
 _AGENT_FLOW_PREFIX = "agent-flow/"
+# Files inside the Python package (including packaged .md skills and specs) are
+# runtime assets tested by CPU-AgentFlow-UnitTest.
+_AGENT_FLOW_PACKAGE_PREFIX = "agent-flow/agent_flow/"
 
 
 def _is_agent_flow_claim(path: str) -> bool:
     """Decide whether AgentFlowRule claims ``path``.
 
-    Claims source, tests, and build metadata under ``agent-flow/``.
-    Documentation goes to ``DocsRule``; metadata paths matched by
-    ``OutOfScopeRule`` contribute no agent-flow tests.
+    Claims source, tests, build metadata, and packaged assets under
+    ``agent-flow/``. Top-level documentation goes to ``DocsRule``; metadata
+    paths matched by ``OutOfScopeRule`` contribute no agent-flow tests.
     """
-    if not path.startswith(_AGENT_FLOW_PREFIX):
+    if not path.startswith(_AGENT_FLOW_PREFIX) or is_out_of_scope(path):
         return False
-    if is_docs_path(path) or is_out_of_scope(path):
-        return False
-    return True
+    if path.startswith(_AGENT_FLOW_PACKAGE_PREFIX):
+        return True
+    return not is_docs_path(path)
 
 
 class AgentFlowRule(Rule):

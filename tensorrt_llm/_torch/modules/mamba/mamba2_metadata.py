@@ -15,7 +15,7 @@
 
 import contextlib
 import math
-from typing import NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
 
 import torch
 import triton
@@ -27,6 +27,12 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import \
 from tensorrt_llm._torch.pyexecutor.device_copy import (CopySite,
                                                         DeviceCopyBuffer)
 from tensorrt_llm._utils import prefer_pinned
+
+if TYPE_CHECKING:
+    from ...pyexecutor.kv_cache.mamba_cache_manager.legacy import \
+        CppMambaHybridCacheManager
+    from ...pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import \
+        MambaHybridCacheManagerV2
 
 
 # num_seqs and N follow the batch; specializing them (on == 1 or % 16) would
@@ -322,6 +328,50 @@ class Mamba2Metadata:
         self._cu_seqlens_long = torch.zeros(max_batch_size + 1,
                                             dtype=torch.long,
                                             device="cuda")
+        # Shared persistent decode output buffer for inplace-only recurrent decode
+        # kernels, keyed by (num_heads, head_dim, dtype). Layers run serially,
+        # so one max_batch_size-row buffer serves every recurrent layer of the engine
+        # while keeping a stable pointer for CUDA graph capture/replay.
+        self._shared_decode_out_buffers: dict[tuple[int, int, torch.dtype],
+                                              torch.Tensor] = {}
+
+    def get_shared_decode_output_buffer(
+        self,
+        num_rows: int,
+        num_heads: int,
+        head_dim: int,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> Optional[torch.Tensor]:
+        """Return a shared ``[>= num_rows, 1, num_heads, head_dim]`` recurrent decode buffer.
+
+        Sized once to ``max(self.max_batch_size, num_rows)`` (never the full
+        recurrent state pool slot count) so every recurrent layer in this engine
+        shares one batch-sized buffer with a stable address across CUDA graph
+        captures. Returns ``None`` if first touched during stream capture.
+        """
+        key = (num_heads, head_dim, dtype)
+        buf = self._shared_decode_out_buffers.get(key)
+        if buf is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            rows = max(self.max_batch_size, num_rows)
+            buf = torch.empty(
+                rows,
+                1,
+                num_heads,
+                head_dim,
+                dtype=dtype,
+                device=device,
+            )
+            self._shared_decode_out_buffers[key] = buf
+        else:
+            assert buf.shape[0] >= num_rows, (
+                f"Shared decode output buffer holds {buf.shape[0]} rows "
+                f"but the decode batch is {num_rows}; reallocating would corrupt "
+                f"previously captured CUDA graphs")
+        return buf
 
     def arange_long(self, n: int) -> torch.Tensor:
         """``[0, 1, ..., n]`` as int64 on the device: the cu_seqlens of ``n`` one-token sequences."""
@@ -386,7 +436,8 @@ class Mamba2Metadata:
                         "are used; got a different address than the first "
                         "call.")
                 self.state_indices = indices
-                self._state_indices_buffer = kv_cache_manager._state_indices_buffer
+                cuda_manager: "CppMambaHybridCacheManager | MambaHybridCacheManagerV2" = kv_cache_manager
+                self._state_indices_buffer = cuda_manager._state_indices_buffer
             elif isinstance(indices, torch.Tensor):
                 # CPU tensor → bulk H2D
                 self.state_indices_cpu[:batch_size].copy_(indices[:batch_size])

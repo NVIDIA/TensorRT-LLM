@@ -176,7 +176,7 @@ struct SeqBlock
     bool isCommitted() const noexcept
     {
         bool ret = treeBlock != nullptr;
-        if (TLLM_UNLIKELY(gDebug))
+        if (gDebug) [[unlikely]]
         {
             // Committed blocks have one canonical beam; publication concerns reusable pages.
             // Request-private state stays uncommitted.
@@ -548,6 +548,9 @@ public:
     // Return the existing key at a complete committed block boundary.
     std::optional<BlockKey> committedPrefixKey(int numTokens) const;
 
+    //! Look up committed block boundaries in input order under one shared API lock.
+    std::vector<std::optional<BlockKey>> committedPrefixKeys(std::vector<int> const& tokenCounts) const;
+
     ReuseScope const& reuseScope() const noexcept
     {
         return mReuseScope;
@@ -647,8 +650,14 @@ public:
         if (mCudaStream.has_value())
         {
             mFinishEvent = CachedCudaEvent(reinterpret_cast<CudaStream>(*mCudaStream));
+            mFinishEventStream = *mCudaStream;
         }
-        return FuncGuard([this]() { mFinishEvent.reset(); });
+        return FuncGuard(
+            [this]()
+            {
+                mFinishEvent.reset();
+                mFinishEventStream.reset();
+            });
     }
 
     // Priority for (blockOrdinal, lifeCycleId) based on the callback.
@@ -739,6 +748,8 @@ private:
     void activate();
 
     // Internal helpers.
+    // The caller holds the manager's API lock.
+    std::optional<BlockKey> _committedPrefixKey(int numTokens) const;
     // Turn the per-block cache levels observed while holding the matched pages into logical token
     // counts. Called at the end of _setupForReuse, which collects them in the same walk.
     void _finalizeCachedTokensByLevel(
@@ -750,6 +761,7 @@ private:
     std::vector<TokenIdExt> _getMatchedTokens(BlockRadixTree::ReuseMatch const& match) const;
     // keepPageIndices leaves the released locks' page indices for the caller to invalidate.
     void _clearBlocks(bool keepPageIndices);
+    void _prefetchBlocksForRelease(size_t beg, size_t end) const noexcept;
     // Copy `srcPage` into a new committed page attached to `treeBlock` for lifecycle
     // `lcIdx`, recording `numTokensInBlock` as the page's token count. Returns the page
     // now in the slot, or nullptr on OOM in all levels. No-op (returning the existing
@@ -836,6 +848,10 @@ private:
     // snapshot from the pending SSM snapshot page instead of the live page.
     // Mirrors Python's _commit_block.
     void _commitBlock(int ord, bool isLast, bool commitSsm = false, bool moveSsm = false, bool ssmFromPending = false);
+
+    //! Lock a freshly committed page, skipping redundant same-stream event waits when its
+    //! readyEvent is the active recordEventScope()'s finish event on the same CUDA stream.
+    SharedPageLock _lockCommittedPage(SharedPtr<CommittedPage> const& committed, BlockOrdinal ordinal, LifeCycleId lc);
 
     // Body of commit(); `ssmFromPending` is forwarded to the SSM snapshot of this commit.
     // The caller holds the API lock.
@@ -961,6 +977,8 @@ private:
     bool mEnableRequestStats = false;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
+    //! CUDA stream on which mFinishEvent was recorded; nullopt when no finish event is active.
+    std::optional<CUstream> mFinishEventStream;
     int mTokensPerBlock;
     Average mAvgHistoryLength;
     Average mAvgCapacity;

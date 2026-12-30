@@ -326,7 +326,7 @@ Disaggregated and multi-node perf sanity stages use `buildStageConfigs()`:
 
 ```groovy
 def buildStageConfigs(stageName, platform, testlist, splitCount, gpuCount, nodeCount,
-                      runWithSbatch=false, useClusterDurations=false)
+                      runWithSbatch=false)
 ```
 
 - `testlist`: test-db context (top-level YAML key); several contexts may share a file

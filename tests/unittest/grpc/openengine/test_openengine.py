@@ -61,9 +61,8 @@ def test_format_bind_address_brackets_ipv6() -> None:
     assert _format_bind_address("[::1]", 8000) == "[::1]:8000"
 
 
-@pytest.mark.parametrize("option", ["enable_kv_cache_events", "openengine-enable-load-metrics"])
-def test_remote_openengine_rejects_local_kv_hooks_before_binding(
-    monkeypatch: pytest.MonkeyPatch, option: str
+def test_remote_openengine_rejects_local_zmq_kv_events_before_binding(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tensorrt_llm.llmapi import KVEventsConfig
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
@@ -71,17 +70,74 @@ def test_remote_openengine_rejects_local_kv_hooks_before_binding(
     llm = SimpleNamespace(
         args=SimpleNamespace(
             kv_cache_config=SimpleNamespace(
-                kv_events_config=KVEventsConfig(
-                    enable_kv_cache_events=option == "enable_kv_cache_events"
-                )
+                kv_events_config=KVEventsConfig(enable_kv_cache_events=True)
             ),
-            _enable_routing_load=option == "openengine-enable-load-metrics",
+            _enable_routing_load=False,
         ),
         _executor=SimpleNamespace(is_external_grpc_engine=True, capabilities=CapabilityCache()),
     )
     monkeypatch.setattr(grpc.aio, "server", lambda *a, **kw: pytest.fail("gRPC server created"))
-    with pytest.raises(ValueError, match=option):
+    with pytest.raises(ValueError, match="enable_kv_cache_events"):
         OpenEngineServer("127.0.0.1", 0, llm, "test-model")
+
+
+@pytest.mark.asyncio
+async def test_remote_openengine_allows_routing_load_and_warns_on_empty_startup_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.grpc.openengine import server as server_mod
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+
+    warnings: list[str] = []
+    monkeypatch.setattr(server_mod.logger, "warning", warnings.append)
+    load_calls = 0
+
+    def _empty_load() -> dict[str, object]:
+        nonlocal load_calls
+        load_calls += 1
+        return {}
+
+    llm = SimpleNamespace(
+        args=SimpleNamespace(
+            kv_cache_config=None,
+            cache_transceiver_config=None,
+            _enable_routing_load=True,
+            return_perf_metrics=False,
+            enable_iter_perf_stats=False,
+        ),
+        _executor=SimpleNamespace(
+            is_external_grpc_engine=True,
+            capabilities=CapabilityCache(),
+            get_kv_cache_load=_empty_load,
+        ),
+        input_processor=None,
+        engine_dead=False,
+        check_health=lambda: True,
+    )
+    options = {"video": {"num_frames": 6}}
+    server = OpenEngineServer("127.0.0.1", 0, llm, "test-model", media_io_kwargs=options)
+    try:
+        assert server._inference._media_defaults == options
+        await server.start()
+        assert load_calls == 1
+        assert any("empty KV-cache load snapshot" in msg for msg in warnings)
+    finally:
+        await server.stop()
+
+
+def test_launch_rejects_invalid_video_options_before_model_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tensorrt_llm.grpc.openengine.server as oe_server
+
+    monkeypatch.setattr(oe_server, "PyTorchLLM", lambda **kwargs: pytest.fail("model load"))
+    with pytest.raises(ValueError, match="media_io_kwargs.video.num_frames"):
+        oe_server.launch_server(
+            "127.0.0.1",
+            0,
+            {"backend": "pytorch", "model": "test-model"},
+            media_io_kwargs={"video": {"num_frames": 1.5}},
+        )
 
 
 @pytest.mark.parametrize("fail_stop", [False, True])
@@ -1164,3 +1220,33 @@ def test_encoder_ipc_collection_skips_transport_poisoned_during_drain(
     assert events.index("native_shutdown") < events.index("eligibility_after_shutdown")
     assert "initialized" not in events and "collect" not in events
     assert events[-4:] == ["metrics_wait", "temp_close", "signal_restore", "signal_restore"]
+
+
+def test_cli_passes_media_defaults_to_openengine(monkeypatch, tmp_path):
+    from click.testing import CliRunner
+
+    import tensorrt_llm.commands.serve as serve_mod
+    import tensorrt_llm.grpc.openengine.server as oe_server
+
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    monkeypatch.setattr(oe_server, "PyTorchLLM", Mock())
+    server = Mock(side_effect=_StopLaunch)
+    monkeypatch.setattr(oe_server, "OpenEngineServer", server)
+    result = CliRunner().invoke(
+        serve_mod.serve,
+        [
+            str(tmp_path),
+            "--grpc",
+            "--grpc-protocol",
+            "openengine",
+            "--gpus_per_node",
+            "1",
+            "--port",
+            "0",
+            "--media_io_kwargs",
+            '{"video":{"num_frames":6}}',
+        ],
+    )
+    assert isinstance(result.exception, _StopLaunch), result.output or result.exception
+    assert server.call_args.kwargs["media_io_kwargs"] == {"video": {"num_frames": 6}}

@@ -974,6 +974,7 @@ class TestBenchmarkFillAdmissionFlowControl:
         ex.dist = Mock()
         ex.dist.tp_size = tp_size
         ex.adp_router = Mock()
+        ex.adp_router.pop_requests.return_value = ([], {})
         return ex
 
     @staticmethod
@@ -1147,6 +1148,10 @@ _ROUTER_CLS_PATHS = [
         "tensorrt_llm._torch.pyexecutor.scheduler.adp_router.KVCacheAwareADPRouter",
         id="KVCacheAwareADPRouter",
     ),
+    pytest.param(
+        "tensorrt_llm._torch.pyexecutor.scheduler.adp_router.WorkAwareADPRouter",
+        id="WorkAwareADPRouter",
+    ),
 ]
 
 
@@ -1179,8 +1184,13 @@ def _make_unscheduled_request_item(req_id=None):
     req_item = Mock()
     req_item.num_input_tokens = None
     req_item.request.py_scheduling_params = None
+    # No conversation: WorkAwareADPRouter charges the whole prompt.
+    req_item.request.py_conversation_params = None
     req_item.request.input_token_ids = [1, 2, 3]
     req_item.id = req_id if req_id is not None else id(req_item)
+    # RequestQueueItem.child_req_ids is Optional[list]; a bare Mock attribute
+    # is truthy and not iterable.
+    req_item.child_req_ids = None
     return req_item
 
 
@@ -1280,7 +1290,8 @@ class TestADPRouterPerRankCap:
             # ceil(2.0 * ceil(8/4)) = ceil(2.0 * 2) = 4.
             expected_natural = 4
         else:
-            # DefaultADPRouter natural value is ceil(8/4) = 2.
+            # DefaultADPRouter natural value is ceil(8/4) = 2; WorkAwareADPRouter
+            # spreads eight equal requests two per rank.
             expected_natural = 2
         assert expected == expected_natural, (
             f"{cls_name}: natural expected was {expected_natural}, got {expected}"
@@ -1788,6 +1799,7 @@ class TestFillPhaseEndToEnd:
         # pulls only tp_size requests per iteration, rather than the full
         # tp_size * max_batch_size queue.
         ex.adp_router = Mock()
+        ex.adp_router.pop_requests.return_value = ([], {})
         ex._pop_from_waiting_queue(
             waiting_queue=Mock(),
             total_num_active_requests=0,
@@ -1997,10 +2009,11 @@ class TestBenchmarkRequestStages:
         ex._benchmark_fill_phase_active = False
         ex._benchmark_stage_base_fetch = 100
         ex.num_fetch_requests = 115
-        ex._pop_from_waiting_queue(Mock(), 0)
+        states = [RankState(rank=r) for r in range(ex.dist.tp_size)]
+        ex._pop_from_waiting_queue(Mock(), 0, states)
         assert TestBenchmarkFillAdmissionFlowControl._admitted_cap(ex) == 1
         ex.num_fetch_requests = 116
-        ex._pop_from_waiting_queue(Mock(), 0)
+        ex._pop_from_waiting_queue(Mock(), 0, states)
         assert TestBenchmarkFillAdmissionFlowControl._admitted_cap(ex) == 0
 
     def test_schedule_rejects_child_requests(self, monkeypatch: pytest.MonkeyPatch) -> None:

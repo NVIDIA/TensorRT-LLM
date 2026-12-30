@@ -22,6 +22,7 @@ class KDAVerifyMode(str, Enum):
     FUSED_REPLAY = "fused_replay"
     MTP_REPLAY = "mtp_replay"
     CHECKPOINT = "checkpoint"
+    REPLAY_2FP4 = "2fp4_replay"
 
 
 class KimiK3MambaMetadata(Mamba2Metadata):
@@ -68,6 +69,12 @@ class KimiK3MambaMetadata(Mamba2Metadata):
             else None
         )
         self.generation_slot_pairs: torch.Tensor | None = None
+        # Packed 2FP4 prefill state indices: slot, or ~slot for a context
+        # without an initial state. Shared by all layers of a batch.
+        self._kda_packed_state_indices = torch.empty(
+            max_batch_size, dtype=torch.int32, device="cuda"
+        )
+        self.kda_packed_state_indices: torch.Tensor | None = None
 
     def prepare(self, attn_metadata: AttentionMetadata) -> None:
         num_contexts = attn_metadata.num_contexts
@@ -120,6 +127,7 @@ class KimiK3MambaMetadata(Mamba2Metadata):
 
         n = num_contexts
         self.kda_seq_order, self.kda_cu_chunks = self._kda_schedule.prepare(context_lengths)
+        self.kda_packed_state_indices = None
         if not n:
             self.kda_max_seqlen = 0
             self.kda_cu_seqlens_cpu = None
@@ -129,6 +137,17 @@ class KimiK3MambaMetadata(Mamba2Metadata):
         self.kda_cu_seqlens = self.query_start_loc_long[: n + 1]
         self.kda_cu_seqlens_cpu = self._cu_seqlens_cpu[: n + 1]
         self._cu_seqlens_cpu.numpy()[1 : n + 1] = list(accumulate(context_lengths))
+        if verify_mode is KDAVerifyMode.REPLAY_2FP4:
+            if device_copy.CHECK_MODE:
+                expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
+                expect_landed(CopySite.RECURRENT_HAS_INITIAL_STATES, self.has_initial_states)
+            slots = self.state_indices[:n]
+            self.kda_packed_state_indices = torch.where(
+                self.has_initial_states[:n],
+                slots,
+                torch.bitwise_not(slots),
+                out=self._kda_packed_state_indices[:n],
+            )
 
     @staticmethod
     def _aligned_generation_indices(

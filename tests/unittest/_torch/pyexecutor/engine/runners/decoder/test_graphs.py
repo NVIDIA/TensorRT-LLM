@@ -36,7 +36,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
 )
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
-from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, PrefillCudaGraphBackend
 from tensorrt_llm.mapping import Mapping
 
 
@@ -65,6 +65,7 @@ def test_context_promotion_follows_qwen4_exp_ple(model_kind: str, has_ple: bool)
     if model_kind != "plain":
         text_model = Qwen4ExpForCausalLM.__new__(Qwen4ExpForCausalLM)
         torch.nn.Module.__init__(text_model)
+        text_model.resets_recurrent_state_in_context = False
         text_model.model = torch.nn.Identity()
         text_model.model.has_ple = has_ple
         if model_kind.startswith("compiled"):
@@ -91,6 +92,157 @@ def test_context_promotion_follows_qwen4_exp_ple(model_kind: str, has_ple: bool)
     )
 
     blocked = model_kind != "plain" and has_ple
+    assert promoted_ids == (frozenset() if blocked else frozenset({10}))
+    assert (graph_batch is batch) is blocked
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("promotes", [True, False])
+def test_context_promotion_follows_the_cache_capability(promotes: bool) -> None:
+    """A cache whose decode needs state that its prefill sets up keeps final contexts as contexts."""
+    graphs = decoder_graphs(decoder_config(), model=torch.nn.Identity())
+    graphs.cuda_graph_runner.enabled = True
+    context = _make_request_stub(10, prompt_len=1)
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [context]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        SimpleNamespace(context_swa_layer_limit=None, promotes_final_contexts=promotes),
+        enable_spec_decode=False,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    assert promoted_ids == (frozenset({10}) if promotes else frozenset())
+    assert (graph_batch is batch) is not promotes
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("keeps_recurrent_state", [False, True])
+def test_context_promotion_skips_recurrent_caches(keeps_recurrent_state: bool) -> None:
+    """A recurrent cache keeps final contexts as contexts, even if the model has no flag."""
+    graphs = decoder_graphs(decoder_config(), model=torch.nn.Identity())
+    graphs.cuda_graph_runner.enabled = True
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [_make_request_stub(10, prompt_len=1)]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        SimpleNamespace(context_swa_layer_limit=None, keeps_recurrent_state=keeps_recurrent_state),
+        enable_spec_decode=False,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    assert promoted_ids == (frozenset() if keeps_recurrent_state else frozenset({10}))
+    assert (graph_batch is batch) is keeps_recurrent_state
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model_kind", ["plain", "qwen3-next", "qwen3.5-vl", "qwen4-exp"])
+def test_zero_draft_context_promotion_preserves_gdn_state_reset(model_kind: str) -> None:
+    from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5VLModel
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextForCausalLM
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpForCausalLM
+
+    text_cls = {
+        "plain": torch.nn.Identity,
+        "qwen3-next": Qwen3NextForCausalLM,
+        "qwen3.5-vl": Qwen3_5ForCausalLM,
+        "qwen4-exp": Qwen4ExpForCausalLM,
+    }[model_kind]
+    text_model = text_cls.__new__(text_cls)
+    torch.nn.Module.__init__(text_model)
+    model: torch.nn.Module = text_model
+    if model_kind == "qwen3.5-vl":
+        wrapper = Qwen3_5VLModel.__new__(Qwen3_5VLModel)
+        torch.nn.Module.__init__(wrapper)
+        wrapper.llm = text_model
+        model = wrapper
+
+    spec_config = MTPDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 2: 0})
+    graphs = decoder_graphs(decoder_config(spec_config=spec_config), model=model)
+    graphs.cuda_graph_runner.enabled = True
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [_make_request_stub(10, prompt_len=1)]
+    batch.generation_requests = [_make_request_stub(11)]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        SimpleNamespace(context_swa_layer_limit=None),
+        enable_spec_decode=True,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    blocked = model_kind != "plain"
+    assert promoted_ids == (frozenset() if blocked else frozenset({10}))
+    assert (graph_batch is batch) is blocked
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("prompt_len", [1, 4], ids=["fresh", "cached"])
+@pytest.mark.parametrize("zero_draft_spec", [False, True], ids=["no-spec", "zero-draft-mtp"])
+@pytest.mark.parametrize(
+    "model_kind",
+    ["plain", "nemotron-h", "kimi-linear", "kimi-k3-vl", "glm5-next", "glm5-next-vl"],
+)
+def test_context_promotion_preserves_recurrent_state_reset(
+    model_kind: str, zero_draft_spec: bool, prompt_len: int
+) -> None:
+    """These models reset a fresh slot's Mamba2 or KDA state only in the context forward.
+
+    A final one-token context row therefore stays a context row. With three cached tokens, a
+    zero-draft KDA MTP replay step would otherwise store a stale prompt-end snapshot. The plain
+    model is the control: its row is promoted.
+    """
+    from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextForCausalLM
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextVLM
+    from tensorrt_llm._torch.models.modeling_kimi_k3_vl import KimiK3ForConditionalGeneration
+    from tensorrt_llm._torch.models.modeling_kimi_linear import KimiLinearForCausalLM
+    from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHForCausalLM
+
+    text_cls, wrapper_cls = {
+        "plain": (torch.nn.Identity, None),
+        "nemotron-h": (NemotronHForCausalLM, None),
+        "kimi-linear": (KimiLinearForCausalLM, None),
+        "kimi-k3-vl": (KimiLinearForCausalLM, KimiK3ForConditionalGeneration),
+        "glm5-next": (Glm5NextForCausalLM, None),
+        "glm5-next-vl": (Glm5NextForCausalLM, Glm5NextVLM),
+    }[model_kind]
+    text_model = text_cls.__new__(text_cls)
+    torch.nn.Module.__init__(text_model)
+    model: torch.nn.Module = text_model
+    if wrapper_cls is not None:
+        # KimiK3ForConditionalGeneration's `model` property returns `llm.model`.
+        text_model.model = torch.nn.Identity()
+        wrapper = wrapper_cls.__new__(wrapper_cls)
+        torch.nn.Module.__init__(wrapper)
+        wrapper.llm = text_model
+        model = wrapper
+
+    spec_config = (
+        MTPDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 2: 0})
+        if zero_draft_spec
+        else None
+    )
+    graphs = decoder_graphs(decoder_config(spec_config=spec_config), model=model)
+    graphs.cuda_graph_runner.enabled = True
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [_make_request_stub(10, prompt_len=prompt_len)]
+    batch.generation_requests = [_make_request_stub(11)]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        # The KDA managers promote final contexts unless KDA 2FP4 is on.
+        SimpleNamespace(context_swa_layer_limit=None, promotes_final_contexts=True),
+        enable_spec_decode=zero_draft_spec,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    blocked = model_kind != "plain"
     assert promoted_ids == (frozenset() if blocked else frozenset({10}))
     assert (graph_batch is batch) is blocked
 
@@ -816,7 +968,8 @@ def test_dynamic_warmup_graphs_match_replay_schedule(schedule: dict[int, int]) -
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "manager_cls,expected_length", [(KVCacheManager, 256), (KVCacheManagerV2, 1024)]
+    "manager_cls,expected_length",
+    [pytest.param(KVCacheManager, 256, marks=pytest.mark.post_merge), (KVCacheManagerV2, 1024)],
 )
 def test_helix_graph_warmup_uses_cache_token_units(manager_cls, expected_length: int) -> None:
     requests = Mock()

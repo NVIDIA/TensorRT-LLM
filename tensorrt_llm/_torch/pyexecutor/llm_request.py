@@ -13,13 +13,16 @@ import numpy as np
 import torch
 
 import tensorrt_llm.bindings
+from tensorrt_llm._torch.host_completion import host_completion_event
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
-from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
-                                            MultimodalParams,
-                                            get_multimodal_item_metadata)
+from tensorrt_llm.inputs.multimodal import (
+    _MM_SPAN_FIELDS, _MM_TOKEN_LAYOUT_FIELDS, MultimodalEncoderRequestState,
+    MultimodalParams, _conflicting_mm_field, _mm_token_layout,
+    _validate_multimodal_positions_and_lengths, _validate_multimodal_run_order,
+    _validate_multimodal_runs, get_multimodal_item_metadata, own_storage)
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
 from tensorrt_llm.logger import logger
@@ -83,6 +86,8 @@ if TYPE_CHECKING:
     from ..disaggregation.orchestration.cancellation import ReceiveCancellation
     from ..speculative.interface import OneModelSamplingParams
     from ..tensor_lru_cache import TensorLRUCache
+    from .kv_cache.kv_cache_manager_v2 import (ConnectorAdmissionOffer,
+                                               _MmRunMetadata)
 
 
 @dataclass(slots=True)
@@ -417,6 +422,20 @@ class PyResult:
         self._encoder_output: Optional[torch.Tensor] = None
         self.diff = PyResult.Diff()
 
+    def can_pack_stream_update(self) -> bool:
+        """Keep tensors, exported handles and log probabilities on the normal delivery path."""
+        return (self._streaming and self._context_logits is None
+                and self._generation_logits is None and self._log_probs is None
+                and self._first_gen_log_probs is None
+                and self.context_prompt_logprob_rows is None
+                and self.context_prompt_last_logprobs is None
+                and self._mm_embeddings is None
+                and self._mrope_position_ids is None
+                and self._mrope_position_deltas is None
+                and self._additional_context_outputs is None
+                and self._additional_generation_outputs is None
+                and self._encoder_output is None)
+
     def snapshot(self, *, beam_width: int) -> "PyResult":
         """Freeze output containers while sharing append-only tensor storage.
 
@@ -634,7 +653,8 @@ class PyResult:
                 assert stored is not None
                 if not reusable and context_logits.is_cuda and not stored.is_cuda:
                     # Later chunks on the same stream finish after earlier copies.
-                    self._context_logits_copy_event = torch.cuda.Event()
+                    self._context_logits_copy_event = host_completion_event(
+                        "result")
                     self._context_logits_copy_event.record()
                 context_logits = stored[:, 0]
             self.diff.context_logits_list.append(context_logits)
@@ -674,9 +694,13 @@ class PyResult:
                 mm_embedding_metadata) != len(mm_embedding_lengths):
             raise ValueError(
                 "Embedding metadata must have one entry per multimodal item")
-        split_embeddings = torch.split(mm_embeddings,
-                                       mm_embedding_lengths,
-                                       dim=0)
+        # Each handle carries only its item: a handle to a view of the
+        # forward's whole output would map, and serialize, all of it. Copy
+        # every item before exporting any, so a failed copy exports nothing.
+        split_embeddings = [
+            own_storage(emb)
+            for emb in torch.split(mm_embeddings, mm_embedding_lengths, dim=0)
+        ]
 
         self._mm_embeddings = [
             SharedTensorContainer.from_tensor(emb).dump_to_dict()
@@ -882,6 +906,9 @@ def release_undelivered_response(response: Any) -> None:
 
     Handles both native responses and responses decoded from the ZMQ wire.
     """
+    has_error = getattr(response, "has_error", None)
+    if callable(has_error) and has_error():
+        return
     result = getattr(response, "result", None)
     if isinstance(result, LlmResult):
         release_exported_handles(result)
@@ -898,6 +925,9 @@ def release_undelivered_response(response: Any) -> None:
 class LlmResult:
     """LlmResult wraps `bindings.executor.Result` but detour some features to Python implementation"""
     if TYPE_CHECKING:
+        ctx_computed_tokens: int
+        ctx_first_begin: int
+        ctx_num_chunks: int
         generation_logits: torch.Tensor | None
 
     py_result_properties = frozenset(
@@ -1021,9 +1051,24 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
     but detour some features to Python implementation"""
 
     if TYPE_CHECKING:
+        _disagg_diagnostics_kv_deferral_count: int
+        _disagg_diagnostics_kv_rollback_counts: dict[str, int]
+        _scan_serial: int
+        paged_kv_block_ids: list[int]
+        py_connector_delivered: bool
+        py_connector_load_async: bool
+        py_connector_prefix_end: int | None
+        py_connector_prefix_start: int | None
+        py_ctx_computed_tokens: int
+        py_ctx_first_begin: int
+        py_ctx_num_chunks: int
         py_first_gen_tokens: list[int]
         py_helix_prompt_tail: list[int]
+        py_kv_cache_xfer_bytes: int
         py_kv_reuse_poisoned: bool
+        py_midchunk_pass_point: int | None
+        py_midchunk_snapshot_alignment: int | None
+        py_mm_run_metadata: _MmRunMetadata | None
         py_mrope_delta_cache_slot: int | None
         py_mrope_position_delta: torch.Tensor | None
         py_verify_len: int | None
@@ -1083,8 +1128,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
 
         self.py_logits_post_processors = kwargs.pop("py_logits_post_processors",
                                                     None)
-        # Owned entirely on the Python side: the TorchSampler is the only
-        # consumer, so the C++ request no longer carries a copy.
+        # Owned entirely on the Python side: the TorchSampler and the one-model
+        # speculative logit edits consume it, so the C++ request carries no copy.
         self.py_embedding_bias = embedding_bias
         self.py_position_ids: list[int] | np.ndarray | None = kwargs.pop(
             "position_ids", None)
@@ -1170,6 +1215,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.is_cuda_graph_dummy = False
         self.py_kv_transfer_start_time = None
         self.py_kv_transfer_timed_out = False
+        # Set by the transceiver when a received prompt is verified as written.
+        self.py_kv_transfer_verified = False
         # Set when the request's logits held NaN or +inf; it is failing and
         # must not hand off or save its KV.
         self.py_nonfinite_logits = False
@@ -1290,6 +1337,13 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Survives allocation resets so a failed external read cannot keep
         # restarting the request while the store still advertises its keys.
         self.py_connector_load_failed: bool = False
+
+        # The connector's answer for this allocation when the scheduler asked
+        # at admission (kv_connector_config.admission_query), so
+        # prepare_resources uses it instead of asking again. Cleared when read
+        # and when the allocation is released.
+        self.py_connector_admission_offer: Optional[
+            "ConnectorAdmissionOffer"] = None
 
         # End of the prefix served from outside the manager (a KV cache
         # connector's load, or a staging fetch the request resumes from) retained
@@ -2092,6 +2146,55 @@ def _normalize_embedding_bias(embedding_bias: torch.Tensor | None,
 
     return tuple([(idx, val) for idx, val in enumerate(embedding_bias_list)
                   if val != 0])
+
+
+def _check_mm_identity(req: LlmRequest, prompt_len: int) -> None:
+    """Validate the supplied media identity and its placement in the decoder prompt."""
+    hashes = req.multimodal_hashes
+    params = req.py_disaggregated_params
+    layout = params.multimodal_input_layout if params is not None else None
+    # The KV key reads the spans the request binds. A request without spans is
+    # checked against the handoff layout.
+    source = req if req.multimodal_positions is not None or layout is None else layout
+    bound = _mm_token_layout(source)
+    positions, lengths, offsets, starts, sizes = (getattr(
+        bound, name) for name in _MM_TOKEN_LAYOUT_FIELDS)
+    if params is not None:
+        conflict = _conflicting_mm_field(req, params, _MM_SPAN_FIELDS)
+        if params.multimodal_hashes is not None and hashes is not None and params.multimodal_hashes != hashes:
+            conflict = "multimodal_hashes"
+        elif layout is not None and conflict is None:
+            conflict = (_conflicting_mm_field(bound, layout) or
+                        _conflicting_mm_field(params, layout, _MM_SPAN_FIELDS))
+        if conflict:
+            raise ValueError(
+                f"Multimodal handoff differs from the bound identity: {conflict}"
+            )
+
+    if positions is not None and lengths is not None:
+        _validate_multimodal_positions_and_lengths(
+            positions, lengths,
+            len(hashes) if hashes else len(positions), "multimodal items")
+        # Run fields come all together or not at all, as the KV key needs.
+        _validate_multimodal_runs(len(positions), lengths, offsets, starts,
+                                  sizes, "multimodal items")
+    _validate_multimodal_run_order(positions, offsets, starts, sizes,
+                                   prompt_len)
+    if starts is None or sizes is None:
+        return
+
+    data = req.py_multimodal_data or {}
+    cumsum = data.get("multimodal_embed_mask_cumsum")
+    if cumsum is not None:
+        slots = np.zeros(prompt_len, dtype=bool)
+        for start, size in zip(starts, sizes):
+            slots[start:start + size] = True
+        specials = data.get("special_token_offsets")
+        if specials is not None and len(specials):
+            slots[np.flatnonzero(slots)[specials]] = False
+        if not np.array_equal(cumsum, slots.cumsum()):
+            raise ValueError(
+                "Multimodal token runs do not cover the prompt embedding slots")
 
 
 def executor_request_to_llm_request(

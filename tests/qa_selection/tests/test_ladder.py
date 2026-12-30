@@ -83,6 +83,8 @@ def test_unmarked_means_one_gpu(selection):
     )
 
     outcome = run.outcome(DeviceCases.UNMARKED)
+    assert "topology" not in run.record
+    assert "requirements" not in outcome
     assert outcome["rung"] == 1
     assert outcome["required_gpus"] == 1
     assert outcome["required_gpus_from"] == []

@@ -110,6 +110,8 @@ public:
         void** D_ipc = nullptr; // required if NOT using NVLink Sharp
         void const* A_scale = nullptr;
         void const* B_scale = nullptr;
+        void const* bias = nullptr; //!< One value per output column, added once by group rank 0 before the reduction.
+                                    //!< Only the SM90 dense FP8 kernel reads it.
         float alpha = 1.f;
         float beta = 0.f;
         float const* alpha_ptr = nullptr;
@@ -153,6 +155,12 @@ public:
         ProblemArgs& argBScale(void const* B_scale)
         {
             this->B_scale = B_scale;
+            return *this;
+        }
+
+        ProblemArgs& argBias(void const* bias)
+        {
+            this->bias = bias;
             return *this;
         }
 

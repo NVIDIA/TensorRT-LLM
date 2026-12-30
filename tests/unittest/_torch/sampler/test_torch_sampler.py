@@ -56,7 +56,10 @@ from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import (
     _get_max_beam_width,
     _request_get_sampling_params,
 )
-from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import EmbeddingBiasCache
+from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import (
+    AsyncWorkerMixin,
+    EmbeddingBiasCache,
+)
 from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import (
     RowSamplingParams,
     SamplingMode,
@@ -68,6 +71,55 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.sampling_params import EmbeddingBias, LogprobMode, SamplingParams
+
+
+@pytest.fixture
+def host_wait_event_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    event_factory = torch.cuda.Event
+    calls: list[dict[str, Any]] = []
+
+    def create_event(*args: Any, **kwargs: Any) -> torch.cuda.Event:
+        calls.append(dict(kwargs))
+        return event_factory(*args, **kwargs)
+
+    monkeypatch.setattr(torch.cuda, "Event", create_event)
+    return calls
+
+
+@pytest.mark.usefixtures("host_completion_mode")
+class TestSamplerHostWaitEvents:
+    def test_side_stream_copy_is_ready_after_sampler_wait(
+        self, host_wait_event_calls: list[dict[str, Any]]
+    ) -> None:
+        worker = AsyncWorkerMixin()
+        worker._async_worker_init(False)
+        values = torch.arange(16, dtype=torch.float32, device="cuda").add_(7)
+        with worker._make_side_stream_copier() as copier:
+            host_values = copier.stage_copy_to_host(values)
+        event = worker._record_sampler_event(side_stream_event=copier.event)
+        event.synchronize()
+        torch.testing.assert_close(host_values, torch.arange(16).float() + 7)
+        assert host_wait_event_calls == [{"blocking": True}, {"blocking": True}]
+
+    def test_async_copy_keeps_snapshot_until_future_completes(
+        self, host_wait_event_calls: list[dict[str, Any]]
+    ) -> None:
+        worker = AsyncWorkerMixin()
+        worker._async_worker_init(True)
+        worker.async_worker_start()
+        try:
+            values = torch.arange(16, dtype=torch.float32, device="cuda").add_(9)
+            host_values = worker._copy_to_host(values)
+            values.add_(100)
+            event = worker._record_sampler_event()
+            event.synchronize()
+            assert event.worker_futures
+            for future in event.worker_futures:
+                future.result(timeout=10)
+            torch.testing.assert_close(host_values, torch.arange(16).float() + 9)
+            assert host_wait_event_calls == [{"blocking": True}, {"blocking": True}]
+        finally:
+            worker.async_worker_stop()
 
 
 @pytest.mark.cpu_only
@@ -928,6 +980,69 @@ def test_greedy_occurrence_penalties_bypass_stable_path(penalty_name: str, penal
 
     assert not single_step_greedy
     assert new_tokens_host.reshape(-1)[0].item() == 2
+
+
+@pytest.mark.parametrize("prompt_ignore_length", [1, 2])
+@pytest.mark.parametrize("history", ["received", "paused", "recomputed"])
+def test_presence_penalty_counts_tokens_held_at_admission(history: str, prompt_ignore_length: int):
+    """A real request admitted holding a generated token counts it, but not its ignored prompt.
+
+    "received" appends the context server's token after admission, as
+    ``_import_first_gen_tokens`` does; the others replay a request that generated it.
+    """
+    sampler = TorchSampler(
+        TorchSampler.Args(
+            max_seq_len=16,
+            max_draft_len=0,
+            max_num_sequences=1,
+            max_beam_width=1,
+            max_total_draft_tokens=0,
+            disable_overlap_scheduler=True,
+        )
+    )
+    # Ignoring one token covers the one-token prompt exactly; two cover more than it.
+    sampling_params = SamplingParams(
+        presence_penalty=2.0, prompt_ignore_length=prompt_ignore_length
+    )
+    request = LlmRequest(
+        request_id=0,
+        max_new_tokens=4,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(sampling_params._get_sampling_config()),
+        seq_slot=0,
+        is_streaming=False,
+    )
+    if history == "paused":
+        request.add_new_token(2, 0)
+        request.pause(16)
+        assert request.get_tokens(0) == [1, 2] and request.orig_prompt_len == 1
+    elif history == "recomputed":
+        request.add_new_token(2, 0)
+        request.reset_for_recompute(16)
+        request.py_seq_slot = 0
+        assert request.py_orig_prompt_len == 2 and request.orig_prompt_len == 1
+
+    admission = ScheduledRequests()
+    admission.context_requests_last_chunk = [request]
+    sampler.setup_sampler_step(admission)
+    if history == "received":
+        request.add_new_token(2, 0)
+
+    scheduled_requests = ScheduledRequests()
+    scheduled_requests.generation_requests = [request]
+    # Token 2 wins unless its presence penalty applies, and token 0 wins if the ignored
+    # prompt token 1 is penalized too. The shape matches the test above, so the compiled
+    # penalty op is reused.
+    logits = torch.tensor([[8.5, 9.5, 10.0]], device="cuda")
+    *_, new_tokens_host, _, _ = sampler._process_requests(
+        scheduled_requests,
+        {"logits": logits},
+        sampler.store.new_tokens,
+        [0],
+    )
+    torch.cuda.synchronize()
+
+    assert new_tokens_host.reshape(-1)[0].item() == 1
 
 
 @pytest.mark.parametrize(
