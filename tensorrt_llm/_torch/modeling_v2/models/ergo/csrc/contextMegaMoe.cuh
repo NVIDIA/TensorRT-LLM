@@ -809,6 +809,8 @@ CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void sm100_fp8_fp4_context_mega
                         auto const ptr = workspace.get_shared_l2_full_count_ptr(block_idx);
                         while (ptx::ld_acq(ptr) != kNumSharedL1BlockNs)
                             ;
+                        // The TMA loads below read rows that other CTAs stored through TMA.
+                        asm volatile("fence.proxy.async.global;" ::: "memory");
                     }
                     uint32_t m_idx = block_idx * BLOCK_M;
                     if (not is_leader_cta)
