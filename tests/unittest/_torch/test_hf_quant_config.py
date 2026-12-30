@@ -74,6 +74,41 @@ def test_w4afp8_mixed_precision_without_sidecars(tmp_path, model_type, architect
             assert layers[f"{mlp}.{projection}"].quant_algo == QuantAlgo.FP8_BLOCK_SCALES
 
 
+def test_w4afp8_shared_mtp_layers_reuse_checkpoint_quantization(tmp_path):
+    from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+    from tensorrt_llm._torch.pyexecutor.model_loader import _expand_shared_mtp_layers
+
+    quant = {"quant_method": "w4afp8", "group_size": 128}
+    config = {
+        "model_type": "deepseek_v32",
+        "architectures": ["DeepseekV32ForCausalLM"],
+        "num_hidden_layers": 4,
+        "num_nextn_predict_layers": 1,
+        "quantization_config": quant,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    global_config, layers = ModelConfig.load_hf_quant_config(quant, "AUTO", str(tmp_path))
+    assert layers is not None
+    model = ModelConfig(
+        pretrained_config=load_pretrained_config(str(tmp_path)),
+        quant_config=global_config,
+        quant_config_dict=layers,
+    )
+    _expand_shared_mtp_layers(model, max_draft_len=2)
+
+    assert model.pretrained_config.num_nextn_predict_layers == 2
+    assert model.pretrained_config._ckpt_num_nextn_predict_layers == 1
+    for module, algo in (
+        ("mlp.experts", QuantAlgo.W4A8_AWQ),
+        ("mlp.shared_experts.gate_up_proj", QuantAlgo.FP8_BLOCK_SCALES),
+        ("self_attn.indexer.wq_b", QuantAlgo.FP8_BLOCK_SCALES),
+    ):
+        original = layers[f"model.layers.4.{module}"]
+        duplicate = layers[f"model.layers.5.{module}"]
+        assert duplicate.quant_algo == original.quant_algo == algo
+        assert duplicate is not original
+
+
 def test_w4afp8_rejects_unsupported_group_size():
     with pytest.raises(ModelLoadError, match="group_size=128"):
         ModelConfig.load_hf_quant_config({"quant_method": "w4afp8", "group_size": 64}, "AUTO")
