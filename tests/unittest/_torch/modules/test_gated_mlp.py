@@ -99,10 +99,16 @@ def test_shared_gate_up_result_preserves_activation_dispatch(
     monkeypatch.setattr(torch.ops.trtllm, "swiglu_nvfp4_quantize", nvfp4_quantize)
     monkeypatch.setattr(gated_mlp_module, "Fp4QuantizedTensor", fp4_wrapper)
 
-    output = mlp._down_from_gate_up(projected)
+    final_params = object()
+    mlp.layer_idx = 7
+    output = mlp._down_from_gate_up(projected, final_params)
 
     torch.testing.assert_close(output, activated)
     down_proj.forward.assert_called_once()
+    assert down_proj.forward.call_args.kwargs == {
+        "all_reduce_params": final_params,
+        "layer_idx": 7,
+    }
     down_input = down_proj.forward.call_args.args[0]
     if mode == "fp8":
         assert down_input is quantized

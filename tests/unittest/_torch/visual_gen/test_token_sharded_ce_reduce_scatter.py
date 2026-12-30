@@ -23,12 +23,9 @@ per-group state's probe fallback and registry lifecycle on a gloo group (spawned
 rendezvous through a file, no port).
 """
 
-import os
-
-os.environ["TLLM_DISABLE_MPI"] = "1"
-
 import itertools
 import math
+import os
 import sys
 import traceback
 from types import SimpleNamespace
@@ -73,12 +70,6 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 pytestmark = pytest.mark.cpu_only
 
 _OP = torch.ops.trtllm.token_sharded_fp8_ce_gemm_reduce_scatter
-
-
-@pytest.fixture(autouse=True, scope="module")
-def _cleanup_mpi_env():
-    yield
-    os.environ.pop("TLLM_DISABLE_MPI", None)
 
 
 # =============================================================================
@@ -284,7 +275,8 @@ def test_fixed_order_reduce_bf16_cpu_fallback(tp, m, n):
     gen = torch.Generator().manual_seed(100 + tp)
     for src in range(tp):
         view[src].copy_(torch.randn((m, n), generator=gen) * (0.5 + src))
-    bias = torch.randn(n, generator=gen).to(torch.bfloat16)
+    bias = torch.randn(2 * n, generator=gen).to(torch.bfloat16)[::2]
+    assert bias.stride(0) == 2
     out = torch.empty((m, n), dtype=torch.bfloat16)
     assert fixed_order_reduce_bf16(view, None, out) is out
     assert torch.equal(out, reference_fixed_order_reduce(view))
@@ -563,8 +555,11 @@ def test_rs_op_chunks_destination_rows(tp, m, monkeypatch):
     chunk_rows, n, k = 2, 8, 128
     monkeypatch.setattr(tsr, "CHUNK_ROWS", chunk_rows)
     monkeypatch.setattr(tsr, "mn_major_scales", lambda sf: sf)
-    all_rows = torch.arange(tp * m).to(torch.float8_e4m3fn).view(-1, 1).expand(-1, k).contiguous()
-    row_values = all_rows[:, 0].float().to(torch.bfloat16)
+    row_ids = torch.arange(tp * m)
+    all_rows = torch.zeros((tp * m, k), dtype=torch.float8_e4m3fn)
+    all_rows[:, 0] = (row_ids // 8).to(torch.float8_e4m3fn)
+    all_rows[:, 1] = (row_ids % 8).to(torch.float8_e4m3fn)
+    row_values = row_ids.to(torch.bfloat16)
     bias = torch.full((n,), 0.25, dtype=torch.bfloat16)
 
     for rank in range(tp):
@@ -627,8 +622,9 @@ def test_rs_op_chunks_destination_rows(tp, m, monkeypatch):
 
         def gemm(x, sf, w, ws, out):
             # Verify scales were sliced with the same destination/chunk offsets as activations.
-            assert torch.equal(x[:, 0].float(), sf[:, 0].float())
-            out.copy_((x[:, :1].float() + rank).expand_as(out))
+            decoded = 8 * x[:, 0].float() + x[:, 1].float()
+            assert torch.equal(decoded, sf[:, 0].float())
+            out.copy_((decoded[:, None] + rank).expand_as(out))
 
         monkeypatch.setattr(tsr, "fp8_block_gemm_out", gemm)
         _, sf, w, ws, _ = _op_inputs(tp * m, k, n, False)
@@ -785,6 +781,7 @@ def _state_logic(rank, world_size, device):
 
 
 def _worker(rank, world_size, test_fn, init_file):
+    os.environ["TLLM_DISABLE_MPI"] = "1"
     dist.init_process_group(
         backend="gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size
     )

@@ -18,12 +18,9 @@ fused op's fake under FakeTensorMode and torch.export, and the per-group state's
 and registry lifecycle on a gloo group (spawned ranks rendezvous through a file, no port).
 """
 
-import os
-
-os.environ["TLLM_DISABLE_MPI"] = "1"
-
 import itertools
 import math
+import os
 import sys
 import traceback
 from types import SimpleNamespace
@@ -63,12 +60,6 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 pytestmark = pytest.mark.cpu_only
 
 _OP = torch.ops.trtllm.token_sharded_fp8_ce_gather_gemm
-
-
-@pytest.fixture(autouse=True, scope="module")
-def _cleanup_mpi_env():
-    yield
-    os.environ.pop("TLLM_DISABLE_MPI", None)
 
 
 # =============================================================================
@@ -300,12 +291,12 @@ def test_op_fake_shape(batch, seq, tp):
 
 def test_op_traces_with_torch_export():
     """A graph through the op: the group name and the plan ints are constants of the call."""
-    plan = TokenShardPlan.build(2, 5, 2, 0)  # padded: S_pad = 6, m = 6
+    plan = TokenShardPlan.build(2, 5, 2, 0, row_align=2)
     k, n = 256, 128
 
     class Boundary(torch.nn.Module):
         def forward(self, x, sf, w, ws):
-            return _OP(x, sf, w, ws, "tp", 0, 2, 2, 5, 6) + 1.0
+            return _OP(x, sf, w, ws, "tp", 0, 2, 2, 5, plan.padded_seq_len) + 1.0
 
     args = _op_inputs(plan.local_rows, k, n)
     ep = torch.export.export(Boundary(), args)
@@ -420,6 +411,7 @@ def _state_logic(rank, world_size, device):
 
 
 def _worker(rank, world_size, test_fn, init_file):
+    os.environ["TLLM_DISABLE_MPI"] = "1"
     dist.init_process_group(
         backend="gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size
     )
@@ -495,6 +487,7 @@ def test_shared_op_one_exchange_all_readers_before_release(batch, seq, tp, monke
     result = tsc.ce_gather_gemms_impl(
         full[:m], sf, weights, scales, "cpu", 0, tp, batch, seq, plan.padded_seq_len
     )
+    assert len(result) == len(weights)
     for out, w in zip(result, weights):
         expected = drop_padding(
             full.to(torch.bfloat16) @ w.to(torch.bfloat16).t(), batch, seq, plan.padded_seq_len

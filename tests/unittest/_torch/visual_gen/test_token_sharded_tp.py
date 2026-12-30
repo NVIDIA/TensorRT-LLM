@@ -23,7 +23,7 @@ simulated from their plans.
 import contextlib
 import itertools
 import math
-import socket
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
@@ -71,8 +71,9 @@ pytestmark = pytest.mark.cpu_only
 
 
 @pytest.fixture(autouse=True)
-def _exercise_ce_for_small_correctness_shapes(monkeypatch):
-    monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 0)
+def _exercise_ce_for_small_correctness_shapes(request, monkeypatch):
+    if request.node.originalname != "test_ce_reduce_scatter_small_m_fallback":
+        monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 0)
 
 
 @pytest.mark.parametrize(
@@ -87,7 +88,6 @@ def _exercise_ce_for_small_correctness_shapes(monkeypatch):
     ],
 )
 def test_ce_reduce_scatter_small_m_fallback(tokens, bias, expected, monkeypatch):
-    monkeypatch.setattr(token_sharded_tp, "MIN_CE_REDUCE_SCATTER_ROWS", 8192)
     monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
     consumer = _fp8_row_linear(bias=bias)
     x = torch.zeros(tokens, 256, dtype=torch.bfloat16)
@@ -624,7 +624,7 @@ class _FakeCeState:
 
     def prepare(self, plan):  # starts the forward's slot sequence itself (no begin_forward)
         self.calls.append(("prepare", plan.batch_size, plan.seq_len))
-        self.effective = self.probe_ok
+        self._available = self.effective = self.probe_ok
         self.reason = "" if self.probe_ok else "fake: no symmetric memory on this group"
 
     def close(self):
@@ -670,14 +670,14 @@ def _as_tp(linear, mode, reduce_output=False):
 @contextlib.contextmanager
 def _single_rank_gloo_group():
     """A one-process gloo group: the smallest group the probe can all-reduce its verdict over."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=0, world_size=1)
-    try:
-        yield dist.group.WORLD
-    finally:
-        dist.destroy_process_group()
+    with TemporaryDirectory() as directory:
+        dist.init_process_group(
+            "gloo", init_method=f"file://{directory}/rendezvous", rank=0, world_size=1
+        )
+        try:
+            yield dist.group.WORLD
+        finally:
+            dist.destroy_process_group()
 
 
 def test_gather_mode_plumbing(monkeypatch):
@@ -1047,7 +1047,7 @@ class _FakeRsState:
 
     def prepare(self, plan):  # starts the forward's slot sequence itself (no begin_forward)
         self.calls.append(("prepare", plan.batch_size, plan.seq_len))
-        self.effective = self.probe_ok
+        self._available = self.effective = self.probe_ok
         self.reason = "" if self.probe_ok else "fake: no symmetric memory on this group"
 
     def close(self):
@@ -1426,19 +1426,18 @@ def test_mlp_adapter_fuses_the_reduce_scatter_independently_of_the_gather(gather
     assert torch.equal(fused[2], mlp.activation(up_out))
     # An active LoRA keeps MLP.forward whole (its forward_lora) and the NCCL reduce-scatter.
     calls.clear()
-    monkeypatch.setattr(
-        MLP,
-        "forward",
-        lambda self, h, lora_params=None: (
-            calls.append(("MLP.forward", h, lora_params))
-            or torch.zeros(16, 128, dtype=torch.bfloat16)
-        ),
-    )
-    mlp(x, {"adapter": 1})
-    assert [c[0] for c in calls] == ["gather_input", "MLP.forward", "reduce_scatter"]
-    assert calls[0][1:] == (mlp.up_proj, False) and calls[1][2] == {"adapter": 1}
-    monkeypatch.undo()
-    monkeypatch.setattr(token_sharded_tp, "is_sm_100f", lambda: True)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            MLP,
+            "forward",
+            lambda self, h, lora_params=None: (
+                calls.append(("MLP.forward", h, lora_params))
+                or torch.zeros(16, 128, dtype=torch.bfloat16)
+            ),
+        )
+        mlp(x, {"adapter": 1})
+        assert [c[0] for c in calls] == ["gather_input", "MLP.forward", "reduce_scatter"]
+        assert calls[0][1:] == (mlp.up_proj, False) and calls[1][2] == {"adapter": 1}
 
     # NCCL reduce-scatter on the NCCL gather: MLP.forward whole, byte for byte the old path.
     calls.clear()

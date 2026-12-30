@@ -41,6 +41,7 @@ class _Pool:
         self.world_size = 2
         self.layout = None
         self.channels = 8
+        self.timeout_ms = ws.DEFAULT_TIMEOUT_MS
         self.released = False
         self.group = None
 
@@ -200,6 +201,30 @@ def test_workspace_recovers_at_collective_checkpoint(recoverable):
             workspace.drain()
         assert ce.events[-1] == "recover"
         assert not any(workspace._in_flight)
+
+
+@pytest.mark.parametrize("recoverable", [False, True])
+def test_gather_recovery_releases_abandoned_operands(recoverable: bool) -> None:
+    from tensorrt_llm._torch.visual_gen.parallel.token_sharded_ce_gather import CeAllGather
+
+    ce = _Transport()
+    workspace = CeAllGather(ce, 2, 0, torch.device("cpu"))
+    operands = (torch.ones(4), torch.ones(4))
+    workspace.open(1, [])
+    workspace._local[1] = operands
+    workspace.reset()
+    ce.recoverable = recoverable
+    if not recoverable:
+        with pytest.raises(ws.CeRestartRequiredError):
+            workspace.drain()
+        assert workspace._local[1] is operands
+        return
+    workspace.drain()
+    assert workspace._local == [None, None]
+    workspace.open(0, [])
+    workspace.done(0)
+    assert workspace._local == [None, None]
+    workspace.close()
 
 
 @pytest.mark.parametrize("failure_at", ["open", "body", "done"])
@@ -413,6 +438,7 @@ def test_tp_close_release_fence_failure_requires_restart(monkeypatch, protocol):
 def test_tp_close_retries_refused_release(monkeypatch: pytest.MonkeyPatch, protocol: str):
     workspace, ce = _workspace()
     tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
+    gather_ce = None
     if protocol == "reduce_scatter":
         # Gather may close successfully before reduce-scatter refuses its release.
         gather_workspace, gather_ce = _workspace()
@@ -422,6 +448,7 @@ def test_tp_close_retries_refused_release(monkeypatch: pytest.MonkeyPatch, proto
     with pytest.raises(RuntimeError, match="in flight"):
         tp.close()
     if protocol == "reduce_scatter":
+        assert gather_ce is not None
         assert tp._ce_state is None and gather_ce.pool.released
     assert (tp._ce_state if protocol == "gather" else tp._rs_state) is state
     assert type(state).get(state.group_name) is state
@@ -447,7 +474,9 @@ def test_model_checks_recovery_before_cached_graph_replay(
     workspace, ce = _workspace()
     tp, state = _tp_with_workspace(monkeypatch, protocol, workspace)
     monkeypatch.setattr(token_sharded_tp.TokenShardedTP, "from_model_config", lambda config: tp)
-    monkeypatch.setattr(token_sharded_modules, "convert_to_token_sharded_tp", lambda *args: None)
+    monkeypatch.setattr(
+        token_sharded_modules, "convert_to_token_sharded_tp", lambda *args, **kwargs: None
+    )
     model = BaseDiffusionModel.__new__(BaseDiffusionModel)
     torch.nn.Module.__init__(model)
     model.model_config = SimpleNamespace(parallel=SimpleNamespace(token_sharded_tp=True))
@@ -648,7 +677,7 @@ def test_graph_capture_failure_after_ce_probe_declines(
     monkeypatch.setattr(ws.dist, "get_world_size", lambda group: 2)
     monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(ws.CeTransport, "create", lambda *args: None)
+    monkeypatch.setattr(ws.CeTransport, "create", lambda *args, **kwargs: None)
     group = SimpleNamespace(group_name="capture-fallback-test")
     tp = TokenShardedTP(
         group,
@@ -706,7 +735,7 @@ def test_auto_reduce_scatter_capture_oom_before_warmup(
     )
     probes = []
 
-    def decline_transport(*args: object) -> None:
+    def decline_transport(*args: object, timeout_ms: int) -> None:
         probes.append(args)
 
     monkeypatch.setattr(ws.CeTransport, "create", decline_transport)
@@ -832,12 +861,18 @@ def test_oversized_shape_keeps_captured_pool_and_uses_nccl(monkeypatch, protocol
     allocation = ce.pool.layout
     view = workspace.view((0, "captured"), lambda: torch.ones(4))
     workspace._captured = True  # simulate a graph retaining the warmed-up addresses
+    oversized = SimpleNamespace(local_rows=16)
+    error = RuntimeError("NCCL capture setup failed")
+    with pytest.raises(RuntimeError) as caught, tp.graph_capture(plan=oversized):
+        raise error
+    assert caught.value is error
     for capturing in (False, True):
         with patch.object(ws, "_is_capturing", return_value=capturing):
-            if protocol == "gather":
-                state.prepare(SimpleNamespace(local_rows=16))
-            else:
-                tp._rs_begin(SimpleNamespace(local_rows=16))
+            with tp.graph_capture(plan=SimpleNamespace(local_rows=16)):
+                if protocol == "gather":
+                    tp._ce_begin(SimpleNamespace(local_rows=16))
+                else:
+                    tp._rs_begin(SimpleNamespace(local_rows=16))
         mode = (
             tp.effective_gather_mode if protocol == "gather" else tp.effective_reduce_scatter_mode
         )
@@ -922,11 +957,11 @@ def test_fused_paths_preserve_interrupt_and_clear_slots(
     monkeypatch.setattr(ce, "boundary", boundary)
     monkeypatch.setattr(gather, "get_state", lambda group: state)
     monkeypatch.setattr(rs, "get_rs_state", lambda group: state)
-    monkeypatch.setattr(gather, "_check_op_operands", lambda *args: None)
-    monkeypatch.setattr(rs, "_check_op_operands", lambda *args: None)
+    monkeypatch.setattr(gather, "_check_op_operands", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rs, "_check_op_operands", lambda *args, **kwargs: None)
     monkeypatch.setattr(gather, "fp8_block_gemm_out", gemm)
     monkeypatch.setattr(rs, "fp8_block_gemm_out", gemm)
-    monkeypatch.setattr(rs, "fixed_order_reduce_bf16", lambda *args: None)
+    monkeypatch.setattr(rs, "fixed_order_reduce_bf16", lambda *args, **kwargs: None)
 
     def run() -> None:
         if path == "reduce_scatter":
@@ -1031,8 +1066,7 @@ def test_state_passes_control_group_to_workspace(monkeypatch, protocol):
 
     monkeypatch.setattr(ws.dist, "get_world_size", lambda group: 2)
     monkeypatch.setattr(ws.dist, "get_rank", lambda group: 0)
-    module = gather if protocol == "gather" else rs
-    state_type = module.CeGatherState if protocol == "gather" else module.CeReduceScatterState
+    state_type = gather.CeGatherState if protocol == "gather" else rs.CeReduceScatterState
     control = object()
     state = state_type(object(), "test-control", control_group=control)
     state.ce = _Transport()
@@ -1088,10 +1122,17 @@ def test_workspace_capture_blocks_growth_and_recovery(monkeypatch):
     assert "recover" not in ce.events
 
 
-def test_workspace_growth_discards_views():
-    workspace, _ = _workspace()
+def test_workspace_growth_discards_views(monkeypatch: pytest.MonkeyPatch):
+    workspace, ce = _workspace()
     workspace._reserve(512, 2, 3)
     old = workspace.view((0, "payload"), lambda: torch.ones(8))
+    reserve = ce.pool.reserve
+
+    def check_reserve(*args):
+        assert not workspace._views
+        return reserve(*args)
+
+    monkeypatch.setattr(ce.pool, "reserve", check_reserve)
     assert workspace._reserve(4096, 2, 3)
     new = workspace.view((0, "payload"), lambda: torch.zeros(8))
     assert new is not old
@@ -1108,8 +1149,8 @@ def test_state_uses_collective_transport_factory(monkeypatch, case):
                 raise RuntimeError("injected local setup failure")
             self.transport = ws.CeWorkspace(self.ce, 2, 0, torch.device("cpu"), slots=2)
 
-    def create(group, device, min_channels):
-        calls.append((group, device, min_channels))
+    def create(group, device, min_channels, *, timeout_ms):
+        calls.append((group, device, min_channels, timeout_ms))
         return ce
 
     monkeypatch.setattr(ws.dist, "get_world_size", lambda group: 2)
@@ -1123,7 +1164,7 @@ def test_state_uses_collective_transport_factory(monkeypatch, case):
         results[:] = [None, message]
 
     group = SimpleNamespace(group_name="test")
-    state = State(group, "test")
+    state = State(group, "test", timeout_ms=123_456)
     supported = case != "unsupported_peer"
     with monkeypatch.context() as probe:
         probe.setattr(ws.dist, "all_gather_object", agree_capability)
@@ -1140,7 +1181,7 @@ def test_state_uses_collective_transport_factory(monkeypatch, case):
             state.probe_once(min_channels=3, what="gather", device_error=device_error) is supported
         )
         assert state.probe_once(min_channels=3, what="gather") is supported
-    assert calls == [(group, torch.device("cpu"), 3)]
+    assert calls == [(group, torch.device("cpu"), 3, 123_456)]
     assert state.may_have_live_transport is supported
     if not supported:
         assert state.reason == message
