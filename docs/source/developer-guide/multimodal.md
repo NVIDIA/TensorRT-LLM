@@ -141,9 +141,11 @@ per image: the step runs only on the items that are not cached, so an item
 would get the entry of another one. A subclass that changes the step of a
 caching processor restores the default.
 
-With a nonzero capacity, check the frontend startup log for cache status
-and the `trtllm_multimodal_preprocessor_cache_*` metrics for activity when
-metrics are enabled.
+With a nonzero capacity, each frontend logs an INFO message at startup when
+the cache is on. It logs a WARNING if the model's input processor does not
+support the cache. The LLM API displays each message only if the configured
+log level includes it. When metrics are enabled, check
+`trtllm_multimodal_preprocessor_cache_*` for cache activity.
 
 `get_mm_item_hash_inputs(modality, items, inputs)` returns one mapping per
 image or video item with the request-decided values that change what the

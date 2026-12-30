@@ -116,7 +116,7 @@ The flag and the LLM API arguments also accept size strings such as `4GiB` (bina
 
 The cache covers images for Qwen3-VL, Qwen3-VL-MoE, Qwen3.5 and Qwen4-Exp (including Qwen3.8-Flash-Next). Only processors that override `split_mm_preprocessor_cache_items` support the cache. Other modalities and the standalone multimodal encoder bypass it.
 
-With a nonzero capacity, check each frontend’s startup log for cache status and the `trtllm_multimodal_preprocessor_cache_*` metrics for activity when metrics are enabled.
+With a nonzero capacity, each frontend logs an INFO message at startup when the cache is on. It logs a WARNING if the model's input processor does not support the cache. The LLM API displays each message only if the configured log level includes it. When metrics are enabled, check `trtllm_multimodal_preprocessor_cache_*` for cache activity.
 
 - The request that reaches the model is the same with the cache on and off. Only the host preprocessing time changes.
 - An image is reused when its item digest, the options of the image step and the `cache_salt` of the request are the same. The digest is the one that keys the KV cache and the encoder cache: it covers the encoded bytes, a UUID if the request gives one, the processor configuration of the checkpoint and the `mm_processor_kwargs` of the request.

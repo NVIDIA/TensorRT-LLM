@@ -2813,13 +2813,14 @@ def test_qwen3vl_request_is_the_same_with_the_preprocessor_cache_on_and_off() ->
 
     processor = _make_qwen_media_processor("qwen3")
     processor._dtype = torch.bfloat16
+    hf_processor: Any = processor.processor
     for field, token in (
         ("image_token_id", "<|image_pad|>"),
         ("video_token_id", "<|video_pad|>"),
         ("vision_start_token_id", "<|vision_start|>"),
         ("vision_end_token_id", "<|vision_end|>"),
     ):
-        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+        setattr(processor.config, field, hf_processor.tokenizer.convert_tokens_to_ids(token))
     rng = np.random.default_rng(11)
 
     def image(height: int, width: int, **options: object) -> object:
