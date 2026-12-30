@@ -292,20 +292,20 @@ TEST(BounceTransport, UnregisteredDestinationFailsWithPeerNack)
     bounce_test::freeXferBufs(bufs);
 }
 
-// Regression: maxChunkSizeBytes can be no larger than the buddy allocator's usable capacity, which
-// may be smaller than arenaSizeBytes. A 96 KiB arena with 256-byte granularity has only one 64 KiB
-// top-level buddy block. The effective chunk cap must therefore become 64 KiB.
+// Regression: maxChunkSizeBytes is clamped to half the buddy allocator's usable capacity whenever
+// at least two buddy blocks fit, which may be smaller than arenaSizeBytes. A 96 KiB arena with
+// 256-byte granularity has 64 KiB usable capacity, so the effective chunk cap becomes 32 KiB.
 TEST(BounceTransport, MaxChunkSizeBytesClampedToUsableArena)
 {
     b::BounceConfig cfg;
     cfg.arenaSizeBytes = 96 * 1024;    // buddy usable rounds DOWN to 64KiB (256<<8)
-    cfg.maxChunkSizeBytes = 96 * 1024; // exceeds the 64KiB usable -> must be clamped to 64KiB
+    cfg.maxChunkSizeBytes = 96 * 1024; // exceeds the 32KiB half-arena cap -> clamped to 32KiB
     cfg.arenaAllocationGranularityBytes = 256;
     cfg.maxInflightChunksPerRequest = 2;
     cfg.scatterWorkerCount = 2;
     // 4 x 20KiB = 80KiB total > 64KiB usable. Unclamped, the planner packs all 80KiB into ONE chunk
     // (<= 96KiB cap) that can never be allocated (rounds to 128KiB > 64KiB usable) -> hang. Clamped to
-    // 64KiB, it splits into chunks that each fit a drained arena and recycle through.
+    // 32KiB, it splits into chunks that each leave local-reserve headroom and recycle through.
     runTransfer("btClamp", /*nDescs=*/4, /*descBytes=*/20480, cfg, cfg, /*seed=*/9);
 }
 

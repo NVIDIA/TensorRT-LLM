@@ -269,6 +269,106 @@ TEST(BounceAgentE2E, EffectiveChunkCapFallsBackToStandardNixl)
     freeXferBufs(bufs);
 }
 
+// Unequal arenas where only the smaller side clamps maxChunkSizeBytes to half its usable capacity
+// fall back to standard NIXL (counted as no_peer_handshake). Setting the same lower max_chunk_size
+// on both peers restores handshake agreement and engages bounce (counted in bounce_submit_count).
+TEST(BounceAgentE2E, UnequalHalfArenaClampDistinguishesHandshakeFallbackFromBounce)
+{
+    if (!hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    auto makePairCfg = [](char const* name, std::size_t arenaMb, char const* maxChunkParam)
+    {
+        kvc::BaseAgentConfig cfg{name, true, false, true};
+        cfg.agentBufferSizeMb = arenaMb;
+        cfg.bounceParams = {
+            {"min_descriptor_count", "4"},
+            {"max_chunk_size", maxChunkParam},
+            {"arena_allocation_granularity", "1MB"},
+            {"max_average_descriptor_size", "1MB"},
+        };
+        return cfg;
+    };
+
+    std::string skipMsg;
+    auto const runPair = [&](char const* nameA, char const* nameB, char const* maxChunkParam, bool expectBounce) -> bool
+    {
+        struct XferBufsGuard
+        {
+            XferBufs bufs;
+            ~XferBufsGuard()
+            {
+                freeXferBufs(bufs);
+            }
+        } bufGuard{makeXferBufs(/*nDescs=*/4, /*descBytes=*/4096, /*seed=*/expectBounce ? 14 : 13)};
+
+        struct AgentShutdownGuard
+        {
+            std::unique_ptr<kvc::NixlTransferAgent> a;
+            std::unique_ptr<kvc::NixlTransferAgent> b;
+            ~AgentShutdownGuard()
+            {
+                if (a)
+                {
+                    a->shutdown();
+                }
+                if (b)
+                {
+                    b->shutdown();
+                }
+            }
+        } agents{tryMakeAgent(makePairCfg(nameA, 2, maxChunkParam), skipMsg), nullptr};
+        if (agents.a)
+        {
+            agents.b = tryMakeAgent(makePairCfg(nameB, 4, maxChunkParam), skipMsg);
+        }
+        if (!agents.a || !agents.b)
+        {
+            return false;
+        }
+
+        auto req = makeReq(bufGuard.bufs, nameB);
+        agents.a->registerMemory(req.getSrcDescs());
+        agents.b->registerMemory(req.getDstDescs());
+        agents.a->loadRemoteAgent(nameB, agents.b->getLocalAgentDesc());
+
+        auto status = agents.a->submitTransferRequests(req);
+        EXPECT_NE(status, nullptr);
+        if (status != nullptr)
+        {
+            EXPECT_EQ(waitTerminal(status, 30), kvc::TransferState::kSUCCESS);
+            EXPECT_TRUE(verifyXferBufs(bufGuard.bufs));
+            EXPECT_TRUE(status->release());
+            status.reset();
+        }
+        auto const noHandshakeIdx = static_cast<std::size_t>(kvc::bounce::BounceRejectReason::kNoPeerHandshake);
+        if (expectBounce)
+        {
+            EXPECT_EQ(agents.a->getBounceSubmitCount(), 1u);
+            EXPECT_EQ(agents.a->getBounceRejectCounts()[noHandshakeIdx], 0u);
+        }
+        else
+        {
+            EXPECT_EQ(agents.a->getBounceSubmitCount(), 0u);
+            EXPECT_EQ(agents.a->getBounceRejectCounts()[noHandshakeIdx], 1u);
+        }
+        agents.a->deregisterMemory(req.getSrcDescs());
+        agents.b->deregisterMemory(req.getDstDescs());
+        return true;
+    };
+
+    // 2 MiB vs 4 MiB with 2 MiB max_chunk_size: the 2 MiB side clamps to 1 MiB while the 4 MiB side
+    // keeps 2 MiB, so the pair falls back to standard NIXL via no_peer_handshake.
+    if (!runPair("asymFallbackA", "asymFallbackB", "2MB", /*expectBounce=*/false))
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable: " << skipMsg;
+    }
+    // Setting max_chunk_size=1MB on both peers restores handshake equality and engages bounce.
+    ASSERT_TRUE(runPair("asymMatchedA", "asymMatchedB", "1MB", /*expectBounce=*/true))
+        << "NIXL agent/backend unavailable: " << skipMsg;
+}
+
 // Production-path CONCURRENCY: many threads call submitTransferRequests on the SAME sender agent at
 // once (mirrors transfer.py's KV_TRANSFER_NUM_THREADS>1 worker pool fanning out to one receiver).
 // Each gets its own seeded buffers; all must complete SUCCESS + land byte-exact with no cross-talk,

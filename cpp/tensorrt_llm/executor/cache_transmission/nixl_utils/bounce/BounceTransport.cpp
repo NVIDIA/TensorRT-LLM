@@ -3570,9 +3570,10 @@ std::optional<BounceHandshake> BounceTransport::compatibleHandshake(
     }
     auto const localControlKind = BounceControlKind::kZMQ;
     // STRICT equality. maxChunkSizeBytes is compared on the effective (post-clamp) values both
-    // sides advertise; each side already clamped its own value to its usable arena capacity, so
-    // equality also guarantees our chunks always fit the peer's arena and its scatter scratch
-    // (sized for its own maxChunkSizeBytes). requestTimeoutMs must match because the receiver's
+    // sides advertise; each side clamps its value to half its usable arena capacity when at least
+    // two buddy blocks fit (otherwise the full usable capacity), so equality also guarantees our
+    // chunks always fit the peer's arena and its scatter scratch (sized for its own
+    // maxChunkSizeBytes). requestTimeoutMs must match because the receiver's
     // lease (2x ITS value) must exceed the SENDER's timeout; the quarantine (1x) starts at lease expiry
     // or at a receiver-side peer teardown (forgetPeer via reclaimByPrefix) and on the lease path needs
     // no extra margin (see BounceConfig::deriveDependentTimeouts). Local-only knobs
@@ -3582,8 +3583,9 @@ std::optional<BounceHandshake> BounceTransport::compatibleHandshake(
         || handshake.maxChunkSizeBytes != mCtx.cfg.maxChunkSizeBytes
         || handshake.requestTimeoutMs != mCtx.cfg.requestTimeoutMs)
     {
-        // The chunk cap is clamped to each side's usable arena capacity; both capacities are printed so
-        // an arena-induced mismatch is visible without a separate hint.
+        // The chunk cap is clamped to each side's effective arena chunk cap (cap / 2 when at least
+        // two buddy blocks fit); both usable capacities are printed so an arena-induced mismatch is
+        // visible without a separate hint.
         TLLM_LOG_WARNING(
             "BounceTransport(%s): peer %s bounce handshake incompatible (wireVersion %u vs %u, controlKind "
             "%u vs %u, maxChunkSizeBytes %llu vs %zu, requestTimeoutMs %d vs %d, peer arenaUsableCapacityBytes "

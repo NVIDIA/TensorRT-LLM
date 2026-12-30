@@ -939,9 +939,10 @@ public:
     }
 
     /// This side's EFFECTIVE per-chunk cap: cfg.maxChunkSizeBytes AFTER the constructor's clamp to
-    /// the usable arena capacity. Advertised in the capability handshake; bounce engages toward a
-    /// peer only when both sides advertise the SAME value (see NixlTransferAgent::loadRemoteAgent),
-    /// which also guarantees our chunks fit the peer's arena and scatter scratch.
+    /// half the usable arena capacity (or the full usable capacity on a single-block arena).
+    /// Advertised in the capability handshake; bounce engages toward a peer only when both sides
+    /// advertise the SAME value (see NixlTransferAgent::loadRemoteAgent), which also guarantees our
+    /// chunks fit the peer's arena and scatter scratch.
     [[nodiscard]] std::size_t maxChunkSizeBytes() const
     {
         return mCtx.cfg.maxChunkSizeBytes;
