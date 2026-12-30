@@ -18,7 +18,7 @@ import itertools
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -3234,9 +3234,7 @@ def test_fc1_failure_joins_output_clear() -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("num_tokens, expect_overlap", [(1024, True), (1025, False)])
-def test_clear_output_during_fc1_token_cap_boundary(
-    num_tokens: int, expect_overlap: bool
-) -> None:
+def test_clear_output_during_fc1_token_cap_boundary(num_tokens: int, expect_overlap: bool) -> None:
     """Clear rows on the side stream up to the token cap and synchronously above it."""
     assert cutedsl_output.ASYNC_OUTPUT_MEMSET_MAX_TOKENS == 1024
     main, side, fork, done = Mock(), Mock(), Mock(), Mock()
@@ -3274,6 +3272,58 @@ def test_clear_output_during_fc1_token_cap_boundary(
         fork.wait.assert_not_called()
         done.record.assert_not_called()
         done.wait.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_tokens, expect_overlap", [(1024, True), (1025, False)])
+def test_nvfp4_locality_domain_output_clear_token_cap(
+    num_tokens: int, expect_overlap: bool
+) -> None:
+    from tensorrt_llm._torch.moe.fused_moe.cutedsl.grouped_gemm import nvfp4
+
+    backend = MagicMock(use_fused_finalize=True, scaling_vector_size=16)
+    backend._locality_domain_plan.num_partitions = 2
+    backend._has_moe_output_memset_aux_stream.return_value = True
+    backend._locality_domain_weight_shards[0]["w3_w1_weight"].size.return_value = 128
+    output = Mock(shape=(num_tokens, 64))
+    experts = torch.zeros((num_tokens, 2), dtype=torch.int32)
+    order: list[str] = []
+    with (
+        patch.object(nvfp4, "moe_sort", return_value=(Mock(), Mock(), Mock(), experts, 0, Mock())),
+        patch.object(torch.cuda, "stream") as stream_ctx,
+        patch.object(
+            torch.ops.trtllm,
+            "moe_output_memset_inplace",
+            create=True,
+            side_effect=lambda **kw: order.append("clear"),
+        ),
+        patch.object(
+            torch.ops.trtllm,
+            "cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_locality_domain_inplace_rubin",
+            create=True,
+            side_effect=lambda **kw: order.append("fc1"),
+        ),
+        patch.object(
+            torch.ops.trtllm,
+            "cute_dsl_nvfp4_grouped_gemm_finalize_locality_domain_inplace_rubin",
+            create=True,
+            side_effect=lambda **kw: order.append("fc2"),
+        ),
+    ):
+        nvfp4.TrtllmCutedslGroupedGemmNvfp4Impl._run_moe_nvfp4_locality_domain(
+            backend, Mock(device="cpu"), experts, None, x_sf=Mock(), moe_output=output
+        )
+    if expect_overlap:
+        assert order == ["clear", "fc1", "fc2"]
+        output.record_stream.assert_called_once_with(
+            backend._moe_output_memset_run_stream.return_value
+        )
+        stream_ctx.assert_called_once()
+    else:
+        assert order == ["fc1", "clear", "fc2"]
+        output.record_stream.assert_not_called()
+        stream_ctx.assert_not_called()
+        assert not backend.event_dict.mock_calls
 
 
 @pytest.mark.cpu_only
