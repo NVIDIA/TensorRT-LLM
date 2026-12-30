@@ -1,0 +1,48 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Developing MAGI-2 with Modeling V2
+
+This family follows the [VisualGen Modeling V2 developer guide](../../README.md). It has one target, [preview/](preview/), for the BF16 checkpoint [`sand-ai/MAGI-2-preview`](https://huggingface.co/sand-ai/MAGI-2-preview). Run it from the repository root:
+
+```bash
+python examples/visual_gen/models/magi2_preview.py \
+    --model "$MAGI2_CHECKPOINT" \
+    --visual_gen_args examples/visual_gen/configs/magi2-preview-bf16-4gpu.yaml
+```
+
+The checkpoint has no `model_index.json`; the registry recognizes its directory layout. To serve it:
+
+```bash
+trtllm-serve "$MAGI2_CHECKPOINT" \
+    --visual_gen_args examples/visual_gen/configs/magi2-preview-bf16-4gpu.yaml
+```
+
+## Where the parts are
+
+| Part | Component | Catalog entry |
+| --- | --- | --- |
+| Attention with one learned sink per head | [attention.py](components/attention.py), [attention_backends.py](components/attention_backends.py) | [catalog/attention/](../../catalog/attention/), one entry per backend |
+| Multi-head experts | [feed_forward.py](components/feed_forward.py) | [cutlass_bf16_moe.py](../../catalog/moe/cutlass_bf16_moe.py) |
+| Four residual streams mixed by Sinkhorn matrices | [hyper_connection.py](components/hyper_connection.py) | [hyper_connection.py](../../catalog/residual/hyper_connection.py) |
+
+`CUDNN` and `TRTLLM` take the sinks in the kernel, and `VANILLA` in its softmax. `FA4`, `CUTEDSL` and `FLASHINFER` return the log-sum-exp of each query, and the component rescales the output with it.
+
+## Parallelism and memory
+
+Ulysses splits the tokens and the attention heads, and also the 12 expert heads. The expert weights are most of the transformer, so `ulysses_size` sets the memory per GPU and must divide 12. CFG parallelism runs the two guidance branches on two groups of ranks and does not reduce the memory. Rank 0 also holds the text encoder.
+
+## Numerics to keep
+
+- The Sinkhorn epsilon stays at 1e-30. In some layers the entries that decide the result are near 1e-22, and the kernel adds the epsilon to every entry. With 1e-12 the output is wrong.
+- The VAE encoder stays in FP32. A BF16 first frame moves the video visibly away from the official result.
+- Rounding differences between two attention backends grow over the denoising steps. Compare single transformer calls for parity, and full videos only at the default 100 steps: with few steps the model produces black frames.
+
+## Not supported
+
+Audio decoding (the audio latents are denoised with the video and dropped), the 1080p refiner, clips other than 10 seconds, quantization, CUDA graphs, caching and offloading. Unsupported engine options fail at load, and another clip length fails the request.
+
+## Tests
+
+- Unit tests: [tests/unittest/_torch/visual_gen/modeling_v2/models/magi2/](../../../../../../tests/unittest/_torch/visual_gen/modeling_v2/models/magi2/)
+- LPIPS against the official code: [tests/integration/defs/visual_gen/modeling_v2/magi2/](../../../../../../tests/integration/defs/visual_gen/modeling_v2/magi2/)

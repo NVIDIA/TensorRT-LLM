@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# 4-GPU BF16 MAGI-2-preview configuration.
+# ulysses_size also splits the experts, so it sets the transformer weights per GPU.
+attention_config:
+  backend: FA4
+parallel_config:
+  ulysses_size: 4
+  parallel_vae_size: 4
+compilation_config:
+  resolutions:
+    - [512, 896]
+  num_frames:
+    - 125

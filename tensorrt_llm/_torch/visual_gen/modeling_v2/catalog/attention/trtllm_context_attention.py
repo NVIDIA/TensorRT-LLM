@@ -15,6 +15,7 @@ from ._trtllm_context_params import (
     _ContextRope,
     _ContextSparseParams,
 )
+from .sdpa_with_sinks import sdpa_with_sinks
 
 __all__ = ["TrtllmContextWorkspace", "trtllm_context_attention"]
 
@@ -84,7 +85,9 @@ class _ContextLayer(SimpleNamespace):
     attention_chunk_size = None
 
 
-def _validate_inputs(q, k, v, workspace, skip_stats, num_heads, sage_block_sizes, sage_flags):
+def _validate_inputs(
+    q, k, v, workspace, skip_stats, num_heads, sage_block_sizes, sage_flags, attention_sinks
+):
     batch, length, heads, dim = q.shape
     if (batch, length) != (
         workspace.batch,
@@ -136,6 +139,13 @@ def _validate_inputs(q, k, v, workspace, skip_stats, num_heads, sage_block_sizes
         raise ValueError(
             "The positive query head count must be a multiple of the positive KV head count."
         )
+    if attention_sinks is not None and (
+        attention_sinks.dtype != torch.float32
+        or attention_sinks.shape != (num_heads,)
+        or attention_sinks.device != q.device
+        or not attention_sinks.is_contiguous()
+    ):
+        raise ValueError("Attention sinks require one contiguous FP32 logit per query head.")
     return kv_heads
 
 
@@ -145,7 +155,8 @@ class TrtllmContextAttention(AttentionOpWrapper):
     Dense attention takes packed [B,S,Hq+2*Hkv,D] QKV. Sage takes separate BSHD
     tensors. Returns [B,S,Hq,D] in the query dtype. The caller owns the workspace
     and two uint32 counters. Native runners with block-count instrumentation add
-    total and skipped blocks to those counters.
+    total and skipped blocks to those counters. ``attention_sinks`` holds one learned
+    logit per query head. Each adds softmax mass and no value.
     """
 
     ARCHS = frozenset({Arch.SM_100})
@@ -153,6 +164,10 @@ class TrtllmContextAttention(AttentionOpWrapper):
         Cell("Batched packed QKV", dict(batch=2, length=65, heads=56, kv_heads=56)),
         Cell("Short packed QKV", dict(batch=1, length=5, heads=56, kv_heads=56)),
         Cell("Packed grouped-query heads", dict(batch=1, length=73, heads=8, kv_heads=2)),
+        Cell(
+            "Packed QKV with per-head sinks",
+            dict(batch=1, length=257, heads=6, kv_heads=6, sinks=True),
+        ),
         Cell(
             "Low-score tiles skipped",
             dict(batch=1, length=512, heads=4, kv_heads=4, skip_threshold=8.0),
@@ -183,6 +198,7 @@ class TrtllmContextAttention(AttentionOpWrapper):
         sage_block_sizes: tuple[int, int, int] = (0, 0, 0),
         sage_qk_int8: bool = False,
         sage_smooth_k: bool = False,
+        attention_sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_kv_heads = _validate_inputs(
             q,
@@ -193,6 +209,7 @@ class TrtllmContextAttention(AttentionOpWrapper):
             num_heads,
             sage_block_sizes,
             sage_qk_int8 or sage_smooth_k,
+            attention_sinks,
         )
         batch, length, _, dim = q.shape
         rows = batch * length
@@ -219,6 +236,7 @@ class TrtllmContextAttention(AttentionOpWrapper):
             sage_attn_num_elts_per_blk_v=sage_block_sizes[2],
             sage_attn_qk_int8=sage_qk_int8,
             sage_attn_smooth_k=sage_smooth_k,
+            attention_sinks=attention_sinks,
             sparse_runtime_params=_ContextSparseParams(
                 threshold_scale_factor_prefill=skip_threshold or 0.0
             ),
@@ -266,11 +284,15 @@ class TrtllmContextAttention(AttentionOpWrapper):
         sage_block_sizes=(0, 0, 0),
         sage_qk_int8=False,
         sage_smooth_k=False,
+        attention_sinks=None,
     ):
         """FP32 full attention before optional quantization or tile skipping."""
         if k is None:
             kv_heads = (q.shape[2] - num_heads) // 2
             q, k, v = q.split((num_heads, kv_heads, kv_heads), dim=2)
+        if attention_sinks is not None:
+            k, v = (x.repeat_interleave(num_heads // k.shape[2], dim=2) for x in (k, v))
+            return sdpa_with_sinks.reference(q, k, v, attention_sinks, scale=q.shape[-1] ** -0.5)
         result = F.scaled_dot_product_attention(
             q.transpose(1, 2).float(),
             k.transpose(1, 2).float(),
@@ -294,6 +316,7 @@ class TrtllmContextAttention(AttentionOpWrapper):
         sage_block_sizes=(0, 0, 0),
         sage_qk_int8=False,
         sage_smooth_k=False,
+        attention_sinks=None,
     ):
         _validate_inputs(
             q,
@@ -304,6 +327,7 @@ class TrtllmContextAttention(AttentionOpWrapper):
             num_heads,
             sage_block_sizes,
             sage_qk_int8 or sage_smooth_k,
+            attention_sinks,
         )
 
 

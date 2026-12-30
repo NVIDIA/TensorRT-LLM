@@ -32,8 +32,11 @@ def test_cudnn_sdpa(cell):
         torch.randn((2, rows, 4, 128), device="cuda", dtype=torch.bfloat16, generator=generator)
         for _ in range(3)
     ]
-    output = cudnn_sdpa(q, k, v, runner=runner)
-    expected = cudnn_sdpa.reference(q, k, v, runner=runner)
+    kwargs = dict(runner=runner)
+    if cell.spec.get("sinks"):
+        kwargs["attention_sinks"] = torch.linspace(2, 8, 4, device="cuda")
+    output = cudnn_sdpa(q, k, v, **kwargs)
+    expected = cudnn_sdpa.reference(q, k, v, **kwargs)
     assert output.shape == expected.shape and output.dtype == q.dtype
     if quant:
         assert (

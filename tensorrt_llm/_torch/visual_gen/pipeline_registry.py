@@ -37,6 +37,8 @@ the pipeline class plus per-family metadata:
                   class from the config and the resolved checkpoint
                   directory before construction. It replaces
                   ``resolve_variant`` of the registered class.
+  * ``native_config`` — optional detection of checkpoints that have no
+                         pipeline manifest.
 
 The dataclass and the registry itself are deliberately private — users go
 through ``VisualGenArgs(model=...)``, ``VisualGen.supported_models()``,
@@ -50,7 +52,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Type
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Type
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -61,6 +63,7 @@ if TYPE_CHECKING:
 
 
 _PipelineResolver = Callable[["DiffusionPipelineConfig", str], Type["BasePipeline"]]
+_NativeConfigReader = Callable[[str], Optional[Dict[str, Any]]]
 
 
 class PipelineComponent(str, Enum):
@@ -99,6 +102,7 @@ class _PipelineEntry:
     doc: str = ""
     supports_nvfp4_vae: bool = False
     router: Optional[_PipelineResolver] = None
+    native_config: Optional[_NativeConfigReader] = None
 
 
 # Keyed by Diffusers ``_class_name`` (from either manifest format). ~3-5 entries
@@ -116,6 +120,7 @@ def register_pipeline(
     doc: str = "",
     supports_nvfp4_vae: bool = False,
     router: Optional[_PipelineResolver] = None,
+    native_config: Optional[_NativeConfigReader] = None,
 ) -> Callable[[Type["BasePipeline"]], Type["BasePipeline"]]:
     """Register a pipeline class with optional per-family metadata.
 
@@ -138,6 +143,9 @@ def register_pipeline(
     one-positional-arg signature, so callsites that still pass only the
     name continue to work — they just register an entry with empty
     metadata until they are filled in.
+
+    ``native_config`` is for checkpoints without a manifest. It returns the
+    transformer config if the directory holds a checkpoint of this family.
     """
 
     def decorator(cls: Type["BasePipeline"]) -> Type["BasePipeline"]:
@@ -151,11 +159,21 @@ def register_pipeline(
             doc=doc,
             supports_nvfp4_vae=supports_nvfp4_vae,
             router=router,
+            native_config=native_config,
         )
         logger.debug(f"Registered pipeline: {name} -> {cls.__name__}")
         return cls
 
     return decorator
+
+
+def detect_native_checkpoint(checkpoint_dir: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Return the pipeline name and transformer config of a checkpoint without a manifest."""
+    for name, entry in PIPELINE_REGISTRY.items():
+        config = entry.native_config(checkpoint_dir) if entry.native_config is not None else None
+        if config is not None:
+            return name, config
+    return None
 
 
 class AutoPipeline:
@@ -240,6 +258,7 @@ class AutoPipeline:
         Resolution order:
         1. ``model_index.json`` or ``modular_model_index.json``
         2. Safetensors metadata (LTX-2 native single-file format)
+        3. ``native_config`` of the registered families
         """
         index_paths = [
             os.path.join(checkpoint_dir, "model_index.json"),
@@ -284,6 +303,11 @@ class AutoPipeline:
         detected = AutoPipeline._detect_from_single_safetensors(checkpoint_dir)
         if detected is not None:
             return detected
+
+        # 3. Native layout of a registered family
+        native = detect_native_checkpoint(checkpoint_dir)
+        if native is not None:
+            return native[0]
 
         raise ValueError(
             f"Cannot detect pipeline type for {checkpoint_dir}\n"

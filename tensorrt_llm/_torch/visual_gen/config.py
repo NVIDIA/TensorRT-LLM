@@ -666,7 +666,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         runtime_lora_cfg = args.runtime_lora_config if args else None
         enable_layerwise_nvtx_marker = bool(args.enable_layerwise_nvtx_marker) if args else False
 
-        from .pipeline_registry import PipelineComponent
+        from .pipeline_registry import PipelineComponent, detect_native_checkpoint
 
         component = PipelineComponent.TRANSFORMER
         checkpoint_path = Path(checkpoint_dir)
@@ -796,6 +796,9 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                             cleaned.append(entry)
                         qc["ignore"] = cleaned
                     pretrained_config.quantization_config = qc
+            elif (native := detect_native_checkpoint(str(checkpoint_path))) is not None:
+                component_config_dicts["transformer"] = native[1]
+                pretrained_config = SimpleNamespace(**native[1], _name_or_path=str(checkpoint_path))
             else:
                 raise ValueError(
                     f"Config not found at {checkpoint_dir}. "

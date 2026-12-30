@@ -35,6 +35,8 @@ def test_trtllm_context_attention(cell, monkeypatch):
 
     q, k, v = tensor(heads), tensor(kv_heads), tensor(kv_heads)
     kwargs = dict(num_heads=heads)
+    if spec.get("sinks"):
+        kwargs["attention_sinks"] = torch.linspace(2, 10, heads, device="cuda")
     if spec.get("sage"):
         k += 32 * torch.randn(
             1, 1, kv_heads, dim, dtype=k.dtype, device=k.device, generator=generator
