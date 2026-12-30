@@ -99,6 +99,10 @@ def test_gpu_type_from_supported_gpus(
             "export UCX_NET_DEVICES=mlx5_0:1,mlx5_1:1,mlx5_3:1,mlx5_4:1,eth0",
         ),
         (
+            "lbd-yqb-slurm-1",
+            "export UCX_NET_DEVICES=mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1,eth0",
+        ),
+        (
             "oci-aga-cs-001",
             "export UCX_TLS=cuda_ipc,cuda_copy,sm,self,tcp UCX_TCP_AF_PRIO=inet",
         ),

@@ -91,6 +91,14 @@ UCX_ENV_RULES = [
             "mlx5_4:1,mlx5_5:1,mlx5_10:1,mlx5_11:1",
         },
     ),
+    # lbd-yqb: UCX also selects mlx5_4, the front-end Ethernet port, and cannot
+    # open it from a job container. Pin the four InfiniBand compute ports and
+    # keep eth0 as the TCP fallback device.
+    (
+        "lbd-yqb*",
+        "*",
+        {"UCX_NET_DEVICES": "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1,eth0"},
+    ),
     # aws-cmh: UCX transport/device auto-selection hangs on this fabric; pin
     # the working transport set and Ethernet/RDMA devices explicitly.
     (
