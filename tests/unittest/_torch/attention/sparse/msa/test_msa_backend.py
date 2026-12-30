@@ -40,7 +40,12 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import
     MiniMaxM3MsaSparseAttentionMetadata,
     MsaDecodeSpan,
 )
+from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_copy import MsaCopySite
 from tensorrt_llm._torch.attention.backends.sparse.registry import _resolve_minimax_m3_backend_cls
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.msa_backend import (
+    MiniMaxM31MsaSparseAttentionMetadata,
+)
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
 from tensorrt_llm.bindings import DataType
@@ -507,9 +512,8 @@ class _RecordingBuffers:
         return torch.zeros(tensor_shape, device="cuda", dtype=dtype)
 
 
-def _buffer_metadata(**manager_fields):
+def _buffer_metadata(metadata_cls=MiniMaxM3MsaSparseAttention.Metadata, **manager_fields):
     """Metadata ready for _create_msa_buffers, under capture."""
-    metadata_cls = MiniMaxM3MsaSparseAttention.Metadata
     metadata = metadata_cls.__new__(metadata_cls)
     metadata.kv_cache_manager = SimpleNamespace(
         max_blocks_per_seq=MAX_BLOCKS_PER_SEQ,
@@ -546,6 +550,32 @@ def test_msa_buffers_include_graph_stable_block_table():
         True,
     )
     assert requested["msa_seq_lens_cuda"] == ((MAX_NUM_SEQUENCES,), torch.int32, True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "metadata_cls", [MiniMaxM3MsaSparseAttentionMetadata, MiniMaxM31MsaSparseAttentionMetadata]
+)
+def test_msa_device_prefix_sum_reads_merged_seq_lens(metadata_cls):
+    metadata = _buffer_metadata(
+        metadata_cls,
+        dtype=DataType.NVFP4,
+        get_block_ids_per_seq=lambda ids: torch.tensor([[1], [2]], dtype=torch.int32),
+    )
+    metadata._create_msa_buffers()
+    metadata.msa_seq_lens_cuda.zero_()
+    metadata.request_ids = [0, 1]
+    metadata._num_contexts = metadata._num_tokens = 2
+    metadata._msa_qo_lens_cpu = torch.tensor([1, 1], dtype=torch.int32)
+    metadata._msa_qo_offset_cpu = torch.tensor([2, 4], dtype=torch.int32)
+    metadata._msa_kv_lens_cpu = metadata._msa_qo_lens_cpu + metadata._msa_qo_offset_cpu
+    metadata._msa_kv_lens_may_change = lambda: False
+    plan = device_copy.CopyPlan(merge={MsaCopySite.SEQ_LENS})
+    with device_copy.active(device_copy.DeviceCopier(plan, metadata.msa_seq_lens_cuda.device)):
+        device_copy.begin()
+        metadata._build_msa_fields()
+        device_copy.flush()
+    assert metadata.msa_cu_kv_lens[:3].tolist() == [0, 3, 8]
 
 
 @pytest.mark.cpu_only

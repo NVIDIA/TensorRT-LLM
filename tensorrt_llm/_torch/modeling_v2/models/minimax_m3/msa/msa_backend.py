@@ -1557,6 +1557,8 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
                     0,
                     out=self.msa_cu_q_lens[1 : batch_size + 1],
                 )
+                if device_copy.merges_now(MsaCopySite.SEQ_LENS):
+                    device_copy.barrier()
                 torch.cumsum(
                     self.msa_seq_lens_cuda[:batch_size],
                     0,

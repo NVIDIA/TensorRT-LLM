@@ -266,7 +266,7 @@ class CopyPlan:
                 )
 
     def __bool__(self) -> bool:
-        return bool(self.merge)
+        return bool(self.merge) or self.private_metadata_buffers
 
 
 def copy_plan_of(model: object) -> CopyPlan:

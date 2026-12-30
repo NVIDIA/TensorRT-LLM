@@ -60,7 +60,6 @@ def _populate(meta: SpecMetadata) -> None:
 
 
 def _rng_state(meta: SpecMetadata) -> dict[str, torch.Tensor]:
-    torch.cuda.synchronize()
     return {
         name: getattr(meta, name).clone()
         for name in ("request_seeds", "request_offsets", "seeds", "offsets")
@@ -88,6 +87,36 @@ def test_packed_uploads_land_at_the_flush_with_the_plain_values():
         assert torch.equal(after_flush[name], tensor), name
     # Staged, not copied: the buffers still hold their zero init until the flush.
     assert not torch.equal(before_flush["seeds"], expected["seeds"])
+
+
+def test_graph_replay_reads_the_current_philox_window():
+    plain, packed = _meta(), _meta()
+    # Allocate the graph's inputs and advance both generators by the same window.
+    _populate(plain)
+    _populate(packed)
+    plan = msa_copy_plan(in_graph=True, parallel_scatter=True, early_copy=True, merge_rng=True)
+    copier = device_copy.DeviceCopier(plan, torch.device("cuda", torch.cuda.current_device()))
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with device_copy.active(copier), torch.cuda.graph(graph):
+        assert device_copy.capture_prologue() is copier
+        observed = _rng_state(packed)
+
+    previous_offset = 0
+    for _ in range(2):
+        _populate(plain)
+        expected = _rng_state(plain)
+        offset = expected["request_offsets"][0].item()
+        assert offset > previous_offset
+        previous_offset = offset
+        with device_copy.active(copier):
+            device_copy.begin()
+            _populate(packed)
+            device_copy.flush(in_graph=True)
+        graph.replay()
+        copier.on_graph_replay()
+        for name, tensor in expected.items():
+            assert torch.equal(observed[name], tensor), name
 
 
 def test_without_an_open_pack_the_uploads_are_plain_copies():

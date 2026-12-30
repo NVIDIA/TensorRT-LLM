@@ -163,6 +163,10 @@ def test_the_plan_routes_each_site():
         CopyPlan(merge={"attn.kv_lens"})
     model = torch.nn.Module()
     assert copy_plan_of(model) == CopyPlan() and not copy_plan_of(model)
+    model.copy_plan = CopyPlan(private_metadata_buffers=True)
+    assert copy_plan_of(model)
+    metadata_only = _new_copier(copy_plan_of(model))
+    assert metadata_only.metadata_copies is not None and not metadata_only.merges
     model.copy_plan = plan
     assert copy_plan_of(model) is plan
     model.copy_plan = {_Site.H2D}
