@@ -706,8 +706,12 @@ For every schedule style, set the same video options, including
 Upgrade both roles together because earlier releases ignore
 `--media_io_kwargs` on the OpenEngine route.
 
-Servers that use `--grpc-protocol smg` and servers that
-`trtllm-serve disaggregated_mpi_worker` launches ignore `--media_io_kwargs`.
+OpenEngine rejects nonempty processor options in `extra["mm_processor_kwargs"]` on media prefill.
+Decode with `kv.session` ignores these options even if it reloads the media.
+
+The SMG gRPC route decodes images without options and does not load video or audio.
+It logs a startup warning and ignores nonempty `--media_io_kwargs` settings.
+Servers that `trtllm-serve disaggregated_mpi_worker` launches ignore `--media_io_kwargs`.
 Keep `enable_fast_seek` off on every server of a deployment that includes them.
 
 ### Generation slot preemption (prototype)
