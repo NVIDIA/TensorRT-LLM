@@ -148,10 +148,13 @@ def test_context_segments_match_reference(
 
 
 @pytest.mark.parametrize(
-    "unsupported", ["graph", "cache", "causal", "quantized", "gate", "strided_output", "offset"]
+    "unsupported",
+    ["graph", "cache", "causal", "quantized", "gate", "strided_output", "offset", "misaligned_q"],
 )
 def test_context_declines_unsupported_requests(unsupported: str) -> None:
     owner, fmha, metadata, args, operands, _, output = _case(True)
+    manager = FmhaManager(owner, [FlashAttn4ContextFmha], use_fmha_libs_env=False)
+    assert manager.select(owner, *operands, metadata, args) is not None
     assert fmha.is_supported(*operands, metadata, args)
     if unsupported == "graph":
         metadata.is_cuda_graph = True
@@ -166,25 +169,40 @@ def test_context_declines_unsupported_requests(unsupported: str) -> None:
     elif unsupported == "offset":
         raw = torch.empty(output.numel() + 1, device=output.device, dtype=output.dtype)
         args.output = raw[1:].view_as(output)
+    elif unsupported == "misaligned_q":
+        q = operands[0]
+        raw = torch.empty(q.numel() + 1, device=q.device, dtype=q.dtype)
+        operands = (raw[1:].view_as(q), None, None)
     else:
         padded = torch.empty(
             (metadata.num_tokens, output.shape[1] + 4), device="cuda", dtype=output.dtype
         )
         args.output = padded[:, : output.shape[1]]
     assert not fmha.is_supported(*operands, metadata, args)
+    assert manager.select(owner, *operands, metadata, args) is None
     assert fmha.attn is owner
 
 
-def test_selection_rechecks_optional_outputs() -> None:
-    """A cached vision backend must not silently discard a request for attention statistics."""
-    owner, _, metadata, args, (q, k, v), _, _ = _case(True)
+def test_selection_tracks_vision_layout_and_outputs() -> None:
+    """Keep optional outputs, input alignment and row strides separate in the selection cache."""
+    owner, _, metadata, args, (q, k, v), _, _ = _case(False)
+    assert k is not None and v is not None
     manager = FmhaManager(owner, [FlashAttn4ContextFmha], use_fmha_libs_env=False)
-    stats = torch.empty(1, device="cuda")
-    shifted = torch.empty(q.numel() + 1, dtype=q.dtype, device=q.device)[1:].view_as(q)
-    for query, output in ((q, None), (q, stats), (shifted, None), (q, None)):
+    stats = torch.empty((metadata.num_tokens, owner.num_heads, 2), device="cuda")
+    shifted = torch.empty(k.numel() + 1, dtype=k.dtype, device=k.device)[1:].view_as(k)
+    padded = torch.empty((v.shape[0], v.shape[1] + 1), dtype=v.dtype, device=v.device)
+    for key, value, output in (
+        (k, v, None),
+        (k, v, stats),
+        (shifted, v, None),
+        (k, padded[:, :-1], None),
+        (k, v, None),
+    ):
         args.softmax_stats_tensor = output
-        selected = manager.select(owner, query, k, v, metadata, args)
-        assert isinstance(selected, FlashAttn4ContextFmha) == (query is q and output is None)
+        selected = manager.select(owner, q, key, value, metadata, args)
+        assert isinstance(selected, FlashAttn4ContextFmha) == (
+            key is k and value is v and output is None
+        )
 
 
 @torch.inference_mode()

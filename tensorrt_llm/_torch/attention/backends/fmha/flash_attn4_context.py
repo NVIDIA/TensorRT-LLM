@@ -36,12 +36,78 @@ if TYPE_CHECKING:
     from ..trtllm import TrtllmAttention, TrtllmAttentionMetadata
 
 
+def extra_operands(args: AttentionForwardArgs) -> tuple[bool, ...]:
+    """Keep distinct optional inputs and outputs separate for fallback selection."""
+    return (
+        args.softmax_stats_tensor is not None,
+        args.output_gate is not None,
+        args.out_scale is not None,
+        args.out_scale_sf is not None,
+        args.output_fp8 is not None,
+        args.gated_out_scale is not None,
+        args.quant_q_buffer is not None,
+        args.quant_scale_qkv is not None,
+        args.cross_kv is not None,
+        args.latent_cache is not None,
+        args.attention_sinks is not None,
+        args.relative_attention_bias is not None,
+        args.kv_append is not None,
+    )
+
+
+def _aligned_rows(x: torch.Tensor, device: torch.device, tokens: int, width: int) -> bool:
+    """Check the 16-byte start address and stride of each BF16 row."""
+    return (
+        x.device == device
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.size(0) >= tokens
+        and x.size(1) == width
+        and x.stride(1) == 1
+        and x.stride(0) % 8 == 0
+        and x.data_ptr() % 16 == 0
+    )
+
+
+def has_vision_layout(
+    q: torch.Tensor,
+    k: torch.Tensor | None,
+    v: torch.Tensor | None,
+    output: torch.Tensor | None,
+    metadata: TrtllmAttentionMetadata,
+    width: int,
+) -> bool:
+    """Check host lengths, aligned BF16 input rows and contiguous BF16 output."""
+    lengths = metadata.seq_lens
+    if lengths is None or lengths.device.type != "cpu" or not q.is_cuda:
+        return False
+    device, tokens = q.device, metadata.num_tokens
+    if k is None and v is None:
+        if not _aligned_rows(q, device, tokens, 3 * width):
+            return False
+    elif (
+        k is None
+        or v is None
+        or not _aligned_rows(q, device, tokens, width)
+        or not _aligned_rows(k, device, tokens, width)
+        or not _aligned_rows(v, device, tokens, width)
+    ):
+        return False
+    return (
+        output is not None
+        and output.device == device
+        and output.dtype == torch.bfloat16
+        and output.ndim == 2
+        and output.size(0) >= tokens
+        and output.size(1) == width
+        and output.is_contiguous()
+        and output.data_ptr() % 16 == 0
+    )
+
+
 @fmha_lib("flash_attn4_context")
 class FlashAttn4ContextFmha(Fmha):
     """Eager no-KV BF16 vision attention for the B300 head-dimension-72 path."""
-
-    # Tensor layouts and optional outputs can change between calls with the same cache key.
-    key_request_support = True
 
     @classmethod
     def _is_available(cls, attn: TrtllmAttention) -> bool:
@@ -84,26 +150,10 @@ class FlashAttn4ContextFmha(Fmha):
         window = forward_args.attention_window_size
         if window is not None and window < metadata.max_seq_len:
             return False
-        # These outputs/prologues require semantics beyond noncausal BF16 attention.
-        if any(
-            item is not None
-            for item in (
-                forward_args.output_sf,
-                forward_args.out_scale,
-                forward_args.out_scale_sf,
-                forward_args.output_fp8,
-                forward_args.output_gate,
-                forward_args.gated_out_scale,
-                forward_args.quant_q_buffer,
-                forward_args.quant_scale_qkv,
-                forward_args.cross_kv,
-                forward_args.latent_cache,
-                forward_args.attention_sinks,
-                forward_args.relative_attention_bias,
-                forward_args.attention_mask_data,
-                forward_args.softmax_stats_tensor,
-                forward_args.kv_append,
-            )
+        if (
+            forward_args.output_sf is not None
+            or forward_args.attention_mask_data is not None
+            or any(extra_operands(forward_args))
         ):
             return False
         sparse = forward_args.sparse_runtime_params
@@ -113,40 +163,8 @@ class FlashAttn4ContextFmha(Fmha):
             or sparse.threshold_scale_factor_decode
         ):
             return False
-        if metadata.seq_lens is None or metadata.seq_lens.device.type != "cpu":
-            return False
         width = self.attn.num_heads * self.attn.head_dim
-        inputs: tuple[tuple[torch.Tensor, int], ...]
-        if k is None and v is None:
-            inputs = ((q, 3 * width),)
-        elif k is not None and v is not None:
-            inputs = ((q, width), (k, width), (v, width))
-        else:
-            return False
-        output = forward_args.output
-        return (
-            all(
-                x.is_cuda
-                and x.device == q.device
-                and x.dtype == torch.bfloat16
-                and x.ndim == 2
-                and x.shape[0] >= metadata.num_tokens
-                and x.shape[1] == size
-                and x.stride(-1) == 1
-                # Each row must start on a 16-byte boundary for FA4.
-                and x.stride(0) % 8 == 0
-                and x.data_ptr() % 16 == 0
-                for x, size in inputs
-            )
-            and output is not None
-            and output.device == q.device
-            and output.dtype == q.dtype
-            and output.ndim == 2
-            and output.shape[0] >= metadata.num_tokens
-            and output.shape[1] == width
-            and output.is_contiguous()
-            and output.data_ptr() % 16 == 0
-        )
+        return has_vision_layout(q, k, v, forward_args.output, metadata, width)
 
     def forward(
         self,

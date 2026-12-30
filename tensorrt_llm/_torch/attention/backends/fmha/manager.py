@@ -36,7 +36,7 @@ from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 
-from . import registry
+from . import flash_attn4_context, registry
 from .combined import CombinedFmha, generation_rows_uniform
 from .interface import Fmha, FmhaPhase
 from .phased import PhasedFmha
@@ -151,6 +151,26 @@ class _ReadOnlyKVCacheInputs(NamedTuple):
     has_pool_mapping: bool
 
 
+class _VisionContextInputs(NamedTuple):
+    """Layout, window and optional operands for cache-free vision attention."""
+
+    attention_input_type: AttentionInputType
+    query_dtype: torch.dtype
+    key_dtype: torch.dtype | None
+    value_dtype: torch.dtype | None
+    full_window: bool
+    has_window_ends: bool
+    extra_operands: tuple[bool, ...]
+    is_cuda_graph: bool
+    has_vision_layout: bool
+    uses_kv_cache: bool
+    enable_helix: bool
+    qk_fp8_per_tensor: bool
+    v_fp8_per_tensor: bool
+    vc_attention: bool
+    sage_qk_dtype: torch.dtype | None
+
+
 class _FmhaCacheKey(NamedTuple):
     """Inputs that may vary between requests and change FMHA selection.
 
@@ -169,8 +189,7 @@ class _FmhaCacheKey(NamedTuple):
     read_only_kv_inputs: _ReadOnlyKVCacheInputs | None
     has_variable_window: bool
     use_spec_decoding: bool
-    is_cuda_graph: bool
-    request_support: tuple[bool, ...]
+    vision_context: _VisionContextInputs | None
     has_block_sparse_inputs: bool
     # Skip-softmax thresholds can turn on mid-run, and only some kernels support them.
     has_skip_softmax_prefill: bool
@@ -414,8 +433,11 @@ class FmhaManager:
         # support follows that plan.
         available = tuple(type(fmha) for fmha in self.fmha_libs)
         self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
-        self._request_key_libs = tuple(
-            lib for lib in self.fmha_libs if getattr(lib, "key_request_support", False)
+        # Only layers with a vision candidate need per-call alignment and stride checks.
+        self._vision_width = (
+            attn.num_heads * attn.head_dim
+            if any(issubclass(cls, flash_attn4_context.FlashAttn4ContextFmha) for cls in available)
+            else 0
         )
         self._paired_mixed_libs_src: list[Fmha] | None = None
         self._paired_mixed_libs: tuple[PhasedFmha, ...] = ()
@@ -522,6 +544,38 @@ class FmhaManager:
                 has_pool_pointers=metadata.host_kv_cache_pool_pointers is not None,
                 has_pool_mapping=metadata.host_kv_cache_pool_mapping is not None,
             )
+        vision_context = None
+        if self._vision_width and context_batch_size and not generation_batch_size:
+            window = forward_args.attention_window_size
+            full_window = window is None or window >= metadata.max_seq_len
+            extras = flash_attn4_context.extra_operands(forward_args)
+            vision_context = _VisionContextInputs(
+                attention_input_type=attention_input_type,
+                query_dtype=q.dtype,
+                key_dtype=k.dtype if k is not None else None,
+                value_dtype=v.dtype if v is not None else None,
+                full_window=full_window,
+                has_window_ends=forward_args.variable_window_token_ends is not None,
+                extra_operands=extras,
+                is_cuda_graph=metadata.is_cuda_graph,
+                # Only eager full-window requests without auxiliary operands
+                # depend on the vision kernel's 16-byte row alignment.
+                has_vision_layout=(
+                    not metadata.is_cuda_graph
+                    and full_window
+                    and not any(extras)
+                    and flash_attn4_context.has_vision_layout(
+                        q, k, v, forward_args.output, metadata, self._vision_width
+                    )
+                ),
+                uses_kv_cache=metadata.kv_cache_manager is not None
+                or (metadata.kv_cache_params is not None and metadata.kv_cache_params.use_cache),
+                enable_helix=getattr(metadata, "enable_helix", False),
+                qk_fp8_per_tensor=forward_args.qk_fp8_per_tensor,
+                v_fp8_per_tensor=forward_args.v_fp8_per_tensor,
+                vc_attention=forward_args.vc_attention,
+                sage_qk_dtype=forward_args.sage_attn_qk_dtype,
+            )
         return _FmhaCacheKey(
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
@@ -533,16 +587,7 @@ class FmhaManager:
             read_only_kv_inputs=read_only_kv_inputs,
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
-            is_cuda_graph=getattr(metadata, "is_cuda_graph", False),
-            # A cached fallback must not hide an eligible higher-priority library.
-            request_support=(
-                tuple(
-                    lib.is_supported(q, k, v, metadata, forward_args)
-                    for lib in self._request_key_libs
-                )
-                if self._request_key_libs
-                else ()
-            ),
+            vision_context=vision_context,
             has_block_sparse_inputs=block_sparse_inputs is not None,
             has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),
             has_skip_softmax_decode=bool(sparse_runtime_params.threshold_scale_factor_decode),

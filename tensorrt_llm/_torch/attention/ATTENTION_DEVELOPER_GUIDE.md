@@ -794,14 +794,12 @@ is needed. Parent-hook delegation must use `super()._is_available()` or
 
 Availability requirements must be finalized before manager construction and
 remain invariant for its lifetime. Request-varying capability requirements
-must be represented in `FmhaManager._make_cache_key`. The common key
-distinguishes eager execution from CUDA graphs. A whole-batch library with
-additional layout or output constraints can set `key_request_support = True`.
-The manager then keys that library's `is_supported()` result on every call,
-including calls that can reuse a cached fallback. Keep this check cheap
-and free of side effects. For example, alternating regular vision requests
-with requests for softmax statistics selects `flash_attn4_context` and a
-fallback under separate keys.
+must be represented in `FmhaManager._make_cache_key`, because a cache hit
+reuses the selected library without rechecking support.
+Only layers with a `flash_attn4_context` candidate check the vision layout,
+window, and optional operands for context calls. A request for softmax
+statistics and a regular vision request use separate keys. Neither can
+reuse the other's selection.
 
 For a configuration a library would serve *incorrectly* rather than not at
 all -- a failure inside the library's own kernels that selection cannot see
