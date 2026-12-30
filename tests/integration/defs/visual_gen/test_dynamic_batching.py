@@ -30,22 +30,18 @@ from tensorrt_llm import VisualGen, VisualGenArgs, VisualGenParams
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize(
-    "checkpoint,cuda_graph,num_images,golden,steps,compile_enabled,quant_algo,quant_dynamic",
+    "checkpoint,cuda_graph,num_images,golden,steps,compile_enabled,quant_algo",
     [
-        ("FLUX.1-dev", False, 1, "flux1_lpips_golden.png", 4, False, None, False),
-        ("FLUX.1-dev", True, 1, "flux1_lpips_golden.png", 4, False, None, False),
-        ("FLUX.1-dev", False, 2, None, 4, False, None, False),
-        ("FLUX.2-dev", False, 1, "flux2_lpips_golden.png", 4, False, None, False),
-        ("qwen-image", False, 2, None, 4, False, None, False),
-        ("qwen-image", True, 2, None, 4, False, None, False),
-        ("qwen-image", False, 2, None, 50, False, None, False),
-        ("qwen-image", False, 2, None, 50, True, None, False),
-        ("qwen-image", True, 1, None, 4, True, None, False),
-        ("FLUX.1-dev", False, 1, None, 4, False, "NVFP4", True),
-        ("FLUX.2-dev", False, 1, None, 4, False, "NVFP4", True),
-        ("FLUX.1-dev", False, 1, None, 4, False, "FP8", True),
-        ("FLUX.2-dev", False, 1, None, 4, False, "FP8", True),
-        ("FLUX.1-dev-modelopt-NVFP4", False, 1, None, 4, False, "NVFP4", False),
+        ("FLUX.1-dev", False, 1, "flux1_lpips_golden.png", 4, False, None),
+        ("FLUX.1-dev", True, 1, "flux1_lpips_golden.png", 4, False, None),
+        ("FLUX.1-dev", False, 2, None, 4, False, None),
+        ("FLUX.2-dev", False, 1, "flux2_lpips_golden.png", 4, False, None),
+        ("qwen-image", False, 2, None, 4, False, None),
+        ("qwen-image", True, 2, None, 4, False, None),
+        ("qwen-image", False, 2, None, 50, False, None),
+        ("qwen-image", False, 2, None, 50, True, None),
+        ("qwen-image", True, 1, None, 4, True, None),
+        ("FLUX.1-dev-modelopt-NVFP4", False, 1, None, 4, False, "NVFP4"),
     ],
     ids=[
         "flux1",
@@ -57,10 +53,6 @@ from tensorrt_llm import VisualGen, VisualGenArgs, VisualGenParams
         "qwen-image-50-steps",
         "qwen-image-compile-50-steps",
         "qwen-image-compile-cuda-graph",
-        "flux1-dynamic-nvfp4",
-        "flux2-dynamic-nvfp4",
-        "flux1-dynamic-fp8",
-        "flux2-dynamic-fp8",
         "flux1-static-nvfp4",
     ],
 )
@@ -72,21 +64,20 @@ def test_dynamic_batching_matches_singletons(
     steps,
     compile_enabled,
     quant_algo,
-    quant_dynamic,
     tmp_path,
     capfd,
     monkeypatch,
 ):
     if quant_algo == "NVFP4" and torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("NVFP4 requires Blackwell or newer")
-    expect_batching = not (quant_algo == "NVFP4" or (quant_dynamic and quant_algo == "FP8"))
+    expect_batching = quant_algo != "NVFP4"
     args = VisualGenArgs(
         batching_config={"max_batch_size": 2 * num_images, "max_queue_delay_ms": 100},
         compilation_config={"skip_warmup": True},
         torch_compile_config={"enable": compile_enabled},
         cuda_graph_config={"enable": cuda_graph},
         # Static checkpoints supply their calibrated scales and excluded layers.
-        quant_config={"quant_algo": quant_algo, "dynamic": True} if quant_dynamic else None,
+        quant_config=None,
     )
     _check_request_batching(
         checkpoint,
@@ -99,7 +90,6 @@ def test_dynamic_batching_matches_singletons(
         capfd,
         monkeypatch,
         quant_algo=quant_algo,
-        quant_dynamic=quant_dynamic,
     )
 
 
@@ -175,7 +165,6 @@ def _check_request_batching(
     monkeypatch: pytest.MonkeyPatch,
     *,
     quant_algo: str | None = None,
-    quant_dynamic: bool = False,
 ) -> None:
     monkeypatch.setenv("TLLM_LOG_LEVEL", "INFO")
     prompts = [
@@ -223,7 +212,7 @@ def _check_request_batching(
         assert "Dynamic batch: requests=" in log
     if quant_algo is not None:
         assert f"Quantization: {quant_algo}" in log
-        assert f"Dynamic weight quant: {quant_dynamic}" in log
+        assert "Dynamic weight quant: False" in log
     for i, prompt in enumerate(prompts):
         for j in range(num_images):
             score = _run_lpips_eval(

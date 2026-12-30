@@ -7,6 +7,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.ops import (
     grouped_quantized_experts,
 )
@@ -73,8 +74,8 @@ def test_unquantized_mtp_experts_use_per_expert_tp_windows():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="native NVFP4 expert kernels require Blackwell SM100/SM103",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"native NVFP4 expert kernels require {archs.sm10x_names()}",
 )
 def test_expert_calibration_and_weighted_fc2_across_ep():
     # Experts 0, 2 and 3 receive different patterns. Expert 1 is empty. Expert
@@ -150,8 +151,8 @@ def test_expert_calibration_and_weighted_fc2_across_ep():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="native mixed projection kernels require Blackwell SM100/SM103",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"native mixed projection kernels require {archs.sm10x_names()}",
 )
 def test_separate_attention_scales_and_padded_segmented_projection():
     from types import SimpleNamespace
@@ -230,8 +231,8 @@ def test_separate_attention_scales_and_padded_segmented_projection():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="masked grouped NVFP4 requires Blackwell SM100/SM103",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"masked grouped NVFP4 requires {archs.sm10x_names()}",
 )
 # MV2-EXCEPTION(unit-test): PR #22978 regression for 37-row expert batches whose
 # FP32 alpha pointer was misaligned; replay must also follow changed expert routing.

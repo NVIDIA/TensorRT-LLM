@@ -316,10 +316,14 @@ pool, followed by consistency checks between independent readings.
   * *Model weights* follows the loaded model, including weights that were
     replaced or moved after loading.
   * *Runtime buffers* are named by the startup step that allocated them, or at
-    report time as `reusable memory buffers` (cached `Buffers` pools) and
+    report time as `reusable memory buffers` (cached `Buffers` pools),
+    `dsa_mqa_logits` (private DSA compressed MQA-logits `MemPool` segments), and
     `attention workspace` (attention-backend workspaces, including eager and
     CUDA-graph workspaces, locality-domain workspaces, FlashInfer XQA caches,
-    and CSA2 tile/family workspaces). Report-time claims supersede frozen
+    CSA2 tile/family/arena/indexer/scratch workspaces, QSA PrimTS workspace,
+    graph references, and route offsets, FMHA plan and shared-prefix caches,
+    beam shared-prefix, GQA split-KV/replica, and mixed-precision overlay
+    caches). Report-time claims supersede frozen
     startup labels (and work in default `oom` mode as well as `full` mode) so
     reusable pools and workspaces grown or replaced after startup stay
     explicitly named; blocks physically inside a private CUDA graph pool remain
@@ -327,9 +331,10 @@ pool, followed by consistency checks between independent readings.
   * *Communication buffers* name NCCL communicators, NCCL window buffers,
     CUDA IPC buffers (such as the custom allreduce workspace and the TP peer
     buffers of the low-latency all-gather and sharded sampling), NVLS and
-    multicast workspaces (including the fused GEMM+allreduce one),
-    symmetric-memory buffers (allreduce workspaces and MegaMoE symmetric
-    staging/profiling buffers), MNNVL buffers, DeepEP buffers,
+    multicast workspaces (including the fused GEMM+allreduce and fused
+    residual-RMSNorm slot workspaces), symmetric-memory buffers (allreduce
+    workspaces, all-gather workspaces, and MegaMoE symmetric staging/profiling
+    buffers), MNNVL buffers, DeepEP buffers,
     userbuffers (the torch.compile allreduce buffers, at their registered,
     multicast-rounded size) and Ulysses all-to-all slots.
   * *CUDA and library overhead* is what no component accounts for: the CUDA

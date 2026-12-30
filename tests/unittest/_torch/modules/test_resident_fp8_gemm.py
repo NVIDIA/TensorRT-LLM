@@ -184,7 +184,8 @@ def test_conv_bitwise_vs_nvjet_and_triton_conv(case):
         slots = torch.randperm(slots_n, generator=gen, device="cuda")[:nreq].to(torch.int32)
         if c % 2:
             slots[nreq // 2] = -1  # padding: no outputs compared, no state / window writes
-        win0 = torch.zeros(16, qt, c_dim, 3, dtype=torch.bfloat16, device="cuda")
+        capacity = qt + 1 if case == (8, "dim_last") else qt
+        win0 = torch.zeros(16, capacity, c_dim, 3, dtype=torch.bfloat16, device="cuda")
         keep = slots >= 0
         rows = keep.repeat_interleave(qt)
         raw = torch.ops.trtllm.cublas_scaled_mm(x, w.t(), sa, sb, None, torch.bfloat16)
@@ -207,7 +208,7 @@ def test_conv_bitwise_vs_nvjet_and_triton_conv(case):
             w,
             sa,
             sb,
-            conv=R.ConvUpdate(weight=cw, state=st, slots=slots, windows=win, tokens=qt),
+            conv=R.ConvUpdate(weight=cw, state=st, slots=slots, windows=win[:, :qt], tokens=qt),
         )
         ctl = causal_conv1d_update(
             _fp32_gemm(x, w, sa, sb)[:, :c_dim].reshape(nreq, qt, c_dim).transpose(1, 2),

@@ -1,0 +1,594 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Standalone Ergo DSpark worker for TP proposal exchange and single-request drafting."""
+
+from __future__ import annotations
+
+import os
+from functools import partial
+from typing import TYPE_CHECKING, Callable, cast
+from weakref import proxy
+
+import torch
+from torch import nn
+
+from tensorrt_llm._torch.attention.backends import AttentionMetadata
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
+from tensorrt_llm._torch.speculative.dspark import DSparkWorker
+from tensorrt_llm._torch.speculative.interface import SpecMetadata
+from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
+from tensorrt_llm.mapping import Mapping
+
+from . import DEP16_MAX_BATCH, TP_LINEAR_MAX_BATCH
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+    from tensorrt_llm._torch.pyexecutor.sampler.penalties import PenaltyState
+    from tensorrt_llm._torch.speculative.logit_edits import LogitEditState
+    from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
+
+    from .filtered_markov import FilteredMarkovSampler
+
+
+def _tp_leader_rows(values: torch.Tensor, mapping: Mapping) -> torch.Tensor:
+    """Take one TP rank's sampled rows without a host synchronization."""
+    from tensorrt_llm._torch.distributed.ops import allgather
+
+    gathered = allgather(values, mapping, dim=0)
+    assert isinstance(gathered, torch.Tensor)
+    return gathered[: values.shape[0]]
+
+
+def _tp_leader_accepted(
+    tokens: torch.Tensor, lengths: torch.Tensor, mapping: Mapping
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Share the token block and its lengths in a single collective."""
+    packed = torch.cat((tokens.flatten(), lengths))
+    leader = _tp_leader_rows(packed, mapping)
+    return leader[: tokens.numel()].view_as(tokens), leader[tokens.numel() :]
+
+
+class ErgoDSparkWorker(DSparkWorker):
+    """Keep the target's sampling and page-table specializations local to the worker."""
+
+    _prefill_host: torch.Tensor | None = None
+    _prefill_ready: torch.cuda.Event | None = None
+    _prefill_rows: tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+    _tp_sample_mapping: Mapping | None = None
+    _linear_commit: Callable[..., bool] | None = None
+    _ancestral_sampler: "FilteredMarkovSampler | None" = None
+    block_mlp: Callable | None = None
+
+    def _draft_block_forward(
+        self, draft_model: nn.Module, attn_metadata: TrtllmAttentionMetadata, **block_inputs
+    ) -> torch.Tensor:
+        # A decode graph fixes the same padded counts on the entire attention-DP group.
+        if (
+            self.block_mlp is not None
+            and attn_metadata.is_cuda_graph
+            and not attn_metadata.num_contexts
+        ):
+            batch = attn_metadata.num_seqs
+            rows = attn_metadata.all_rank_num_tokens
+            if (
+                (1 <= batch <= 10 or batch in (14, 16))
+                and rows is not None
+                and len(rows) == 16
+                and all(n == batch * 9 for n in rows)
+                and block_inputs["noise_embedding"].shape == (batch, 8, 8192)
+            ):
+                block_inputs["block_mlp"] = self.block_mlp
+        return super()._draft_block_forward(draft_model, attn_metadata, **block_inputs)
+
+    def can_bind_ancestral_sampler(self, draft_model: nn.Module) -> bool:
+        """Check the local draft head before ranks agree to prepare the sampler."""
+        spec_config = cast("DSparkDecodingConfig", self.spec_config)
+        return (
+            self.mapping is not None
+            and (
+                (self.mapping.tp_size == 16 and self._tp_sample_mapping is None)
+                or (self.mapping.tp_size == 8 and self._tp_sample_mapping is self.mapping)
+            )
+            and spec_config is not None
+            and spec_config.use_ancestral_draft_sampling
+            and spec_config.max_draft_len == 8
+            and draft_model.has_markov_head
+            and draft_model.markov_w1 is not None
+            and draft_model.markov_w2 is not None
+        )
+
+    def enable_fused_ancestral_sampling(self, draft_model: nn.Module) -> bool:
+        """Prepare a filtered Markov sampler after loading the draft head on all TP ranks."""
+        if not self.can_bind_ancestral_sampler(draft_model):
+            return False
+        from .filtered_markov import FilteredMarkovSampler
+
+        assert self.mapping is not None
+        self._ancestral_sampler = FilteredMarkovSampler.prepare(
+            self.mapping, draft_model.markov_w1, draft_model.markov_w2
+        )
+        return self._ancestral_sampler is not None
+
+    def enable_tp_sample_sync(self) -> None:
+        """Share sampled blocks across ranks serving the same requests.
+
+        Single-token steps and the DFlash block sampler still draw on each rank.
+        """
+        if (
+            self.mapping is None
+            or self.mapping.tp_size <= 1
+            or not self.mapping.tp_group_shares_requests
+        ):
+            raise ValueError("Sample synchronization requires a TP group with shared requests")
+        self._tp_sample_mapping = self.mapping
+
+    def _commit_accepted_tokens(
+        self,
+        accepted: tuple[torch.Tensor, torch.Tensor],
+        batch_size: int,
+        spec_metadata: SpecMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # skip_drafting commits a single token for its side effects and returns the local sample.
+        if (
+            self._tp_sample_mapping is not None
+            and not spec_metadata.is_all_greedy_sample
+            and accepted[0].shape[1] > 1
+        ):
+            # Seeded floating-point sampling can differ across ranks. Agree before
+            # updating penalties, advancing draft KV or finishing requests.
+            accepted = _tp_leader_accepted(*accepted, self._tp_sample_mapping)
+        if (
+            self._linear_commit is not None
+            and getattr(spec_metadata, "enable_penalty", False)
+            and spec_metadata.batch_slot_ids is not None
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+            and self._linear_commit(
+                *accepted,
+                spec_metadata.batch_slot_ids,
+                spec_metadata.penalty_state,
+                spec_metadata.logit_edit_state,
+            )
+        ):
+            return accepted
+        return super()._commit_accepted_tokens(accepted, batch_size, spec_metadata)
+
+    _linear_batch_limit = TP_LINEAR_MAX_BATCH
+    _linear_edit: (
+        Callable[
+            [
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                "PenaltyState | None",
+                "LogitEditState | None",
+            ],
+            torch.Tensor | None,
+        ]
+        | None
+    ) = None
+
+    def enable_paged_verification(self) -> None:
+        """Verify linear requests using their own proposal slots and the engine sampler."""
+        spec = cast("DSparkDecodingConfig", self.spec_config)
+        if (
+            self.mapping is None
+            or not (
+                (self.mapping.tp_size == 8 and self._tp_sample_mapping is not None)
+                or (self.mapping.tp_size == 16 and self.mapping.enable_attention_dp)
+            )
+            or spec.max_draft_len != 8
+            or not spec.enable_penalty
+            or not spec.use_rejection_sampling
+            or spec.rejection_sample_method != "block"
+            or spec.advanced_sampling_mode is not AdvancedSamplingMode.FULL
+            or torch.are_deterministic_algorithms_enabled()
+            or os.environ.get("FORCE_DETERMINISTIC") == "1"
+        ):
+            return
+        if self.mapping.enable_attention_dp:
+            self._linear_batch_limit = DEP16_MAX_BATCH
+        self.enable_fused_logit_edits()
+        self.enable_linear_rejection_sampling(batched=True)
+
+    def enable_fused_logit_edits(self) -> None:
+        """Bind the linear verification editor for this worker at load."""
+        from .fused_logit_edits import edit_linear_requests
+
+        self._linear_edit = edit_linear_requests
+
+    def _edit_target_logits(
+        self,
+        logits: torch.Tensor,
+        draft_tokens: torch.Tensor,
+        num_contexts: int,
+        batch_size: int,
+        spec_metadata: SpecMetadata,
+    ) -> torch.Tensor:
+        edit = self._linear_edit
+        if (
+            edit is not None
+            and num_contexts == 0
+            and 1 <= batch_size <= self._linear_batch_limit
+            and logits.is_cuda
+            and draft_tokens.shape == (batch_size, 8)
+            and isinstance(spec_metadata, SpecMetadata)
+            and spec_metadata.enable_penalty
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+            and spec_metadata.batch_slot_ids is not None
+        ):
+            slots = spec_metadata.batch_slot_ids
+            state = spec_metadata.logit_edit_state
+            edited = edit(logits, draft_tokens, slots, spec_metadata.penalty_state, state)
+            if edited is not None:
+                return edited
+        return super()._edit_target_logits(
+            logits, draft_tokens, num_contexts, batch_size, spec_metadata
+        )
+
+    def enable_linear_rejection_sampling(self, *, batched: bool = False) -> None:
+        """Bind the slot verifier and its matching penalty update."""
+        from .fused_logit_edits import commit_linear_requests
+        from .linear_slot_verify import verify_linear_rejection
+
+        self._slot_verifier = partial(
+            verify_linear_rejection,
+            pdl=get_env_enable_pdl(),
+            worker=proxy(self) if batched else None,
+            max_batch=self._linear_batch_limit,
+        )
+        self._linear_commit = partial(commit_linear_requests, max_batch=self._linear_batch_limit)
+
+    _single_block_verify: (
+        Callable[
+            [
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                Callable[[torch.Tensor], torch.Tensor],
+            ],
+            tuple[torch.Tensor, torch.Tensor] | None,
+        ]
+        | None
+    ) = None
+
+    def enable_fused_block_verify(self) -> None:
+        """Bind the verifier for single-request linear decode blocks at load."""
+        from .linear_block_verify import verify_single_block
+
+        self._single_block_verify = verify_single_block
+
+    def _block_verify(
+        self,
+        spec_metadata: SpecMetadata,
+        draft_tokens: torch.Tensor,
+        draft_probs: torch.Tensor,
+        target_probs: torch.Tensor,
+        seed: torch.Tensor,
+        offset: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        verify = self._single_block_verify
+        if (
+            verify is not None
+            and spec_metadata.advanced_sampling_mode.is_fused
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+        ):
+            sample_emitted = self._block_emission_sampler(spec_metadata, seed, offset)
+            result = verify(draft_tokens, draft_probs, target_probs, seed, offset, sample_emitted)
+            if result is not None:
+                return result
+        return super()._block_verify(
+            spec_metadata, draft_tokens, draft_probs, target_probs, seed, offset
+        )
+
+    def _sample_block_draft_tokens(
+        self,
+        draft_model: nn.Module,
+        gen_logits: torch.Tensor,
+        gen_hidden_states: torch.Tensor,
+        inputs: dict,
+        spec_metadata: SpecMetadata,
+        num_contexts: int,
+        batch_size: int,
+        logits_refined: bool = False,
+    ) -> tuple[torch.Tensor, int]:
+        sampler = self._ancestral_sampler
+        proposals = None
+        if (
+            sampler is not None
+            and not self._ancestral_override_enabled
+            and num_contexts == 0
+            and 1 <= batch_size <= sampler.max_rows
+            and spec_metadata.advanced_sampling_mode.is_fused
+            and not spec_metadata.is_ragged_verify
+            and not spec_metadata.is_spec_dec_tree
+            and not spec_metadata.is_spec_dec_dynamic_tree
+            and self._samples_block_ancestrally(draft_model, spec_metadata)
+        ):
+            gen_logits = self.maybe_gather_sharded_draft_logits(gen_logits, spec_metadata)
+            proposals = sampler.sample(
+                gen_logits,
+                inputs["first_prev_tokens"],
+                draft_model.markov_w1,
+                draft_model.markov_w2,
+                spec_metadata,
+                self._draft_sampling_params(spec_metadata, 0, batch_size),
+            )
+        if proposals is None:
+            proposals, vocab = super()._sample_block_draft_tokens(
+                draft_model,
+                gen_logits,
+                gen_hidden_states,
+                inputs,
+                spec_metadata,
+                num_contexts,
+                batch_size,
+                logits_refined=logits_refined,
+            )
+        else:
+            vocab = gen_logits.shape[-1]
+            spec_metadata.draft_probs_last_dim = vocab
+        if (
+            self._tp_sample_mapping is not None
+            and self.spec_config.use_ancestral_draft_sampling
+            and spec_metadata.advanced_sampling_mode is not AdvancedSamplingMode.NO_TOPK_NO_TOPP
+            and self._samples_block_ancestrally(draft_model, spec_metadata)
+        ):
+            # The TP leader also verifies the proposals against its stored probabilities.
+            proposals = _tp_leader_rows(proposals, self._tp_sample_mapping)
+        return proposals, vocab
+
+    def enable_ergo_kv(self, draft_model: nn.Module) -> None:
+        """Install paged context and block writes for the Ergo drafter."""
+        from . import ergo_ctxkv, ergo_draft_book
+
+        self.enable_fused_ctx_store(ergo_ctxkv.store)
+        self.enable_fused_ctx_advance(
+            ergo_draft_book.gen_prepare_b, guards_allocation_and_updates_lengths=True
+        )
+        self.enable_int32_accept_counts("Ergo")
+        draft_model._dflash_block_store = ergo_ctxkv.block_store
+
+    @staticmethod
+    def _supports_ergo_draft(draft_model: nn.Module, tp_size: int) -> bool:
+        if not callable(getattr(draft_model, "set_draft_projection_binder", None)):
+            return False
+        mapping = draft_model.model_config.mapping
+        if (
+            mapping.tp_size != tp_size
+            or mapping.enable_attention_dp
+            or draft_model.model_config.torch_dtype != torch.bfloat16
+            or draft_model.dflash_attention_backend != "TRTLLM"
+            or draft_model.block_size != 8
+            or draft_model.config.model_type != "qwen3"
+            or draft_model.config.hidden_size != 8192
+            or len(draft_model.model.layers) != 5
+            or draft_model.is_dflash2
+            or draft_model.has_block_conv
+            or getattr(draft_model, "fc", None) is not None
+        ):
+            return False
+        return True
+
+    def prepare_tp8_draft(self, draft_model: nn.Module) -> bool:
+        """Check the TP8 shape and provision the reversible fused reductions before voting."""
+        return (
+            not torch.are_deterministic_algorithms_enabled()
+            and os.environ.get("FORCE_DETERMINISTIC") != "1"
+            and self._supports_ergo_draft(draft_model, 8)
+            and self.enable_fused_ar_norm(draft_model)
+        )
+
+    def bind_tp_draft(self, draft_model: nn.Module) -> None:
+        """Shard the drafter's input projection before loading its weights."""
+        from .ergo_draft_projections import bind_projections
+
+        draft_model.set_draft_projection_binder(bind_projections)
+        self.enable_attention_pdl(draft_model, get_env_enable_pdl())
+
+    def enable_ergo_draft(self, draft_model: nn.Module) -> bool:
+        """Bind the single-request TP16 Ergo drafter's generation operations at load time."""
+        if not self._supports_ergo_draft(draft_model, 16):
+            return False
+        from . import ergo_ctxkv, ergo_draft_book
+
+        self.bind_tp_draft(draft_model)
+        draft_model._dflash_decode_table = ergo_ctxkv.decode_table
+        self.enable_fused_ar_norm(draft_model)
+        self.enable_lean_glue(draft_model)
+        self.enable_fused_drafter_inputs(ergo_draft_book.gen_prepare_a)
+        self.enable_ergo_kv(draft_model)
+        self.enable_fused_forward_indices(draft_model, ergo_draft_book.dflash_paged_prelude)
+        self.enable_fused_block_refresh(ergo_draft_book.refresh)
+        self.supports_context_draft = True
+        return True
+
+    def release_ctx_buffers(self) -> None:
+        self._prefill_rows = None
+        self._prefill_host = None
+        self._prefill_ready = None
+        super().release_ctx_buffers()
+
+    def prepare_managed_draft_cache(
+        self,
+        draft_model: nn.Module,
+        spec_metadata: SpecMetadata,
+        attn_metadata: TrtllmAttentionMetadata,
+        resource_manager: object,
+    ) -> None:
+        """Decode the table once and read its allocation while the target runs."""
+        self._prefill_rows = None
+        if self.mapping is None:
+            return
+        rows = attn_metadata.num_contexts
+        if rows <= 0 or rows != attn_metadata.num_seqs:
+            return
+        dep8 = self.mapping.tp_size == 8 and self.mapping.enable_attention_dp
+        if dep8:
+            if spec_metadata.is_cuda_graph:
+                return
+        elif (
+            not self.supports_context_draft
+            or rows != 1
+            or self.mapping.tp_size != 16
+            or self.mapping.enable_attention_dp
+        ):
+            return
+        if (
+            not attn_metadata.num_ctx_tokens
+            or not spec_metadata.runtime_draft_len
+            or not self._ctx_buf_inited
+            or not self._ctx_unified_cache
+            or self._ctx_block_counts_host is not None
+            or self._ctx_counts_full_row
+        ):
+            return
+        manager = self._ctx_kv_manager
+        if (
+            not isinstance(manager, KVCacheManagerV2)
+            or manager is not attn_metadata.kv_cache_manager
+            or (not dep8 and manager.max_batch_size != 1)
+            or self._ctx_block_tables is None
+            or self._ctx_block_counts is None
+            or attn_metadata.kv_cache_block_offsets is None
+            or attn_metadata.request_ids is None
+            or len(attn_metadata.request_ids) != rows
+            or not prefer_pinned()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        if not super()._refresh_ctx_block_tables(attn_metadata, rows):
+            return
+        counts = self._ctx_block_counts
+        if self._prefill_host is None:
+            self._prefill_host = torch.empty(
+                counts.numel(), dtype=counts.dtype, device="cpu", pin_memory=prefer_pinned()
+            )
+            self._prefill_ready = torch.cuda.Event()
+        assert self._prefill_ready is not None
+        self._prefill_host[:rows].copy_(counts[:rows], non_blocking=True)
+        self._prefill_ready.record()
+        self._prefill_rows = (
+            tuple(attn_metadata.request_ids),
+            attn_metadata.kv_cache_block_offsets,
+            self._ctx_block_tables,
+            counts,
+        )
+
+    def _has_prefill_rows(self, attn_metadata: TrtllmAttentionMetadata, rows: int) -> bool:
+        if self._prefill_rows is None:
+            return False
+        request_ids, offsets, tables, counts = self._prefill_rows
+        return (
+            self._ctx_unified_cache
+            and self._ctx_kv_manager is attn_metadata.kv_cache_manager
+            and tables is self._ctx_block_tables
+            and offsets is attn_metadata.kv_cache_block_offsets
+            and counts is self._ctx_block_counts
+            and attn_metadata.request_ids is not None
+            and len(request_ids) == rows
+            and tuple(attn_metadata.request_ids) == request_ids
+        )
+
+    def _refresh_ctx_block_tables(
+        self, attn_metadata: TrtllmAttentionMetadata, num_seqs: int
+    ) -> bool:
+        if self._has_prefill_rows(attn_metadata, num_seqs):
+            return True
+        self._prefill_rows = None
+        return super()._refresh_ctx_block_tables(attn_metadata, num_seqs)
+
+    def _ctx_alloc_tokens(
+        self, attn_metadata: TrtllmAttentionMetadata, num_contexts: int
+    ) -> list[int]:
+        if not self._has_prefill_rows(attn_metadata, num_contexts):
+            self._prefill_rows = None
+            return super()._ctx_alloc_tokens(attn_metadata, num_contexts)
+        self._prefill_rows = None
+        assert self._prefill_ready is not None and self._prefill_host is not None
+        self._prefill_ready.synchronize()
+        return [pages * self._ctx_page_size for pages in self._prefill_host[:num_contexts].tolist()]
+
+    def _finish_draft_proposals(
+        self,
+        draft_model: nn.Module,
+        attn_metadata: AttentionMetadata,
+        spec_metadata: DFlashSpecMetadata,
+        draft_kv_cache_manager: object,
+        accepted_tokens: torch.Tensor,
+        gen_draft_tokens: torch.Tensor,
+    ) -> torch.Tensor | None:
+        if attn_metadata.num_contexts != 1 or attn_metadata.num_seqs != 1:
+            return None
+        pending = spec_metadata.context_draft
+        if pending is None or not pending.stored:
+            return None
+        from .ergo_context_draft import draft_first_block
+
+        with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
+            first_block = draft_first_block(
+                self, draft_model, attn_metadata, spec_metadata, accepted_tokens
+            )
+        if first_block is not None:
+            pending.width = spec_metadata.runtime_draft_len
+        return first_block
+
+    def _prepare_next_new_tokens(
+        self,
+        accepted_tokens: torch.Tensor,
+        next_draft_tokens: torch.Tensor,
+        batch_indices_cuda: torch.Tensor,
+        batch_size: int,
+        num_accepted_tokens: torch.Tensor,
+    ) -> torch.Tensor:
+        """Build the single request's next block, starting with the last accepted token."""
+        if (
+            self.supports_context_draft
+            and batch_size == 1
+            and accepted_tokens.is_cuda
+            and accepted_tokens.shape == (1, 9)
+            and next_draft_tokens.shape == (1, 8)
+            and accepted_tokens.dtype == next_draft_tokens.dtype == torch.int32
+            and accepted_tokens.device == next_draft_tokens.device
+            and all(
+                t.ndim == 1
+                and t.numel() >= 1
+                and t.is_contiguous()
+                and t.dtype in (torch.int32, torch.int64)
+                and t.device == accepted_tokens.device
+                for t in (batch_indices_cuda, num_accepted_tokens)
+            )
+        ):
+            from tensorrt_llm._torch.attention.kernels.blackwell.dspark.generation_prepare import (
+                dspark_next_new_tokens,
+            )
+
+            return dspark_next_new_tokens(
+                accepted_tokens, next_draft_tokens, batch_indices_cuda, num_accepted_tokens
+            )
+        return super()._prepare_next_new_tokens(
+            accepted_tokens, next_draft_tokens, batch_indices_cuda, batch_size, num_accepted_tokens
+        )

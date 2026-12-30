@@ -154,7 +154,7 @@ _K3_DISABLE_MIN_LATENCY_LATENT_PROJ = (
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
-    from ...llmapi.llm_args import DecodingBaseConfig
+    from ...llmapi.llm_args import SpeculativeConfig
 
 # Identity-RoPE table positions for the MLA backends. K3 is NoPE (the table
 # holds cos=1/sin=0), but the chunked-context path indexes the table by
@@ -2869,6 +2869,10 @@ class KimiLinearForCausalLM(
     supports_prompt_embeds = True
 
     mamba_metadata_cls = KimiK3MambaMetadata
+    # Only the context forward resets a fresh slot's KDA state. A prefill row
+    # with no cached tokens starts from zero conv and recurrent state. A decode
+    # row reads the slot as it is.
+    resets_recurrent_state_in_context = True
     # Set from the environment in __init__; loaders that build the model without
     # it (modeling_v2 targets, checkpoint tests) inherit the defaults.
     _mxfp8_shared_expert: bool = False
@@ -2932,7 +2936,7 @@ class KimiLinearForCausalLM(
         self,
         model_config: ModelConfig,
         cfg: "PretrainedConfig",
-        spec_config: Optional["DecodingBaseConfig"],
+        spec_config: Optional["SpeculativeConfig"],
     ) -> None:
         """Validate helix preconditions and stage the dual-mapping swap.
 
@@ -3106,6 +3110,14 @@ class KimiLinearForCausalLM(
         routed to a path that cannot transfer the recurrent state.
         """
         return "PYTHON"
+
+    @staticmethod
+    def get_recurrent_state_dtype(
+        pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+    ) -> torch.dtype | None:
+        from ..modules.kimi_kda.cache_manager import get_kimi_state_dtype
+
+        return get_kimi_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)
 
     @staticmethod
     def get_recurrent_state_spec(

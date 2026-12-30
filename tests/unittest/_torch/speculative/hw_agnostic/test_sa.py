@@ -12,6 +12,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.suffix_automaton import SAConfig, SuffixAutomatonManager
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, SADecodingConfig
+from tensorrt_llm.mapping import Mapping
 
 # Repetitive prompt that encourages multi-token SA acceptance.
 SA_PROMPTS = [
@@ -241,7 +242,11 @@ def test_sa_never_gets_a_separate_draft_kv_cache():
     assert get_num_spec_layers(config) == 0
     # The extra tokens are the target's own reservation for the draft window.
     assert get_num_extra_kv_tokens(config) == 3
-    assert isinstance(get_spec_worker(config, model_config=None, mapping=None), SAWorker)
+    mapping = Mapping()
+    worker = get_spec_worker(config, model_config=None, mapping=mapping)
+    assert isinstance(worker, SAWorker)
+    # The worker keeps the mapping its non-finite check agrees over (Helix repurposes CP as TP in it).
+    assert worker.mapping is mapping
 
 
 class _FakeSARequest:

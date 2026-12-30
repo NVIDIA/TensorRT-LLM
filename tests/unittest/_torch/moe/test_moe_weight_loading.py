@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from _torch.moe import mxfp8_refit_test_utils as mxfp8
+from _torch.moe.moe_test_utils import MXFP8RefitTestUtils as mxfp8
 from _torch.moe.moe_test_utils import (
     finalize_moe_refit,
     make_nvfp4_alpha_module,
@@ -64,7 +64,7 @@ def _fused(weights, leaves=("w1", "w3", "w2")):
     return fused
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 @pytest.mark.parametrize(
     "bucket_order",
@@ -98,7 +98,7 @@ def test_mxfp8_bucketed_refit_matches_single_shot(bucket_order, backend):
     mxfp8.assert_matches(module, expected, bucket_order)
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 def test_mxfp8_repeated_finalize_is_noop(backend):
     """The RLHF finalize walk calls process_weights_after_loading AND
@@ -120,7 +120,7 @@ def test_mxfp8_repeated_finalize_is_noop(backend):
     mxfp8.assert_matches(module, expected, "after repeated finalize")
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 def test_mxfp8_pending_slots_drained_after_finalize(backend: mxfp8.Backend) -> None:
     """White-box check on the mechanism itself: staging arms the pending sets,
@@ -147,7 +147,7 @@ def test_mxfp8_pending_slots_drained_after_finalize(backend: mxfp8.Backend) -> N
     assert not impl._mxfp8_w2_sf_pending_slots
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 def test_mxfp8_two_sequential_refits_match_single_shot(backend):
     """A second full update_weights cycle must land on the same bytes as a
@@ -170,7 +170,7 @@ def test_mxfp8_two_sequential_refits_match_single_shot(backend):
     mxfp8.assert_matches(module, expected_b, "second refit")
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 @pytest.mark.parametrize("leaf", ["w1", "w3"])
 def test_mxfp8_single_projection_refit_after_finalize_matches_fresh_load(leaf, backend):
@@ -195,7 +195,7 @@ def test_mxfp8_single_projection_refit_after_finalize_matches_fresh_load(leaf, b
     mxfp8.assert_matches(module, expected, f"{leaf}-only refit after finalize")
 
 
-@mxfp8.requires_mxfp8_moe
+@mxfp8.requires_mxfp8_moe()
 @pytest.mark.parametrize("backend", mxfp8.BACKENDS)
 def test_mxfp8_fused_gate_up_proj_refit_matches_vanilla_load(backend):
     """A bucketed FUSED_GATE_UP_PROJ refit must produce the same weights and

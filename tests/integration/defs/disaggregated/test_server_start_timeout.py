@@ -24,7 +24,9 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from contextlib import suppress
+from typing import Any
 from unittest.mock import MagicMock
 
 import disagg_test_utils
@@ -35,6 +37,8 @@ from disagg_test_utils import (
     _start_etcd,
     resolve_server_start_timeout,
     terminate,
+    verify_cluster_info,
+    wait_for_disagg_server_cluster_state,
     wait_for_disagg_server_ready,
     wait_for_disagg_server_status,
     wait_for_port_released,
@@ -273,7 +277,7 @@ def test_shared_startup_deadline_carries_remaining_budget_across_phases(monkeypa
     clock = _patch_fake_clock(monkeypatch)
 
     async def _status_phase1_350s(
-        port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout=5
+        port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout=5, **_kwargs
     ):
         del port, min_ctx_workers, min_gen_workers, request_timeout
         if not ready:
@@ -351,7 +355,9 @@ def test_poll_disagg_server_caps_final_probe_and_wait_for_port_released_honors_t
     clock = _patch_fake_clock(monkeypatch)
     seen_timeouts: list[float] = []
 
-    async def _slow_unready(port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout=5):
+    async def _slow_unready(
+        port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout=5, **_kwargs
+    ):
         del port, ready, min_ctx_workers, min_gen_workers
         seen_timeouts.append(request_timeout)
         clock[0] += request_timeout
@@ -404,10 +410,419 @@ def test_http_status_probe_enforces_total_timeout_on_trickle_response() -> None:
                 assert isinstance(site._server, asyncio.Server) and site._server.sockets
                 port = site._server.sockets[0].getsockname()[1]
                 result = await disagg_test_utils._wait_for_disagg_server_status(
-                    port, ready=True, request_timeout=req_timeout
+                    port, ready=True, request_timeout=req_timeout, host="127.0.0.1"
                 )
                 assert result is expected
             finally:
                 await runner.cleanup()
 
     asyncio.run(_run())
+
+
+def test_wait_for_port_released_blocks_active_listener_and_allows_time_wait() -> None:
+    """The bind probe fails on a live listener but passes once only TIME_WAIT remains."""
+    import errno
+    import socket
+    import sys
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    accepted = None
+    try:
+        with pytest.raises(TimeoutError):
+            asyncio.run(wait_for_port_released(port, timeout=0.05, interval=0.02, host="127.0.0.1"))
+        client.connect(("127.0.0.1", port))
+        remote_ip, remote_port = client.getsockname()[:2]
+        accepted, _ = listener.accept()
+        local_ip, local_port = accepted.getsockname()[:2]
+        # The accepted socket closes first, so its endpoint lingers in
+        # TIME_WAIT on `port`; the SO_REUSEADDR probe still binds.
+        accepted.close()
+        accepted = None
+        listener.close()
+        client.settimeout(1.0)
+        assert client.recv(1) == b""
+        client.close()
+
+        # /proc/net/tcp state 06 (TCP_TIME_WAIT) on the exact loopback 4-tuple
+        # confirms the server endpoint is the one lingering.
+        def _hex_ip(ip: str) -> str:
+            return f"{int.from_bytes(socket.inet_aton(ip), sys.byteorder):08X}"
+
+        local = f"{_hex_ip(local_ip)}:{local_port:04X}"
+        remote = f"{_hex_ip(remote_ip)}:{remote_port:04X}"
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                with open("/proc/net/tcp") as f:
+                    rows = f.readlines()[1:]
+            except (FileNotFoundError, PermissionError) as exc:
+                pytest.skip(f"/proc/net/tcp is not readable: {exc}")
+            state = next(
+                (
+                    cols[3]
+                    for line in rows
+                    if len(cols := line.split()) >= 4 and cols[1] == local and cols[2] == remote
+                ),
+                None,
+            )
+            if state == "06":
+                break
+            assert time.monotonic() < deadline, (
+                f"server endpoint {local}->{remote} never entered TIME_WAIT (state={state})"
+            )
+            time.sleep(0.01)
+
+        # A plain bind without SO_REUSEADDR is still refused while TIME_WAIT lingers.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bare:
+            with pytest.raises(OSError) as excinfo:
+                bare.bind(("127.0.0.1", port))
+        assert excinfo.value.errno == errno.EADDRINUSE
+
+        assert (
+            asyncio.run(wait_for_port_released(port, timeout=1.0, interval=0.05, host="127.0.0.1"))
+            is True
+        )
+    finally:
+        if accepted is not None:
+            accepted.close()
+        client.close()
+        listener.close()
+
+
+def test_wait_for_disagg_server_ready_waits_for_router_server_lists() -> None:
+    """Readiness requires router server_lists, not only registered workers."""
+    from aiohttp import web
+
+    def _payload(
+        ready: bool,
+        cur_ctx: int,
+        cur_gen: int,
+        routed_ctx: int,
+        routed_gen: int,
+        min_ctx: int | None = None,
+        min_gen: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "is_ready": ready,
+            "current_workers": {
+                "context_servers": [{}] * cur_ctx,
+                "generation_servers": [{}] * cur_gen,
+            },
+            "server_lists": {
+                "context": [f"c{i}" for i in range(routed_ctx)],
+                "generation": [f"g{i}" for i in range(routed_gen)],
+            },
+        }
+        if min_ctx is not None and min_gen is not None:
+            payload["minimal_instances"] = {
+                "context_servers": min_ctx,
+                "generation_servers": min_gen,
+            }
+        return payload
+
+    async def _serve(
+        payloads: Sequence[dict[str, Any]],
+    ) -> tuple[int, web.AppRunner, dict[str, int]]:
+        counts = {"n": 0}
+
+        async def _handler(_request: web.Request) -> web.Response:
+            counts["n"] += 1
+            return web.json_response(payloads[min(counts["n"], len(payloads)) - 1])
+
+        app = web.Application()
+        app.router.add_get("/cluster_info", _handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        assert runner.addresses
+        port = runner.addresses[0][1]
+        return port, runner, counts
+
+    async def _run() -> None:
+        # GEN router lag: registered 2x2 but routed 2x1 is not ready.
+        port, runner, counts = await _serve([_payload(True, 2, 2, 2, 1)])
+        try:
+            assert (
+                await disagg_test_utils._wait_for_disagg_server_status(
+                    port, ready=True, min_ctx_workers=2, min_gen_workers=2, host="127.0.0.1"
+                )
+                is False
+            )
+            assert counts["n"] == 1
+            with pytest.raises(AssertionError, match="routed generation workers"):
+                await asyncio.to_thread(verify_cluster_info, True, 2, 2, port, host="127.0.0.1")
+        finally:
+            await runner.cleanup()
+
+        # CTX router lag: routed 1x2 stalls readiness the same way.
+        port, runner, counts = await _serve([_payload(True, 2, 2, 1, 2)])
+        try:
+            assert (
+                await disagg_test_utils._wait_for_disagg_server_status(
+                    port, ready=True, min_ctx_workers=2, min_gen_workers=2, host="127.0.0.1"
+                )
+                is False
+            )
+            assert counts["n"] == 1
+            with pytest.raises(AssertionError, match="routed context workers"):
+                await asyncio.to_thread(verify_cluster_info, True, 2, 2, port, host="127.0.0.1")
+        finally:
+            await runner.cleanup()
+
+        # The router catches up on the third poll: ready resolves and verify passes.
+        port, runner, counts = await _serve(
+            [_payload(True, 2, 2, 2, 1)] * 2 + [_payload(True, 2, 2, 2, 2)]
+        )
+        try:
+            ready = await wait_for_disagg_server_ready(
+                port,
+                timeout=5.0,
+                min_ctx_workers=2,
+                min_gen_workers=2,
+                interval=0.02,
+                host="127.0.0.1",
+            )
+            assert ready is True
+            assert counts["n"] == 3
+            await asyncio.to_thread(verify_cluster_info, True, 2, 2, port, host="127.0.0.1")
+        finally:
+            await runner.cleanup()
+
+        # ready=False without check_routed_workers only checks registration.
+        port, runner, counts = await _serve([_payload(False, 1, 1, 0, 0)])
+        try:
+            ready = await wait_for_disagg_server_status(
+                port,
+                min_ctx_workers=1,
+                min_gen_workers=1,
+                timeout=5.0,
+                interval=0.02,
+                host="127.0.0.1",
+            )
+            assert ready is True
+            assert counts["n"] == 1
+            await asyncio.to_thread(verify_cluster_info, False, 1, 1, port, host="127.0.0.1")
+        finally:
+            await runner.cleanup()
+
+        # check_routed_workers applies to ready=False waits too, and
+        # minimal_instances is asserted with role-specific fields.
+        port, runner, counts = await _serve(
+            [
+                _payload(False, 1, 1, 1, 0, min_ctx=2, min_gen=2),
+                _payload(False, 1, 1, 1, 1, min_ctx=2, min_gen=2),
+            ]
+        )
+        try:
+            ready = await wait_for_disagg_server_status(
+                port,
+                min_ctx_workers=1,
+                min_gen_workers=1,
+                timeout=5.0,
+                interval=0.02,
+                check_routed_workers=True,
+                host="127.0.0.1",
+            )
+            assert ready is True
+            assert counts["n"] == 2
+            await asyncio.to_thread(
+                verify_cluster_info,
+                False,
+                1,
+                1,
+                port,
+                check_routed_workers=True,
+                minimal_instances=(2, 2),
+                host="127.0.0.1",
+            )
+            with pytest.raises(AssertionError, match=r"minimal_instances\.context_servers"):
+                await asyncio.to_thread(
+                    verify_cluster_info,
+                    False,
+                    1,
+                    1,
+                    port,
+                    check_routed_workers=True,
+                    minimal_instances=(1, 2),
+                    host="127.0.0.1",
+                )
+            with pytest.raises(AssertionError, match=r"minimal_instances\.generation_servers"):
+                await asyncio.to_thread(
+                    verify_cluster_info,
+                    False,
+                    1,
+                    1,
+                    port,
+                    check_routed_workers=True,
+                    minimal_instances=(2, 1),
+                    host="127.0.0.1",
+                )
+        finally:
+            await runner.cleanup()
+
+        # Exact cluster state, one independently wrong condition per payload:
+        # a missing field never counts as 0, is_ready must match exactly, and
+        # registered/routed counts must match exactly.
+        port, runner, counts = await _serve(
+            [
+                _payload(True, 1, 0, 1, 0),
+                {k: v for k, v in _payload(False, 1, 0, 1, 0).items() if k != "is_ready"},
+                {
+                    "is_ready": False,
+                    "current_workers": {"context_servers": [{}]},
+                    "server_lists": {"context": ["c0"], "generation": []},
+                },
+                {
+                    "is_ready": False,
+                    "current_workers": {"context_servers": [{}], "generation_servers": []},
+                    "server_lists": {"context": ["c0"]},
+                },
+                _payload(False, 1, 1, 1, 0),
+                _payload(False, 1, 0, 1, 1),
+                _payload(False, 1, 0, 1, 0),
+            ]
+        )
+        try:
+            ready = await wait_for_disagg_server_cluster_state(
+                port,
+                ready=False,
+                ctx_workers=1,
+                gen_workers=0,
+                timeout=5.0,
+                interval=0.02,
+                host="127.0.0.1",
+            )
+            assert ready is True
+            assert counts["n"] == 7
+            await asyncio.to_thread(
+                verify_cluster_info, False, 1, 0, port, check_routed_workers=True, host="127.0.0.1"
+            )
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_minimal_instances_waits_for_routed_workers_and_verifies_minima(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """test_minimal_instances binds routed-worker and minimal_instances checks correctly."""
+    import test_auto_scaling
+
+    events: list[tuple] = []
+
+    def _live_wrapper() -> ProcessWrapper:
+        proc = MagicMock()
+        proc.poll.return_value = None
+        return ProcessWrapper(proc)
+
+    ctx_w1, ctx_w2 = _live_wrapper(), _live_wrapper()
+    gen_w1, gen_w2 = _live_wrapper(), _live_wrapper()
+    srv_w = _live_wrapper()
+
+    async def _status_poll(
+        port: int,
+        ready: bool,
+        min_ctx_workers: int = -1,
+        min_gen_workers: int = -1,
+        request_timeout: float = 5,
+        **kwargs: Any,
+    ) -> bool:
+        del port, request_timeout
+        events.append(("poll", ready, min_ctx_workers, min_gen_workers, dict(kwargs)))
+        return True
+
+    completion_calls = {"n": 0}
+
+    def _completion(*args: Any, **kwargs: Any) -> MagicMock:
+        del args, kwargs
+        completion_calls["n"] += 1
+        if completion_calls["n"] == 1:
+            events.append(("request_completion", "rejected"))
+            raise RuntimeError("Cluster is not ready")
+        events.append(("request_completion", "accepted"))
+        return MagicMock()
+
+    def _verify(
+        ready: bool,
+        ctx_workers: int = -1,
+        gen_workers: int = -1,
+        port: int = 0,
+        expected_code: int = 200,
+        **kwargs: Any,
+    ) -> None:
+        del expected_code
+        events.append(("verify", ready, ctx_workers, gen_workers, port, dict(kwargs)))
+
+    def _terminate(*args: Any, **kwargs: Any) -> None:
+        del kwargs
+        events.append(("terminate", args))
+
+    monkeypatch.setattr(
+        test_auto_scaling, "run_ctx_worker", MagicMock(side_effect=[ctx_w1, ctx_w2])
+    )
+    monkeypatch.setattr(
+        test_auto_scaling, "run_gen_worker", MagicMock(side_effect=[gen_w1, gen_w2])
+    )
+    monkeypatch.setattr(test_auto_scaling, "run_disagg_server", lambda *_a, **_kw: srv_w)
+    monkeypatch.setattr(test_auto_scaling, "request_completion", _completion)
+    monkeypatch.setattr(test_auto_scaling, "terminate", _terminate)
+    monkeypatch.setattr(test_auto_scaling, "verify_cluster_info", _verify)
+    monkeypatch.setattr(disagg_test_utils, "_wait_for_disagg_server_status", _status_poll)
+
+    asyncio.run(
+        test_auto_scaling.test_minimal_instances(
+            "dummy-model",
+            {"disagg_cluster": {}},
+            {"disagg_cluster": {}},
+            "round_robin",
+            (None, "http://localhost:1"),
+            1,
+            "/unused",
+        )
+    )
+
+    assert events == [
+        (
+            "poll",
+            False,
+            1,
+            1,
+            {
+                "check_routed_workers": True,
+                "expected_ready": None,
+                "exact_worker_counts": False,
+                "host": "localhost",
+            },
+        ),
+        (
+            "verify",
+            False,
+            1,
+            1,
+            1,
+            {"check_routed_workers": True, "minimal_instances": (2, 2)},
+        ),
+        ("request_completion", "rejected"),
+        (
+            "poll",
+            True,
+            2,
+            2,
+            {
+                "check_routed_workers": False,
+                "expected_ready": None,
+                "exact_worker_counts": False,
+                "host": "localhost",
+            },
+        ),
+        ("verify", True, 2, 2, 1, {}),
+        ("request_completion", "accepted"),
+        ("terminate", (ctx_w1, ctx_w2, gen_w1, gen_w2, srv_w)),
+    ]

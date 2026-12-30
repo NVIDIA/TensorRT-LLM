@@ -24,9 +24,15 @@ required under CUDA graph capture. Explicit ``seed``/``offset`` take precedence.
 
 Every op is ``@_compiler_disable``d to keep one clean Dynamo graph break per op
 instead of a per-call break from tracing flashinfer's lazy JIT bootstrap.
+
+Dtype contract: FlashInfer sampling kernels operate on ``float32`` logits /
+probabilities (except ``top_k_mask_logits_op``, which preserves
+``float32``/``float16``/``bfloat16``); ``softmax_op`` and
+``compute_probs_from_logits_op`` always return ``float32`` probabilities.
 """
 
 import threading
+import time
 from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, Union, cast
 
 import torch
@@ -450,6 +456,70 @@ def sample_from_logits_op(
     return sampling_from_probs_op(probs, seed=seed, offset=offset)
 
 
+_sampling_module_build: Optional[threading.Thread] = None
+
+
+def _build_sampling_module() -> None:
+    try:
+        flashinfer.sampling.get_sampling_module()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "flashinfer sampling module prewarm failed; it will be built "
+            f"lazily on first use. {type(e).__name__}: {e}"
+        )
+
+
+def _build_sampling_module_in_background(device: int) -> None:
+    start = time.perf_counter()
+    try:
+        torch.cuda.set_device(device)
+        flashinfer.sampling.get_sampling_module()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "flashinfer sampling module background build failed; the warmup "
+            f"builds it again. {type(e).__name__}: {e}"
+        )
+        return
+    logger.info(
+        f"flashinfer sampling module background build done in {time.perf_counter() - start:.1f}s"
+    )
+
+
+def start_sampling_module_build() -> None:
+    """Start the build of flashinfer's sampling kernels on a background thread.
+
+    The build does not use the model, so it can run while the model loads.
+    ``warmup_sampling_module`` waits for it. After a thread starts, later calls
+    do nothing. If the thread cannot start, the warmup builds the module.
+    If the executor creation fails, the build continues. Its nvcc jobs can
+    continue after the process exits.
+    """
+    global _sampling_module_build
+    if (
+        not IS_FLASHINFER_AVAILABLE
+        or _sampling_module_build is not None
+        or not torch.cuda.is_available()
+    ):
+        return
+    try:
+        build = threading.Thread(
+            target=_build_sampling_module_in_background,
+            # A new thread starts on CUDA device 0. Thus the thread gets the
+            # current device of the caller.
+            args=(torch.cuda.current_device(),),
+            name="flashinfer-sampling-build",
+            daemon=True,
+        )
+        build.start()
+    except RuntimeError as e:
+        logger.warning(
+            "flashinfer sampling module background build did not start; the "
+            f"warmup builds it. {type(e).__name__}: {e}"
+        )
+        return
+    _sampling_module_build = build
+
+
 @_compiler_disable
 def warmup_sampling_module() -> None:
     """Build flashinfer's sampling kernels now instead of on first use.
@@ -457,6 +527,7 @@ def warmup_sampling_module() -> None:
     flashinfer ships these kernels as source, so the first sampling call runs
     nvcc inline (~90s with a cold cache). Doing that inside the executor loop
     stalls the rank past the hang detector's threshold. Cheap no-op once built.
+    If ``start_sampling_module_build`` started a build, this waits for it first.
 
     Best-effort, like the neighbouring pre-JIT warmups: this runs ahead of every
     guard in ``warmup()``, so a broken JIT toolchain must not abort startup for
@@ -465,13 +536,9 @@ def warmup_sampling_module() -> None:
     """
     if not IS_FLASHINFER_AVAILABLE:
         return
-    try:
-        flashinfer.sampling.get_sampling_module()
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            "flashinfer sampling module prewarm failed; it will be built "
-            f"lazily on first use. {type(e).__name__}: {e}"
-        )
+    if _sampling_module_build is not None:
+        _sampling_module_build.join()
+    _build_sampling_module()
 
 
 _topk_module_ready: Optional[bool] = None

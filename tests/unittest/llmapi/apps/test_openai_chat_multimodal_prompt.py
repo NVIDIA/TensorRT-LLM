@@ -30,11 +30,31 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionResponse,
+    ChatCompletionResponseChoice,
+    ChatMessage,
+    UsageInfo,
+)
 from tensorrt_llm.serve.openai_server import OpenAIServer
 
 from .openai_server_stub import make_stub_openai_server
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _chat_response():
+    return ChatCompletionResponse(
+        model="test-vlm",
+        choices=[
+            ChatCompletionResponseChoice(
+                index=0,
+                message=ChatMessage(role="assistant", content="ok"),
+                finish_reason="stop",
+            )
+        ],
+        usage=UsageInfo(prompt_tokens=2, completion_tokens=1, total_tokens=3),
+    )
 
 
 def test_rendered_prompt_is_marked_as_templated():
@@ -113,9 +133,7 @@ def test_rendered_image_request_reaches_the_engine_marked_templated(tmp_path):
         tmp_path, "test-vlm", _StubModelConfig(), generate_async, tokenizer=tokenizer
     )
     server.await_disconnected = AsyncMock()
-    server._create_chat_response = AsyncMock(
-        return_value=SimpleNamespace(model_dump=lambda: {"ok": True})
-    )
+    server._create_chat_response = AsyncMock(return_value=_chat_response())
     app = FastAPI()
     app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
 
@@ -230,9 +248,7 @@ def _engine_inputs(
         assert isinstance(server.generator.args, SimpleNamespace)
         server.generator.args.guided_decoding_backend = "xgrammar"
     server.await_disconnected = AsyncMock()
-    server._create_chat_response = AsyncMock(
-        return_value=SimpleNamespace(model_dump=lambda: {"ok": True})
-    )
+    server._create_chat_response = AsyncMock(return_value=_chat_response())
     app = FastAPI()
     app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
     body = {
@@ -321,7 +337,7 @@ def test_a_prompt_with_an_image_uses_native_ids_only_when_processor_opts_in(
 
 def test_a_forced_tool_call_reaches_the_engine_as_text(tmp_path, test_vlm_placeholders):
     # The forced call's begin prefix is appended to the rendered text.
-    from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
+    from tensorrt_llm.serve.parsers.tool.tool_parser_factory import ToolParserFactory
 
     tokenizer = _RecordingTokenizer()
 
@@ -380,6 +396,8 @@ def test_the_engine_tokenizes_the_text_unless_the_native_renderers_ids_are_the_p
     ("modality", "option", "value"),
     [
         ("audio", "device", "cpu"),
+        ("video", "select_video_frames", None),
+        ("video", "decoded_memory_reserver", None),
         # Only the server can enable a seek, since a crafted file makes it slow.
         ("video", "enable_fast_seek", True),
         ("video", "enable_fast_seek", False),

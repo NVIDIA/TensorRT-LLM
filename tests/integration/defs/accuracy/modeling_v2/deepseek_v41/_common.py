@@ -12,8 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared harness for the deepseek_v41 modeling_v2 accuracy targets (DeepSeek-V4.1-Flash-NVFP4 on GB300, and the
-native DeepSeek-V4.1-Flash release on RTX PRO 6000).
+"""Shared harness for the DeepSeek-V4.1 modeling_v2 accuracy targets.
+
+GB300 uses DeepSeek-V4.1-Flash-1017-NVFP4, except cep2, which uses DeepSeek-V4.1-Flash-NVFP4. RTX PRO 6000
+uses the native DeepSeek-V4.1-Flash release.
 
 Every test here passes ``modeling_v2="require"`` to ``LLM``. Under ``"auto"`` a configuration that missed
 a target's criteria would quietly fall back to the built-in implementation, pass, and report the built-in's
@@ -23,11 +25,8 @@ The three targets are the roles of the prefill/decode-disaggregated deployments:
 attention DP + MoE EP2, no speculation) and the generation roles ``tep8_moe_tp4_ep2`` (TP8 attention, MoE
 tp4 x ep2, DSpark) and ``dep`` (TP = MoE EP = world + attention DP, DSpark, lm_head TP in ADP, at 8 or 32
 ranks). Each is gated here as an aggregated engine over the full GSM8K split, so that it runs both of its
-step kinds (chunked prefill and decode). The disaggregated pair (ctx dep2 + gen tep8, NIXL) was measured
-with the same evaluator and reaches 0.9196 flexible-extract (DSpark on, 1319 samples); the stock
-implementation scored 0.9158 +/- 0.0076 on the same pair, so the floor of the reference row
-(``references/gsm8k.yaml``, 90.05 = 0.9158 - 2 SE) holds for the target and the built-in model alike. The
-dep gates (8 and 32 ranks) read the same rows (same checkpoint, same evaluator, DSpark lossless).
+step kinds (chunked prefill and decode). The GSM8K gates use the same accuracy floor for both NVFP4 exports.
+The reference in ``references/gsm8k.yaml`` uses the FP8 Engram export and the same evaluator.
 
 ``dep`` at 32 ranks needs eight trays; no CI stage has that many GPUs for accuracy gates yet, so it runs in
 the multi-node QA list only. The dep8 DSpark gate runs the deployed generation engine (MegaMoE with static EPLB
@@ -80,7 +79,7 @@ _SCORES_FILTER = {"scores_filter": "exact_match,flexible-extract"}
 class _DeepseekV41Gate(LlmapiAccuracyTestHarness):
     # The reference rows (quant_algo MIXED_PRECISION, FP8 KV cache) live under this name.
     MODEL_NAME = "deepseek-ai/DeepSeek-V4.1-Flash"
-    MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash-NVFP4"
+    MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash-1017-NVFP4"
 
     # As in the deployed generation configs: decode selects with the hint-free self-sampling GVR top-k.
     SPARSE_ATTENTION_CONFIG = {"algorithm": "csa2", "enable_heuristic_topk": True}

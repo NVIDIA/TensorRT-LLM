@@ -472,6 +472,10 @@ def _glue_kernels():
                         value = slot * scale + (total % scale + offset) % scale
                 dst[dst_base + Int64(column)] = value
 
+    PageTableConvertKernel.kernel.set_name_prefix(
+        PageTableConvertKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
+
     class TableCopyKernel:
         """Copy many int32 ``[rows, columns]`` tables in one launch: one CTA per (row,
         table) of an int64 ``[tables, 6]`` descriptor table of (source, destination,
@@ -1343,6 +1347,10 @@ def _glue_kernels():
                 if key == Int32(_INT32_MAX):
                     key = Int32(-1)
                 indices_t[q, k] = key
+
+    FinalizeSelectionKernel.kernel.set_name_prefix(
+        FinalizeSelectionKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     class FinalizeShuffleSelectionKernel:
         """``FinalizeSelectionKernel``'s paged sort (same output) with the bitonic network in
@@ -2304,39 +2312,38 @@ def _glue_kernels():
                     sparse_t[q, column] = identifier
 
     class Namespace:
-        pass
+        def __init__(self) -> None:
+            self.cuda = cuda
+            self.cutlass = cutlass
+            self.cute = cute
+            self.llvm = llvm
+            self.T = T
+            self.dsl_user_op = dsl_user_op
+            self.SmemAllocator = SmemAllocator
+            self.make_ptr = make_ptr
+            self.griddepcontrol_wait = griddepcontrol_wait
+            self.griddepcontrol_launch_dependents = griddepcontrol_launch_dependents
+            self.bitcast_u32_f32 = bitcast_u32_f32
+            self.tensor1d = tensor1d
+            self.tensor2d = tensor2d
+            self.SwaRefreshKernel = SwaRefreshKernel
+            self.PageTableConvertKernel = PageTableConvertKernel
+            self.TableCopyKernel = TableCopyKernel
+            self.OwnerSlotsKernel = OwnerSlotsKernel
+            self.IndexerDescriptorsKernel = IndexerDescriptorsKernel
+            self.CandidateBlockPrefetchKernel = CandidateBlockPrefetchKernel
+            self.MaskLogitsKernel = MaskLogitsKernel
+            self.MaskPackedLogitsKernel = MaskPackedLogitsKernel
+            self.CandidateGatherKernel = CandidateGatherKernel
+            self.FinalizeSelectionKernel = FinalizeSelectionKernel
+            self.FinalizeShuffleSelectionKernel = FinalizeShuffleSelectionKernel
+            self.PackedSortFinalizeKernel = PackedSortFinalizeKernel
+            self.MapSelectionKernel = MapSelectionKernel
+            self.PrefixGatherKernel = PrefixGatherKernel
+            self.CandidateBlockMaxKernel = CandidateBlockMaxKernel
+            self.CandidateExpandKernel = CandidateExpandKernel
 
-    ns = Namespace()
-    ns.cuda = cuda
-    ns.cutlass = cutlass
-    ns.cute = cute
-    ns.llvm = llvm
-    ns.T = T
-    ns.dsl_user_op = dsl_user_op
-    ns.SmemAllocator = SmemAllocator
-    ns.make_ptr = make_ptr
-    ns.griddepcontrol_wait = griddepcontrol_wait
-    ns.griddepcontrol_launch_dependents = griddepcontrol_launch_dependents
-    ns.bitcast_u32_f32 = bitcast_u32_f32
-    ns.tensor1d = tensor1d
-    ns.tensor2d = tensor2d
-    ns.SwaRefreshKernel = SwaRefreshKernel
-    ns.PageTableConvertKernel = PageTableConvertKernel
-    ns.TableCopyKernel = TableCopyKernel
-    ns.OwnerSlotsKernel = OwnerSlotsKernel
-    ns.IndexerDescriptorsKernel = IndexerDescriptorsKernel
-    ns.CandidateBlockPrefetchKernel = CandidateBlockPrefetchKernel
-    ns.MaskLogitsKernel = MaskLogitsKernel
-    ns.MaskPackedLogitsKernel = MaskPackedLogitsKernel
-    ns.CandidateGatherKernel = CandidateGatherKernel
-    ns.FinalizeSelectionKernel = FinalizeSelectionKernel
-    ns.FinalizeShuffleSelectionKernel = FinalizeShuffleSelectionKernel
-    ns.PackedSortFinalizeKernel = PackedSortFinalizeKernel
-    ns.MapSelectionKernel = MapSelectionKernel
-    ns.PrefixGatherKernel = PrefixGatherKernel
-    ns.CandidateBlockMaxKernel = CandidateBlockMaxKernel
-    ns.CandidateExpandKernel = CandidateExpandKernel
-    return ns
+    return Namespace()
 
 
 # ----------------------------------------------------------------- host side
@@ -3215,7 +3222,7 @@ def map_selection_(
 
 # Tag written to metadata._csa2_shared_format when SM103 worklist staging owns the bank.
 _SM103_SHARED_FORMAT = "sm103_worklist"
-# GB300 crossover where 4-lane/key SM103 prefix gather beats 1-lane/key CuTe DSL.
+# Above this GB300 crossover, CuTe beats the narrow gather. Aligned buffers can still use 256-bit transfers.
 _SM103_PREFIX_GATHER_MAX_KEYS = 65536
 # GB300 crossover where selected-only MAIN decode saves more than the extra worklist launch.
 _SM103_SHARED_STAGE_MIN_MAIN_ROWS = 32768
@@ -3324,7 +3331,13 @@ def gather_prefix_keys_(
     _check(
         pages.data_ptr() % 16 == 0 and keys.data_ptr() % 16 == 0, "16-byte aligned pages and keys"
     )
-    ok_sm103 = int(descriptors.shape[0]) > 0 and total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS
+    # The launcher owns the wide kernel's minimum size. Only larger gathers require alignment here.
+    wide_aligned = (
+        pages.data_ptr() % 32 == 0 and keys.data_ptr() % 32 == 0 and valid.data_ptr() % 4 == 0
+    )
+    ok_sm103 = int(descriptors.shape[0]) > 0 and (
+        total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS or wide_aligned
+    )
     if ok_sm103 and page_size > 0 and sm103_aux_supported(pages.device.index):
         args = (pages, table, visible, descriptors, keys, scales, valid, rows_out)
         torch.ops.trtllm.csa2_prefix_gather_sm103(*args, int(page_size), int(max_positions))
@@ -5711,7 +5724,8 @@ def _cache_kernels():
         Each CTA decodes ``rows_per_cta`` destination rows of one query. CTA ``(q, 0)``
         also publishes the query's ``lengths`` entry (``max(counts[q], 1)``) and native
         ``indices``; CTA ``(0, 0)`` resets the scheduler counter and derives the
-        FP8 BMM scales. Each warp stages ``rows_per_cta // 4`` rows and issues all
+        FP8 BMM scales. Dynamic gen_fmha uses this reset on each replay.
+        Each warp stages ``rows_per_cta // 4`` rows and issues all
         their loads before converting any; each lane reads its sixteen channels with
         one payload and one scale load. With ``dedup``, rows
         whose ``refs`` entry names an anchor row are not staged and their indices
@@ -6689,6 +6703,7 @@ def _cache_kernels():
         scale; every launch records its scale in ``main_scales[1 - parity]``. CTA 0 also
         resets the scheduler counter and derives the FP8 BMM scales from the staging
         scales, which are final by the time this launch runs.
+        Dynamic attention can reuse this reset on each replay.
         """
 
         THREADS = 256
@@ -7513,6 +7528,10 @@ def _cache_kernels():
                     if (bitmap_t[word] & bit) == 0:
                         cute.arch.atomic_or(bitmap_t.iterator + word, bit)
 
+    StageScalesKernel.kernel.set_name_prefix(
+        StageScalesKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
+
     class StageScaleFinalizeKernel:
         """Turn the observed group-scale bitmaps into one power-of-two staging scale.
 
@@ -7698,26 +7717,25 @@ def _cache_kernels():
                 first = first + step * self.UNROLL
 
     class Namespace:
-        pass
+        def __init__(self) -> None:
+            self.mul_rn = mul_rn
+            self.fma_rn = fma_rn
+            self.QuantizeScatterKernel = QuantizeScatterKernel
+            self.QuantizeScatterVecKernel = QuantizeScatterVecKernel
+            self.GatherDequantKernel = GatherDequantKernel
+            self.ScatterPackedKernel = ScatterPackedKernel
+            self.StageCompactKernel = StageCompactKernel
+            self.StageDedupKernel = StageDedupKernel
+            self.StageDequantKernel = StageDequantKernel
+            self.SharedCompactKernel = SharedCompactKernel
+            self.SharedDecodeKernel = SharedDecodeKernel
+            self.SharedRowScaleKernel = SharedRowScaleKernel
+            self.SharedScaleKernel = SharedScaleKernel
+            self.StageScalesKernel = StageScalesKernel
+            self.StageScaleFinalizeKernel = StageScaleFinalizeKernel
+            self.StageQueryKernel = StageQueryKernel
 
-    ns = Namespace()
-    ns.mul_rn = mul_rn
-    ns.fma_rn = fma_rn
-    ns.QuantizeScatterKernel = QuantizeScatterKernel
-    ns.QuantizeScatterVecKernel = QuantizeScatterVecKernel
-    ns.GatherDequantKernel = GatherDequantKernel
-    ns.ScatterPackedKernel = ScatterPackedKernel
-    ns.StageCompactKernel = StageCompactKernel
-    ns.StageDedupKernel = StageDedupKernel
-    ns.StageDequantKernel = StageDequantKernel
-    ns.SharedCompactKernel = SharedCompactKernel
-    ns.SharedDecodeKernel = SharedDecodeKernel
-    ns.SharedRowScaleKernel = SharedRowScaleKernel
-    ns.SharedScaleKernel = SharedScaleKernel
-    ns.StageScalesKernel = StageScalesKernel
-    ns.StageScaleFinalizeKernel = StageScaleFinalizeKernel
-    ns.StageQueryKernel = StageQueryKernel
-    return ns
+    return Namespace()
 
 
 # ----------------------------------------------------------------- host side
@@ -8669,7 +8687,6 @@ def stage_selected_rows(
         staged = metadata._csa2_staged_scales
         slot = metadata.__dict__.get("_csa2_staged_slot", 0)
         use_pdl = _pdl()
-        early = bank_extra != 0
         fixup_q = fixup_scale = None
         if q_fixup is not None:
             fixup_q, fixup_scale = q_fixup
@@ -8735,10 +8752,10 @@ def stage_selected_rows(
             int(slot),
             float(softmax_scale),
             not need_compact,
-            bool(early),
-            bool(use_pdl),
-            fixup_q,
-            fixup_scale,
+            early_trigger=False,  # CUDA triggers the dependent when all CTAs exit.
+            pdl_wait=use_pdl,
+            q_fixup_target=fixup_q,
+            q_fixup_scale=fixup_scale,
         )
         metadata._csa2_staged_slot = 1 - slot
         metadata._csa2_staged_group = token

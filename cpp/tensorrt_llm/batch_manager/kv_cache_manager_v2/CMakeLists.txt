@@ -52,9 +52,9 @@ set(KV_CACHE_MANAGER_V2_SRCS
     kv_cache_manager_v2/lifeCycleRegistry.cpp
     kv_cache_manager_v2/utils/cudaContextScope.cpp
     kv_cache_manager_v2/utils/cudaEvent.cpp
-    kv_cache_manager_v2/utils/optionalGilRelease.cpp
     kv_cache_manager_v2/storage/config.cpp
     kv_cache_manager_v2/storage/core.cpp
+    kv_cache_manager_v2/storage/remoteIoPool.cpp
     kv_cache_manager_v2/storage/remoteMem.cpp
     kv_cache_manager_v2/storage/remoteTransfer.cpp
     kv_cache_manager_v2/storage/remoteTransferAgent.cpp

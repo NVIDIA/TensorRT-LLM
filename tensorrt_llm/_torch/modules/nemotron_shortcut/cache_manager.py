@@ -160,6 +160,21 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         )
         return view[:, : len(roles)]
 
+    def get_bf16_kv_buffers(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """BF16 K and V views in HND order, indexed by lifecycle slot."""
+        if self.dtype != DataType.BF16:
+            raise ValueError("BF16 K/V views require a BF16 KV cache")
+        local = self.layer_offsets[layer_idx]
+        heads = self.num_kv_heads_per_layer[local]
+        dim = self.head_dim_per_layer[local]
+        kv = self._get_view_by_role_and_layer(
+            layer_idx,
+            (Role.KEY, Role.VALUE),
+            dtype=torch.bfloat16,
+            page_shape=[heads, self.tokens_per_block, dim],
+        )
+        return kv[:, 0], kv[:, 1]
+
     def get_nvfp4_kv_buffers(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed K/V data and block scales in HND order, indexed by lifecycle slot."""
         if self.dtype != DataType.NVFP4:

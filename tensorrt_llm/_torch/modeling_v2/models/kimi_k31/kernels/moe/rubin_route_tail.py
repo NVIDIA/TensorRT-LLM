@@ -741,6 +741,54 @@ class K3RouteTailKernel(AdaptiveRouteMixin):
             use_pdl=True,
         )
 
+    @cute.jit
+    def launch_no_slot_map(
+        self,
+        m: Int32,
+        logits_addr: Int64,
+        bias_addr: Int64,
+        ids_addr: Int64,
+        vals_addr: Int64,
+        e2p_addr: Int64,
+        p2e_addr: Int64,
+        tile_expert_addr: Int64,
+        tile_limit_addr: Int64,
+        total_addr: Int64,
+        num_tiles_addr: Int64,
+        local_offset: Int32,
+        local_num: Int32,
+        scale_bits: Int64,
+        stream: cuda.CUstream,
+    ):
+        # Exact-arity non-adaptive entry point so eager CuTe DSL launches stay on the fast
+        # positional path (no argument rectification or per-call None adapter lookups), while
+        # ``__call__`` preserves full operand names, order, and Optional=None defaults.
+        self.__call__(
+            m,
+            logits_addr,
+            bias_addr,
+            ids_addr,
+            vals_addr,
+            e2p_addr,
+            p2e_addr,
+            tile_expert_addr,
+            tile_limit_addr,
+            total_addr,
+            num_tiles_addr,
+            local_offset,
+            local_num,
+            scale_bits,
+            stream,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
     @cute.kernel
     def kernel(
         self,
@@ -1332,6 +1380,35 @@ class K3RouteWideKernel(K3RouteTailKernel):
             use_pdl=True,
         )
 
+    @cute.jit
+    def launch_no_slot_map(
+        self,
+        m: Int32,
+        logits_addr: Int64,
+        bias_addr: Int64,
+        ids_addr: Int64,
+        vals_addr: Int64,
+        scale_bits: Int64,
+        stream: cuda.CUstream,
+    ):
+        self.__call__(
+            m,
+            logits_addr,
+            bias_addr,
+            ids_addr,
+            vals_addr,
+            scale_bits,
+            stream,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
     @cute.kernel
     def kernel(
         self,
@@ -1497,9 +1574,10 @@ def _compiled_tail(
     kernel = K3RouteTailKernel(
         num_ctas, num_warps, warps_per_token, with_sort, local_cap, num_slots
     )
+    entry = kernel if kernel.adaptive_route_experts > 0 else kernel.launch_no_slot_map
     dummy = Int64(1 << 20)
     return cute.compile(
-        kernel,
+        entry,
         Int32(num_ctas),
         *([dummy] * 10),
         Int32(0),
@@ -1605,8 +1683,10 @@ def run_k3_route_tail(
 @functools.cache
 def _compiled_wide(num_slots: int = 0) -> Any:
     dummy = Int64(1 << 20)
+    kernel = K3RouteWideKernel(num_slots)
+    entry = kernel if kernel.adaptive_route_experts > 0 else kernel.launch_no_slot_map
     return cute.compile(
-        K3RouteWideKernel(num_slots),
+        entry,
         Int32(MAX_M + 1),
         *([dummy] * 4),
         Int64(0),

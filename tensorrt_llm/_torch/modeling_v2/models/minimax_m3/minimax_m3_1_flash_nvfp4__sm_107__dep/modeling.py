@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph, ReturnRoutedExperts, Sleep
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, disable_v2_by_default
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
     dflash_merge as _dflash_merge,
@@ -22,8 +22,8 @@ from tensorrt_llm._torch.models.modeling_minimaxm3 import (
     get_text_config,
 )
 from tensorrt_llm._torch.modules import logits_processor as _logits_processor
+from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
 from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as _megamoe_op
-from tensorrt_llm._torch.moe.fused_moe.interface import MoESchedulerKind
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy, RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_flashinfer
 from tensorrt_llm._torch.speculative import dspark as _spec_dspark
@@ -36,7 +36,7 @@ from ..msa import engine as _msa_engine
 from ..ops import add_rmsnorm as _native_norm
 from ..ops import native_swiglu as _swiglu
 from ..ops import step_hooks as _step_hooks
-from ..ops.moe.megamoe_local import local_impl as _megamoe_local
+from ..routing import check_m31_dep_deployment
 from . import corun_band as _cb
 from . import drafter_mxfp8 as _mxd
 from . import gumbel_draft as _gumbel
@@ -55,16 +55,11 @@ from . import se_side as _ss
 from . import sfp_mc_fi as _sfp
 from . import shared_mxfp8 as _sm
 from . import softmax_mc as _softmax
-from . import tail as _tail
 from . import topp_det as _topp
-from .engagement import (
-    ARM_IDENTITIES,
-    arm_identity,
-    deployment_mismatch,
-    identity_lines,
-    moe_engagement,
-)
 from .m31_switches import m31_disabled
+from .moe import DepMoE
+from .norm_checks import flashinfer_norm_decline_reason
+from .weights import EXPERT_PARAMS_MAP, ExpertWeights, MoEWeightsSpec
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -281,9 +276,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
     (``sfp_mc_fi``, bitwise FlashInfer's sampling from probabilities), the DSpark ancestral draft loop's
     per-position gather, widening add and proposal store run in one launch each (DEP_MARKOV_GLUE, ``markov_glue``,
     bitwise the stock lines), the logits processor widens the vocabulary slice of the lm_head output in one
-    vectorized launch (DEP_LOGITS_WIDEN, ``logits_widen``, bitwise ``.float()``), on the MegaMoE local backend the MoE
-    layers' top-k reduce runs in the shared-expert add and, where that norm is FlashInfer's, the boundary add + RMSNorm
-    (DEP_TAIL, ``tail``, bitwise the stock tail), each layer boundary's add + RMSNorm hands the next qkv_proj its MXFP8
+    vectorized launch (DEP_LOGITS_WIDEN, ``logits_widen``, bitwise ``.float()``), the routed experts use the catalog
+    MegaMoE op on model-owned packed weights, each layer boundary's add + RMSNorm hands the next qkv_proj its MXFP8
     form (DEP_NORM_MXFP8, ``norm_mxfp8``, bitwise the stock norm and quantize), each MoE layer's post-attention
     add + RMSNorm writes its gate's replicated operand (DEP_ROUTER_OPERAND, ``router_operand``, bitwise the stock norm
     and ``torch.cat``) and its shared expert's gate_up_proj MXFP8 operand, the shared expert's SwiGLU writes its
@@ -295,14 +289,15 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
     qkv_proj / o_proj run the CuTe DSL MXFP8 GEMM at its pinned tuned tactic (DEP_PROJ_PIN,
     ``proj_pin``, bitwise the default tactic). With TRTLLM_M31_DISABLE_DEP_LC2=1 the outputs are bitwise the stock DEP
     deployment's when both run the same autotuner tactics. Construction refuses a deployment other than DEP on
-    MEGAMOE_CUTEDSL, and any of
-    the config's MoE layers (``get_moe_layer_ids``) whose implementation identity is not the arm's exact one
-    (``engagement.ARM_IDENTITIES``; the resolver's fallback is CutlassFusedMoE), then logs each rank's MoE identity.
+    MEGAMOE_CUTEDSL. Each routed layer uses the local runner unless it is disabled.
 
     Built only for a deployment that sets ``modeling_v2`` itself (``@disable_v2_by_default``).
     """
 
     runtime_hooks = dep_runtime_hooks()
+    opt_in_feature_checks = (ReturnRoutedExperts, Sleep)
+    sleep_blocked_reason = SymmWorkspace.CHECKPOINT_BLOCKED_REASON
+    _moe_factory = DepMoE
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):
         assert torch.cuda.get_device_capability() == _SM, (
@@ -310,11 +305,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
             f"{''.join(map(str, torch.cuda.get_device_capability()))}"
         )
         mapping = model_config.mapping
-        mismatch = deployment_mismatch(mapping, model_config.moe_backend)
-        if mismatch is not None:
-            raise NoTarget(
-                f"the MiniMax-M3.1 DEP target does not serve this deployment: {mismatch}"
-            )
+        # Direct construction also accepts mixed-case backend names.
+        check_m31_dep_deployment(mapping, str(model_config.moe_backend).upper())
         super().__init__(model_config)
         # The family's MSA backend in place of main's when the engine builds its step metadata (msa.engine).
         for layer in self.model.layers:
@@ -326,16 +318,24 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
                 "the MiniMax-M3.1 DEP target does not serve the attention-DP remote tail replay"
             )
         _, moe_layer_ids = get_moe_layer_ids(get_text_config(model_config.pretrained_config))
-        identities = moe_engagement(
-            self.model.layers,
-            moe_layer_ids,
-            MoESchedulerKind.FUSED_COMM,
-            # A runtime whose MoE resolution cannot select the MegaMoE local implementation builds the stock one
-            # whatever the switch says.
-            arm_identity() if _megamoe_local.is_registered() else ARM_IDENTITIES[False],
+        self._moe_layer_ids = tuple(moe_layer_ids)
+        if not self._moe_layer_ids:
+            raise NoTarget("MiniMax DEP requires routed layers")
+        for idx in self._moe_layer_ids:
+            if not isinstance(self.model.layers[idx].block_sparse_moe, DepMoE):
+                raise RuntimeError(f"MiniMax DEP layer {idx} has no routed expert implementation")
+        first = self.model.layers[self._moe_layer_ids[0]].block_sparse_moe
+        p = first.problem
+        self.moe_weights = ExpertWeights(
+            MoEWeightsSpec(p.hidden, p.intermediate, p.local_experts),
+            mapping.moe_ep_rank,
+            mapping.moe_ep_size,
+            self._moe_layer_ids,
         )
-        for line in identity_lines(mapping.rank, mapping.world_size, identities, _KERNEL):
-            logger.info(line)
+        logger.info(
+            f"[M3.1 DEP] rank {mapping.rank}/{mapping.world_size} MegaMoE x{len(self._moe_layer_ids)} "
+            f"local={first.local} kernel={_KERNEL} combine={first.problem.combine_format}"
+        )
         self._rank = mapping.rank
         self._hidden_size = get_text_config(model_config.pretrained_config).hidden_size
         self._lc2_layers = 0
@@ -345,21 +345,35 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         self._shared_gate_up = 0
         self._shared_down = 0
         self._corun_band_layers = 0
-        self._shared_plan_layers = 0
         self._se_side = (0, None, None)
         self._proj_pins = 0
         self._native_swiglu = 0
         self._mxdraft = (0, 0)
         self._plain_norms = 0
         self._dspark_glue = {}
-        self._pad_mask = _pad.PadMask(mapping.rank)
+        self._pad_mask = _pad.PadMask(mapping.moe_ep_rank)
         self._pad_layers = 0
         _install_sampler_overrides()
         self._dflash_merge = _dflash_merge.install(getattr(self, "draft_model", None))
 
+    def load_weights(
+        self,
+        weights: dict,
+        weight_mapper=None,
+        params_map: dict[str, str] | None = None,
+        allow_partial_loading: bool = False,
+    ) -> None:
+        # Let the text loader normalize compressed-tensors names and strip the
+        # optional language_model prefix before it groups the flat expert bank.
+        params_map = {**EXPERT_PARAMS_MAP, **(params_map or {})}
+        self.moe_weights.loaded = False
+        super().load_weights(weights, weight_mapper, params_map, allow_partial_loading)
+        if not self.moe_weights.loaded:
+            raise ValueError("MiniMax DEP found no routed expert weights in the checkpoint")
+
     def cache_derived_state(self) -> None:
         """The built-in model's derived state, then, once the weights are real and before the executor sizes its KV
-        pool, LC2's decode hooks with their o_proj hand-off, the tail, the boundary norms' qkv_proj hand-off, the
+        pool, LC2's decode hooks with their o_proj hand-off, the boundary norms' qkv_proj hand-off, the
         post-attention norms' gate operand, and the workspaces of LC2's split, OWN-T, the three hand-offs, both sampler
         overrides, the rejection override and the draw override on this rank's device. The hooks go on here, not in
         ``__init__``: with deferred weight creation a layer's MSA decode library exists only once ``create_weights`` has
@@ -370,14 +384,14 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         _native_norm.uninstall_plain(self.model.modules())
         self._lc2_layers = _lc2.install(self.model.layers)
         self._merge_layers = _mx.install(self.model.layers, _lc2.serves) if self._lc2_layers else 0
-        tail_a, tail_b = _tail.install(self.model.layers, self.model_config)
-        # The shared expert's placement by the MegaMoE backend's answers, on every MoE block the tail did not take too.
-        self._shared_plan_layers = _tail.install_shared_plan(self.model.layers)
+        # Bind after materialization in layer order on every rank, including GMS readers.
+        for idx in self._moe_layer_ids:
+            self.model.layers[idx].block_sparse_moe.bind(self.moe_weights)
         self._norm_sites = _nm.install(self.model.layers)
         self._router_sites = _ro.install(self.model.layers)
         self._shared_gate_up, self._shared_down = _sm.install(self.model.layers, _ro.is_site)
         # DEP_SE_SIDE: a collective across ranks; where it engages the co-run band widens to its own.
-        self._se_side = _ss.install(self.model.layers, _tail.serves)
+        self._se_side = _ss.install(self.model.layers)
         self._corun_band_layers = _cb.install(
             self.model.layers, _ss.CORUN_BAND if self._se_side[0] else _cb.DEFAULT_BAND
         )
@@ -395,9 +409,9 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         # them BF16.
         self._mxdraft = _mxd.install(draft)
         # NATIVE_ADD_RMSNORM: the target model's remaining FlashInfer fused add + RMSNorm calls (the norms no
-        # hand-off install took; tail.py's own check, so DEP_TAIL's form (b) still finds FlashInfer's kernel form).
+        # hand-off install took).
         self._plain_norms = _native_norm.install_plain(
-            self.model.modules(), _tail.flashinfer_norm_decline_reason
+            self.model.modules(), flashinfer_norm_decline_reason
         )
         # DEP_DSPARK_GLUE: the TP targets' DSpark drafter-glue set on the in-tree DSpark worker
         # (ops/dspark/dspark_glue_install; CUDA C++ ops, bitwise, the stock lines for any layout an op does not
@@ -441,12 +455,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
             if self._lc2_layers
             else ("off (TRTLLM_M31_DISABLE_DEP_LC2=1)" if not _lc2.DEP_LC2 else "not taken")
         )
-        tail = (
-            f"form (b) reduce + shared add + add-RMSNorm on {tail_b} layers, "
-            f"form (a) reduce + shared add on {tail_a} layers"
-            if tail_a or tail_b
-            else ("off (TRTLLM_M31_DISABLE_DEP_TAIL=1)" if not _tail.DEP_TAIL else "not installed")
-        ) + f"; shared-expert placement by the MegaMoE backend on {self._shared_plan_layers} layers"
         norm_handoff = (
             f"on {self._norm_sites} layer boundaries"
             if self._norm_sites
@@ -490,7 +498,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
             )
         )
         logger.info(
-            f"[M3.1 DEP] rank {self._rank}: hooks {hooks}; DEP_LC2 decode {lc2}; DEP_TAIL {tail}; "
+            f"[M3.1 DEP] rank {self._rank}: hooks {hooks}; DEP_LC2 decode {lc2}; "
             f"DEP_NORM_MXFP8 qkv_proj hand-off {norm_handoff}; "
             f"DEP_ROUTER_OPERAND gate operand from the post-attention norm {router_operand}; "
             f"DEP_SHARED_MXFP8 shared expert MXFP8 hand-offs {shared}; "

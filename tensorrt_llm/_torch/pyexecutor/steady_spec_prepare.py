@@ -17,10 +17,10 @@ step whose requests all join on the recorded metadata and padding rows (their fi
 the last token and the drafts from the host, no previous step to correct) is staged the same way
 (``admits``): the slab also carries those tokens, and the record then describes the joined batch.
 
-Whether a full pass qualifies is decided when it is recorded (``DecoderInputPreparer._record_steady_mtp``);
-a later step matches when it runs the recorded requests on the recorded slots and metadata. Any other step
-(batch or slot change, context rows, attention-DP dummies, multimodal, LoRA, guided decoding, beams, helix
-CP, warmup) takes the full pass, which records again when it qualifies.
+A dynamic batch must keep the graph metadata, bucket size and draft length. It requires zero-copy
+slabs and does not support MRoPE. New requests precede the requests that verify device drafts.
+The slab carries the new tokens and updated prompt lengths. Context rows, attention-DP dummies and
+incompatible layouts take the full pass. A mixed batch leaves the Engram refresh to the replay hook.
 
 With ``stage_rng`` (``RuntimeHooks.pack_spec_rng_uploads``) and zero-copy slabs the same kernel also writes the
 step's Philox state for sampling (``SpecMetadata.request_seeds`` / ``request_offsets`` / ``seeds`` /
@@ -31,7 +31,8 @@ the delivery changes.
 
 import types
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from functools import partial
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -44,6 +45,7 @@ from tensorrt_llm.logger import logger
 
 from ..attention.backends.interface import AttentionMetadata
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
+from ..host_completion import host_completion_event
 from ..speculative.spec_sampler_base import SampleStateTensorsSpec, StepOutputRows
 from .llm_request import get_draft_token_length
 
@@ -53,8 +55,15 @@ if TYPE_CHECKING:
     from .cuda_graph_runner import CUDAGraphRunner
     from .engine.runners.decoder.inputs import _SteadyStepInputs
     from .llm_request import LlmRequest
+    from .sampler import SampleStateTensors
 
-__all__ = ["SteadyMtpPrepare", "SteadyMtpRecord", "stage_steady_inputs", "steady_glue_enabled"]
+__all__ = [
+    "DynamicBatch",
+    "SteadyMtpPrepare",
+    "SteadyMtpRecord",
+    "stage_steady_inputs",
+    "steady_glue_enabled",
+]
 
 # Depth of the host slab ring.
 _RING = 3
@@ -104,6 +113,7 @@ _DECODE_STAGE_INT_ARGS = [
     *_STAGE_INT_ARGS,
     "nd_col_stride",
     "B_ALL",
+    "host_rows",
     "history_columns",
     "lookup_max",
     "pad_id",
@@ -230,7 +240,7 @@ def _steady_stage_kernel(
     do_not_specialize_on_alignment=_DECODE_STAGE_PTR_ARGS,
 )
 def _steady_decode_stage_kernel(
-    slab,  # int32 [slots (B) | positions (B_ALL*T) | kv lens (B_ALL, HAS_KV) | tokens (B*T, FROM_HOST) | prompt
+    slab,  # int32 [slots (B) | positions (B_ALL*T) | kv lens (B_ALL, HAS_KV) | tokens (host_rows*T) | prompt
     # lengths (B_ALL, HAS_PROMPT) | history rows (B) and seeds (4 x num_seeds) (GLUE and FROM_HOST)]
     # The previous step's next-step input tokens [>= T, num_slots, 1], drafts [num_slots, >= D] and
     # accepted-token counts [num_slots]; with BY_ROW its forward outputs, one row per request instead.
@@ -262,8 +272,9 @@ def _steady_decode_stage_kernel(
     seeds_out,  # int64 [B_ALL * T] SpecMetadata.seeds, one per logits row (HAS_RNG)
     offsets_out,  # int64 [B_ALL * T] SpecMetadata.offsets (HAS_RNG)
     rng_span,  # Philox offsets between a request's consecutive rows (_RNG_SLOT_SPAN)
-    B,  # requests verifying their previous drafts (FROM_HOST: their host drafts)
+    B,  # real requests, including any leading host rows
     B_ALL,  # B plus the CUDA graph padding rows after them
+    host_rows,  # Leading requests with host tokens, including all B requests for FROM_HOST.
     hook_pos,  # GLUE: the pre-replay hooks' positions [>= B_ALL * T]
     rows,  # GLUE: int64 Engram history row of each token
     lookup,  # GLUE: int64 compressed-token lookup table
@@ -286,6 +297,7 @@ def _steady_decode_stage_kernel(
     HAS_RNG: tl.constexpr,
     GLUE: tl.constexpr,
     FROM_HOST: tl.constexpr,
+    MIXED: tl.constexpr,
     BY_ROW: tl.constexpr,
     N_HEAD: tl.constexpr,
     MAX_NGRAM: tl.constexpr,
@@ -315,13 +327,17 @@ def _steady_decode_stage_kernel(
         kv_lens = tl.load(slab + B + B_ALL * T + i, mask=req, other=0)
         host_tokens += B_ALL
     if HAS_PROMPT:
-        prompt_lens = tl.load(host_tokens + B * T + i, mask=req, other=0)
+        prompt_lens = tl.load(host_tokens + host_rows * T + i, mask=req, other=0)
     if FROM_HOST:
         ids = tl.load(host_tokens + i, mask=real, other=0)
         # No previous step: zero offsets, and the previous-step indices stay unread.
         lens = tl.zeros([BLOCK], dtype=tl.int32)
         dval = tl.load(host_tokens + (i // D) * T + 1 + i % D, mask=drf, other=0)
     else:
+        if MIXED:
+            # The full pass packs previous indices densely, but offsets use batch order.
+            real = real & (r >= host_rows)
+            req_real = req_real & (i >= host_rows)
         slot_r = tl.load(slab + i, mask=req_real, other=0)
         # Where each row reads the previous step: its request's output row, or its slot.
         if BY_ROW:
@@ -337,9 +353,20 @@ def _steady_decode_stage_kernel(
         )
         lens = tl.load(new_lens + src, mask=real, other=0)
         lens_r = tl.load(new_lens + src_r, mask=req_real, other=T)
+        device_draft = drf
+        if MIXED:
+            device_draft = drf & (i >= host_rows * D)
         dval = tl.load(
-            next_drafts + src_d * nd_slot_stride + (i % D) * nd_col_stride, mask=drf, other=0
+            next_drafts + src_d * nd_slot_stride + (i % D) * nd_col_stride,
+            mask=device_draft,
+            other=0,
         )
+        if MIXED:
+            first = i < host_rows * T
+            ids = tl.where(first, tl.load(host_tokens + i, mask=first, other=0), ids)
+            first_draft = i < host_rows * D
+            drafts = tl.load(host_tokens + (i // D) * T + 1 + i % D, mask=first_draft, other=0)
+            dval = tl.where(first_draft, drafts, dval)
     if HAS_RNG:
         req_seed = tl.load(rng_slab + i, mask=req, other=0)
         req_offset = tl.load(rng_slab + B_ALL + i, mask=req, other=0)
@@ -405,12 +432,12 @@ def _steady_decode_stage_kernel(
         tl.store(mrope_positions + 2 * mrope_axis_stride + i, pos, mask=tok)
     tl.store(gather_ids + i, i, mask=tok)
     if not FROM_HOST:
-        tl.store(prev_pos_idx + i, slot, mask=real)
+        tl.store(prev_pos_idx + (i - host_rows * T), slot, mask=real)
     tl.store(prev_pos_offsets + i, lens, mask=tok)
     if FROM_HOST:
         tl.store(prev_kv_offsets + i, lens, mask=req)
     else:
-        tl.store(prev_batch_idx + i, slot_r, mask=req_real)
+        tl.store(prev_batch_idx + (i - host_rows), slot_r, mask=req_real)
         tl.store(prev_kv_offsets + i, lens_r - T, mask=req)
     if HAS_KV:
         tl.store(kv_lens_out + i, kv_lens, mask=req)
@@ -494,6 +521,7 @@ def stage_steady_inputs(
     hook_positions: torch.Tensor | None = None,
     engram: "DecodeRefreshPlan | None" = None,
     from_host: bool = False,
+    num_new: int | None = None,
     prompt_lens_cuda: torch.Tensor | None = None,
     num_seeds: int = 0,
     rows: "StepOutputRows | None" = None,
@@ -501,13 +529,13 @@ def stage_steady_inputs(
     """One launch of the steady staging kernel.
 
     Args:
-        slab: int32 [b + num_rows * t (+ num_rows with ``kv_lens_cuda``) (+ b * t with
-            ``from_host``) (+ num_rows with ``prompt_lens_cuda``) (+ b + 4 * num_seeds with
+        slab: int32 [b + num_rows * t (+ num_rows with ``kv_lens_cuda``) (+ t per host request)
+            (+ num_rows with ``prompt_lens_cuda``) (+ b + 4 * num_seeds with
             ``engram`` and ``from_host``)]: the sequence slots of the requests, the positions and
             the KV lengths of every row, each request's last token and drafts, the prompt lengths,
             and the joining requests' Engram history rows and seed cells; a device tensor or a
             pinned host tensor (read through its device mapping).
-        b: Number of requests verifying their previous drafts (with ``from_host``: their host drafts).
+        b: Number of real requests, including the leading requests with host drafts.
         t: Tokens per request (draft length + 1).
         new_tensors_device: The previous step's device sampler tensors (``new_tokens``
             [>= t, num_slots, 1], ``next_draft_tokens`` [num_slots, >= t - 1],
@@ -534,7 +562,8 @@ def stage_steady_inputs(
         from_host: The requests' first step: the tokens come from the slab, the previous-step
             offsets are zero and the previous-step indices are left as they are. With ``engram``
             the launch also writes the plan's row map and ``num_seeds`` history seed cells.
-        prompt_lens_cuda: ``TrtllmAttentionMetadata.prompt_lens_cuda`` (with ``from_host``) when
+        num_new: Number of leading host requests on a dynamic step. None for other steps.
+        prompt_lens_cuda: ``TrtllmAttentionMetadata.prompt_lens_cuda`` when
             the slab carries the prompt lengths.
         rows: The previous step's forward outputs for these requests in order, read instead of
             ``new_tensors_device`` (int32, at least ``t`` tokens and ``t - 1`` drafts per row).
@@ -621,7 +650,8 @@ def stage_steady_inputs(
             new_tensors_device.new_tokens_lens,
         )
     glue = engram is not None
-    assert (prompt_lens_cuda is None and not num_seeds) or from_host
+    assert not num_seeds or from_host
+    assert not num_new or (not from_host and not glue and rows is None and num_new < b)
     if glue:
         assert hook_positions is not None and num_rows == b and static_input_ids is not None
         history = engram.history
@@ -688,6 +718,7 @@ def stage_steady_inputs(
         rng_span,
         b,
         num_rows,
+        b if from_host else (num_new or 0),
         *glue_args,
         T=t,
         D=d,
@@ -698,6 +729,7 @@ def stage_steady_inputs(
         HAS_RNG=has_rng,
         GLUE=glue,
         FROM_HOST=from_host,
+        MIXED=num_new is not None,
         BY_ROW=rows is not None,
         BLOCK=block,
         **glue_constants,
@@ -741,8 +773,17 @@ class SteadyMtpRecord:
     seq_lens_kv_array: np.ndarray | None = None
     # The preparer's _SteadyStepInputs of the recorded batch.
     step_inputs: "_SteadyStepInputs | None" = None
+    # The first verification can use placeholders before the worker produces device drafts.
+    has_placeholder_drafts: bool = False
     # The Engram refresh its steady steps do in the staging launch (None: unknown yet, False: none).
     glue_plan: "DecodeRefreshPlan | bool | None" = None
+
+
+class DynamicBatch(NamedTuple):
+    """Real rows exclude graph padding. The first num_new rows have no device drafts."""
+
+    num_real: int
+    num_new: int
 
 
 class SteadyMtpPrepare:
@@ -760,8 +801,10 @@ class SteadyMtpPrepare:
         stage_rng: Whether the staging kernel also writes the step's Philox state.
         graph_runner: The CUDA graph runner whose Engram hook the staging launch may take over
             (with ``steady_decode_prepare``).
+        graph_tokens_per_step: Additional per-request token widths used by scheduled decode graphs.
         steady_decode_prepare: The model's ``steady_decode_prepare`` opt-in: the loads-first staging
             kernel, which can also read the previous step's output rows.
+        numa_local_pinned_buffers: Prefer the GPU's NUMA node for the pinned input and RNG slabs.
     """
 
     # With stage_rng: Philox offsets between a request's consecutive rows, and the pinned ring of the step's Philox
@@ -781,6 +824,8 @@ class SteadyMtpPrepare:
         stage_rng: bool = False,
         graph_runner: "CUDAGraphRunner | None" = None,
         steady_decode_prepare: bool = False,
+        graph_tokens_per_step: tuple[int, ...] = (),
+        numa_local_pinned_buffers: bool = False,
     ) -> None:
         self.record: SteadyMtpRecord | None = None
         self.use_mrope = use_mrope
@@ -820,8 +865,14 @@ class SteadyMtpPrepare:
         # With pinned memory the kernel reads the host slab through its device mapping (no H2D copy); otherwise
         # the slab goes through a device copy.
         self.zero_copy = prefer_pinned()
+        if numa_local_pinned_buffers:
+            from .numa_pinned import numa_pinned_zeros
+
+            host_zeros = partial(numa_pinned_zeros, enabled=True)
+        else:
+            host_zeros = torch.zeros
         self.host_slabs = [
-            torch.zeros(self.slab_capacity, dtype=torch.int32, pin_memory=self.zero_copy)
+            host_zeros(self.slab_capacity, dtype=torch.int32, pin_memory=self.zero_copy)
             for _ in range(_RING)
         ]
         self.host_views = [slab.numpy() for slab in self.host_slabs]
@@ -839,14 +890,16 @@ class SteadyMtpPrepare:
 
             self.rng_span = int(_RNG_SLOT_SPAN)
             self.host_rng_slabs = tuple(
-                torch.zeros(2 * max_requests, dtype=torch.int64, pin_memory=self.zero_copy)
+                host_zeros(2 * max_requests, dtype=torch.int64, pin_memory=self.zero_copy)
                 for _ in range(_RING)
             )
             self.host_rng_views = tuple(slab.numpy() for slab in self.host_rng_slabs)
         if self.block is not None:
-            self._warm_stage_kernel(max_tokens_per_step, has_static_inputs)
+            self._warm_stage_kernel(max_tokens_per_step, has_static_inputs, graph_tokens_per_step)
 
-    def _warm_stage_kernel(self, t: int, has_static_inputs: bool) -> None:
+    def _warm_stage_kernel(
+        self, t: int, has_static_inputs: bool, graph_tokens_per_step: tuple[int, ...]
+    ) -> None:
         """Compile the staging kernel variants the steady steps launch (same constexprs,
         unspecialized ints and alignments) with B = 0 launches, which read and write nothing."""
         if torch.cuda.is_current_stream_capturing():
@@ -921,6 +974,24 @@ class SteadyMtpPrepare:
             next_draft_tokens=dummy.view(1, 1),
             slots=(),
         )
+        if self.zero_copy and not self.use_mrope:
+            # Mixed steps specialize on width and stage KV and prompt lengths together.
+            # The host prefix length is a runtime argument, so zero rows suffice.
+            for width in sorted({t, *graph_tokens_per_step}):
+                for metadata in (dummy, None):
+                    mixed = dict(buffers, kv_lens_cuda=metadata, prompt_lens_cuda=metadata)
+                    for rng_kwargs in rng_variants:
+                        stage_steady_inputs(
+                            dummy,
+                            0,
+                            width,
+                            previous,
+                            **mixed,
+                            **static,
+                            **rng_kwargs,
+                            loads_first=True,
+                            num_new=0,
+                        )
         for from_host, by_row in ((False, None), (False, rows), (True, None)):
             variant = dict(
                 loads_first=True,
@@ -956,7 +1027,7 @@ class SteadyMtpPrepare:
         return self.record.tokens_per_step
 
     def invalidate(self) -> None:
-        """Drop the record (every full pass does, before it may record again)."""
+        """Discard the recorded layout before a full pass or a step without speculation."""
         self.record = None
 
     def record_batch(
@@ -974,6 +1045,7 @@ class SteadyMtpPrepare:
         static_tensors: dict[str, torch.Tensor] | None,
         num_padding: int = 0,
         step_inputs: "_SteadyStepInputs | None" = None,
+        has_placeholder_drafts: bool = False,
     ) -> None:
         """Record a full pass that prepared ``requests``, all verifying their previous device drafts
         (or all without a previous step on the device) but the last ``num_padding`` padding rows.
@@ -1006,20 +1078,6 @@ class SteadyMtpPrepare:
             # The first steady step skips the block-offset copy this pass made when nothing changed.
             attn_metadata.key_prepared_block_offsets()
         seq_lens_kv = np.asarray(attn_metadata.seq_lens_kv[:b].tolist(), dtype=np.int64)
-        padding = requests[num_real] if num_padding else None
-        padding_num_tokens = 0
-        padding_positions = padding_kv_lens = None
-        padding_num_cached = []
-        if padding is not None:
-            # A padding row has no previous step: positions from its last token, cache before it.
-            padding_num_tokens = padding.max_beam_num_tokens
-            past_seen = padding_num_tokens - 1
-            padding_positions = np.tile(
-                np.arange(past_seen, past_seen + tokens_per_step, dtype=np.int32), num_padding
-            )
-            cached = past_seen - padding.py_num_compressed_tokens
-            padding_num_cached = [cached] * num_padding
-            padding_kv_lens = cached + seq_lens_kv[num_real:]
         slots = [request.py_seq_slot for request in requests[:num_real]]
         self.record = SteadyMtpRecord(
             request_ids=[request.py_request_id for request in requests],
@@ -1035,15 +1093,71 @@ class SteadyMtpPrepare:
             attn_steady=attn_steady,
             static_ids=static_ids,
             static_pos=static_pos,
-            padding_request=padding,
-            num_padding=num_padding,
-            padding_num_tokens=padding_num_tokens,
-            padding_positions=padding_positions,
-            padding_num_cached=padding_num_cached,
-            padding_kv_lens=padding_kv_lens,
             slots_array=np.asarray(slots, dtype=np.int32),
-            seq_lens_kv_array=seq_lens_kv[:num_real],
+            seq_lens_kv_array=seq_lens_kv,
             step_inputs=step_inputs,
+            has_placeholder_drafts=has_placeholder_drafts,
+        )
+
+        self._update_padding(requests, num_real)
+
+    def _update_padding(self, requests: list["LlmRequest"], num_real: int) -> None:
+        rec = self.record
+        assert rec is not None and rec.seq_lens_kv_array is not None
+        num_padding = len(requests) - num_real
+        tokens_per_step = rec.tokens_per_step
+        seq_lens_kv = rec.seq_lens_kv_array
+        padding = requests[num_real] if num_padding else None
+        padding_num_tokens = 0
+        padding_positions = padding_kv_lens = None
+        padding_num_cached = []
+        if padding is not None:
+            # A padding row has no previous step: positions from its last token, cache before it.
+            padding_num_tokens = padding.max_beam_num_tokens
+            past_seen = padding_num_tokens - 1
+            padding_positions = np.tile(
+                np.arange(past_seen, past_seen + tokens_per_step, dtype=np.int32), num_padding
+            )
+            cached = past_seen - padding.py_num_compressed_tokens
+            padding_num_cached = [cached] * num_padding
+            padding_kv_lens = cached + seq_lens_kv[num_real:]
+        rec.padding_request = padding
+        rec.num_padding = num_padding
+        rec.padding_num_tokens = padding_num_tokens
+        rec.padding_positions = padding_positions
+        rec.padding_num_cached = padding_num_cached
+        rec.padding_kv_lens = padding_kv_lens
+
+    def _matching_record(
+        self,
+        requests: list["LlmRequest"],
+        attn_metadata: AttentionMetadata,
+        spec_metadata: "SpecMetadata | None",
+        runtime_draft_len: int,
+    ) -> SteadyMtpRecord | None:
+        """Return the record only for the same unpadded token layout and graph metadata."""
+        rec = self.record
+        if (
+            rec is None
+            or attn_metadata is not rec.attn_metadata
+            or spec_metadata is not rec.spec_metadata
+            or not attn_metadata.is_cuda_graph
+            or attn_metadata.padded_num_tokens is not None
+            or runtime_draft_len != rec.runtime_draft_len
+            or len(requests) != len(rec.request_ids)
+        ):
+            return None
+        return rec
+
+    @staticmethod
+    def _first_step(request: "LlmRequest", draft_len: int) -> bool:
+        """Check host tokens before admission or the leading rows of a mixed batch."""
+        return (
+            request.py_batch_idx is None
+            and request.py_seq_slot is not None
+            and not request.is_dummy
+            and request.py_multimodal_data is None
+            and get_draft_token_length(request) == draft_len
         )
 
     def matches(
@@ -1051,21 +1165,17 @@ class SteadyMtpPrepare:
         requests: list["LlmRequest"],
         attn_metadata: AttentionMetadata,
         spec_metadata: "SpecMetadata | None",
-        new_tensors_device: Any,
+        new_tensors_device: "SampleStateTensors | None",
         runtime_draft_len: int,
     ) -> bool:
         """Whether the generation-only batch ``requests`` is the recorded one, one step later."""
-        rec = self.record
+        rec = self._matching_record(requests, attn_metadata, spec_metadata, runtime_draft_len)
         if (
             rec is None
-            or attn_metadata is not rec.attn_metadata
-            or spec_metadata is not rec.spec_metadata
-            or not attn_metadata.is_cuda_graph
-            or runtime_draft_len != rec.runtime_draft_len
             or not isinstance(new_tensors_device, SampleStateTensorsSpec)
             or new_tensors_device.next_draft_tokens is None
             or new_tensors_device.new_tokens_lens is None
-            or len(requests) != len(rec.request_ids)
+            or requests[-1].py_request_id != rec.request_ids[-1]
             or not self._padding_matches(requests)
         ):
             return False
@@ -1087,32 +1197,102 @@ class SteadyMtpPrepare:
     ) -> bool:
         """Whether the generation-only batch ``requests`` joins on the recorded metadata and padding rows:
         each request's first step on this worker (no batch index yet) with every draft slot filled."""
-        rec = self.record
-        if (
-            rec is None
-            or attn_metadata is not rec.attn_metadata
-            or spec_metadata is not rec.spec_metadata
-            or not attn_metadata.is_cuda_graph
-            or runtime_draft_len != rec.runtime_draft_len
-            or len(requests) != len(rec.request_ids)
-            or not self._padding_matches(requests)
-        ):
+        rec = self._matching_record(requests, attn_metadata, spec_metadata, runtime_draft_len)
+        if rec is None or not self._padding_matches(requests):
             return False
         num_drafts = rec.tokens_per_step - 1
         return all(
-            request.py_batch_idx is None
-            and request.py_seq_slot is not None
-            and get_draft_token_length(request) == num_drafts
-            and self.request_qualifies(request)
+            self._first_step(request, num_drafts) and not request.py_needs_onehot_draft_probs
             for request in requests[: len(rec.slots)]
         )
 
-    def admit(self, requests: list["LlmRequest"]) -> None:
-        """Make the record describe ``requests``, which join on it (``admits``) this step."""
+    def matches_dynamic(
+        self,
+        requests: list["LlmRequest"],
+        attn_metadata: AttentionMetadata,
+        spec_metadata: "SpecMetadata",
+        new_tensors_device: "SampleStateTensors | None",
+        runtime_draft_len: int,
+    ) -> DynamicBatch | None:
+        """Match a generation batch in the same graph bucket without changing request state."""
+        rec = self._matching_record(requests, attn_metadata, spec_metadata, runtime_draft_len)
+        if (
+            rec is None
+            or not self.steady_decode_prepare
+            or not self.zero_copy
+            or self.use_mrope
+            or not isinstance(new_tensors_device, SampleStateTensorsSpec)
+            or new_tensors_device.new_tokens is None
+            or new_tensors_device.next_draft_tokens is None
+            or new_tensors_device.new_tokens_lens is None
+            or new_tensors_device.new_tokens.shape[0] < rec.tokens_per_step
+            or new_tensors_device.next_draft_tokens.shape[1] < rec.tokens_per_step - 1
+        ):
+            return None
+        num_real = len(requests)
+        padding = requests[-1]
+        if padding.is_cuda_graph_dummy:
+            if (
+                padding.is_attention_dp_dummy
+                or get_draft_token_length(padding) != rec.tokens_per_step - 1
+                or padding.py_needs_onehot_draft_probs
+            ):
+                return None
+            while num_real and requests[num_real - 1] is padding:
+                num_real -= 1
+        num_new = self._num_leading_first_steps(requests, num_real, rec.tokens_per_step - 1)
+        if num_new == num_real:
+            return None
+        num_slots = min(
+            new_tensors_device.new_tokens.shape[1],
+            new_tensors_device.next_draft_tokens.shape[0],
+            new_tensors_device.new_tokens_lens.shape[0],
+        )
+        # The first-step slots also index one-hot probabilities and the next sampler stores.
+        for request in requests[:num_new]:
+            if not 0 <= request.py_seq_slot < num_slots:
+                return None
+        for request in requests[num_new:num_real]:
+            slot = request.py_seq_slot
+            if (
+                slot is None
+                or not 0 <= slot < num_slots
+                or request.py_batch_idx != slot
+                or not self.request_qualifies(request)
+            ):
+                return None
+        return DynamicBatch(num_real, num_new)
+
+    def _num_leading_first_steps(
+        self, requests: list["LlmRequest"], num_real: int, draft_len: int
+    ) -> int:
+        """Count the leading first steps in PyExecutor order. The remaining rows must verify."""
+        num_new = 0
+        for request in requests:
+            if num_new == num_real or not self._first_step(request, draft_len):
+                break
+            num_new += 1
+        return num_new
+
+    def update_dynamic(self, requests: list["LlmRequest"], batch: DynamicBatch) -> None:
+        """Keep the graph layout and refresh its request-dependent fields."""
+        rec = self.record
+        assert rec is not None
+        if batch.num_real != len(rec.slots) or not self._padding_matches(requests):
+            self._update_padding(requests, batch.num_real)
+        self.admit(requests, batch.num_real)
+
+    def admit(self, requests: list["LlmRequest"], num_real: int | None = None) -> None:
+        """Refresh IDs, slots and prompt lengths after a full admission or a dynamic batch change."""
         rec = self.record
         rec.request_ids = [request.py_request_id for request in requests]
-        rec.slots = [request.py_seq_slot for request in requests[: len(rec.slots)]]
-        rec.slots_array = np.asarray(rec.slots, dtype=np.int32)
+        if num_real is None:
+            num_real = len(rec.slots)
+        rec.slots = [request.py_seq_slot for request in requests[:num_real]]
+        if rec.slots_array is not None and len(rec.slots_array) == num_real:
+            rec.slots_array[:] = rec.slots
+        else:
+            rec.slots_array = np.asarray(rec.slots, dtype=np.int32)
         rec.prompt_lengths = [request.py_prompt_len for request in requests]
         rec.glue_plan = None
 
@@ -1122,8 +1302,11 @@ class SteadyMtpPrepare:
         if not rec.num_padding:
             return True
         padding = rec.padding_request
-        return padding.max_beam_num_tokens == rec.padding_num_tokens and all(
-            request is padding for request in requests[len(rec.slots) :]
+        return (
+            padding.max_beam_num_tokens == rec.padding_num_tokens
+            and rec.padding_num_tokens - 1 - padding.py_num_compressed_tokens
+            == rec.padding_num_cached[0]
+            and all(request is padding for request in requests[len(rec.slots) :])
         )
 
     @staticmethod
@@ -1191,6 +1374,12 @@ class SteadyMtpPrepare:
             min(self.block, (free_words - len(rec.slots)) // 4),
         )
 
+    @staticmethod
+    def _pack_host_tokens(requests: list["LlmRequest"], tokens: np.ndarray) -> None:
+        """Pack the last token and drafts of each joining request into the slab."""
+        tokens[:, 0] = [request.get_last_tokens(0) for request in requests]
+        tokens[:, 1:] = [request.py_draft_tokens for request in requests]
+
     def stage(
         self,
         requests: list["LlmRequest"],
@@ -1201,6 +1390,7 @@ class SteadyMtpPrepare:
         rng_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         from_host: bool = False,
         copy_host_positions: bool = False,
+        dynamic: DynamicBatch | None = None,
     ) -> tuple[list[int], list[int], int, np.ndarray | None, bool]:
         """Write this step's device inputs (one slab write, one kernel launch).
 
@@ -1215,6 +1405,7 @@ class SteadyMtpPrepare:
             rng_buffers: ``SpecMetadata``'s (request_seeds, request_offsets, seeds, offsets).
             from_host: The requests joined this step (``admit``): their last token and drafts come
                 from the host, and nothing past their last token is cached.
+            dynamic: A changed batch with an optional prefix of new requests.
             copy_host_positions: Return a copy of the positions for host-side metadata.
 
         Returns:
@@ -1246,8 +1437,11 @@ class SteadyMtpPrepare:
             casting="unsafe",
         )
         # A verifying request's KV length assumes all its drafts accepted; the kernel corrects it.
-        num_cached_real = past_seen - compressed if from_host else past_seen + (t - compressed)
-        kv_lens_real = num_cached_real + rec.seq_lens_kv_array
+        num_new = dynamic.num_new if dynamic is not None else 0
+        host_rows = b if from_host else num_new
+        num_cached_real = past_seen - compressed
+        num_cached_real[host_rows:] += t
+        kv_lens_real = num_cached_real + rec.seq_lens_kv_array[:b]
         if rec.num_padding:
             positions[b * t :] = rec.padding_positions
         used = b + n
@@ -1256,16 +1450,16 @@ class SteadyMtpPrepare:
             if rec.num_padding:
                 view[used + b : used + num_rows] = rec.padding_kv_lens
             used += num_rows
-        prompt_staged = from_host and rec.attn_steady
+        prompt_staged = (from_host or dynamic is not None) and rec.attn_steady
         plan, num_seeds = None, 0
+        if host_rows:
+            tokens = view[used : used + host_rows * t].reshape(host_rows, t)
+            self._pack_host_tokens(requests[:host_rows], tokens)
+            used += host_rows * t
+        if prompt_staged:
+            view[used : used + num_rows] = rec.prompt_lengths
+            used += num_rows
         if from_host:
-            tokens = view[used : used + b * t].reshape(b, t)
-            tokens[:, 0] = [request.get_last_tokens(0) for request in requests[:b]]
-            tokens[:, 1:] = [request.py_draft_tokens for request in requests[:b]]
-            used += b * t
-            if prompt_staged:
-                view[used : used + num_rows] = rec.prompt_lengths
-                used += num_rows
             admission = self._admission_plan(rec, n, self.slab_capacity - used)
             if admission is not None:
                 plan, rows, cells = admission
@@ -1275,7 +1469,7 @@ class SteadyMtpPrepare:
                 for values in cells:
                     view[used : used + num_seeds] = values
                     used += num_seeds
-        else:
+        elif dynamic is None:
             plan = self._glue_plan(rec, n)
         assert used <= self.slab_capacity
         host_positions = positions.copy() if copy_host_positions else None
@@ -1297,7 +1491,7 @@ class SteadyMtpPrepare:
 
         stores_ready = getattr(new_tensors_device, "stores_ready", None)
         rows = None
-        if self.steady_decode_prepare and not from_host:
+        if self.steady_decode_prepare and not from_host and dynamic is None:
             rows = self._previous_rows(new_tensors_device, rec, t)
         if stores_ready is not None and rows is None and not from_host:
             # The kernel reads the stores, which the sampler's side stream updates.
@@ -1327,6 +1521,7 @@ class SteadyMtpPrepare:
             engram=plan,
             from_host=from_host,
             prompt_lens_cuda=attn_metadata.prompt_lens_cuda if prompt_staged else None,
+            num_new=num_new if dynamic is not None else None,
             num_seeds=num_seeds,
             rows=rows,
         )
@@ -1337,7 +1532,7 @@ class SteadyMtpPrepare:
         # itself) has run.
         event = self.slab_events[k]
         if event is None:
-            event = self.slab_events[k] = torch.cuda.Event()
+            event = self.slab_events[k] = host_completion_event("fence")
         event.record(current_cuda_stream())
         if stores_ready is not None and (rows is not None or from_host):
             # The replay overwrites the outputs the side stream's store update reads.
@@ -1368,13 +1563,12 @@ class SteadyMtpPrepare:
         return rows
 
     def prepare_attention(
-        self, attn_metadata: AttentionMetadata, kv_lens: list[int], admitted: bool = False
+        self, attn_metadata: AttentionMetadata, kv_lens: list[int], batch_changed: bool = False
     ) -> None:
-        """The attention metadata's prepare() of a staged step (``admitted``: one that ``admit``
-        re-keyed the record for, whose prompt lengths changed)."""
+        """Refresh prompt lengths when the batch changes, including when requests leave."""
         if self.record.attn_steady:
             attn_metadata.prepare_steady_decode_step(
-                kv_lens, self.record.prompt_lengths if admitted else None
+                kv_lens, self.record.prompt_lengths if batch_changed else None
             )
         else:
             attn_metadata.prepare()

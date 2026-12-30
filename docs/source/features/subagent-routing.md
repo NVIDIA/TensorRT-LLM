@@ -65,18 +65,94 @@ keeps such a turn queued, in arrival order, until its rank has a slot; requests
 behind it are still admitted. `kv_cache_routing_strict_affinity_max_wait_iters`
 bounds that wait in scheduler iterations (0, the default, waits without limit).
 
-With KV cache manager V2 and chunked prefill, the router can also keep long
-uncached prefills from holding the token budget while short turns wait. It
-estimates each turn's uncached prefill: the tokens added since the
-conversation's previous prompt, or the whole prompt for a first turn. The
-environment variable `TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` schedules a request
-estimated above that many tokens after the other context requests of each
-iteration, and `TLLM_V2_CTX_DEMOTE_MAX_ITERS` bounds how many consecutive
-iterations a request is demoted before it keeps its arrival order (0, the
-default, means no limit). Both default to off.
+### Weight cached prompt tokens and demote long prefills
+
+The following example enables two independent policies. Both are off by default.
+
+```yaml
+enable_attention_dp: true
+enable_chunked_prefill: true
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+attention_dp_config:
+  kv_cache_routing_conversation_affinity: true
+  kv_cache_routing_new_conv_placement: least_prefill
+  kv_cache_routing_cached_token_weight: 0.01
+  kv_cache_routing_cached_token_threshold: 24576
+scheduler_config:
+  context_demote_uncached_tokens: 24576
+  context_demote_max_iters: 24
+```
+
+**Rank placement.** The generic conversation router can account for cached
+or already processed tokens when choosing a rank with `least_prefill`.
+For each prompt whose **total** length exceeds
+`kv_cache_routing_cached_token_threshold` (default 0), it adds
+`floor(weight * max(0, prompt_length - pending_prefill))` to the pending work.
+For example, 32,768 cached tokens and eight pending tokens count as 335 at
+weight 0.01. The scheduler still sees eight uncached tokens. This does not
+move pinned conversations. The weight ranges from 0 (disabled) to 1.
+Model-specific routers such as Kimi K3.1 ignore these placement settings
+for cached tokens.
+
+**Context order.** With chunked prefill and KV cache manager V2, the
+scheduler demotes requests whose **estimated uncached** tokens exceed
+`context_demote_uncached_tokens`. After `context_demote_max_iters` consecutive
+demotions, the request regains its arrival order. Zero disables demotion for
+the threshold and removes the limit for the iteration count. Omit either
+field or set it to `null` to use the corresponding environment variable,
+`TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS` or `TLLM_V2_CTX_DEMOTE_MAX_ITERS`.
+Both variables default to zero.
+
+Estimates come from attention DP with conversation affinity or active
+work-aware routing. Disaggregated context workers without attention DP
+can probe the local prefix cache. Aggregated TP-only workers and the default
+and KV-cache-aware ADP routers do not supply these estimates.
+Requests without estimates are not demoted, but can wait behind an earlier
+prefill that has started. Without preemption or a completion reservation,
+started prefills take priority over new ones so they can finish and release
+their cache pages.
 
 Use `/v1/chat/completions` for both instance and ADP-rank affinity. The
 `/v1/completions` endpoint supports instance affinity only.
+
+## Active KV placement
+
+The conversation router can estimate how many prompt tokens each worker still
+holds. Set these options directly in the router mapping for the desired role.
+
+```yaml
+context_servers:
+  router:
+    type: conversation
+    active_kv_ttl_s: 60
+    active_kv_inflight_weight: 0.5
+```
+
+`active_kv_ttl_s` sets the maximum idle time in seconds since the last placement.
+Its default of `0` disables tracking. Both options accept finite nonnegative
+numbers. Sticky sessions keep their worker, and qualifying prefix matches
+keep their priority. When the router needs a least-loaded worker, it chooses
+the lowest score. The score adds normalized resident tokens to normalized
+in-flight requests multiplied by `active_kv_inflight_weight` (default `0.5`).
+Each count is divided by its average across eligible workers, with a minimum
+divisor of one. A weight of zero uses only the resident token estimate.
+
+Each child contributes its own resident tokens even when it follows a parent.
+A shorter turn on the same worker retains the previous peak until the entry
+expires. A failed turn does not contribute to that peak.
+
+The router keeps up to `max_sessions` sessions (default `100000`). Evicting
+the least recently used session also drops the resident token estimates of
+conversations last routed through it, including children pinned to a parent.
+Setting `max_sessions` to `0` disables resident token tracking. In-flight
+requests still count toward the score when `active_kv_ttl_s` is positive.
+
+For requests without a conversation or routing ID, a standalone router uses
+the session found by prefix matching or creates an implicit session. The
+coordinator counts each anonymous request separately and keeps up to
+`max_sessions` such entries. It drops the oldest anonymous entry at capacity
+without evicting a named session.
 
 ## Request headers
 

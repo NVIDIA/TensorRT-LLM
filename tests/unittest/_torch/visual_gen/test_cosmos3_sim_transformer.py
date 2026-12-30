@@ -36,7 +36,7 @@ from diffusers import FlowMatchEulerDiscreteScheduler
 from diffusers.utils.torch_utils import randn_tensor
 from utils.llm_data import get_checkpoint
 
-from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, RolloutSpec
+from tensorrt_llm._torch.visual_gen.cache import PagedRolloutKVCache, RolloutSpec
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionPipelineConfig,
     create_attention_metadata_state,
@@ -161,13 +161,13 @@ def model(request):
 
 
 def make_cache(model):
-    return BlockCausalKVCacheManager(
+    return PagedRolloutKVCache(
         num_layers=len(model.gen_layers),
         num_kv_heads=model.cache_kv_heads,
         head_dim=model.gen_layers[0].cross_attention.head_dim,
         dtype=DTYPE,
         tokens_per_page=32,
-        pool_tokens=BlockCausalKVCacheManager.pool_tokens_for(_ROLLOUT_SPEC, tokens_per_page=32),
+        pool_tokens=PagedRolloutKVCache.pool_tokens_for(_ROLLOUT_SPEC, tokens_per_page=32),
     )
 
 
@@ -199,8 +199,7 @@ def open_with_prompt(model, cache, text_len=TEXT_LEN):
 def cached_kv(cache, layer, start, stop):
     """Copies of the K and the V the cache holds at logical positions ``[start, stop)``."""
     buf = cache.kv_buffer(layer)
-    pos = torch.arange(start, stop, device=DEVICE)
-    page, slot = cache.table.long()[pos // cache.tokens_per_page], pos % cache.tokens_per_page
+    page, slot = (torch.from_numpy(x).to(DEVICE) for x in cache.locate(range(start, stop)))
     return buf[page, 0, :, slot].clone(), buf[page, 1, :, slot].clone()
 
 
@@ -1100,8 +1099,9 @@ def test_frame_size_warmup_did_not_run_is_served_without_graphs(model, monkeypat
     try:
         pipe.warmup()
         cache, captured = pipe._kv_cache, list(runner.graphs.values())
-        warmed_specs, warmed_metadata = list(cache._states), dict(cache.attention_metadata)
-        assert captured and len(warmed_specs) == 1 and warmed_metadata
+        warmed_specs = list(cache._states)
+        warmed_state_ptrs = {spec: state.device.data_ptr() for spec, state in cache._states.items()}
+        assert captured and len(warmed_specs) == 1 and warmed_state_ptrs
         assert reported == []
         warmed, _, _ = run_request(pipe, 9, seed=81)
 
@@ -1110,7 +1110,9 @@ def test_frame_size_warmup_did_not_run_is_served_without_graphs(model, monkeypat
             assert not left.is_open
             assert list(runner.graphs.values()) == captured, "an unwarmed size captured graphs"
             assert list(cache._states) == warmed_specs, "an unwarmed size's state was kept"
-            assert cache.attention_metadata == warmed_metadata
+            assert {
+                spec: state.device.data_ptr() for spec, state in cache._states.items()
+            } == warmed_state_ptrs
             assert_same_model_output(out, expected, label="unwarmed size without graphs")
         assert len(reported) == 1 and "without CUDA graphs" in reported[0]
         assert f"{W // 2 * VAE_SPATIAL}x{H * VAE_SPATIAL} frames" in reported[0]

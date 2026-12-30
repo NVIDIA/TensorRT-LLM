@@ -24,7 +24,7 @@ import jinja2
 import pytest
 
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
-from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 from tensorrt_llm.serve.postprocess_handlers import (
     ChatPostprocArgs,
     apply_reasoning_parser,

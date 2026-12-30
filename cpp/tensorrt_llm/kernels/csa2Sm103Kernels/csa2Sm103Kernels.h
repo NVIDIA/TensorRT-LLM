@@ -210,6 +210,10 @@ struct SharedDecodeWorklistParams
 /// Return whether SM103 CSA2 auxiliary kernels are compiled and runnable on the current GPU.
 bool isAuxSupported();
 
+//! Rotate and pack BF16 index queries [tokens, 32, 128] into E2M1 data and UE8M0 scales.
+void runIndexRopePack(void const* query, int32_t const* positions, float const* cosSin, int64_t numPositions,
+    void* packed, uint8_t* scales, int32_t tokens, cudaStream_t stream);
+
 /// Gather packed compressed prefix keys, scales, validity masks, and query-row bounds on SM103.
 void runPrefixGather(PrefixGatherParams const& params, cudaStream_t stream);
 

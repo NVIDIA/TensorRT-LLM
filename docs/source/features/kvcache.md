@@ -394,9 +394,13 @@ This isolation is enforced entirely by the block-key hash: the salt is mixed int
 
 ### Multimodal UUID Support for Cache Identification
 
-When working with multimodal models (e.g., vision-language models), the KV cache system needs to identify which cached blocks correspond to which multimodal inputs (images, videos, etc.). By default, the system uses content-based hashing to generate unique identifiers for each multimodal input. However, this approach has limitations for cache management across sessions, as the same content must be re-processed to generate the same hash.
+The KV cache and encoder cache use the same identity for each media item. When the server loads an encoded video, the identity uses the digest of the video bytes (`raw_bytes_hash`) and the sampling metadata, so re-encoding the video changes it. An image that TensorRT LLM decodes for an HTTP chat or Responses request or for an OpenEngine request, or that the Python API decodes from bytes, a URL or a file, is identified the same way, by the digest of its encoded bytes and its decoded format, so re-encoding the image changes it. An image returned by `load_image`, `async_load_image` or a Python prompt builder is an object that the caller can edit, so it is identified by its decoded pixels, and the same file has another identity there. The SMG gRPC service and the `image_url` input of the Triton `llmapi` backend also identify an image by its decoded pixels. A loaded audio item is identified by its decoded samples. Sending the same file by path or inline with the same decoder and processor settings produces the same identity.
 
-You can provide custom UUID strings for your multimodal data using the `multi_modal_uuids` parameter when creating requests. Both cache managers compute the item digest from **both** the UUID and content together for correctness. This also holds for embeddings attached with `multi_modal_embeddings`, whose content is the embedding rows together with any metadata passed with them, such as an image grid. V1 returns the original UUID in the KV cache event's `mm_keys[].hash` field when one is supplied. V2 always returns the derived digest in `mm_keys[].hash` and adds the original identity in the optional `mm_keys[].uuid` field.
+For decoded media supplied by the caller, preprocessing hashes the image, audio samples or video frames at submission. A `VideoData` that carries `raw_bytes_hash`, such as one returned by `load_video` or the Python prompt builders, is hashed by that digest and its sampling metadata instead of its frames, so editing its frames does not change the item digest. Editing image pixels, or the frames of a video without `raw_bytes_hash`, changes the digest.
+
+For aggregated and prefill requests with item digests, admission checks the handoff values and token runs. It rejects conflicting values and runs that are out of order or extend past the prompt. These checks apply with `kv_cache_config.enable_block_reuse` on or off. Admission compares token runs with the embedding mask only when the media payload includes that mask. A generation-only request uses its own media, attached embeddings or prepared item hashes. Prompt token IDs alone supply no media identity.
+
+You can optionally supply a UUID string for each item through `multi_modal_uuids`. Both caches compute the item digest from its content, its processing settings and any UUID you supply. For attached embeddings, the content includes the tensor bytes and item metadata such as an image grid. If the processing settings cannot be serialized, the item gets a random digest and shares no cache entries.
 
 **Usage Example:**
 
@@ -413,16 +417,17 @@ prompt = TextPrompt(
 
 **Key Features:**
 
-- **Cache Correctness**: When a UUID is provided, the cache key is computed from both the UUID and content together using `BLAKE3(UUID || Content)`. This ensures different content always produces different cache entries, even with the same UUID.
+- Changing the content or processing settings produces a different item digest even when the UUID stays the same.
 - **User Isolation**: Same content with different UUIDs produces different cache entries, enabling per-user or per-session cache isolation.
-- **Stable Event Identifiers**: `get_kv_cache_events()` returns the original UUID in V1's `hash` field. V2 returns the item digest in `hash` and the original UUID in the optional `uuid` field.
-- **Partial UUID Support**: You can provide UUIDs for some items and use `None` for others to fall back to content-only hashing.
+- A `cache_salt` scopes multimodal encoder cache entries as well as KV blocks.
+- **Stable Event Identifiers**: `get_kv_cache_events()` returns the original UUID in V1's `hash` field. V2 returns the item digest in `hash`. A worker that received the caller's UUID also includes it in `uuid`.
+- Use `None` for an individual item or omit `multi_modal_uuids` altogether to key those items by content and processing settings alone.
 - **Cross-Modality Support**: Different modalities (images, videos) can each have their own UUIDs.
 
 **UUID Format:**
 
 - Can be any string (e.g., "image-123", "user-session-img-a", database keys)
-- Original UUID strings are preserved in request metadata and returned in KV cache events
+- The worker processing the original media preserves its UUID strings for KV cache events
 
 V2 derives `mm_keys` directly from the cached token sequence. Each entry identifies a continuous multimodal segment within that block: `hash` is the item's digest, optional `uuid` is the externally supplied identity, and `start_offset` is the segment's first token offset within the item. An item spanning multiple blocks retains the same digest and UUID with increasing offsets. Text may separate segments of the same item. Items are processed in prompt order; one item cannot resume after another item has started. The item digest is distinct from `block_hash`, which also depends on the preceding token sequence. Clients that require the externally supplied identity must read `uuid`; truncating or otherwise deriving an identity from `hash` does not recover the UUID.
 
@@ -459,6 +464,13 @@ Before a block is evicted from GPU memory, it can optionally be offloaded to hos
 When offloading is enabled, `KvCacheConfig.cold_tier_offload_min_priority` controls which unreferenced blocks can be offloaded. Blocks below the threshold are discarded from GPU memory; blocks at or above it can move to a cold tier. The default threshold is 30. The old name, `secondary_offload_min_priority`, remains accepted as a deprecated alias.
 
 With the V2 KV cache manager, `host_cache_bind_to_gpu_numa_node: true` (prototype) allocates the host tier only on the GPU's host NUMA node, reclaiming page cache there instead of spilling to another node. When the binding cannot be honored, startup fails instead of falling back, for example when a GPU reports no host NUMA node or a node cannot hold the host tiers of all the ranks bound to it.
+
+The V2 KV cache manager also automatically enables internal block-granular deferred decode resize on eligible GPU-only configurations (`KVCacheManagerV2` and opted-in subclasses such as `CSA2CacheManager`, non-draft, `max_beam_width == 1`, `tokens_per_block > 1`, `enable_block_reuse: false`, no cache tier below GPU, `enable_kv_pool_rebalance: false`, `enable_swa_scratch_reuse: false`, and without KV sharing, helix CP, connectors, sparse offload, history-managing KV compression, or fresh-page fill), rounding decode capacity growth to block boundaries and deferring per-step history synchronization until the next block growth or exact per-lifecycle SWA stale-block boundary.
+
+In addition, V2 provides opt-in (default-off, prototype) `KvCacheConfig` options for remote donation selection and disaggregated admission preallocation:
+
+- `remote_cache_config.donor.ranks` (default `None`, prototype): restricts remote KV cache donation to the listed per-server MPI ranks (`mapping.rank`), skips donation on unlisted ranks, and adjusts automatic host-tier sizing to subtract only donating co-located ranks. When using `remote_cache_config.level.expected.num_donors`, set it to the count of donating ranks across all servers so capacity rendezvous does not wait on skipped ranks.
+- `disagg_gen_prealloc_tokens` (default `0`, prototype): preallocates extra tokens on disaggregated generation admission, consumes that credit across early decode steps (returning speculative `rewind_len` back to credit rather than shrinking preallocated blocks), falls back to the base target under tight GPU memory, and reclaims unused preallocated blocks on demand if another active or resuming request needs GPU pages or resume headroom. It is ignored with a one-time warning on generation workers when `enable_block_reuse: true` (the default), `pipeline_parallel_size > 1`, draft managers, helix CP, sparse KV offload, SWA scratch reuse, history-managing KV cache compression such as TriAttention, or a custom `prepare_disagg_gen_init` admission gate such as Kimi K3.1's decode headroom gate is active.
 
 Here is an [example](../../../examples/llm-api/llm_kv_cache_offloading.py) to show how to enable host offloading.
 
@@ -601,11 +613,21 @@ free on each node, and is published short when it does not fit; with
 `compact_host_memory: true` a node that refuses a chunk first gets
 reclaim-and-compact passes (one donor per node at a time), otherwise that is left
 to the job prolog. Every rank that shares a directory must use the same
-transport. Both move pages through a pinned host staging ring. A NIXL batch is
-waited for on the scheduling thread (up to `transfer_timeout_s`), so offloading
-to a NIXL level under host-memory pressure adds that wait to the step that
-evicts; fabric copies are queued on the caller's stream. The cost of the NIXL wait
-on decode step time has not been measured.
+transport.
+
+With the default lossless codec, TensorRT LLM copies KV pages directly between
+the GPU or host tier and mapped fabric memory. TensorRT LLM batches independent
+copies on the migration stream. It submits individual copies on legacy streams
+or if CUDA reports an unsupported operation or an invalid batch.
+
+Custom codecs use a pinned host staging buffer for encoding and decoding.
+Transfers between different fabric clients use this buffer to isolate read and
+write failures. The `staging_buffer_size` setting applies only when the manager
+allocates a staging buffer.
+
+NIXL transfers also use the staging buffer. In synchronous mode, the scheduling
+thread waits for each NIXL batch for up to `transfer_timeout_s`.
+This wait adds to the eviction time under host memory pressure.
 
 **Sizing.** The donors' published memory must cover the claims. A claimant splits
 `level.size` across layer groups (by the hot tier's split, or `level.pool_ratio`)
@@ -924,6 +946,17 @@ subscriber sends an empty delimiter frame plus an 8-byte big-endian start sequen
 receives each retained batch as `[delimiter, topic, seq, payload]`, terminated by a sentinel
 with an empty payload. Only the last ```buffer_steps``` batches are retained, so a replay
 can legitimately start above the requested sequence — that too is a gap.
+
+### Disaggregated completion reservation
+
+`kv_cache_config.enable_disagg_completion_reservation: true` reserves logical
+capacity for each admitted request to finish without allocating all pages early.
+It requires KV cache manager V2, `host_cache_size: 0`, no disk tier, beam width 1,
+one pipeline stage, and full attention on every layer. Context-only requests
+reserve prompt completion; full and generation-only requests also reserve decode
+growth. Later admissions wait behind a request deferred for capacity. See
+[Completion headroom on disaggregated servers](kv-cache-connector.md#completion-headroom-on-disaggregated-servers)
+for connector declarations and eligibility diagnostics.
 
 ### Deprecated Properties
 

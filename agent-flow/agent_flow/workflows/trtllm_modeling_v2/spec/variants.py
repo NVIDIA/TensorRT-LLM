@@ -26,7 +26,6 @@ other members.
 
 from __future__ import annotations
 
-import copy
 import re
 from typing import Any, Mapping
 
@@ -198,16 +197,6 @@ def validate_variants(
             errors.append(
                 f"'{where}' changes nothing: give it `runtime`, `llm_api_options` or `env`"
             )
-
-
-def _deep_merge(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    for key, value in overlay.items():
-        if isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
-            merged[key] = _deep_merge(merged[key], value)
-        else:
-            merged[key] = copy.deepcopy(value)
-    return merged
 
 
 def describe(data: Mapping[str, Any], name: str) -> str:

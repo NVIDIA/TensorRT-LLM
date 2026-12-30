@@ -9,6 +9,7 @@ import asyncio
 import base64
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -20,10 +21,10 @@ from transformers.video_utils import make_batched_videos
 
 pytest.importorskip("cv2")
 import cv2  # noqa: E402
+from blake3 import blake3
 
 from tensorrt_llm.inputs import media_io  # noqa: E402
 from tensorrt_llm.inputs.media_io import VideoMediaIO, _load_video_by_cv2  # noqa: E402
-from tensorrt_llm.inputs.multimodal import default_hasher  # noqa: E402
 from tensorrt_llm.inputs.multimodal_data import VideoData  # noqa: E402
 from tensorrt_llm.inputs.utils import (  # noqa: E402
     async_load_video,
@@ -230,6 +231,7 @@ def _sample_sparse_video(
     enable_fast_seek: bool = False,
     capture_options: str = "",
     raw_bytes_hash: str | None = None,
+    select_video_frames: media_io.VideoFrameSelector | None = None,
     **index: Any,
 ) -> tuple[VideoData, list[_SparseVideoCapture]]:
     frame_count = 1024
@@ -251,6 +253,7 @@ def _sample_sparse_video(
         cv2_backend=cv2.CAP_FFMPEG,
         raw_bytes_hash=raw_bytes_hash,
         decoded_memory_reserver=decoded_memory_reserver,
+        select_video_frames=select_video_frames,
         # Leave the option out to test the loader's default.
         **({"enable_fast_seek": True} if enable_fast_seek else {}),
     )
@@ -272,6 +275,22 @@ def test_sparse_seek_is_opt_in_and_matches_sequential_frames(
     assert (
         actual.metadata["frames_indices"] == expected.metadata["frames_indices"] == [0, 511, 1023]
     )
+    np.testing.assert_array_equal(actual.frames, expected.frames)
+
+
+def test_sparse_seek_decodes_the_frames_of_the_frame_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A model's plan can start after frame 0 and name one frame twice.
+    plan = [300, 300, 900]
+    expected, [sequential] = _sample_sparse_video(monkeypatch, select_video_frames=lambda *_: plan)
+    actual, [capture] = _sample_sparse_video(
+        monkeypatch, select_video_frames=lambda *_: plan, enable_fast_seek=True
+    )
+
+    assert sequential.seeks == []
+    assert capture.seeks == [300, 900]
+    assert capture.grabbed == [0, 1, 300, 900]
+    assert actual.metadata == expected.metadata
+    assert actual.metadata["frames_indices"] == plan
     np.testing.assert_array_equal(actual.frames, expected.frames)
 
 
@@ -456,7 +475,7 @@ def test_sparse_seek_mismatch_restarts_sequentially(
 def test_frames_kept_from_a_seek_get_their_own_cache_key(monkeypatch: pytest.MonkeyPatch) -> None:
     def key(**options: Any) -> str:
         video, _ = _sample_sparse_video(monkeypatch, raw_bytes_hash="ab" * 32, **options)
-        hasher = default_hasher()
+        hasher = blake3()
         video.update_hash(hasher)
         return hasher.hexdigest()
 
@@ -501,6 +520,106 @@ def test_np_format_returns_stacked_uint8_ndarray(sample_video_path: str) -> None
     assert video.frames.flags["C_CONTIGUOUS"]
 
 
+@pytest.mark.parametrize(
+    ("source_fps", "error"),
+    [(float("nan"), "FPS"), (0.0, "FPS"), (1e20, "FPS"), (1e-20, "duration")],
+)
+def test_invalid_container_clock_is_rejected_before_decode(
+    sample_video_path: str, source_fps: float, error: str
+) -> None:
+    capture = cv2.VideoCapture(sample_video_path)
+    forged = Mock(wraps=capture)
+    forged.get.side_effect = lambda key: source_fps if key == cv2.CAP_PROP_FPS else capture.get(key)
+    with (
+        patch.object(cv2, "VideoCapture", return_value=forged),
+        pytest.raises(ValueError, match=error),
+    ):
+        _load_video_by_cv2(sample_video_path)
+    forged.grab.assert_not_called()
+
+
+def test_large_video_rate_preserves_the_frame_cap() -> None:
+    select = media_io._select_video_frame_indices
+    assert select(300, 30, 2, 1e308, None) == select(300, 30, 2, 30, None) == [0, 299]
+
+
+def test_video_index_limit_precedes_sampling_without_a_byte_limit() -> None:
+    reserver = _ReservationLog()
+    with patch.object(media_io, "uniform_video_frame_indices") as uniform:
+        with pytest.raises(ValueError, match="index limit"):
+            media_io._select_video_frame_indices(
+                2**31 - 1, 30, -1, 30, None, decoded_memory_reserver=reserver
+            )
+        uniform.assert_not_called()
+
+    selector = Mock(return_value=[0] * 32769)
+    with pytest.raises(ValueError, match="index limit"):
+        media_io._select_video_frame_indices(
+            2**31 - 1, 30, -1, 30, selector, decoded_memory_reserver=reserver
+        )
+    selector.assert_called_once_with(2**31 - 1, 30, 32769)
+
+
+def test_video_without_memory_bounds_selects_all_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    capture = _SparseVideoCapture(40_000, None)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _: capture)
+    uniform = media_io.uniform_video_frame_indices
+    indices: list[int] = []
+
+    def sample(total: int, count: int) -> list[int]:
+        nonlocal indices
+        indices = uniform(total, count)
+        # Pass only the first index to the capture double.
+        return indices[:1]
+
+    monkeypatch.setattr(media_io, "uniform_video_frame_indices", sample)
+    video = _load_video_by_cv2("clip.mp4", num_frames=0, fps=0)
+    assert len(indices) == 40_000
+    assert all(index == position for position, index in enumerate(indices))
+    assert video.metadata["frames_indices"] == [0]
+
+
+def test_chat_video_uncapped_budget_allows_small_selection(sample_video_path: str) -> None:
+    from tensorrt_llm.serve.chat_utils import _make_media_io
+
+    capture = cv2.VideoCapture(sample_video_path)
+    long_clip = Mock(wraps=capture)
+    long_clip.get.side_effect = lambda key: (
+        36000 if key == cv2.CAP_PROP_FRAME_COUNT else capture.get(key)
+    )
+    selector = Mock(return_value=[0, 5, 10, 15])
+    loader = _make_media_io(
+        "video", None, {"video": {"num_frames": 0, "select_video_frames": selector}}
+    )
+    with patch.object(cv2, "VideoCapture", return_value=long_clip):
+        video = loader.load_file(sample_video_path)
+    selector.assert_called_once_with(36000, 30, 36000)
+    assert video.metadata["frames_indices"] == [0, 5, 10, 15]
+
+
+def test_video_limit_precedes_frame_selection(sample_video_path: str) -> None:
+    selector = Mock(return_value=[0])
+    with pytest.raises(ValueError, match="Decoded video frame buffers"):
+        _load_video_by_cv2(
+            sample_video_path,
+            num_frames=0,
+            fps=0,
+            max_decoded_frame_bytes=1,
+            select_video_frames=selector,
+        )
+    selector.assert_not_called()
+
+
+def test_descending_frame_selection_is_rejected_before_decode(sample_video_path: str) -> None:
+    capture = Mock(wraps=cv2.VideoCapture(sample_video_path))
+    with (
+        patch.object(cv2, "VideoCapture", return_value=capture),
+        pytest.raises(ValueError, match="ordered integers"),
+    ):
+        _load_video_by_cv2(sample_video_path, select_video_frames=lambda *_: [6, 2])
+    capture.grab.assert_not_called()
+
+
 def test_offline_video_default_and_explicit_tensor(sample_video_path: str) -> None:
     kwargs = dict(
         tokenizer=None,
@@ -518,6 +637,31 @@ def test_offline_video_default_and_explicit_tensor(sample_video_path: str) -> No
     assert isinstance(default.frames, np.ndarray) and default.frames.shape == (2, 64, 64, 3)
     assert default.frames.dtype == np.uint8
     assert isinstance(explicit.frames[0], torch.Tensor) and explicit.frames[0].shape == (3, 64, 64)
+
+
+def test_chat_video_url_applies_processor_sampling_before_decode(sample_video_path: str) -> None:
+    from transformers import AutoConfig
+    from transformers.models.gemma4.video_processing_gemma4 import Gemma4VideoProcessor
+
+    from tensorrt_llm._torch.models.modeling_gemma4mm import Gemma4InputProcessor
+    from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+
+    processor = object.__new__(Gemma4InputProcessor)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor())
+    encoded = base64.b64encode(Path(sample_video_path).read_bytes()).decode("ascii")
+    part = {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{encoded}"}}
+    _, media, _, _ = parse_chat_messages_coroutines(
+        [{"role": "user", "content": [part]}],
+        model_config=AutoConfig.for_model("gemma4"),
+        processor=processor,
+        mm_processor_kwargs={"videos_kwargs": {"num_frames": 4}},
+    )
+    capture = Mock(wraps=cv2.VideoCapture(sample_video_path))
+    with patch.object(cv2, "VideoCapture", return_value=capture):
+        mm_data, _ = asyncio.run(media)
+    assert mm_data is not None
+    assert mm_data["video"][0].metadata["frames_indices"] == [0, 5, 10, 15]
+    assert capture.retrieve.call_count == 4
 
 
 def test_pt_format_returns_list_of_chw_tensors(sample_video_path: str) -> None:
@@ -592,6 +736,24 @@ def test_decode_limit_is_checked_before_frame_stack_allocation(
             )
 
     allocate.assert_not_called()
+
+
+def test_decode_limit_uses_actual_frame_dimensions(sample_video_path: str) -> None:
+    capture = cv2.VideoCapture(sample_video_path)
+    unknown_size = Mock(wraps=capture)
+    unknown_size.get.side_effect = lambda key: (
+        0 if key in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT) else capture.get(key)
+    )
+    peak_bytes = 64 * 64 * 3 * 2
+    with (
+        patch.object(cv2, "VideoCapture", return_value=unknown_size),
+        patch.object(media_io.np, "empty", side_effect=AssertionError("frame stack")) as allocate,
+        pytest.raises(ValueError, match=f"require {peak_bytes} bytes"),
+    ):
+        _load_video_by_cv2(sample_video_path, num_frames=1, max_decoded_frame_bytes=peak_bytes - 1)
+
+    allocate.assert_not_called()
+    unknown_size.release.assert_called_once_with()
 
 
 def test_pt_decode_reserves_peak_then_commits_retained_bytes(sample_video_path: str) -> None:
@@ -710,6 +872,7 @@ def test_video_conversion_preserves_sequential_sampling(
 
 
 def test_truncated_numpy_video_owns_only_the_counted_frames(sample_video_path: str) -> None:
+    full = _load_video_by_cv2(sample_video_path, num_frames=-1, fps=-1)
     capture = cv2.VideoCapture(sample_video_path)
     get = capture.get
     committed = []
@@ -727,16 +890,29 @@ def test_truncated_numpy_video_owns_only_the_counted_frames(sample_video_path: s
     # Container metadata overstates the number of frames that actually decode.
     truncated = Mock(wraps=capture)
     truncated.get.side_effect = lambda key: 50 if key == cv2.CAP_PROP_FRAME_COUNT else get(key)
-    with patch.object(cv2, "VideoCapture", return_value=truncated):
-        video = _load_video_by_cv2(
-            sample_video_path,
-            num_frames=10,
-            fps=-1,
-            format="np",
-            decoded_memory_reserver=lambda _peak, _retained: _Reservation(),
-        )
 
-    assert 0 < len(video.frames) < 10
+    def select_frames(source_count: int, source_fps: float, frame_budget: int) -> list[int]:
+        truncated.grab.assert_not_called()
+        assert (source_count, source_fps, frame_budget) == (50, 30, 5)
+        return [2, 6, 6, 19, 33]
+
+    with patch.object(cv2, "VideoCapture", return_value=truncated):
+        video = VideoMediaIO(
+            num_frames=10,
+            fps=3,
+            select_video_frames=select_frames,
+            decoded_memory_reserver=lambda _peak, _retained: _Reservation(),
+        ).load_file(sample_video_path)
+
+    assert truncated.retrieve.call_count == 3
+    assert video.metadata == {
+        "total_num_frames": 50,
+        "fps": 30,
+        "duration": 50 / 30,
+        "video_backend": "opencv",
+        "frames_indices": [2, 6, 6, 19],
+    }
+    np.testing.assert_array_equal(video.frames, full.frames[[2, 6, 6, 19]])
     assert isinstance(video.frames, np.ndarray)
     assert video.frames.base is None
     assert committed == [video.frames.nbytes]
@@ -754,10 +930,16 @@ def test_offline_loaders_match_serve_video_hash(
 
     def digest(video: VideoData) -> str:
         """Hash the video data and sampling metadata."""
-        hasher = default_hasher()
+        hasher = blake3()
         video.update_hash(hasher)
         return hasher.hexdigest()
 
+    indices = [0, 2, 7, 15]
+
+    def select_frames(_source_count: int, _source_fps: float, _frame_budget: int) -> list[int]:
+        return indices
+
+    full = _load_video_by_cv2(sample_video_path, num_frames=-1, fps=-1)
     path = Path(sample_video_path)
     encoded = path.read_bytes()
     monkeypatch.setattr(media_io, "_MAX_RESPONSE_BYTES", len(encoded))
@@ -772,17 +954,22 @@ def test_offline_loaders_match_serve_video_hash(
             "tensorrt_llm.inputs.media_io._select_cv2_stream_buffered_backend", lambda: None
         )
 
-    serve = asyncio.run(VideoMediaIO(num_frames=10).async_load(source))
-    offline = load_video(source, num_frames=10)
-    offline_async = asyncio.run(async_load_video(source, num_frames=10))
+    serve = asyncio.run(
+        VideoMediaIO(num_frames=10, select_video_frames=select_frames).async_load(source)
+    )
+    offline = load_video(source, num_frames=10, select_video_frames=select_frames)
+    offline_async = asyncio.run(
+        async_load_video(source, num_frames=10, select_video_frames=select_frames)
+    )
 
     for video in (serve, offline, offline_async):
         assert isinstance(video.frames, np.ndarray)
         assert video.frames.dtype == np.uint8
-        assert video.frames.shape == (10, 64, 64, 3)
-        np.testing.assert_array_equal(video.frames, serve.frames)
+        assert video.frames.shape == (len(indices), 64, 64, 3)
+        np.testing.assert_array_equal(video.frames, full.frames[indices])
+        assert video.metadata["frames_indices"] == indices
         assert video.metadata == serve.metadata
-    assert serve.raw_bytes_hash == default_hasher(encoded).hexdigest()
+    assert serve.raw_bytes_hash == blake3(encoded).hexdigest()
     assert offline.raw_bytes_hash == serve.raw_bytes_hash
     assert offline_async.raw_bytes_hash == serve.raw_bytes_hash
     assert digest(offline) == digest(serve) == digest(offline_async)
@@ -855,7 +1042,11 @@ def test_oversized_video_bytes_are_rejected_before_hashing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(media_io, "_MAX_RESPONSE_BYTES", 4)
-    with patch.object(media_io, "blake3", side_effect=AssertionError("Oversized video was hashed")):
+    with patch.object(
+        media_io.MultimodalHasher,
+        "source_digest",
+        side_effect=AssertionError("Oversized video was hashed"),
+    ):
         with pytest.raises(ValueError, match="maximum allowed size"):
             VideoMediaIO().load_bytes(b"video")
 
@@ -873,7 +1064,11 @@ def test_oversized_base64_video_is_rejected(
     decoder = media_io.base64.b64decode
     with (
         patch.object(media_io.base64, "b64decode", wraps=decoder) as decode,
-        patch.object(media_io, "blake3", side_effect=AssertionError("Oversized video was hashed")),
+        patch.object(
+            media_io.MultimodalHasher,
+            "source_digest",
+            side_effect=AssertionError("Oversized video was hashed"),
+        ),
     ):
         with pytest.raises(ValueError, match="maximum allowed size"):
             if loader == "serve":

@@ -40,11 +40,18 @@ def _row_major(dtype, shape, align=None):
     )
 
 
+def _use_pdl(device):
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    return torch.cuda.get_device_capability(device) == (10, 3) and get_env_enable_pdl()
+
+
 class AcceptCommitKernel:
     """``accepted [n, K + 1] int32`` and ``num_accepted [n] int32`` of ``n`` generation requests (see the module
     doc); ``force`` is one of ``FORCE_*``."""
 
-    def __init__(self, slots: int, force: int):
+    def __init__(self, slots: int, force: int, pdl: bool = False):
+        self.pdl = pdl
         self.slots = slots
         self.force = force
 
@@ -88,7 +95,7 @@ class AcceptCommitKernel:
             counter_stride,
             slot_stride,
             pool_mask,
-        ).launch(grid=[1, 1, 1], block=[THREADS, 1, 1], stream=stream)
+        ).launch(grid=[1, 1, 1], block=[THREADS, 1, 1], use_pdl=self.pdl, stream=stream)
 
     @cute.kernel
     def kernel(
@@ -111,6 +118,9 @@ class AcceptCommitKernel:
         slot_stride: Int64,
         pool_mask: Int64,
     ):
+        if cutlass.const_expr(self.pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+            cute.arch.griddepcontrol_wait()
         tidx, _, _ = cute.arch.thread_idx()
         n = mNum.shape[0]
         K: cutlass.Constexpr = self.slots
@@ -150,6 +160,9 @@ class AcceptRecordKernel:
     """The KDA replay counts, the KV-length rewind and the drafter's ``kv_lens + 1`` of ``n`` generation requests
     (see the module doc)."""
 
+    def __init__(self, pdl: bool = False):
+        self.pdl = pdl
+
     @cute.jit
     def __call__(
         self,
@@ -162,7 +175,7 @@ class AcceptRecordKernel:
         stream,
     ):
         self.kernel(mNum, mState, mDummy, mPrev, mKvLens, mRewind).launch(
-            grid=[1, 1, 1], block=[THREADS, 1, 1], stream=stream
+            grid=[1, 1, 1], block=[THREADS, 1, 1], use_pdl=self.pdl, stream=stream
         )
 
     @cute.kernel
@@ -175,6 +188,9 @@ class AcceptRecordKernel:
         mKvLens: cute.Tensor,
         mRewind: cute.Tensor,
     ):
+        if cutlass.const_expr(self.pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+            cute.arch.griddepcontrol_wait()
         tidx, _, _ = cute.arch.thread_idx()
         n = mNum.shape[0]
         # current = prev[slots] for every request before any write (torch's gather, then index_put).
@@ -200,7 +216,8 @@ class DraftTailKernel:
     """The KV-length rewind of ``n`` generation requests (``rewind``) and the next input tokens of ``b``
     requests (see the module doc)."""
 
-    def __init__(self, width: int, drafts: int, rewind: bool):
+    def __init__(self, width: int, drafts: int, rewind: bool, pdl: bool = False):
+        self.pdl = pdl
         self.width = width
         self.drafts = drafts
         self.rewind = rewind
@@ -218,7 +235,7 @@ class DraftTailKernel:
         stream,
     ):
         self.kernel(mKvLens, mRewind, mAcc, mBatch, mNum, mDraft, mOut).launch(
-            grid=[1, 1, 1], block=[THREADS, 1, 1], stream=stream
+            grid=[1, 1, 1], block=[THREADS, 1, 1], use_pdl=self.pdl, stream=stream
         )
 
     @cute.kernel
@@ -232,6 +249,9 @@ class DraftTailKernel:
         mDraft: cute.Tensor,
         mOut: cute.Tensor,
     ):
+        if cutlass.const_expr(self.pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+            cute.arch.griddepcontrol_wait()
         tidx, _, _ = cute.arch.thread_idx()
         if cutlass.const_expr(self.rewind):
             for r in cutlass.range(tidx, mKvLens.shape[0], THREADS):
@@ -249,12 +269,23 @@ class DraftTailKernel:
 _OPTIONS = "--opt-level 2 --enable-tvm-ffi"
 
 
+AcceptCommitKernel.kernel.set_name_prefix(
+    AcceptCommitKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+AcceptRecordKernel.kernel.set_name_prefix(
+    AcceptRecordKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+DraftTailKernel.kernel.set_name_prefix(
+    DraftTailKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 @functools.cache
-def _compiled_commit(slots: int, force: int, draft_dtype: torch.dtype):
+def _compiled_commit(slots: int, force: int, draft_dtype: torch.dtype, pdl=False):
     n = cute.sym_int()
     pool = cute.sym_int()
     return cute.compile(
-        AcceptCommitKernel(slots, force),
+        AcceptCommitKernel(slots, force, pdl),
         _row_major(Int64, (n,)),
         _row_major(Int64, (n,)),
         _row_major(Int64, (n,)),
@@ -278,11 +309,11 @@ def _compiled_commit(slots: int, force: int, draft_dtype: torch.dtype):
 
 
 @functools.cache
-def _compiled_record(state_dtype: torch.dtype):
+def _compiled_record(state_dtype: torch.dtype, pdl=False):
     n = cute.sym_int()
     s = cute.sym_int()
     return cute.compile(
-        AcceptRecordKernel(),
+        AcceptRecordKernel(pdl),
         _row_major(Int32, (n,)),
         _row_major(_INTS[state_dtype], (n,)),
         _row_major(cutlass.Uint8, (n,)),
@@ -296,12 +327,12 @@ def _compiled_record(state_dtype: torch.dtype):
 
 
 @functools.cache
-def _compiled_tail(width: int, drafts: int, rewind: bool, batch_dtype: torch.dtype):
+def _compiled_tail(width: int, drafts: int, rewind: bool, batch_dtype: torch.dtype, pdl=False):
     n = cute.sym_int()
     b = cute.sym_int()
     rows = cute.sym_int()
     return cute.compile(
-        DraftTailKernel(width, drafts, rewind),
+        DraftTailKernel(width, drafts, rewind, pdl),
         _row_major(Int32, (n,)),
         _row_major(Int32, (n,)),
         _row_major(Int32, (rows, width)),
@@ -341,7 +372,7 @@ def accept_commit(
     n, slots = draft_tokens.shape
     if n == 0:
         return
-    _compiled_commit(slots, force, draft_tokens.dtype)(
+    _compiled_commit(slots, force, draft_tokens.dtype, _use_pdl(draft_tokens.device))(
         tau,
         bonus,
         greedy_tau,
@@ -373,7 +404,7 @@ def accept_record(
     """See :class:`AcceptRecordKernel`; updates ``prev_num_accepted`` and ``kv_lens``, writes ``rewind``."""
     if num_accepted.shape[0] == 0:
         return
-    _compiled_record(state_indices.dtype)(
+    _compiled_record(state_indices.dtype, _use_pdl(state_indices.device))(
         num_accepted, state_indices, is_dummy.view(torch.uint8), prev_num_accepted, kv_lens, rewind
     )
 
@@ -389,9 +420,13 @@ def draft_tail(
     apply_rewind: bool,
 ) -> None:
     """See :class:`DraftTailKernel`; updates ``kv_lens`` (``apply_rewind``), writes ``out``."""
-    _compiled_tail(accepted.shape[1], next_drafts.shape[1], apply_rewind, batch_rows.dtype)(
-        kv_lens, rewind, accepted, batch_rows, num_accepted, next_drafts, out
-    )
+    _compiled_tail(
+        accepted.shape[1],
+        next_drafts.shape[1],
+        apply_rewind,
+        batch_rows.dtype,
+        _use_pdl(accepted.device),
+    )(kv_lens, rewind, accepted, batch_rows, num_accepted, next_drafts, out)
 
 
 __all__ = [

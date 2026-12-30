@@ -23,7 +23,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from enum import Enum, IntEnum
 from functools import lru_cache, wraps
 from typing import (TYPE_CHECKING, Any, Callable, List, Literal, Optional,
-                    Tuple, TypeVar, cast)
+                    Protocol, Tuple, TypeVar, cast)
 
 import numpy as np
 import torch
@@ -213,9 +213,31 @@ def reduce_op_to_mpi(op: ReduceOp) -> MPI.Op:
     return _reduce_op_to_mpi_dict[op]
 
 
+class _ObjectSendHandle(Protocol):
+
+    def wait(self) -> object:
+        """Wait until the object send completes."""
+        ...
+
+
 class Distributed(ABC):
 
     if TYPE_CHECKING:
+
+        def isend(self,
+                  buf: np.ndarray,
+                  dest: int,
+                  tag: int = 0) -> "MPIRequest | dist.Work | None":
+            ...
+
+        def recv(self,
+                 buf: np.ndarray,
+                 src: int,
+                 tag: int = 0) -> np.ndarray | None:
+            ...
+
+        def send_object(self, obj: object, dest: int, tag: int = 0) -> None:
+            ...
 
         def recv_object(self, src: int, tag: int = 0) -> Any:
             ...
@@ -338,6 +360,18 @@ class Distributed(ABC):
     def tp_barrier(self):
         pass
 
+    def isend_object(self,
+                     obj: object,
+                     dest: int,
+                     tag: int = 0) -> Optional[_ObjectSendHandle]:
+        """Start sending a Python object on backends with point-to-point transport."""
+        raise NotImplementedError("This backend does not support object sends")
+
+    def recv_object(self, src: int, tag: int = 0) -> Any:
+        """Receive a Python object on backends with point-to-point transport."""
+        raise NotImplementedError(
+            "This backend does not support object receives")
+
     @abstractmethod
     def broadcast(self, obj, root=0, prefer_cpu=False):
         """Broadcast ``obj`` from ``root``.
@@ -410,6 +444,8 @@ class Distributed(ABC):
 
         This is used when both TP and CP parallelism are enabled (e.g., helix parallelism).
         First broadcasts within the TP group, then within the CP group.
+        ``root`` is reused as a local rank in each group. Use ``root=0`` for
+        the TP/CP leader; other values are not ranks in the combined mesh.
         """
         if self.tp_size > 1:
             obj = self.tp_broadcast(obj, root=root, **kwargs)
@@ -484,22 +520,38 @@ class Distributed(ABC):
         gathered = self.tp_allgather(vec.tolist(), small_payload=True)
         return np.asarray(gathered, dtype=np.int64).reshape(len(gathered), -1)
 
-    def cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def cp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
         """All-gather a fixed-size int64 vector across the CP group; rows are
-        ordered by CP rank."""
+        ordered by CP rank.
+
+        ``prefer_cpu`` keeps the gather on the CPU transport (see
+        :meth:`tp_allgather_int64`). Every rank must pass the same value.
+        """
         vec = np.asarray(values, dtype=np.int64).reshape(-1)
         gathered = self.cp_allgather(vec.tolist(), small_payload=True)
         return np.asarray(gathered, dtype=np.int64).reshape(len(gathered), -1)
 
-    def tp_cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def tp_cp_allgather_int64(self,
+                              values: ArrayLike,
+                              *,
+                              prefer_cpu: bool = False) -> np.ndarray:
         """Fixed-size int64 all-gather across TP x CP; rows are ordered like
-        :meth:`tp_cp_allgather` (tp-major, cp-minor)."""
+        :meth:`tp_cp_allgather` (tp-major, cp-minor).
+
+        ``prefer_cpu`` keeps both CP and TP gathers on the CPU transport so
+        error votes still run after a CUDA error.
+        """
         vec = np.asarray(values, dtype=np.int64).reshape(-1)
         n = vec.size
         if self.cp_size > 1:
-            vec = self.cp_allgather_int64(vec).reshape(-1)
+            vec = (self.cp_allgather_int64(vec, prefer_cpu=True)
+                   if prefer_cpu else self.cp_allgather_int64(vec)).reshape(-1)
         if self.tp_size > 1:
-            vec = self.tp_allgather_int64(vec).reshape(-1)
+            vec = (self.tp_allgather_int64(vec, prefer_cpu=True)
+                   if prefer_cpu else self.tp_allgather_int64(vec)).reshape(-1)
         return vec.reshape(-1, n)
 
     def broadcast_int64(self,
@@ -1299,7 +1351,11 @@ class MPIDist(Distributed):
         with self._record_mpi("tp_allgather_int64", "tp", payload=values):
             return self._allgather_int64_comm(self.tp_comm, values)
 
-    def cp_allgather_int64(self, values: ArrayLike) -> np.ndarray:
+    def cp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
+        # prefer_cpu is a no-op here: MPI buffer collectives are host-side.
         with self._record_mpi("cp_allgather_int64", "cp", payload=values):
             return self._allgather_int64_comm(self.cp_comm, values)
 
@@ -1872,9 +1928,6 @@ class TorchDist(Distributed):
 
     @log_op
     def broadcast(self, obj, root=0, prefer_cpu=False):
-        assert not (self.mapping.has_cp_ulysses() and self.mapping.has_tp()
-                    ), 'Unsupported mix of Ulysses CP and TP.'
-
         if mpi_disabled():
             # prefer_cpu: a long-parking collective must not hold a spinning
             # NCCL kernel on the GPU (see the base-class docstring) -- fall
@@ -1892,7 +1945,11 @@ class TorchDist(Distributed):
                 dist.broadcast_object_list(obj_list, src=root)
                 return obj_list[0]
 
+        # Only the subgroup fallback must choose between CP and TP. The
+        # world broadcast above reaches every rank in a mixed layout.
         if self.mapping.has_cp_ulysses():
+            assert not self.mapping.has_tp(
+            ), 'Unsupported mix of Ulysses CP and TP.'
             return self.cp_broadcast(obj, root)
         if self.mapping.has_tp():
             return self.tp_broadcast(obj, root)
@@ -1928,19 +1985,21 @@ class TorchDist(Distributed):
 
     @log_op
     def allgather(self, obj):
+        """Gather one object per rank over the world group.
+
+        Like MPIDist.allgather, every object, tensors included, goes through
+        the object collective (pickle, a size exchange and a byte gather), so
+        ranks may pass different kinds or shapes of payload. That costs more
+        than NCCL ``all_gather`` for a tensor; a hot path that gathers tensors
+        of one shape on every rank should call ``torch.distributed.all_gather``
+        on its process group instead.
+        """
         vote_pg = self._cuda_obj_pg("world")
-        if isinstance(obj, torch.Tensor):
-            output_list = [
-                torch.empty_like(obj) for _ in range(self.world_size)
-            ]
-            dist.all_gather(output_list, obj)
-            return output_list
-        elif vote_pg is not None:
+        if vote_pg is not None:
             return self._cuda_allgather_object(obj, vote_pg)
-        else:
-            obj_list = [None] * self.world_size
-            dist.all_gather_object(obj_list, obj)
-            return obj_list
+        obj_list = [None] * self.world_size
+        dist.all_gather_object(obj_list, obj)
+        return obj_list
 
     @log_op
     def barrier(self):
@@ -1963,10 +2022,20 @@ class TorchDist(Distributed):
 
     @log_op
     def recv(self, buf: np.ndarray, src, tag=0):
-        # in-place recv numpy buffer
-        tensor = torch.empty_like(torch.from_numpy(buf))
-        dist.recv(tensor, src=src, tag=tag)
-        return tensor.numpy()
+        """Receive into a writable NumPy buffer and return it."""
+        if not buf.flags.writeable:
+            raise ValueError("TorchDist.recv requires a writable NumPy buffer")
+
+        if buf.flags.c_contiguous:
+            # A contiguous singleton can still have a negative NumPy stride.
+            target = np.ndarray(buf.shape, dtype=buf.dtype, buffer=buf)
+        else:
+            target = np.empty(buf.shape, dtype=buf.dtype)
+
+        dist.recv(torch.from_numpy(target), src=src, tag=tag)
+        if not buf.flags.c_contiguous:
+            np.copyto(buf, target)
+        return buf
 
     @log_op
     def isend_tensor(self, tensor: torch.Tensor, dest, tag=0):
@@ -2093,6 +2162,21 @@ class TorchDist(Distributed):
                                    group=self.mapping.tp_group_pg)
             return output_list
 
+    def cp_allgather_int64(self,
+                           values: ArrayLike,
+                           *,
+                           prefer_cpu: bool = False) -> np.ndarray:
+        """Use the CP group's CPU backend for host-only votes."""
+        if not prefer_cpu:
+            return super().cp_allgather_int64(values)
+        group = self.mapping.cp_group_pg
+        vec = torch.from_numpy(
+            np.ascontiguousarray(
+                np.asarray(values, dtype=np.int64).reshape(-1)))
+        rows = [torch.empty_like(vec) for _ in range(group.size())]
+        dist.all_gather(rows, vec, group=group)
+        return torch.stack(rows).numpy()
+
     def tp_allgather_int64(self,
                            values: ArrayLike,
                            *,
@@ -2130,67 +2214,56 @@ class TorchDist(Distributed):
         return torch.stack(rows).numpy().astype(np.int64, copy=False).reshape(
             len(rows), -1)
 
+    def _subgroup_gather(self, obj, dim: str, dst: int):
+        # CUDA object helpers take a global rank. The public communicator
+        # and PyTorch's group_dst both take a rank within the subgroup.
+        if not isinstance(obj, torch.Tensor):
+            vote_pg = self._cuda_obj_pg(dim)
+            if vote_pg is not None:
+                return self._cuda_gather_object(
+                    obj, vote_pg, dist.get_global_rank(vote_pg, dst))
+
+        pg = getattr(self.mapping, f"{dim}_group_pg")
+        is_dst = dist.get_rank(pg) == dst
+        if isinstance(obj, torch.Tensor):
+            output = ([torch.empty_like(obj)
+                       for _ in range(pg.size())] if is_dst else None)
+            dist.gather(obj, output, group_dst=dst, group=pg)
+        else:
+            output = [None] * pg.size() if is_dst else None
+            dist.gather_object(obj, output, group_dst=dst, group=pg)
+        return output
+
+    def _subgroup_broadcast(self, obj, dim: str, root: int):
+        if not isinstance(obj, torch.Tensor):
+            vote_pg = self._cuda_obj_pg(dim)
+            if vote_pg is not None:
+                return self._cuda_broadcast_object(
+                    obj, vote_pg, dist.get_global_rank(vote_pg, root))
+
+        pg = getattr(self.mapping, f"{dim}_group_pg")
+        if isinstance(obj, torch.Tensor):
+            dist.broadcast(obj, group_src=root, group=pg)
+            return obj
+
+        items = [obj]
+        dist.broadcast_object_list(items,
+                                   group_src=root,
+                                   group=pg,
+                                   device=torch.device("cpu"))
+        return items[0]
+
     @log_op
     def tp_gather(self, obj, dst=0):
-        global_rank = torch.distributed.get_rank()
-        if isinstance(obj, torch.Tensor):
-            if global_rank == dst:
-                output_list = [
-                    torch.empty_like(obj)
-                    for _ in range(self.mapping.tp_group_pg.size())
-                ]
-            else:
-                output_list = None
-            dist.gather(obj,
-                        output_list,
-                        dst=dst,
-                        group=self.mapping.tp_group_pg)
-            return output_list
-        elif (vote_pg := self._cuda_obj_pg("tp")) is not None:
-            return self._cuda_gather_object(obj, vote_pg, dst)
-        else:
-            output_list = [None] * self.mapping.tp_group_pg.size()
-            if global_rank == dst:
-                output_list = [None] * self.mapping.tp_group_pg.size()
-            else:
-                output_list = None
-            dist.gather_object(obj,
-                               output_list,
-                               dst=dst,
-                               group=self.mapping.tp_group_pg)
-            return output_list
+        return self._subgroup_gather(obj, "tp", dst)
 
     @log_op
     def tp_broadcast(self, obj, root=0, **kwargs):
-        if isinstance(obj, torch.Tensor):
-            dist.broadcast(obj, src=root, group=self.mapping.tp_group_pg)
-            return obj
-        elif (vote_pg := self._cuda_obj_pg("tp")) is not None:
-            return self._cuda_broadcast_object(obj, vote_pg, root)
-        else:
-            ret = [obj]
-            torch.distributed.broadcast_object_list(
-                ret,
-                src=root,
-                group=self.mapping.tp_group_pg,
-                device=torch.device("cpu"))
-            return ret[0]
+        return self._subgroup_broadcast(obj, "tp", root)
 
     @log_op
     def cp_broadcast(self, obj, root=0, **kwargs):
-        if isinstance(obj, torch.Tensor):
-            dist.broadcast(obj, src=root, group=self.mapping.cp_group_pg)
-            return obj
-        elif (vote_pg := self._cuda_obj_pg("cp")) is not None:
-            return self._cuda_broadcast_object(obj, vote_pg, root)
-        else:
-            ret = [obj]
-            torch.distributed.broadcast_object_list(
-                ret,
-                src=root,
-                group=self.mapping.cp_group_pg,
-                device=torch.device("cpu"))
-            return ret[0]
+        return self._subgroup_broadcast(obj, "cp", root)
 
     @log_op
     def cp_allgather(self, obj, *, small_payload: bool = False):
@@ -2230,49 +2303,11 @@ class TorchDist(Distributed):
 
     @log_op
     def pp_gather(self, obj, dst=0):
-        global_rank = torch.distributed.get_rank()
-        if isinstance(obj, torch.Tensor):
-            if global_rank == dst:
-                output_list = [
-                    torch.empty_like(obj)
-                    for _ in range(self.mapping.pp_group_pg.size())
-                ]
-            else:
-                output_list = None
-            dist.gather(obj,
-                        output_list,
-                        dst=dst,
-                        group=self.mapping.pp_group_pg)
-            return output_list
-        elif (vote_pg := self._cuda_obj_pg("pp")) is not None:
-            return self._cuda_gather_object(obj, vote_pg, dst)
-        else:
-            output_list = [None] * self.mapping.pp_group_pg.size()
-            if global_rank == dst:
-                output_list = [None] * self.mapping.pp_group_pg.size()
-            else:
-                output_list = None
-            dist.gather_object(obj,
-                               output_list,
-                               dst=dst,
-                               group=self.mapping.pp_group_pg)
-            return output_list
+        return self._subgroup_gather(obj, "pp", dst)
 
     @log_op
     def pp_broadcast(self, obj, root=0):
-        if isinstance(obj, torch.Tensor):
-            dist.broadcast(obj, src=root, group=self.mapping.pp_group_pg)
-            return obj
-        elif (vote_pg := self._cuda_obj_pg("pp")) is not None:
-            return self._cuda_broadcast_object(obj, vote_pg, root)
-        else:
-            ret = [obj]
-            torch.distributed.broadcast_object_list(
-                ret,
-                src=root,
-                group=self.mapping.pp_group_pg,
-                device=torch.device("cpu"))
-            return ret[0]
+        return self._subgroup_broadcast(obj, "pp", root)
 
 
 class PPCommNCCL:

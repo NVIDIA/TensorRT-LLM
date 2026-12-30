@@ -36,6 +36,7 @@ from typing import Any, Dict, List, Optional, Union
 import openai
 import pytest
 import requests
+import torch
 import yaml
 from datasets import load_dataset
 from defs.common import single_host_ucx_env, wait_for_reported_addr
@@ -55,7 +56,7 @@ from tensorrt_llm.quantization import QuantAlgo
 
 from ..conftest import (get_device_count, get_sm_version, llm_models_root,
                         parametrize_with_ids, skip_no_hopper, skip_no_rubin,
-                        skip_pre_blackwell, skip_pre_hopper)
+                        skip_no_sm100f, skip_pre_blackwell, skip_pre_hopper)
 from ..trt_test_alternative import popen
 from .accuracy_core import (GSM8K, MMLU, QWEN3_5_4B_GSM8K_EVALUATOR_KWARGS,
                             GSM8KInferenceX, LlmapiAccuracyTestHarness,
@@ -279,6 +280,7 @@ def launch_disaggregated_llm(
     request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
     request_max_retries: Optional[int] = None,
     assert_worker_log_contains: str | None = None,
+    assert_gen_worker_log_contains: str | None = None,
     assert_worker_log_excludes: tuple[str, ...] = (),
     post_loading_readiness_timeout: int | None = None,
 ):
@@ -485,7 +487,9 @@ def launch_disaggregated_llm(
                          server_waiting_timeout)
 
     worker_log_paths = []
+    gen_worker_log_paths = []
     capture_worker_logs = bool(assert_worker_log_contains
+                               or assert_gen_worker_log_contains
                                or assert_worker_log_excludes)
 
     @contextlib.contextmanager
@@ -525,6 +529,9 @@ def launch_disaggregated_llm(
                                  errors="replace")
                         log_files.append(f)
                         worker_log_paths.append(log_path)
+                        if server_name == "gen" or server_name.startswith(
+                                "gen_"):
+                            gen_worker_log_paths.append(log_path)
                         proc = popen(args, env=env, stdout=f, stderr=f)
                     else:
                         proc = popen(args, env=env)
@@ -745,12 +752,19 @@ def launch_disaggregated_llm(
                 server_stack.close()
                 if body_succeeded:
                     marker_found = assert_worker_log_contains is None
+                    gen_marker_found = assert_gen_worker_log_contains is None
                     for log_path in worker_log_paths:
+                        is_gen_log = log_path in gen_worker_log_paths
                         with open(log_path, encoding="utf-8",
                                   errors="replace") as log_file:
                             for line in log_file:
                                 if assert_worker_log_contains is not None:
                                     marker_found |= assert_worker_log_contains in line
+                                if (is_gen_log
+                                        and assert_gen_worker_log_contains
+                                        is not None):
+                                    gen_marker_found |= (
+                                        assert_gen_worker_log_contains in line)
                                 for forbidden in assert_worker_log_excludes:
                                     assert forbidden not in line, (
                                         f"Worker {log_path} used a forbidden fallback: {line}"
@@ -758,6 +772,9 @@ def launch_disaggregated_llm(
                     assert marker_found, (
                         f"No worker logged {assert_worker_log_contains!r}; "
                         "the required transfer path was not exercised")
+                    assert gen_marker_found, (
+                        f"No generation worker logged {assert_gen_worker_log_contains!r}"
+                    )
 
 
 def _test_sparse_offload_long_context(
@@ -1307,6 +1324,13 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     MODEL_NAME = "deepseek-ai/DeepSeek-V3-Lite"
     MODEL_PATH = f"{llm_models_root()}/DeepSeek-V3-Lite/bf16"
 
+    @staticmethod
+    def _configure_mtp_kv_cache(ctx_server_config, gen_server_config):
+        # Leave room for cuBLAS, KV transfers and full-batch MTP logits on H100.
+        if "H100" in torch.cuda.get_device_name(0):
+            for config in (ctx_server_config, gen_server_config):
+                config["kv_cache_config"] = {"free_gpu_memory_fraction": 0.8}
+
     @pytest.mark.skip_less_device(2)
     @pytest.mark.skip_less_device_memory(60000)
     @skip_no_hopper
@@ -1444,6 +1468,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
         speculative_config = {"decoding_type": "MTP", "max_draft_len": 2}
         ctx_server_config["speculative_config"] = speculative_config
         gen_server_config["speculative_config"] = speculative_config
+        self._configure_mtp_kv_cache(ctx_server_config, gen_server_config)
         disaggregated_server_config = {
             "hostname": "localhost",
             "backend": "pytorch",
@@ -1577,6 +1602,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
             "transceiver_runtime": "PYTHON",
         }
         if mtp_nextn > 0:
+            self._configure_mtp_kv_cache(ctx_server_config, gen_server_config)
             ctx_server_config["speculative_config"] = {
                 "decoding_type": "MTP",
                 "max_draft_len": mtp_nextn
@@ -1986,7 +2012,7 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
             "kv_cache_config": kv_cache_config,
         }
         gen_server_config = {
-            "disable_overlap_scheduler": overlap_scheduler,
+            "disable_overlap_scheduler": not overlap_scheduler,
             "cuda_graph_config": None,
             "cache_transceiver_config": {
                 "backend": "DEFAULT",
@@ -2003,9 +2029,21 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             }
         }
-        with launch_disaggregated_llm(disaggregated_server_config,
-                                      ctx_server_config, gen_server_config,
-                                      self.MODEL_PATH) as llm:
+        expected_gen_scheduler = (
+            f"disable_overlap_scheduler={not overlap_scheduler}")
+        with launch_disaggregated_llm(
+                disaggregated_server_config,
+                ctx_server_config,
+                gen_server_config,
+                self.MODEL_PATH,
+                gen_extra_env={
+                    "TLLM_LOG_LEVEL": "info",
+                    "TLLM_LOG_LEVEL_BY_MODULE": "info:_torch",
+                },
+                assert_gen_worker_log_contains=expected_gen_scheduler,
+                assert_worker_log_excludes=(() if overlap_scheduler else (
+                    "disable_overlap_scheduler=False", )),
+        ) as llm:
             run_accuracy_test(llm, self.MODEL_NAME, ["MMLU", "GSM8K"])
 
     def _test_chunked_prefill_helper(self, *, ctx_pp: int):
@@ -2215,7 +2253,7 @@ class TestQwen3_8B(LlmapiAccuracyTestHarness):
             run_accuracy_test(llm, self.MODEL_NAME, ["MMLU"])
 
 
-@skip_pre_blackwell
+@skip_no_sm100f
 @pytest.mark.timeout(DEFAULT_TEST_TIMEOUT)
 class TestQwen3_8BDFlash(LlmapiAccuracyTestHarness):
     MODEL_NAME = "Qwen3/Qwen3-8B"
@@ -3200,18 +3238,18 @@ class TestDeepSeekV4FlashDSpark(LlmapiAccuracyTestHarness):
                 "num_instances": 1
             },
         }
-        # MegaMoE CuTe DSL builds its EP ProcessGroup by reusing MASTER_ADDR
-        # / MASTER_PORT when both are set (ensure_cutedsl_torch_distributed in
-        # tensorrt_llm/_torch/distributed/initialization.py), and only falls
-        # back to picking a free port when they are not. Under a launcher that
-        # exports them -- Slurm in CI -- the context and generation workers are
-        # two independent 4-rank jobs on one node that both inherit the *same*
-        # endpoint, so neither group ever forms: CI showed 68 failed bootstraps
-        # against a single host:port and the generation worker never
-        # registered. Hand each worker its own port so the two rendezvous
-        # cannot collide. The DeepGEMM sibling avoids this by requiring
-        # RANK/WORLD_SIZE to be set too before trusting the launcher's
-        # endpoint.
+        # Historically, MegaMoE CuTe DSL built its EP ProcessGroup by reusing
+        # MASTER_ADDR / MASTER_PORT when both were set, so under Slurm in CI
+        # two independent 4-rank context/generation workers on one node
+        # collided on the inherited endpoint (68 failed bootstraps, and the
+        # generation worker never registered). Both CuTe DSL and DeepGEMM
+        # (`ensure_cutedsl_torch_distributed` and
+        # `ensure_deepgemm_torch_distributed` in
+        # tensorrt_llm/_torch/distributed/initialization.py) now host a fresh
+        # OS-assigned TCPStore on port 0 broadcast over the model MPI
+        # communicator (DeepGEMM may reuse a matching launcher's MASTER_ADDR
+        # on port 0, not its MASTER_PORT). Keep distinct MASTER_PORT values
+        # here for any other env-based rendezvous consumers in this test.
         ctx_master_port, gen_master_port = pick_distinct_free_ports(2)
 
         # Same long-init reason as TestDeepSeekV4Flash above, plus DSpark

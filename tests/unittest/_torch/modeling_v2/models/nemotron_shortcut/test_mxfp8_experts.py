@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import mxfp8_quantize
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.moe import grouped_quantized_experts
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__default.ops import (
     Mxfp8Projection,
@@ -13,8 +14,8 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_10x__def
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="native MXFP8 projections require Blackwell SM100/SM103",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"native MXFP8 projections require {archs.sm10x_names()}",
 )
 # MV2-EXCEPTION(unit-test): PR #22978 regression for an expert that becomes active
 # across the 128-row tile boundary after capture; full-model decode uses fewer rows.

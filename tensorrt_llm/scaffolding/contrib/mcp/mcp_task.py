@@ -1,11 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from enum import Enum
+from typing import TYPE_CHECKING, Optional
 
 from tensorrt_llm.scaffolding.task import Task
 
 
 @dataclass
 class MCPCallTask(Task):
+    if TYPE_CHECKING:
+        output_str: str = field(init=False)
+
     # mcp inputs
     tool_name: Optional[str] = field(default=None)
     args: Optional[dict] = field(default=None)
@@ -13,7 +19,7 @@ class MCPCallTask(Task):
     retry: Optional[int] = field(default=1)
     delay: Optional[float] = field(default=10)
 
-    worker_tag: Union[str, "Controller.WorkerTag"] = None
+    worker_tag: str | Enum | None = None
 
     #result field
     result_str: Optional[str] = None
@@ -33,7 +39,7 @@ class MCPCallTask(Task):
 
 @dataclass
 class MCPListTask(Task):
-    worker_tag: Union[str, "Controller.WorkerTag"] = None
+    worker_tag: str | Enum | None = None
 
     #result field
     result_str: Optional[str] = None

@@ -33,53 +33,9 @@ namespace
 {
 
 constexpr int kThreads = 256;
-constexpr int kHidden = kFastSharedFc1Hidden; // 5120 = 8 warps * 10 chunks * 64
+constexpr int kHidden = kFastSharedHidden; // 5120 = 8 warps * 10 chunks * 64
 
 #if defined(__CUDA_ARCH__)
-
-__device__ __forceinline__ uint4 ldGlobalCsV4(void const* ptr)
-{
-    uint4 v{};
-    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
-    return v;
-}
-
-__device__ __forceinline__ uint4 ldGlobalCaV4(void const* ptr)
-{
-    uint4 v{};
-    asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
-    return v;
-}
-
-__device__ __forceinline__ void mmaM16n8k16Bf16(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
-    uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1)
-{
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ void fp8x4ToBf16x4S2(uint32_t x, uint32_t s2, uint32_t& o0, uint32_t& o1)
-{
-    asm("{\n\t"
-        ".reg .b16 lo, hi;\n\t"
-        "mov.b32 {lo, hi}, %2;\n\t"
-        "cvt.rn.bf16x2.e4m3x2 %0, lo;\n\t"
-        "cvt.rn.bf16x2.e4m3x2 %1, hi;\n\t"
-        "mul.rn.bf16x2 %0, %0, %3;\n\t"
-        "mul.rn.bf16x2 %1, %1, %3;\n\t"
-        "}"
-        : "=r"(o0), "=r"(o1)
-        : "r"(x), "r"(s2));
-}
-
-__device__ __forceinline__ uint32_t u8ToS2(uint32_t b)
-{
-    uint32_t const s = (b & 0xFFU) << 23;
-    return s | (s >> 16);
-}
 
 __device__ __forceinline__ uint16_t toBf16Rn(float v)
 {
@@ -135,7 +91,7 @@ __device__ __forceinline__ uint32_t swigluBf16x2Limit(uint32_t gate, uint32_t up
 template <bool kUsePdl>
 __global__ void __launch_bounds__(kThreads, 2) fastSharedFc1SwapAbKernel(int32_t numTokens, int32_t halfN,
     __nv_bfloat16 const* __restrict__ xIn, uint8_t const* __restrict__ w13, uint8_t const* __restrict__ s13,
-    float swigluLimit, __nv_bfloat16* __restrict__ out)
+    float swigluLimit, __nv_bfloat16* __restrict__ out, bool releaseBeforeWait)
 {
 #if defined(__CUDA_ARCH__)
     uint4 wgReg[10];
@@ -154,10 +110,10 @@ __global__ void __launch_bounds__(kThreads, 2) fastSharedFc1SwapAbKernel(int32_t
             int const c1 = 2 * p + 1;
             int const k0 = kBase + c0 * 64;
             int const k1 = kBase + c1 * 64;
-            wgReg[c0] = ldGlobalCsV4(w13 + static_cast<int64_t>(gRow) * kHidden + k0);
-            wuReg[c0] = ldGlobalCsV4(w13 + static_cast<int64_t>(uRow) * kHidden + k0);
-            wgReg[c1] = ldGlobalCsV4(w13 + static_cast<int64_t>(gRow) * kHidden + k1);
-            wuReg[c1] = ldGlobalCsV4(w13 + static_cast<int64_t>(uRow) * kHidden + k1);
+            wgReg[c0] = detail::ldGlobalCsV4(w13 + static_cast<int64_t>(gRow) * kHidden + k0);
+            wuReg[c0] = detail::ldGlobalCsV4(w13 + static_cast<int64_t>(uRow) * kHidden + k0);
+            wgReg[c1] = detail::ldGlobalCsV4(w13 + static_cast<int64_t>(gRow) * kHidden + k1);
+            wuReg[c1] = detail::ldGlobalCsV4(w13 + static_cast<int64_t>(uRow) * kHidden + k1);
             uint32_t const b0 = s13[static_cast<int64_t>(gRow) * (kHidden / 32) + (k0 >> 5)];
             uint32_t const b1 = s13[static_cast<int64_t>(uRow) * (kHidden / 32) + (k0 >> 5)];
             uint32_t const b2 = s13[static_cast<int64_t>(gRow) * (kHidden / 32) + (k1 >> 5)];
@@ -168,8 +124,15 @@ __global__ void __launch_bounds__(kThreads, 2) fastSharedFc1SwapAbKernel(int32_t
 
     if constexpr (kUsePdl)
     {
+        if (releaseBeforeWait)
+        {
+            detail::pdlLaunchDependents();
+        }
         detail::pdlWait();
-        detail::pdlLaunchDependents();
+        if (!releaseBeforeWait)
+        {
+            detail::pdlLaunchDependents();
+        }
     }
 
     int const cid = blockIdx.x;
@@ -192,12 +155,12 @@ __global__ void __launch_bounds__(kThreads, 2) fastSharedFc1SwapAbKernel(int32_t
         uint4 alo1 = {0U, 0U, 0U, 0U};
         if (r < numTokens)
         {
-            alo0 = ldGlobalCaV4(xIn + static_cast<int64_t>(r) * kHidden + k0);
-            alo1 = ldGlobalCaV4(xIn + static_cast<int64_t>(r) * kHidden + k0 + 8);
+            alo0 = detail::ldGlobalCaV4(xIn + static_cast<int64_t>(r) * kHidden + k0);
+            alo1 = detail::ldGlobalCaV4(xIn + static_cast<int64_t>(r) * kHidden + k0 + 8);
         }
         uint32_t const pk = spack[c >> 1] >> ((c & 1) * 16);
-        uint32_t const sg = u8ToS2(pk);
-        uint32_t const su = u8ToS2(pk >> 8);
+        uint32_t const sg = detail::u8ToS2(pk);
+        uint32_t const su = detail::u8ToS2(pk >> 8);
         uint32_t const* wgp = reinterpret_cast<uint32_t const*>(&wgReg[c]);
         uint32_t const* wup = reinterpret_cast<uint32_t const*>(&wuReg[c]);
         uint32_t const* a0p = reinterpret_cast<uint32_t const*>(&alo0);
@@ -209,11 +172,11 @@ __global__ void __launch_bounds__(kThreads, 2) fastSharedFc1SwapAbKernel(int32_t
             uint32_t fa1 = 0U;
             uint32_t fa2 = 0U;
             uint32_t fa3 = 0U;
-            fp8x4ToBf16x4S2(wgp[j], sg, fa0, fa2);
-            fp8x4ToBf16x4S2(wup[j], su, fa1, fa3);
+            detail::fp8x4ToBf16x4S2(wgp[j], sg, fa0, fa2);
+            detail::fp8x4ToBf16x4S2(wup[j], su, fa1, fa3);
             uint32_t const fb0 = (j < 2) ? a0p[2 * j] : a1p[2 * j - 4];
             uint32_t const fb1 = (j < 2) ? a0p[2 * j + 1] : a1p[2 * j - 3];
-            mmaM16n8k16Bf16(d0, d1, d2, d3, fa0, fa1, fa2, fa3, fb0, fb1);
+            detail::mmaM16n8k16Bf16(d0, d1, d2, d3, fa0, fa1, fa2, fa3, fb0, fb1);
         }
     }
 
@@ -250,7 +213,7 @@ void launchFastSharedFc1Impl(FastSharedFc1Params const& params, cudaStream_t str
     common::launchWithPdl("sm103FastSharedFc1", kUsePdl, fastSharedFc1SwapAbKernel<kUsePdl>,
         dim3(static_cast<uint32_t>(params.halfN / 8), 1U, 1U), dim3(kThreads, 1U, 1U), 0U, stream, params.numTokens,
         params.halfN, static_cast<__nv_bfloat16 const*>(params.xBf16), params.w13, params.s13, params.swigluLimit,
-        static_cast<__nv_bfloat16*>(params.outBf16));
+        static_cast<__nv_bfloat16*>(params.outBf16), params.releaseBeforeWait);
 }
 
 } // namespace

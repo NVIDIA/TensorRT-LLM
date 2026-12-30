@@ -249,7 +249,7 @@ StorageConfig createStorageConfig(KVCacheManagerConfig const& config)
     // Mirrors Python StorageConfig.__post_init__:
     //   all_life_cycle_ids = [lc_id for variant in self.slot_desc_list for lc_id in variant.life_cycle_ids]
     //   assert len(all_life_cycle_ids) == len(set(all_life_cycle_ids))
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
         std::unordered_set<LifeCycleId> allLcIds;
         for (auto const& sd : out.slotDescList)

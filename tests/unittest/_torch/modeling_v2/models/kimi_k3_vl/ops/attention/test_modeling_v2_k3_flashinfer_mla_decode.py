@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.get_device_capability() != (10, 0)
     or not fi.available(),
-    reason="certified on sm_100 with FlashInfer",
+    reason="certified on sm_100 with native MLA workspace and KV cache bindings",
 )
 
 MAX_REQUESTS = 16

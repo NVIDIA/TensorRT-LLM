@@ -38,10 +38,11 @@ The model owns the `TensorLRUCache`; the executor owns request cleanup.
 Text-only requests do not need a Params aggregate. Live cache references and
 CUDA events stay in the executor rather than the cross-process payload.
 
-The worker clears the processor-side `multimodal_input` after converting it to
-C++ fields. Persistent encoder caching lazily reconstructs one Python
-`MultimodalInput` per request. Selected inputs copy this wrapper before slicing
-its hashes, and prefill/termination cleanup clears it.
+The worker converts the processor-side `multimodal_input` to C++ fields and
+preserves it for resubmission and encoder responses. Persistent encoder
+caching lazily reconstructs a Python `MultimodalInput` per request. Selected
+inputs copy this wrapper before slicing its hashes. Prefill and termination
+cleanup clear the executor-owned copy.
 
 Inline encoding and prefetch write encoder outputs back to the request.
 Item-scheduled LLM chunks keep their assembled embeddings local to the forward.
@@ -116,6 +117,114 @@ runs alone.
 
 ## Processor Hooks
 
+`BaseMultimodalInputProcessor.get_cache_fingerprint()` snapshots the checkpoint
+configuration and fixed preprocessing settings on first use. The same files
+give the same fingerprint at any path, except that a remote-code processor's
+module name includes its checkpoint directory, so such checkpoints match only
+under the same directory name. A processor with a fixed setting outside these
+files that changes the encoder output or the item layout overrides it and adds
+the setting to the digest, as Nemotron-H does for `video_pruning_rate`.
+
+`get_mm_item_hash_inputs(modality, items, inputs)` returns one mapping per
+image or video item with the request-decided values that change what the
+encoder gets for the item and that the item, its format, the fingerprint and
+the request kwargs do not determine, such as a scale chosen from the other
+items of the request. The values are added to the item's hash. `inputs` is
+the request as the hashing wrapper holds it before the processor call: the
+prompt or prompt token IDs, `mm_processor_kwargs` and the decoded media. The
+hook reads the request inputs only, not the processed output. It is not
+called for audio. The default adds nothing. Qwen-VL adds the resolved
+`do_rescale` setting. The shared video code includes the sampling options
+and source metadata for each clip. Cosmos3-Edge adds the resize bounds
+that `per_image_kwargs` gives an image slot. Nemotron-H adds the size
+that its token budget leaves a dynamic image.
+A value without a canonical encoding keeps its item out of shared entries.
+Device normalization is not part of the digest: the device applies the
+processor's own normalization, so the encoder input is the same. Item digests
+read processor settings only through these two hooks and
+`mm_processor_kwargs`.
+
+`decode_videos(inputs)` returns the request with its encoded videos decoded.
+The hashing wrapper calls it before it computes the item digests, so every
+digest is known before the processor runs. The default decodes video bytes
+with the standard decoder. A processor with its own video decoder sets
+`decodes_video_bytes` and overrides it, as Kimi K2.5 does. A decoder that
+runs inside `__call__` no longer gets the encoded video: the standard decoder
+has decoded it by then.
+
+`get_mm_framing_token_ids()` returns the token ID sequences that open and that
+close one item of each modality, as `{modality: (openings, closings)}`. The
+item search reads it when the processor gave no run counts, also for a prompt
+that holds no multimodal special token; the search for attached embeddings,
+which covers embedding slots only, does not read it. An item of a declared
+modality then runs
+from one opening directly before its first embedding slot to one closing
+directly after its last one, also where it touches another declared item. A
+framing token outside the bounds, such as one that the caller typed into the
+text, stays text and is not a part of the item. An empty sequence declares a
+side that has no token: the item starts at its first embedding slot, or ends
+at its last one. A declaration must meet four conditions, which the search
+does not check. Every declared token is also in `get_mm_special_token_ids()`.
+An empty sequence is the only sequence of its side. No item starts or
+ends with a framed part that holds no embedding slot. The item order and the
+lengths that the processor publishes describe the items in the order it
+expanded them. An item is not placed when no declared opening stands directly
+before its first slot or no declared closing directly after its last one, for
+example after prompt truncation cut that token, or when declared sequences of
+different lengths match on one side. An item whose bounds enclose a run of
+framing tokens without an embedding slot is
+still not placed. Nemotron-H declares `<img>` and `</img>` for images and
+videos and `<so_start>` and `<so_end>` for audio; a video whose audio the
+processor includes ends with `<so_end>`. With EVS a framed part of a video
+(a frame, or a group of `video_temporal_patch_size` frames) can hold no
+embedding slot: the submitted prompt keeps the slots of all its frames in the
+first part until the encoder has pruned them. Nemotron-H then declares no
+video bounds and gives the number of framed parts that it wrote for each
+video as run counts, with the token count of each part; the sound of a video
+counts in its last part. A framing token that stands apart
+from those parts is then one run too many, and the request is not placed; one
+typed directly after a video comes after the end of its last run and stays
+text. Step3.7-VL declares `<patch_start>` and
+`<im_start>` as the openings of an image, whose patch blocks are optional,
+and `<im_end>` as its closing. The Hugging Face Mistral processor declares an
+image without an opening that closes with `[IMG_END]`. MiniMax M3 VL declares
+its vision start and end tokens for images and videos. Nemotron Shortcut
+declares images and videos without an opening that close with the image end
+token; with EVS a video holds embedding slots only and has no closing
+either. The default declares none.
+
+`BaseMultimodalInputProcessor.find_mm_item_positions` maps the media items to
+their token runs in the expanded prompt. It returns `None` when the available
+markers and output lengths cannot identify every item. An item can be placed
+only when the search can tell its modality's token from the others, or when the
+item metadata gives the prompt order and exact output embedding lengths, and
+only when the prompt agrees with them. The search
+reads a modality's token only from `config.<modality>_token_id` or
+`config.<modality>_token_index`. Phi-4-MM has one token per modality that its
+config does not name this way, so its processor declares the order and the
+lengths of its items instead. Items that share one token
+group are cut in item order by those lengths, or one token each when the group
+holds exactly one token per item. One item owns every placeholder
+of the prompt and needs no length; a length that the metadata gives must still
+match. Run counts that the processor gives place its items by their runs;
+without them, items with a framing declaration are bounded by it as described
+above.
+With item identity on, a request is rejected with a `ValueError`
+that names the processor and the items when its items cannot be placed: several
+items that share a token group without declared lengths, unless the group holds
+exactly one token per item, mixed modalities that share a token group without
+an item order, an order, lengths or run counts that disagree with the prompt, a
+declared item without its bounds when the processor gave no run counts, or,
+without a framing declaration, an item next to a framing token that stands
+apart from its placeholders, such as one typed into the text. Item identity,
+and with it this placement check, is off for a processor that does not derive from
+`BaseMultimodalInputProcessor`, such as Whisper, for one whose first hashing
+attempt failed, and for a request with a modality outside image, video and
+audio. A `BaseMultimodalInputProcessor` that returns no multimodal data for the
+image, video or audio items of a request is rejected with item identity on or
+off. The item order comes from
+the request's `mm_item_order` or from the `item_refs` of the item metadata.
+
 Processors implement
 `get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order=None)` and
 return `MultimodalItemMetadata`. Generic preparation supplies prompt order and
@@ -147,12 +256,108 @@ stores the same record in the `multimodal_data` that
 `MULTIMODAL_ENCODER_ITEM_METADATA_KEY`, with the number of attached embeddings
 per item in `output_embedding_lengths`. The wrapper keys each item by the content
 of its embeddings, any accompanying metadata (such as Qwen-VL's `image_grid_thw`,
-which sets the item's positions), and its `multi_modal_uuids` entry when one
+which sets the item's positions), its processing settings, and its `multi_modal_uuids` entry when one
 is given, so KV-cache reuse matches only identical embeddings. Attached
 requests fail for a processor that returns no record. Llama 4 is an exception
 for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in
 `fuse_input_embeds` with a token-count mismatch.
+
+The processor accepts dense FP16, BF16 and FP32 embeddings whose logical size
+in bytes fits in their backing storage. Calling `expand()` on a smaller tensor
+can produce a view that exceeds this limit. Every value must be
+finite and have an absolute value at most 1024. After
+`_attach_multimodal_embeddings_impl`, each item's embedding must be 2-D with
+its `output_embedding_lengths` entry as the first dimension, all items must
+have one width, and the prompt must have one embedding slot per embedding
+vector.
+`trtllm-serve` also limits the serialized embeddings of one request to
+`TRTLLM_MM_EMBEDS_MAX_BYTES` (256 MiB by default). The LLM API accepts larger
+in-process tensors.
+
+## Reuse tokenized media prompts
+
+For processors that expand media placeholders before tokenization, use the
+[prefix-tokenization cache](../features/prefix-tokenization-cache.md#media-requests)
+to reuse unchanged segments.
+
+1. Define a private `MediaTokenizer` subclass beside the input processor.
+2. Set `_markers` to the segment delimiters and `_media_markers` to the media delimiters used for warnings.
+3. Check the processor and tokenizer classes in `_supports`.
+4. Implement `_try_encode` for the options that preserve the original token IDs, masks and return type.
+5. Return `None` for other calls so the original tokenizer handles them.
+6. Set the input processor's `media_tokenizer` class attribute to the adapter class.
+7. Set `supports_tokenization_cache = True`.
+8. Accept `enable_tokenization_cache` in the constructor.
+9. When caching is enabled, call `_init_media_tokenization_cache(processor)` after the processor loads.
+
+A subclass inherits the adapter. Set `media_tokenizer = None` if its processor
+cannot use that adapter. Check that encoding each segment independently gives
+the same IDs as encoding the full prompt, including adjacent added tokens.
+
+## Video frame selection
+
+One frame plan decides which source frames a video delivers. The loader runs
+it before it decodes an encoded file, and `prepare_video_inputs` runs it on a
+complete clip that arrives decoded, so a video URL and the same video decoded
+in full give the same frames unless the media cap is lower. The HF processor
+then gets the delivered frames with `do_sample_frames=False` and one source
+record per clip: the source frame count, the source FPS and the source index of
+each delivered frame. Timestamps, M-RoPE positions and cache keys come from
+that record.
+
+A model opts in with one declaration on its input processor:
+
+```python
+from tensorrt_llm.inputs.video import VideoFrameSampler
+
+
+class MyInputProcessor(BaseMultimodalInputProcessor):
+    video_frame_sampler = VideoFrameSampler()
+```
+
+`VideoFrameSampler()` runs the checkpoint's HF `sample_frames` on a copy of
+the video processor. `VideoFrameSampler(default_enabled=False)` keeps the
+frames of a decoded clip unless the request asks for sampling (Cosmos3). A
+rule whose cost scales with the source frame count, which the container header
+sets, needs a subclass that overrides `select` (GLM5-Next). Without a
+declaration, the loader decodes uniform frames and the processor keeps them.
+
+| Option | Meaning | Precedence |
+|---|---|---|
+| `media_io_kwargs.video.num_frames` | The most frames decoded from one video. Zero or less sets no cap. | The request, the server's `--media_io_kwargs`, the model's `get_preferred_media_io_kwargs()`, then 10 (8 in `default_multimodal_input_loader`). |
+| `media_io_kwargs.video.fps` | The most frames decoded per source second. Zero or less sets no cap. | As above. The default is 30. |
+| `mm_processor_kwargs` `num_frames` or `fps` | The target of the model's rule, in HF meanings. Set at most one. | The request's target replaces the checkpoint's. |
+| `mm_processor_kwargs` `min_frames`, `max_frames` | The range of the rule's frame count. | The request, then the checkpoint. |
+| `mm_processor_kwargs` `do_sample_frames` | Whether the model's rule runs. Null means false. | The request, then on when the request sets a target, then the model's declaration, then the checkpoint. |
+| `mm_processor_kwargs` `video_metadata` | Source records of the request's videos, in order. NumPy scalars give the clip a private scope that prevents KV block and encoder output reuse, while Python numbers allow sharing. | A record with only `fps`, `duration`, `width` or `height`, or with a `total_num_frames` equal to the clip's source frame count, updates the decoder's record, and a clock it gives applies before the frames of a file are selected. One with another `total_num_frames` or with `frames_indices` replaces it. |
+
+With a byte limit (`max_decoded_frame_bytes`), the loader rejects
+selections above 32,768 frames. OpenEngine always sets a byte limit.
+
+The media options are caps: the cap lowers the rule's own `num_frames` and
+`max_frames`, so the rule still places the frames, and a cap never adds
+frames. Some other serving engines treat fps as a target; here a target rate
+goes in `mm_processor_kwargs.fps`. Each `mm_processor_kwargs` option above can
+be given directly or in `videos_kwargs`, and both spellings give the same cache
+key. As in HF, a `videos_kwargs` mapping keeps other direct options, such as
+`do_resize`, from applying to videos, and the cache key keeps that difference.
+A clip that arrives already sampled keeps its frames: the options apply
+to encoded videos and to complete clips, which hold every source frame in
+order or carry neither a source frame count nor source indices. A decoded clip
+has no media cap.
+
+A rate needs the source clock. A decoded clip whose record has neither FPS nor
+duration keeps its frames under a rate target; the HF rule of the Qwen3-VL
+family assumes 24 FPS instead. GLM5-Next samples by rate: a `num_frames` target
+turns its rule on, and the checkpoint's rate still places the frames.
+
+The generic `load_video()` helper decodes uniform frames. A caller with model
+context, such as the Video-MME evaluator, passes
+`select_video_frames=INPUT_PROCESSOR_REGISTRY.video_frame_selector(llm.input_processor, mm_processor_kwargs, clip)`,
+where `clip` is the video's position among the request's videos.
+trtllm-serve's chat route, `default_multimodal_input_loader(mm_processor_kwargs=...)`
+and `async_build_multimodal_prompt(input_processor=...)` bind it themselves.
 
 ## Onboarding a Model
 
@@ -170,6 +375,21 @@ encoder costs or inferring item axes from matching tensor sizes.
 | Grouped output assembly | Exact `output_embedding_lengths` to split and reorder embeddings. |
 | Item scheduling | Exact positive `encoder_token_lengths`, output lengths, and an item-selection implementation. |
 | Persistent item caching | Output lengths and stable content/processor hashes. Partial hits also require correct item selection. |
+
+Setting `disable_mm_encoder: true` makes a worker reject raw image, video, and
+audio input during prefill; only that request fails.
+`TLLM_MULTIMODAL_DISAGGREGATED=1` sets the flag on every worker except the
+dedicated encoder worker (`mm_encoder_only`). Text and position or grid metadata
+pass this admission check, except that a Modeling V2 target rejects every media
+entry. A model must declare `support_mm_disagg` to accept attached embeddings on
+such a worker, as Llama 4 does. Encoder/prefill handoff also requires the
+processor's prefill hook and the `support_multimodal_disaggregated` decorator.
+
+The flag also turns off the encoder cache, item scheduling, and the default
+encoder memory profile. Models that read it skip building their encoder. Some
+implementations still load encoder weights, including Gemma 3 and 4,
+MiniCPM-V 4.6, Phi-4-MM, Whisper, and MiniMax-M3 VL (including M3.1 DEP). VILA
+builds its tower in the input processor. These workers still reject raw media.
 
 Startup profiling calls `get_dummy_mm_data` directly, bypassing the normal
 processor wrapper. For grouped encoders, its returned data must include the

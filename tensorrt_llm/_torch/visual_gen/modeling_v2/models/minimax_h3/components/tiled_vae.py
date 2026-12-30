@@ -216,8 +216,8 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
                 local = self.decoder(self.post_quant_conv(torch.cat(chunk, dim=0))).contiguous()
             else:
                 # Every rank owns at least waves - 1 tiles, so only a last batch can be empty
-                # and the previous batch has set local's tile geometry.
-                local = local[:0]
+                # and the first decoded tile has the required geometry.
+                local = decoded_tiles[rank][:0]
             pad = (min(count, waves - start) - len(chunk)) * batch
             if pad:
                 local = torch.cat([local, local.new_zeros((pad, *local.shape[1:]))], dim=0)

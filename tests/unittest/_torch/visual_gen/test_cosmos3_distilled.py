@@ -43,7 +43,11 @@ from tensorrt_llm._torch.visual_gen.pipeline_registry import PIPELINE_REGISTRY, 
 from tensorrt_llm._torch.visual_gen.profiler import VisualGenProfiler
 from tensorrt_llm.visual_gen.params import VisualGenParams
 
-pytestmark = [pytest.mark.cosmos3, pytest.mark.usefixtures("disable_cosmos3_guardrails")]
+pytestmark = [
+    pytest.mark.cpu_only,
+    pytest.mark.cosmos3,
+    pytest.mark.usefixtures("disable_cosmos3_guardrails"),
+]
 
 QWEN3_VIDEO_DEFAULTS = COSMOS3_DEFAULTS["base"]["video"]
 QWEN3_IMAGE_DEFAULTS = COSMOS3_DEFAULTS["base"]["image"]

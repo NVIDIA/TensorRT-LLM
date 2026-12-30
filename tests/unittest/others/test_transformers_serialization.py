@@ -32,6 +32,8 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 import tensorrt_llm  # noqa: F401  # installs the guards on import
 from tensorrt_llm._transformers_serialization import _install_chat_template_guards
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _make_tokenizer(chat_template) -> PreTrainedTokenizerFast:
     backend = Tokenizer(models.WordLevel({"[UNK]": 0, "a": 1}, unk_token="[UNK]"))

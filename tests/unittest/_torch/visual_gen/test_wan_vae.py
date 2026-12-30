@@ -5,6 +5,7 @@
 
 import json
 import os
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -12,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan
+from PIL import Image
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm._torch.visual_gen.models.wan import vae_loader
@@ -52,6 +54,244 @@ DEVICE = "cuda"
 # computation, isolated from bf16 rounding noise that differs by memory layout
 # (our channels_last vs diffusers' contiguous). Production runs the VAE in bf16.
 DTYPE = torch.float32
+
+
+def _make_parallel_wan_pipeline(
+    monkeypatch, tmp_path, family, backend, rank, split_dim, group_size
+):
+    from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+    from tensorrt_llm._torch.visual_gen.models.wan import (
+        pipeline_fastwan,
+        pipeline_wan,
+        pipeline_wan_i2v,
+    )
+    from tensorrt_llm._torch.visual_gen.models.wan.wino_vae import WinoVae
+    from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
+    from tensorrt_llm.visual_gen.args import CudaGraphConfig, ParallelConfig
+
+    is_ti2v = family in ("ti2v", "fastwan")
+    latent_channels = 48 if is_ti2v else 16
+    vae_config = dict(
+        base_dim=4,
+        z_dim=latent_channels,
+        dim_mult=[1] * (5 if is_ti2v else 4),
+        num_res_blocks=1,
+        attn_scales=[],
+        temperal_downsample=[False, True, True, False] if is_ti2v else [False, True, True],
+        scale_factor_spatial=16 if is_ti2v else 8,
+    )
+    if is_ti2v:
+        vae_config.update(
+            latents_mean=[0.0] * latent_channels,
+            latents_std=[1.0] * latent_channels,
+        )
+    if backend == "diffusers":
+        vae = AutoencoderKLWan(**vae_config)
+    else:
+        vae_cls = WinoVae if backend == "wino" else WanVAE
+        vae = vae_cls(WanVAEConfig(**vae_config))
+    pipeline_module = pipeline_wan_i2v if family == "i2v" else pipeline_wan
+    monkeypatch.setattr(pipeline_module, "load_wan_vae", lambda *args, **kwargs: vae)
+
+    group = object()
+    world_size = 8 if group_size == 4 else 4
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: rank)
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda pg=None: group_size if pg is group else world_size,
+    )
+    monkeypatch.setattr(torch.cuda, "Event", MagicMock())
+    pretrained = SimpleNamespace(
+        num_layers=0,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        in_channels=36 if family == "i2v" else latent_channels,
+        out_channels=latent_channels,
+        text_dim=16,
+        freq_dim=8,
+        patch_size=(1, 2, 2),
+        expand_timesteps=is_ti2v,
+    )
+    config = DiffusionPipelineConfig(
+        device="cpu",
+        model_configs={"transformer": DiffusionModelConfig(pretrained_config=pretrained)},
+        cuda_graph=CudaGraphConfig(enable=False),
+        parallel=ParallelConfig(parallel_vae_size=group_size, parallel_vae_split_dim=split_dim),
+        visual_gen_mapping=SimpleNamespace(
+            vae_ranks=list(range(group_size)),
+            vae_group=group,
+            vae_adj_groups=[object() for _ in range(group_size - 1)],
+        ),
+    )
+    pipeline_cls = (
+        pipeline_wan_i2v.WanImageToVideoPipeline
+        if family == "i2v"
+        else pipeline_fastwan.WanDMDPipeline
+        if family == "fastwan"
+        else pipeline_wan.WanPipeline
+    )
+    pipeline = pipeline_cls(config)
+    pipeline.load_standard_components(
+        str(tmp_path),
+        torch.device("cpu"),
+        skip_components=[
+            PipelineComponent.TOKENIZER,
+            PipelineComponent.TEXT_ENCODER,
+            PipelineComponent.SCHEDULER,
+            PipelineComponent.IMAGE_ENCODER,
+            PipelineComponent.IMAGE_PROCESSOR,
+        ],
+    )
+    pipeline.setup_parallel_vae()
+    return pipeline
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "family,backend,rank,split_dim,extent,group_size,accepted",
+    [
+        ("i2v", "native", 0, "width", 32, 3, False),
+        ("i2v", "native", 3, "width", 32, 3, False),
+        ("i2v", "diffusers", 3, "height", 32, 3, False),
+        ("i2v", "native", 0, "width", 48, 3, True),
+        ("i2v", "native", 3, "width", 48, 3, True),
+        ("i2v", "native", 7, "width", 16, 4, False),
+        ("i2v", "wino", 3, "width", 32, 3, True),
+        ("i2v", "wino", 3, "height", 16, 3, False),
+        ("i2v", "native", 0, "width", 32, 1, True),
+        ("t2v", "native", 3, "width", 32, 3, False),
+        ("ti2v", "native", 3, "width", 32, 3, False),
+        ("fastwan", "native", 3, "width", 32, 3, False),
+    ],
+)
+def test_wan_parallel_vae_resolution(
+    monkeypatch, tmp_path, family, backend, rank, split_dim, extent, group_size, accepted
+) -> None:
+    from tensorrt_llm.visual_gen.params import MediaRef, VisualGenParams
+
+    pipeline = _make_parallel_wan_pipeline(
+        monkeypatch, tmp_path, family, backend, rank, split_dim, group_size
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_encode_prompt",
+        lambda *args: (torch.zeros(1, 16, 16), torch.zeros(1, 16, 16)),
+    )
+    encoded_pixels = []
+    if family == "i2v":
+        monkeypatch.setattr(pipeline, "_encode_image", lambda *args: torch.zeros(1, 1, 16))
+
+    if family in ("i2v", "ti2v"):
+
+        def encode_boundary(video):
+            encoded_pixels.append(tuple(video.shape[-2:]))
+            raise RuntimeError("VAE encode reached")
+
+        monkeypatch.setattr(pipeline.vae, "encode", encode_boundary)
+
+    reference = None
+    if family in ("i2v", "ti2v"):
+        image = BytesIO()
+        Image.new("RGB", (32, 32)).save(image, format="PNG")
+        reference = MediaRef(content=image.getvalue(), format="bytes")
+    params = VisualGenParams(
+        height=extent if split_dim == "height" else 32,
+        width=extent if split_dim == "width" else 32,
+        num_frames=33,
+        num_inference_steps=3 if family == "fastwan" else 1,
+        guidance_scale=1.0,
+        seed=0,
+        image_reference=reference,
+    )
+    req = SimpleNamespace(prompt=["a landscape"], params=params)
+    if accepted:
+        with pytest.raises(RuntimeError, match="VAE encode reached"):
+            pipeline.infer(req)
+        assert encoded_pixels == [(params.height, params.width)]
+    else:
+        with pytest.raises(ValueError, match="Parallel VAE|cannot be split") as error:
+            pipeline.infer(req)
+        assert pipeline.classify_request_failure(error.value) == "client"
+        if family in ("i2v", "ti2v"):
+            assert encoded_pixels == []
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "family,nominal_width,fixed_width,accepted",
+    [
+        ("t2v", 48, 5, False),
+        ("t2v", 32, 6, True),
+        ("fastwan", 96, 5, False),
+        ("fastwan", 32, 6, True),
+    ],
+)
+def test_fixed_latent_parallel_vae_resolution(
+    monkeypatch, tmp_path, family, nominal_width, fixed_width, accepted
+) -> None:
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    from tensorrt_llm.visual_gen.params import VisualGenParams
+
+    is_fastwan = family == "fastwan"
+    channels = 48 if is_fastwan else 16
+    scale = 16 if is_fastwan else 8
+    fixed = torch.zeros(1, channels, 9, 32 // scale, fixed_width)
+    fixed_path = tmp_path / "fixed_latent.pt"
+    torch.save(fixed, fixed_path)
+    monkeypatch.setenv("TRTLLM_VIDEO_FIXED_LATENT_PATH", str(fixed_path))
+    pipeline = _make_parallel_wan_pipeline(monkeypatch, tmp_path, family, "native", 3, "width", 3)
+    pipeline.scheduler = FlowMatchEulerDiscreteScheduler()
+    monkeypatch.setattr(
+        pipeline,
+        "_encode_prompt",
+        lambda *args: (torch.zeros(1, 16, 16), torch.zeros(1, 16, 16)),
+    )
+    if is_fastwan:
+        monkeypatch.setattr(pipeline, "_denoise", lambda latents, *args: latents)
+    else:
+        monkeypatch.setattr(pipeline, "denoise", lambda **kwargs: kwargs["latents"])
+    decoded = []
+
+    def decode_boundary(latents, decoder):
+        decoded.append(latents.shape[-1])
+        raise RuntimeError("decoder reached")
+
+    monkeypatch.setattr(pipeline, "decode_latents", decode_boundary)
+    req = SimpleNamespace(
+        prompt=["a landscape"],
+        params=VisualGenParams(
+            height=32,
+            width=nominal_width,
+            num_frames=33,
+            num_inference_steps=3 if is_fastwan else 1,
+            guidance_scale=1.0,
+            seed=0,
+        ),
+    )
+    if accepted:
+        embedding = pipeline.transformer.patch_embedding
+        embedded = embedding(fixed.to(dtype=embedding.weight.dtype))
+        assert embedded.shape[1] == pipeline.transformer.config.hidden_size
+        assert pipeline.transformer.config.out_channels == channels
+
+        def vae_decode_boundary(latents, return_dict=False):
+            assert latents.shape[1] == channels
+            raise RuntimeError("VAE decode reached")
+
+        monkeypatch.setattr(pipeline.vae, "decode", vae_decode_boundary)
+        with pytest.raises(RuntimeError, match="VAE decode reached"):
+            pipeline._decode_latents(fixed)
+        with pytest.raises(RuntimeError, match="decoder reached"):
+            pipeline.infer(req)
+        assert decoded == [fixed_width]
+    else:
+        with pytest.raises(RuntimeError, match="Configured fixed latent cannot be split") as error:
+            pipeline.infer(req)
+        assert pipeline.classify_request_failure(error.value) is None
+        assert decoded == []
 
 
 @pytest.mark.parametrize(

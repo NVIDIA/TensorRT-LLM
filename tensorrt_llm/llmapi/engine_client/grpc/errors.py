@@ -19,7 +19,7 @@ import dataclasses
 import logging
 import re
 from http import HTTPStatus
-from typing import Literal
+from typing import Callable, Literal
 
 from google.protobuf.descriptor import Descriptor, FieldDescriptor
 from google.protobuf.message import Message as ProtoMessage
@@ -345,12 +345,14 @@ class EngineRequestError(EngineClientError, _BaseRequestError):
         field: str | None = None,
         engine_fatal: bool = False,
         http_status: HTTPStatus | None = None,
+        accepted: bool = True,
     ) -> None:
         self.code = int(code)
         self.retry_scope = int(retry_scope)
         self.field = field
         self.engine_message = message
         self.engine_fatal = bool(engine_fatal)
+        self.accepted = bool(accepted)
         self.http_status = (
             http_status if http_status is not None else error_code_to_http_status(code)
         )
@@ -362,7 +364,8 @@ class EngineRequestError(EngineClientError, _BaseRequestError):
     def __reduce__(self) -> tuple[object, ...]:
         # Rebuild without __init__: ``args`` already holds the formatted message, and
         # ``__dict__`` holds the structured fields that BaseException.__setstate__ restores.
-        return (copyreg.__newobj__, (type(self), *self.args), self.__dict__.copy())
+        newobj: Callable[..., EngineRequestError] = getattr(copyreg, "__newobj__")
+        return (newobj, (type(self), *self.args), self.__dict__.copy())
 
     @property
     def status_code(self) -> HTTPStatus:
@@ -512,6 +515,7 @@ def error_info_to_exception(
         retry_scope=retry_scope,
         field=field_name,
         engine_fatal=engine_fatal,
+        accepted=accepted,
     )
 
 
@@ -572,6 +576,11 @@ class ClientCompletionOutput:
     @property
     def logprobs_diff(self) -> list[object]:
         return self.logprobs[self._last_logprobs_len :]
+
+    @property
+    def postprocess_result(self) -> object:
+        """The post-processor's return value stored by a postproc worker."""
+        return self._postprocess_result
 
 
 _LOGPROB_CLS: type | None = None
