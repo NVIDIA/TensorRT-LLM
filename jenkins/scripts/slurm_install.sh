@@ -297,9 +297,6 @@ slurm_install_setup() {
                 _fat_root="$resourcePathNode"
             else
                 echo "WARNING: SKIP_INSTALL=1 but pre-baked TensorRT-LLM tree was not found under $_fat_sqsh_dir or $resourcePathNode; falling back to full install."
-                if [[ -n "${jobWorkspace:-}" && -n "${SLURM_JOB_ID:-}" ]]; then
-                    touch "$jobWorkspace/prebaked_tree_missing.$SLURM_JOB_ID" || true
-                fi
             fi
         fi
         if [[ -n "$_fat_root" ]]; then
@@ -314,6 +311,9 @@ slurm_install_setup() {
             download_cpp_tests
             remove_artifactory_netrc
         else
+            if [[ "${SKIP_INSTALL:-0}" == "1" && -n "${jobWorkspace:-}" && -n "${SLURM_JOB_ID:-}" ]]; then
+                touch "$jobWorkspace/prebaked_tree_missing.$SLURM_JOB_ID" || true
+            fi
             cd "$resourcePathNode"
             archive_path="$resourcePathNode/$tarName"
             # Minimal base images (e.g. stock ubuntu:24.04) omit curl, which fetch_build_artifact.sh requires.

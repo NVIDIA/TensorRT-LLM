@@ -1587,8 +1587,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         echo "Fat sqsh ready; using it as agent container image: ${fatCheckResult}"
                         containerImageForAgent = fatCheckResult
                     } else {
-                        infraLog.warn("FAT_SQSH_FALLBACK",
-                            "stage=${stageName} cluster=${partition.clusterName} reason=fat_sqsh_not_ready fat_sqsh=${fatSqshPath}")
+                        infraLog.warn("FAT_SQSH_FALLBACK", "reason=fat_sqsh_not_ready")
                     }
                 }
 
@@ -2622,7 +2621,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def waivesListPathLocal = infraDryRun
                 ? "${llmPath}/infra_dry_run_waives.txt"
                 : "${llmSrcLocal}/tests/integration/test_lists/waives.txt"
-            def fatSqshPath = ""
             def slurmJobLogPath = "${jobWorkspace}/job-output.log"
             def scriptLaunchPathLocal = Utils.createTempLocation(pipeline, "./slurm_launch.sh")
             def scriptLaunchPathNode = "${jobWorkspace}/${jobUID}-slurm_launch.sh"
@@ -2675,6 +2673,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     sh "cd ${llmPath} && tar -zxf ${tarName}"
                 }
                 // One name for the builder, Prepare Container and the srun prologue.
+                def fatSqshPath = ""
                 if (allowFatSqsh && (cluster.fatBuilderArgs != null || cluster.containerRuntime.toString() == "ENROOT")) {
                     fatSqshPath = computeFatSqshPath("${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh", llmTarArtifactPath, scriptFatBuildLocalPath).path
                 }
@@ -2886,9 +2885,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                         touch "${fatSqshPath}" || true
                     else
                         # Fat sqsh not ready; use digest-cached base sqsh + full install.
-                        if ${useFatBuilder}; then
-                            touch "\$jobWorkspace/fat_sqsh_not_ready.\$SLURM_JOB_ID" || true
-                        fi
                         export ENROOT_CONFIG_PATH="${enrootConfigDirNode}"
                         containerDir="$containerDir"
                         mkdir -p "\$containerDir"
@@ -3090,6 +3086,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     echo "Env NVIDIA_VISIBLE_DEVICES: \$NVIDIA_VISIBLE_DEVICES"
 
                     ${srunPrologue}
+                    if ${useFatBuilder && srunPrologue} && [ "\${SKIP_INSTALL:-0}" != "1" ]; then
+                        touch "\$jobWorkspace/fat_sqsh_not_ready.\$SLURM_JOB_ID" || true
+                    fi
                 """.replaceAll("(?m)^\\s*", "")
 
                 if (!isInfraDryRun() && (disaggMultiNodeMode || aggMultiNodeMode)) {
@@ -3724,8 +3723,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def jobState = resultFields ? resultFields[0]?.tokenize(' ')?.getAt(0) : null
                 def jobExit = resultFields.size() > 1 ? resultFields[1] : null
                 if (resultFields.size() > 2 && reportedFallbackJobId != slurmJobId) {
-                    infraLog.warn("FAT_SQSH_FALLBACK",
-                        "stage=${stageName} cluster=${partition.clusterName} reason=${resultFields[2]} fat_sqsh=${fatSqshPath}")
+                    infraLog.warn("FAT_SQSH_FALLBACK", "reason=${resultFields[2]}")
                     reportedFallbackJobId = slurmJobId
                 }
                 if (jobState != "COMPLETED" || jobExit != "0") {
