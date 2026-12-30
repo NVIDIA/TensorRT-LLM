@@ -3423,14 +3423,6 @@ class KVCacheManagerV2(BaseResourceManager):
             and not spec_config.spec_dec_mode.is_mtp_one_model()
         ):
             window_provider = None
-        self._init_mixed_precision(
-            kv_cache_config,
-            kwargs.get("pretrained_config"),
-            max_seq_len,
-            dtype,
-            cold_page_codec_provider=window_provider,
-            enable_dkv=enable_dkv,
-        )
         # A subclass that declares sparse buffers whose history lives in host
         # memory passes their sizing; the manager then accounts for that memory.
         if sparse_kv_offload_config is not None:
@@ -3454,9 +3446,19 @@ class KVCacheManagerV2(BaseResourceManager):
                     )
                     and tokens_per_block == 32
                     and dtype == DataType.FP8
+                    and getattr(kv_cache_config, "mixed_precision_kv", None) is None
+                    and getattr(window_provider, "mixed_precision_high_window", None) is None
                 ),
                 extra_error=self._sparse_verify_device_error(spec_config),
             )
+        self._init_mixed_precision(
+            kv_cache_config,
+            kwargs.get("pretrained_config"),
+            max_seq_len,
+            dtype,
+            cold_page_codec_provider=window_provider,
+            enable_dkv=enable_dkv,
+        )
         self._sparse_kv_offload = sparse_kv_offload_config
         self._validate_speculative_config(spec_config)
         self.is_disagg = is_disagg
@@ -13006,7 +13008,9 @@ class KVCacheManagerV2(BaseResourceManager):
         These are the CUDA-graph padding dummies, one per reserved index slot,
         an attention-DP dummy when attention DP is on, and the guard page when
         it is held. Each holds one token plus its draft and extra tokens.
-        Each reserved graph variant occupies its own index slot.
+        Each reserved graph variant occupies its own index slot; with a positive
+        or unknown graph ceiling (or single-rank attention DP), the bound stays
+        conservative because the cache manager does not receive padding mode.
         """
         graphs_disabled = getattr(self, "max_cuda_graph_batch_size", None) == 0
         reserved_graph_dummies = (

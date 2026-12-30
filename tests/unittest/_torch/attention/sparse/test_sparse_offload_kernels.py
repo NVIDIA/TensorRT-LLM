@@ -410,8 +410,62 @@ def test_sparse_offload_rejects_negative_strides() -> None:
     with pytest.raises(ValueError, match="non-overlapping strides"):
         _check_sparse_offload_strides(base.as_strided((4, 3), (2, 3)), "overlap", is_output=True)
     _check_disjoint_outputs((lanes[:, 0], "lane0"), (lanes[:, 1], "lane1"))
-    with pytest.raises(ValueError, match="must not alias"):
+    with pytest.raises(ValueError, match="unsupported overlapping strided layout"):
         _check_disjoint_outputs((lanes[:3, 0], "head"), (lanes[1:, 0], "tail"))
+    # Disjoint contiguous strips pass; shifted overlapping strips & input aliases fail.
+    strips = torch.zeros((2, 2, 3), dtype=torch.int32)
+    o_strips = torch.zeros((2, 6), dtype=torch.int32)
+    _check_disjoint_outputs((strips[:, 0, :], "out"), (strips[:, 1, :], "masks_out"))
+    with pytest.raises(ValueError, match="unsupported overlapping strided layout"):
+        _check_disjoint_outputs((o_strips[:, 0:3], "a"), (o_strips[:, 2:5], "b"))
+    with pytest.raises(ValueError, match="must not alias"):
+        _check_disjoint_outputs((lanes[:, 0], "out"), inputs=((lanes[:, 0], "in0"),))
+    # Packed 8-cell interleaved fallback matches separate buffers without touching scratch tail.
+    from contextlib import nullcontext
+    from unittest.mock import patch
+
+    import tensorrt_llm._torch.attention.backends.sparse.offload_kernels as ok
+
+    def _f_merge(topk, seq_lens, sel, units, remap, unit_tokens=1):
+        sel[0, :2].copy_(topk[0, 0])
+        units[0] = 2
+        remap[0, 0].copy_(torch.tensor([0, 1], dtype=torch.int32))
+
+    def _f_select(sel, req_idx, rows, active, units, hist, out, unit_tokens=1):
+        out.fill_(-1)
+        out[0, : sel.shape[1]].copy_(sel[0])
+
+    def _t32(v):
+        return torch.tensor(v, dtype=torch.int32)
+
+    packed = torch.full((8,), 99, dtype=torch.int32)
+    hp, sp, rp = packed[0::2].view(1, 4), packed[1::2].view(1, 4), packed[5::2].view(1, 1, 2)
+    hs, ss, rs = torch.full_like(hp, 99), torch.full_like(sp, 99), torch.full_like(rp, 99)
+    tk, sq, rw, ac, hl = _t32([[[2, 3]]]), _t32([4]), _t32([0]), _t32([1]), _t32([4])
+    up, us = _t32([0]), _t32([0])
+
+    def _run(topk, h, u, r, s):
+        return ok.merge_and_select_verify_history(
+            topk, sq, rw, ac, hl, h, u, r, unit_tokens=1, scratch_selected=s, request_indices=rw
+        )
+
+    with (
+        patch.multiple(
+            ok,
+            _can_use_native_merge_and_select_verify=lambda *a: False,
+            check_sparse_offload_tensor=lambda *a, **kw: None,
+            merge_verify_selections=_f_merge,
+            select_sparse_history_units=_f_select,
+        ),
+        patch("torch.cuda.device", return_value=nullcontext()),
+    ):
+        assert _run(tk, hp, up, rp, sp) and _run(tk, hs, us, rs, ss)
+        assert hp.tolist() == hs.tolist() == [[2, 3, -1, -1]]
+        assert rp.tolist() == rs.tolist() == [[[0, 1]]] and up.tolist() == us.tolist()
+        with pytest.raises(ValueError, match="fallback geometry"):
+            _run(tk, hp, up, rp, sp[:, :1])
+        with pytest.raises(ValueError, match="must not alias"):
+            _run(sp.view(1, 2, 2)[:, :1], hp, up, rp, sp)
 
 
 @_requires_cuda

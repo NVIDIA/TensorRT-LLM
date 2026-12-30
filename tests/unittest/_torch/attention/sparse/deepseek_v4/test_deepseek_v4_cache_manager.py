@@ -167,12 +167,8 @@ class _SparseRuntime:
 def _manager(tokens_per_block=128):
     manager = object.__new__(DeepseekV4CacheManager)
     manager.kv_cache_type = CacheTypeCpp.SELFKONLY
-    manager._enable_kv_cache_offload = True
-    manager._sparse_batch = None
-    manager._sparse_batch_members = {}
-    manager._sparse_batch_prepared = False
+    manager._init_sparse_offload(enabled=True, topk=8)
     manager.max_batch_size = 4
-    manager._sparse_offload_topk = 8
     manager.max_beam_width = 1
     manager.max_draft_len = 0
     manager.max_total_draft_tokens = 0

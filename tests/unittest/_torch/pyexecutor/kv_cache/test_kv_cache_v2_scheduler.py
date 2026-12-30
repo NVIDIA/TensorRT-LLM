@@ -6998,6 +6998,24 @@ def test_sparse_prepare_offload_recovers_after_mid_group_error() -> None:
         manager.prepare_sparse_batch([8])
         manager.prepare_sparse_offload(state, [8], beam_width=1)
         assert state.expected_follower is None and state.resolve_stream is None
+        # Padding-only forward keeps seated pending row 7 clean; active dirty pending row 7 stays seated.
+        req7 = SimpleNamespace(
+            py_request_id=7, is_dummy=False, is_disagg_generation_init_state=False
+        )
+        manager._sparse_pending[7], manager._inflight_draft_lens[7] = req7, [3]
+        manager._sparse_batch_members[7] = _SparseBatchMember(cache, 0, 2)
+        for reqs, expect_dirty in (([], False), ([7], True)):
+            manager._sparse_batch_prepared = False
+            manager.prepare_sparse_batch(reqs)
+            manager.prepare_sparse_offload(state, reqs, beam_width=1)
+            manager.fetch_sparse_indices(state, 68, dummy_tensor, dummy_tensor, dummy_tensor)
+            assert (7 in manager._sparse_dirty_group_leases) is expect_dirty
+            manager._sparse_batch_prepared = False
+            if expect_dirty:
+                with pytest.raises(RuntimeError, match="pending flushes"):
+                    manager.prepare_sparse_batch([7])
+            manager.prepare_sparse_batch([8])
+            assert 7 in manager._sparse_batch_members
 
 
 def test_sparse_verify_dummy_reuse_and_defensive_pop() -> None:
@@ -7139,20 +7157,26 @@ def test_sparse_verify_estimation_mode_and_eight_dummy_variants() -> None:
     manager._setup_sparse_kv_offload(Mock(), 1048576, 1)
     assert manager._host_history_capacity_blocks == 64 - 8
 
-    # When CUDA graphs are disabled, omit the 8 graph dummies in estimation and setup.
+    # When CUDA graphs are disabled, omit the 8 graph dummies; real default slot still holds 1 page.
     manager.max_cuda_graph_batch_size, manager._log_sparse_kv_offload_capacity = 0, Mock()
     assert manager._get_dummy_history_blocks(0) == 0 and manager._get_dummy_history_blocks(1) == 1
-    manager.get_host_backed_pool_groups = Mock(return_value=[SimpleNamespace(num_slots=32769)])
+    manager.mapping.enable_attention_dp = True
+    assert manager._get_dummy_history_blocks(1) == 2
+    manager.mapping.enable_attention_dp = False
+    manager.get_host_backed_pool_groups = Mock(return_value=[SimpleNamespace(num_slots=32770)])
     for estimating in (True, False):
         manager.is_estimating_kv_cache = estimating
         manager.max_seq_len = 1024 if estimating else 1048576
-        manager._setup_sparse_kv_offload(Mock(), 1048576, 0)
+        manager._setup_sparse_kv_offload(Mock(), 1048576, 1)
         assert manager._host_history_capacity_blocks == 32769
 
 
 def test_sparse_verify_config_checks_confidence_scheduling_and_bound_device() -> None:
-    from tensorrt_llm.bindings.executor import KvCacheConfig
-    from tensorrt_llm.llmapi.llm_args import SparseKvCacheOffloadConfig
+    import tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager as dsa_cm
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.params import DSAParams
+    from tensorrt_llm.bindings import DataType
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SparseKvCacheOffloadConfig
     from tensorrt_llm.mapping import Mapping
 
     m, off, kv = Mapping(1, 0, tp_size=1), SparseKvCacheOffloadConfig(), KvCacheConfig()
@@ -7172,20 +7196,64 @@ def test_sparse_verify_config_checks_confidence_scheduling_and_bound_device() ->
         _sparse_verify_tokens = 4
         _sparse_max_input_tokens = 10
 
-    for spec, expected in ((None, (1, 1)), (dspark, (4, 10))):
-        dsa = _OptInDSAManager.__new__(_OptInDSAManager)
-        vt, mit = dsa._sparse_verify_widths(True, spec)
-        dsa._init_sparse_offload(enabled=True, topk=2048, verify_tokens=vt, max_input_tokens=mit)
-        assert (dsa._sparse_verify_tokens, dsa._sparse_max_input_tokens) == expected
-    sm_map = {3: SimpleNamespace(major=10, minor=3), 1: SimpleNamespace(major=9, minor=0)}
-    with patch.multiple(torch.cuda, is_available=lambda: True, get_device_properties=sm_map.get):
-        with patch("torch.cuda.current_device", return_value=3):
-            assert dsa._sparse_verify_device_error(dspark) is None
-        with patch("torch.cuda.current_device", return_value=1):
-            err = dsa._sparse_verify_device_error(dspark)
-            assert isinstance(err, NotImplementedError)
-            with pytest.raises(NotImplementedError, match="SM103 DSpark"):
-                check(off, kv, m, spec_config=dspark, allow_dspark=True, extra_error=err)
+    sm_map = {
+        k: SimpleNamespace(major=M, minor=n) for k, M, n in ((0, 9, 0), (1, 9, 0), (3, 10, 3))
+    }
+    votes: list[dict] = []
+
+    def _capture(*_a, **kw):
+        votes.append(kw)
+        raise StopIteration
+
+    def _run_ctor(cur_dev, kv_cfg, dtype=DataType.FP8, topk=2048, spec=dspark):
+        sa = SimpleNamespace(
+            to_sparse_params=lambda **_: DSAParams(
+                index_head_dim=128, index_topk=topk, enable_kv_cache_offload=True
+            ),
+            get_kv_cache_offload_config=lambda: off,
+        )
+        with (
+            patch.multiple(
+                torch.cuda,
+                is_available=lambda: True,
+                current_device=lambda: cur_dev,
+                get_device_properties=sm_map.get,
+            ),
+            patch.multiple(dsa_cm, is_sm_100f=lambda: False, get_sm_version=lambda: 90),
+            patch("tensorrt_llm._torch.speculative.get_num_spec_layers", return_value=0),
+            patch.object(KVCacheManagerV2, "_check_sparse_kv_offload_config", _capture),
+        ):
+            with pytest.raises(StopIteration):
+                _OptInDSAManager(
+                    kv_cfg,
+                    CacheType.SELFKONLY,
+                    num_layers=1,
+                    num_kv_heads=1,
+                    head_dim=576,
+                    tokens_per_block=32,
+                    max_seq_len=1048576,
+                    max_batch_size=4,
+                    mapping=m,
+                    dtype=dtype,
+                    spec_config=spec,
+                    sparse_attention_config=sa,
+                    is_disagg=True,
+                )
+        return votes[-1]
+
+    v = _run_ctor(3, kv)
+    assert v["allow_dspark"] and v["extra_error"] is None
+    v_sm90 = _run_ctor(1, kv)
+    assert v_sm90["allow_dspark"] and isinstance(v_sm90["extra_error"], NotImplementedError)
+    with pytest.raises(NotImplementedError, match="SM103 DSpark"):
+        check(off, kv, m, spec_config=dspark, allow_dspark=True, extra_error=v_sm90["extra_error"])
+    assert isinstance(
+        _run_ctor(3, KvCacheConfig(dtype="fp8_ds_mla"))["extra_error"], NotImplementedError
+    )
+    assert isinstance(_run_ctor(3, kv, topk=1024)["extra_error"], NotImplementedError)
+    assert not _run_ctor(3, kv, dtype=DataType.NVFP4)["allow_dspark"]
+    with pytest.raises(NotImplementedError, match="SM100 family"):
+        _run_ctor(3, kv, spec=None)
     stub = SimpleNamespace(_stalled_schedules=0, _lost_kv_requests=[])
     stub._disagg_gen_init_state_value, stub._has_pending_connector_load = -1, lambda _: False
     KVCacheV2Scheduler._detect_deadlock(stub, [], set(), [], set(), False)

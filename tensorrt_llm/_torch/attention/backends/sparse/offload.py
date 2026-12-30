@@ -636,8 +636,12 @@ class SparseOffloadCacheMixin(_OffloadBase):
         pending = self.seated_pending_sparse_flush_ids()
         if pending and len(pending.union(caches)) > self.max_batch_size:
             raise ValueError("Scheduled and pending sparse requests exceed Batch capacity")
-        dirty = self._sparse_dirty_group_leases.intersection(self._sparse_batch_members)
-        if dirty & pending:
+        dirty = (
+            self._sparse_dirty_group_leases.intersection(self._sparse_batch_members)
+            if self._sparse_dirty_group_leases
+            else frozenset()
+        )
+        if dirty and dirty & pending & caches.keys():
             raise RuntimeError("Interrupted sparse group left dirty leases with pending flushes")
         batch = self._ensure_sparse_batch()
         try:
@@ -650,7 +654,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
             self._release_sparse_batch(
                 rid
                 for rid in self._sparse_batch_members
-                if rid in dirty or (rid not in caches and rid not in pending)
+                if rid not in pending and (rid in dirty or rid not in caches)
             )
             for request_id, cache in caches.items():
                 member = self._sparse_batch_members.get(request_id)
@@ -1080,6 +1084,8 @@ class SparseOffloadCacheMixin(_OffloadBase):
                 # The older step settled before the newer admission executed.
                 self._sparse_pre_capacity[rid] = history
                 del self._sparse_pending[rid]
+            if rid not in self._sparse_pending and rid in self._sparse_dirty_group_leases:
+                self._release_sparse_batch([rid])
         self._sparse_batch_prepared = False
 
     def update_resources(
@@ -1331,7 +1337,9 @@ class SparseOffloadCacheMixin(_OffloadBase):
                 if self._sparse_verify_tokens > 1
                 else len(self._sparse_batch_members)
             )
-            if self._sparse_dirty_group_leases.intersection(request_ids[:live]):
+            if self._sparse_dirty_group_leases and self._sparse_dirty_group_leases.intersection(
+                self._sparse_forward_ids if self._sparse_verify_tokens > 1 else request_ids[:live]
+            ):
                 raise RuntimeError(
                     "Interrupted sparse selection group requires releasing affected Batch leases"
                 )
@@ -1524,9 +1532,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
                         self._sparse_verify_tokens > 1
                         and state.next_follower.get(layer_idx) is not None
                     ):
-                        self._sparse_dirty_group_leases.update(
-                            self._sparse_forward_ids or self._sparse_batch_members
-                        )
+                        self._sparse_dirty_group_leases.update(self._sparse_forward_ids)
                 if write_out:
                     state.batch.fetch_resolved_pages(
                         buffers=descriptor.buffer_ids,
@@ -1580,7 +1586,5 @@ class SparseOffloadCacheMixin(_OffloadBase):
                 state.expected_follower = state.next_follower.get(layer_idx)
                 state.resolve_stream = stream_id if state.expected_follower is not None else None
                 if state.expected_follower is None:
-                    self._sparse_dirty_group_leases.difference_update(
-                        self._sparse_forward_ids or self._sparse_batch_members
-                    )
+                    self._sparse_dirty_group_leases.difference_update(self._sparse_forward_ids)
         return out

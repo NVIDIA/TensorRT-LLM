@@ -86,37 +86,54 @@ def _check_sparse_offload_strides(
         max_offset += (size - 1) * stride
 
 
-def _check_disjoint_outputs(*outputs: tuple[torch.Tensor, str]) -> None:
-    """Reject distinct output tensors whose written storage elements overlap."""
-    spans: list[tuple[int, int, int, torch.Tensor, str]] = []
+def _tensors_provably_disjoint(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True if ``a`` and ``b`` can be proved not to share any storage byte."""
+    if a.numel() == 0 or b.numel() == 0:
+        return True
+    eb_a, eb_b = a.element_size(), b.element_size()
+    sa, sb = a.data_ptr(), b.data_ptr()
+    if a.is_contiguous() and b.is_contiguous():
+        return sa + a.numel() * eb_a <= sb or sb + b.numel() * eb_b <= sa
+    st_a, st_b = a.stride(), b.stride()
+    if any(st < 0 for st in (*st_a, *st_b)):
+        return False
+    aa = [(s, st * eb_a) for s, st in zip(a.shape, st_a) if s > 1 and st > 0]
+    ab = [(s, st * eb_b) for s, st in zip(b.shape, st_b) if s > 1 and st > 0]
+    if (
+        sa + sum((s - 1) * st for s, st in aa) + eb_a <= sb
+        or sb + sum((s - 1) * st for s, st in ab) + eb_b <= sa
+    ):
+        return True
+    sts = [st for _, st in (*aa, *ab)]
+    pitches = {*sts, *(math.gcd(x, y) for i, x in enumerate(sts) for y in sts[i + 1 :])}
+    if sts:
+        pitches.add(math.gcd(*sts))
+    diff = sb - sa
+    return any(
+        (span_a := eb_a + sum((s - 1) * st for s, st in aa if st % p != 0))
+        + (span_b := eb_b + sum((s - 1) * st for s, st in ab if st % p != 0))
+        <= p
+        and span_a <= (d := diff % p)
+        and d + span_b <= p
+        for p in pitches
+    )
+
+
+def _check_disjoint_outputs(
+    *outputs: tuple[torch.Tensor, str], inputs: tuple[tuple[torch.Tensor, str], ...] = ()
+) -> None:
+    """Reject writable outputs whose storage cannot be proved disjoint from outputs or inputs."""
+    checked: list[tuple[torch.Tensor, str]] = []
     for tensor, name in outputs:
         if tensor.numel() == 0:
             continue
-        start = tensor.data_ptr()
-        elem_bytes = tensor.element_size()
-        max_elem = (
-            tensor.numel() - 1
-            if tensor.is_contiguous()
-            else sum((s - 1) * st for s, st in zip(tensor.shape, tensor.stride()) if s > 1)
-        )
-        end = start + (max_elem + 1) * elem_bytes
-        for prev_start, prev_end, prev_elem_bytes, prev_tensor, prev_name in spans:
-            if start < prev_end and prev_start < end:
-                step = math.gcd(
-                    *(
-                        st * eb
-                        for t, eb in ((tensor, elem_bytes), (prev_tensor, prev_elem_bytes))
-                        for s, st in zip(t.shape, t.stride())
-                        if s > 1
-                    ),
-                    0,
+        for other, other_name in (*checked, *inputs):
+            if not _tensors_provably_disjoint(tensor, other):
+                raise ValueError(
+                    f"Tensors {name} and {other_name} must not alias or use an unsupported "
+                    "overlapping strided layout"
                 )
-                if step > 0:
-                    rem = (start - prev_start) % step
-                    if rem >= prev_elem_bytes and step - rem >= elem_bytes:
-                        continue
-                raise ValueError(f"Output tensors {prev_name} and {name} must not alias")
-        spans.append((start, end, elem_bytes, tensor, name))
+        checked.append((tensor, name))
 
 
 def check_sparse_offload_tensor(
@@ -323,7 +340,7 @@ def select_sparse_history_units(
     mask 0, and rows without a live query are cleared like ``out``.
     """
     device = out.device
-    for tensor, name, ndim, is_output in (
+    specs = (
         (topk_indices, "topk_indices", 2, False),
         (request_indices, "request_indices", 1, False),
         (batch_rows, "batch_rows", 1, False),
@@ -331,7 +348,8 @@ def select_sparse_history_units(
         (unit_lengths, "unit_lengths", 1, False),
         (history_lengths, "history_lengths", 1, False),
         (out, "out", 2, True),
-    ):
+    )
+    for tensor, name, ndim, is_output in specs:
         check_sparse_offload_tensor(tensor, name, ndim, device, is_output=is_output)
     num_rows, width = out.shape
     num_queries, topk = topk_indices.shape
@@ -341,7 +359,6 @@ def select_sparse_history_units(
         assert masks_out is not None
         check_sparse_offload_tensor(masks, "masks", 2, device)
         check_sparse_offload_tensor(masks_out, "masks_out", 2, device, is_output=True)
-        _check_disjoint_outputs((out, "out"), (masks_out, "masks_out"))
         if masks.shape != topk_indices.shape or masks_out.shape != out.shape:
             raise ValueError("masks and masks_out must have the shapes of topk_indices and out")
     if unit_tokens <= 0:
@@ -354,6 +371,11 @@ def select_sparse_history_units(
         raise ValueError("history_lengths and batch_rows must cover the native Batch capacity")
     if not num_queries <= unit_lengths.numel() <= num_rows:
         raise ValueError("Query and unit-length rows must fit the native Batch capacity")
+    outs = ((out, "out"),) + (() if masks_out is None else ((masks_out, "masks_out"),))
+    ins = tuple((t, n) for t, n, _, is_out in specs if not is_out) + (
+        () if masks is None else ((masks, "masks"),)
+    )
+    _check_disjoint_outputs(*outs, inputs=ins)
 
     with torch.cuda.device(device):
         # Clear separately: padded queries can carry stale or invalid request IDs,
@@ -927,9 +949,6 @@ def merge_and_select_verify_history(
         (remap, "remap", 3, True),
     ):
         check_sparse_offload_tensor(tensor, name, ndim, device, is_output=is_output)
-    _check_disjoint_outputs(
-        (selected_history, "selected_history"), (units, "units"), (remap, "remap")
-    )
     batch, queries, k = topk_indices.shape
     width = queries * k
     num_rows, selected_width = selected_history.shape
@@ -946,16 +965,43 @@ def merge_and_select_verify_history(
         or history_lengths.shape != (num_rows,)
     ):
         raise ValueError("Invalid fused sparse verify merge+select geometry")
+    live_outs = ((selected_history, "selected_history"), (units[:batch], "units"), (remap, "remap"))
+    live_ins = (
+        (topk_indices, "topk_indices"),
+        (seq_lens[:batch], "seq_lens"),
+        (batch_rows, "batch_rows"),
+        (active_request_count, "active_request_count"),
+        (history_lengths, "history_lengths"),
+    )
+    _check_disjoint_outputs(*live_outs, inputs=live_ins)
     with torch.cuda.device(device):
-        if batch == 0:
-            if _can_use_native_merge_and_select_verify(width, device) or (
-                scratch_selected is not None and request_indices is not None
+        native = _can_use_native_merge_and_select_verify(width, device)
+        fallback = not native and scratch_selected is not None and request_indices is not None
+        scratch_prefix = req_idx = None
+        if fallback:
+            assert scratch_selected is not None and request_indices is not None
+            check_sparse_offload_tensor(scratch_selected, "scratch_selected", 2, device)
+            check_sparse_offload_tensor(request_indices, "request_indices", 1, device)
+            if (
+                scratch_selected.shape[0] < batch
+                or scratch_selected.shape[1] < width
+                or request_indices.numel() < batch
             ):
+                raise ValueError("Invalid fused sparse verify fallback geometry")
+            scratch_prefix, req_idx = scratch_selected[:batch, :width], request_indices[:batch]
+            _check_sparse_offload_strides(scratch_prefix, "scratch_selected", is_output=True)
+            _check_disjoint_outputs(
+                *live_outs,
+                (scratch_prefix, "scratch_selected"),
+                inputs=(*live_ins, (req_idx, "request_indices")),
+            )
+        if batch == 0:
+            if native or fallback:
                 if num_rows > 0:
                     selected_history.fill_(-1)
                 return True
             return False
-        if _can_use_native_merge_and_select_verify(width, device):
+        if native:
             assert _merge_and_select_verify_history_cuda is not None
             stream = int(torch.cuda.current_stream(device).cuda_stream)
             _merge_and_select_verify_history_cuda(
@@ -988,27 +1034,28 @@ def merge_and_select_verify_history(
                 stream,
             )
             return True
-        if scratch_selected is not None and request_indices is not None:
-            if scratch_selected.shape[1] > width:
-                scratch_selected[:batch, width:].fill_(-1)
+        if fallback:
+            assert scratch_prefix is not None and req_idx is not None
             merge_verify_selections(
                 topk_indices,
-                seq_lens,
-                scratch_selected[:batch, :width],
+                seq_lens[:batch],
+                scratch_prefix,
                 units[:batch],
                 remap,
                 unit_tokens=unit_tokens,
             )
             select_sparse_history_units(
-                scratch_selected[:batch],
-                request_indices[:batch],
+                scratch_prefix,
+                req_idx,
                 batch_rows,
                 active_request_count,
                 units[:batch],
                 history_lengths,
-                selected_history,
+                selected_history[:, :width],
                 unit_tokens=unit_tokens,
             )
+            if selected_width > width:
+                selected_history[:, width:].fill_(-1)
             return True
     return False
 
@@ -1071,7 +1118,6 @@ def merge_verify_selections(
         (remap, "remap", 3, True),
     ):
         check_sparse_offload_tensor(tensor, name, ndim, device, is_output=is_output)
-    _check_disjoint_outputs((selected, "selected"), (units, "units"), (remap, "remap"))
     batch, queries, k = topk_indices.shape
     width = queries * k
     if (
@@ -1082,6 +1128,12 @@ def merge_verify_selections(
         or remap.shape != topk_indices.shape
     ):
         raise ValueError("Invalid sparse verify union geometry")
+    _check_disjoint_outputs(
+        (selected[:batch], "selected"),
+        (units[:batch], "units"),
+        (remap, "remap"),
+        inputs=((topk_indices, "topk_indices"), (seq_lens[:batch], "seq_lens")),
+    )
     with torch.cuda.device(device):
         if selected.shape[1] > width:
             selected[:batch, width:].fill_(-1)
