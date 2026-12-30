@@ -785,6 +785,7 @@ class MnnvlMemory:
         reserved_new_address = False
         try:
             reservation_error = None
+            aligned_size = None
             try:
                 granularity = cls.get_allocation_granularity(dev_id)
                 aligned_size = (size + granularity - 1) // granularity * granularity
@@ -808,6 +809,7 @@ class MnnvlMemory:
                         raise RuntimeError(
                             f"MNNVL reservation failed on TP rank {rank}: {failure}"
                         ) from reservation_error
+            assert aligned_size is not None
             mem_handles = cls._create_and_map_handles(
                 comm,
                 aligned_size,
