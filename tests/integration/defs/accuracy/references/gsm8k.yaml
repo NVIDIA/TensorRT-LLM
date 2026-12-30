@@ -619,6 +619,13 @@ stepfun-ai/Step-3.7-Flash:
   - quant_algo: FP8_BLOCK_SCALES
     spec_dec_algo: MTP
     accuracy: 89.121
+stepfun-ai/Step-5-Preview-NVFP4:
+  # HF bc246cc2848e17b37f377eda8fd825c5b3018d1f, native BF16 KV.
+  # Frozen GB300 TEP4 MTP3 serving run, 5-shot greedy, 256 output tokens.
+  # Mean of strict (1236/1319) and flexible (1237/1319) extraction over all requests.
+  # Response JSONL SHA256: 8988654d816073cba9acc697de1d300f3d78cd565ef98ef838500110ed3c3180
+  - quant_algo: NVFP4
+    accuracy: 93.74526156178923
 bigcode/starcoder2-15b:
   - accuracy: 54.5
 poolside/laguna-XS.2:

@@ -390,3 +390,50 @@ def test_paged_latent_prepare_reuses_the_compiled_kernel_across_batches():
     for batch in batches[1:]:
         prepare(*batch)
     assert triton_num_compiled(_paged_latent_prepare_kernel) == compiled
+
+
+def test_rejection_rows_replay_reads_current_slots():
+    """Slots can move between graph replays. The scratch slot can repeat."""
+    from tensorrt_llm._torch.speculative import rejection_rows
+
+    batch, steps, width, dummy = 4, 3, 1031, 7
+    slots = torch.tensor([0, 6, 2, 1], device="cuda")
+    store = torch.arange((dummy + 1) * steps * width, device="cuda", dtype=torch.float32)
+    store = store.view(dummy + 1, steps, width)
+    probs = torch.arange(batch * width, device="cuda", dtype=torch.float32).view(batch, width)
+    logits = torch.ones((batch * 4, width), device="cuda", dtype=torch.bfloat16)
+
+    def step():
+        gathered = rejection_rows.gather_proposals(store, slots, steps, width)
+        masked = rejection_rows.mask_logits(logits, slots, dummy, 4)
+        rejection_rows.scatter_proposals(store, slots, 1, probs)
+        return gathered, masked
+
+    step()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gathered, masked = step()
+
+    for ids in ([5, dummy, 0, dummy], [0, 3, 6, 2]):
+        slots.copy_(torch.tensor(ids, device="cuda"))
+        padded = slots == dummy
+        logits.fill_(1)
+        logits.view(batch, 4, width)[padded] = float("nan")
+        probs[padded] = 0
+        before = store.clone()
+        expected_store = before.clone()
+        for row, slot in enumerate(ids):
+            expected_store[slot, 1] = probs[row]
+        graph.replay()
+        assert torch.equal(gathered, before[slots])
+        assert torch.equal(store, expected_store)
+        assert torch.equal(masked, logits.masked_fill(padded.repeat_interleave(4)[:, None], 0.0))
+        assert torch.equal(logits.isnan().all(dim=1), padded.repeat_interleave(4))
+
+    # Narrow, noncontiguous views must not use a packed-row stride.
+    view = store[:, :, :-1]
+    assert torch.equal(rejection_rows.gather_proposals(view, slots, 2, width - 1), view[slots, :2])
+    expected_store = store.clone()
+    expected_store[slots, 2, :-1] = probs[:, :-1]
+    rejection_rows.scatter_proposals(view, slots, 2, probs[:, :-1])
+    assert torch.equal(store, expected_store)

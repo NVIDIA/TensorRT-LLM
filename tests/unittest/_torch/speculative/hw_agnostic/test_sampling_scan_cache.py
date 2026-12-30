@@ -72,6 +72,19 @@ def _rescanned(metadata, requests):
     return rescanned
 
 
+def test_rejection_slot_bounds_and_graph_padding() -> None:
+    metadata = _metadata(use_rejection_sampling=True)
+    request = _Req(5, 7, 0.7)
+    padding = _Req(6, None, 0.0)
+    (_, slots), _ = _scan(metadata, [request, padding, padding])
+    assert slots == [7, 8, 8]
+
+    for invalid in (-1, 8, 9):
+        request.py_seq_slot = invalid
+        with pytest.raises(ValueError, match="Invalid request slot"):
+            _scan(metadata, [request, padding, padding])
+
+
 def test_scan_cache_reuses_and_rescans_on_changes():
     metadata = _metadata()
     requests = [_Req(5, 2, 0.7), _Req(6, 0, 0.0)]

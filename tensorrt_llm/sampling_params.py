@@ -59,6 +59,19 @@ _RECORDED_REQUEST_FIELDS = _GENERATION_CONFIG_SAMPLING_FIELDS | frozenset(
 )
 
 
+def _validate_eos_token_ids(label: str, value: Any) -> list[int]:
+    """Validate an EOS token id scalar or iterable of non-negative integer ids."""
+    if value is None:
+        return []
+    values = value if isinstance(value, (list, tuple, set)) else [value]
+    ids: list[int] = []
+    for token in values:
+        if isinstance(token, bool) or not isinstance(token, int) or token < 0:
+            raise ValueError(f"{label} must contain non-negative integer token ids, got {token!r}")
+        ids.append(token)
+    return ids
+
+
 def validate_thinking_token_budget(value: Optional[Union[int, float, bool]]) -> Optional[int]:
     """Validate ``thinking_token_budget``; return ``None`` if unset."""
     if value is None:
@@ -674,17 +687,36 @@ class SamplingParams:
         config_eos_token_id: Optional[Union[int, list[int]]],
         generation_config,
         add_special_tokens: bool = False,
+        include_config_eos: bool = False,
     ) -> "SamplingParams":
         """Fill in the end-of-generation defaults and tokenize the stop and bad strings.
 
         `config_eos_token_id` is the EOS token id or ids the checkpoint's config.json names. It
-        applies only when neither the tokenizer nor `generation_config` declares an EOS.
+        applies only when neither the tokenizer nor `generation_config` declares an EOS, unless
+        `include_config_eos` is True.
         """
         self._reset_model_eos()
         if self.end_id is None:
             self.end_id = tokenizer.eos_token_id
             added: frozenset[int] = frozenset()
-            if _declares_eos(generation_config):
+            if include_config_eos:
+                extra = sorted(
+                    {
+                        *_validate_eos_token_ids("config eos_token_id", config_eos_token_id),
+                        *_validate_eos_token_ids(
+                            "tokenizer eos_token_id", getattr(tokenizer, "eos_token_id", None)
+                        ),
+                    }
+                )
+                if not extra and not _declares_eos(generation_config):
+                    raise ValueError("generation has no EOS token ids")
+                if self.end_id is None and extra:
+                    self.end_id = extra[0]
+                if _declares_eos(generation_config):
+                    eos = generation_config.eos_token_id
+                    extra.extend([eos] if isinstance(eos, int) else eos)
+                added = self._add_stop_token_ids(extra)
+            elif _declares_eos(generation_config):
                 eos = generation_config.eos_token_id
                 added = self._add_stop_token_ids([eos] if isinstance(eos, int) else eos)
             elif self.end_id is None:

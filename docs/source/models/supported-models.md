@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 (support-matrix)=
 # Supported Models
 
@@ -68,6 +73,7 @@ The following is a table of supported models for the PyTorch backend:
 | `Qwen4ExpForCausalLM`                | Qwen4-35B-A3B, Qwen3.8-Flash-Next (text) | `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen4-35B-A3B-FP8`, `nvidia/Qwen4-35B-A3B-NVFP4`, `Qwen/Qwen3.8-Flash-Next` |
 | `Qwen4ExpForConditionalGeneration` [^40] | Qwen4-35B-A3B, Qwen3.8-Flash-Next    | `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen4-35B-A3B-FP8`, `nvidia/Qwen4-35B-A3B-NVFP4`, `Qwen/Qwen3.8-Flash-Next` |
 | `Step3p7ForConditionalGeneration` [^8]| Step-3.7-Flash                    | `stepfun-ai/Step-3.7-Flash`                  |
+| `Step5ForConditionalGeneration` [^42] | Step-5-Preview-NVFP4 (experimental Modeling V2, SM103) | `stepfun-ai/Step-5-Preview-NVFP4` |
 | `T5ForConditionalGeneration`         | T5, Flan-T5, ByT5                  | `google/flan-t5-small`                       |
 | `WhisperForConditionalGeneration`    | Whisper                            | `openai/whisper-large-v3`                    |
 
@@ -127,6 +133,7 @@ statuses for the same architecture in the two matrices.
 | `Gemma4ForConditionalGeneration` | Yes                | Yes        | Yes                        | No                    | Yes             | MTP                        | Yes           | No             | Yes                      | Yes                   | Yes             |
 | `Gemma4UnifiedForConditionalGeneration` | Yes                | Yes        | Yes                        | No                    | Yes             | No                         | Yes           | No             | Yes                      | Yes                   | Yes             |
 | `Step3p7ForConditionalGeneration`| Yes               | Yes        | Yes                        | Untested              | Untested        | MTP                        | Yes           | No             | Yes                      | Yes                   | Yes             |
+| `Step5ForConditionalGeneration` [^42] | Yes           | Yes        | Yes                        | Untested              | Yes             | Untested                   | Untested      | Yes            | Yes                      | Untested              | No              |
 | `MiniMaxM3SparseForConditionalGeneration` (MiniMax-M3) [^12] | Yes | Yes | Yes | Yes | Yes | EAGLE-3 (Linear) | Yes | Yes [^27] | N/A | Yes | Yes |
 | `MiniMaxM3SparseForConditionalGeneration` (MiniMax-M3.1-Flash) [^39] | Yes | Yes | Yes | Yes [^21] | Yes [^21] | DSpark [^21] | Yes [^39] | Yes [^27] | N/A | Untested | Untested |
 | `MistralLarge4ForCausalLM` [^32] | Yes               | Yes        | Yes                        | Yes [^33]             | Yes             | DSpark                     | Yes           | Yes            | N/A                      | Untested              | Yes             |
@@ -167,6 +174,7 @@ statuses for the same architecture in the two matrices.
 [^40]: Supports Qwen4-35B-A3B (`model_type: qwen4_moe`, BF16, block-scaled FP8, and NVFP4) and Qwen3.8-Flash-Next (`model_type: qwen4_exp`, BF16, block-scaled FP8, and NVFP4). See the [Qwen4-35B-A3B and Qwen3.8-Flash-Next deployment guide](../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.md) for GPU-specific configurations and feature support.
 
 [^41]: Amazon Ergo runs only through modeling_v2 (`modeling_v2: auto` or `require`); it has no built-in implementation to fall back to. It is supported on NVIDIA Blackwell `SM103` (GB300, B300) with the MXFP4 checkpoint `Amazon-FMR/Ergo`, a BF16 or FP8 KV cache, and DSpark with the `Amazon-FMR/Ergo-dspark` drafter. Set the expert parallelism to the rank count: `--tp_size N --ep_size N`. Attention TP runs at 4 or 8 ranks. Attention DP (`--enable_attention_dp`) runs at 4, 8 or 16 ranks. `--tp_size N` alone is not supported. Attention TP at 8 ranks over two GB300 trays needs one NVLink domain over them. That layout admits `max_num_tokens` up to 65408; a longer prompt needs `enable_chunked_prefill`. DSpark needs `max_draft_len: 8`, the drafter's block size. DSpark also needs a `max_batch_size` below the default of 2048, because the KV cache manager sizes the drafter's sliding-window scratch memory by it. The tested value is 32. A prefill CUDA graph is not supported. Chat serving uses the `ergo` reasoning and tool parsers. `--reasoning_parser auto --tool_parser auto` selects them for a local checkpoint directory; otherwise pass `ergo` for both. A named `tool_choice` is answered without reasoning: the request is rendered with `enable_thinking=False`, whatever value it sends. A thinking budget is not supported: a request with `thinking_token_budget`, or an Anthropic Messages request with `thinking.budget_tokens`, is rejected; send `thinking` as `adaptive` instead.
+[^42]: Step-5-Preview-NVFP4 uses native BF16 KV and KV cache manager V2 on B300 and GB300. The [Step-5 example](source:examples/models/core/step5/README.md) lists the parallel layouts, linear MTP settings, image requirements and validation limits. Disaggregated cache transfer has unit coverage. Full disaggregated generation and image accuracy remain unverified.
 
 # Encoder-Decoder Feature Support Matrix (PyTorch Backend)
 
@@ -213,6 +221,7 @@ not used to mark a feature as supported here.
 | `Qwen3VLForConditionalGeneration`    | Yes               | Yes        | Yes             | Yes           | Yes            | Yes                   | Yes                       | Yes | Yes | L + I + V |
 | `Qwen3VLMoeForConditionalGeneration` | Yes               | Yes        | Yes             | Yes           | Yes            | Yes                   | Yes                       | Untested | Untested | L + I + V |
 | `Step3p7ForConditionalGeneration`    | Yes               | Yes        | Untested        | Yes           | Untested       | Yes                   | Untested                  | No | No | L + I     |
+| `Step5ForConditionalGeneration` [^42] | Untested          | Untested   | Untested        | Untested      | Untested       | Untested              | No                        | No | No | L + I     |
 | `MiniMaxM3SparseForConditionalGeneration` (MiniMax-M3) [^12] | Yes | Yes | Untested | Yes | No | Yes | Untested | No | No | L + I + V |
 | `MuseSparkForConditionalGeneration` [^25] | Yes               | Yes        | Yes             | Yes           | Yes            | Untested              | Untested                  | No | No | L + I + V + A |
 | `Cosmos3ForConditionalGeneration` [^13] | Yes               | Yes        | Yes             | Yes           | Yes            | Untested              | Untested                  | Untested | Untested | L + I + V |

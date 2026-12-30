@@ -72,7 +72,8 @@ _SUPPORTED_REQUESTED_IO_POLICIES = (
 # gate reads the raw config.json, so it names the checkpoint's own model_type.
 _LAZY_SAFETENSORS_MODEL_TYPES = ("kimi_k3", "kimi_k31", "kimi_linear",
                                  "glm5_next", "glm5_next_text", "muse_spark",
-                                 "nemotron4", "nemotron4_text", "inkling2")
+                                 "nemotron4", "nemotron4_text", "inkling2",
+                                 "step5_vl", "step5")
 # Lazily loaded families whose models drop the page cache of each shard file
 # after they read it, to keep the page cache small. Do not prefetch their
 # checkpoints into the page cache.

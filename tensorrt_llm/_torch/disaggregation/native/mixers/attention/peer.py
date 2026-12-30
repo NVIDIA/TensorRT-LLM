@@ -887,6 +887,8 @@ class AttentionPolicy:
     def check_peer_compatible(self, peer_ri: RankInfo) -> bool:
         a = self._ri.attention
         b = peer_ri.attention
+        if a is None or b is None:
+            return False
 
         return not (
             self._mismatch("is_mla", a.is_mla, b.is_mla)
@@ -908,8 +910,7 @@ class AttentionPolicy:
             )
             or self._mismatch("element_bytes", a.element_bytes, b.element_bytes)
             or self._fail_if(
-                not self.head_match(peer_ri)[0]
-                and not float(a.tokens_per_block * a.dims_per_head * a.element_bytes).is_integer(),
+                not self.head_match(peer_ri)[0] and not a.byte_aligned_heads,
                 "sub-byte head slicing is not byte-aligned",
                 tokens_per_block=a.tokens_per_block,
                 dims_per_head=a.dims_per_head,
