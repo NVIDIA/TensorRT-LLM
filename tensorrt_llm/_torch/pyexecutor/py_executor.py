@@ -57,6 +57,7 @@ from tensorrt_llm.bindings.executor import (ContextPhaseParams,
 from tensorrt_llm.bindings.internal.batch_manager import (LlmRequestType,
                                                           ReqIdsSet)
 from tensorrt_llm.executor.request import TruncateKVCacheRequest
+from tensorrt_llm.executor.utils import ErrorResponse, get_frontend_id
 from tensorrt_llm.inputs.multimodal import (get_multimodal_item_metadata,
                                             strip_mm_data_for_generation)
 # yapf: disable
@@ -219,6 +220,7 @@ if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
     from tensorrt_llm.bindings import MpiProgressThread
+    from tensorrt_llm.executor.direct_postproc import DirectPostprocSender
 
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
     from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
@@ -1757,6 +1759,9 @@ class PyExecutor:
                 rank=getattr(self.dist, "rank", 0) if self.dist else 0)
 
         self._response_channel = ResponseChannel()
+        self._direct_postproc_sender: Optional["DirectPostprocSender"] = None
+        self._direct_postproc_closed: bool = False
+        self._direct_ended_groups: Dict[Tuple[int, Optional[int]], None] = {}
         # If the event-loop thread (PyExecutor._event_loop_wrapper) raises
         # an exception (e.g. KV cache OOM), it is stashed here so the
         # response paths can surface it instead of hanging:
@@ -3225,6 +3230,7 @@ class PyExecutor:
             if (gate := self._r0_io_gate) is not None:
                 gate.resume(shutdown=True)
             try:
+                self._close_direct_postproc()
                 node_server = getattr(self, "_openengine_node_server", None)
                 if node_server is not None:
                     node_server.close()
@@ -4089,6 +4095,8 @@ class PyExecutor:
         self.pending_encoder_steps.clear()
         self.active_requests.clear()
         self._response_channel.clear()
+        if hasattr(self, "_direct_ended_groups"):
+            self._direct_ended_groups.clear()
         self._pending_transfer_responses.clear()
         self._pending_response_terminations.clear()
         self._merged_transfer_flush = None
@@ -4100,6 +4108,134 @@ class PyExecutor:
             self.executed_batch_queue = None
             self.executed_batch_response_queue = None
         self._resources_released = True
+
+    def supports_direct_postproc(self) -> bool:
+        """Whether this executor topology supports per-ADP direct postproc push."""
+        dist = getattr(self, "dist", None)
+        mapping = getattr(dist, "mapping", None)
+        return bool(
+            getattr(self, "enable_attention_dp", False)
+            and getattr(dist, "world_size", 1) != 1
+            and getattr(dist, "pp_size", 1) == 1
+            and getattr(dist, "cp_size", 1) == 1
+            and not getattr(mapping, "tp_group_shares_requests", False)
+            and not getattr(self, "gather_all_responses", False))
+
+    def set_direct_postproc_config(
+        self,
+        offload_cfg: object,
+        *,
+        on_retire_client_ids: Optional[Callable[[List[int]], None]] = None,
+        rank0_control_addr: Optional[Tuple[str, bytes]] = None,
+        on_error: Optional[Callable[[Exception], None]] = None,
+    ) -> None:
+        from tensorrt_llm.executor.direct_postproc import DirectPostprocSender
+        from tensorrt_llm.executor.utils import OffloadWorkerConfig
+        assert isinstance(offload_cfg, OffloadWorkerConfig)
+
+        def _handle_sender_error(exc: Exception) -> None:
+            if getattr(self, "_event_loop_error", None) is None:
+                self._event_loop_error = exc
+            if on_error is not None:
+                on_error(exc)
+
+        sender = DirectPostprocSender(offload_cfg,
+                                      self.dist.rank,
+                                      on_error=_handle_sender_error,
+                                      on_retire_client_ids=on_retire_client_ids,
+                                      rank0_control_addr=rank0_control_addr,
+                                      auto_start=False)
+        self._direct_postproc_sender = sender
+        sender.start()
+        self._direct_postproc_latched = True
+
+    def _retire_direct_ended_group(self,
+                                   key: int,
+                                   client_id: Optional[int] = None) -> None:
+        ended = getattr(self, "_direct_ended_groups", None)
+        if not ended:
+            return
+        if client_id is not None:
+            ended.pop((key, client_id), None)
+        else:
+            for k in [pair for pair in ended if pair[0] == key]:
+                ended.pop(k, None)
+
+    def _filter_direct_sequence_group_responses(
+        self,
+        responses: List[Tuple[int,
+                              LlmResponse]]) -> List[Tuple[int, LlmResponse]]:
+        """Apply ordered (parent_id, client_id) sequence-group closing before direct/fallback send."""
+        ended = getattr(self, "_direct_ended_groups", None)
+        if ended is None:
+            ended = {}
+            self._direct_ended_groups = ended
+        from tensorrt_llm.executor.base_worker import \
+            release_undelivered_response
+        filtered: List[Tuple[int, LlmResponse]] = []
+        for req_id, resp in responses:
+            if type(resp) is LlmResponse:
+                key = resp.request_id
+                cid = resp.client_id
+                pair_key = (key, cid)
+                if resp.ends_sequence_group:
+                    if pair_key in ended:
+                        release_undelivered_response(resp)
+                        continue
+                    ended[pair_key] = None
+                    if len(ended) > (1 << 16):
+                        del ended[next(iter(ended))]
+                elif pair_key in ended:
+                    release_undelivered_response(resp)
+                    continue
+            filtered.append((req_id, resp))
+        return filtered
+
+    def _send_direct_submit_error(self, response: ErrorResponse) -> None:
+        """Send a rank-zero rejection without entering executor collectives."""
+        sender = self._direct_postproc_sender
+        if sender is None or self._direct_postproc_closed:
+            raise RuntimeError("Direct postprocessing sender is unavailable")
+        sender.send_responses([(response.request_id, response)])
+
+    def _check_direct_postproc_error(self) -> None:
+        sender = getattr(self, "_direct_postproc_sender", None)
+        if sender is not None:
+            err = getattr(sender, "error", None)
+            if err is not None:
+                raise err
+
+    def _idle_direct_postproc_poll_timeout(
+            self) -> Optional[datetime.timedelta]:
+        if self.uses_direct_postproc:
+            return datetime.timedelta(seconds=0.5)
+        return None
+
+    @property
+    def uses_direct_postproc(self) -> bool:
+        return bool(
+            self.enable_attention_dp and self.dist.world_size != 1
+            and not self.gather_all_responses
+            and (getattr(self, "_direct_postproc_latched", False)
+                 or getattr(self, "_direct_postproc_sender", None) is not None))
+
+    def _deliver_remote_fallback_responses(
+            self, rsps: List[Tuple[int, LlmResponse]]) -> None:
+        if rsps:
+            self._response_channel.publish(rsps)
+
+    def _close_direct_postproc(self) -> Optional[Exception]:
+        self._direct_postproc_closed = True
+        drain_err: Optional[Exception] = None
+        if (s := getattr(self, "_direct_postproc_sender", None)) is not None:
+            drain_err = s.close()
+            self._direct_postproc_sender = None
+            if drain_err is not None:
+                logger.error(
+                    f"DirectPostprocSender close/drain failed: {drain_err}")
+                if getattr(self, "_event_loop_error", None) is None:
+                    self._event_loop_error = drain_err
+        return drain_err
 
     def register_torch_mem_fraction(self, fraction: Optional[float]) -> None:
         """Record this executor as an active memory-cap owner on its CUDA device."""
@@ -4177,6 +4313,7 @@ class PyExecutor:
                     release_model_owned_graphs=True):
                 return
         else:
+            self._close_direct_postproc()
             self._retire_store_host_donor()
             for engine in self._terminal_model_engines:
                 engine.release_executor_resources(
@@ -4283,10 +4420,12 @@ class PyExecutor:
                 # enter model collectives on a broken rank set.
                 self._pp_mpi_progress_stop.set()
                 self._stop_mpi_progress_thread()
+                self._close_direct_postproc()
                 self._terminal_model_engines = ()
                 return False
             if self.worker_started:
                 self.worker_thread.join()
+            self._close_direct_postproc()
             # Stop the executor-thread pinning's remask thread, which restores
             # the masks it changed.
             pin_stop = getattr(self, "_pin_remask_stop", None)
@@ -6390,6 +6529,7 @@ class PyExecutor:
             iter_stats = None
             while True:
                 self.hang_detector.checkpoint()
+                self._check_direct_postproc_error()
                 profile_step()
                 if self.enable_iter_perf_stats:
                     iter_start_time = time.time()
@@ -9690,6 +9830,7 @@ class PyExecutor:
             can_forward = not self.is_benchmark_disagg
             while True:
                 self.hang_detector.checkpoint()
+                self._check_direct_postproc_error()
                 profile_step()
                 if self.enable_iter_perf_stats:
                     iter_start_time = time.time()
@@ -11024,6 +11165,7 @@ class PyExecutor:
             can_forward = not self.is_benchmark_disagg
             while True:
                 self.hang_detector.checkpoint()
+                self._check_direct_postproc_error()
                 profile_step()
                 self._stage_begin()
                 if on_iteration is not None:
@@ -12420,6 +12562,7 @@ class PyExecutor:
         if use_hint and new_requests_hint == 0 and connector is None:
             return
         idle_tick = None
+        dp_poll = None
         if idle:
             # The fetch below may block until a request arrives.
             self._flush_staged_responses()
@@ -12442,6 +12585,10 @@ class PyExecutor:
             if poll_timeout is not None:
                 timeout = (poll_timeout if timeout is None else min(
                     timeout, poll_timeout))
+            dp_poll = (self._idle_direct_postproc_poll_timeout() if hasattr(
+                self, "_idle_direct_postproc_poll_timeout") else None)
+            if dp_poll is not None:
+                timeout = dp_poll if timeout is None else min(timeout, dp_poll)
             if self.enable_iter_perf_stats:
                 timeout, idle_tick = self._plan_idle_heartbeat_wait(timeout)
         else:
@@ -12475,7 +12622,8 @@ class PyExecutor:
             fetch_kwargs = {
                 "wait_for_batch":
                 not (pending_retirement or self.is_shutdown or
-                     (self._benchmark_sweep and self._benchmark_stage_draining))
+                     (self._benchmark_sweep and self._benchmark_stage_draining)
+                     or (idle and dp_poll is not None))
             }
             if idle_tick is not None:
                 fetch_kwargs["idle_tick"] = idle_tick
@@ -16861,6 +17009,14 @@ class PyExecutor:
                     self._staged_retirements = [*self._staged_retirements, key]
                 else:
                     self._response_channel.retire(key)
+        if group_ended_and_retired and self.uses_direct_postproc:
+            # The leader drains staged retirements above. Peers have no local
+            # response channel to drain, so release their direct route here.
+            if not self._staged_responses:
+                key = (request.parent_request_id if getattr(
+                    request, "is_child", False) else request.py_request_id)
+                self._retire_direct_ended_group(
+                    key, getattr(request, "client_id", None))
         request.py_request_terminated = True
 
     def _on_disagg_pp_termination(self, request: LlmRequest) -> None:
@@ -17479,7 +17635,27 @@ class PyExecutor:
         # sentinel is type-exact); inert for the lists callers pass today.
         responses = list(responses)
 
-        if self.enable_attention_dp and self.dist.world_size != 1:
+        if self.uses_direct_postproc:
+            responses = self._filter_direct_sequence_group_responses(responses)
+            direct_rsps, fallback_rsps = [], []
+            for pair in responses:
+                cid = getattr(pair[1], "client_id", None)
+                (direct_rsps if cid is not None and get_frontend_id(cid) > 0
+                 else fallback_rsps).append(pair)
+            sender = self._direct_postproc_sender
+            closed = getattr(self, "_direct_postproc_closed", False)
+            if direct_rsps and sender is not None and not closed:
+                sender.send_responses(direct_rsps)
+            if not fallback_rsps:
+                self._maybe_record_hang_diagnostic_phase("responses_enqueued")
+                return
+            if self.dist.rank != 0:
+                if sender is not None and not closed:
+                    sender.send_fallback_responses(fallback_rsps)
+                self._maybe_record_hang_diagnostic_phase("responses_enqueued")
+                return
+            responses = fallback_rsps
+        elif self.enable_attention_dp and self.dist.world_size != 1:
             if not self.gather_all_responses:
                 # vars(): worker_main sets the hook on the instance, which a Mock stand-in is not.
                 packer = vars(self).get("peer_response_packer")
@@ -17546,6 +17722,7 @@ class PyExecutor:
                 retired, self._staged_retirements = self._staged_retirements, []
                 for key in retired:
                     self._response_channel.retire(key)
+                    self._retire_direct_ended_group(key)
 
     def _start_response_staging_iteration(self):
         """Top of an overlap-loop pass: whether this pass stages its responses, and

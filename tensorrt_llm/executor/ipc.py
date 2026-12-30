@@ -104,7 +104,9 @@ class ZeroMqQueue:
                  recv_timeout: Optional[float] = None,
                  serve_engine_wire_enabled: bool = False,
                  serve_engine_wire_strict: bool = False,
-                 socket_options: Optional[dict[int, int]] = None):
+                 socket_options: Optional[dict[int, int]] = None,
+                 socket_setup: Optional[Callable[[zmq.Socket],
+                                                 Callable[[], None]]] = None):
         '''
         Parameters:
             address (tuple[str, Optional[bytes]], optional): The address (tcp-ip_port, hmac_auth_key) for the IPC. Defaults to None. If hmac_auth_key is None and use_hmac_encryption is False, the queue will not use HMAC encryption.
@@ -121,6 +123,7 @@ class ZeroMqQueue:
             serve_engine_wire_strict (bool): Whether get() rejects every message that is not a
                 serve_engine.v1 frame before unpickling it. Defaults to False.
             socket_options (dict[int, int], optional): ZMQ socket options to apply before bind or connect. Defaults to None.
+            socket_setup: Configure the socket before bind or connect. Return a cleanup callback for the queue context.
         '''
 
         if not use_hmac_encryption:
@@ -190,6 +193,7 @@ class ZeroMqQueue:
         self.authenticated_parse_gate: Optional[Callable[[], None]] = None
 
         self._setup_lock = threading.Lock()
+        self._monitor_sockets: list[zmq.Socket] = []
 
         # Thread safety debugging
         self._zmq_thread_id = None
@@ -208,6 +212,8 @@ class ZeroMqQueue:
             raise ValueError(
                 "serve_engine_wire_strict requires use_hmac_encryption=True")
 
+        self._socket_cleanup = socket_setup(
+            self.socket) if socket_setup else None
         if self.should_bind_socket():
             self.socket.bind(
                 self.address_endpoint
@@ -668,6 +674,16 @@ class ZeroMqQueue:
             if not events and asyncio.get_event_loop().time() >= deadline:
                 raise asyncio.TimeoutError()
 
+    def get_monitor_socket(self, events: int = zmq.EVENT_ALL) -> zmq.Socket:
+        """Create and track a ZMQ monitor socket so close() never blocks context.term()."""
+        mon = self.socket.get_monitor_socket(events)
+        mons = getattr(self, "_monitor_sockets", None)
+        if mons is None:
+            mons = []
+            self._monitor_sockets = mons
+        mons.append(mon)
+        return mon
+
     def close(self):
         """Close the socket and terminate the queue's context.
 
@@ -678,11 +694,27 @@ class ZeroMqQueue:
         teardown forever. A linger set explicitly by the caller is kept.
         """
         self._staged_message = None
+        mons = getattr(self, "_monitor_sockets", None)
+        if mons:
+            if getattr(self, "socket", None):
+                try:
+                    self.socket.disable_monitor()
+                except Exception:
+                    pass
+            for mon in list(mons):
+                try:
+                    mon.close(linger=0)
+                except Exception:
+                    pass
+            mons.clear()
         if getattr(self, "socket", None):
             if self.socket.getsockopt(zmq.LINGER) < 0:
                 self.socket.setsockopt(zmq.LINGER, CLOSE_LINGER_MS)
             self.socket.close()
             self.socket = None
+        if getattr(self, "_socket_cleanup", None) is not None:
+            self._socket_cleanup()
+            self._socket_cleanup = None
         if getattr(self, "context", None):
             self.context.term()
             self.context = None
@@ -900,9 +932,12 @@ class ZeroMqQueue:
                     raise
                 if events == 0 and time.monotonic() >= deadline:
                     break
-            logger.warning(
-                f"Failed to send {len(data)} raw bytes on {self.name} within {timeout_ms}ms"
-            )
+            # With a zero budget EAGAIN is normal flow control. The caller
+            # owns retries and reports expiry of the overall send deadline.
+            if timeout_ms:
+                logger.warning(
+                    f"Failed to send {len(data)} raw bytes on {self.name} within {timeout_ms}ms"
+                )
             return False
 
         assert 0 <= retry <= 10, "Retry must be between 0 and 10, adjust the wait_time if needed"

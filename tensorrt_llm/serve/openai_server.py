@@ -424,6 +424,22 @@ def _prepare_chat_embeds(text: str, parts: List[ChatPromptEmbedsPart],
                                   continuation=resource_continuation(res)))
 
 
+def _model_config_uses_mrope(model_config: Any) -> bool:
+    """Return True if a HuggingFace model config selects multimodal RoPE."""
+    if model_config is None:
+        return False
+    for cfg in (model_config, getattr(model_config, "text_config", None)):
+        rope_scaling = getattr(cfg, "rope_scaling", None)
+        if not isinstance(rope_scaling, dict):
+            continue
+        if (rope_scaling.get("type") == "mrope"
+                or rope_scaling.get("rope_type") == "mrope"
+                or rope_scaling.get("mrope_section")
+                or rope_scaling.get("mrope_interleaved")):
+            return True
+    return False
+
+
 def _single_tool_call_stops(tool_parser_name: Optional[str]) -> tuple[str, ...]:
     """The texts that end one tool call in this format; empty if it has none.
 
@@ -884,7 +900,8 @@ class OpenAIServer:
             multi_frontend_serving: Optional[MultiFrontendServing] = None,
             graceful_shutdown_timeout: Optional[int] = None,
             enable_checkpoint_mode: bool = False,
-            enable_prompt_embeds: bool = False) -> None:
+            enable_prompt_embeds: bool = False,
+            verbatim_model_name: bool = False) -> None:
         if server_role is ServerRole.VISUAL_GEN:
             raise ValueError(
                 "ServerRole.VISUAL_GEN is served by VisualGenServer, "
@@ -1036,11 +1053,14 @@ class OpenAIServer:
         self._metrics_stats_read_waiting = False
         self._metrics_stats_read_consumed = True
 
-        model_dir = Path(model)
-        if model_dir.exists() and model_dir.is_dir():
-            self.model = model_dir.name
-        else:
+        if verbatim_model_name:
             self.model = model
+        else:
+            model_dir = Path(model)
+            if model_dir.exists() and model_dir.is_dir():
+                self.model = model_dir.name
+            else:
+                self.model = model
         self.metrics_collector = None
         args = getattr(self.generator, "args", None)
         perf_metrics_output_dir = (getattr(args, "perf_metrics_output_dir",
@@ -1097,10 +1117,22 @@ class OpenAIServer:
             TokenizationOwners] = start_tokenization_owners(
                 multi_frontend_serving,
                 getattr(generator, "input_processor", None))
+        offload_clock_dir = envs.TLLM_OFFLOAD_CLOCK_DIR
+        has_frontend_id = False
+        if offload_clock_dir:
+            try:
+                envs.TLLM_EXECUTOR_FRONTEND_ID
+                has_frontend_id = True
+            except (KeyError, ValueError):
+                pass
+        self._is_offload_attached_frontend = bool(offload_clock_dir
+                                                  and has_frontend_id)
         self._shared_clock_offset: Optional[SharedClockOffset] = (
             SharedClockOffset(
                 os.path.dirname(multi_frontend_serving.launcher_uds))
-            if multi_frontend_serving is not None else None)
+            if multi_frontend_serving is not None else
+            (SharedClockOffset(offload_clock_dir)
+             if offload_clock_dir else None))
         self._clock_offset_task: Optional[asyncio.Task] = None
         # Idle observations and failed transfers can arrive without a successful request.
         self._iteration_stats_poll_interval = 1.0
@@ -1115,6 +1147,13 @@ class OpenAIServer:
         self._iteration_stats_buffer: Optional[deque] = None
         # Rank-adjusted clock mapped to the disaggregated server's clock domain.
         self._adjusted_steady_clock = AdjustedSteadyClock()
+        # For offloaded attached GEN frontends (co-located on the coordinator),
+        # local HTTP timestamps stay on the unshifted coordinator steady clock
+        # while remote GEN engine timestamps are translated via _remote_gen_clock.
+        self._remote_gen_clock: Optional[AdjustedSteadyClock] = (
+            AdjustedSteadyClock()
+            if self._is_offload_attached_frontend else None)
+        self._remote_gen_clock_calibrated: bool = False
 
         # Energy monitoring
         self.energy_monitor = None
@@ -1156,6 +1195,15 @@ class OpenAIServer:
                 logger.info(
                     "Attached frontend: forwarding launcher-owned routes "
                     f"to {self._multi_frontend.launcher_uds}")
+            elif self._is_offload_attached_frontend:
+                if self._shared_clock_offset is not None:
+                    self._clock_offset_task = asyncio.create_task(
+                        follow_clock_offset(self._shared_clock_offset,
+                                            self._apply_shared_clock_offset))
+                logger.info(
+                    "Offloaded attached frontend: skipping duplicate "
+                    "iteration-stats collector and following shared clock offset"
+                )
             elif self.metrics_collector and getattr(
                     self.generator.args, "enable_iter_perf_stats", True):
                 # The background loop becomes the sole consumer of the
@@ -1332,14 +1380,16 @@ class OpenAIServer:
 
     def _install_middleware(self, app: FastAPI) -> None:
         if self._collect_perf_metrics:
-            register_middlewares(app,
-                                 collect_perf_metrics=True,
-                                 expose_perf_metrics=self._expose_perf_metrics,
-                                 perf_metrics_writer=self._perf_metrics_writer,
-                                 adjusted_clock=self._adjusted_steady_clock,
-                                 input_processing_observer=(
-                                     self.metrics_collector.log_input_processing
-                                     if self.metrics_collector else None))
+            register_middlewares(
+                app,
+                collect_perf_metrics=True,
+                expose_perf_metrics=self._expose_perf_metrics,
+                perf_metrics_writer=self._perf_metrics_writer,
+                adjusted_clock=self._adjusted_steady_clock,
+                input_processing_observer=(
+                    self.metrics_collector.log_input_processing
+                    if self.metrics_collector else None),
+                emit_clock_sync_header=not self._is_offload_attached_frontend)
         else:
             register_middlewares(app,
                                  collect_perf_metrics=False,
@@ -2273,6 +2323,15 @@ class OpenAIServer:
             await self.disagg_cluster_worker.deregister_worker()
 
     def _apply_shared_clock_offset(self, offset: float) -> None:
+        if getattr(self, "_is_offload_attached_frontend", False):
+            if self._remote_gen_clock is None:
+                self._remote_gen_clock = AdjustedSteadyClock()
+            self._remote_gen_clock.set_reference_offset(offset)
+            self._remote_gen_clock_calibrated = True
+            logger.info(
+                f"Following remote GEN steady clock offset (remote GEN -> "
+                f"coordinator reference): {offset} second")
+            return
         self._adjusted_steady_clock.set_reference_offset(offset)
         logger.info(f"Following the launcher's steady clock offset between "
                     f"local and disagg server: {offset} second")
@@ -2388,6 +2447,9 @@ class OpenAIServer:
         return {"speculative_config": speculative_config_info(args)}
 
     async def get_iteration_stats(self) -> JSONResponse:
+        if getattr(self, "_is_offload_attached_frontend", False):
+            # Only the GEN launcher consumes the destructive iteration stats queue.
+            return JSONResponse(content=[])
         # Without iteration stats the engine produces none, so there is
         # nothing to wait for.
         if not getattr(self.generator.args, "enable_iter_perf_stats", True):
@@ -2461,6 +2523,12 @@ class OpenAIServer:
 
     async def set_steady_clock_offset(
             self, offset: Annotated[float, Body(embed=True)]) -> Response:
+        if getattr(self, "_is_offload_attached_frontend", False):
+            # Offloaded frontends run on the coordinator host, so a loopback
+            # probe yields ~0s rather than the remote GEN node's clock offset.
+            # OffloadGenFrontendManager syncs the real GEN launcher offset into
+            # SharedClockOffset; do not overwrite it with the loopback estimate.
+            return Response(status_code=200)
         self._adjusted_steady_clock.set_reference_offset(offset)
         logger.info(
             f"The steady clock offset between local and disagg server: {offset} second"
@@ -2506,21 +2574,34 @@ class OpenAIServer:
                                            "server_first_token_time", None):
                 raw_request.state.server_first_token_time = (
                     self._adjusted_steady_clock.now())
-            engine_clock_cal = None
-            if self._is_external_grpc_engine():
-                executor = getattr(self.generator, "_executor", None)
-                cal_getter = getattr(executor, "clock_calibration_info", None)
-                if callable(cal_getter):
-                    try:
-                        engine_clock_cal = cal_getter(res)
-                    except TypeError:
-                        engine_clock_cal = cal_getter()
-            record = build_request_metrics_record(
-                res,
-                raw_request,
-                adjusted_clock=self._adjusted_steady_clock,
-                engine_clock_calibration=engine_clock_cal,
-            )
+            if getattr(self, "_is_offload_attached_frontend", False):
+                calibrated = bool(
+                    getattr(self, "_remote_gen_clock_calibrated", False)
+                    and self._remote_gen_clock is not None)
+                record = build_request_metrics_record(
+                    res,
+                    raw_request,
+                    adjusted_clock=(self._remote_gen_clock
+                                    if calibrated else None),
+                    omit_uncalibrated_engine_times=not calibrated,
+                )
+            else:
+                engine_clock_cal = None
+                if self._is_external_grpc_engine():
+                    executor = getattr(self.generator, "_executor", None)
+                    cal_getter = getattr(executor, "clock_calibration_info",
+                                         None)
+                    if callable(cal_getter):
+                        try:
+                            engine_clock_cal = cal_getter(res)
+                        except TypeError:
+                            engine_clock_cal = cal_getter()
+                record = build_request_metrics_record(
+                    res,
+                    raw_request,
+                    adjusted_clock=self._adjusted_steady_clock,
+                    engine_clock_calibration=engine_clock_cal,
+                )
             if record is not None and raw_request is not None:
                 raw_request.state.perf_metrics_records.append(record)
         if self.metrics_collector:
@@ -4718,6 +4799,8 @@ class OpenAIServer:
                     "kv_cache_hash_algo"] = get_effective_kv_cache_event_hash_algo(
                         kv_cache_config.kv_cache_event_hash_algo,
                         kv_cache_config.use_kv_cache_manager_v2)
+                content["kv_cache_enable_block_reuse"] = bool(
+                    kv_cache_config.enable_block_reuse)
                 if kv_cache_config.tokens_per_block is not None:
                     content[
                         "tokens_per_block"] = kv_cache_config.tokens_per_block
@@ -4729,6 +4812,9 @@ class OpenAIServer:
             live_tokens_per_block = await self._live_tokens_per_block()
             if live_tokens_per_block is not None:
                 content["tokens_per_block"] = live_tokens_per_block
+        model_config = getattr(self, "model_config", None)
+        if model_config is not None:
+            content["use_mrope"] = _model_config_uses_mrope(model_config)
         try:
             content["startup_metrics"] = getattr(self.generator,
                                                  "startup_metrics", {})

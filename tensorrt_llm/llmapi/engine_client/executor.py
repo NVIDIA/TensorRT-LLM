@@ -621,6 +621,7 @@ class GenerationExecutor(ABC):
         postproc_worker_config: PostprocWorkerConfig,
         is_llm_executor: bool,
         use_worker: bool = False,
+        offload_frontend_config: Optional[dict] = None,
     ):
         """Create IPC-based executor (GenerationExecutorProxy or GenerationExecutorWorker).
 
@@ -640,7 +641,8 @@ class GenerationExecutor(ABC):
                 model_world_size=model_world_size,
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
-                is_llm_executor=is_llm_executor)
+                is_llm_executor=is_llm_executor,
+                offload_frontend_config=offload_frontend_config)
 
     @staticmethod
     def create(
@@ -671,6 +673,13 @@ class GenerationExecutor(ABC):
         attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
         engine_endpoint = os.getenv("TLLM_ENGINE_ENDPOINT")
         supervised = args.pop("_supervised_attach_info", None)
+        offload_frontend_config = args.get("offload_frontend_config")
+        if offload_frontend_config is not None and (attach_env or
+                                                    engine_endpoint is not None
+                                                    or supervised is not None):
+            raise ValueError(
+                "Offload launch requires a local generation engine and cannot "
+                "attach to an existing engine")
         if supervised is not None:
             if attach_env or engine_endpoint is not None or supervised.get(
                     "mode") != "supervised":
@@ -818,6 +827,11 @@ class GenerationExecutor(ABC):
 
         orchestrator_type = None if not isinstance(
             llm_args, TorchLlmArgs) else llm_args.orchestrator_type
+        # The environment can select Ray after serving config validation.
+        if offload_frontend_config is not None and orchestrator_type is not None:
+            raise ValueError(
+                f"Offload launch does not support orchestrator_type={orchestrator_type!r}"
+            )
         if orchestrator_type == "ray":
             if llm_args and hasattr(llm_args, 'ray_worker_extension_cls'):
                 worker_kwargs[
@@ -850,19 +864,24 @@ class GenerationExecutor(ABC):
                     postproc_worker_config=postproc_worker_config,
                     is_llm_executor=is_llm_executor)
 
+            ipc_kwargs = ({
+                "offload_frontend_config": offload_frontend_config
+            } if offload_frontend_config is not None else {})
             return GenerationExecutor._create_ipc_executor(
                 worker_kwargs,
                 model_world_size=model_world_size,
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor,
-                use_worker=False)
+                use_worker=False,
+                **ipc_kwargs)
 
         # WAR: For the performance of gathering logits, we use single process worker
         # for TP1 to avoid the large overhead of IPC.
         # WAR: Developers can enable this manually, this will be easier for TP1
         # debugging. We will introduce a better solution in the future.
-        if return_logits or enable_worker_single_process_for_tp1():
+        if ((return_logits or enable_worker_single_process_for_tp1())
+                and offload_frontend_config is None):
             logger.warning(
                 "Using single process worker for TP1, this may hurt streaming generation performance."
             )
@@ -895,13 +914,17 @@ class GenerationExecutor(ABC):
                     postproc_worker_config=postproc_worker_config,
                     is_llm_executor=is_llm_executor)
 
+            ipc_kwargs = ({
+                "offload_frontend_config": offload_frontend_config
+            } if offload_frontend_config is not None else {})
             return GenerationExecutor._create_ipc_executor(
                 worker_kwargs,
                 model_world_size=model_world_size,
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor,
-                use_worker=False)
+                use_worker=False,
+                **ipc_kwargs)
         else:
             ctx = multiprocessing.get_context("spawn")
             # The ProcessPoolExecutorSession is used to support Windows, as mpi4py cannot.
@@ -914,7 +937,8 @@ class GenerationExecutor(ABC):
                 mpi_session=mpi_session,
                 postproc_worker_config=postproc_worker_config,
                 is_llm_executor=is_llm_executor,
-                use_worker=False)
+                use_worker=False,
+                offload_frontend_config=offload_frontend_config)
             # The session was created right here with no outer owner, so the
             # proxy must shut it down despite it arriving as "external".
             executor._owns_mpi_session = True

@@ -1042,6 +1042,9 @@ def test_monitor_failure_after_ready(session, monkeypatch):
     monkeypatch.setattr(threading.Thread, "start", fail_monitor)
     with pytest.raises(RuntimeError, match="monitor failed"):
         controller.start(worker_cls=_Worker)
+    # The worker sends its shutdown ACK before it closes the queues and completes the future.
+    assert controller._owner_ack_received
+    session.join()
     assert controller.mpi_futures[0].done()
     assert controller.mpi_futures[0].exception() is None
     assert controller._monitor is None
@@ -1303,15 +1306,21 @@ def test_attached_pre_shutdown_timeout_rejects_late_submission_on_request_sender
     proxy._wait_inflight_submits = lambda timeout=0.0: None
     proxy._retire_postprocessed_result = lambda rid, res: proxy._results.pop(rid, None)
 
-    entered_prompt_tail = threading.Event()
-    release_prompt_tail = threading.Event()
+    proxy._prompt_tail = lambda _req: None
+    entered_send = threading.Event()
+    release_send = threading.Event()
+    first_gen_request = True
+    real_send_request = proxy._send_request
 
-    def slow_prompt_tail(_req):
-        entered_prompt_tail.set()
-        assert release_prompt_tail.wait(5)
-        return None
+    def gated_send_request(req, *args, **kwargs):
+        nonlocal first_gen_request
+        if isinstance(req, GenerationRequest) and first_gen_request:
+            first_gen_request = False
+            entered_send.set()
+            assert release_send.wait(5)
+        return real_send_request(req, *args, **kwargs)
 
-    proxy._prompt_tail = slow_prompt_tail
+    proxy._send_request = gated_send_request
     request = GenerationRequest(prompt_token_ids=[1, 2], sampling_params=SamplingParams())
 
     submit_errors: list[BaseException] = []
@@ -1324,14 +1333,14 @@ def test_attached_pre_shutdown_timeout_rejects_late_submission_on_request_sender
 
     submit_thread = threading.Thread(target=run_submit)
     submit_thread.start()
-    assert entered_prompt_tail.wait(5)
+    assert entered_send.wait(5)
 
     # pre_shutdown times out immediately, closes submissions on _RequestSender, and sends cancel.
     proxy.pre_shutdown()
     assert sender._submissions_closed
     assert not proxy._send_request(request)
 
-    release_prompt_tail.set()
+    release_send.set()
     submit_thread.join(timeout=5)
     sender.close(timeout=5.0)
     assert not submit_thread.is_alive()

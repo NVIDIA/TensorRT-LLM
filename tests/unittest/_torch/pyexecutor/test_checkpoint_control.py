@@ -617,7 +617,11 @@ def test_revocation_during_restore_rebind(native_control) -> None:
 def test_late_cancel_is_not_executable_work(protected_engine: PyExecutor) -> None:
     """A disconnected response can leave cancellation behind a parked sentinel."""
     queue = protected_engine.executor_request_queue
-    worker = SimpleNamespace(engine=protected_engine, _client_id_to_request_id={1: 123})
+    worker = SimpleNamespace(
+        engine=protected_engine,
+        _client_id_to_request_id={1: 123},
+        _results_lock=threading.RLock(),
+    )
     assert not protected_engine.can_enqueue_requests()
     BaseWorker.abort_request(worker, 1)
     assert queue.get_request_queue_size() == 1

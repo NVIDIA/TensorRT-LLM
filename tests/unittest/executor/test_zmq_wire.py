@@ -1747,6 +1747,7 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
         _wire_session_key = object()
         _wire_decode_logged_handles = None
         submit = GenerationExecutorProxy.submit
+        check_offload_generation_ready = GenerationExecutorProxy.check_offload_generation_ready
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
         _fail_results_once = GenerationExecutorProxy._fail_results_once
@@ -1859,6 +1860,7 @@ def test_strict_proxy_thinking_budget_honors_synthesized_stop_tokens(
         _wire_session_key = object()
         _wire_decode_logged_handles = None
         submit = GenerationExecutorProxy.submit
+        check_offload_generation_ready = GenerationExecutorProxy.check_offload_generation_ready
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
         _fail_results_once = GenerationExecutorProxy._fail_results_once
@@ -2129,6 +2131,7 @@ def test_strict_proxy_thinking_budget_cp_max_seq_len_parity(
         _engine_cp_size = 2
         _engine_max_seq_len_counts_whole_sequence = counts_whole
         submit = GenerationExecutorProxy.submit
+        check_offload_generation_ready = GenerationExecutorProxy.check_offload_generation_ready
         dispatch_result_task = GenerationExecutorProxy.dispatch_result_task
         _get_admission_lock = GenerationExecutorProxy._get_admission_lock
         _fail_results_once = GenerationExecutorProxy._fail_results_once

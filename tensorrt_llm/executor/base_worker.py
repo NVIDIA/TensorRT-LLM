@@ -29,7 +29,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, RLock
 from typing import (TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set,
-                    Tuple, Union)
+                    Tuple, Union, cast)
 
 import torch
 
@@ -72,12 +72,13 @@ from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
                     RequestError, RequestRejectedError, ResponseWrapper,
                     bucket_responses_by_frontend,
                     context_length_exceeded_message, frontend_lane_index,
-                    get_metrics_dict, is_llm_response)
+                    get_frontend_id, get_metrics_dict, is_llm_response)
 
 if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
     from .._torch.pyexecutor.checkpoint import NativeCheckpoint
     from .._torch.pyexecutor.py_executor import PyExecutor
+    from .worker import GenerationExecutorWorker
 
 __all__ = [
     "BaseWorker",
@@ -164,6 +165,7 @@ class BaseWorker(GenerationExecutor):
         hf_model_dir: Optional[Path] = None,
         tokenizer: Optional[TokenizerBase] = None,
         llm_args: Optional[TorchLlmArgs] = None,
+        defer_start_worker: bool = False,
     ) -> None:
         # Direct worker construction also bypasses BaseLLM/worker_main.
         launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
@@ -194,6 +196,7 @@ class BaseWorker(GenerationExecutor):
         self._hf_model_dir = hf_model_dir
         self._tokenizer = tokenizer
         self.llm_args = llm_args
+        self._defer_start_worker = defer_start_worker
 
         self.engine = None
         self.result_queue: Optional[IpcQueue] = None
@@ -219,6 +222,9 @@ class BaseWorker(GenerationExecutor):
         self._refused_client_ids: Set[int] = set()
         self._context_cancellation_reservations = ContextCancellationReservations(
         )
+        self._direct_postproc_enabled: bool = False
+        self._direct_pending_register: Set[int] = set()
+        self._direct_early_retired: Set[int] = set()
         self._await_response_helper = AwaitResponseHelper(weakref.proxy(self))
         self._backend = None if llm_args is None else llm_args.backend
         self._lora_config = llm_args.lora_config if llm_args is not None else None
@@ -283,6 +289,8 @@ class BaseWorker(GenerationExecutor):
         }
         if self._resource_governor_queue is not None:
             args["resource_governor_queue"] = self._resource_governor_queue
+        if getattr(self, "_defer_start_worker", False):
+            args["start_worker"] = False
 
         self.max_seq_len = self.llm_args.max_seq_len
         self.engine = create_py_executor(**args)
@@ -474,7 +482,8 @@ class BaseWorker(GenerationExecutor):
         can_cancel = getattr(self.engine, "_can_enqueue_cancellation", None)
         if (can_cancel() if callable(can_cancel) else
                 self.engine.can_enqueue_requests()):
-            request_id = self._client_id_to_request_id.get(client_id, None)
+            with self._results_lock:
+                request_id = self._client_id_to_request_id.get(client_id, None)
             if request_id is None:
                 cancel_transfer = getattr(self.engine,
                                           "_cancel_context_transfer", None)
@@ -1064,6 +1073,28 @@ class BaseWorker(GenerationExecutor):
         )
         if request.id is None:
             request.set_id(client_id)
+
+        # Direct per-ADP PostprocWorker push bypasses Rank 0 on responses for
+        # attached frontends (frontend_id > 0); skip GenerationResult on Rank 0
+        # and track request_id with exact completion-driven retirement.
+        if _uses_direct_postproc(self, client_id):
+            with self._results_lock:
+                self._direct_pending_register.add(client_id)
+            try:
+                request_id = self._enqueue_request(request)
+            except BaseException:
+                with self._results_lock:
+                    self._direct_pending_register.discard(client_id)
+                    self._direct_early_retired.discard(client_id)
+                raise
+            with self._results_lock:
+                self._direct_pending_register.discard(client_id)
+                if client_id in self._direct_early_retired:
+                    self._direct_early_retired.discard(client_id)
+                else:
+                    self._client_id_to_request_id[client_id] = request_id
+            self._handle_background_error()
+            return None
 
         logprob_params = self._get_logprob_params(request)
 
@@ -2095,6 +2126,23 @@ class BaseWorker(GenerationExecutor):
         from .._utils import KVCacheEventSerializer
         return json.dumps(KVCacheEventSerializer.serialize(events))
 
+    def _retire_direct_client_ids(self, client_ids: Iterable[int]) -> None:
+        """Remove finished direct-pushed client_ids from _client_id_to_request_id."""
+        cids = list(client_ids)
+        with self._results_lock:
+            origins = getattr(self, "_wire_request_origins", None)
+            for cid in cids:
+                if self._client_id_to_request_id.pop(cid, None) is None:
+                    if cid in self._direct_pending_register:
+                        self._direct_early_retired.add(cid)
+                if origins is not None:
+                    origins.pop(cid, None)
+        if getattr(self, "_serve_engine_wire_state_key", None) is not None:
+            from .zmq_wire.worker_bridge import clear_client_wire_state
+
+            for cid in cids:
+                clear_client_wire_state(self, cid)
+
     def _pop_result(self, client_id: int) -> Optional[GenerationResult]:
         """Retire the result and return it, or None if another path already retired it."""
         lock = getattr(self, "_results_lock", None) or nullcontext()
@@ -2434,6 +2482,12 @@ class AwaitResponseHelper:
             []
             for _ in range(self.worker.postproc_config.num_postprocess_workers)
         ] if self.enable_postprocprocess_parallel else None
+        postproc_retire_cids: Optional[List[List[int]]] = [
+            []
+            for _ in range(self.worker.postproc_config.num_postprocess_workers)
+        ] if self.enable_postprocprocess_parallel and getattr(
+            self.worker, "_offload_session_fatal_callback",
+            None) is not None else None
         # Always allocate: even with postproc parallelism on, ErrorResponse
         # records bypass the postproc lane (see _send_rsp) and must be batched
         # here — consumers of result_queue under RPC/Ray expect lists, and a
@@ -2450,6 +2504,7 @@ class AwaitResponseHelper:
                 _send_rsp(self.worker,
                           prepared_rsp,
                           postproc_batches=postproc_batches,
+                          postproc_retire_cids=postproc_retire_cids,
                           rsp_batch=rsp_batch)
         else:
             records = responses
@@ -2464,7 +2519,29 @@ class AwaitResponseHelper:
                     continue
 
                 if isinstance(response, ErrorResponse):
-                    pass  # send ErrorResponse directly
+                    refused = getattr(self.worker, "_refused_client_ids", None)
+                    if refused is not None and response.client_id in refused:
+                        if not getattr(response, "should_abort", False):
+                            refused.discard(response.client_id)
+                        continue
+                    if getattr(response, "should_abort", False):
+                        if refused is not None:
+                            refused.add(response.client_id)
+                        with self.worker._results_lock:
+                            backend_req_id = (
+                                self.worker._client_id_to_request_id.get(
+                                    response.client_id))
+                        if backend_req_id is not None:
+                            self.worker.abort_request(response.client_id)
+                        elif (response.request_id is not None and getattr(
+                                self.worker, "engine", None) is not None and
+                              hasattr(self.worker.engine, "cancel_request")):
+                            self.worker.engine.cancel_request(
+                                response.request_id)
+                        response = ErrorResponse(response.client_id,
+                                                 response.error_msg,
+                                                 response.request_id,
+                                                 should_abort=False)
                 elif _drop_refused_response(self.worker, response):
                     continue
                 elif self.worker._has_background_error():
@@ -2482,6 +2559,7 @@ class AwaitResponseHelper:
                 _send_rsp(self.worker,
                           response,
                           postproc_batches=postproc_batches,
+                          postproc_retire_cids=postproc_retire_cids,
                           rsp_batch=rsp_batch)
 
         for response in packed:
@@ -2516,6 +2594,9 @@ class AwaitResponseHelper:
                     rsp_batch,
                     release_response=release_undelivered_response,
                 )
+            elif postproc_retire_cids is not None:
+                self._flush_postproc_batches(postproc_batches,
+                                             postproc_retire_cids)
             else:
                 for wid, batch in enumerate(postproc_batches):
                     if batch:
@@ -2533,6 +2614,156 @@ class AwaitResponseHelper:
                 self.worker.result_queue.put(rsp_batch)
                 if record_pickle_published is not None:
                     record_pickle_published(self.worker, rsp_batch)
+
+    def _fail_offload_postproc_session(self, err: Exception) -> None:
+        eng = getattr(self.worker, "engine", None)
+        if eng is not None and getattr(eng, "_event_loop_error", None) is None:
+            eng._event_loop_error = err
+        cb = getattr(self.worker, "_offload_session_fatal_callback", None)
+        if callable(cb):
+            try:
+                cb(err)
+            except Exception:
+                pass
+
+    def _flush_postproc_batches(
+        self,
+        postproc_batches: List[List["PostprocWorker.Input"]],
+        postproc_retire_cids: Optional[List[List[int]]],
+    ) -> None:
+        import math
+
+        import zmq
+
+        from ._offload_session import OFFLOAD_REMOTE_ZMQ_HWM
+
+        def _retire_lane(wid: int) -> None:
+            if postproc_retire_cids is None:
+                return
+            for cid in postproc_retire_cids[wid]:
+                self.worker._pop_result(cid)
+            postproc_retire_cids[wid].clear()
+
+        offload_cb = getattr(self.worker, "_offload_session_fatal_callback",
+                             None)
+        non_empty = [(wid, batch) for wid, batch in enumerate(postproc_batches)
+                     if batch]
+        if not non_empty:
+            return
+
+        # Fast-path local/non-offload queues or test doubles without raw ZMQ sockets.
+        can_fair_poll = (offload_cb is not None and all(
+            hasattr(getattr(self.worker.postproc_queues[wid], "queue", None),
+                    "_prepare_data") and getattr(
+                        getattr(self.worker.postproc_queues[wid], "queue",
+                                None), "socket", None) is not None
+            for wid, _ in non_empty))
+        if not can_fair_poll:
+            for wid, batch in non_empty:
+                try:
+                    self.worker.postproc_queues[wid].put(batch)
+                except Exception as exc:
+                    if isinstance(exc, zmq.Again):
+                        err = RuntimeError(
+                            f"PostprocWorker {wid} feed-in send timed out: "
+                            f"{exc}")
+                        self._fail_offload_postproc_session(err)
+                        raise err from exc
+                    if offload_cb is not None:
+                        self._fail_offload_postproc_session(exc)
+                    raise
+                _retire_lane(wid)
+            return
+
+        # Offload remote TCP feed-in: pre-serialize once, send immediately to
+        # writable lanes so healthy lanes are not blocked behind a stalled peer,
+        # then poll remaining unsent lanes together under one shared deadline.
+        pending: dict[int, tuple[Any, bytes]] = {}
+        tokens: dict[int, bytes] = {}
+        # Only the GEN launcher installs remote postprocessing queues.
+        worker = cast("GenerationExecutorWorker", self.worker)
+        epoch = worker._offload_feedin_epoch
+
+        def _send_lane(wid: int, raw_q: Any, data: bytes) -> None:
+            with worker._offload_feedin_lock:
+                receipts = worker._offload_feedin_pending[wid]
+                if (epoch != worker._offload_feedin_epoch
+                        or worker._offload_feedin_owner_fds[wid] is None):
+                    raise RuntimeError(
+                        f"PostprocWorker {wid} feed-in is not ready")
+                if len(receipts) >= OFFLOAD_REMOTE_ZMQ_HWM:
+                    raise RuntimeError(
+                        f"PostprocWorker {wid} feed-in ACK backlog exceeded")
+                raw_q._send_data(data, flags=zmq.NOBLOCK)
+                retire = (postproc_retire_cids[wid]
+                          if postproc_retire_cids is not None else [])
+                receipts.append((tokens[wid], time.monotonic() + 5.0, retire))
+            del pending[wid]
+
+        for wid, batch in non_empty:
+            raw_q: Any = getattr(self.worker.postproc_queues[wid], "queue",
+                                 None)
+            assert raw_q is not None
+            try:
+                raw_q.setup_lazily()
+                raw_q._check_thread_safety()
+                tokens[wid] = os.urandom(16)
+                data = raw_q._prepare_data((epoch, tokens[wid], batch))
+            except Exception as exc:
+                self._fail_offload_postproc_session(exc)
+                raise
+            pending[wid] = (raw_q, data)
+
+        # First non-blocking sweep across all lanes.
+        for wid in list(pending):
+            raw_q, data = pending[wid]
+            try:
+                _send_lane(wid, raw_q, data)
+            except zmq.Again:
+                pass
+            except Exception as exc:
+                self._fail_offload_postproc_session(exc)
+                raise
+
+        if not pending:
+            return
+
+        deadline = time.monotonic() + 5.0
+        while pending:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            poller = zmq.Poller()
+            sock_to_wid: dict[zmq.Socket, int] = {}
+            for wid, (raw_q, _data) in pending.items():
+                poller.register(raw_q.socket, zmq.POLLOUT)
+                sock_to_wid[raw_q.socket] = wid
+            events = dict(
+                poller.poll(timeout=max(1, int(math.ceil(rem * 1000)))))
+            if not events:
+                break
+            for sock, mask in events.items():
+                if not (mask & zmq.POLLOUT):
+                    continue
+                wid = sock_to_wid[sock]
+                entry = pending.get(wid)
+                if entry is None:
+                    continue
+                raw_q, data = entry
+                try:
+                    _send_lane(wid, raw_q, data)
+                except zmq.Again:
+                    pass
+                except Exception as exc:
+                    self._fail_offload_postproc_session(exc)
+                    raise
+
+        if pending:
+            stalled = sorted(pending)
+            err = RuntimeError(
+                f"PostprocWorker {stalled} feed-in send timed out")
+            self._fail_offload_postproc_session(err)
+            raise err
 
 
 def pack_final_responses(
@@ -2683,6 +2914,26 @@ def _get_logprobs(worker, response: LlmResponse) -> Optional[LogProbsResult]:
     return logprobs_result
 
 
+def _uses_direct_postproc(worker: BaseWorker, client_id: int) -> bool:
+    return (getattr(worker, "_direct_postproc_enabled", False)
+            and get_frontend_id(client_id) > 0)
+
+
+def _send_submit_error(worker: BaseWorker, response: ErrorResponse) -> None:
+    """A granted request needs a PPW acknowledgement even if GEN rejects it."""
+    helper = worker._await_response_helper
+    if not _uses_direct_postproc(worker, response.client_id):
+        helper.temp_error_responses.put(response)
+        return
+
+    try:
+        worker.engine._send_direct_submit_error(response)
+    except Exception as exc:
+        # The feed-in queue cannot confirm delivery to the registered PPW.
+        helper._fail_offload_postproc_session(exc)
+        raise
+
+
 def _send_rsp_to_postproc(
         worker, response: Union[tllm.Response, ResponseWrapper, ErrorResponse],
         postproc_batches: Optional[List[List["PostprocWorker.Input"]]]):
@@ -2760,7 +3011,8 @@ def _send_rsp(
         worker,
         response: Union[tllm.Response, ResponseWrapper, ErrorResponse],
         postproc_batches: Optional[List[List["PostprocWorker.Input"]]] = None,
-        rsp_batch: Optional[List[tllm.Response]] = None):
+        rsp_batch: Optional[List[tllm.Response]] = None,
+        postproc_retire_cids: Optional[List[List[int]]] = None):
     # if postproc_batches is set, append to batch instead of putting to IpcQueue
 
     # Postprocess parallelism takes priority over the direct result routes:
@@ -2778,8 +3030,13 @@ def _send_rsp(
     _error_with_direct_route = (isinstance(response, ErrorResponse)
                                 and (worker.frontend_result_queues is not None
                                      or worker.result_queue is not None))
+    deferred_postproc_lane: Optional[int] = None
     if postproc_batches is not None and not _error_with_direct_route:
         _send_rsp_to_postproc(worker, response, postproc_batches)
+        if postproc_retire_cids is not None:
+            deferred_postproc_lane = postproc_lane(
+                response.client_id,
+                worker.postproc_config.num_postprocess_workers)
     elif worker.frontend_result_queues is not None:
         # Route to the origin frontend's result lane; None/out-of-range ids
         # fall back to lane 0 (see frontend_lane_index).
@@ -2798,14 +3055,23 @@ def _send_rsp(
         _send_rsp_to_postproc(worker, response, None)
 
     # Eliminate the finished GenerationRequest instances timely, which may
-    # take considerable memory.
+    # take considerable memory. Remote feed-in defers retirement until
+    # the postprocessing worker acknowledges the batch.
+    should_retire = False
     if is_llm_response(response):
         if response.has_error() or response.result.is_final:
-            worker._pop_result(response.client_id)
+            should_retire = True
     elif isinstance(response, ErrorResponse):
-        worker._pop_result(response.client_id)
+        should_retire = True
     else:
         raise ValueError(f"Unknown response type: {response}")
+
+    if should_retire:
+        if deferred_postproc_lane is not None and postproc_retire_cids is not None:
+            postproc_retire_cids[deferred_postproc_lane].append(
+                response.client_id)
+        else:
+            worker._pop_result(response.client_id)
 
 
 def _drop_refused_response(worker, response: LlmResponse) -> bool:

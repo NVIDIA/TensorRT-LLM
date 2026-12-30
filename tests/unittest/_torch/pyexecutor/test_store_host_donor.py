@@ -1993,6 +1993,9 @@ def _shutdown_double(pe, order, donor):
         def _retire_store_host_donor(self) -> None:
             pe.PyExecutor._retire_store_host_donor(self)
 
+        def _close_direct_postproc(self) -> None:
+            pe.PyExecutor._close_direct_postproc(self)
+
         # No model engine owns graphs here, so skip the MoE workspace release
         # (it needs the compiled custom ops).
         def _release_execution_resources(self, **_kwargs: object) -> bool:

@@ -311,6 +311,7 @@ def test_worker_publishes_identities_before_backend_construction(monkeypatch):
 
     worker_queues = _Mock(
         frontend_result_queue_addrs=None,
+        offload_config=None,
         request_queue_addr=("request", b"key"),
         worker_init_status_queue_addr=("status", b"key"),
         resource_governor_queue_addr=None,
@@ -371,7 +372,7 @@ def test_non_leader_worker_raises_its_classified_error(monkeypatch):
 
     with pytest.raises(RuntimeError, match="^Executor worker returned error on rank 1: ") as e:
         worker_module.worker_main(
-            worker_queues=_Mock(frontend_result_queue_addrs=None),
+            worker_queues=_Mock(frontend_result_queue_addrs=None, offload_config=None),
             log_level=worker_module.logger.level,
             worker_cls=_OomWorker,
             ready_signal=GenerationExecutorProxy.READY_SIGNAL,
@@ -480,6 +481,276 @@ def test_submit_fast_fails_when_engine_already_dead():
     # request, so a placeholder request is never dereferenced.
     with pytest.raises(EngineDeadError):
         proxy.submit(object())
+
+
+def test_offload_send_timeout_fails_pending_work_before_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled GEN socket must wake waiters even without a disconnect event."""
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(proxy_module, "time", clock)
+    request_queue = Mock()
+
+    def stall(data: bytes, timeout_ms: int) -> bool:
+        assert 0 < timeout_ms <= 50
+        assert data == b"first" and request_queue.send_raw_noblock.call_count == 1
+        clock.monotonic.return_value = 60.0
+        return False
+
+    request_queue.send_raw_noblock.side_effect = stall
+    proxy = _bare_proxy()
+    proxy._fatal_error = None
+    waiter = _FakeResult()
+    proxy._results[1] = waiter
+    errors = _queue.Queue()
+    drop_first, drop_next = Mock(), Mock()
+    sender = proxy_module._RequestSender(
+        request_queue, errors, bounded_offload=True, on_send_timeout=proxy._handle_send_timeout
+    )
+    try:
+        with sender._cond:
+            for data, drop in ((b"first", drop_first), (b"next", drop_next)):
+                assert sender.send(
+                    proxy_module._PrebuiltOffloadFrame(data), is_submission=True, on_drop=drop
+                )
+        error = errors.get(timeout=3)
+        assert isinstance(error, proxy_module._RequestSendTimeoutError)
+        failure = waiter.queue.get(timeout=3)
+        assert isinstance(failure, EngineDeadError) and failure.root_cause is error
+        assert not sender.try_reserve_submission()
+    finally:
+        sender.close(timeout=3)
+    drop_first.assert_called_once_with()
+    drop_next.assert_called_once_with()
+    assert not sender.is_alive() and not sender._pending
+
+
+def test_offload_launcher_disconnect_after_successful_push(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A lost GEN connection must wake the launcher even if the result lane stays open."""
+    from contextlib import ExitStack
+
+    import zmq
+
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    monkeypatch.delenv("TRTLLM_PROXY_BATCH_REQUESTS", raising=False)
+    proxy = _bare_proxy()
+    proxy._serve_engine_wire_mode = "off"
+    proxy._error_queue = _queue.Queue()
+    proxy._fatal_error = None
+    with ExitStack() as stack:
+        gen = proxy_module.IpcQueue(is_server=True, socket_type=zmq.PULL)
+        stack.callback(gen.close)
+        address, proxy._offload_request_hmac = gen.address
+        proxy._connect_offload_request_queue(address)
+        stack.callback(proxy.request_queue.close)
+        sender = proxy._request_sender
+        assert sender is not None
+        stack.callback(sender.close, timeout=5)
+        assert proxy.request_queue.socket.getsockopt(zmq.IMMEDIATE) == 1
+        first, late = _FakeResult(), _FakeResult()
+        proxy._results = {1: first, 2: late}
+        assert sender.try_reserve_submission()
+        assert proxy._send_request(proxy_module.GenerationRequest([1], SamplingParams()).set_id(1))
+        assert gen.get(timeout=3).id == 1
+        gen.close()
+        for cid, result in enumerate((first, late), start=1):
+            error = result.queue.get(timeout=3)
+            assert isinstance(error, proxy_module.ErrorResponse) and error.client_id == cid
+            assert not error.should_abort
+        assert not proxy._results and not proxy.check_offload_generation_ready()
+        assert not sender.try_reserve_submission()
+
+        peer = proxy_module.IpcQueue(gen.address, is_server=True, socket_type=zmq.PULL)
+        stack.callback(peer.close)
+        for cid in (1, 2):
+            cancel = peer.get(timeout=3)
+            assert isinstance(cancel, proxy_module.CancellingRequest) and cancel.id == cid
+        assert proxy.check_offload_generation_ready()
+        # A request admitted before the disconnect can finish serialization after reconnect.
+        assert proxy._send_request(
+            proxy_module.GenerationRequest([2], SamplingParams()).set_id(2),
+            reserved_submission=True,
+        )
+        proxy._close_request_sender(send_sentinel=True)
+        assert peer.get(timeout=3) is None
+        assert not sender.is_alive() and not sender._reserved_submissions
+        assert proxy._error_queue.empty() and first.queue.empty() and late.queue.empty()
+
+
+def test_offload_idle_launcher_reports_undelivered_sentinel() -> None:
+    """An idle launcher owns the first write and must detect a failed shutdown send."""
+    proxy = _bare_proxy()
+    proxy._fatal_error = None
+    proxy._serve_engine_wire_mode = "off"
+    proxy.request_queue = Mock()
+    proxy.request_queue.send_raw_noblock.return_value = False
+    proxy._request_sender = proxy_module._RequestSender(
+        proxy.request_queue, _queue.Queue(), bounded_offload=True
+    )
+    with pytest.raises(proxy_module._RequestSendTimeoutError, match="shutdown sentinel") as error:
+        proxy._close_request_sender(send_sentinel=True)
+    assert proxy._engine_dead and proxy._fatal_error is error.value
+    proxy._close_request_sender(send_sentinel=True)
+    proxy.request_queue.send_raw_noblock.assert_called_once()
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_offload_drain_timeout_still_sends_one_sentinel(delivered: bool) -> None:
+    """The sole writer drops stale frames before its bounded shutdown attempt."""
+    request_queue = Mock()
+    request_queue._prepare_data.return_value = b"sentinel"
+    errors = _queue.Queue()
+    failed, first_drop, next_drop = Mock(), Mock(), Mock()
+    sender = proxy_module._RequestSender(
+        request_queue,
+        errors,
+        bounded_offload=True,
+        close_timeout_s=0,
+        on_send_timeout=failed,
+    )
+    started = threading.Event()
+    writes = []
+
+    def write(data: bytes, timeout_ms: int) -> bool:
+        writes.append((data, threading.get_ident()))
+        if data == b"first":
+            started.set()
+            with sender._cond:
+                assert sender._cond.wait_for(lambda: sender._closed, timeout=3)
+            return False
+        first_drop.assert_called_once_with()
+        next_drop.assert_called_once_with()
+        assert 0 < timeout_ms <= 500
+        return delivered
+
+    request_queue.send_raw_noblock.side_effect = write
+    try:
+        assert sender.send(
+            proxy_module._PrebuiltOffloadFrame(b"first"), is_submission=True, on_drop=first_drop
+        )
+        assert started.wait(3)
+        assert sender.send(
+            proxy_module._PrebuiltOffloadFrame(b"next"), dedup_key=("cancel", 2), on_drop=next_drop
+        )
+        assert not sender.close(timeout=3, send_sentinel=True)
+        assert not sender.is_alive() and not sender._pending and not sender._pending_keys
+        assert not sender.close(timeout=3, send_sentinel=True)
+    finally:
+        sender.close(timeout=3)
+    writer = writes[0][1]
+    assert writer != threading.get_ident()
+    assert writes == [(b"first", writer), (b"sentinel", writer)]
+    request_queue._prepare_data.assert_called_once_with(None)
+    first_drop.assert_called_once_with()
+    next_drop.assert_called_once_with()
+    if delivered:
+        failed.assert_not_called()
+    else:
+        error = errors.get_nowait()
+        assert isinstance(error, proxy_module._RequestSendTimeoutError)
+        failed.assert_called_once_with(error)
+    assert errors.empty()
+
+
+@pytest.mark.asyncio
+async def test_granted_submit_rejection_requires_direct_ack() -> None:
+    """A GEN rejection must release only the granted CID and wait for its PPW receipt."""
+    from collections import OrderedDict
+
+    import zmq
+
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm.executor._direct_codec import FRAME_DIRECT_ACK, pack_direct_frame
+    from tensorrt_llm.executor.base_worker import _send_submit_error
+    from tensorrt_llm.executor.direct_postproc import DirectPostprocSender
+    from tensorrt_llm.executor.utils import (
+        ErrorResponse,
+        OffloadWorkerConfig,
+        RequestRejectedError,
+        namespace_client_id,
+    )
+    from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
+
+    cid = namespace_client_id(2, (6 << 41) | 1)
+    old_cid = namespace_client_id(2, (3 << 41) | 1)
+    ppw = PostprocWorker.__new__(PostprocWorker)
+    ppw._records, ppw._direct_metadata = {}, {}
+    ppw._direct_errored_cids, ppw._direct_dereg_cids = OrderedDict(), OrderedDict()
+    ppw._locally_finished_client_ids = OrderedDict()
+    ppw._retired_frontend_epochs = set()
+    registration = ("REG_FP_SYNC", cid, None, None, None, True)
+    assert ppw._register_direct(registration, False) == ("GRANT", cid)
+
+    key = b"submit-test"
+    cfg = OffloadWorkerConfig("", "", "127.0.0.1", "nonce", key, key, (key,) * 3)
+    retired = []
+    sender = DirectPostprocSender(
+        cfg, rank=0, on_retire_client_ids=retired.extend, auto_start=False
+    )
+    sender._started = True  # Drain one batch synchronously without a thread or sockets.
+    engine = PyExecutor.__new__(PyExecutor)
+    engine._direct_postproc_sender, engine._direct_postproc_closed = sender, False
+    worker = Mock(engine=engine, _direct_postproc_enabled=True)
+    feedin = worker._await_response_helper.temp_error_responses
+    _send_submit_error(worker, ErrorResponse(cid, RequestRejectedError("invalid input"), cid))
+    feedin.put.assert_not_called()
+    [(fallback, responses, _)] = sender._q
+    # Three lanes distinguish full-CID routing from routing by the low counter.
+    lanes = [Mock(), Mock(), Mock()]
+    for lane in lanes:
+        lane.recv.side_effect = zmq.Again()
+    sender._process_batch(Mock(), fallback, responses, lanes, None)
+    assert [lane.send.call_count for lane in lanes] == [0, 0, 1]
+    batch = []
+    frame = lanes[2].send.call_args.args[0]
+    ack = await ppw._process_direct_frame(frame, key, batch, Mock())
+    [error] = batch
+    assert isinstance(error, ErrorResponse)
+    assert error.client_id == error.request_id == cid and not error.should_abort
+    assert isinstance(error.error_msg, RequestRejectedError)
+    assert str(error.error_msg) == "invalid input"
+    assert not ppw._direct_metadata and ack is not None
+
+    proxy = _bare_proxy()
+    waiter = _FakeResult()
+    proxy._results[cid] = waiter
+    proxy.result_queue = Mock()
+    proxy.result_queue.get.return_value = batch
+    assert proxy.dispatch_result_task()
+    assert not proxy._results and waiter.queue.get_nowait() is error
+
+    stale = pack_direct_frame(FRAME_DIRECT_ACK, [old_cid], key)
+    lanes[2].recv.side_effect = [stale, zmq.Again(), ack, zmq.Again()]
+    sender._drain_direct_acks(lanes, None)
+    assert sender._acks and not retired
+    sender._drain_direct_acks(lanes, None)
+    assert not sender._acks and retired == [cid]
+
+
+def test_submit_error_preserves_fallback_and_fails_closed() -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm.executor.base_worker import _send_submit_error
+    from tensorrt_llm.executor.utils import ErrorResponse, RequestError, namespace_client_id
+
+    engine = PyExecutor.__new__(PyExecutor)
+    engine._direct_postproc_sender, engine._direct_postproc_closed = None, True
+    worker = Mock(engine=engine, _direct_postproc_enabled=True)
+    helper = worker._await_response_helper
+    helper.temp_error_responses = _queue.Queue()
+    launcher = ErrorResponse(1, RequestError("launcher"), 1)
+    cid = namespace_client_id(1, 2)
+    attached = ErrorResponse(cid, RequestError("attached"), cid)
+    _send_submit_error(worker, launcher)
+    assert helper.temp_error_responses.get_nowait() is launcher
+    with pytest.raises(RuntimeError, match="sender is unavailable") as failure:
+        _send_submit_error(worker, attached)
+    helper._fail_offload_postproc_session.assert_called_once_with(failure.value)
+    assert helper.temp_error_responses.empty()
+    worker._direct_postproc_enabled = False
+    _send_submit_error(worker, attached)
+    assert helper.temp_error_responses.get_nowait() is attached
 
 
 class _FakeRequest:
@@ -1166,27 +1437,24 @@ def _proxy_awaiting_worker_init(
     ``ready_status`` makes the status queue deliver that tuple (a pending
     future) to exercise the non-ready path.
     """
-    proxy = _bare_proxy()
-    proxy._error_queue = _queue.Queue()
-    proxy._fatal_error = None
+    # These proxies can be collected during unrelated asyncio tests. Keep
+    # the real shutdown path usable without waiting for fictitious workers.
+    proxy = _teardown_proxy(engine_dead=False)
+    proxy.workers_started = False
     proxy._owns_mpi_session = owns_session
     proxy.worker_cls = object
-    # The loop sets workers_started, so the __del__ -> shutdown() path at GC
-    # time is live: keep it out of pre_shutdown(), whose attributes (the
-    # worker-process monitor teardown, the request queue) this fixture does
-    # not seed.
-    proxy.doing_shutdown = True
 
     worker_future = _Future()
     if ready_status is None:
         if future_cancelled:
             assert worker_future.cancel()
+            # Notify wait() just as the executor would after cancellation.
+            assert not worker_future.set_running_or_notify_cancel()
         elif future_exception is not None:
             worker_future.set_exception(future_exception)
         else:
             worker_future.set_result(None)
 
-    proxy.mpi_session = _Mock()
     proxy.mpi_session.submit.return_value = [worker_future]
     proxy._worker_process_monitor = _Mock()
     proxy._worker_process_monitor.find_dead_worker.return_value = None
@@ -1195,6 +1463,8 @@ def _proxy_awaiting_worker_init(
     if ready_status is None:
         status_queue.poll.return_value = False  # worker never signals ready
     else:
+        # Stay pending through the status check, then finish during teardown.
+        proxy.mpi_session.release_exit_joins.side_effect = lambda: worker_future.set_result(None)
         status_queue.poll.return_value = True
         status_queue.get.return_value = ready_status
     proxy.worker_init_status_queue = status_queue

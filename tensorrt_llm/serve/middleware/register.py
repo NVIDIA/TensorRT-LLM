@@ -37,6 +37,7 @@ def register_middlewares(
     perf_metrics_writer: Optional[PerfMetricsJsonlWriter] = None,
     adjusted_clock: Optional[AdjustedSteadyClock] = None,
     input_processing_observer: Callable[[str, float, str | None], None] | None = None,
+    emit_clock_sync_header: bool = True,
 ) -> None:
     """Install the built-in middleware of a trtllm-serve app.
 
@@ -67,11 +68,13 @@ def register_middlewares(
         app.add_middleware(ServerArrivalTimeMiddleware)
         return
     if collect_perf_metrics:
-        app.add_middleware(
-            PerfMetricsMiddleware,
-            expose_headers=expose_perf_metrics,
-            writer=perf_metrics_writer,
-            adjusted_clock=adjusted_clock,
-            input_processing_observer=input_processing_observer,
-        )
+        perf_kwargs: dict[str, object] = {
+            "expose_headers": expose_perf_metrics,
+            "writer": perf_metrics_writer,
+            "adjusted_clock": adjusted_clock,
+            "input_processing_observer": input_processing_observer,
+        }
+        if not emit_clock_sync_header:
+            perf_kwargs["emit_clock_sync_header"] = False
+        app.add_middleware(PerfMetricsMiddleware, **perf_kwargs)
     app.add_middleware(ServerArrivalTimeMiddleware, adjusted_clock=adjusted_clock)

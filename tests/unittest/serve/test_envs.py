@@ -759,6 +759,9 @@ EXPECTED = {
     "TLLM_EXECUTOR_FRONTEND_ID": REQUIRED_INT,
     "TLLM_FRONTEND_READY_FD": RAW,
     "TLLM_FRONTEND_AFFINITY_FD": RAW,
+    "TLLM_OFFLOAD_CLOCK_DIR": RAW,
+    "TLLM_OFFLOAD_FE_SPEC": RAW,
+    "TLLM_OFFLOAD_PARENT_PID": RAW,
     "TLLM_SERVE_LAUNCHER_UDS": RAW,
     "TRTLLM_DISAGG_ROLE": RAW,
     "TRTLLM_DISAGG_DEPLOYMENT_ID": RAW,
@@ -841,6 +844,8 @@ def test_consumable_variables_are_explicitly_marked() -> None:
     assert consumable == {
         "TLLM_FRONTEND_READY_FD",
         "TLLM_FRONTEND_AFFINITY_FD",
+        "TLLM_OFFLOAD_FE_SPEC",
+        "TLLM_OFFLOAD_PARENT_PID",
         "TLLM_SERVE_LAUNCHER_UDS",
     }
     assert all(envs.environment_variables[name].kind == "internal" for name in consumable)
