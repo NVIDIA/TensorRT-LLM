@@ -7,7 +7,7 @@
 #
 #   FAT_CONTAINER_DIR       - scratch path for enroot base .sqsh files
 #   FAT_CONTAINER           - docker URI of the base image, in enroot's host#path form
-#   FAT_SQSH_PATH           - fat .sqsh path to write, named by computeFatSqshPath() in L0_Test.groovy
+#   FAT_SQSH_PATH           - fat .sqsh path to write, set by the dispatcher in L0_Test.groovy
 #   FAT_LLM_TAR_ARTIFACT_PATH - artifact path of the TRT-LLM tarball, read with FAT_FETCH_HELPER_PATH
 #   FAT_BUILD_SCRIPT_PATH   - path to fat_build_inline.sh on the SLURM node
 #   FAT_TAR_NAME            - tarball filename (e.g. TensorRT-LLM.tar.gz)

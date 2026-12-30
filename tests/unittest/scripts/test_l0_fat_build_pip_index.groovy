@@ -57,29 +57,42 @@ assert generatorMethod != null : 'generateFatBuildSbatchScript not found in L0_T
 MethodNode escapeMethod = methodsByName['escapeShellDoubleQuoted']
 
 String generatorSource = [
+    '@interface NonCPS {}', // The standalone test does not load Jenkins plugins.
     escapeMethod ? sliceNode(sourceLines, escapeMethod) : '',
     sliceNode(sourceLines, generatorMethod),
 ].findAll { String chunk -> !chunk.isEmpty() }.join('\n\n')
 
-def extractCallerExpression = { String callerName ->
+def singleCall = { String callerName, String calleeName ->
     MethodNode callerMethod = methodsByName[callerName]
     assert callerMethod != null : "${callerName} not found in L0_Test.groovy"
     List<MethodCallExpression> calls = []
     CodeVisitorSupport finder = new CodeVisitorSupport() {
         @Override
         void visitMethodCallExpression(MethodCallExpression call) {
-            if (call.methodAsString == 'generateFatBuildSbatchScript') {
+            if (call.methodAsString == calleeName) {
                 calls << call
             }
             super.visitMethodCallExpression(call)
         }
     }
     callerMethod.code.visit(finder)
-    assert calls.size() == 1 : "${callerName}: expected 1 generateFatBuildSbatchScript call, found ${calls.size()}"
-    return sliceNode(sourceLines, calls[0])
+    assert calls.size() == 1 : "${callerName}: expected 1 ${calleeName} call, found ${calls.size()}"
+    return calls[0]
 }
 
-def renderAndObserve = { String callerExpr, String pipIndexUrl, boolean agent ->
+// Follow the config directory through both entry points and the shared builder.
+def configArgument = { String caller, String callee ->
+    def call = singleCall(caller, callee)
+    int index = methodsByName[callee].parameters.findIndexOf { it.name == 'enrootConfigDir' }
+    assert index >= 0 : "${callee} has no enrootConfigDir parameter"
+    return call.arguments.expressions[index].text
+}
+assert configArgument('runLLMTestlistWithAgent', 'prepareDispatcher') == 'enrootConfigDir'
+assert configArgument('runLLMTestlistWithSbatch', 'prepareDispatcher') == 'enrootConfigDirNode'
+assert configArgument('prepareDispatcher', 'fatBuilderFiles') == 'enrootConfigDir'
+String callerExpr = sliceNode(sourceLines, singleCall('fatBuilderFiles', 'generateFatBuildSbatchScript'))
+
+def renderAndObserve = { String pipIndexUrl, boolean agent ->
     File tmpDir = File.createTempDir('l0-fat-pip-test-', '')
     try {
         File config = new File(tmpDir, agent ? 'enroot-config-node' : 'job/enroot-config')
@@ -96,18 +109,18 @@ printf "%s" "${PIP_INDEX_URL:-UNSET}"
 
         Binding binding = new Binding([
             env: [PIP_INDEX_URL: pipIndexUrl],
-            enrootConfigDir: agent ? config.absolutePath : null,
-            enrootConfigDirNode: agent ? null : config.absolutePath,
+            enrootConfigDir: config.absolutePath,
             fatBuildLogPath: new File(tmpDir, 'fat_build.log').absolutePath,
-            cluster: [fatBuilderArgs: '--nodes=1'],
-            containerDir: new File(tmpDir, 'containers').absolutePath,
-            container: 'example.invalid#org/image:tag',
-            fatSqshPath: new File(tmpDir, 'fat.sqsh').absolutePath,
-            llmTarArtifactPath: 'example/builds/1/TensorRT-LLM.tar.gz',
+            cluster: [fatBuilderArgs: '--nodes=1', scratchPath: tmpDir.absolutePath],
+            dispatcher: [
+                container: 'example.invalid#org/image:tag',
+                path: new File(tmpDir, 'fat.sqsh').absolutePath,
+                artifactPath: 'example/builds/1/TensorRT-LLM.tar.gz',
+                fatNetrc: new File(tmpDir, 'netrc').absolutePath,
+            ],
             scriptFatBuildPathNode: new File(tmpDir, 'fat_build_inline.sh').absolutePath,
             tarName: 'TensorRT-LLM.tar.gz',
             scriptFetchHelperPathNode: new File(tmpDir, 'fetch_build_artifact.sh').absolutePath,
-            fatArtifactoryNetrcPathNode: new File(tmpDir, 'netrc').absolutePath,
             scriptFatBuildBodyPathNode: bodyProbe.absolutePath,
             LLM_ARTIFACTS_CREDENTIALS_ID: 'test-cred-id',
         ])
@@ -146,17 +159,12 @@ printf "%s" "${PIP_INDEX_URL:-UNSET}"
 }
 
 String dummyIndex = 'https://mirror.example/simple?q=$HOME&a="b"`id`\\x'
-List<String> callers = ['runLLMTestlistWithAgent', 'runLLMTestlistWithSbatch']
-Map<String, String> callerExprs = callers.collectEntries { String name ->
-    [(name): extractCallerExpression(name)]
+[true, false].each { boolean agent ->
+    String observed = renderAndObserve(dummyIndex, agent)
+    assert observed == dummyIndex : "shared builder: expected ${dummyIndex}, got ${observed}"
+    println("PASS: ${agent ? 'agent' : 'sbatch'} forwarded ENROOT_CONFIG_PATH and PIP_INDEX_URL")
 }
 
-callers.each { String callerName ->
-    String observed = renderAndObserve(callerExprs[callerName], dummyIndex, callerName == 'runLLMTestlistWithAgent')
-    assert observed == dummyIndex : "${callerName}: expected ${dummyIndex}, got ${observed}"
-    println("PASS: ${callerName} forwarded ENROOT_CONFIG_PATH and PIP_INDEX_URL")
-}
-
-String observedEmpty = renderAndObserve(callerExprs['runLLMTestlistWithSbatch'], '', false)
+String observedEmpty = renderAndObserve('', false)
 assert observedEmpty == 'UNSET' : "empty control: expected UNSET, got ${observedEmpty}"
 println('PASS: empty PIP_INDEX_URL control observed UNSET')
