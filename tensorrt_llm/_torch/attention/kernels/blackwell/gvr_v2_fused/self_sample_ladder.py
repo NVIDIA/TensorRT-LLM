@@ -12,15 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused authentic GVR V2 P1+P2 Self-Sampling & Triple-Target Threshold Ladder kernel.
+"""Sample shared MXFP4 keys and compute the conservative FP16 filter threshold.
 
-512-thread / 256-TMEM-col / 2-CTAs-per-SM single-wave SM100 kernel (296 CTAs/wave on B200!):
-- All 512 threads cooperatively gather 16 strided 128-key K-tiles (S=2048 independent sites) via
-  L1-cached 16B cp.async (1 instruction/thread/tile) into double-buffered sA[2], fully overlapped
-  with tcgen05 MXFP4 UMMA (M=128, N=224, K=128) and exact FP32 score accumulation into SMEM s_sc.
-- All 7 queries run authentic GVR V2 P2 (256-bin sample histogram Hs + triple-target suffix scan
-  for [T, Tk, HIC, TSH] with tshg=True) + certified Higham depth-18 FP16 metadata in parallel
-  across warps 0..6, while releasing TMEM cols early.
+Each 512-thread CTA handles up to seven queries. For prefixes above 2,048 keys
+it samples strided 128-key tiles, then finds two cutoffs in a 256-bin histogram.
+The lower cutoff and a rounding margin determine the threshold used by the filter.
 """
 
 from __future__ import annotations
@@ -34,6 +30,12 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass import Float4E2M1FN, Float8E8M0FNU
 from cutlass.cute.nvgpu import tcgen05
 
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    TRTLLM_ENABLE_PDL,
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
+)
+
 from .primitives import (
     clz32,
     cp_async_ca_4b,
@@ -46,7 +48,7 @@ from .primitives import (
     f32_to_u32,
     fence_mbar_init,
     large_scale_word,
-    ldtm_x16_nowait,
+    ldtm_x16_pair,
     mbar_init,
     mbar_wait,
     relu_f32,
@@ -57,23 +59,20 @@ from .primitives import (
     tmem_fence_after,
     tmem_fence_before,
     tmem_relinquish_alloc,
-    tmem_wait_ld,
     u32_to_f32,
     utccp_smem_warp_transpose,
 )
 
 
 class GvrV2SelfSampleAndLadder:
-    """Authentic GVR V2 P1 self-sampling + P2 256-bin Hs and [T, Tk, HIC, TSH] ladder.
+    """Self-sampling, threshold selection and FP16 error bounds for seven query rows."""
 
-    Fused with certified Higham FP16 metadata into a 512-thread 2-CTAs/SM SM100 kernel.
-    """
-
-    def __init__(self, num_sample_tiles: int = 16, aim: int = 1152) -> None:
+    def __init__(self, num_sample_tiles: int = 16, aim: int = 1152, packed: bool = False) -> None:
         assert num_sample_tiles in (8, 12, 16, 20, 24)
         self.num_sample_tiles = num_sample_tiles
         self.num_samples = num_sample_tiles * 128
         self.aim = aim
+        self.packed = packed
         self.q_per_cta = 7
         self.N = 224
         self.mma_tiler_mn = (128, 224)
@@ -91,7 +90,7 @@ class GvrV2SelfSampleAndLadder:
         ends_i32: cute.Tensor,  # [padded_rows] int32
         bad_key: cute.Tensor,  # [512] int32
         w_meta: cute.Tensor,  # [num_q_blocks, 128] int32
-        ladder_meta: cute.Tensor,  # [padded_rows, 4] float32 -> (T_stage, Tk, HIC, SMIN)
+        ladder_meta: cute.Tensor,  # [padded_rows, 4] float32, threshold bits in slot 3
         q_max_end: cute.Tensor,  # [num_q_blocks] int32
         row_bad: cute.Tensor,  # [padded_rows] int32
         num_q: cutlass.Int32,
@@ -153,7 +152,7 @@ class GvrV2SelfSampleAndLadder:
             cluster=(1, 1, 1),
             min_blocks_per_mp=2,
             stream=stream,
-            use_pdl=True,
+            use_pdl=TRTLLM_ENABLE_PDL,
         )
 
     @cute.kernel
@@ -218,10 +217,7 @@ class GvrV2SelfSampleAndLadder:
         s_tmem_addr = smem.allocate_tensor(cutlass.Int32, cute.make_layout((4,)), 16)
         s_mbar_full = smem.allocate_tensor(cutlass.Int64, cute.make_layout((2,)), 16)
 
-        # Startup: init mbarrier, allocate 256 TMEM cols (2 CTAs/SM!), load ends & weights
-        if tid == 0:
-            mbar_init(s_mbar_full.iterator, cutlass.Int32(1))
-            fence_mbar_init()
+        # Publish the clamped causal ends before deciding whether this CTA needs samples.
         if tid < 8:
             s_tau16[tid] = cutlass.Uint32(0x7C00)
             s_end[tid] = cutlass.Int32(0)
@@ -238,9 +234,6 @@ class GvrV2SelfSampleAndLadder:
         if warp_idx < 7:
             r_w = qb * 7 + warp_idx
             s_w[warp_idx, lane] = w_f32[r_w, lane] if r_w < num_q else cutlass.Float32(0.0)
-        if warp_idx == 0:
-            tmem_alloc_cols(s_tmem_addr.iterator, 256)
-            tmem_relinquish_alloc()
         cute.arch.sync_threads()
 
         n_span = s_raw_end[0]
@@ -249,20 +242,13 @@ class GvrV2SelfSampleAndLadder:
             if eq_i > n_span:
                 n_span = eq_i
 
-        do_sample = n_span > 512
+        # Through 2048 visible keys the filter always uses the fixed threshold.
+        do_sample = n_span > 2048
         stride_span = num_k if n_span >= (num_k >> 1) else n_span
         n_span_64 = cutlass.Int64(stride_span)
         n_half_64 = n_span_64 >> cutlass.Int64(1)
         s_shift = cutlass.Int64(self.num_samples.bit_length() - 1)
         use_pow2_stride = cutlass.const_expr((self.num_samples & (self.num_samples - 1)) == 0)
-
-        tmem_base_u32 = cutlass.Uint32(s_tmem_addr[0])
-        tmem_base = cute.make_ptr(
-            cutlass.Float32,
-            tmem_base_u32,
-            cute.AddressSpace.tmem,
-            assumed_align=16,
-        )
 
         # =====================================================================
         # P1: Cooperative 512-thread L1-cached cp.async + 1-stage TMEM UMMA
@@ -286,6 +272,12 @@ class GvrV2SelfSampleAndLadder:
         tcnt_b = cutlass.Int32(0)
 
         if do_sample:
+            if tid == 0:
+                mbar_init(s_mbar_full.iterator, cutlass.Int32(1))
+                fence_mbar_init()
+            if warp_idx == 0:
+                tmem_alloc_cols(s_tmem_addr.iterator, 256)
+                tmem_relinquish_alloc()
             sA_u8 = cute.recast_tensor(sA, cutlass.Uint8)
             sB_u8 = cute.recast_tensor(sB, cutlass.Uint8)
             q_row_base = qb * 7
@@ -354,6 +346,13 @@ class GvrV2SelfSampleAndLadder:
             cp_async_commit()
             cp_async_wait_0()
             cute.arch.sync_threads()
+            tmem_base_u32 = cutlass.Uint32(s_tmem_addr[0])
+            tmem_base = cute.make_ptr(
+                cutlass.Float32,
+                tmem_base_u32,
+                cute.AddressSpace.tmem,
+                assumed_align=16,
+            )
 
             # TMEM views (224 acc + 4 SFA + 8 SFB = 236 <= 256 cols -> 2 CTAs/SM!)
             acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
@@ -494,9 +493,7 @@ class GvrV2SelfSampleAndLadder:
                 if k_cur >= stride_span:
                     k_cur = stride_span - 1
 
-                d_lo = ldtm_x16_nowait(t_addr_a)
-                d_hi = ldtm_x16_nowait(t_addr_a + cutlass.Uint32(16))
-                tmem_wait_ld()
+                d_lo, d_hi = ldtm_x16_pair(t_addr_a)
                 acc0 = cutlass.Float32(0.0)
                 acc1 = cutlass.Float32(0.0)
                 for h in cutlass.range_constexpr(0, 16, 2):
@@ -515,9 +512,7 @@ class GvrV2SelfSampleAndLadder:
                     tcnt_a = tcnt_a + 1
 
                 if has_qb:
-                    d_lo = ldtm_x16_nowait(t_addr_b)
-                    d_hi = ldtm_x16_nowait(t_addr_b + cutlass.Uint32(16))
-                    tmem_wait_ld()
+                    d_lo, d_hi = ldtm_x16_pair(t_addr_b)
                     acc0 = cutlass.Float32(0.0)
                     acc1 = cutlass.Float32(0.0)
                     for h in cutlass.range_constexpr(0, 16, 2):
@@ -540,9 +535,8 @@ class GvrV2SelfSampleAndLadder:
                     cp_async_wait_0()
                 cute.arch.sync_threads()
 
-        # Early TMEM release! Frees 256 TMEM cols before P2 histogram & metadata!
-        if warp_idx == 0:
-            tmem_dealloc_cols(tmem_base_u32, 256)
+            if warp_idx == 0:
+                tmem_dealloc_cols(tmem_base_u32, 256)
 
         # =====================================================================
         # P2: Authentic GVR V2 256-bin Hs (aliased on freed sA!) + Ladder + Meta
@@ -551,66 +545,71 @@ class GvrV2SelfSampleAndLadder:
             cute.recast_ptr(sA.iterator, dtype=cutlass.Int32),
             cute.make_layout((7, 256), stride=(256, 1)),
         )
-        # Zero s_hist[7, 256] (1792 ints) across all 512 threads + warp-reduce min/max/cnt
-        for j in cutlass.range_constexpr(4):
-            h_idx = j * 512 + tid
-            if h_idx < 1792:
-                s_hist[h_idx >> 8, h_idx & 255] = cutlass.Int32(0)
+        # Short rows bypass the histogram and still publish the scale and PDL state below.
+        if n_span > 512:
+            # Zero s_hist[7, 256] (1792 ints) across all 512 threads + warp-reduce min/max/cnt
+            for j in cutlass.range_constexpr(4):
+                h_idx = j * 512 + tid
+                if h_idx < 1792:
+                    s_hist[h_idx >> 8, h_idx & 255] = cutlass.Int32(0)
 
-        for sh in cutlass.range_constexpr(5):
-            omn = cute.arch.shuffle_sync_bfly(tmin_a, offset=1 << sh)
-            omx = cute.arch.shuffle_sync_bfly(tmax_a, offset=1 << sh)
-            ocn = cute.arch.shuffle_sync_bfly(tcnt_a, offset=1 << sh)
-            if omn < tmin_a:
-                tmin_a = omn
-            if omx > tmax_a:
-                tmax_a = omx
-            tcnt_a = tcnt_a + ocn
-        if lane == 0:
-            s_wmin[q_a, lwarp] = tmin_a
-            s_wmax[q_a, lwarp] = tmax_a
-            s_wcnt[q_a, lwarp] = tcnt_a
-
-        if has_qb:
             for sh in cutlass.range_constexpr(5):
-                omn = cute.arch.shuffle_sync_bfly(tmin_b, offset=1 << sh)
-                omx = cute.arch.shuffle_sync_bfly(tmax_b, offset=1 << sh)
-                ocn = cute.arch.shuffle_sync_bfly(tcnt_b, offset=1 << sh)
-                if omn < tmin_b:
-                    tmin_b = omn
-                if omx > tmax_b:
-                    tmax_b = omx
-                tcnt_b = tcnt_b + ocn
+                omn = cute.arch.shuffle_sync_bfly(tmin_a, offset=1 << sh)
+                omx = cute.arch.shuffle_sync_bfly(tmax_a, offset=1 << sh)
+                ocn = cute.arch.shuffle_sync_bfly(tcnt_a, offset=1 << sh)
+                if omn < tmin_a:
+                    tmin_a = omn
+                if omx > tmax_a:
+                    tmax_a = omx
+                tcnt_a = tcnt_a + ocn
             if lane == 0:
-                s_wmin[q_b, lwarp] = tmin_b
-                s_wmax[q_b, lwarp] = tmax_b
-                s_wcnt[q_b, lwarp] = tcnt_b
-        cute.arch.sync_threads()
+                s_wmin[q_a, lwarp] = tmin_a
+                s_wmax[q_a, lwarp] = tmax_a
+                s_wcnt[q_a, lwarp] = tcnt_a
 
-        # Finalize per-query (smin, smax, inv_bw, s_valid) in tid 0..6
-        if tid < 7:
-            q_i = tid
-            smn = s_wmin[q_i, 0]
-            smx = s_wmax[q_i, 0]
-            sv = s_wcnt[q_i, 0]
-            for wi in cutlass.range_constexpr(1, 4):
-                vmn = s_wmin[q_i, wi]
-                vmx = s_wmax[q_i, wi]
-                if vmn < smn:
-                    smn = vmn
-                if vmx > smx:
-                    smx = vmx
-                sv = sv + s_wcnt[q_i, wi]
-            sp_f = smx - smn
-            s_smin[q_i] = smn
-            s_wmax[q_i, 0] = smx
-            s_wcnt[q_i, 0] = sv
-            s_inv[q_i] = (
-                cutlass.Float32(256.0) / sp_f
-                if sp_f > cutlass.Float32(0.0)
-                else cutlass.Float32(0.0)
-            )
-        cute.arch.sync_threads()
+            if has_qb:
+                for sh in cutlass.range_constexpr(5):
+                    omn = cute.arch.shuffle_sync_bfly(tmin_b, offset=1 << sh)
+                    omx = cute.arch.shuffle_sync_bfly(tmax_b, offset=1 << sh)
+                    ocn = cute.arch.shuffle_sync_bfly(tcnt_b, offset=1 << sh)
+                    if omn < tmin_b:
+                        tmin_b = omn
+                    if omx > tmax_b:
+                        tmax_b = omx
+                    tcnt_b = tcnt_b + ocn
+                if lane == 0:
+                    s_wmin[q_b, lwarp] = tmin_b
+                    s_wmax[q_b, lwarp] = tmax_b
+                    s_wcnt[q_b, lwarp] = tcnt_b
+            cute.arch.sync_threads()
+
+            # Finalize per-query (smin, smax, inv_bw, s_valid) in tid 0..6
+            if tid < 7:
+                q_i = tid
+                smn = s_wmin[q_i, 0]
+                smx = s_wmax[q_i, 0]
+                sv = s_wcnt[q_i, 0]
+                for wi in cutlass.range_constexpr(1, 4):
+                    vmn = s_wmin[q_i, wi]
+                    vmx = s_wmax[q_i, wi]
+                    if vmn < smn:
+                        smn = vmn
+                    if vmx > smx:
+                        smx = vmx
+                    sv = sv + s_wcnt[q_i, wi]
+                if sv == 0:
+                    smn = cutlass.Float32(0.0)
+                    smx = cutlass.Float32(0.0)
+                sp_f = smx - smn
+                s_smin[q_i] = smn
+                s_wmax[q_i, 0] = smx
+                s_wcnt[q_i, 0] = sv
+                s_inv[q_i] = (
+                    cutlass.Float32(256.0) / sp_f
+                    if sp_f > cutlass.Float32(0.0)
+                    else cutlass.Float32(0.0)
+                )
+            cute.arch.sync_threads()
 
         # Build 256-bin Hs histograms in SMEM (all 512 threads!)
         if do_sample:
@@ -662,8 +661,9 @@ class GvrV2SelfSampleAndLadder:
                             smem_atomic_add_i32(h_base_b + b, cutlass.Int32(1))
         cute.arch.sync_threads()
 
-        # Wait for Stage-0 bad_key write via PDL (100% overlapped with P1 UMMA + P2 hist!)
-        cute.arch.griddepcontrol_wait()
+        # Only the global scale reduction depends on the stage-zero scan.
+        if cutlass.const_expr(TRTLLM_ENABLE_PDL):
+            griddepcontrol_wait()
         # Reduce global max_k_byte ONCE in warp 0 (broadcast via s_end[7]!)
         if warp_idx == 0:
             n_slots = bad_key[2]
@@ -688,7 +688,7 @@ class GvrV2SelfSampleAndLadder:
                     bad_key[1] = max_k_byte
         cute.arch.sync_threads()
 
-        # Warps 0..6 process ALL 7 queries in parallel: Triple-Target Ladder + Certified Higham Meta!
+        # Each of the first seven warps computes one threshold and its error bound.
         if warp_idx < 7:
             q_i = warp_idx
             row = qb * 7 + q_i
@@ -739,7 +739,6 @@ class GvrV2SelfSampleAndLadder:
                     tgt3 = s_valid
 
                 b1 = cutlass.Int32(0)
-                b2 = cutlass.Int32(0)
                 b3 = cutlass.Int32(0)
 
                 m1 = cute.arch.vote_ballot_sync(w_tot >= tgt1)
@@ -752,17 +751,6 @@ class GvrV2SelfSampleAndLadder:
                         if base_suf + c_arr[jj] >= tgt1:
                             lb1 = bin_top - jj
                     b1 = cute.arch.shuffle_sync(lb1, wl1)
-
-                m2 = cute.arch.vote_ballot_sync(w_tot >= tgt2)
-                if m2 != cutlass.Uint32(0):
-                    lsb2 = m2 & (cutlass.Uint32(0) - m2)
-                    wl2 = cutlass.Int32(31) - clz32(lsb2)
-                    lb2 = bin_top - 7
-                    for j in cutlass.range_constexpr(8):
-                        jj = 7 - j
-                        if base_suf + c_arr[jj] >= tgt2:
-                            lb2 = bin_top - jj
-                    b2 = cute.arch.shuffle_sync(lb2, wl2)
 
                 m3 = cute.arch.vote_ballot_sync(w_tot >= tgt3)
                 if m3 != cutlass.Uint32(0):
@@ -777,24 +765,16 @@ class GvrV2SelfSampleAndLadder:
 
                 bw = span_f * cutlass.Float32(1.0 / 256.0)
                 t_rung = smin + cutlass.Float32(b1) * bw
-                tk_rung = smin + cutlass.Float32(b2) * bw
                 tsh_rung = smin + cutlass.Float32(b3) * bw
-
-                hic_a = t_rung + cutlass.Float32(4.0) * (tk_rung - t_rung)
-                hic_b = t_rung + cutlass.Float32(8.0) * bw
-                hic = hic_a if hic_a >= hic_b else hic_b
-                if hic > smax:
-                    hic = smax
 
                 t_stage = tsh_rung if tsh_rung < t_rung else t_rung
                 if not has_span:
                     t_stage = smin
-                    tk_rung = smin
-                    hic = smax
                 if (s_valid < 32) | (end_q <= 2048):
                     t_stage = cutlass.Float32(-3.402823466e38)
 
-                # Certified Higham depth-8 FP16 metadata matching 4-chain HFMA2 (32 lanes = 32 heads!)
+                # The filter uses one HFMA2 chain over 16 pairs (maximum depth 18).
+                # Refinement uses four FP32 accumulation chains.
                 k_max_f = cutlass.Float32(0.0)
                 if (max_k_byte > 0) & (max_k_byte < 255):
                     k_max_f = u32_to_f32(cutlass.Uint32(max_k_byte) << cutlass.Uint32(23))
@@ -807,6 +787,14 @@ class GvrV2SelfSampleAndLadder:
                     | (w_bits > cutlass.Uint32(0x45800000))
                     | large_scale_word(qs_val)
                 )
+                if cutlass.const_expr(self.packed):
+                    # Dense packed scoring halves the first 24 weights before the FMA.
+                    # Below 2**-125 the halved FP32 value can round or underflow.
+                    bad_lane = bad_lane | (
+                        (lane < 24)
+                        & (w_bits != cutlass.Uint32(0))
+                        & (w_bits < cutlass.Uint32(0x01000000))
+                    )
                 bad_mask = cute.arch.vote_ballot_sync(bad_lane)
 
                 q_s_sum = cutlass.Float32(0.0)
@@ -873,9 +861,6 @@ class GvrV2SelfSampleAndLadder:
                             t16 = cvt_rm_f16_bits(t_stage - sub_m)
                     s_tau16[q_i] = t16
                     w_meta[qb, 116 + q_i] = end_s1
-                    ladder_meta[row, 0] = t_stage
-                    ladder_meta[row, 1] = tk_rung
-                    ladder_meta[row, 2] = hic
                     ladder_meta[row, 3] = u32_to_f32(t16 | cutlass.Uint32(0x3F800000))
             else:
                 if (lane & 1) == 0:
@@ -884,9 +869,6 @@ class GvrV2SelfSampleAndLadder:
                     w_meta[qb, 116 + q_i] = cutlass.Int32(0)
                     if valid_row:
                         row_bad[row] = cutlass.Int32(0)
-                        ladder_meta[row, 0] = cutlass.Float32(0.0)
-                        ladder_meta[row, 1] = cutlass.Float32(0.0)
-                        ladder_meta[row, 2] = cutlass.Float32(0.0)
                         ladder_meta[row, 3] = cutlass.Float32(0.0)
 
         cute.arch.sync_threads()
@@ -908,7 +890,8 @@ class GvrV2SelfSampleAndLadder:
                 if s_end[s] > me:
                     me = s_end[s]
             q_max_end[qb] = me
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(TRTLLM_ENABLE_PDL):
+            griddepcontrol_launch_dependents()
 
 
 GvrV2SelfSampleAndLadder.kernel.set_name_prefix(

@@ -12,14 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stream-local native GVR V2 MXFP4 prefill Top-512 for single-request CSA2 groups."""
+"""Stream-local native GVR V2 MXFP4 prefill Top-512 for single-request CSA2 groups.
+
+Standalone calls share up to four (worker, stream) caches across all GPUs and workers.
+Each holds one arena and staged plans. Live make() handles can retain an evicted arena.
+"""
 
 from __future__ import annotations
 
 import functools
-import gc
 import os
 import threading
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 
@@ -27,9 +31,12 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cuda.bindings import runtime as cudart
+
+from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
+from tensorrt_llm._torch.nccl_window_graph import defer_capture_gc
 
 from .exact_fallback import GvrV2ExactStreamFallback
+from .primitives import BANK_HEADER
 from .self_sample_ladder import GvrV2SelfSampleAndLadder
 from .stage_check import GvrV2ZeroCopyCheck
 from .stream_filter import GvrV2FusedStream7Q
@@ -42,9 +49,8 @@ _HEADS = 32
 _MAX_ROWS = 65536
 _MIN_KEYS = 8192
 _MAX_KEYS = 524288
-_BANK_HEADER = 32
 _BANK_CAPACITY = 16384
-_ROW_WORDS = _BANK_HEADER + _BANK_CAPACITY
+_ROW_WORDS = BANK_HEADER + _BANK_CAPACITY
 _NUM_SAMPLE_TILES = 16
 _LADDER_AIM = 896
 _KIDS_CAP = 1536
@@ -62,16 +68,6 @@ _COMPILE_CACHE: dict[tuple, Callable] = {}
 _MODES = ("warm", "capture", "replay", "external", "eager")
 
 
-@functools.cache
-def _capture_stream(device: int) -> torch.cuda.ExternalStream:
-    """Reserve an unpooled non-blocking stream per device for private CUDA graph capture."""
-    with torch.cuda.device(device):
-        err, stream = cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking)
-    if err != cudart.cudaError_t.cudaSuccess:
-        raise RuntimeError(f"cudaStreamCreateWithFlags failed: {err}")
-    return torch.cuda.ExternalStream(int(stream), device=device)
-
-
 def _token() -> object:
     # A worker token avoids thread ID reuse and never holds a reference to its Thread.
     if not hasattr(_LOCAL, "token"):
@@ -79,12 +75,12 @@ def _token() -> object:
     return _LOCAL.token
 
 
-def _as_cute(tensor: torch.Tensor):
+def _as_cute(tensor: torch.Tensor) -> cute.Tensor:
     return cute.runtime.from_dlpack(tensor, assumed_align=16)
 
 
 def _is_aligned_contig(tensor: torch.Tensor) -> bool:
-    return tensor.is_contiguous() and (tensor.data_ptr() % 16 == 0)
+    return not tensor.is_neg() and tensor.is_contiguous() and tensor.data_ptr() % 16 == 0
 
 
 def _get_compiled(key: tuple, factory: Callable[[], Callable]) -> Callable:
@@ -112,12 +108,20 @@ def _choose_kv_splits(rows: int, num_sms: int) -> int:
 class _Workspace:
     """Share staging and intermediate storage across plans with the same row capacity."""
 
-    def __init__(self, device: torch.device, capacity: int) -> None:
+    def __init__(
+        self,
+        device: torch.device,
+        capacity: int,
+        *,
+        max_keys: int = _MAX_KEYS,
+        packed: bool = False,
+    ) -> None:
         self.device = device
         self.capacity = capacity
+        self.packed = packed
         max_qb = max((capacity + 6) // 7, 2)
         p_cap = max_qb * 7
-        max_ks_ut = ((_MAX_KEYS + 127) // 128) * 128
+        key_capacity = (max_keys + 255) // 256 * 256
 
         def empty(*dims: int, dtype: torch.dtype = torch.int32) -> torch.Tensor:
             return torch.empty(dims, device=device, dtype=dtype)
@@ -129,18 +133,19 @@ class _Workspace:
             empty(capacity, _HEADS, 64, dtype=torch.int8),
             empty(capacity, _HEADS),
             empty(capacity, _HEADS, dtype=torch.float32),
-            empty(_MAX_KEYS, 64, dtype=torch.int8),
-            empty(_MAX_KEYS),
+            empty(key_capacity, 64, dtype=torch.int8),
+            empty(key_capacity),
             empty(capacity),
         )
-        self.ks_utccp = empty(max_ks_ut)
+        self.ks_utccp = empty(key_capacity)
         self.bad_key = zeros(512)
         self.miss_q = zeros(capacity + 64)
         self.w_meta = zeros(max_qb, 128)
         self.ladder_meta = zeros(p_cap, 4, dtype=torch.float32)
         self.q_max_end = zeros(max_qb)
         self.row_bad = zeros(p_cap)
-        self.cand_banks = zeros(p_cap, _ROW_WORDS)
+        # The filter writes all active counts and their bounded payloads before verification.
+        self.cand_banks = empty(p_cap, _ROW_WORDS)
         self.output = empty(capacity, _TOP_K)
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:
@@ -186,11 +191,17 @@ class _Staging:
         self.ids = ids[:rows]
 
     def copy(self, inputs: tuple[torch.Tensor, ...]) -> None:
-        for dst, src in zip(self.main, inputs):
+        for i, (dst, src) in enumerate(zip(self.main, inputs)):
+            # A single packed tile may have gathered directly into the logical key views.
+            if i in (3, 4) and not src.is_neg() and dst.is_set_to(src):
+                continue
             dst.copy_(src, non_blocking=True)
-        # Broadcast the last valid query row over padded query rows so scales/weights stay valid.
+        # Keep valid query data but give dummy rows an empty prefix to skip recovery.
         for i, dst in self.row_tails:
-            dst.copy_(inputs[i][-1:], non_blocking=True)
+            if i == 5:
+                dst.zero_()
+            else:
+                dst.copy_(inputs[i][-1:], non_blocking=True)
         # Zero padded key slots so k_scale padding never raises max UE8M0 scale.
         for dst in self.key_tails:
             dst.zero_()
@@ -240,7 +251,7 @@ class _Pipeline:
         self.kv_splits = _choose_kv_splits(rows, self.num_sms)
         self.num_banks = 4 * self.kv_splits
         self.row_words = _ROW_WORDS
-        self.span = (_ROW_WORDS - _BANK_HEADER) // self.num_banks
+        self.span = (_ROW_WORDS - BANK_HEADER) // self.num_banks
 
         self.ks_utccp = pool.ks_utccp[: ((keys + 127) // 128) * 128]
         self.bad_key = pool.bad_key
@@ -293,6 +304,7 @@ class _Pipeline:
         cs = cuda.CUstream(stream.cuda_stream)
         d = self.dev_idx
         m1 = self.rows == 1
+        packed = self.pool.packed
 
         self._c_check = _get_compiled(
             (d, "check_utccp"),
@@ -307,9 +319,11 @@ class _Pipeline:
             ),
         )
         self._c_samp = _get_compiled(
-            (d, "samp", _NUM_SAMPLE_TILES, _LADDER_AIM, m1),
+            (d, "samp", _NUM_SAMPLE_TILES, _LADDER_AIM, m1, packed),
             lambda: cute.compile(
-                GvrV2SelfSampleAndLadder(num_sample_tiles=_NUM_SAMPLE_TILES, aim=_LADDER_AIM),
+                GvrV2SelfSampleAndLadder(
+                    num_sample_tiles=_NUM_SAMPLE_TILES, aim=_LADDER_AIM, packed=packed
+                ),
                 self._a_ku1,
                 self._a_ks,
                 self._a_qu1,
@@ -369,9 +383,9 @@ class _Pipeline:
             ),
         )
         self._c_fallback = _get_compiled(
-            (d, "fallback_q", self.num_sms, m1),
+            (d, "fallback_q", self.num_sms, m1, packed),
             lambda: cute.compile(
-                GvrV2ExactStreamFallback(use_queue=True, num_sms=self.num_sms),
+                GvrV2ExactStreamFallback(use_queue=True, num_sms=self.num_sms, packed=packed),
                 self._a_ku1,
                 self._a_ks,
                 self._a_qu1,
@@ -502,25 +516,18 @@ class _Execution:
 
     def _record(self, plan: _Pipeline) -> torch.cuda.CUDAGraph:
         # Recording directly on the caller's stream could capture another host
-        # thread's work. Use one unpooled non-blocking stream per device.
+        # thread's work. Use a private capture stream per device.
         # _CAPTURE_LOCK serializes recording. Only replay enqueues GPU execution.
         # Pause cyclic GC while capturing so unrelated CUDAGraph finalizers
         # cannot invoke cudaGraphExecDestroy during stream capture.
-        stream = _capture_stream(self.stream.device.index)
-        gc_enabled = gc.isenabled()
-        if gc_enabled:
-            gc.disable()
-        try:
-            with torch.cuda.stream(stream):
-                graph = torch.cuda.CUDAGraph()
-                graph.capture_begin(capture_error_mode="thread_local")
-                try:
-                    plan.run()
-                finally:
-                    graph.capture_end()
-        finally:
-            if gc_enabled:
-                gc.enable()
+        stream = private_stream(self.stream.device.index, "gvr_v2_fused_capture")
+        with defer_capture_gc(), torch.cuda.stream(stream):
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                plan.run()
+            finally:
+                graph.capture_end()
         return graph
 
 
@@ -577,52 +584,66 @@ class _Cache:
     ) -> _Pipeline:
         padded_rows = (rows + 7) // 8 * 8
         pool = self._ensure_pool(padded_rows)
-        views = tuple((t.data_ptr(), t.stride()) for t in tensors)
-        key = ("bound", rows, keys, views)
-        plan = self.plans.get(key)
-        if plan is not None:
-            self.hits += 1
-            self.plans.move_to_end(key)
-            return plan
+        # A bound plan references user storage. Only the handle may retain it.
         with torch.inference_mode(False), _CAPTURE_LOCK:
-            plan = _Pipeline(pool, rows, keys, bound_inputs=tensors)
-        self._insert_plan(key, plan)
-        return plan
+            return _Pipeline(pool, rows, keys, bound_inputs=tensors)
 
 
 _CACHES: OrderedDict[tuple[object, torch.device, int], _Cache] = OrderedDict()
 
 
+class _WorkerLifetime:
+    """Thread-local sentinel independent of ownership tokens retained by live handles."""
+
+
+def _release_worker_caches(token: object) -> None:
+    with _CACHE_LOCK:
+        retired = [_CACHES.pop(k) for k in tuple(_CACHES) if k[0] is token]
+    # Coordinate graph destruction with private captures without holding the registry lock.
+    if retired:
+        with _CAPTURE_LOCK:
+            retired.clear()
+
+
 def _cache(stream: torch.cuda.Stream) -> _Cache:
-    key = (_token(), stream.device, stream.cuda_stream)
+    token = _token()
+    if not hasattr(_LOCAL, "lifetime"):
+        _LOCAL.lifetime = _WorkerLifetime()
+        weakref.finalize(_LOCAL.lifetime, _release_worker_caches, token).atexit = False
+    key = (token, stream.device, stream.cuda_stream)
     with _CACHE_LOCK:
         cache = _CACHES.get(key)
         if cache is not None:
             _CACHES.move_to_end(key)
             return cache
-        if len(_CACHES) >= _MAX_STREAMS:
-            _CACHES.popitem(last=False)
-    # Only this thread owns this key. Never hold the registry lock during CUDA allocation.
-    cache = _Cache(stream)
-    with _CACHE_LOCK:
-        if len(_CACHES) >= _MAX_STREAMS:
-            _CACHES.popitem(last=False)
+        # The cache allocates CUDA storage lazily outside the registry lock.
+        cache = _Cache(stream)
+        old = _CACHES.popitem(last=False) if len(_CACHES) >= _MAX_STREAMS else None
         _CACHES[key] = cache
+    if old is not None:
+        with _CAPTURE_LOCK:
+            del old
     return cache
 
 
 def clear_cache() -> None:
-    """Drop this thread's current stream cache. Explicit make() handles remain valid."""
+    """Drop this worker's current stream cache. Live make() handles retain their storage.
+
+    Leave capture before clearing each device and stream, including after failed launches.
+    Worker exit releases any remaining standalone cache entries.
+    """
     stream = torch.cuda.current_stream()
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Release plans outside graph capture")
     with _CACHE_LOCK:
         old = _CACHES.pop((_token(), stream.device, stream.cuda_stream), None)
-    del old
+    if old is not None:
+        with _CAPTURE_LOCK:
+            del old
 
 
 def graph_stats() -> dict[str, int | str]:
-    """Report this thread and stream's host counters without synchronizing the device."""
+    """Report launches for both APIs. Residency, hits and evictions cover staged plans only."""
     stream = torch.cuda.current_stream()
     with _CACHE_LOCK:
         cache = _CACHES.get((_token(), stream.device, stream.cuda_stream))
@@ -646,7 +667,11 @@ def _device_capability(device: torch.device) -> tuple[int, int]:
 
 def supports_device(device: torch.device) -> bool:
     """Return whether the SM103 CEP2 model can select this kernel on the device."""
-    return device.type == "cuda" and _device_capability(device) == (10, 3)
+    if device.type != "cuda":
+        return False
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _device_capability(device) == (10, 3)
 
 
 def _validate(
@@ -697,7 +722,8 @@ class _Invocation:
     """Bind the original tensors zero-copy to a reusable stream-local plan before capture."""
 
     def __init__(self, tensors: tuple[torch.Tensor, ...], rows: int, keys: int) -> None:
-        self.inputs = tensors
+        # Snapshot sizes, strides and lazy negation while sharing live storage.
+        self.inputs = tuple(t.detach() for t in tensors)
         self.device = tensors[0].device
         stream = torch.cuda.current_stream()
         self.stream = stream.cuda_stream
@@ -705,7 +731,7 @@ class _Invocation:
         self.last_mode = "none"
         cache = _cache(stream)
         self.execution = cache.execution
-        self.pipeline = plan = cache.plan_bound(rows, keys, tensors)
+        self.pipeline = plan = cache.plan_bound(rows, keys, self.inputs)
         self.ids = plan.ids
         self.route = plan.route
         self.recovery_queue = plan.queue
@@ -735,11 +761,13 @@ def make(
     ends: torch.Tensor,
     width: int | None = None,
 ) -> _Invocation:
-    """Bind prefill_topk inputs on the current stream. Keep the plan alive during graph replay.
+    """Bind prefill_topk inputs on the current stream and warm the handle before capture.
 
-    Binds 16-byte-aligned contiguous inputs zero-copy directly into the CuTe DSL kernels.
+    Ordinary 16-byte-aligned contiguous inputs bind directly. Other views copy on each launch.
+    Keep the handle alive and input storage stable through completion of the last ordered replay.
+    Serialize calls and replays on the originating thread, device and stream. Results borrow
+    workspace storage. Copy them before the next call or replay, even across handles.
     Use width to check that the caller's logical score width covers all keys.
-    Warm up the plan before capture.
     """
     tensors, rows, keys = _validate(q, q_scale, weights, k, k_scale, ends, width)
     return _Invocation(tensors, rows, keys)
@@ -773,29 +801,35 @@ def prefill_topk(
 class PrefillWorkspace:
     """Reserve one fixed arena per model before the engine sizes the KV cache."""
 
-    def __init__(self, device: torch.device, max_rows: int) -> None:
+    def __init__(self, device: torch.device, max_rows: int, max_keys: int = _MAX_KEYS) -> None:
         if not 1 <= max_rows <= _MAX_ROWS:
             raise ValueError(f"Unsupported prefill capacity {max_rows}")
+        if not 1 <= max_keys <= _MAX_KEYS:
+            raise ValueError(f"Unsupported prefill key capacity {max_keys}")
+        self.max_keys: int = max_keys
         self._init_stream = torch.cuda.current_stream(device)
         with torch.inference_mode(False):
-            self.pool = _Workspace(self._init_stream.device, (max_rows + 7) // 8 * 8)
+            self.pool = _Workspace(
+                self._init_stream.device,
+                (max_rows + 7) // 8 * 8,
+                max_keys=max_keys,
+                packed=True,
+            )
         self._lock = threading.Lock()
         self._owner: object | None = None
         self._cache: _Cache | None = None
 
-    def try_topk(
-        self,
-        q: torch.Tensor,
-        q_scale: torch.Tensor,
-        weights: torch.Tensor,
-        k: torch.Tensor,
-        k_scale: torch.Tensor,
-        ends: torch.Tensor,
-    ) -> torch.Tensor | None:
-        """Use the first forward worker and stream. Other callers keep the dense selector."""
-        tensors, rows, keys = _validate(q, q_scale, weights, k, k_scale, ends, None)
+    def _can_stage(self, rows: int, keys: int) -> bool:
+        return (
+            1 <= rows <= self.pool.capacity
+            and _MIN_KEYS <= keys <= self.max_keys
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+    def _claim(self) -> _Cache | None:
         stream = torch.cuda.current_stream()
-        if rows > self.pool.capacity or stream.device != self.pool.device:
+        if stream.device != self.pool.device:
             return None
         with self._lock:
             cache = self._cache
@@ -808,6 +842,33 @@ class PrefillWorkspace:
                 cache.pool = self.pool
             elif self._owner is not _token() or cache.execution.stream != stream:
                 return None
+        return cache
+
+    def try_key_buffers(self, rows: int, keys: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Borrow logical-width key views on the forward stream for an admitted gather.
+
+        Consume shared prefixes in decreasing width order. Staging clears each padded tail.
+        """
+        if not self._can_stage(rows, keys) or self._claim() is None:
+            return None
+        return self.pool.inputs[3][:keys], self.pool.inputs[4][:keys]
+
+    def try_topk(
+        self,
+        q: torch.Tensor,
+        q_scale: torch.Tensor,
+        weights: torch.Tensor,
+        k: torch.Tensor,
+        k_scale: torch.Tensor,
+        ends: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Use the first forward worker and stream. Other callers keep the dense selector."""
+        if not self._can_stage(len(q), len(k)):
+            return None
+        tensors, rows, keys = _validate(q, q_scale, weights, k, k_scale, ends, None)
+        cache = self._claim()
+        if cache is None:
+            return None
         return _run_staged(cache, tensors, rows, keys)
 
 

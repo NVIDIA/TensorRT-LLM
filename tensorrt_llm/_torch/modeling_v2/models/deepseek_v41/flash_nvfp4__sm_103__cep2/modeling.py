@@ -783,9 +783,10 @@ class ModelingV2Core(DecoderModel):
         dev = torch.device("cuda")
         for layer in self.layers:
             layer.attn.prep_projections(dev)
-        # A split can round the midpoint down by up to one alignment unit.
-        max_rows = (self._a2a_rows + 1) // 2 + _CP_ALIGNMENT - 1
-        reserve_gvr_v2((layer.attn for layer in self.layers), max_rows, self._max_seq_len)
+        # A single request cannot use attention CP below the minimum split size.
+        if self._a2a_rows >= _CP_MIN_SPLIT_TOKENS:
+            max_rows = (self._a2a_rows + 1) // 2 + _CP_ALIGNMENT - 1
+            reserve_gvr_v2((layer.attn for layer in self.layers), max_rows, self._max_seq_len)
         c = self.cfg
         rs = c.rope_scaling
         n_pos = c.max_position_embeddings

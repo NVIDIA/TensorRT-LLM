@@ -24,6 +24,12 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    TRTLLM_ENABLE_PDL,
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
+)
+
 
 @dsl_user_op
 def _bmax_4words(
@@ -110,11 +116,14 @@ class GvrV2ZeroCopyCheck:
         keys: cutlass.Int32,
         stream: cuda.CUstream,
     ):
+        # Each CTA covers eight 128-key tiles per pass.
+        blocks = cutlass.min((keys + 1023) // 1024, cutlass.Int32(self.num_ctas))
+        blocks = cutlass.max(blocks, cutlass.Int32(1))
         self.kernel(ks, ks_utccp, bad_key, miss_queue, keys).launch(
-            grid=(self.num_ctas, 1, 1),
+            grid=(blocks, 1, 1),
             block=(256, 1, 1),
             stream=stream,
-            use_pdl=True,
+            use_pdl=TRTLLM_ENABLE_PDL,
         )
 
     @cute.kernel
@@ -126,14 +135,16 @@ class GvrV2ZeroCopyCheck:
         miss_queue: cute.Tensor,
         keys: cutlass.Int32,
     ):
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(TRTLLM_ENABLE_PDL):
+            griddepcontrol_wait()
+            griddepcontrol_launch_dependents()
         bid = cute.arch.block_idx()[0]
         tid = cute.arch.thread_idx()[0]
         warp = tid >> 5
         lane = tid & 31
         gwarp = bid * 8 + warp
-        g_warps = cutlass.Int32(self.num_ctas * 8)
+        blocks = cute.arch.grid_dim()[0]
+        g_warps = blocks * 8
         ks_ut_ptr = ks_utccp.iterator.toint()
 
         bmax = cutlass.Int32(0)
@@ -197,7 +208,7 @@ class GvrV2ZeroCopyCheck:
                     cmax = v
             bad_key[16 + bid] = cmax
             if bid == 0:
-                bad_key[2] = cutlass.Int32(self.num_ctas)
+                bad_key[2] = blocks
                 miss_queue[0] = cutlass.Int32(0)
 
 

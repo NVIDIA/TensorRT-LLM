@@ -47,7 +47,14 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float4E2M1FN, Float8E8M0FNU
 from cutlass.cutlass_dsl import dsl_user_op
 
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    TRTLLM_ENABLE_PDL,
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
+)
+
 from .primitives import (
+    BANK_HEADER,
     clz32,
     cp_async_ca_4b,
     cp_async_ca_16b,
@@ -59,8 +66,8 @@ from .primitives import (
     f32_to_ord32_exact,
     f32_to_u32,
     fence_mbar_init,
-    ldg_nc_v4_i32,
-    ldtm_x16_nowait,
+    ldg_v4_i32,
+    ldtm_x16,
     mbar_init,
     mbar_wait,
     popc32,
@@ -72,7 +79,6 @@ from .primitives import (
     tmem_fence_after,
     tmem_fence_before,
     tmem_relinquish_alloc,
-    tmem_wait_ld,
     u32_gt,
     u32_to_f32,
     utccp_smem_warp_transpose,
@@ -132,14 +138,12 @@ class GvrV2VerifyAndRefine:
         num_banks: int = 4,
         kids_cap: int = 1536,
         kept_cap: int = 1024,
-        lo_win: int = 96,
     ) -> None:
         assert num_banks in (4, 8, 16)
         self.num_banks = num_banks
         self.banks_per_warp = num_banks // 4
         self.kids_cap = kids_cap
         self.kept_cap = kept_cap
-        self.lo_win = lo_win
         self.mma_tiler_mn = (128, 32)
         self.mma_tiler = (128, 32, 128)
         self.sf_dtype = Float8E8M0FNU
@@ -222,7 +226,7 @@ class GvrV2VerifyAndRefine:
             cluster=(1, 1, 1),
             min_blocks_per_mp=8,
             stream=stream,
-            use_pdl=True,
+            use_pdl=TRTLLM_ENABLE_PDL,
         )
 
     @cute.kernel
@@ -306,9 +310,10 @@ class GvrV2VerifyAndRefine:
             else:
                 sSFB[tid] = cutlass.Int32(0)
 
-        # Wait for Stage-1 (GvrV2FusedStream7Q) bank writes via PDL, then release Stage-3!
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        # All candidate loads must follow completion of the streaming grid.
+        if cutlass.const_expr(TRTLLM_ENABLE_PDL):
+            griddepcontrol_wait()
+            griddepcontrol_launch_dependents()
 
         # =====================================================================
         # Step A: Short-row fast emit OR GVR V2 Verification
@@ -369,7 +374,7 @@ class GvrV2VerifyAndRefine:
                 # -------------------------------------------------------------
                 # Step B Pass 1: 4096-bin raw12 histogram via LDG.128
                 # -------------------------------------------------------------
-                row_base_ptr = cand_banks.iterator + (row * row_words + 32)
+                row_base_ptr = cand_banks.iterator + (row * row_words + BANK_HEADER)
                 for bi in cutlass.range_constexpr(self.banks_per_warp):
                     b = warp * self.banks_per_warp + bi
                     bc = s_bank_cnt[b]
@@ -379,7 +384,7 @@ class GvrV2VerifyAndRefine:
                     while base4 < bc4:
                         i0 = base4 + lane
                         if i0 < bc4:
-                            e0, e1, e2, e3 = ldg_nc_v4_i32(b_ptr + (i0 << 2))
+                            e0, e1, e2, e3 = ldg_v4_i32(b_ptr + (i0 << 2))
                             u0, _ = _unpack_u12_kid(e0)
                             u1, _ = _unpack_u12_kid(e1)
                             u2, _ = _unpack_u12_kid(e2)
@@ -391,7 +396,7 @@ class GvrV2VerifyAndRefine:
                         base4 = base4 + 32
                     tail_i = (bc4 << 2) + lane
                     if tail_i < bc:
-                        ut, _ = _unpack_u12_kid(cand_banks[row, 32 + b * span + tail_i])
+                        ut, _ = _unpack_u12_kid(cand_banks[row, BANK_HEADER + b * span + tail_i])
                         smem_atomic_add_i32(sA_i32.iterator + ut, cutlass.Int32(1))
                 cute.arch.sync_threads()
 
@@ -445,7 +450,8 @@ class GvrV2VerifyAndRefine:
                 if b_total <= self.kept_cap:
                     # ---------------------------------------------------------
                     # Step B Pass 2: Parallel warp-0 data-adaptive u12_lo from s_hist
-                    #   b_total + prebuf <= kids_cap (0% overflow, 0% Pass 3!)
+                    # Pre-buffer up to 64 bins in two warp scans, subject to kids_cap.
+                    # If the certified cutoff falls below this window, reread the banks.
                     # ---------------------------------------------------------
                     if warp == 0:
                         avail = self.kids_cap - b_total
@@ -501,7 +507,7 @@ class GvrV2VerifyAndRefine:
                             i0 = base4 + lane
                             p0 = i0 < bc4
                             e0, e1, e2, e3 = (
-                                ldg_nc_v4_i32(b_ptr + (i0 << 2))
+                                ldg_v4_i32(b_ptr + (i0 << 2))
                                 if p0
                                 else (
                                     cutlass.Int32(0),
@@ -590,7 +596,9 @@ class GvrV2VerifyAndRefine:
                         tail_i = (bc4 << 2) + lane
                         valid_t = tail_i < bc
                         et = (
-                            cand_banks[row, 32 + b * span + tail_i] if valid_t else cutlass.Int32(0)
+                            cand_banks[row, BANK_HEADER + b * span + tail_i]
+                            if valid_t
+                            else cutlass.Int32(0)
                         )
                         ut, kt = _unpack_u12_kid(et)
                         hbt = valid_t & (ut >= u12_512)
@@ -778,8 +786,7 @@ class GvrV2VerifyAndRefine:
                                     cp_async_commit()
 
                                 # Match the four FP32 accumulation chains and final pairings of the reference.
-                                d_lo = ldtm_x16_nowait(t_ld_lo)
-                                tmem_wait_ld()
+                                d_lo = ldtm_x16(t_ld_lo)
                                 acc0 = cutlass.Float32(0.0)
                                 acc1 = cutlass.Float32(0.0)
                                 acc2 = cutlass.Float32(0.0)
@@ -789,8 +796,7 @@ class GvrV2VerifyAndRefine:
                                     acc1 = acc1 + relu_f32(d_lo[h + 1]) * s_w[h + 1]
                                     acc2 = acc2 + relu_f32(d_lo[h + 2]) * s_w[h + 2]
                                     acc3 = acc3 + relu_f32(d_lo[h + 3]) * s_w[h + 3]
-                                d_hi = ldtm_x16_nowait(t_ld_hi)
-                                tmem_wait_ld()
+                                d_hi = ldtm_x16(t_ld_hi)
                                 tmem_fence_before()
                                 for h in cutlass.range_constexpr(0, 16, 4):
                                     acc0 = acc0 + relu_f32(d_hi[h + 0]) * s_w[h + 16]
@@ -805,7 +811,9 @@ class GvrV2VerifyAndRefine:
                                         s_kept_val[idx_out] = acc
                                         s_kept_id[idx_out] = k_id
                                 else:
-                                    keep_c = valid_k & (acc >= tau_b_min)
+                                    # Phase B already holds at least 512 keys at or above this
+                                    # lower bound. Ties from C cannot improve the selected scores.
+                                    keep_c = valid_k & (acc > tau_b_min)
                                     m_keep = cute.arch.vote_ballot_sync(keep_c)
                                     if m_keep != cutlass.Uint32(0):
                                         wb = cutlass.Int32(0)
@@ -980,7 +988,7 @@ class GvrV2VerifyAndRefine:
                                     else cutlass.Int32((r12_ts ^ msk_ts).ir_value())
                                 )
 
-                                if ts_u12 >= u12_512:
+                                if (b_total == raw_cands) | (ts_u12 >= u12_512):
                                     phase = cutlass.Int32(2)
                                 else:
                                     if tid == 0:
@@ -1024,7 +1032,7 @@ class GvrV2VerifyAndRefine:
                                                 i0 = base4 + lane
                                                 p0 = i0 < bc4
                                                 e0, e1, e2, e3 = (
-                                                    ldg_nc_v4_i32(b_ptr + (i0 << 2))
+                                                    ldg_v4_i32(b_ptr + (i0 << 2))
                                                     if p0
                                                     else (
                                                         cutlass.Int32(0),
@@ -1083,7 +1091,7 @@ class GvrV2VerifyAndRefine:
                                             tail_i = (bc4 << 2) + lane
                                             vt = tail_i < bc
                                             et = (
-                                                cand_banks[row, 32 + b * span + tail_i]
+                                                cand_banks[row, BANK_HEADER + b * span + tail_i]
                                                 if vt
                                                 else cutlass.Int32(0)
                                             )
@@ -1276,7 +1284,13 @@ class GvrV2VerifyAndRefine:
 
                             # P6: Exact Crossing-Bin Refinement!
                             if need > 0:
-                                if in_bin <= 128:
+                                if (in_bin == need) | (smin_e == smax_e):
+                                    # No ranking is needed if the bin fits or all scores are tied.
+                                    i_bin = tid
+                                    while i_bin < need:
+                                        out_ids[row, above + i_bin] = s_kids[i_bin]
+                                        i_bin = i_bin + 128
+                                elif in_bin <= 128:
                                     if tid < in_bin:
                                         my_ord = cutlass.Uint32(sA_u32[1024 + tid])
                                         my_id = s_kids[tid]

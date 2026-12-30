@@ -71,7 +71,7 @@ def _stepper(mod, core):
     return step
 
 
-def test_cep2_prompt_length_follows_the_current_step():
+def test_cep2_prompt_length_follows_the_current_step() -> None:
     mod = _mod("cep2")
     core = _core(mod)
     core._swa_tables, core.rope, core.mapping = None, {}, NS()
@@ -82,7 +82,7 @@ def test_cep2_prompt_length_follows_the_current_step():
 
     kvm = NS(is_estimating_kv_cache=False)
 
-    def check(context, generation, expected):
+    def check(context: list, generation: list, expected: int) -> None:
         requests = NS(context_requests=context, generation_requests=generation)
         mod.ModelingV2Core.on_step(core, requests, kvm)
         assert core._cp_prompt_len == expected

@@ -16,7 +16,7 @@ device tables (rewritten before each replay).
 import dataclasses
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -42,6 +42,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
     csa2_indexer_plan,
     csa2_indexer_topk_packed,
     gvr_v2_group_supported,
+    gvr_v2_max_rows,
     load_gvr_v2_prefill,
     reserve_gvr_v2_prefill,
 )
@@ -488,14 +489,22 @@ def _pool(ctx: StepCtx, layer: int, role: str) -> torch.Tensor:
     return ctx.cache[key]
 
 
-def reserve_gvr_v2(layers, max_rows: int, max_seq_len: Optional[int]) -> None:
+def reserve_gvr_v2(
+    layers: Iterable["_Attention"], max_rows: int, max_seq_len: Optional[int]
+) -> None:
     """Share a single prefill arena across the eligible layers before KV cache sizing."""
     layers = tuple(layers)
     for layer in layers:
         layer._gvr_v2 = None
-    if os.getenv("TLLM_CSA2_PREFILL_TOPK") != "GVR_V2_Fused":
+    # Off by default to avoid reserving GPU memory. Opt in on both CEP2 ranks
+    # before model load for single-request long-context prefill.
+    selector = os.getenv("TLLM_CSA2_PREFILL_TOPK", "").strip()
+    if selector.lower() in ("", "off", "0"):
         return
-    if max_seq_len is not None and max_seq_len < _GVR_V2_MIN_PROMPT_TOKENS:
+    if selector != "GVR_V2_Fused":
+        raise ValueError(f"Unknown TLLM_CSA2_PREFILL_TOPK={selector!r}. Use GVR_V2_Fused or off.")
+    # Admission reserves at least one output token, including for context-only requests.
+    if max_seq_len is not None and max_seq_len <= _GVR_V2_MIN_PROMPT_TOKENS:
         return
     workspace = None
     for layer in layers:
@@ -511,7 +520,13 @@ def reserve_gvr_v2(layers, max_rows: int, max_seq_len: Optional[int]) -> None:
                 device = layer.wq_a.device
                 if not load_gvr_v2_prefill(device):
                     return
-                workspace = reserve_gvr_v2_prefill(device, max_rows)
+                max_keys = (
+                    524288 if max_seq_len is None else min(524288, max_seq_len // layer.ratio)
+                )
+                rows = gvr_v2_max_rows(max_rows, max_keys, layer.indexer_mqa_budget)
+                if rows == 0:
+                    return
+                workspace = reserve_gvr_v2_prefill(device, rows, max_keys)
             layer._gvr_v2 = workspace
 
 

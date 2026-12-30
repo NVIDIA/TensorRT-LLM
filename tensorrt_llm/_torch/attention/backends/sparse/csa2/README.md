@@ -575,6 +575,16 @@ The Modeling V2 DeepSeek-V4.1 indexer keeps its existing scoring and selection.
 The built-in bucketed Top-K also checks the logits width during graph capture,
 where the width comes from the configured context limit divided by the ratio.
 
+### Native GVR V2 for DeepSeek-V4.1 Flash NVFP4 prefill
+
+On the Modeling V2 SM103 CEP2 target, set `TLLM_CSA2_PREFILL_TOPK=GVR_V2_Fused` on **both ranks before model load** to fuse MXFP4 scoring and Top-512 selection.
+The default is off. Unset the variable and reload to roll back. `TRTLLM_CSA2_DISABLE_SM103_INDEXER=1` also disables this path.
+
+The original prompt must contain at least 262,144 tokens. Fusion requires a single request, fully mapped pages and an eligible ratio-2 self-sampling group.
+Short groups, generation, dummy warmup and KV sizing keep the standard selector. To warm the fused kernels, send a representative long request after startup.
+With 16,384-token chunks the model reserves up to about 593 MiB of workspace tensors per rank before KV sizing. Allocator rounding can increase this amount.
+See [kernel limits and memory use](../../../kernels/blackwell/gvr_v2_fused/README.md).
+
 ## Cache lifecycle and speculation
 
 `CSA2CacheManager` specializes `KVCacheManagerV2` and reuses allocation,

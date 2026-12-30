@@ -12,18 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Clean-room SM100 Single-Pass Exact FP32 GVR V2 Streaming Fallback & Short-Prefix Kernel.
+"""Recover queued MXFP4 rows with FP32 scoring and streaming radix selection.
 
-Handles both:
-  1. Zero-host-sync exact recovery for any row queued in `miss_q` (underflow,
-     overflow, bad E8M0 scale, NaN/Inf/subnormal weights, kids_cap overflow,
-     or `end <= 512`), with instant ~2 us early exit when `miss_q[0] == 0`.
-  2. Short-prefix direct exact route (`use_queue=False`, 1 CTA per query row)
-     when `N` is small enough that streaming directly beats sampling.
-
-Uses tcgen05 MXFP4 exact FP32 dots + NaN-preserving ReLU + 32-head exact FMA +
-in-SMEM early-drop GVR 256-bin 4-pass radix compaction (zero global scratch,
-unbounded N, 0.0-ULP tie-aware exactness including NaN / +-Inf / 0xFF E8M0).
+The model workspace uses DeepGEMM's mixed ReLU epilogue. Standalone calls
+preserve NaNs through ReLU. Both rank NaN scores below negative infinity
+and insert -1 only when fewer than 512 keys are visible.
 """
 
 from __future__ import annotations
@@ -36,6 +29,8 @@ import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass import Float4E2M1FN, Float8E8M0FNU
 from cutlass.cute.nvgpu import tcgen05
 
+from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL, griddepcontrol_wait
+
 from .primitives import (
     clz32,
     cp_async_ca_4b,
@@ -45,11 +40,11 @@ from .primitives import (
     f32_to_ord32_nan_low,
     fence_mbar_init,
     get_lt_mask,
-    ldtm_x32_nowait,
+    ldtm_x32,
     mbar_init,
     mbar_wait,
-    pdl_wait,
     popc32,
+    relu_f32,
     relu_f32_keep_nan,
     smem_atomic_add_i32,
     smem_atomic_add_ret_i32,
@@ -57,7 +52,6 @@ from .primitives import (
     tmem_dealloc_cols,
     tmem_fence_after,
     tmem_fence_before,
-    tmem_wait_ld,
     u32_gt,
     u32_lt,
     utccp_smem_warp_transpose,
@@ -67,13 +61,33 @@ from .primitives import (
 class GvrV2ExactStreamFallback:
     """Single-pass exact FP32 MXFP4 streaming Top-512 kernel (queue or direct mode)."""
 
-    def __init__(self, use_queue: bool = True, num_sms: int = 148) -> None:
+    def __init__(self, use_queue: bool = True, num_sms: int = 148, packed: bool = False) -> None:
+        self.packed = packed
         self.use_queue = use_queue
         self.num_sms = num_sms
         self.threads = 128
         self.mma_tiler_mn = (128, 32)
         self.mma_tiler = (128, 32, 128)
         self.tmem_cols = 64  # 32 acc + 4 SFA + 4 SFB (rounded to 64)
+
+    @cute.jit
+    def _accumulate(
+        self,
+        acc: cutlass.Float32,
+        dot: cutlass.Float32,
+        weight: cutlass.Float32,
+        head: cutlass.Constexpr[int],
+    ) -> cutlass.Float32:
+        if cutlass.const_expr(self.packed):
+            # Match deepgemm_mqa_logits_relu24.patch even for overflowing dots and NaNs.
+            if cutlass.const_expr(head < 24):
+                value = dot + cute.math.abs(dot)
+            else:
+                value = relu_f32(dot)
+            result = cute.math.fma(value, weight, acc)
+        else:
+            result = acc + relu_f32_keep_nan(dot) * weight
+        return result
 
     @cute.jit
     def __call__(
@@ -144,7 +158,7 @@ class GvrV2ExactStreamFallback:
             block=[self.threads, 1, 1],
             cluster=(1, 1, 1),
             stream=stream,
-            use_pdl=True,
+            use_pdl=TRTLLM_ENABLE_PDL,
         )
 
     @cute.kernel
@@ -170,7 +184,8 @@ class GvrV2ExactStreamFallback:
         M: cutlass.Int32,
         N: cutlass.Int32,
     ):
-        pdl_wait()
+        if cutlass.const_expr(TRTLLM_ENABLE_PDL):
+            griddepcontrol_wait()
         tid = cute.arch.thread_idx()[0]
         warp = tid // 32
         lane = tid & 31
@@ -294,7 +309,12 @@ class GvrV2ExactStreamFallback:
                         )
                         if tid < 32:
                             s_qs[tid] = qs_i32[row, tid]
-                            s_w[tid] = w_f32[row, tid]
+                            weight = w_f32[row, tid]
+                            if cutlass.const_expr(self.packed):
+                                # Halve before the FMA so small weights round as in DeepGEMM.
+                                if tid < 24:
+                                    weight = weight * cutlass.Float32(0.5)
+                            s_w[tid] = weight
                         else:
                             s_qs[tid] = cutlass.Int32(0)
                         cp_async_commit()
@@ -381,8 +401,7 @@ class GvrV2ExactStreamFallback:
 
                             # Load 32 exact FP32 head dots for key (k_base + tid)
                             row_addr = tmem_base + (cutlass.Uint32(warp * 32) << cutlass.Uint32(16))
-                            dots = ldtm_x32_nowait(row_addr)
-                            tmem_wait_ld()
+                            dots = ldtm_x32(row_addr)
                             tmem_fence_before()
 
                             # Match refinement at the cutoff, including the final FP32 pairing.
@@ -391,10 +410,10 @@ class GvrV2ExactStreamFallback:
                             acc2 = cutlass.Float32(0.0)
                             acc3 = cutlass.Float32(0.0)
                             for h in cutlass.range_constexpr(0, 32, 4):
-                                acc0 = acc0 + relu_f32_keep_nan(dots[h]) * s_w[h]
-                                acc1 = acc1 + relu_f32_keep_nan(dots[h + 1]) * s_w[h + 1]
-                                acc2 = acc2 + relu_f32_keep_nan(dots[h + 2]) * s_w[h + 2]
-                                acc3 = acc3 + relu_f32_keep_nan(dots[h + 3]) * s_w[h + 3]
+                                acc0 = self._accumulate(acc0, dots[h], s_w[h], h)
+                                acc1 = self._accumulate(acc1, dots[h + 1], s_w[h + 1], h + 1)
+                                acc2 = self._accumulate(acc2, dots[h + 2], s_w[h + 2], h + 2)
+                                acc3 = self._accumulate(acc3, dots[h + 3], s_w[h + 3], h + 3)
                             acc = (acc0 + acc2) + (acc1 + acc3)
 
                             ord32 = f32_to_ord32_nan_low(acc)

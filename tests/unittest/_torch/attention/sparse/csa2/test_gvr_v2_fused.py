@@ -84,8 +84,9 @@ def _decode_e2m1_nibbles(packed: torch.Tensor) -> torch.Tensor:
 
 
 def _decode_ue8m0_scales(words: torch.Tensor) -> torch.Tensor:
-    u8 = words.view(torch.uint8)
-    return torch.ldexp(torch.ones_like(u8, dtype=torch.float32), u8.to(torch.int32) - 127)
+    u8 = words.contiguous().view(torch.uint8)
+    scales = torch.ldexp(torch.ones_like(u8, dtype=torch.float32), u8.to(torch.int32) - 127)
+    return scales.masked_fill(u8 == 255, torch.nan)
 
 
 def _reference_four_chain_scores(
@@ -146,6 +147,22 @@ def test_gvr_v2_fused_device_support() -> None:
     args = _exact_inputs(1, 8192, seed=17)
     device = args[0].device
     assert prefill.supports_device(device) == (get_sm_version() == 103)
+    with (
+        patch.object(torch.cuda, "current_device", side_effect=[0, 1, 1, 0]),
+        patch.object(
+            torch.cuda, "get_device_capability", side_effect=lambda d: (10, 3 - 3 * d.index)
+        ),
+    ):
+        prefill._device_capability.cache_clear()
+        try:
+            assert [prefill.supports_device(torch.device("cuda")) for _ in range(4)] == [
+                True,
+                False,
+                False,
+                True,
+            ]
+        finally:
+            prefill._device_capability.cache_clear()
     for capability in ((9, 0), (12, 0)):
         with patch.object(prefill, "_device_capability", return_value=capability):
             assert not prefill.supports_device(device)
@@ -186,11 +203,103 @@ def test_gvr_v2_fused_four_chain_random_mxfp4_parity(wide_scales: bool) -> None:
         assert not handle.pipeline.row_bad[:rows].any()
         assert handle.recovery_queue[0].item() < rows - 2
     scores = _reference_four_chain_scores(q, qs, w, k, ks)
-    mask = torch.arange(keys, device="cuda")[None, :] >= ends[:, None]
-    masked = scores.masked_fill(mask, -torch.inf)
-    ref = masked.topk(512, dim=1).values
-    selected = scores.gather(1, ids.long().clamp_min(0)).masked_fill(ids < 0, -torch.inf)
-    torch.testing.assert_close(selected.sort(dim=1, descending=True).values, ref, atol=0, rtol=0)
+    _check_visible_topk(ids, scores, ends)
+
+
+def _check_visible_topk(ids: torch.Tensor, scores: torch.Tensor, ends: torch.Tensor) -> None:
+    """Only visible keys participate. NaNs rank below -Inf and padding is never a key."""
+    assert ids.shape == (len(ends), 512) and ids.dtype == torch.int32
+    assert ((ids >= -1) & (ids < ends[:, None])).all()
+    # Widen before nan_to_num maps +/-Inf to finite extremes, leaving -Inf for NaN.
+    ranks = scores.double().nan_to_num(nan=-torch.inf)
+    for row, end in enumerate(ends.tolist()):
+        picked = ids[row, ids[row] >= 0].long()
+        count = min(end, 512)
+        assert picked.numel() == picked.unique().numel() == count
+        expected = ranks[row, :end].topk(count).values
+        selected = ranks[row, picked].sort(descending=True).values
+        torch.testing.assert_close(selected, expected, atol=0, rtol=0)
+
+
+def test_gvr_v2_fused_nonfinite_scores() -> None:
+    """Standalone recovery must prefer -Inf to NaN while permitting any NaN tie."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill_topk
+
+    q, qs, w, k, ks, ends = _exact_inputs(3, 8192, seed=17)
+    q.zero_()
+    k.zero_()
+    w.zero_()
+    ends[0], ends[1:] = 17, 513
+    k[510, 0], k[511, 1], k[512, 2] = 0x22, 0x22, 0x22
+    q[1, 24:26, 2] = 0x22
+    q[2, 24, 1:3], q[2, 25, :3] = 0x22, 0x22
+    w[:, 24], w[:, 25] = 2.0**127, -(2.0**127)
+    scores = _reference_four_chain_scores(q, qs, w, k, ks)
+    assert (scores[1, :512] == 0).all() and scores[1, 512].isnan()
+    assert (scores[2, :510] == 0).all() and scores[2, 510].isneginf()
+    assert scores[2, 511:513].isnan().all()
+    ids = prefill_topk(q, qs, w, k, ks, ends)
+    _check_visible_topk(ids, scores, ends)
+
+
+def test_gvr_v2_fused_packed_relu24() -> None:
+    """Compare the reserved workspace with the packed indexer's DeepGEMM epilogue."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill
+    from tensorrt_llm.deep_gemm import fp8_fp4_mqa_logits
+
+    q, qs, w, k, ks, ends = _exact_inputs(4, 8192, seed=17)
+    q.zero_()
+    k.zero_()
+    w.zero_()
+    ends.fill_(513)
+    k[:511, 0], k[511, 1], k[512, 2] = 0x02, 0x02, 0x02
+    q[:, 25, 0], q[:, 26, 2] = 0x02, 0x02
+    w[:, 25], w[:, 26] = 16, 8
+    scales = qs.view(torch.uint8).view(len(q), 32, 4)
+    # Head 0 loses its low bit when halved. Head 24 cancels the remaining term.
+    q[0, 0, 1], q[0, 24, 1] = 0x02, 0x02
+    scales[0, 0, 0], scales[0, 24, 0] = 227, 227
+    w[0, 0], w[0, 24] = 2.0**-126 + 2.0**-149, -(2.0**-126)
+    w[0, 26] = 2.0**-50
+    # The ALU heads use fmaxf(NaN, 0). Other heads still determine the ranking.
+    q[1, 24, 1], scales[1, 24, 0], w[1, 24] = 0x02, 255, 1
+    # Halving is unsafe here even though the dot bound alone would pass.
+    q[2, 0, 1], w[2, 0] = 0x02, 2.0**-126 + 2.0**-149
+    w[2, 25], w[2, 26] = 2, 1
+    # Doubling 2**127 overflows before multiplying by the half weight.
+    q[3, 0, 1], scales[3, 0, 0], w[3, 0] = 0x02, 254, 2.0**-125
+    scores = fp8_fp4_mqa_logits(
+        (q, qs),
+        (k, ks),
+        w,
+        torch.zeros_like(ends),
+        ends,
+        clean_logits=False,
+        max_seqlen_k=len(k),
+    )
+    assert scores[0, 511:513].tolist() == [0, 2.0**-50]
+    assert scores[1, 511:513].tolist() == [0, 8]
+    assert scores[3, 511].isposinf()
+    args = (q, qs, w, k, ks, ends)
+    # Use the same geometry in both modes to exercise the compiled-kernel cache.
+    direct = prefill.prefill_topk(*args)
+    assert (direct[0] == 511).any() and (direct[3] == 512).any()
+    workspace = prefill.PrefillWorkspace(q.device, 8)
+    ids = workspace.try_topk(*args)
+    assert ids is not None and workspace.pool.row_bad[:4].all()
+    _check_visible_topk(ids, scores, ends)
+
+
+def test_gvr_v2_fused_sample_boundary() -> None:
+    """Exercise both sides of the CTA-wide short-prefix and sampling decisions."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill_topk
+
+    args = _exact_inputs(7, 8192, seed=73)
+    for end in (0, 512, 513, 2048, 2049):
+        args[-1].fill_(end)
+        _check_exact_output(prefill_topk(*args), args)
+    args[-1].copy_(torch.tensor([0, 512, 513, 513, 2047, 2048, 2049], device="cuda"))
+    _check_exact_output(prefill_topk(*args), args)
 
 
 def test_gvr_v2_fused_cutoff_ties_and_short_rows() -> None:
@@ -343,15 +452,36 @@ def test_gvr_v2_fused_bound_weight_strides() -> None:
     k.zero_()
     k[:512, 0], k[512:1024, 0] = 0x02, 0x20
     ends.fill_(len(k))
-    direct = make(q, qs, w, k, ks, ends)
-    transposed = make(q, qs, w.T, k, ks, ends)
-    for handle, weights in ((direct, w), (transposed, w.T)):
+    z = torch.complex(torch.zeros_like(w), w)
+    for weights in (w.T, w, w.T, z.imag, z.conj().imag, z.imag):
+        handle = make(q, qs, weights, k, ks, ends)
         ids = handle()
         scores = _reference_four_chain_scores(q, qs, weights, k, ks)
         selected = scores.gather(1, ids.long())
         torch.testing.assert_close(
             selected.sort(descending=True).values, scores.topk(512).values, atol=0, rtol=0
         )
+        plan = weakref.ref(handle.pipeline)
+        del handle
+        assert plan() is None
+
+    # Binding pins view metadata. In-place changes to the view must not redirect a live
+    # handle or a new handle bound to the same address.
+    source = w.T
+    bound = make(q, qs, source, k, ks, ends)
+    source.transpose_(0, 1)
+    fresh = make(q, qs, w.T, k, ks, ends)
+    transposed_scores = _reference_four_chain_scores(q, qs, w.T, k, ks)
+    _check_visible_topk(bound(), transposed_scores, ends)
+    _check_visible_topk(fresh(), transposed_scores, ends)
+
+    flipped = z.conj().imag
+    handle = make(q, qs, flipped, k, ks, ends)
+    for _ in range(3):
+        z.imag.neg_()
+        ids = handle()
+        scores = _reference_four_chain_scores(q, qs, flipped, k, ks)
+        _check_visible_topk(ids, scores, ends)
 
 
 @pytest.mark.parametrize("keys", [65536, 524288])
@@ -435,7 +565,7 @@ def test_gvr_v2_fused_reserved_workspace() -> None:
         assert workspace.try_topk(*_exact_inputs(33, 8192, seed=67)) is None
         assert prefill.graph_stats()["plans"] == previous
 
-        def other_worker():
+        def other_worker() -> torch.Tensor | None:
             with torch.cuda.device(stream.device), torch.cuda.stream(stream):
                 return workspace.try_topk(*args)
 
@@ -443,6 +573,40 @@ def test_gvr_v2_fused_reserved_workspace() -> None:
             assert executor.submit(other_worker).result() is None
     assert workspace.try_topk(*_exact_inputs(32, 8192, seed=67)) is None
     assert workspace.pool.capacity == 32
+
+
+def test_gvr_v2_fused_logical_key_limit() -> None:
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill
+
+    workspace = prefill.PrefillWorkspace(torch.device("cuda"), 8, max_keys=131073)
+    assert len(workspace.pool.inputs[3]) == len(workspace.pool.inputs[4]) == 131328
+    assert workspace.try_topk(*_exact_inputs(3, 131074, seed=71)) is None
+    assert workspace._cache is None
+    with torch.cuda.stream(torch.cuda.Stream()):
+        args = _exact_inputs(3, 131073, seed=72)
+        ids = workspace.try_topk(*args)
+        assert ids is not None
+        _check_exact_output(ids, args)
+
+
+def test_gvr_v2_fused_worker_exit() -> None:
+    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill
+
+    device = torch.cuda.current_device()
+
+    def worker() -> weakref.ReferenceType:
+        with torch.cuda.device(device):
+            args = _exact_inputs(9, 8192, seed=37)
+            handle = prefill.make(*args)
+            _check_exact_output(handle(), args)
+            _check_exact_output(prefill.prefill_topk(*args), args)
+            cache = prefill._cache(torch.cuda.current_stream())
+            return weakref.ref(cache.pool)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pool = executor.submit(worker).result()
+        assert pool() is not None
+    assert pool() is None
 
 
 def test_gvr_v2_fused_lifetime_and_concurrent_streams() -> None:
@@ -460,7 +624,7 @@ def test_gvr_v2_fused_lifetime_and_concurrent_streams() -> None:
         handle()
         handle()
         ref = weakref.ref(handle.pipeline)
-        for rows in (41, 57, 513):
+        for rows in (41, 57, 73, 513):
             prefill_topk(*_exact_inputs(rows, 65536, seed=rows))
             assert graph_stats()["plans"] <= 2
         assert graph_stats()["evictions"] == 3
@@ -478,7 +642,7 @@ def test_gvr_v2_fused_lifetime_and_concurrent_streams() -> None:
         right = left if shared else torch.cuda.Stream()
         barrier = threading.Barrier(2, timeout=120)
 
-        def worker(stream, seed):
+        def worker(stream: torch.cuda.Stream, seed: int) -> int:
             with torch.cuda.device(device), torch.cuda.stream(stream):
                 local_args = _exact_inputs(33, 65536, seed=seed)
                 local_handle = make(*local_args)

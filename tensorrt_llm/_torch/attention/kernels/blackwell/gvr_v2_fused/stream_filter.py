@@ -16,7 +16,7 @@
 
 Consumes the certified Higham depth-18 FP16 upper-bound weights and TSH-floor
 threshold produced by GvrV2SelfSampleAndLadder, streams all visible keys once
-via TMA + tcgen05 MXFP4 UMMA (2-stage TMEM ring, 6-stage KV pipeline), and
+via TMA + tcgen05 MXFP4 UMMA (2-stage TMEM ring, 8-stage KV pipeline), and
 emits compact 32-bit (raw12 << 20 | key_id) candidates via L2 evict-first stores.
 """
 
@@ -44,13 +44,20 @@ from cutlass.pipeline import (
     pipeline_init_wait,
 )
 
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    TRTLLM_ENABLE_PDL,
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
+)
+
 from .primitives import (
+    BANK_HEADER,
     FixedStage,
     get_lt_mask,
-    ldtm_x32_nowait,
+    ldtm_x32,
     subset_barrier,
     tmem_fence_after,
-    tmem_wait_and_arrive,
+    tmem_release,
     utccp_smem_warp_transpose,
 )
 
@@ -313,7 +320,7 @@ class GvrV2FusedStream7Q:
     def __call__(
         self,
         kv_u8: cute.Tensor,  # [num_k, 64] uint8 (exact unpadded K; TMA zero-fills OOB!)
-        kv_sf: cute.Tensor,  # [num_k] int32 (exact unpadded KS; TMA zero-fills OOB!)
+        kv_sf_utccp: cute.Tensor,  # Stage-zero transposed int32 scales, padded to 128 keys
         q_u8: cute.Tensor,  # [num_q * 32, 64] uint8 (exact unpadded Q; TMA zero-fills OOB!)
         qs_i32: cute.Tensor,  # [num_q * 32] int32 (exact unpadded QS; TMA zero-fills OOB!)
         w_f32: cute.Tensor,  # [128, num_q_blocks] float32 (recast of w_meta)
@@ -325,6 +332,7 @@ class GvrV2FusedStream7Q:
     ):
         num_kv_blocks = (num_k + 127) // 128
         num_q_blocks = (num_q + 6) // 7
+        grid_z = cutlass.min(num_q_blocks * self.kv_splits, cutlass.Int32(self.num_sms))
         kv_fp4 = cute.recast_tensor(kv_u8, Float4E2M1FN)
         q_fp4 = cute.recast_tensor(q_u8, Float4E2M1FN)
         a_tensor = cute.make_tensor(
@@ -332,7 +340,7 @@ class GvrV2FusedStream7Q:
             cute.make_layout((num_k, 128), stride=(128, 1)),
         )
         sf_kv_tensor = cute.make_tensor(
-            kv_sf.iterator, cute.make_layout((num_kv_blocks * 128,), stride=(1,))
+            kv_sf_utccp.iterator, cute.make_layout((num_kv_blocks * 128,), stride=(1,))
         )
         b_tensor = cute.make_tensor(
             q_fp4.iterator,
@@ -438,11 +446,11 @@ class GvrV2FusedStream7Q:
             q_bytes,
             SS,
         ).launch(
-            grid=(1, 1, self.num_sms),
+            grid=(1, 1, grid_z),
             block=[self.threads_per_cta, 1, 1],
             cluster=(1, 1, 1),
             stream=stream,
-            use_pdl=True,
+            use_pdl=TRTLLM_ENABLE_PDL,
         )
 
     @cute.jit
@@ -498,8 +506,9 @@ class GvrV2FusedStream7Q:
         q_bytes: cutlass.Constexpr[int],
         SS: cutlass.Constexpr,
     ):
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(TRTLLM_ENABLE_PDL):
+            griddepcontrol_wait()
+            griddepcontrol_launch_dependents()
 
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.warp_idx()
@@ -754,7 +763,7 @@ class GvrV2FusedStream7Q:
             m_coord = row_band * 32 + lane
             is_lane0 = cutlass.Int32(1) if lane == 0 else cutlass.Int32(0)
             lt_mask = get_lt_mask()
-            span_i32 = cutlass.Int32((self.row_words - 32) // self.num_banks)
+            span_i32 = cutlass.Int32((self.row_words - BANK_HEADER) // self.num_banks)
 
             tmem_row_off = cute.arch.make_warp_uniform(
                 cutlass.Uint32(row_band * 32) << cutlass.Uint32(16)
@@ -787,7 +796,9 @@ class GvrV2FusedStream7Q:
                 orig = cute.arch.make_warp_uniform(qb * 7 + wg_idx)
                 safe_orig = cute.arch.make_warp_uniform(orig if orig < num_q else cutlass.Int32(0))
                 bank_id = cute.arch.make_warp_uniform(sp * 4 + row_band)
-                bank_ptr = mBanks.iterator + (safe_orig * self.row_words + 32 + bank_id * span_i32)
+                bank_ptr = mBanks.iterator + (
+                    safe_orig * self.row_words + BANK_HEADER + bank_id * span_i32
+                )
                 bank_addr = bank_ptr.toint()
                 cursor = cutlass.Int32(0)
 
@@ -804,8 +815,8 @@ class GvrV2FusedStream7Q:
                         cute.arch.mbarrier_wait(umma_full + st, ph)
                         tmem_fence_after()
                         a_col = addr_0 if st == 0 else addr_1
-                        f = ldtm_x32_nowait(a_col)
-                        tmem_wait_and_arrive(umma_empty + st, is_lane0)
+                        f = ldtm_x32(a_col)
+                        tmem_release(umma_empty + st, is_lane0)
                         c0 = _fp16_pipelined_1chain(f, ws)
                         cursor = _fp16_sum_geu_emit_raw12(
                             c0,
@@ -821,6 +832,17 @@ class GvrV2FusedStream7Q:
                         )
                     kv_base = kv_base + chunk_stride
 
+                if end_q == 0:
+                    # Padded and skipped queries still owe one arrival per warp and slot.
+                    while kv_base < padded_end:
+                        for _u in cutlass.range_constexpr(8):
+                            st = cutlass.const_expr(_u & 1)
+                            ph = cutlass.Int32((_u >> 1) & 1)
+                            cute.arch.mbarrier_wait(umma_full + st, ph)
+                            tmem_fence_after()
+                            tmem_release(umma_empty + st, is_lane0)
+                        kv_base = kv_base + chunk_stride
+
                 while kv_base < padded_end:
                     col_base = kv_base * 128 + m_coord
                     for _u in cutlass.range_constexpr(8):
@@ -829,8 +851,8 @@ class GvrV2FusedStream7Q:
                         cute.arch.mbarrier_wait(umma_full + st, ph)
                         tmem_fence_after()
                         a_col = addr_0 if st == 0 else addr_1
-                        f = ldtm_x32_nowait(a_col)
-                        tmem_wait_and_arrive(umma_empty + st, is_lane0)
+                        f = ldtm_x32(a_col)
+                        tmem_release(umma_empty + st, is_lane0)
                         c0 = _fp16_pipelined_1chain(f, ws)
                         cursor = _fp16_sum_geu_emit_raw12(
                             c0,
@@ -849,6 +871,9 @@ class GvrV2FusedStream7Q:
                 if (is_lane0 != 0) & (orig < num_q):
                     mBanks[orig, bank_id] = cursor
 
+                # Finish all lanes' shared metadata reads before TMA reuses the Q slot.
+                cute.arch.fence_view_async_shared()
+                cute.arch.sync_warp(-1)
                 q_pipe.consumer_release(q_cons)
                 q_cons.advance()
                 wave = wave + 1

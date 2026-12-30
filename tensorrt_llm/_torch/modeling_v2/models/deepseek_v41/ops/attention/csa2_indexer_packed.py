@@ -116,22 +116,33 @@ def _selector(k: int, width: int, heuristic: bool):
 
 def load_gvr_v2_prefill(device: torch.device) -> bool:
     """Load the optional CuTe DSL kernel during model setup on SM103."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import is_sm103_device
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
-    if not IS_CUTLASS_DSL_AVAILABLE or device.type != "cuda":
-        return False
-    from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused import prefill
-
-    return prefill.supports_device(device)
+    return IS_CUTLASS_DSL_AVAILABLE and is_sm103_device(device)
 
 
-def reserve_gvr_v2_prefill(device: torch.device, max_rows: int) -> PrefillWorkspace:
+def reserve_gvr_v2_prefill(
+    device: torch.device, max_rows: int, max_keys: int = 524288
+) -> PrefillWorkspace:
     """Reserve at most one packed group for all index layers on this rank."""
     from tensorrt_llm._torch.attention.kernels.blackwell.gvr_v2_fused.prefill import (
         PrefillWorkspace,
     )
 
-    return PrefillWorkspace(device, min(max_rows, 32768))
+    return PrefillWorkspace(device, min(max_rows, 32768), max_keys)
+
+
+def gvr_v2_max_rows(max_rows: int, max_keys: int, budget: int) -> int:
+    """Largest eligible group under the packed planner's row and padded-logit limits."""
+    # Within one 256-column bucket the row cap is fixed and the widest prefix is
+    # the easiest to admit. Later buckets cannot have a higher row cap.
+    for columns in range(_SELF_SAMPLING_MIN_COLUMNS, _columns(max_keys) + 1, 256):
+        width = min(columns, max_keys)
+        rows = min(max_rows, 32768, mqa_logits_tile_rows(columns, budget, 16))
+        if gvr_v2_group_supported((0, rows, width, width, 0, 1)):
+            return rows
+    return 0
 
 
 def gvr_v2_group_supported(group: tuple) -> bool:
@@ -166,6 +177,7 @@ def _run_group(
     heuristic,
     scheds,
     fused_prefix: PrefillWorkspace | None = None,
+    shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> int:
     """One packed group (stock's `_run_packed_group`): its picks into `out` (and candidates into `cands`) rows. A
     function of its own, as stock's, so a group's gathered keys and logits are freed before the next group allocates
@@ -183,25 +195,38 @@ def _run_group(
 
     first, last, width, keys, p0, p1 = group
     rows, dev = last - first, ww.device
-    kdata = torch.empty(keys, 64, dtype=torch.int8, device=dev)
-    kscale = torch.empty(keys, dtype=torch.int32, device=dev)
-    valid = torch.empty(keys, dtype=torch.bool, device=dev)
-    bounds = torch.empty(5, rows, dtype=torch.int32, device=dev)
-    gather_prefix_keys_(
-        pages, table, vis, desc[p0:p1], 128 // ratio, max_positions, kdata, kscale, valid, bounds
-    )
-    row_starts, row_ends, row_lengths, row_widths, zeros = bounds.unbind(0)
-    if (
-        fused_prefix is not None
-        and exact_heads
-        and heuristic
-        and cands is None
-        and want_cand is None
-        and ratio == 2
-        and topk == 512
-        and data.shape[1:] == (32, 64)
-        and gvr_v2_group_supported(group)
-    ):
+    if shared is not None:
+        kdata, kscale, valid = (t[:keys] for t in shared)
+    else:
+        buffers = fused_prefix.try_key_buffers(rows, keys) if fused_prefix is not None else None
+        if buffers is None:
+            kdata = torch.empty(keys, 64, dtype=torch.int8, device=dev)
+            kscale = torch.empty(keys, dtype=torch.int32, device=dev)
+        else:
+            kdata, kscale = buffers
+        valid = torch.empty(keys, dtype=torch.bool, device=dev)
+    if shared is not None and keys < len(shared[0]):
+        # A narrower tile shares the mapped prefix at key zero, with its own causal ends.
+        row_ends = vis[first:last].clamp(0, width).int()
+        zeros = row_starts = torch.zeros_like(row_ends)
+        row_lengths = row_ends
+        row_widths = None  # candidate exchange never uses the shared prefix
+    else:
+        bounds = torch.empty(5, rows, dtype=torch.int32, device=dev)
+        gather_prefix_keys_(
+            pages,
+            table,
+            vis,
+            desc[p0:p1],
+            128 // ratio,
+            max_positions,
+            kdata,
+            kscale,
+            valid,
+            bounds,
+        )
+        row_starts, row_ends, row_lengths, row_widths, zeros = bounds.unbind(0)
+    if fused_prefix is not None:
         ids = fused_prefix.try_topk(
             data[first:last].contiguous().view(torch.int8),
             scale[first:last].contiguous().view(torch.int32).reshape(rows, 32),
@@ -363,8 +388,24 @@ class Csa2IndexerTopkPacked(OpWrapper):
                 torch.zeros(n, cw // _SPARSE_BLOCK, dtype=torch.int32, device=dev),
                 torch.zeros(n, 1, dtype=torch.int32, device=dev),
             )
+        if not (ratio == 2 and topk == 512 and heads == 32 and heuristic and want_cand is None):
+            fused_prefix = None
+        shared = None
+        if (
+            fused_prefix is not None
+            and len(groups) > 1
+            and table.shape[0] == 1
+            and all(gvr_v2_group_supported(group) for group in groups)
+            and all(a[2] <= b[2] for a, b in zip(groups, groups[1:]))
+        ):
+            # Claim once for the largest dimensions. Gather the widest prefix first.
+            # Clearing a shorter tile's padding then touches only keys we no longer need.
+            keys = groups[-1][2]
+            buffers = fused_prefix.try_key_buffers(max(g[1] - g[0] for g in groups), keys)
+            if buffers is not None:
+                shared = (*buffers, torch.empty(keys, dtype=torch.bool, device=dev))
         cols_out = 0
-        for group in groups:
+        for group in reversed(groups) if shared is not None else groups:
             if group[2] > 0 and group[3] > 0:  # rows without a visible key keep -1
                 cols_out = max(
                     cols_out,
@@ -386,7 +427,10 @@ class Csa2IndexerTopkPacked(OpWrapper):
                         want_cand,
                         heuristic,
                         scheds,
-                        fused_prefix,
+                        fused_prefix
+                        if fused_prefix is not None and gvr_v2_group_supported(group)
+                        else None,
+                        shared,
                     ),
                 )
         k = min(topk, max(cols_out, 8))
@@ -474,9 +518,24 @@ class Csa2IndexerTopkPacked(OpWrapper):
         assert all(g[1] <= w.shape[0] and g[5] <= desc.shape[0] for g in groups), (
             "the plan covers this step's rows"
         )
-        if fused_prefix:
+        if fused_prefix is not None:
             assert ratio == 2 and topk == 512 and heuristic and want_cand is None
-            assert w.shape[1] == 32 and all(g[5] - g[4] == 1 for g in groups)
+            assert w.shape[1] == 32
+            # Certification only. Serving checks the manager's host mapping before dispatch.
+            for group in groups:
+                first, last, width, _, p0, _ = group
+                if (
+                    not gvr_v2_group_supported(group)
+                    or last - first > fused_prefix.pool.capacity
+                    or width > fused_prefix.max_keys
+                ):
+                    continue
+                assert width <= max_positions, "fused prefix exceeds max_positions"
+                request = int(desc[p0, 0])
+                columns = (width + 63) // 64
+                assert 0 <= request < table.shape[0] and columns <= table.shape[1], "prefix table"
+                pages = table[request, :columns]
+                assert ((pages >= 0) & (pages < index_pool.shape[0])).all(), "unmapped fused prefix"
         assert visible.dtype in (torch.int32, torch.int64) and max_positions > 0
         assert index_pool.data_ptr() % 16 == 0, "the prefix gather reads 16-byte aligned pages"
 

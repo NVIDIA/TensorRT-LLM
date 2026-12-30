@@ -22,6 +22,9 @@ from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cutlass_dsl import dsl_user_op
 
+# Count words preceding a query row’s candidate payload, including alignment padding.
+BANK_HEADER = 32
+
 
 class FixedStage:
     """Static stage descriptor for 2-stage ring buffers."""
@@ -48,21 +51,6 @@ def get_lt_mask(*, loc=None, ip=None):
             ir.IntegerType.get_signless(32),
             [],
             "mov.u32 $0, %lanemask_lt;",
-            "=r",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def get_eq_mask(*, loc=None, ip=None):
-    return cutlass.Uint32(
-        llvm.inline_asm(
-            ir.IntegerType.get_signless(32),
-            [],
-            "mov.u32 $0, %lanemask_eq;",
             "=r",
             has_side_effects=False,
             loc=loc,
@@ -263,32 +251,6 @@ def relu_f32_keep_nan(x: cutlass.Float32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def pdl_launch_dependents(*, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [],
-        "griddepcontrol.launch_dependents;",
-        "~{memory}",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def pdl_wait(*, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [],
-        "griddepcontrol.wait;",
-        "~{memory}",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def cvt_rp_f16_bits(x: cutlass.Float32, *, loc=None, ip=None):
     """Round-up (+inf) float32 -> IEEE FP16 raw 16-bit pattern in low bits of Uint32."""
     return cutlass.Uint32(
@@ -317,155 +279,6 @@ def cvt_rm_f16_bits(x: cutlass.Float32, *, loc=None, ip=None):
             loc=loc,
             ip=ip,
         )
-    )
-
-
-@dsl_user_op
-def f2fp_relu(f_lo: cutlass.Float32, f_hi: cutlass.Float32, *, loc=None, ip=None):
-    """Convert two FP32 values to packed FP16x2 with ReLU clamp."""
-    return cutlass.Uint32(
-        llvm.inline_asm(
-            ir.IntegerType.get_signless(32),
-            [
-                cutlass.Float32(f_hi).ir_value(loc=loc, ip=ip),
-                cutlass.Float32(f_lo).ir_value(loc=loc, ip=ip),
-            ],
-            "cvt.rn.relu.f16x2.f32 $0, $1, $2;",
-            "=r,f,f",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def hfma2(a: cutlass.Uint32, b: cutlass.Uint32, c: cutlass.Uint32, *, loc=None, ip=None):
-    return cutlass.Uint32(
-        llvm.inline_asm(
-            ir.IntegerType.get_signless(32),
-            [
-                cutlass.Uint32(a).ir_value(loc=loc, ip=ip),
-                cutlass.Uint32(b).ir_value(loc=loc, ip=ip),
-                cutlass.Uint32(c).ir_value(loc=loc, ip=ip),
-            ],
-            "fma.rn.f16x2 $0, $1, $2, $3;",
-            "=r,r,r,r",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def hmul2(a: cutlass.Uint32, b: cutlass.Uint32, *, loc=None, ip=None):
-    return cutlass.Uint32(
-        llvm.inline_asm(
-            ir.IntegerType.get_signless(32),
-            [
-                cutlass.Uint32(a).ir_value(loc=loc, ip=ip),
-                cutlass.Uint32(b).ir_value(loc=loc, ip=ip),
-            ],
-            "mul.rn.f16x2 $0, $1, $2;",
-            "=r,r,r",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def hadd2(a: cutlass.Uint32, b: cutlass.Uint32, *, loc=None, ip=None):
-    return cutlass.Uint32(
-        llvm.inline_asm(
-            ir.IntegerType.get_signless(32),
-            [
-                cutlass.Uint32(a).ir_value(loc=loc, ip=ip),
-                cutlass.Uint32(b).ir_value(loc=loc, ip=ip),
-            ],
-            "add.rn.f16x2 $0, $1, $2;",
-            "=r,r,r",
-            has_side_effects=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def hadd_pair_geu_raw12(acc: cutlass.Uint32, tau16: cutlass.Uint32, *, loc=None, ip=None):
-    """Sum two lanes of FP16x2, test >= tau16 (unordered), and extract sortable 12-bit upper code."""
-    i32 = ir.IntegerType.get_signless(32)
-    st_ty = llvm.StructType.get_literal([i32, i32])
-    st = llvm.inline_asm(
-        st_ty,
-        [
-            cutlass.Uint32(acc).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(tau16).ir_value(loc=loc, ip=ip),
-        ],
-        "{\n"
-        "  .reg .b16 lo, hi, s, t;\n"
-        "  .reg .b32 sb, mask, ord;\n"
-        "  .reg .pred p, neg;\n"
-        "  mov.b32 {lo, hi}, $2;\n"
-        "  add.rn.f16 s, lo, hi;\n"
-        "  cvt.u16.u32 t, $3;\n"
-        "  setp.geu.f16 p, s, t;\n"
-        "  selp.s32 $0, 1, 0, p;\n"
-        "  cvt.u32.u16 sb, s;\n"
-        "  setp.ne.u32 neg, (sb & 0x8000), 0;\n"
-        "  selp.b32 mask, 0xffff, 0x8000, neg;\n"
-        "  xor.b32 ord, sb, mask;\n"
-        "  shr.u32 $1, ord, 4;\n"
-        "}",
-        "=r,=r,r,r",
-        has_side_effects=False,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        cutlass.Int32(llvm.extractvalue(i32, st, [0], loc=loc, ip=ip)),
-        cutlass.Int32(llvm.extractvalue(i32, st, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def hadd_pair_geu_raw12_safe(acc: cutlass.Uint32, tau16: cutlass.Uint32, *, loc=None, ip=None):
-    """PTX-safe version without inline expression inside setp operand."""
-    i32 = ir.IntegerType.get_signless(32)
-    st_ty = llvm.StructType.get_literal([i32, i32])
-    st = llvm.inline_asm(
-        st_ty,
-        [
-            cutlass.Uint32(acc).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(tau16).ir_value(loc=loc, ip=ip),
-        ],
-        "{\n"
-        "  .reg .b16 lo, hi, s, t;\n"
-        "  .reg .b32 sb, sgn, mask, ord;\n"
-        "  .reg .pred p, neg;\n"
-        "  mov.b32 {lo, hi}, $2;\n"
-        "  add.rn.f16 s, lo, hi;\n"
-        "  cvt.u16.u32 t, $3;\n"
-        "  setp.geu.f16 p, s, t;\n"
-        "  selp.s32 $0, 1, 0, p;\n"
-        "  cvt.u32.u16 sb, s;\n"
-        "  and.b32 sgn, sb, 0x8000;\n"
-        "  setp.ne.u32 neg, sgn, 0;\n"
-        "  selp.b32 mask, 0xffff, 0x8000, neg;\n"
-        "  xor.b32 ord, sb, mask;\n"
-        "  shr.u32 $1, ord, 4;\n"
-        "}",
-        "=r,=r,r,r",
-        has_side_effects=False,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        cutlass.Int32(llvm.extractvalue(i32, st, [0], loc=loc, ip=ip)),
-        cutlass.Int32(llvm.extractvalue(i32, st, [1], loc=loc, ip=ip)),
     )
 
 
@@ -565,31 +378,16 @@ def smem_atomic_add_ret_i32(smem_ptr, val: cutlass.Int32, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def stg_cs_i32(ptr, val: cutlass.Int32, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [
-            ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
-            cutlass.Int32(val).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.cs.s32 [$0], $1;",
-        "l,r,~{memory}",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def ldg_nc_v4_i32(ptr, *, loc=None, ip=None):
+def ldg_v4_i32(ptr, *, loc=None, ip=None):
+    """Read a candidate vector written by the preceding streaming grid."""
     i32 = ir.IntegerType.get_signless(32)
     st_ty = llvm.StructType.get_literal([i32, i32, i32, i32])
     st = llvm.inline_asm(
         st_ty,
         [ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v4.s32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=False,
+        "ld.global.v4.s32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l,~{memory}",
+        has_side_effects=True,
         loc=loc,
         ip=ip,
     )
@@ -664,13 +462,6 @@ def cp_async_wait_0(*, loc=None, ip=None):
 
 
 @dsl_user_op
-def cp_async_wait_1(*, loc=None, ip=None):
-    llvm.inline_asm(
-        None, [], "cp.async.wait_group 1;", "~{memory}", has_side_effects=True, loc=loc, ip=ip
-    )
-
-
-@dsl_user_op
 def mbar_init(mbar_ptr, count: cutlass.Int32, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
@@ -680,19 +471,6 @@ def mbar_init(mbar_ptr, count: cutlass.Int32, *, loc=None, ip=None):
         ],
         "mbarrier.init.shared::cta.b64 [$0], $1;",
         "r,r,~{memory}",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def mbar_arrive(mbar_ptr, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [mbar_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
-        "{ .reg .b64 d; mbarrier.arrive.shared::cta.b64 d, [$0]; }",
-        "r,~{memory}",
         has_side_effects=True,
         loc=loc,
         ip=ip,
@@ -773,7 +551,8 @@ def fence_mbar_init(*, loc=None, ip=None):
 
 
 @dsl_user_op
-def tmem_wait_and_arrive(mbar_ptr, is_lane0, *, loc=None, ip=None):
+def tmem_release(mbar_ptr, is_lane0, *, loc=None, ip=None):
+    """Release a TMEM slot after the warp has completed or skipped its loads."""
     llvm.inline_asm(
         None,
         [
@@ -783,26 +562,12 @@ def tmem_wait_and_arrive(mbar_ptr, is_lane0, *, loc=None, ip=None):
         "{\n"
         "  .reg .pred p0;\n"
         "  .reg .b64 dummy;\n"
-        "  tcgen05.wait::ld.sync.aligned;\n"
         "  tcgen05.fence::before_thread_sync;\n"
         "  bar.warp.sync 0xffffffff;\n"
         "  setp.ne.s32 p0, $1, 0;\n"
         "  @p0 mbarrier.arrive.shared::cta.b64 dummy, [$0];\n"
         "}",
         "r,r,~{memory}",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def tmem_wait_ld(*, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [],
-        "tcgen05.wait::ld.sync.aligned;",
-        "~{memory}",
         has_side_effects=True,
         loc=loc,
         ip=ip,
@@ -835,40 +600,44 @@ def tmem_fence_after(*, loc=None, ip=None):
     )
 
 
-@dsl_user_op
-def ldtm_x32_nowait(tmem_addr: cutlass.Uint32, *, loc=None, ip=None):
+def _ldtm(addresses, pack_size: int, *, loc, ip):
+    """Expose the result registers to scoring only after the entire load group completes."""
+    count = pack_size * len(addresses)
     f32 = ir.F32Type.get()
-    st_ty = llvm.StructType.get_literal([f32] * 32)
-    out_ops = ",".join(f"${i}" for i in range(32))
-    out_cons = ",".join("=f" for _ in range(32))
+    instructions = []
+    for i in range(len(addresses)):
+        regs = ",".join(f"${i * pack_size + j}" for j in range(pack_size))
+        instructions.append(
+            f"tcgen05.ld.sync.aligned.32x32b.x{pack_size}.b32 {{{regs}}}, [${count + i}];"
+        )
+    instructions.append("tcgen05.wait::ld.sync.aligned;")
     st = llvm.inline_asm(
-        st_ty,
-        [cutlass.Uint32(tmem_addr).ir_value(loc=loc, ip=ip)],
-        f"tcgen05.ld.sync.aligned.32x32b.x32.b32 {{{out_ops}}}, [$32];",
-        f"{out_cons},r",
+        llvm.StructType.get_literal([f32] * count),
+        [cutlass.Uint32(addr).ir_value(loc=loc, ip=ip) for addr in addresses],
+        "\n".join(instructions),
+        ",".join(["=f"] * count + ["r"] * len(addresses) + ["~{memory}"]),
         has_side_effects=True,
         loc=loc,
         ip=ip,
     )
-    return [cutlass.Float32(llvm.extractvalue(f32, st, [i], loc=loc, ip=ip)) for i in range(32)]
+    return [cutlass.Float32(llvm.extractvalue(f32, st, [i], loc=loc, ip=ip)) for i in range(count)]
 
 
 @dsl_user_op
-def ldtm_x16_nowait(tmem_addr: cutlass.Uint32, *, loc=None, ip=None):
-    f32 = ir.F32Type.get()
-    st_ty = llvm.StructType.get_literal([f32] * 16)
-    out_ops = ",".join(f"${i}" for i in range(16))
-    out_cons = ",".join("=f" for _ in range(16))
-    st = llvm.inline_asm(
-        st_ty,
-        [cutlass.Uint32(tmem_addr).ir_value(loc=loc, ip=ip)],
-        f"tcgen05.ld.sync.aligned.32x32b.x16.b32 {{{out_ops}}}, [$16];",
-        f"{out_cons},r",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-    return [cutlass.Float32(llvm.extractvalue(f32, st, [i], loc=loc, ip=ip)) for i in range(16)]
+def ldtm_x32(tmem_addr: cutlass.Uint32, *, loc=None, ip=None):
+    return _ldtm((tmem_addr,), 32, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def ldtm_x16(tmem_addr: cutlass.Uint32, *, loc=None, ip=None):
+    return _ldtm((tmem_addr,), 16, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def ldtm_x16_pair(tmem_addr: cutlass.Uint32, *, loc=None, ip=None):
+    """The sampler consumes both 16-head halves after one wait."""
+    values = _ldtm((tmem_addr, tmem_addr + cutlass.Uint32(16)), 16, loc=loc, ip=ip)
+    return values[:16], values[16:]
 
 
 @dsl_user_op
