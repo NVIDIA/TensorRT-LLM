@@ -4970,6 +4970,133 @@ def test_fused_query_rope_prewarm_avoids_first_use_compiles(
 
 
 @skip_no_fused_context
+@pytest.mark.parametrize(
+    "fused_context_cache", [pytest.param((2, "fp8"), id="2-fp8")], indirect=True
+)
+@torch.inference_mode()
+def test_prims_ts_prewarm_covers_fixup_and_grouped_output_mxfp8(
+    monkeypatch: pytest.MonkeyPatch, fused_context_cache: tuple
+) -> None:
+    """DecoderWarmup prewarms _fixup_fp8_query and reachable grouped_output_mxfp8 tactics
+    for PrimTS fused-context layers so first mixed steps do not compile inline."""
+    from typing import Any
+
+    import cutlass.cute as cute
+    import triton
+    from _torch.pyexecutor.engine.runners.decoder.utils import decoder_config, decoder_warmup
+
+    from tensorrt_llm import _jit_share as jit_share
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection, query_projection
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
+        csa2_prims_ts_unsupported_reason,
+    )
+
+    reason = csa2_prims_ts_unsupported_reason()
+    if reason is not None:
+        pytest.skip(reason)
+
+    manager, _ = fused_context_cache
+    fixup_caches = query_projection._fixup_fp8_query.device_caches
+    saved_fixup_caches = {dev: dict(entry[0]) for dev, entry in fixup_caches.items()}
+    try:
+        torch.manual_seed(83)
+        layers, weights = _native_context_layers(
+            manager.layout, "fp8", sparse_options={"compute_backend": "prims_ts"}
+        )
+        assert not layers[0].backend.native_fp8
+        assert layers[0].backend.fused_context
+        bf16_layers, _ = _native_context_layers(manager.layout, "auto", weights)
+
+        cute_compiles: list[str] = []
+        triton_compiles: list[str] = []
+        orig_cute_compile = cute.compile
+        prev_triton_hook = triton.knobs.runtime.jit_post_compile_hook
+
+        def spy_cute_compile(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            cute_compiles.append(getattr(fn, "__qualname__", getattr(fn, "__name__", str(fn))))
+            return orig_cute_compile(fn, *args, **kwargs)
+
+        def spy_triton_compile(*args: Any, **kwargs: Any) -> Any:
+            fn = kwargs.get("fn")
+            triton_compiles.append(
+                getattr(fn, "name", getattr(getattr(fn, "fn", fn), "__name__", str(fn)))
+            )
+            return prev_triton_hook(*args, **kwargs) if prev_triton_hook is not None else None
+
+        monkeypatch.setattr(cute, "compile", spy_cute_compile)
+        monkeypatch.setattr(triton.knobs.runtime, "jit_post_compile_hook", spy_triton_compile)
+
+        def run_decode_prewarm(module_layers: list[nn.Module], token_limit: int) -> None:
+            warmup = decoder_warmup(
+                decoder_config(max_num_tokens=token_limit),
+                model=torch.nn.ModuleList(module_layers),
+            )
+            warmup._prewarm_model_decode_kernels(None)
+
+        monkeypatch.setattr(query_projection, "_COMPILED", {})
+        monkeypatch.setattr(query_projection, "_FIXUP_PREWARMED", set())
+        fresh_grouped_cache: dict = {}
+        monkeypatch.setattr(projection, "_COMPILED", fresh_grouped_cache)
+        monkeypatch.setattr(
+            projection.GroupedOutputMXFP8Runner, "kernel_cache", fresh_grouped_cache
+        )
+        for entry in fixup_caches.values():
+            entry[0].clear()
+
+        # Control: layers without FP8/MXFP8 query or O-A fusion compile nothing.
+        for layer in bf16_layers:
+            layer._o_a_mxfp8_scale = None
+        run_decode_prewarm(bf16_layers, 4096)
+        assert not cute_compiles and "_fixup_fp8_query" not in triton_compiles
+
+        # PrimTS layers with max_num_tokens=2048 compile low-M and M-major mid-M O-A, plus fixup.
+        run_decode_prewarm(layers, 2048)
+        assert "_fixup_fp8_query" in triton_compiles, triton_compiles
+        mid_count = sum(1 for name in cute_compiles if name.endswith("wrapper_grouped"))
+        assert mid_count == 2, cute_compiles
+        cute_compiles.clear()
+        triton_compiles.clear()
+
+        # Simulate autotuning installing SharedKernelCache, then warm a larger token limit.
+        jit_share.share_kernel_caches(
+            [projection.GroupedOutputMXFP8Runner(False), projection.GroupedOutputMXFP8Runner(True)]
+        )
+        assert isinstance(
+            projection.GroupedOutputMXFP8Runner.kernel_cache, jit_share.SharedKernelCache
+        )
+
+        # Extending to 4096 compiles only the N-major high-M tactic into the shared cache.
+        run_decode_prewarm(layers, 4096)
+        high_count = sum(1 for name in cute_compiles if name.endswith("wrapper_grouped"))
+        assert high_count == 1, cute_compiles
+        assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
+        assert len(projection.GroupedOutputMXFP8Runner.kernel_cache) == 3
+        cute_compiles.clear()
+        triton_compiles.clear()
+
+        # Serving-sized mixed outputs (148 and 4096 rows) and fixup run with zero recompiles.
+        layer = layers[0]
+        out_width = layer.num_heads_tp * layer.qk_head_dim
+        for rows in (148, 4096):
+            attn_out = torch.randn((rows, out_width), device="cuda", dtype=torch.bfloat16)
+            pos = torch.arange(rows, device="cuda", dtype=torch.int32)
+            projected = layer._project_output_mxfp8(attn_out, pos)
+            assert projected is not None
+        query_projection.fixup_fp8_query(
+            torch.zeros((256, 512), device="cuda", dtype=torch.bfloat16),
+            torch.zeros((256, 512), device="cuda", dtype=torch.float8_e4m3fn),
+            torch.ones((1,), device="cuda", dtype=torch.float32),
+        )
+        assert not any(name.endswith("wrapper_grouped") for name in cute_compiles), cute_compiles
+        assert "_fixup_fp8_query" not in triton_compiles, triton_compiles
+    finally:
+        for dev, entry in fixup_caches.items():
+            entry[0].clear()
+            if dev in saved_fixup_caches:
+                entry[0].update(saved_fixup_caches[dev])
+
+
+@skip_no_fused_context
 @pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
 @torch.inference_mode()
 def test_context_output_projection_quantizes_o_b_input(monkeypatch, fused_context_cache):

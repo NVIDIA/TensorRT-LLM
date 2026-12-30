@@ -30,9 +30,8 @@ from typing import Iterator, Optional
 
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
-
 from . import step_inputs
+from .device_copy import DeviceCopyBuffer
 
 
 class H2DSkipCache:
@@ -74,7 +73,9 @@ class H2DSkipCache:
         if entry is not None and entry[1] == key and entry[2].matches(src, exact=True):
             return False
         old = entry[2].host_values if entry is not None else None
-        buffer = entry[2] if entry is not None and entry[1] == key else DeviceCopyBuffer(dst)
+        buffer = (
+            entry[2] if entry is not None and entry[1] == key else DeviceCopyBuffer(dst, site=None)
+        )
         buffer.invalidate()
         self._shadow.pop(addr, None)
         if not (
