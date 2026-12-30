@@ -575,6 +575,40 @@ def test_prefill_retains_the_clamped_state():
         assert torch.count_nonzero(state[1]) == 0
 
 
+@pytest.mark.cpu_only
+def test_force_deterministic_keeps_the_gdp_prefill_recurrence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chunked GDP prefill picks its kernel by the rows of the whole step. Under
+    FORCE_DETERMINISTIC=1 a decoder that binds it runs `gdp_recurrent` instead. The constructor
+    binds `gdp_recurrent` on the instance and leaves the class binding as is."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import Sm90ShortcutDecoder
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp import gdp_recurrent
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_chunk_prefill import (
+        gdp_chunk_prefill,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=1)
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class OptedIn(Sm90ShortcutDecoder):
+        gdp_prefill_recurrence = gdp_chunk_prefill
+
+    model_config = ModelConfig(
+        pretrained_config=_text_config(), mapping=Mapping(world_size=1, rank=0, tp_size=1)
+    )
+    for deterministic, bound in (("1", gdp_recurrent), ("0", gdp_chunk_prefill)):
+        monkeypatch.setenv("FORCE_DETERMINISTIC", deterministic)
+        decoder = OptedIn(model_config)
+        assert decoder.batch_invariant is (deterministic == "1")
+        assert decoder.gdp_prefill_recurrence is bound
+    assert OptedIn.gdp_prefill_recurrence is gdp_chunk_prefill
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
     reason=f"requires {archs.served_names()} NVFP4 paged attention",
