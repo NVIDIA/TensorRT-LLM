@@ -287,12 +287,9 @@ def test_drafter_declared_kv_dtype_sets_the_draft_pool_dtype(draft_kv_dtype, exp
     its config; without a declaration the pool keeps the drafter's weights dtype."""
     creator = _declaring_creator(draft_kv_dtype)
 
-    config = creator._get_draft_kv_model_config()
-
-    assert creator._layer_spec_dtype(config, torch.bfloat16) == expected
+    specs = creator._build_unified_dflash_layer_specs(SimpleNamespace(max_attention_window=None))
     # The loaded drafter's own config is not modified.
     assert creator._draft_config.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
-    specs = creator._build_unified_dflash_layer_specs(SimpleNamespace(max_attention_window=None))
     assert {spec.dtype for spec in specs} == {expected}
     # One MLA latent row per token and layer: 576 bytes in FP8.
     assert {(spec.num_kv_heads, spec.head_dim, tuple(spec.buffer_roles)) for spec in specs} == {
@@ -557,6 +554,7 @@ def test_base_manager_hooks_read_appended_draft_specs():
     manager.pp_layers = [0, 1, 6]
     manager.layer_offsets = {0: 0, 1: 1, 6: 2}
     manager._legacy_draft_layer_ids = set()
+    assert manager.get_draft_kv_cache_view() is None
     manager._appended_draft_layer_specs = {2: _draft_spec(6)}
 
     assert manager.get_layer_owner(6) is KVCacheLayerOwner.DRAFT

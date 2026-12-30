@@ -204,6 +204,7 @@ add_tllm_gtest(
   SOURCES
   workerPoolTest.cpp
   LINK_LIBRARIES
+  tllm::common_error
   tllm::runtime_worker_pool
   LABELS
   "unit;runtime;host")

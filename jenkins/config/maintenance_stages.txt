@@ -28,8 +28,9 @@
 # H100_PCIe-*
 # DGX_H100-*
 
-Reason: Temporarily skip L40S and GH200 stages to reduce long CI queues. H100_PCIe-PyTorch-Perf-1 was retired from main.
+Reason: Limited GH200 capacity requires temporarily pausing the Python 3.12 and 3.14 package sanity checks. AWS-PDX is unavailable for B300 tests during emergency maintenance. H100_PCIe-PyTorch-Perf-1 was retired from main.
 H100_PCIe-PyTorch-Perf-1
-L40S-*
-GH200-*
-NGC-Release-Image-arm64-Sanity-Test-GH200
+DGX_B300-*
+GH200-PackageSanityCheck-PY312-UB2404
+GH200-PackageSanityCheck-PY312-DLFW
+GH200-PackageSanityCheck-PY314-UB2604

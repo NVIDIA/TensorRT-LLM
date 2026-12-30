@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import contextvars
 import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Optional, cast
@@ -29,6 +31,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.bindings import DataType
 
 from .interface import Fmha
 from .utils import (
@@ -48,7 +51,7 @@ if TYPE_CHECKING:
 class FmhaParams:
     """Phase inputs with exactly one of packed QKV or a separate query tensor.
 
-    MLA uses ``query_input`` with ``is_fused_qkv=False``.
+    MLA and prepared decode use ``query_input`` with ``is_fused_qkv=False``.
 
     This class also defines the native schema. Device token/sequence tensors are
     phase-local views; host tensors, block offsets and FP4 scaling factors remain
@@ -103,6 +106,17 @@ class FmhaParams:
     num_gen_tokens: int = 0
     # This layer's index within its KV-cache manager, from `attn.get_local_layer_idx(meta)`.
     local_layer_idx: int = 0
+    # A prepared query is [tokens, heads, head_dim] with RoPE applied and K/V already cached.
+    # Its heads may include folded draft tokens. FP8 queries default to the output's activation
+    # dtype unless the caller supplies the unquantized input dtype.
+    is_prepared_query: bool = False
+    activation_dtype: Optional[DataType] = None
+    # Optional caller-owned semaphores for a prepared launch. Otherwise the native op owns them.
+    multi_ctas_kv_counter: Optional[torch.Tensor] = cpp_field(dtype=torch.int32)
+    # Upper bound on segment requests times folded heads, for preallocating counters and stats.
+    max_num_segment_rows: int = 0
+    # Minimum number of KV splits per (sequence, KV head). Zero keeps the device default.
+    min_kv_splits: int = 0
 
 
 def get_spec_decoding_position_offsets(
@@ -134,6 +148,56 @@ def _host_max(t: torch.Tensor, start: int, end: int) -> int:
     if t.is_cpu:
         return int(t.numpy()[start:end].max())
     return int(t[start:end].max())
+
+
+def _generation_kv_bound(
+    host_max: int,
+    max_seq_len: Optional[int],
+    input_seq_length: int,
+    attention_window_size: Optional[int] = None,
+) -> int:
+    """The bound a generation call passes as ``max_past_kv_length``.
+
+    A CUDA graph bakes this bound at capture. The single-token decode kernel sizes its shared
+    memory from it and indexes that memory with the device lengths of every replay, but the draft
+    loop of a one-model drafter appends tokens beyond the dummy requests of a capture. Inside
+    ``bound_capture_by_max_seq_len``, raise it during a capture to the longest past length before
+    this call's query tokens: the cache's longest sequence, or the layer's attention window when
+    that is shorter, less the call's ``input_seq_length``. That keeps ``max_past_kv_length + 1``
+    within the window. Any other call keeps the host maximum.
+    """
+    if (
+        max_seq_len is not None
+        and _BOUND_CAPTURE.get()
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        longest = int(max_seq_len)
+        if attention_window_size:
+            longest = min(longest, int(attention_window_size))
+        return max(host_max, longest - input_seq_length)
+    return host_max
+
+
+_BOUND_CAPTURE = contextvars.ContextVar("fmha_bound_capture_by_max_seq_len", default=False)
+
+
+@contextlib.contextmanager
+def bound_capture_by_max_seq_len():
+    """Bound the generation calls of a CUDA graph capture by ``max_seq_len`` (see ``_generation_kv_bound``).
+
+    The one-model drafters whose draft loop advances the host KV lengths need this. Any other
+    capture keeps the bound of the dummy requests.
+    """
+    token = _BOUND_CAPTURE.set(True)
+    try:
+        yield
+    finally:
+        _BOUND_CAPTURE.reset(token)
+
+
+def _capture_max_seq_len(metadata: "TrtllmAttentionMetadata") -> Optional[int]:
+    """``metadata.max_seq_len`` inside ``bound_capture_by_max_seq_len``, else None."""
+    return metadata.max_seq_len if _BOUND_CAPTURE.get() else None
 
 
 def _host_sum(t: torch.Tensor, start: int, end: int) -> int:
@@ -477,8 +541,13 @@ class PhasedFmha(Fmha):
         token_offset = 0 if is_gen_only else metadata.num_ctx_tokens
         num_seqs = metadata.num_generations
 
-        max_past_kv_len = _generation_max_kv_len(metadata)
         input_seq_length = num_gen_tokens // num_seqs if num_seqs > 0 else 1
+        max_past_kv_len = _generation_kv_bound(
+            _generation_max_kv_len(metadata),
+            _capture_max_seq_len(metadata),
+            input_seq_length,
+            getattr(forward_args, "attention_window_size", None),
+        )
 
         params.use_spec_decoding = metadata.is_spec_decoding_enabled and metadata.use_spec_decoding
         if params.use_spec_decoding:

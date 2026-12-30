@@ -858,7 +858,10 @@ class AgentDonorTransport(DonorTransport):
 
     @classmethod
     def options_from(cls, remote_config: "RemoteCacheConfig") -> dict:
-        return {"ucx_devices": remote_config.transport.ucx_devices}
+        transport = remote_config.transport
+        if transport.kind != "nixl":
+            raise ValueError("The agent donor requires a NIXL transport")
+        return {"ucx_devices": transport.ucx_devices}
 
     def start(self, donor: "RemoteMemDonor") -> None:
         from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (
@@ -1000,9 +1003,12 @@ class FabricDonorTransport(DonorTransport):
 
     @classmethod
     def options_from(cls, remote_config: "RemoteCacheConfig") -> dict:
+        transport = remote_config.transport
+        if transport.kind != "fabric":
+            raise ValueError("The fabric donor requires a fabric transport")
         return {
-            "reserve_bytes": remote_config.transport.donor_reserve_size,
-            "compact_host_memory": remote_config.transport.compact_host_memory,
+            "reserve_bytes": transport.donor_reserve_size,
+            "compact_host_memory": transport.compact_host_memory,
         }
 
     def _release_fabric(self) -> None:

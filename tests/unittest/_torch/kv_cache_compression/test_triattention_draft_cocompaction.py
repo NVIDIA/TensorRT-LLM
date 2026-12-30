@@ -1,19 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""TriAttention draft lifecycle, ordering, admission, and publication."""
+"""TriAttention draft lifecycle, ordering, admission, and cache resizing."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
-    TriAttentionCompressionManager,
-)
+from tensorrt_llm._torch.memory_buffer_utils import Buffers
 
-from .conftest import make_eviction_request as _make_eviction_request
 from .conftest import make_fake_v2 as _make_fake_v2
 from .conftest import make_request as _make_request
 from .conftest import make_tri_config as _make_tri_config
@@ -22,55 +20,28 @@ from .conftest import mocked_eviction_internals as _mocked_eviction_internals
 
 
 @pytest.mark.cpu_only
-def test_execute_eviction_round_uses_current_stream_and_hands_back_to_target():
+def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     """Keep target and draft work on the caller stream before manager handoff."""
-    event = mock.Mock()
-    host = torch.zeros(6, 9, dtype=torch.int32)
-    tri = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
-    tri._request_capacity = 8
-    tri.budget = 4
-    tri._swa_window = None
-    tri._draft_protected_tail_capacity = 1
-    tri._staging_reuse_event = mock.Mock()
-    tri._compaction_done_event = event
-    tri._request_metadata_host = host
-    tri._request_metadata_host_np = host.numpy()
-    metadata_device = mock.Mock()
-    tri._request_metadata_device = metadata_device
-    tri._block_offsets_host = None
-    tri._block_offsets_device = torch.zeros(1, dtype=torch.int32)
-    tri._draft_block_offsets_host = None
-    tri._draft_block_offsets_device = None
-    execution_stream = mock.Mock()
-    manager = SimpleNamespace(_stream=execution_stream)
-    draft_manager = SimpleNamespace(
-        _stream=execution_stream, num_extra_kv_tokens=0, _kv_reserve_draft_tokens=0
-    )
-    tri.kv_cache_manager = manager
-    tri.draft_kv_cache_manager = draft_manager
-    compute_stream = mock.Mock()
-    eviction_requests = [_make_eviction_request(request_id=7, source_length=8)]
-
-    class Boom(RuntimeError):
-        pass
-
-    metadata_device.copy_.side_effect = Boom
+    tri = _make_triattention(budget=4, beta=4)
+    target = tri.kv_cache_manager
+    draft = tri.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
+    for cache, capacity in ((target, 8), (draft, 9)):
+        cache.kv_cache_map[7] = SimpleNamespace(is_active=True, capacity=capacity, history_length=1)
+    stream = mock.Mock()
+    event = mock.Mock(device=torch.device("cpu"))
+    request = _make_request(7, py_prompt_len=1, py_num_compressed_tokens=2)
     with (
-        mock.patch.object(
-            torch.cuda, "current_stream", return_value=compute_stream
-        ) as current_stream,
-        mock.patch.object(tri, "_stage_block_offset_snapshot") as stage,
+        _mocked_eviction_internals(tri) as upload,
+        mock.patch.object(torch.cuda, "current_stream", return_value=stream),
     ):
-        with pytest.raises(Boom):
-            tri._execute_eviction_round(eviction_requests)
-
-    # Both page-table planes were snapshotted before the round body fired.
-    assert stage.call_count == 2
-    # One event records the current execution stream. Only the target manager
-    # owns the post-round resize/release handoff.
-    current_stream.assert_called_once_with(tri._block_offsets_device.device)
-    event.record.assert_called_once_with(compute_stream)
-    execution_stream.wait_event.assert_called_once_with(event)
+        tri.compaction.last_use = event
+        upload.side_effect = RuntimeError("Metadata upload failed")
+        with pytest.raises(RuntimeError, match="Metadata upload failed"):
+            tri.evict([request])
+    assert upload.call_args.args[1] is stream
+    event.record.assert_called_once_with(stream)
+    target._stream.wait_event.assert_called_once_with(event)
+    assert request.py_num_compressed_tokens == 2
 
 
 @pytest.mark.cpu_only
@@ -126,8 +97,6 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
     draft_manager.kv_cache_map = {7: draft_cache}
     draft_manager._stream = mock.Mock()
     manager.draft_kv_cache_manager = draft_manager
-    # Injected post-construction: mirror the ctor-cached manager-lifetime tail.
-    manager._draft_protected_tail_capacity = 1
 
     request = _make_request(7, py_prompt_len=2, py_num_accepted_draft_tokens=1)
     batch = SimpleNamespace(generation_requests=[request])
@@ -136,58 +105,49 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
     uncompressed = 6
     confirmed = uncompressed
     cache.capacity = confirmed
-    previous_published = 0
+    previous_count = 0
     eviction_rounds = 0
     with _mocked_eviction_internals(manager) as internals:
         for _ in range(6):
             uncompressed += 2
             confirmed += 2
-            cache.capacity = confirmed
+            draft_cache.capacity = cache.capacity = confirmed
 
-            manager._evict_due_requests(batch)
+            manager.on_generation_step_end(batch)
 
-            published = request.py_num_compressed_tokens
-            if published > previous_published:
+            compressed = request.py_num_compressed_tokens
+            if compressed > previous_count:
                 # An eviction round compacted the cache to prompt + budget.
                 eviction_rounds += 1
-                confirmed -= published - previous_published
+                confirmed -= compressed - previous_count
                 cache.capacity = confirmed
                 assert confirmed == 2 + 4
-            # The published count equals the uncompressed confirmed logical
+            # The compressed token count equals the uncompressed confirmed logical
             # length minus the physical confirmed length, and never decreases.
-            assert published == uncompressed - confirmed
-            assert published >= previous_published
-            previous_published = published
+            assert compressed == uncompressed - confirmed
+            assert compressed >= previous_count
+            previous_count = compressed
 
     assert eviction_rounds == 3
-    assert previous_published == 12
+    assert previous_count == 12
     # Each round the draft cache shrinks with the target, and the one
     # executor call runs on the compression manager, which carries both cache
     # managers while handing completion back through the target manager.
-    assert draft_cache.resize.call_args_list == [mock.call(7, None)] * eviction_rounds
-    assert len(internals.execute.call_args_list) == eviction_rounds
+    assert draft_cache.resize.call_args_list == [mock.call(6, None)] * eviction_rounds
+    assert len(internals.call_args_list) == eviction_rounds
     assert manager.kv_cache_manager is target
     assert manager.draft_kv_cache_manager is draft_manager
-    for call in internals.execute.call_args_list:
-        assert len(call.args) == 1
-        assert call.kwargs == {}
 
 
 @pytest.mark.cpu_only
-def test_request_admission_does_not_grow_workspace():
+def test_request_admission_does_not_grow_score_buffer():
     manager = _make_triattention(budget=128, beta=64)
     assert manager._selection_width_capacity == 256
-    manager._selection_width_capacity = 260
     manager._score_token_capacity = 0
     manager._launch_score = None
-    manager._compaction_done_event = mock.Mock()
     manager.kv_cache_manager = SimpleNamespace(max_seq_len=65536, tokens_per_block=64)
 
-    def publish_score_state(*, score_token_capacity):
-        manager._score_token_capacity = score_token_capacity
-        manager._launch_score = object()
-
-    manager._build_score_runtime = mock.Mock(side_effect=publish_score_state)
+    manager._build_score_runtime = mock.Mock()
     requests = [
         _make_request(1, py_prompt_len=100, py_max_new_tokens=10000),
         _make_request(2, py_prompt_len=700, py_max_new_tokens=10),
@@ -198,7 +158,11 @@ def test_request_admission_does_not_grow_workspace():
         manager.on_request_init(request)
 
     manager._build_score_runtime.assert_not_called()
-    manager._compaction_done_event.synchronize.assert_not_called()
+
+    manager.kv_cache_manager = SimpleNamespace(max_seq_len=1050, tokens_per_block=128)
+    manager.on_request_init(_make_request(1, py_prompt_len=850, py_max_new_tokens=200))
+    assert manager._selection_width_capacity == 256
+    manager._build_score_runtime.assert_not_called()
 
     # The largest phase offset must still fit the inclusive FP32 integer bound.
     limit = (1 << 24) - (1 << 16)
@@ -223,73 +187,33 @@ def test_request_admission_does_not_grow_workspace():
 
 
 @pytest.mark.cpu_only
-def test_request_admission_accepts_unaligned_sequence_limit_without_growth():
-    manager = _make_triattention(budget=128, beta=64)
-    manager._selection_width_capacity = 256
-    manager._score_token_capacity = 0
-    manager._launch_score = None
-    manager._compaction_done_event = mock.Mock()
-    manager.kv_cache_manager = SimpleNamespace(max_seq_len=1050, tokens_per_block=128)
-    manager._build_score_runtime = mock.Mock()
-
-    manager.on_request_init(_make_request(1, py_prompt_len=850, py_max_new_tokens=200))
-
-    manager._build_score_runtime.assert_not_called()
-    manager._compaction_done_event.synchronize.assert_not_called()
-
-
-# Not cpu_only: reads the page-table snapshot back from a device tensor.
-def test_block_offset_snapshot_width_is_aligned_and_capped():
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
-        _allocate_block_offset_snapshot,
-    )
-
-    anchor_pool = torch.empty(1, 2, 1, 32, 4)
-    manager = SimpleNamespace(
-        num_pools=1,
-        tokens_per_block=32,
-        max_blocks_per_seq=4,
-        uses_device_page_table=False,
-    )
-    host, device_table = _allocate_block_offset_snapshot(
-        manager,
-        anchor_pool,
-        request_capacity=2,
-        token_capacity=129,
-    )
-    assert host.shape[-1] == 4 and device_table.shape[-1] == 4
-    manager.max_blocks_per_seq = 64
-    host, device_table = _allocate_block_offset_snapshot(
-        manager,
-        anchor_pool,
-        request_capacity=2,
-        token_capacity=129,
-    )
-    assert host.shape[-1] == 8 and device_table.shape[-1] == 8
-
-
-@pytest.mark.cpu_only
 @pytest.mark.parametrize("fail_second", [False, True])
-def test_serial_eviction_publishes_each_completed_request(fail_second):
+def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second):
     """A later failure cannot hide target/draft compaction already completed."""
     manager = _make_triattention(budget=4, beta=4)
     requests = [_make_request(i, py_prompt_len=2) for i in range(2)]
     target_caches = [
         SimpleNamespace(
-            capacity=10, history_length=10, is_active=True, resize=mock.Mock(return_value=True)
+            capacity=10, history_length=2, is_active=True, resize=mock.Mock(return_value=True)
         )
         for _ in requests
     ]
     draft_caches = [
-        SimpleNamespace(is_active=True, resize=mock.Mock(return_value=True)) for _ in requests
+        SimpleNamespace(is_active=True, capacity=11, resize=mock.Mock(return_value=True))
+        for _ in requests
     ]
     manager.kv_cache_manager.kv_cache_map = dict(enumerate(target_caches))
     manager.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
     manager.draft_kv_cache_manager.kv_cache_map = dict(enumerate(draft_caches))
-    manager._draft_protected_tail_capacity = 1
+    manager._unreclaimed_slots = {0: (2, 1), 1: (2, 1)}
+    for cache in target_caches:
+        cache.capacity += 2
+    for cache in draft_caches:
+        cache.capacity += 1
     completed = []
 
-    def execute(items):
+    def execute(items, stream, destinations):
+        assert destinations == [range(2, 6)]
         request = items[0].request
         assert len(items) == 1
         if request.py_request_id == 1:
@@ -300,55 +224,148 @@ def test_serial_eviction_publishes_each_completed_request(fail_second):
                 raise RuntimeError("second request failed")
         completed.append(request.py_request_id)
 
+    manager._score_scratch = torch.empty(1)
     with (
-        mock.patch.object(manager, "_try_score_workspace", return_value=None),
-        mock.patch.object(manager, "_execute_eviction_round", side_effect=execute),
+        _mocked_eviction_internals(manager) as internals,
+        mock.patch.object(
+            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=42)
+        ),
+        mock.patch.object(Buffers, "_allocate_raw", side_effect=torch.OutOfMemoryError),
+        mock.patch.object(Buffers, "_evict_unreserved", return_value=0),
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
+        internals.side_effect = execute
         batch = SimpleNamespace(generation_requests=requests)
         if fail_second:
             with pytest.raises(RuntimeError, match="second request failed"):
-                manager._evict_due_requests(batch)
+                manager.on_generation_step_end(batch)
         else:
-            manager._evict_due_requests(batch)
+            manager.on_generation_step_end(batch)
     assert completed == ([0] if fail_second else [0, 1])
+    assert manager._unreclaimed_slots == ({1: (2, 1)} if fail_second else {})
     assert requests[1].py_num_compressed_tokens == (0 if fail_second else 4)
     assert target_caches[1].resize.call_count == (0 if fail_second else 1)
     assert draft_caches[1].resize.call_count == (0 if fail_second else 1)
 
 
 @pytest.mark.cpu_only
-def test_batch_workspace_reuses_allocator_and_reports_oom():
-    """Cached allocations bypass driver queries; only allocation OOM is recovered."""
-    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import logger
+def test_batch_scores_reuse_allocator_and_report_oom():
+    """Round allocations bypass driver queries. Only allocation OOM is recovered."""
+    from tensorrt_llm.logger import logger
 
     manager = _make_triattention()
     manager._request_capacity = 2
-    manager._union_tp_mapping = None
     manager._score_scratch = torch.empty(16, dtype=torch.float32)
-    workspace = torch.empty(32, dtype=torch.float32)
+    score_buffer = torch.empty(32, dtype=torch.float32)
     with (
-        mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")),
         mock.patch.object(
-            torch,
-            "empty",
+            Buffers,
+            "_allocate_raw",
             side_effect=[
-                workspace,
-                workspace,
+                torch.OutOfMemoryError,
+                (score_buffer, None),
+                torch.OutOfMemoryError,
+                torch.OutOfMemoryError,
+                torch.OutOfMemoryError,
+                torch.OutOfMemoryError,
+                (score_buffer, None),
                 torch.OutOfMemoryError,
                 RuntimeError("unexpected allocation error"),
             ],
+        ) as allocate,
+        mock.patch.object(Buffers, "_evict_unreserved", return_value=128) as reclaim,
+        mock.patch.object(
+            torch.cuda, "is_current_stream_capturing", side_effect=[False, False, False, True]
         ),
         mock.patch.object(logger, "warning_once") as warning,
     ):
-        assert manager._try_score_workspace(2) is workspace
-        assert manager._try_score_workspace(2) is workspace
-        assert manager._try_score_workspace(2) is None
-        assert manager._batch_workspace_attempts == 3
-        assert manager._batch_workspace_ooms == 1
-        warning.assert_called_once()
-        assert "2 requests" in warning.call_args.args[0]
+        assert manager._batch_score_buffer(2).data_ptr() == score_buffer.data_ptr()
+        reclaim.assert_called_once_with(device_index=manager._score_scratch.get_device())
+        assert manager._batch_score_buffer(2) is None
+        assert allocate.call_count == 4
+        assert manager._batch_score_buffer(2) is None
+        assert reclaim.call_count == 2
+        assert allocate.call_count == 5
+        assert manager._batch_score_buffer(2).data_ptr() == score_buffer.data_ptr()
+        assert reclaim.call_count == 3
+        assert manager._batch_score_buffer(2) is None  # capture
+        assert reclaim.call_count == 3
         assert "required bytes: 128" in warning.call_args.args[0]
         with pytest.raises(RuntimeError, match="unexpected allocation error"):
-            manager._try_score_workspace(2)
-    assert manager._batch_workspace_attempts == 4
-    assert manager._batch_workspace_ooms == 1
+            manager._batch_score_buffer(2)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failed", [None, "target", "draft"])
+def test_overlap_resizes_after_accounting_for_each_reservation(failed):
+    policy = _make_triattention(budget=4, beta=4)
+    target = policy.kv_cache_manager
+    draft = policy.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
+    target.num_extra_kv_tokens = 2
+    target._generation_kv_capacity_headroom = draft._generation_kv_capacity_headroom = 6
+    target._inflight_draft_lens = {7: [1], 8: [3]}
+    requests = [_make_request(i, py_prompt_len=2) for i in (7, 8)]
+    for cache in (target, draft):
+        for rid, size in ((7, 14 if cache is target else 16), (8, 18)):
+            cache.kv_cache_map[rid] = SimpleNamespace(
+                manager=cache, is_active=True, capacity=size, history_length=2
+            )
+    for cache in (target, draft):
+        cache._retained_generation_allocations[7] = 0
+        (other,) = policy.collect_eviction_requests(requests, reserved_ids={8})
+        assert other.request is requests[1]
+        del cache._retained_generation_allocations[7]
+    batch = policy.collect_eviction_requests(requests, reserved_ids={7, 8})
+    assert [r.source_length for r in batch] == [10, 12]
+
+    def resize(*args):
+        assert [req.py_num_compressed_tokens for req in requests] == [4, 3]
+        return [True, failed != "target"]
+
+    target.resize_many = mock.Mock(side_effect=resize)
+    draft.resize_many = mock.Mock(return_value=[True, failed != "draft"])
+    with (
+        pytest.raises(RuntimeError, match=f"{failed} KV for request 8") if failed else nullcontext()
+    ):
+        policy.commit_eviction(batch, [range(2, 6), range(2, 9)])
+    target.resize_many.assert_called_once_with(
+        list(target.kv_cache_map.values()), [10, 15], [None, None]
+    )
+    if failed == "target":
+        draft.resize_many.assert_not_called()
+    else:
+        draft.resize_many.assert_called_once_with(
+            list(draft.kv_cache_map.values()), [12, 15], [None, None]
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("separate_draft", [False, True])
+def test_suspended_speculation_excludes_unreclaimed_slots(separate_draft):
+    """Two skipped rewinds must not double-count the first reservation."""
+    policy = _make_triattention(budget=24, beta=8)
+    target = policy.kv_cache_manager
+    draft = _make_fake_v2(is_draft=True) if separate_draft else None
+    request = _make_request(7, py_prompt_len=8, py_num_compressed_tokens=8)
+    caches = [target, draft] if draft else [target]
+    for cache in caches:
+        cache.max_total_draft_tokens = 5
+        cache.num_extra_kv_tokens = 4
+        cache._generation_kv_capacity_headroom = 10
+        cache.kv_cache_map[7] = SimpleNamespace(is_active=False, capacity=39, history_length=8)
+    with mock.patch.object(policy, "_initialize_dense_kv"):
+        policy.bind_kv_cache_managers(target, draft)
+    for confirmed in (37, 39):
+        request.max_beam_num_tokens = confirmed + request.py_num_compressed_tokens + 1
+        for cache in caches:
+            cache.kv_cache_map[7].capacity += 6 if cache.is_draft else 4
+        assert not policy.collect_eviction_requests([request])
+    for cache in caches:
+        cache.kv_cache_map[7].is_active = True
+        cache.kv_cache_map[7].capacity += 7  # One confirmed token and six next-step slots.
+    target._inflight_draft_lens[7] = [5]
+    (item,) = policy.collect_eviction_requests([request], reserved_ids={7})
+    assert item.source_length == 40 and item.target_tail_length == 10
+    assert item.draft_tail_length == (10 if draft else 0)
+    policy.free_resources(request)
+    assert not policy._unreclaimed_slots

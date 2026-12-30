@@ -20,6 +20,8 @@ TensorRT LLM offers a variety of quantization recipes to optimize LLM inference.
 
 ## Usage
 
+For quantized Kimi KDA recurrent state, see [KDA 2FP4 checkpoint replay](kda-2fp4-replay.md).
+
 The default PyTorch backend supports FP4 and FP8 quantization on the latest Blackwell and Hopper GPUs.
 
 ### Running Pre-quantized Models
@@ -302,8 +304,11 @@ The language component decides which quantization methods are supported by a giv
 | Blackwell(sm100/103)       |   Y     |   Y    |   Y   |   Y   |   .   |   Y   |   Y   |     Y     |     Y     |     Y      |     Y      |
 | Rubin(sm107)       |   Y     |   Y    |   Y   |   Y   |   .   |   Y   | Y[^rubin-nvfp4-kv] |     Y     |     Y     |     Y      |     Y      |
 | Hopper           |   .     |   .    |   Y   |   Y   |   Y   |   Y   |   .   |     Y     |     Y     |     Y      |     Y      |
-| Ada Lovelace          |   .     |   .    |   Y   |   .   |   .   |   Y   |   .   |     Y     |     Y     |     Y      |     Y      |
+| Ada Lovelace          |   .     |   .    |   Y   |   .   |   .   | Y[^ada-fp8-kv] |   .   |     Y     |     Y     |     Y      |     Y      |
 | Ampere         |   .     |   .    |   .   |   .   |   .   |   Y   |   .   |     .     |     Y     |     .      |     Y      |
+
+[^ada-fp8-kv]: On Ada (SM89), when block reuse (on by default) or chunked prefill is enabled,
+    attention that computes in BF16 over an FP8 KV cache supports only head sizes 128 and 192.
 
 [^rubin-nvfp4-kv]: On SM107, NVFP4 KV cache is retained for dense FP4 MLA with
     the TRTLLM attention backend, DSA with a non-mixed KV-cache dtype, MiniMax-M3

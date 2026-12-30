@@ -309,7 +309,7 @@ def test_push_operator_raises_and_latches_on_a_rank_local_failure(monkeypatch) -
     monkeypatch.setattr(push_module, "qkv_qk_rope_push_available", lambda device=None: False)
     with pytest.raises(
         RuntimeError,
-        match=r"cannot run on rank 0: the SM100 CuTe-DSL kernel .* decline_reason .* "
+        match=r"cannot run on rank 0: the CuTe-DSL PUSH kernel .* decline_reason .* "
         r"Restart the worker processes\.$",
     ):
         push(exchanges[0])
@@ -736,13 +736,16 @@ def test_push_kernel_is_compiled_at_load_time_only_where_it_can_run(monkeypatch)
     push_module.run_push(x, x, x, x, x, x, destinations)
     assert requested == [4, destinations]
 
-    # A compile error reaches the caller: a load error on the rank where it happens.
-    def broken(device, size):
-        raise RuntimeError("push kernel compile error")
+    # A compile error reaches the caller: a load error on the rank where it happens. That holds
+    # for an OSError too, which a failing toolchain or kernel cache raises.
+    for error in (RuntimeError, OSError):
 
-    monkeypatch.setattr(push_module, "_get_compiled", broken)
-    with pytest.raises(RuntimeError, match="push kernel compile error"):
-        h3_qkv_qk_norm_rope_push.warm(group_size=2)
+        def broken(device, size, error=error):
+            raise error("push kernel compile error")
+
+        monkeypatch.setattr(push_module, "_get_compiled", broken)
+        with pytest.raises(error, match="push kernel compile error"):
+            h3_qkv_qk_norm_rope_push.warm(group_size=2)
 
 
 def test_h3_attention_layer_pushes_or_projects_locally() -> None:

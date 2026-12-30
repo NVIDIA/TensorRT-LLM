@@ -92,7 +92,7 @@ def _run_group(
         map_selection_,
         mask_packed_logits_,
     )
-    from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import _mqa_logits_pool
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import _run_mqa_logits
     from tensorrt_llm.deep_gemm import fp8_fp4_mqa_logits
 
     first, last, width, keys, p0, p1 = group
@@ -107,8 +107,10 @@ def _run_group(
     row_starts, row_ends, row_lengths, row_widths, zeros = bounds.unbind(0)
     max_seqlen_k = -(-width // 8) * 8
     # no per-SM schedule: the V1 path passes none off SM100 (`_packed_group_schedule`)
-    with _mqa_logits_pool(dev, max_seqlen_k):
-        logits = fp8_fp4_mqa_logits(
+    logits = _run_mqa_logits(
+        dev,
+        max_seqlen_k,
+        lambda: fp8_fp4_mqa_logits(
             (data[first:last], scale[first:last]),
             (kdata, kscale),
             ww[first:last],
@@ -116,7 +118,8 @@ def _run_group(
             row_ends,
             clean_logits=False,
             max_seqlen_k=max_seqlen_k,
-        )
+        ),
+    )
     mask_packed_logits_(logits, valid, row_starts, row_lengths)
     picks = out[first:last]
     if want_cand is not None:

@@ -32,12 +32,13 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     CustomAttentionMask,
 )
+from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 
 from . import registry
 from .combined import CombinedFmha, generation_rows_uniform
-from .interface import Fmha, FmhaPhase, FmhaPrewarmConfig
+from .interface import Fmha, FmhaPhase
 from .phased import PhasedFmha
 from .registry import get_enabled_fmha_lib_classes
 
@@ -135,6 +136,21 @@ def _has_both_phases(metadata: TrtllmAttentionMetadata, forward_args: AttentionF
 _MixedGenerationChoices = tuple[tuple[PhasedFmha, bool], ...]
 
 
+class _ReadOnlyKVCacheInputs(NamedTuple):
+    """Input layout and cache availability of a read-only attention request."""
+
+    query_rank: int
+    query_width: int
+    query_dtype: torch.dtype
+    attention_input_type: AttentionInputType
+    has_key_input: bool
+    has_value_input: bool
+    use_paged_context_fmha: bool
+    has_block_offsets: bool
+    has_pool_pointers: bool
+    has_pool_mapping: bool
+
+
 class _FmhaCacheKey(NamedTuple):
     """Inputs that may vary between requests and change FMHA selection.
 
@@ -148,6 +164,9 @@ class _FmhaCacheKey(NamedTuple):
     # sit next to 1 + K rows, and libraries that slice the tokens into equal rows decline that.
     generation_rows_uniform: bool
     attention_mask_type: AttentionMaskType
+    is_fused_qkv: bool
+    update_kv_cache: bool
+    read_only_kv_inputs: _ReadOnlyKVCacheInputs | None
     has_variable_window: bool
     use_spec_decoding: bool
     has_block_sparse_inputs: bool
@@ -194,8 +213,6 @@ def _is_fmha_cache_enabled() -> bool:
     # Selection policy may differ while tuning (currently for CuTe DSL MLA).
     # Keep all temporary selections out of the serving cache so future FMHAs
     # inherit the same cache boundary.
-    from tensorrt_llm._torch.autotuner import AutoTuner
-
     autotuner = AutoTuner._instance
     return autotuner is None or not autotuner.is_tuning_mode
 
@@ -395,32 +412,14 @@ class FmhaManager:
         # support follows that plan.
         available = tuple(type(fmha) for fmha in self.fmha_libs)
         self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
+        self._paired_mixed_libs_src: list[Fmha] | None = None
+        self._paired_mixed_libs: tuple[PhasedFmha, ...] = ()
         self._layer_idx = getattr(attn, "layer_idx", None)
         # Only a library that serves uniform generation rows alone makes the key check them.
         self._keys_rows_uniform = any(
             getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
         )
         registry.INITIALIZED_FMHA_LIBS.update(available)
-
-    def prewarm(self, config: FmhaPrewarmConfig, attempted: set[type[Fmha]]) -> None:
-        """Try each eligible library once across all local attention layers."""
-        for fmha in self.fmha_libs:
-            fmha_cls = type(fmha)
-            if fmha_cls in attempted:
-                continue
-            try:
-                if not fmha.can_prewarm(config):
-                    continue
-                attempted.add(fmha_cls)
-                fmha.prewarm()
-            except Exception as e:
-                # Optional JIT initialization must not fail startup. An actual
-                # forward retries the build if it selects this library.
-                attempted.add(fmha_cls)
-                logger.warning(
-                    f"{fmha_cls.__name__} prewarm failed; retrying lazily on first use. "
-                    f"{type(e).__name__}: {e}"
-                )
 
     def _announce(self, fmha: Fmha, cache_key: _FmhaCacheKey) -> None:
         # One line per library per layer is enough to tell which kernel
@@ -440,11 +439,17 @@ class FmhaManager:
         q: torch.Tensor,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
+        *,
+        k: torch.Tensor | None = None,
+        v: torch.Tensor | None = None,
     ) -> _FmhaCacheKey:
         """Build the dynamic FMHA cache key for one attention instance.
 
         FMHA cache inputs not represented here must remain invariants for
         the manager lifetime. Constructing a new manager starts a new cache.
+
+        Input form and cache-update flags are keyed independently. Read-only
+        calls also key their query layout and cache metadata availability.
 
         Batch size and generation Q length use ceiling grid buckets based on
         TRTLLM-Gen JIT warmup candidates. Each candidate and its predecessor
@@ -497,12 +502,29 @@ class FmhaManager:
 
         sparse_runtime_params = forward_args.sparse_runtime_params
         block_sparse_inputs = sparse_runtime_params.block_sparse_inputs
+        read_only_kv_inputs: _ReadOnlyKVCacheInputs | None = None
+        if not forward_args.update_kv_cache:
+            read_only_kv_inputs = _ReadOnlyKVCacheInputs(
+                query_rank=q.ndim,
+                query_width=q.shape[-1] if q.ndim else 0,
+                query_dtype=q.dtype,
+                attention_input_type=attention_input_type,
+                has_key_input=k is not None,
+                has_value_input=v is not None,
+                use_paged_context_fmha=metadata.use_paged_context_fmha,
+                has_block_offsets=metadata.kv_cache_block_offsets is not None,
+                has_pool_pointers=metadata.host_kv_cache_pool_pointers is not None,
+                has_pool_mapping=metadata.host_kv_cache_pool_mapping is not None,
+            )
         return _FmhaCacheKey(
             context_batch_size=context_batch_size,
             generation_batch_size=generation_batch_size,
             generation_seq_len_q=generation_seq_len_q,
             generation_rows_uniform=rows_uniform,
             attention_mask_type=attention_mask_type,
+            is_fused_qkv=forward_args.is_fused_qkv,
+            update_kv_cache=forward_args.update_kv_cache,
+            read_only_kv_inputs=read_only_kv_inputs,
             has_variable_window=forward_args.variable_window_token_starts is not None,
             use_spec_decoding=metadata.use_spec_decoding,
             has_block_sparse_inputs=block_sparse_inputs is not None,
@@ -514,11 +536,17 @@ class FmhaManager:
             deferred_prologue=(
                 forward_args.kv_append is not None and forward_args.kv_append.fold is not None
             ),
-            library_plans=tuple(
-                fmha_cls.selection_cache_key(metadata) for fmha_cls in self._planning_libs
+            library_plans=(
+                tuple(fmha_cls.selection_cache_key(metadata) for fmha_cls in self._planning_libs)
+                if self._planning_libs
+                else ()
             ),
-            mixed_generation_rows=tuple(
-                serves for _, serves in self._mixed_generation_choices(metadata, forward_args)
+            mixed_generation_rows=(
+                tuple(
+                    serves for _, serves in self._mixed_generation_choices(metadata, forward_args)
+                )
+                if self._get_paired_mixed_libs()
+                else ()
             ),
         )
 
@@ -535,7 +563,7 @@ class FmhaManager:
         if not _is_fmha_cache_enabled():
             return self._select_uncached(attn, q, k, v, metadata, forward_args)
 
-        cache_key = self._make_cache_key(q, metadata, forward_args)
+        cache_key = self._make_cache_key(q, metadata, forward_args, k=k, v=v)
         fmha = self._cache.get(cache_key)
         if fmha is not None:
             if self._cache_sanity_check_enabled:
@@ -590,18 +618,25 @@ class FmhaManager:
         )
         return self._select_non_mla(attn, q, k, v, metadata, forward_args, declined)
 
+    def _get_paired_mixed_libs(self) -> tuple[PhasedFmha, ...]:
+        if self._paired_mixed_libs_src is not self.fmha_libs:
+            self._paired_mixed_libs_src = self.fmha_libs
+            self._paired_mixed_libs = tuple(
+                fmha
+                for fmha in self.fmha_libs
+                if isinstance(fmha, PhasedFmha) and fmha.pairs_with_whole_batch_context
+            )
+        return self._paired_mixed_libs
+
     def _mixed_generation_choices(
         self, metadata: TrtllmAttentionMetadata, forward_args: AttentionForwardArgs
     ) -> _MixedGenerationChoices:
         """Each library paired with a whole-batch context library and whether it serves the
         generation rows of this batch with both phases (``serves_mixed_generation_rows``)."""
-        if not _has_both_phases(metadata, forward_args):
+        paired = self._get_paired_mixed_libs()
+        if not paired or not _has_both_phases(metadata, forward_args):
             return ()
-        return tuple(
-            (fmha, fmha.serves_mixed_generation_rows(metadata))
-            for fmha in self.fmha_libs
-            if isinstance(fmha, PhasedFmha) and fmha.pairs_with_whole_batch_context
-        )
+        return tuple((fmha, fmha.serves_mixed_generation_rows(metadata)) for fmha in paired)
 
     def _select_non_mla(
         self,

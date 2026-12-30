@@ -4,6 +4,7 @@
 workspaces that died, were recycled or were fenced again, and the stock run_moe takes the backend's staging."""
 
 import weakref
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -17,6 +18,13 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoERunContext
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _local_backend() -> local_mod.TrtllmCutedslMegaMoeLocalNvfp4Impl:
+    impl = local_mod.TrtllmCutedslMegaMoeLocalNvfp4Impl
+    backend = impl.__new__(impl)
+    torch.nn.Module.__init__(backend)
+    return backend
 
 
 class _Fences:
@@ -48,16 +56,20 @@ class _Fences:
     ids=["workspace_died", "recycled_address", "refenced_pairing"],
 )
 def test_fastlaunch_never_replays_a_stale_launch(monkeypatch, invalidate):
-    backend = local_mod.TrtllmCutedslMegaMoeLocalNvfp4Impl.__new__(
-        local_mod.TrtllmCutedslMegaMoeLocalNvfp4Impl
-    )
+    backend = _local_backend()
     backend._fast_launch_enabled = True
     backend._fast_launches = {}
     backend._in_kernel_reduce_buckets = {}
     backend._shared_expert = None
     backend.tactic_autotune = False
     monkeypatch.setattr(backend, "_fast_launch_key", lambda **kw: ("bucket", 128), raising=False)
-    monkeypatch.setattr(backend, "_fast_relaunch", lambda launch, **kw: "replayed", raising=False)
+    events = []
+
+    def replay(launch, **kwargs):
+        events.append("replay")
+        return "replayed"
+
+    monkeypatch.setattr(backend, "_fast_relaunch", replay, raising=False)
     monkeypatch.setattr(megamoe_op, "_MEGAMOE_FENCED_KEYS", set())
     monkeypatch.setattr(megamoe_op, "_MEGAMOE_FENCED_KEY_WS_REFS", {})
     monkeypatch.setattr(local_runner, "local_runner_class", lambda: None)
@@ -90,16 +102,22 @@ def test_fastlaunch_never_replays_a_stale_launch(monkeypatch, invalidate):
     )
     buffers = {name: torch.zeros(4, dtype=torch.uint8) for name in names}
 
-    def launch():
+    def launch(**kwargs):
         return backend._launch_megamoe_kernel(
-            num_tokens=3, hidden=8, output_dtype=torch.bfloat16, launch_max_T=128, **buffers
+            num_tokens=3,
+            hidden=8,
+            output_dtype=torch.bfloat16,
+            launch_max_T=128,
+            **buffers,
+            **kwargs,
         )
 
     assert launch() == "op"
     invalidate(fences)
     assert launch() == "op"
     # The op path fenced the pairing and recorded the launch again.
-    assert launch() == "replayed"
+    assert launch(before_launch=lambda: events.append("before_launch")) == "replayed"
+    assert events == ["before_launch", "replay"]
 
 
 ROWS = 3
@@ -107,9 +125,7 @@ ROWS = 3
 
 def _staging_backend(monkeypatch):
     """The backend on CPU buckets of 8 rows; returns it, its buffers, the launches and the route-staging calls."""
-    impl = local_mod.TrtllmCutedslMegaMoeLocalNvfp4Impl
-    backend = impl.__new__(impl)
-    torch.nn.Module.__init__(backend)
+    backend = _local_backend()
     for name, value in dict(
         _active_launch_max_tokens=None,
         _active_launch_output_dtype=None,
@@ -130,9 +146,12 @@ def _staging_backend(monkeypatch):
         quant_method=object(),
         layer_load_balancer=None,
         hidden_size=64,
+        intermediate_size_per_partition=128,
+        expert_size_per_partition=2,
         _launch_buffers={},
         _last_staged_T={},
         _pad_mask=None,
+        apply_topk_in_fc1=False,
     ).items():
         setattr(backend, name, value)
     bufs = mm._MegaMoeBuffers(
@@ -144,17 +163,13 @@ def _staging_backend(monkeypatch):
         peer_offsets=(0,),
         topk_idx_local=torch.zeros(8, 2, dtype=torch.int32),
     )
-    launches, stage_calls = [], []
+    launches = []
     backend._build_buffers = lambda **kw: bufs
     backend._build_weight_view = lambda: None
     backend._launch_megamoe_kernel = lambda **kw: launches.append(kw)
-    monkeypatch.setattr(
-        torch.ops.trtllm,
-        "megamoe_stage_routes",
-        lambda *args, **kw: stage_calls.append(args),
-        raising=False,
-    )
-    return backend, bufs, launches, stage_calls
+    stage_routes = Mock(wraps=torch.ops.trtllm.megamoe_stage_routes)
+    monkeypatch.setattr(torch.ops.trtllm, "megamoe_stage_routes", stage_routes)
+    return backend, bufs, launches, stage_routes.call_args_list
 
 
 def _run(backend, ids, weights, x, x_sf):
@@ -184,6 +199,30 @@ def test_run_moe_stages_inputs_the_seat_did_not_write(monkeypatch):
     x = torch.full((ROWS, 32), 7, dtype=torch.uint8)
     x_sf = torch.full((ROWS, 4), 5, dtype=torch.uint8)
     ids = torch.ones(ROWS, 2, dtype=torch.int32)
-    _run(backend, ids, torch.ones(ROWS, 2), x, x_sf)
+    weights = torch.ones(ROWS, 2)
+    # Reject the mask before staging and discard it so the next launch can proceed.
+    backend.set_pad_mask(torch.ones(ROWS + 1, dtype=torch.uint8))
+    with pytest.raises(ValueError, match=rf"pad mask has {ROWS + 1} rows, the launch {ROWS}"):
+        _run(backend, ids, weights, x, x_sf)
+    assert not stage_calls and not launches
+    _run(backend, ids, weights, x, x_sf)
     assert len(stage_calls) == 1 and len(launches) == 1
     assert torch.equal(bufs.activation[:ROWS], x) and torch.equal(bufs.activation_sf[:ROWS], x_sf)
+
+
+def test_local_runner_requires_complete_router_logits() -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.moe.fused_moe.moe_scheduler import FusedCommMoEScheduler
+
+    # The stock backend would accept partial logits with route-quant fusion enabled.
+    backend = _local_backend()
+    backend._fuses_route_quant = True
+    moe = SimpleNamespace(
+        backend=backend,
+        layer_load_balancer=None,
+        apply_router_weight_on_input=False,
+        _using_dynamic_load_balancer=lambda: False,
+        _load_balancer_uses_replica_plan=lambda: False,
+    )
+    assert not FusedCommMoEScheduler(moe).routes_from_logit_partials(None)

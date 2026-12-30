@@ -32,9 +32,17 @@ Attention:
 import torch
 
 from ... import target
-from ...constants import DEFAULT_QK, HEAD_DIM, key_tiles, qk_channels, qk_row_bytes, qk_scale_atoms
+from ...constants import (
+    DEFAULT_QK,
+    HEAD_DIM,
+    Lens,
+    key_tiles,
+    qk_channels,
+    qk_row_bytes,
+    qk_scale_atoms,
+)
 from ...inputs import Compensation
-from ...runtime import Layout
+from ...runtime import Layout, k_mean_buffer
 from . import launch, prep
 
 
@@ -69,6 +77,8 @@ def layout(
         "v8_scale": (torch.float32, (1,)),
         **prep.scratch(b, s, sk, h, rank, bases, qk, qk_smoothing),
         **launch.scratch(b, s, sk, h, nsm),
+        # last: the other buffers keep their offsets with and without it
+        **k_mean_buffer(b, h, qk_smoothing),
     }
 
 
@@ -77,7 +87,7 @@ def prepare(
     k: torch.Tensor,
     v: torch.Tensor,
     buffers: dict[str, torch.Tensor],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
     qk: str = DEFAULT_QK,
 ) -> None:
@@ -93,13 +103,14 @@ def attention(
     o: torch.Tensor,
     sk: int,
     rank: tuple[int, int],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     rescale_threshold: float,
     qk: str = DEFAULT_QK,
+    lse: torch.Tensor | None = None,
 ) -> None:
     """Run the attention of this kernel into BF16 o on the buffers that prepare filled; sk: the sequence length of k
-    and v; lens: those prepare took."""
-    launch.run(buffers, o, sk, _channels(rank, qk), lens, rescale_threshold, qk)
+    and v; lens: those prepare took; lse: None, or FP32 [B, SQ, H] for the log2 LSE of every query row."""
+    launch.run(buffers, o, sk, _channels(rank, qk), lens, rescale_threshold, qk, lse)
 
 
 basis = prep.basis

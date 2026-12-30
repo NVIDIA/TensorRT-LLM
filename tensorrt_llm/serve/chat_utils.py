@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import secrets
 import string
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import (Any, Callable, Coroutine, Dict, Iterable, List, Literal,
-                    Optional, Tuple, TypeAlias, TypedDict, Union, cast)
+from typing import (Any, Awaitable, Callable, Coroutine, Dict, Iterable, List,
+                    Literal, Optional, Tuple, TypeAlias, TypedDict, Union, cast)
 
 from openai.types.chat import ChatCompletionContentPartImageParam
 from openai.types.chat import \
@@ -20,18 +21,17 @@ from transformers import AutoConfig
 from typing_extensions import Required
 
 from tensorrt_llm.inputs import (ContentFormat, ConversationMessage,
-                                 MultimodalData, MultimodalDataTracker,
-                                 async_load_base64_tensor)
+                                 MultimodalData, MultimodalDataTracker)
 from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
-                                          is_local_media_url)
+                                          ImageMediaIO, is_local_media_url)
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
+from tensorrt_llm.inputs.tensor_payload import async_load_base64_tensor_sized
 from tensorrt_llm.inputs.utils import (NATIVE_MISTRAL_MODEL_TYPES,
                                        apply_mm_placeholders,
                                        close_pending_loads)
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.prompt_embeds import (PROMPT_EMBEDS_PART_TYPE,
                                               ChatPromptEmbedsPart,
                                               new_chat_part)
@@ -111,7 +111,6 @@ VALID_MESSAGE_CONTENT_MM_PART_TYPES = frozenset([
 ])
 
 MM_EMBEDS_MAX_BYTES_ENV = "TRTLLM_MM_EMBEDS_MAX_BYTES"
-DEFAULT_MM_EMBEDS_MAX_BYTES = 256 * 1024 * 1024
 # Rejects malformed tensors while leaving room for real projector outputs,
 # deepstack levels included, and keeps their sums far inside float16's range.
 # It does not make untrusted embeddings safe: rows crafted within it can still
@@ -153,28 +152,16 @@ MM_PARSER_MAP: dict[str, Callable[[ChatCompletionContentPartParam], Union[
     }
 
 
-def mm_embeds_max_bytes() -> int:
-    """Return the per-request limit on decoded image/video embedding bytes."""
-    value = envs.TRTLLM_MM_EMBEDS_MAX_BYTES
-    if value is None:
-        return DEFAULT_MM_EMBEDS_MAX_BYTES
-    limit = int(value)
-    if limit <= 0:
-        raise ValueError(
-            f"{MM_EMBEDS_MAX_BYTES_ENV} must be positive, got {value!r}")
-    return limit
-
-
 def _parse_embeds_part(
         part_type: str, content: Any,
         mm_data_tracker: MultimodalDataTracker) -> Coroutine[Any, Any, Any]:
     """Validate an embeddings part and return the coroutine that decodes it.
 
-    The base64 length of every embeddings part in the request, at least
-    64 KiB a part, is charged against `mm_embeds_max_bytes()` before anything
-    is decoded, and decoding runs off the event loop, at most 8 parts of a
-    request at once; the decoder returns no tensor larger than its
-    archive, so this bounds the decoded tensors too. A part with metadata
+    Every embeddings part in the request is charged against the server's
+    `embeds_max_bytes`, at least 64 KiB a part. Its base64 length, less line
+    breaks, is an estimate checked before decoding. Its decoded archive is
+    then charged. Decoding runs off the event loop, at most 8 parts
+    of a request at once. A part with metadata
     yields the `{"mm_embeddings": tensor, **metadata}` item the LLM API takes
     in `multi_modal_embeddings`; a part without metadata yields the tensor.
     """
@@ -195,7 +182,7 @@ def _parse_embeds_part(
         key: value
         for key, value in content.items() if key != "data" and value is not None
     }
-    max_bytes = mm_embeds_max_bytes()
+    max_bytes = mm_data_tracker.multimodal_server_config.embeds_max_bytes
     mm_data_tracker.charge_embedding_payload(
         len(data),
         max_bytes,
@@ -205,9 +192,15 @@ def _parse_embeds_part(
 
     async def decode() -> Any:
         async with slots:
-            tensor = await async_load_base64_tensor(data,
-                                                    max_bytes=max_bytes,
-                                                    max_abs=_MM_EMBEDS_MAX_ABS)
+            tensor, archive_bytes = await async_load_base64_tensor_sized(
+                data, max_bytes=max_bytes, max_abs=_MM_EMBEDS_MAX_ABS)
+        # The whole decoded archive, which holds the whole storage even under
+        # a smaller view of it.
+        mm_data_tracker.charge_decoded_embedding(
+            archive_bytes,
+            max_bytes,
+            setting=MM_EMBEDS_MAX_BYTES_ENV,
+            min_part_bytes=_MM_EMBEDS_MIN_PART_BYTES)
         if not metadata:
             return tensor
         return {"mm_embeddings": tensor, **metadata}
@@ -246,7 +239,7 @@ async def _load_request_media(media_io: BaseMediaIO, url: str) -> Any:
     """
     if is_local_media_url(url):
         return await media_io.async_load_allowed_local_file(url)
-    return await media_io.async_load(url)
+    return await media_io.with_base64_limit().async_load(url)
 
 
 def _parse_chat_message_content_mm_part(
@@ -291,6 +284,9 @@ def parse_chat_message_content_part(
         image_io = _make_media_io("image",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
+        if isinstance(image_io, ImageMediaIO):
+            # The image is identified by its encoded bytes.
+            image_io = image_io.sourced()
         return MultimodalData(modality="image",
                               data=_load_request_media(image_io, str_content),
                               is_embedding=False)
@@ -305,7 +301,7 @@ def parse_chat_message_content_part(
         str_content = cast(str, content)
         video_io = _make_media_io("video",
                                   mm_data_tracker._multimodal_server_config,
-                                  mm_data_tracker.request_media_io_kwargs)
+                                  mm_data_tracker.video_media_io_kwargs())
         return MultimodalData(modality="video",
                               data=_load_request_media(video_io, str_content),
                               is_embedding=False)
@@ -333,9 +329,10 @@ def parse_chat_message_content_part(
         audio_io = _make_media_io("audio",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs)
-        return MultimodalData(modality="audio",
-                              data=audio_io.async_load(audio_url),
-                              is_embedding=False)
+        return MultimodalData(
+            modality="audio",
+            data=audio_io.with_base64_limit().async_load(audio_url),
+            is_embedding=False)
 
     raise NotImplementedError(f"Unknown part type: {part_type}")
 
@@ -627,6 +624,8 @@ def parse_chat_messages_coroutines(
     model_type_override: Optional[str] = None,
     resolve_media: bool = True,
     prompt_embeds_parts: Optional[list[ChatPromptEmbedsPart]] = None,
+    processor: Any = None,
+    mm_processor_kwargs: Optional[dict[str, Any]] = None,
 ) -> Tuple[List[ConversationMessage], Coroutine[Any, Any, tuple[Optional[Dict[
         str, List[Any]]], Optional[Dict[str, List[Any]]]]], list[dict[str,
                                                                       int]]]:
@@ -640,8 +639,9 @@ def parse_chat_messages_coroutines(
         messages: Chat messages with text or multimodal parts.
         model_config: HF `AutoConfig`; selects the model's placeholder
             strategy via `MULTIMODAL_PLACEHOLDER_REGISTRY`.
-        multimodal_server_config: Server-level multimodal config
-            (e.g. `--media_io_kwargs`); defaults to empty.
+        multimodal_server_config: Server-level multimodal config: the
+            `--media_io_kwargs` decode options and the embeddings byte limit.
+            None means no decode options and the default 256 MiB limit.
         request_media_io_kwargs: Per-request override merged per
             modality with the server default via `BaseMediaIO.create`.
         model_type_override: The model type to parse for, for a caller that
@@ -667,7 +667,9 @@ def parse_chat_messages_coroutines(
         model_type,
         multimodal_server_config,
         request_media_io_kwargs=request_media_io_kwargs,
-        charge_embeddings=resolve_media)
+        charge_embeddings=resolve_media,
+        processor=processor if resolve_media else None,
+        mm_processor_kwargs=mm_processor_kwargs)
 
     # Determine content format to decide placeholder strategy.
     #
@@ -713,6 +715,7 @@ def parse_chat_messages_coroutines(
             msg_placeholder_counts = {}
             # Items added from here on are this message's.
             placeholder_order_start = mm_data_tracker.num_items()
+            mm_data_tracker.next_message()
             if parsed_msg["media"]:
                 for mdata in parsed_msg["media"]:
                     placeholder = mm_data_tracker.add_data(
@@ -749,6 +752,44 @@ def parse_chat_messages_coroutines(
                     if resolve_media else mm_data_tracker.discard_all_async())
     return (conversation, mm_coroutine, mm_placeholder_counts,
             mm_data_tracker.item_order())
+
+
+def conversation_media(
+        conversation: List[ConversationMessage]) -> List[MultimodalData]:
+    """The media items of a parsed conversation, in message order."""
+    return [
+        item for message in conversation for item in message.get("media") or ()
+    ]
+
+
+def close_media_loads(conversation: List[ConversationMessage],
+                      mm_coroutine: Awaitable[Any]) -> None:
+    """Close the media loads of a parsed request before any has started.
+
+    For a caller that rejects the request without awaiting `mm_coroutine`.
+    Each item's load is a coroutine that only `mm_coroutine` starts, so
+    closing them loads and decodes nothing, and Python reports none of them
+    as never awaited.
+    """
+    if asyncio.iscoroutine(mm_coroutine):
+        mm_coroutine.close()
+    for item in conversation_media(conversation):
+        if asyncio.iscoroutine(item["data"]):
+            item["data"].close()
+
+
+def reject_mixed_media(conversation: List[ConversationMessage],
+                       mm_coroutine: Awaitable[Any]) -> None:
+    """Reject raw media mixed with embeddings before loading either."""
+    is_embedding = {
+        item["is_embedding"]
+        for item in conversation_media(conversation)
+    }
+    if is_embedding == {True, False}:
+        close_media_loads(conversation, mm_coroutine)
+        raise ValueError(
+            "Passing 'multi_modal_data' and 'multi_modal_embeddings' at the same time is not supported."
+        )
 
 
 def make_tool_call_id(id_type: str = "random", func_name=None, idx=None):

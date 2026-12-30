@@ -40,6 +40,10 @@ from tensorrt_llm._torch.pyexecutor.request_utils import partition_context_for_h
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+from tensorrt_llm._torch.speculative.interface import (
+    FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
+    SpeculativeDecodingMode,
+)
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings import executor as trtllm
 from tensorrt_llm.bindings.executor import (
@@ -305,6 +309,24 @@ def test_sync_receive_counts_cp_timeout_on_both_ranks(sync_mode, local_timeout) 
 
     assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
     assert h.coordinator.transfer_outcomes == (0, 0, 1)
+
+
+def test_sync_receive_timeout_spans_tp_and_cp(sync_mode) -> None:
+    """A timeout in one CP group must stop the same request in every TP shard."""
+    group = FakeDistGroup(world_size=4, tp_size=2, cp_size=2)
+    ranks = [CoordinatorHarness(dist=group.rank(rank)) for rank in range(group.world_size)]
+    admitted = [[_gen_init(h, 1), _gen_init(h, 2)] for h in ranks]
+    ranks[0].transceiver.script_sync_recv(admitted[0][0], "error")
+    admitted[0][0].py_kv_transfer_timed_out = True
+
+    group.run(lambda rank: ranks[rank].coordinator.receive_gen_init(admitted[rank]))
+
+    for h, (failed, received) in zip(ranks, admitted, strict=True):
+        assert h.effects.failed == [(_GEN_ERROR_MSG, [failed], False)]
+        assert failed.state == LlmRequestState.DISAGG_TRANS_ERROR
+        assert failed.py_kv_transfer_timed_out
+        assert received.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+        assert h.coordinator.transfer_outcomes == (1, 0, 1)
 
 
 def test_sync_receive_failed_on_a_cp_peer_under_adp_reaches_the_synced_vote(sync_mode) -> None:
@@ -781,26 +803,33 @@ def test_receive_tail_prepares_the_batch_before_finishing_each_request() -> None
 
 
 @pytest.mark.parametrize(
-    "rejection, ctx_drafts, expected, onehot, temperature",
+    "mode, rejection, ctx_drafts, expected, temperature",
     [
-        (False, [5], [5, 0, 0], False, 1.0),  # a narrower context server: padded
-        (True, [5, 6, 7], [5, 6, 7], True, 1.0),  # rejection: drafts kept on the one-hot row
-        (True, [5], [5, 0, 0], True, 0.0),  # rejection, greedy request: drafts kept, padded
+        (SpeculativeDecodingMode.MTP, False, [5], [5, 0, 0], 1.0),
+        (SpeculativeDecodingMode.MTP, True, [5, 6, 7], [5, 6, 7], 1.0),
+        (SpeculativeDecodingMode.MTP, True, [5], [5, 0, 0], 0.0),
+        (SpeculativeDecodingMode.MTP, True, None, [0, 0, 0], 1.0),
+        (SpeculativeDecodingMode.DFLASH, False, [5, 6, 7], [5, 6, 7], 1.0),
+        (SpeculativeDecodingMode.SA, False, [0, 0, 0], [0, 0, 0], 1.0),
     ],
 )
 def test_receive_tail_sets_the_first_draft_tokens(
-    rejection, ctx_drafts, expected, onehot, temperature
+    mode: SpeculativeDecodingMode,
+    rejection: bool,
+    ctx_drafts: list[int] | None,
+    expected: list[int],
+    temperature: float,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The first step's draft tokens of a received request, through the receive tail: the
-    context server's drafts padded to this server's width. Under rejection sampling they are
-    verified against the one-hot placeholder row (no proposal row exists on this server),
-    which is exact for any fixed draft token."""
+    """Keep received IDs and use natural acceptance even for a full handoff."""
+    monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2")
     h = CoordinatorHarness()
     events = []
     executor = _executor_over(h.coordinator, events)
     executor.enable_spec_decode = True
     executor.model_engine = SimpleNamespace(
-        spec_config=SimpleNamespace(use_rejection_sampling=rejection), max_total_draft_tokens=3
+        spec_config=SimpleNamespace(use_rejection_sampling=rejection, spec_dec_mode=mode),
+        max_total_draft_tokens=3,
     )
     request = _GenRequest(
         1,
@@ -816,7 +845,9 @@ def test_receive_tail_sets_the_first_draft_tokens(
     executor._prepare_disagg_gen_transmission_complete(_batch(request))
 
     assert request.py_draft_tokens == expected
-    assert getattr(request, "py_needs_onehot_draft_probs", False) is onehot
+    assert request.py_real_draft_len == 0
+    assert request.py_received_draft_len == len(ctx_drafts or [])
+    assert getattr(request, "py_needs_onehot_draft_probs", False) is rejection
     assert request.new_tokens == [(41, 0)]
 
 

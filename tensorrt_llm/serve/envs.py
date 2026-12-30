@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     # The type each ``envs.NAME`` read returns, one line per declared variable.
     # Deployment switches.
     TRTLLM_SERVER_DISABLE_GC: bool
+    TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT: Optional[int]
     TRTLLM_DISAGG_SERVER_DISABLE_GC: bool
     TRTLLM_RESPONSES_API_DISABLE_STORE: bool
     TRTLLM_RUNTIME_CONTROL_API_KEY: Optional[str]
@@ -63,11 +64,13 @@ if TYPE_CHECKING:
     TRTLLM_KVCACHE_TIME_OUTPUT_PATH: str
     TRTLLM_KIMI_PARAM_POLICY: bool
     TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR: bool
+    TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT: bool
     TRTLLM_DISAGG_NO_RETRY: bool
     TRTLLM_DISAGG_BENCHMARK_GEN_ONLY: bool
     TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT: float
     TRTLLM_DISAGG_COORDINATOR_PORT: Optional[int]
     TRTLLM_DISAGG_COORDINATOR_UDS: bool
+    TRTLLM_DISAGG_LOCAL_GENERATION: bool
     TLLM_FRONTEND_READY_TIMEOUT: float
     TRTLLM_ANTHROPIC_BATCH_CONCURRENCY: Optional[str]
     TRTLLM_ANTHROPIC_BATCH_MAX_RETAINED: Optional[str]
@@ -99,6 +102,7 @@ if TYPE_CHECKING:
     TRTLLM_MM_EMBEDS_MAX_BYTES: Optional[str]
     TRTLLM_PROMPT_EMBEDS_MAX_BYTES: Optional[str]
     TLLM_TORCH_PROFILER_DIR: Optional[str]
+    TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE: Optional[str]
     # Launcher-internal variables.
     TRTLLM_DISAGG_CONFIG_FILE: str
     TRTLLM_DISAGG_COORDINATOR_URL: str
@@ -110,7 +114,9 @@ if TYPE_CHECKING:
     TRTLLM_DISAGG_WORKER_PROCESS_ID: str
     TLLM_DISAGG_INSTANCE_IDX: Optional[str]
     TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT: Optional[str]
+    TLLM_DISAGG_COLOCATED_INSTANCES: Optional[str]
     TLLM_EXECUTOR_ATTACH_INFO: bool
+    TLLM_REMOTE_FRONTEND_ATTACHED: bool
     TLLM_EXECUTOR_FRONTEND_ID: int
     TLLM_FRONTEND_READY_FD: Optional[str]
     TLLM_FRONTEND_AFFINITY_FD: Optional[str]
@@ -188,6 +194,16 @@ _DEPLOY: tuple[EnvVar, ...] = (
             "the server is up."
         ),
         also_read_by=("tensorrt_llm/grpc/openengine/server.py",),
+    ),
+    EnvVar(
+        "TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT",
+        "deploy",
+        _optional_int("TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT"),
+        default="unset (5 seconds)",
+        description=(
+            "Idle HTTP keep-alive timeout in seconds for OpenAI servers, including disaggregated "
+            "workers. Set a positive integer. The disaggregated frontend uses server_keep_alive_timeout."
+        ),
     ),
     EnvVar(
         "TRTLLM_DISAGG_SERVER_DISABLE_GC",
@@ -269,6 +285,17 @@ _DEPLOY: tuple[EnvVar, ...] = (
         ),
     ),
     EnvVar(
+        "TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT",
+        "deploy",
+        _flag("TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT", "0"),
+        default="0",
+        description=(
+            "Set to 1 to require protected KV transfers and enable context-first "
+            "cancellation on supported workers."
+        ),
+        also_read_by=("tensorrt_llm/_torch/disaggregation/kv_cache_transceiver.py",),
+    ),
+    EnvVar(
         "TRTLLM_DISAGG_NO_RETRY",
         "deploy",
         _flag("TRTLLM_DISAGG_NO_RETRY", "0"),
@@ -321,6 +348,16 @@ _DEPLOY: tuple[EnvVar, ...] = (
         description=(
             "Whether the co-located fleet reaches the coordinator over a Unix domain socket (1) "
             "or TCP (any other value)."
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_DISAGG_LOCAL_GENERATION",
+        "deploy",
+        _flag("TRTLLM_DISAGG_LOCAL_GENERATION", "0"),
+        default="0",
+        description=(
+            "Allow context-first workers on the implicit Unix socket fleet to dispatch to "
+            "one static unweighted generation server without coordinator reservations."
         ),
     ),
     EnvVar(
@@ -636,6 +673,23 @@ _DEPLOY: tuple[EnvVar, ...] = (
         ),
         also_read_by=("tensorrt_llm/_torch/pyexecutor/profiling.py",),
     ),
+    EnvVar(
+        "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE",
+        "deploy",
+        _raw("TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"),
+        default=(
+            "unset ('auto' for trtllm-serve; '0' for co-located disaggregated MPI workers and "
+            "direct ModelLoader)"
+        ),
+        description=(
+            "Checkpoint page-cache release mode ('0', '1', or 'auto') forwarded by trtllm-serve "
+            "via env_overrides so MPI workers share the effective policy."
+        ),
+        also_read_by=(
+            "tensorrt_llm/_torch/pyexecutor/model_loader.py",
+            "tests/integration/defs/perf/test_perf_sanity.py",
+        ),
+    ),
 )
 
 _INTERNAL: tuple[EnvVar, ...] = (
@@ -723,6 +777,17 @@ _INTERNAL: tuple[EnvVar, ...] = (
         description="1 when the relaunched MPI worker serves through a remote MPI session client.",
     ),
     EnvVar(
+        "TLLM_DISAGG_COLOCATED_INSTANCES",
+        "internal",
+        _raw("TLLM_DISAGG_COLOCATED_INSTANCES"),
+        default="unset",
+        description=(
+            "Set to '1' by the disaggregated MPI leader when another disaggregated server "
+            "instance shares a physical host with this instance, opting launch_server out of "
+            "auto page-cache release unless overridden."
+        ),
+    ),
+    EnvVar(
         "TLLM_EXECUTOR_ATTACH_INFO",
         "internal",
         lambda: os.getenv("TLLM_EXECUTOR_ATTACH_INFO") is not None,
@@ -736,6 +801,17 @@ _INTERNAL: tuple[EnvVar, ...] = (
         also_read_by=(
             "tensorrt_llm/llmapi/engine_client/executor.py",
             "tensorrt_llm/llmapi/llm.py",
+        ),
+    ),
+    EnvVar(
+        "TLLM_REMOTE_FRONTEND_ATTACHED",
+        "internal",
+        _flag("TLLM_REMOTE_FRONTEND_ATTACHED", "0"),
+        default="0",
+        description=(
+            "The multi-frontend launcher sets this to '1' for attached frontends under "
+            "TLLM_ENGINE_ENDPOINT. Child frontends then connect to the remote engine directly "
+            "without classic IPC attach info."
         ),
     ),
     EnvVar(

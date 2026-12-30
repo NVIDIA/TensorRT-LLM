@@ -21,9 +21,9 @@ target sampling (including ``_apply_force_accepted_tokens``). Outputs are bit-id
 * ``accepted_tokens[b, j]`` = target token ``j`` of generation request ``b`` (context requests: column 0
   only, the other columns are left untouched);
 * ``num_accepted_tokens[b]`` = 1 + number of leading draft tokens equal to the target tokens;
-* with a forced acceptance value ``f`` (``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS``) the generation
-  rows take ``min(int(f) + 1 + (pool[(counter' * C + slot * S) & (P - 1)] < frac(f)), k + 1)`` with
-  ``counter' = counter + 1`` stored back (fixed-seed pool, device counter: every TP rank draws the same).
+* With ``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`` set to ``f``, rows with real drafts take
+  ``min(int(f) + 1 + (pool[(counter' * C + slot * S) & (P - 1)] < frac(f)), k + 1)``.
+  Every TP rank uses the same pool and advances the device counter to ``counter' = counter + 1``.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ def _strict_accept_rows(
     num_accepted_ptr,  # [batch] int32 out
     pool_ptr,  # [POOL] float32 forced-acceptance pool
     counter_ptr,  # [1] int64 forced-acceptance counter (bumped in place)
+    real_rows_ptr,  # [num_gens] bool or None to force every generation row
     num_contexts,
     num_gens,
     accepted_stride,
@@ -76,8 +77,7 @@ def _strict_accept_rows(
     cols = tl.arange(0, BLOCK_K)
     col_ok = cols < (K + 1)
     draft_col_ok = cols < K
-    if FORCE == 2:
-        counter = tl.load(counter_ptr) + 1
+    counter = tl.load(counter_ptr) + 1 if FORCE == 2 else 0
     for g0 in range(0, num_gens, BLOCK_B):
         g = g0 + tl.arange(0, BLOCK_B)
         g_ok = g < num_gens
@@ -92,7 +92,14 @@ def _strict_accept_rows(
             tgt.to(tl.int32),
             mask=g_ok[:, None] & col_ok[None, :],
         )
-        if FORCE == 0:
+        if FORCE == 2:
+            idx = (counter * COUNTER_STRIDE + g.to(tl.int64) * SLOT_STRIDE) & POOL_MASK
+            rnd = tl.load(pool_ptr + idx, mask=g_ok, other=1.0)
+            extra = (rnd < frac).to(tl.int32)
+            n_acc = tl.minimum(BASE_TOTAL + extra, MAX_TOTAL)
+        else:
+            n_acc = tl.full([BLOCK_B], BASE_TOTAL, tl.int32)
+        if FORCE == 0 or real_rows_ptr is not None:
             drf = tl.load(
                 draft_ptr + g[:, None] * K + cols[None, :],
                 mask=g_ok[:, None] & draft_col_ok[None, :],
@@ -101,14 +108,12 @@ def _strict_accept_rows(
             match = (drf.to(tl.int64) == tgt.to(tl.int64)) & draft_col_ok[None, :]
             # leading matches = index of the first mismatch among the K draft columns
             first_miss = tl.min(tl.where(match, BLOCK_K, cols[None, :]), axis=1)
-            n_acc = 1 + tl.minimum(first_miss, K)
-        elif FORCE == 1:
-            n_acc = tl.full([BLOCK_B], BASE_TOTAL, tl.int32)
-        else:
-            idx = (counter * COUNTER_STRIDE + g.to(tl.int64) * SLOT_STRIDE) & POOL_MASK
-            rnd = tl.load(pool_ptr + idx, mask=g_ok, other=1.0)
-            extra = (rnd < frac).to(tl.int32)
-            n_acc = tl.minimum(BASE_TOTAL + extra, MAX_TOTAL)
+            natural = 1 + tl.minimum(first_miss, K)
+            if FORCE == 0:
+                n_acc = natural
+            else:
+                real = tl.load(real_rows_ptr + g, mask=g_ok, other=False)
+                n_acc = tl.where(real, n_acc, natural)
         tl.store(num_accepted_ptr + rows, n_acc.to(tl.int32), mask=g_ok)
     if FORCE == 2:
         tl.store(counter_ptr, counter)
@@ -123,6 +128,7 @@ def _strict_accept_kernel(
     num_accepted_ptr,
     pool_ptr,
     counter_ptr,
+    real_rows_ptr,
     num_contexts,
     num_gens,
     accepted_stride,
@@ -144,6 +150,7 @@ def _strict_accept_kernel(
         num_accepted_ptr,
         pool_ptr,
         counter_ptr,
+        real_rows_ptr,
         num_contexts,
         num_gens,
         accepted_stride,
@@ -197,6 +204,7 @@ def _sample_accept_kernel(
     num_accepted_ptr,
     pool_ptr,
     counter_ptr,
+    real_rows_ptr,
     num_contexts,
     num_gens,
     accepted_stride,
@@ -270,6 +278,7 @@ def _sample_accept_kernel(
             num_accepted_ptr,
             pool_ptr,
             counter_ptr,
+            real_rows_ptr,
             num_contexts,
             num_gens,
             accepted_stride,
@@ -310,6 +319,7 @@ def sample_and_strict_accept(
     batch_size: int,
     force: Optional[tuple] = None,
     channel: int = 1,
+    real_draft_rows: Optional[torch.Tensor] = None,
 ) -> Optional[tuple]:
     """``seed += 1``, ``exchange.argmax_logits(logits, ..., seed=seed)`` (four-draws Gumbel) and
     ``fused_strict_accept`` of its tokens in one launch, with the same outputs: ``(accepted_tokens,
@@ -365,6 +375,7 @@ def sample_and_strict_accept(
         num_accepted,
         pool,
         counter,
+        real_draft_rows,
         num_contexts,
         num_gens,
         accepted.stride(0),
@@ -399,9 +410,11 @@ def fused_strict_accept(
     num_contexts: int,
     batch_size: int,
     force: Optional[tuple] = None,
+    real_draft_rows: Optional[torch.Tensor] = None,
 ) -> tuple:
     """``(accepted_tokens [batch, K + 1] int32, num_accepted_tokens [batch] int32)``.
 
+    Only rows marked in ``real_draft_rows`` use forced counts. None selects all generation rows.
     ``draft_tokens``: [num_gens, K]. ``force``: None (natural acceptance) or
     ``(base_total, max_total, frac, pool, counter, counter_stride, slot_stride, pool_size)`` of the
     forced acceptance (``frac == 0`` or ``base_total == max_total`` = deterministic base only)."""
@@ -424,6 +437,7 @@ def fused_strict_accept(
         num_accepted,
         pool,
         counter,
+        real_draft_rows,
         num_contexts,
         num_gens,
         accepted.stride(0),

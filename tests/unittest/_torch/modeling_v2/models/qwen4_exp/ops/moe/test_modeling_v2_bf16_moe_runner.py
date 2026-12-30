@@ -19,6 +19,7 @@ import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner
 from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import Bf16MoERunner as _TunableRunner
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.bf16_moe_runner import (
     ACT_SWIGLU,
     ROUTING_RENORMALIZE,
@@ -38,8 +39,8 @@ from _validating import (  # noqa: E402,F401 — path above; fixture by name
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="bf16_moe_runner is certified on sm_103 only",
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"bf16_moe_runner is certified on {archs.served_names()} only",
 )
 
 DEV = "cuda"

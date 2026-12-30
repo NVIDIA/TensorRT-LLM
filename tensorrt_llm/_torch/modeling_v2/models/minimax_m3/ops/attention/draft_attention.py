@@ -28,15 +28,16 @@ class DraftAttentionBase(OpWrapper):
 
 
 class GroupedDraftAttentionBase(DraftAttentionBase):
-    def reference(self, backend, qkv: torch.Tensor, metadata) -> torch.Tensor:
-        """The call's [num_tokens, q heads x 128] output, in ``qkv``'s dtype.
+    note = """
+    The reference computes causal attention in float64. Non-paged prefill uses the packed
+    BF16 input. Paged prefill and generation use the dequantized FP8 cache after the append.
+    """
 
-        Query token ``j`` of request ``r`` sits at position ``cached_r + j`` (the metadata's cached lengths) and
-        attends positions up to it. Its Q is rotated here; every K / V row, the step's own included, is read from
-        the drafter layer's paged cache at the slots the metadata's KV cache manager holds, so this is evaluated
-        after the call (whose roped, quantized append it then reads back; the test checks that append itself).
-        Mirrors grouped KV heads (query head h reads KV head h // (heads / kv heads); two per rank at tp2) and
-        un-scaled NeoX RoPE, the drafter's configuration.
+    def reference(self, backend, qkv: torch.Tensor, metadata) -> torch.Tensor:
+        """Compute the live attention rows from the original QKV and the updated cache.
+
+        Non-paged prefill rotates Q and K from the input. The cache already contains
+        rotated keys for paged prefill and generation, so only Q needs rotation there.
         """
         manager = metadata.kv_cache_manager
         layer = backend.layer_idx
@@ -61,40 +62,44 @@ class GroupedDraftAttentionBase(DraftAttentionBase):
             -torch.arange(0, rot, 2, dtype=torch.float64, device=device) / rot
         )
         pool = manager.get_buffers(layer, "HND")
-        q = qkv[:total, : heads * dim].to(torch.float64).reshape(total, heads, dim)
+        packed = qkv[:total].reshape(total, heads + 2 * kv_heads, dim)
         out = torch.zeros(total, heads, dim, dtype=torch.float64, device=device)
         first = 0
         for row, request_id in enumerate(list(metadata.request_ids)[:num_seqs]):
             n, length = (qlens[row], cached[row] + qlens[row])
-            pages = torch.tensor(
-                manager.get_batch_cache_indices([request_id], layer_idx=layer)[0][
-                    : (length + page - 1) // page
-                ],
-                dtype=torch.int64,
-                device=device,
-            )
-            keys = (
-                pool[pages, 0]
-                .to(torch.float64)
-                .transpose(0, 1)
-                .reshape(kv_heads, -1, dim)[:, :length]
-                * kv_scale
-            )
-            values = (
-                pool[pages, 1]
-                .to(torch.float64)
-                .transpose(0, 1)
-                .reshape(kv_heads, -1, dim)[:, :length]
-                * kv_scale
-            )
-            keys = keys.repeat_interleave(group, dim=0)
-            values = values.repeat_interleave(group, dim=0)
+            use_packed = row < metadata.num_contexts and not metadata.use_paged_context_fmha
+            step = packed[first : first + n]
+            qk_heads = heads + kv_heads if use_packed else heads
+            qk = step[:, :qk_heads].to(torch.float64)
             qpos = cached[row] + torch.arange(n, device=device)
             angles = qpos.to(torch.float64)[:, None] * inv_freq[None, :]
             cos, sin = (angles.cos()[:, None, :], angles.sin()[:, None, :])
-            rows = q[first : first + n]
-            x1, x2 = (rows[..., : rot // 2], rows[..., rot // 2 : rot])
-            rows = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, rows[..., rot:]], dim=-1)
+            x1, x2 = qk[..., : rot // 2], qk[..., rot // 2 : rot]
+            rotated = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, qk[..., rot:]], dim=-1)
+            rows = rotated[:, :heads]
+            if use_packed:
+                assert cached[row] == 0, "Non-paged prefill requires a fresh context."
+                keys = rotated[:, heads:].transpose(0, 1)
+                values = step[:, qk_heads:].to(torch.float64).transpose(0, 1)
+            else:
+                pages = torch.tensor(
+                    manager.get_batch_cache_indices([request_id], layer_idx=layer)[0][
+                        : (length + page - 1) // page
+                    ],
+                    dtype=torch.int64,
+                    device=device,
+                )
+                keys, values = (
+                    pool[pages, index]
+                    .to(torch.float64)
+                    .transpose(0, 1)
+                    .reshape(kv_heads, -1, dim)[:, :length]
+                    * kv_scale
+                    for index in (0, 1)
+                )
+            if kv_heads > 1:
+                keys = keys.repeat_interleave(group, dim=0)
+                values = values.repeat_interleave(group, dim=0)
             allowed = torch.arange(length, device=device)[None, :] <= qpos[:, None]
             logits = torch.einsum("thd,hkd->thk", rows, keys) * sm_scale
             logits = logits.masked_fill(~allowed[:, None, :], float("-inf"))

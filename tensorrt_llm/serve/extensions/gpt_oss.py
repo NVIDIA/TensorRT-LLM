@@ -25,7 +25,7 @@ from tensorrt_llm.serve.serving_extensions import (
 _FINAL_CHANNEL_START = "<|start|>assistant<|channel|>final<|message|>"
 
 
-@register_serving_extension(model_types=("gpt_oss",), reasoning_parsers=("gpt_oss",))
+@register_serving_extension(model_types=("gpt_oss",))
 class GptOssServingExtension(ServingExtension):
     """Harmony prompt rendering and output mode for gpt-oss.
 

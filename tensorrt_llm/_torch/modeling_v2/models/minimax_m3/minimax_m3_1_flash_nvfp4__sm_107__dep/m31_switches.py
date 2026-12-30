@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Switches of the MiniMax-M3.1 DEP generation target (each target keeps its own copy: targets share only the
-catalog). The MegaMoE local arm, whose MoE identity the target then requires, is read with the MegaMoE backend's own
-rule (``engagement.megamoe_local_requested``), not with these switches.
+"""Switches of the MiniMax-M3.1 DEP generation target. The local MegaMoE runner uses
+`local_plan.megamoe_local_requested` and its own kernel switches.
 
 Every item is on by default; ``TRTLLM_M31_DISABLE_<ID>=1`` turns item ``<ID>`` off and restores the path it replaced
 (``SWITCHES`` lists each id and what it restores). The environment is read once, at import, so every rank and every
@@ -79,10 +78,8 @@ SWITCHES: Dict[str, str] = {
     "DEP_SHARED_GU_MXFP8": "the shared expert's gate_up quantizing its activation itself",
     "DEP_SHARED_DOWN_MXFP8": "the shared expert's down quantizing its activation itself",
     "DEP_SHARED_PIN": "the engine's tactic choice for the shared expert's GEMMs",
-    "DEP_TAIL": "the MoE's own top-k reduce and the stock shared-expert add and boundary norm",
-    "DEP_TAIL_NORM": "the top-k reduce folded into the shared-expert add only (form (a)), never into the norm",
     "MEGAMOE_PAD_MASK": "CUDA-graph padding rows routed to experts like real tokens",
-    "MEGAMOE_LOCAL": "the MegaMoE backend without its local arm (read with the backend's rule, engagement.py)",
+    "MEGAMOE_LOCAL": "the standard MegaMoE runner (see local_plan.megamoe_local_requested)",
     "NATIVE_WIDEN_ADD": "the stock widening add of the draft logits and the Markov bias",
     "NORM_L2PF": "the boundary norm without the next qkv_proj weight prefetch",
     "SOFTMAX_MC": "FlashInfer's softmax in the spec sampler",

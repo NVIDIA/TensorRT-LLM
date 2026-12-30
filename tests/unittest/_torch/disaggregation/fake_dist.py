@@ -161,12 +161,32 @@ class FakeDistRank:
     def tp_cp_allgather(self, obj, *, small_payload: bool = False) -> list:
         return self._gather(self._group._tp_cp, "tp_cp_allgather", obj)
 
-    def tp_allgather_int64(self, values) -> np.ndarray:
-        gathered = self._gather(self._group.tp_rendezvous(self.rank), "tp_allgather_int64", values)
+    def tp_allgather_int64(self, values, *, prefer_cpu: bool = False) -> np.ndarray:
+        gathered = self._gather(
+            self._group.tp_rendezvous(self.rank),
+            "tp_allgather_int64",
+            values,
+            label="tp_allgather_int64(prefer_cpu=True)" if prefer_cpu else None,
+        )
         rows = [np.asarray(row, dtype=np.int64).reshape(-1) for row in gathered]
         if len({row.size for row in rows}) > 1:
             raise FakeDistMismatch(
                 f"tp_allgather_int64: ranks passed vectors of different lengths "
+                f"{[row.size for row in rows]}"
+            )
+        return np.stack(rows)
+
+    def tp_cp_allgather_int64(self, values, *, prefer_cpu: bool = False) -> np.ndarray:
+        gathered = self._gather(
+            self._group._tp_cp,
+            "tp_cp_allgather_int64",
+            values,
+            label="tp_cp_allgather_int64(prefer_cpu=True)" if prefer_cpu else None,
+        )
+        rows = [np.asarray(row, dtype=np.int64).reshape(-1) for row in gathered]
+        if len({row.size for row in rows}) > 1:
+            raise FakeDistMismatch(
+                f"tp_cp_allgather_int64: ranks passed vectors of different lengths "
                 f"{[row.size for row in rows]}"
             )
         return np.stack(rows)
@@ -260,7 +280,7 @@ class FakeDistGroup:
             except Exception as error:  # re-raised on the caller's thread below
                 with lock:
                     failures.append((rank, error))
-                for rendezvous in (self._world, *self._tp_groups):
+                for rendezvous in (self._world, self._tp_cp, *self._tp_groups):
                     rendezvous.abort(f"rank {rank} raised {type(error).__name__}")
 
         threads = [

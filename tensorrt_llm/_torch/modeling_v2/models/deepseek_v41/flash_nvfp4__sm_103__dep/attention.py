@@ -21,6 +21,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention import (
     csa2_gen_fmha as _gen_fmha,
 )
@@ -76,6 +77,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_shar
     csa2_local_window,
     csa2_shared_plan,
     csa2_shared_stage,
+    has_full_swa_window,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_context import (
     csa2_sparse_context,
@@ -219,6 +221,7 @@ class StepCtx:
     # [nreq] int32: an unconsumed Encoder replay's Global end per request (0 without one), context steps only. The
     # request's rows below it are historical: they rebuild the Encoder working state but publish no compressed rows
     hist_end: Optional[torch.Tensor] = None
+    swa_read_floor: int = 0  # Host read floor for single-request SWA scheduling.
 
 
 def _unpublished_history(
@@ -661,6 +664,7 @@ class _Attention(nn.Module):
         self.is_cand_source = layer_idx == cand
         self.uses_cands = 0 <= cand < layer_idx and self.is_index_source
         self.cand_block, self.cand_topk = cfg.candidate_block_size, cfg.candidate_topk_blocks
+        self.logits_budget = get_indexer_mqa_logits_elem_budget()
         self.index_topk, self.index_heads, self.index_hd = (
             cfg.index_topk,
             cfg.index_n_heads,
@@ -776,6 +780,7 @@ class _Attention(nn.Module):
         self.direct_decode = csa2_direct_decode_supported(self.hl, 1, dev)
         # whether the `gen_fmha` core serves this layer's heads and selection width here
         self.gen_fmha_core = csa2_gen_fmha_supported(self.hl, self.index_topk, dev)
+        csa2_indexer_topk_decode.prepare_block_select(self.wq_a.device)
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
         self.wq_a.data, self.wkv.data = self.w_qkv[: self.q_rank], self.w_qkv[self.q_rank :]
@@ -906,6 +911,7 @@ class _Attention(nn.Module):
                 ctx.cands if self.uses_cands else None,
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
                 heuristic=self.prefill_self_sampling,
+                logits_budget=self.logits_budget,
             )
         if self.is_cand_source:
             ctx.cands = cands
@@ -1558,7 +1564,20 @@ class _Attention(nn.Module):
         if ctx.mixed:
             return csa2_sparse_context(q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink)
         data, scale = csa2_sparse_context_o_a_input(
-            q, bank, idx, lens, q_scale, bmm1, bmm2, self.attn_sink, pos, rope_q, self.gl
+            q,
+            bank,
+            idx,
+            lens,
+            q_scale,
+            bmm1,
+            bmm2,
+            self.attn_sink,
+            pos,
+            rope_q,
+            self.gl,
+            full_swa_window=not self.ratio
+            and ctx.nreq == 1
+            and has_full_swa_window(ctx.segs, self.window, ctx.swa_read_floor),
         )
         return csa2_o_projection_fp8_in(
             data, scale, self.o_a_w, self.o_a_sf, self.wo_b, self.sw["o_b"], self.alpha

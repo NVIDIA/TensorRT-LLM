@@ -1874,7 +1874,8 @@ class WanVAE(nn.Module):
         *,
         temporal_chunk_size: int = 1,
     ) -> DecoderOutput | tuple[torch.Tensor]:
-        decoded = self._decode(z, temporal_chunk_size=temporal_chunk_size).sample
+        output: DecoderOutput = self._decode(z, temporal_chunk_size=temporal_chunk_size)
+        decoded = output.sample
 
         if not return_dict:
             return (decoded,)
@@ -1887,6 +1888,7 @@ class WanVAE(nn.Module):
         return_dict: bool = True,
         generator: torch.Generator | None = None,
     ) -> DecoderOutput | tuple[torch.Tensor]:
-        posterior = self.encode(sample).latent_dist
+        encoded: AutoencoderKLOutput = self.encode(sample)
+        posterior = encoded.latent_dist
         z = posterior.sample(generator=generator) if sample_posterior else posterior.mode()
         return self.decode(z, return_dict=return_dict)

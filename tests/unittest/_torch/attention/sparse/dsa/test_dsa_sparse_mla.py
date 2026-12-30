@@ -40,7 +40,7 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa import (
 from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._utils import str_dtype_to_binding, torch_dtype_to_str
+from tensorrt_llm._utils import is_sm_100f, str_dtype_to_binding, torch_dtype_to_str
 from tensorrt_llm.bindings.executor import KvCacheConfig
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig
@@ -302,6 +302,29 @@ def test_sparse_attention_mla(
         sparse_topk=sparse_topk,
     )
     _assert_matches_vanilla(actual, golden, scenario.kv_cache_dtype, "TRTLLM")
+
+
+@pytest.mark.skipif(
+    not is_sm_100f(),
+    reason="BF16 96-head sparse MLA decode requires SM100 family (SM100/103/107)",
+)
+@pytest.mark.skip_less_device_memory(80000)
+def test_sparse_attention_mla_96_heads():
+    """96-head sparse MLA decode selects a Q32 tile (3x32 CTAs) instead of Q64."""
+    scenario = Scenario(
+        kv_cache_dtype=torch.bfloat16,
+        num_layers=1,
+        num_heads=96,
+        kv_cache_tokens_per_block=tokens_per_block,
+        rope_append=True,
+    )
+    test_sparse_attention_mla(
+        scenario=scenario,
+        context_sequence_lengths=[256, 512],
+        sparse_topk=128,
+        generation_seq_len_q=1,
+        num_generation_steps=2,
+    )
 
 
 def _test_sparse_attention_mla(

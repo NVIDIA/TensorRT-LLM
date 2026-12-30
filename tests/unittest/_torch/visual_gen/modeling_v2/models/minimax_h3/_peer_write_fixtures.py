@@ -24,6 +24,14 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tensorrt_llm._torch.visual_gen.config import (
+    DiffusionModelConfig,
+    create_attention_metadata_state,
+)
+from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention import (
+    MiniMaxH3Attention,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.runtime import (
     H3AttentionRuntime,
 )
@@ -50,6 +58,9 @@ from tensorrt_llm._torch.visual_gen.parallel import ulysses_peer_write as peer_w
 from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
 from tensorrt_llm._torch.visual_gen.parallel.symm_mem_pool import SymmMemAllocationError
 from tensorrt_llm._torch.visual_gen.parallel.ulysses_peer_write import UlyssesPeerWrite
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig, ParallelConfig
 
 # ---------------------------------------------------------------------------------------------
 # A pure-torch stand-in for triton.language: enough to execute the peer-write programs
@@ -480,8 +491,8 @@ def rank_launcher(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., No
         if torch.cuda.device_count() < world_size:
             pytest.skip(f"H3 peer-write Ulysses with {world_size} ranks needs {world_size} GPUs")
         caps = {torch.cuda.get_device_capability(rank) for rank in range(world_size)}
-        if caps != {(10, 0)}:
-            pytest.skip("H3 peer-write Ulysses requires SM100 GPUs")
+        if len(caps) != 1 or not caps <= set(peer_write_module._SUPPORTED_ARCHS):
+            pytest.skip("H3 peer-write Ulysses requires SM100, SM103 or SM107 GPUs")
         uuids = [str(torch.cuda.get_device_properties(rank).uuid) for rank in range(world_size)]
         for rank in range(world_size):
             with torch.cuda.device(rank):
@@ -492,6 +503,14 @@ def rank_launcher(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., No
         mp.spawn(_run_rank, args=(world_size, rendezvous, check, args), nprocs=world_size)
 
     return launch
+
+
+def skip_without_ce_output() -> None:
+    """Require FA4's SM100 last-head-apart path for forced copy-engine output."""
+    if not torch.cuda.is_available():
+        pytest.skip("forced copy-engine output needs a CUDA GPU")
+    if torch.cuda.get_device_capability(0) != (10, 0):
+        pytest.skip("FA4 last-head-apart copy-engine output requires SM100")
 
 
 def prepared_exchange(runtime: H3AttentionRuntime, group) -> UlyssesPeerWrite:
@@ -558,6 +577,43 @@ def gpu_weights(device: torch.device) -> dict[str, torch.Tensor]:
         "to_out.0.weight": to_out,
     }
     return {name: tensor.to(device) for name, tensor in state.items()}
+
+
+def h3_attention_layer(
+    runtime: H3AttentionRuntime, vgm: VisualGenMapping, device: torch.device
+) -> MiniMaxH3Attention:
+    """One H3 attention layer on FA4 at Ulysses size ``vgm.ulysses_size``, weights not loaded.
+
+    It selects the peer-write exchange and the PUSH projection by rule; only a prepared
+    exchange of ``runtime`` is used, so a layer on an unprepared runtime is the all-to-all
+    reference.
+    """
+    config = DiffusionModelConfig(
+        pretrained_config=SimpleNamespace(
+            num_attention_heads=NUM_HEADS,
+            attention_head_dim=HEAD_DIM,
+            hidden_size=K_DIM,
+            qk_norm_eps=1e-5,
+        ),
+        quant_config=QuantConfig(),
+        mapping=Mapping(),
+        attention=AttentionConfig(backend="FA4"),
+        attention_metadata_state=create_attention_metadata_state(),
+        parallel=ParallelConfig(ulysses_size=vgm.ulysses_size),
+    )
+    config.visual_gen_mapping = vgm
+    config.mapping = vgm.to_llm_mapping()
+    module = MiniMaxH3Attention(
+        hidden_size=K_DIM,
+        num_attention_heads=NUM_HEADS,
+        attention_head_dim=HEAD_DIM,
+        qk_norm_eps=1e-5,
+        model_config=config,
+        layer_idx=0,
+        module_name="transformer_blocks.0.attn",
+        attention_runtime=runtime,
+    )
+    return module.to(device).eval()
 
 
 def gpu_rows(rank: int, rows: int, device: torch.device) -> tuple[torch.Tensor, ...]:

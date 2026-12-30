@@ -866,7 +866,7 @@ def test_build_managers_gpu_draft_split_failure_coordinated_across_ranks(
     outcomes = two_rank_env.run(
         lambda rank: creators[rank].build_managers({}, estimating_kv_cache=False)
     )
-    assert isinstance(outcomes[0][1], ResourceError)
+    assert isinstance(outcomes[0][1], RuntimeError)
     assert isinstance(outcomes[1][1], ResourceError)
     assert "another rank" in str(outcomes[0][1])
     assert "another rank" not in str(outcomes[1][1])

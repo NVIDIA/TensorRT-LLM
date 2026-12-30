@@ -37,6 +37,8 @@ try:
 except ImportError:
     TemplateLM = object
 
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+
 from .. import LLM as PyTorchLLM
 from ..inputs import (ConversationMessage, MultimodalDataTracker,
                       add_multimodal_placeholders, convert_image_mode)
@@ -48,7 +50,6 @@ from ..inputs.utils import apply_chat_template as trtllm_apply_chat_template
 from ..inputs.utils import (interleave_mm_placeholders,
                             renders_from_loaded_media, resolve_hf_chat_template)
 from ..llmapi import RequestOutput
-from ..llmapi.reasoning_parser import ReasoningParserFactory
 from ..logger import logger
 from ..sampling_params import SamplingParams
 from .interface import (Evaluator, dump_inference_results,
@@ -347,6 +348,15 @@ class LmEvalWrapper(TemplateLM):
         #   stop <- gen_kwargs.get("until", ...)
         # See: https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/models/openai_completions.py
 
+        # lm-eval passes the same gen_kwargs dict for every repeat of a
+        # request and logs it with the samples, so leave it untouched.
+        gen_kwargs = dict(gen_kwargs)
+        # As in lm-eval's HF and vLLM backends (normalize_gen_kwargs),
+        # do_sample=False means greedy decoding whatever the temperature:
+        # the LongBench tasks set temperature 1 with do_sample False.
+        if gen_kwargs.pop("do_sample", None) is False:
+            gen_kwargs["temperature"] = 0.0
+
         if self.sampling_params is None:
             sampling_params = SamplingParams(
                 max_tokens=gen_kwargs.get("max_gen_toks", 256),
@@ -386,6 +396,8 @@ class LmEvalWrapper(TemplateLM):
             # The reasoning delimiters are special tokens: keep them in the
             # text for _response_text, as trtllm-serve does for this parser.
             sampling_params.skip_special_tokens = False
+            if ReasoningParserFactory.omits_chat_eos(self.reasoning_parser):
+                sampling_params._omit_chat_eos = True
         return sampling_params
 
     def _response_text(self, output: RequestOutput) -> str:

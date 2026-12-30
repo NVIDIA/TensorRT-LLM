@@ -224,7 +224,7 @@ def test_targets_engram_module_requires_regular_checkpoint_loading(target):
 
     from tensorrt_llm._errors import UnsupportedError
     from tensorrt_llm._torch.pyexecutor.model_loader import _check_post_init_model_compat
-    from tensorrt_llm.llmapi.llm_args import LoadFormat
+    from tensorrt_llm.llmapi.llm_args import CheckpointIOPolicy, LoadFormat
 
     modeling = importlib.import_module(
         f"tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__{target}.modeling"
@@ -235,6 +235,6 @@ def test_targets_engram_module_requires_regular_checkpoint_loading(target):
     nn.Module.__init__(engram)
     model = nn.ModuleDict({"engram": engram})
     loader = SimpleNamespace(checkpoint_format="HF")
-    _check_post_init_model_compat(model, LoadFormat.AUTO, loader)
+    _check_post_init_model_compat(model, LoadFormat.AUTO, loader, CheckpointIOPolicy.NATIVE)
     with pytest.raises(UnsupportedError, match="load_format=AUTO"):
-        _check_post_init_model_compat(model, LoadFormat.DUMMY, loader)
+        _check_post_init_model_compat(model, LoadFormat.DUMMY, loader, CheckpointIOPolicy.NATIVE)

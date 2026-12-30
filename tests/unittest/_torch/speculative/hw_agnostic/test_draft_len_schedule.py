@@ -87,7 +87,7 @@ def enforce_single_worker(monkeypatch):
 @pytest.mark.parametrize(
     "drafter_type,schedule",
     [
-        ("ngram", {1: 3, 4: 2, 8: 1}),
+        pytest.param("ngram", {1: 3, 4: 2, 8: 1}, marks=pytest.mark.post_merge),
         ("model_drafter", {1: 3, 4: 2, 8: 1}),
     ],
 )

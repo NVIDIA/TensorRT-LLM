@@ -18,9 +18,9 @@ message uses OpenAI's wording so agent frameworks can pattern-match it to
 trigger context compaction, and the error payload carries the
 machine-readable ``code: "context_length_exceeded"``.
 
-The message is raised in ``_deduce_max_tokens`` (executor/base_worker.py)
-and crosses the executor IPC boundary as a plain string, so the server
-recognizes it by text in ``OpenAIServer.create_error_response`` — the single
+The message is raised in ``_deduce_max_tokens`` (executor/base_worker.py).
+No exception type marks it, and some transports carry only the message, so
+the server recognizes it by text in ``OpenAIServer.create_error_response`` — the single
 chokepoint through which the chat, completions, and responses endpoints all
 render request errors. These tests cover the message builder, the detector,
 that chokepoint, and the disaggregated router's forwarding of the worker's
@@ -169,3 +169,19 @@ def test_disagg_route_other_upstream_errors_unchanged():
         _disagg_server()._handle_exception(_upstream_error(worker_body))
     assert excinfo.value.status_code == 400
     assert excinfo.value.detail == "`max_tokens` (0) must be greater than 0"
+
+
+def test_serving_classes_share_the_server_error_factory():
+    """OpenAIServer and the serving classes render errors through one function.
+
+    The one function on BaseServing keeps the envelope and the context-length
+    code rule from drifting between serve/api/ and the composition root.
+    """
+    from tensorrt_llm.serve._base.serving import BaseServing
+
+    assert OpenAIServer.create_error_response is BaseServing.create_error_response
+    msg = context_length_exceeded_message(2048, 4096)
+    response = BaseServing().create_error_response(msg)
+    assert response.status_code == HTTPStatus.BAD_REQUEST
+    assert _body(response) == _body(OpenAIServer.create_error_response(msg))
+    assert _body(response)["code"] == CONTEXT_LENGTH_EXCEEDED_CODE

@@ -31,7 +31,13 @@ import yaml
 
 from ...spec.schema_keys import reject_unknown_keys
 from . import SCHEDULER_PATH, steps
-from .scheduler import latest_watcher, parse_duration, utc_iso
+from .scheduler import (
+    DECLARED_MPI_VARS_ENV,
+    MPI_SETTING_PREFIXES,
+    latest_watcher,
+    parse_duration,
+    utc_iso,
+)
 
 #: What a session is for: ``gates`` takes gate jobs, ``work`` only what a worker submits to it,
 #: and ``any`` (the default) both. Gate jobs go to ``environment.spool`` and every session of a
@@ -291,6 +297,8 @@ def _entry_env(task_data: Mapping[str, Any], session: SessionSpec) -> dict[str, 
     env.setdefault("PYTHONNOUSERSITE", "1")
     env["MV2FLOW_SESSION"] = session.name
     env["MV2FLOW_SESSION_SPOOLS"] = ":".join(s.spool for s in sessions_from_task(task_data))
+    declared = sorted(k for k in env if k.startswith(MPI_SETTING_PREFIXES))
+    env[DECLARED_MPI_VARS_ENV] = ",".join(declared)
     if task_data.get("trtllm_repo_path"):
         env["MV2FLOW_REPO"] = str(task_data["trtllm_repo_path"])
     return env
@@ -483,13 +491,13 @@ def load_session_config(path: str | Path) -> dict[str, Any]:
 
 def check_session_tmpdir(task: dict[str, Any], name: str) -> None:
     """Hold the environment session ``name`` exports to preflight's ``TMPDIR`` rule."""
-    from .environment import EnvironmentError, check_tmpdir
+    from .environment import AGENT_TMPDIRS, EnvironmentError, check_tmpdir
 
     session = session_by_name(task, name)
     env = {str(k): str(v) for k, v in (task["environment"].get("env") or {}).items()}
     env.update(session.env)
     try:
-        check_tmpdir(env, require_set=False)
+        check_tmpdir(env, require_set=False, names=AGENT_TMPDIRS)
     except EnvironmentError as exc:
         raise SessionConfigError(f"session {name!r}: {exc}") from exc
 

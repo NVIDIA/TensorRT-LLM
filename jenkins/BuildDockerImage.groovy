@@ -95,9 +95,9 @@ ENABLE_USE_WHEEL_FROM_BUILD_STAGE = params.useWheelFromBuildStage ?: false
 
 WAIT_TIME_FOR_BUILD_STAGE = 60  // minutes
 
-BUILD_JOBS = "32"
-BUILD_JOBS_RELEASE_X86_64 = "32"
-BUILD_JOBS_RELEASE_SBSA = "32"
+BUILD_JOBS = "16"
+BUILD_JOBS_RELEASE_X86_64 = "16"
+BUILD_JOBS_RELEASE_SBSA = "16"
 
 CCACHE_DIR="/mnt/sw-tensorrt-pvc/scratch.trt_ccache/llm_ccache"
 
@@ -112,6 +112,8 @@ def IMAGE_KEY_TO_TAG = "image_key_to_tag"
 @Field
 def TRTLLM_VERSION_OVERRIDE = "trtllm_version_override"
 @Field
+def RUN_MODE = "run_mode"
+@Field
 def MAINTENANCE_ENTRIES = "maintenance_entries"
 @Field
 def BOLT_PROFILE_REF = "bolt_profile_ref"
@@ -125,6 +127,7 @@ def globalVars = [
     (ACTION_INFO): null,
     (IMAGE_KEY_TO_TAG): [:],
     (TRTLLM_VERSION_OVERRIDE): null,
+    (RUN_MODE): null,
     (MAINTENANCE_ENTRIES): [reason: "", patterns: []],
     // Pre-declared so updateMapWithJson() populates it from the parent: that
     // helper only updates keys already present here, so an absent key is
@@ -134,6 +137,7 @@ def globalVars = [
     (BOLT_PROFILE_BRANCH): "",
     // Release scripts repository as [url: ..., commit: ...], resolved by L0_MergeRequest.
     (TRTLLM_RELEASE_REPO): null,
+    "LLM_DOCKER_IMAGE": null,
 ]
 
 @Field
@@ -174,6 +178,9 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageNa
                     imagePullPolicy: Always"""
         break
     case "build":
+        // The release images can build the wheel from source, which needs more CPU and memory.
+        def buildCoresRequest = build_wheel ? 16 : 12
+        def buildMemoryRequest = build_wheel ? "72Gi" : "24Gi"
         // Use a customized docker:dind image with essential dependencies
         containerConfig = """
                   - name: docker
@@ -183,8 +190,8 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageNa
                     tty: true
                     resources:
                       requests:
-                        cpu: 16
-                        memory: 72Gi
+                        cpu: ${buildCoresRequest}
+                        memory: ${buildMemoryRequest}
                         ephemeral-storage: 200Gi
                       limits:
                         cpu: 16
@@ -225,12 +232,12 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageNa
                     args: ['\$(JENKINS_SECRET)', '\$(JENKINS_NAME)']
                     resources:
                       requests:
-                        cpu: '2'
-                        memory: 10Gi
+                        cpu: '1'
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                       limits:
                         cpu: '2'
-                        memory: 10Gi
+                        memory: 4Gi
                         ephemeral-storage: 25Gi
                 volumeMounts:
                     - name: sw-tensorrt-pvc
@@ -789,6 +796,7 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
         ciImageRockyPy312:   "Build CI Image (RockyLinux8 Python312)",
         ciImageRockyPy314:   "Build CI Image (RockyLinux8 Python314)",
         ciImageSBSAUbuntu:   "Build CI Image (SBSA Ubuntu24.04 Python312)",
+        ciImageSBSAUbuntu26: "Build CI Image (SBSA Ubuntu26.04 Python314)",
         ngcReleaseX86:       "Build NGC devel And release (x86_64)",
         ngcReleaseSBSA:      "Build NGC devel And release (SBSA)",
     ]
@@ -827,6 +835,12 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
             target: "ubuntu24",
             args: "PYTHON_VERSION=3.12.3",
             postTag: "-py312",
+        ],
+        (stageNames.ciImageSBSAUbuntu26): [
+            arch: "arm64",
+            target: "ubuntu26",
+            args: "PYTHON_VERSION=3.14.3",
+            postTag: "-py314",
         ],
         (stageNames.ngcReleaseX86): [
             target: "ngc-release",
@@ -882,6 +896,7 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
     if (buildCiImage) {
         enabledStages += [
             stageNames.ciImageX86, stageNames.ciImageSBSA, stageNames.ciImageSBSAUbuntu,
+            stageNames.ciImageSBSAUbuntu26,
             stageNames.ciImageRockyPy312, stageNames.ciImageRockyPy314,
         ]
     }
@@ -1010,7 +1025,7 @@ pipeline {
     }
     environment {
         CCACHE_DIR="${CCACHE_DIR}"
-        PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+        PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // Picked up by docker/Makefile and handed to `docker buildx build` as a
         // BuildKit secret, which authenticates the github.com clones inside the
         // image build (docker/common/github_auth.sh).
@@ -1154,6 +1169,9 @@ pipeline {
                             'enableFailFast': false,
                             'globalVars': globalVarsJson,
                         ]
+                        if (globalVars["LLM_DOCKER_IMAGE"]) {
+                            parameters['dockerImage'] = globalVars["LLM_DOCKER_IMAGE"]
+                        }
 
                         echo "Trigger BuildDockerImageSanityTest job, params: ${parameters}"
 

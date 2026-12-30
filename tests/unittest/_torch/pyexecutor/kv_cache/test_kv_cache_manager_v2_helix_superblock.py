@@ -234,6 +234,9 @@ def test_update_resources_leaves_history_untouched_under_helix() -> None:
         _retained_generation_allocations={},
         _allocated_draft_lens={},
         _inflight_draft_lens={},
+        _can_defer_decode_resize=lambda: False,
+        _disagg_prealloc_credit={},
+        _disagg_prealloc_inflight_used={},
         kv_cache_map={7: kv},
         kv_compression_manages_history=False,
         _has_cp_helix=True,
@@ -577,6 +580,7 @@ def _failing_gen_scheduler(
         _guarantees_completion=False,
         kv_cache_manager=SimpleNamespace(
             try_allocate_generation=lambda req: False,
+            _last_gen_alloc_was_active=True,
             is_request_active=lambda request_id: True,
             has_cache_tier_below_gpu=has_cache_tier_below_gpu,
             flush_deferred_closes=lambda: False,

@@ -34,7 +34,7 @@ from tensorrt_llm._torch.modules.mxfp8_swapab import (
     mxfp8_splitk_allowed,
     tma_padded_row_target,
 )
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._utils import get_sm_version, is_sm_100f
 from tensorrt_llm.logger import logger
 
 from .sm103_support import is_sm103_device, sm103_op_supported
@@ -603,7 +603,7 @@ def projection_backends(rows: int, allowed_backends: tuple[str, ...]) -> tuple[s
         if not (rows <= PROJECTION_CUTE_DSL_ROWS and backend == "flashinfer_cutlass")
         and not (not allow_splitk and backend == "cutedsl_splitk")
     )
-    return kept or allowed_backends
+    return kept if kept and kept != ("cutedsl_sm103_ob",) else allowed_backends
 
 
 def mxfp8_query_gemm(
@@ -1935,6 +1935,79 @@ def grouped_output_mxfp8(
                 CSA2_GROUPED_OUTPUT_AUTOTUNED_OP, [runner], runner.tuning_config, inputs
             )
     return runner(inputs, tactic=tactic)
+
+
+def prewarm_grouped_output_mxfp8(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    alpha: torch.Tensor,
+    *,
+    quantize_output: bool,
+    max_rows: int,
+) -> int:
+    """Compile the default grouped MXFP8 O-A tactics reachable up to ``max_rows``.
+
+    The CuTe cache keys on tactic and weight geometry, not row count.
+    One minimal launch per tactic compiles all serving row counts in that regime.
+    Returns the number of kernels compiled on this call.
+    """
+    if (
+        max_rows <= 0
+        or torch.cuda.is_current_stream_capturing()
+        or not weight.is_cuda
+        or not is_sm_100f()
+        or weight.ndim != 3
+        or weight.dtype != torch.float8_e4m3fn
+        or weight_scale.dtype != torch.uint8
+        or alpha.dtype != torch.float32
+        or alpha.numel() != 1
+        or not all(t.is_contiguous() for t in (weight, weight_scale, alpha))
+    ):
+        return 0
+    groups, rank, depth = weight.shape
+    if (
+        rank % 128
+        or depth % 128
+        or weight_scale.shape != (groups, rank * depth // 32)
+        or weight_scale.device != weight.device
+        or alpha.device != weight.device
+    ):
+        return 0
+    tactics: list[_GroupedOutputTactic] = []
+    for sample_rows in (1, 129, _MXFP8_N_MAJOR_MIN_ROWS):
+        if sample_rows <= max_rows:
+            tactic = _default_grouped_output_tactic(sample_rows)
+            if tactic not in tactics:
+                tactics.append(tactic)
+    device = weight.device
+    device_index = device.index if device.index is not None else torch.cuda.current_device()
+    cache = GroupedOutputMXFP8Runner.kernel_cache
+    store = cache if isinstance(cache, jit_share.SharedKernelCache) else _COMPILED
+    compiled = 0
+    with torch.cuda.device(device):
+        for tactic in tactics:
+            _, key = _grouped_output_lookup(
+                device_index, tactic, rank, depth, groups, quantize_output
+            )
+            if key is None or key in store:
+                continue
+            rows = tactic.tile[0]
+            quantized = torch.zeros((groups, rows, depth), dtype=torch.float8_e4m3fn, device=device)
+            scales = torch.full(
+                (groups * rows * depth // 32,), 127, dtype=torch.uint8, device=device
+            )
+            _run_grouped_output_mxfp8(
+                quantized,
+                scales,
+                weight,
+                weight_scale,
+                alpha,
+                quantize_output=quantize_output,
+                tactic=tactic,
+                cache=cache,
+            )
+            compiled += 1
+    return compiled
 
 
 _DENSE_TILE, _DENSE_CLUSTER = (256, 256), (2, 2)

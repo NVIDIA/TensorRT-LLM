@@ -9,10 +9,5 @@ from ....conftest import llm_models_root
 
 
 @pytest.fixture
-def model_root():
+def model_root() -> Path:
     return Path(llm_models_root()) / "nemotron_shortcut"
-
-
-@pytest.fixture
-def checkpoint(model_root, request):
-    return model_root / request.param

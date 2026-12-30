@@ -95,10 +95,20 @@ public:
     //! must finish synchronous access before the transition.
     void setStream(std::optional<CUstream> stream);
 
+    //! Retires this lease with \p event on destruction instead of recording on stream(). Used when an asynchronous
+    //! host-concluded transfer holds the lease past the lifetime of the stream it was acquired on.
+    void setCompletionEvent(CachedCudaEvent event) noexcept;
+
 private:
+    friend class StagingBufferManager;
+
+    StagingBuffer(StagingBufferManager& manager, StagingBufferRange* range, std::optional<CUstream> stream) noexcept;
+
     StagingBufferManager& mManager;
     StagingBufferRange* mRange{nullptr};
     std::optional<CUstream> mStream;
+    bool mUseExplicitEvent{false};
+    CachedCudaEvent mExplicitEvent{CachedCudaEvent::makeNull()};
 };
 
 //! Ring-buffer allocator over pinned host or device memory.
@@ -130,10 +140,16 @@ public:
     StagingBuffer acquire(
         size_t minSize, size_t maxSize, size_t sizeGranularity, size_t alignment, std::optional<CUstream> stream);
 
+    //! Like acquire(), returning nullptr instead of throwing when no contiguous retired range fits \p minSize.
+    [[nodiscard]] std::unique_ptr<StagingBuffer> tryAcquire(
+        size_t minSize, size_t maxSize, size_t sizeGranularity, size_t alignment, std::optional<CUstream> stream);
+
     [[nodiscard]] size_t totalSize() const noexcept
     {
         return mSize;
     }
+
+    [[nodiscard]] size_t freeBytes() const noexcept;
 
     [[nodiscard]] MemAddress baseAddress() const noexcept;
 
@@ -142,6 +158,8 @@ public:
 private:
     friend class StagingBuffer;
 
+    StagingBufferRange* reserveOrNull(
+        size_t minSize, size_t maxSize, size_t sizeGranularity, size_t alignment, std::optional<CUstream> stream);
     StagingBufferRange* reserve(
         size_t minSize, size_t maxSize, size_t sizeGranularity, size_t alignment, std::optional<CUstream> stream);
     void retire(StagingBufferRange* range, CachedCudaEvent readyEvent) noexcept;

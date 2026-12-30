@@ -287,8 +287,17 @@ def test_collapsed_ids_expand_to_the_served_chat(native_processor, name):
     )
     assert expanded == served
 
-    _, served_extra = native_processor(
-        {"prompt_token_ids": served, "multi_modal_data": served_mm}, None
+    # The chat loader hands over each image with the digest of its bytes, so the
+    # served chat goes through the engine's wrapper. Its items are those of the
+    # request's bytes.
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    wrapped = create_input_processor_with_hash(native_processor)
+    _, served_extra = wrapped({"prompt_token_ids": served, "multi_modal_data": served_mm}, None)
+    _, direct = wrapped({"prompt_token_ids": served, "multi_modal_data": {"image": images}}, None)
+    assert (
+        served_extra["multimodal_input"].multimodal_hashes
+        == direct["multimodal_input"].multimodal_hashes
     )
     payload = extra["multimodal_data"]["image"]
     reference = served_extra["multimodal_data"]["image"]

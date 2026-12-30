@@ -290,6 +290,40 @@ def test_local_preconditions_name_every_failure(gloo_world, monkeypatch):
     assert "is not importable (no symmetric memory in this build)" in reasons[0]
 
 
+def test_nccl_backend_reasons_accepts_process_group_nccl2(monkeypatch):
+    class _FakeNCCL:
+        pass
+
+    class _FakeNCCL2:
+        pass
+
+    class _FakeGloo:
+        pass
+
+    class _FakeGroup:
+        def __init__(self, backend):
+            self._backend = backend
+
+        def _get_backend(self, device):
+            del device
+            return self._backend
+
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(dist, "ProcessGroupNCCL", _FakeNCCL, raising=False)
+    monkeypatch.setattr(dist, "ProcessGroupNCCL2", _FakeNCCL2, raising=False)
+
+    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL()), device) == []
+    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL2()), device) == []
+    reasons = symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeGloo()), device)
+    assert len(reasons) == 1
+    assert "_FakeGloo" in reasons[0] and "ProcessGroupNCCL" in reasons[0]
+
+    # Older PyTorch builds expose only ProcessGroupNCCL.
+    monkeypatch.setattr(dist, "ProcessGroupNCCL2", None, raising=False)
+    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL()), device) == []
+    assert symm_mem_pool._nccl_backend_reasons(_FakeGroup(_FakeNCCL2()), device)
+
+
 def test_capture_is_read_from_the_current_cuda_stream(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -572,7 +606,7 @@ def _two_ranks_share_a_pool(rank: int, group, root: str) -> None:
     # holds the allocation: both raise, and both keep what they had.
     stray = pool if rank == 0 else SymmMemPool(group, "cpu")
     with pytest.raises(
-        RuntimeError, match=r"ranks disagree on the pool's state .*, 1\), \(None, 0\)"
+        RuntimeError, match=r"ranks disagree on the pool's state .*, 1, False\), \(None, 0, False\)"
     ):
         stray.reserve(16, 1)
     assert pool.reserved and pool.generation == 1 and stray.reserved == (rank == 0)
@@ -599,14 +633,16 @@ def _two_ranks_share_a_pool(rank: int, group, root: str) -> None:
         pool.region(0, 0, 0, 1)
     # Unreserved on both ranks, but not the same pool: rank 1's new object has no history.
     stray = pool if rank == 0 else SymmMemPool(group, "cpu")
-    with pytest.raises(RuntimeError, match=r"the pool's state .*\(None, 2\), \(None, 0\)"):
+    with pytest.raises(
+        RuntimeError, match=r"the pool's state .*\(None, 2, False\), \(None, 0, False\)"
+    ):
         stray.reserve(16, 1)
     # Nor is an allocation that one rank dropped on its own: the same count, one of them gone.
     lone = SymmMemPool(group, "cpu")
     assert lone.reserve(16, 1) is True
     if rank == 1:
         lone._free(fence=False)
-    with pytest.raises(RuntimeError, match=r"the pool's state .*, 1\), \(None, 1\)"):
+    with pytest.raises(RuntimeError, match=r"the pool's state .*, 1, False\), \(None, 1, False\)"):
         lone.reserve(16, 1)
     if rank == 0:
         lone.release()

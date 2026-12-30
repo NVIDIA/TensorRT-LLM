@@ -132,6 +132,57 @@ def test_swiglu_clamp_requires_positive_value(clamp: float) -> None:
         replace(BUILT_IN_MODELS["glm_5_3_flash"], swiglu_clamp=clamp)
 
 
+def test_mistral_5_flash_routed_experts() -> None:
+    """Check routing and candidate selection for Mistral 5 Flash."""
+    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEEnvironment
+    from tensorrt_llm._torch.moe.fused_moe.impl_environment import override_moe_environment
+
+    from .search import is_candidate_valid
+    from .specs import ConfigSpec
+
+    model = BUILT_IN_MODELS["mistral_5_flash"]
+    assert (model.hidden_size, model.intermediate_size, model.num_experts, model.top_k) == (
+        1536,
+        7168,
+        512,
+        10,
+    )
+    assert model.relu2_tanh_scale == 16.0 and model.router_fp32
+    assert "relu2_tanh_scale" not in BUILT_IN_MODELS["glm_5_3"].to_dict()
+    logits = torch.linspace(-2, 2, model.num_experts).unsqueeze(0)
+    bias = torch.zeros_like(logits[0])
+    bias[0] = 5.0
+    router = model.routing_method_cls(model.top_k, bias, model.routed_scaling_factor)
+    ids, weights = router.apply(logits)
+    assert ids.sort().values.tolist() == [[0, *range(503, 512)]]
+    expected = logits.sigmoid().gather(1, ids.long())
+    torch.testing.assert_close(weights, 3.16 * expected / expected.sum(1, keepdim=True))
+    config = ConfigSpec(backend="CUTEDSL", parallel_mode="DEP")
+    with override_moe_environment(MoEEnvironment(sm=100)):
+        assert is_candidate_valid(config, model, 4, torch.bfloat16) == (True, None)
+        for candidate, spec, expected_reason in (
+            (replace(config, backend="TRTLLM"), model, "does not implement tanh-clamped ReLU2"),
+            (config, replace(model, quant_algo="W4A8_MXFP4_MXFP8"), "no CUTEDSL implementation"),
+            (
+                replace(config, comm_method="DEEPEPLOWLATENCY"),
+                model,
+                "does not support hidden_size=1536",
+            ),
+        ):
+            ok, reason = is_candidate_valid(candidate, spec, 4, torch.bfloat16)
+            assert not ok and reason is not None
+            assert expected_reason in reason
+
+    with pytest.raises(ValueError, match="MISTRAL_5_FLASH requires n_shared_experts=0"):
+        replace(model, n_shared_experts=1)
+    with pytest.raises(
+        ValueError, match="MISTRAL_5_FLASH requires routed_scale_after_combine=False"
+    ):
+        replace(model, routed_scale_after_combine=True)
+    with pytest.raises(ValueError, match="MISTRAL_5_FLASH requires top_k > 1"):
+        replace(model, top_k=1)
+
+
 def test_relu2_without_swiglu_clamp() -> None:
     model = replace(BUILT_IN_MODELS["glm_5_3_flash"], activation_type="RELU2", swiglu_clamp=None)
     assert model.activation_type == "RELU2"

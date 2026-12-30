@@ -12,9 +12,12 @@ is missing.
 from __future__ import annotations
 
 import ast
+import fnmatch
+import posixpath
 import re
+import shlex
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -25,6 +28,7 @@ from ..infra.git import (
     CommitPolicy,
     CommitPolicyError,
     audit_commits,
+    git_output,
     resolve_base,
 )
 from ..operators.coverage import (
@@ -41,6 +45,7 @@ from .accuracy import REFERENCES_DIR
 ACCURACY_REFERENCES_DIR = REFERENCES_DIR
 ACCURACY_TESTS_DIR = "tests/integration/defs/accuracy"
 TEST_DB_DIR = "tests/integration/test_lists/test-db"
+QA_LISTS_DIR = "tests/integration/test_lists/qa"
 
 _MODEL_OPS_IMPORT = re.compile(
     r"tensorrt_llm\._torch\.modeling_v2\.models\.[a-z0-9_]+\."
@@ -336,6 +341,47 @@ def _test_check(repo_root: Path, tests_dir: str, label: str, name: str) -> Check
     )
 
 
+#: Why a target's own ``ops/`` entry is not held to a test file named by it.
+TARGET_LOCAL_TEST_ADVISORY = (
+    "advisory for a target's own entry: every test under its target's tests directory runs "
+    "at delivery, whatever it is named"
+)
+
+
+#: Why a gap in a family or catalog entry the branch did not change does not hold delivery.
+UNCHANGED_ENTRY_ADVISORY = (
+    "advisory: the branch does not change this entry or its test; name it in the pull request"
+)
+
+
+def _advisory(check: Check, why: str = TARGET_LOCAL_TEST_ADVISORY) -> Check:
+    """``check`` reported, not owed: a failure passes and says ``why``."""
+    if check.passed:
+        return check
+    return replace(check, passed=True, waived=why)
+
+
+def changed_paths(repo_root: Path, base: str) -> frozenset[str] | None:
+    """Files the branch changed since ``base``, committed or not; ``None`` when git cannot say.
+
+    ``None`` keeps every check owed: an unknown change set never excuses a gap. Rename
+    detection is off, so a file the branch moved counts at its old path as well as its new.
+    """
+    committed = git_output(repo_root, "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD")
+    pending = git_output(repo_root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if committed is None or pending is None:
+        return None
+    paths = {p for p in committed.split("\0") if p}
+    fields = iter(pending.split("\0"))
+    for field in fields:
+        if len(field) > 3:
+            paths.add(field[3:])
+            if "R" in field[:2] or "C" in field[:2]:
+                paths.add(next(fields, ""))  # the source of a rename or copy
+    paths.discard("")
+    return frozenset(paths)
+
+
 def check_catalog_tests(repo_root: Path, entries: Iterable[tuple[str, str]]) -> list[Check]:
     """Every shared entry has its GPU test, under the name CI matches, driving its cells.
 
@@ -357,9 +403,14 @@ def check_catalog_tests(repo_root: Path, entries: Iterable[tuple[str, str]]) -> 
 def check_model_op_tests(
     repo_root: Path, target_rel: str, ops: Iterable[tuple[str, str, str]]
 ) -> list[Check]:
-    """Every own ``ops/`` entry has its GPU test under the target's mirror of the tests tree."""
+    """Every own ``ops/`` entry has its GPU test under the target's mirror of the tests tree.
+
+    A family's entries are held to it, as shared ones are. A target's own are reported
+    only (:data:`TARGET_LOCAL_TEST_ADVISORY`): their tests may be grouped by domain.
+    """
     own = Path(target_rel.rstrip("/")).name
-    return [
+    local = Path(target_rel.rstrip("/")).parent != Path(MODELING_V2_PACKAGE) / "models"
+    checks = [
         _test_check(
             repo_root,
             entry_tests_dir(category, name, repo_root, owner_rel=target_rel),
@@ -369,6 +420,7 @@ def check_model_op_tests(
         for target_dir, category, name in ops
         if target_dir == own
     ]
+    return [_advisory(check) for check in checks] if local else checks
 
 
 def _family_cache_manager(parts: tuple[str, ...], tree: ast.Module) -> bool:
@@ -396,12 +448,16 @@ def _family_cache_manager(parts: tuple[str, ...], tree: ast.Module) -> bool:
     return found
 
 
-def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
+def _dependency_checks(
+    repo_root: Path, target_rel: str, changed: frozenset[str] | None = None
+) -> list[Check]:
     """Audit static imports within the target, its family and catalog reexports.
 
     This is an import dependency check, not a runtime call graph: dynamic imports
     and runtime mutations of module attributes cannot be proven from this scan.
     Engine/runtime dependencies outside these scopes are deliberately not traversed.
+    With ``changed`` (:func:`changed_paths`), a family or catalog entry the branch
+    changes in neither its file nor its test is reported, not owed.
     """
     target = repo_root / target_rel
     family = target.parent
@@ -556,9 +612,7 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
     for entry in sorted(entries):
         problems, contract = _entry_problems(entry)
         rel = entry.relative_to(repo_root)
-        checks.append(
-            Check(f"entry:{rel}", not problems, "; ".join(problems) or _contract_detail(contract))
-        )
+        own = entry.is_relative_to(target / MODEL_OPS_DIRNAME)
         if entry.is_relative_to(catalog):
             category = entry.parent.name
             label = f"test:{category}/{entry.stem}"
@@ -573,7 +627,25 @@ def _dependency_checks(repo_root: Path, target_rel: str) -> list[Check]:
                 repo_root,
                 owner_rel=str(owner.relative_to(repo_root)),
             )
-        checks.append(_test_check(repo_root, tests_dir, label, entry.stem))
+        entry_check = Check(
+            f"entry:{rel}", not problems, "; ".join(problems) or _contract_detail(contract)
+        )
+        test = _test_check(repo_root, tests_dir, label, entry.stem)
+        # The entry's own test files, not its category directory: a change to another entry's
+        # test there leaves this entry as it was.
+        own_tests = {
+            f"{tests_dir}/{filename}"
+            for filename in (
+                *collected_test_names(entry.stem),
+                f"_{entry.stem}{OP_MATRIX_SUFFIX}.py",
+            )
+        }
+        if own:
+            checks += [entry_check, _advisory(test)]
+        elif changed is not None and not ({rel.as_posix(), *own_tests} & changed):
+            checks += [_advisory(c, UNCHANGED_ENTRY_ADVISORY) for c in (entry_check, test)]
+        else:
+            checks += [entry_check, test]
     return checks
 
 
@@ -641,31 +713,113 @@ def _check_sibling_imports(repo_root: Path, target: Path) -> list[Check]:
     ]
 
 
+def _is_routes_decorator(decorator: ast.expr) -> bool:
+    return (
+        isinstance(decorator, ast.Call)
+        and getattr(decorator.func, "id", getattr(decorator.func, "attr", None)) == "routes"
+    )
+
+
+def _routed_targets(tree: ast.Module) -> set[str]:
+    """Target directory names returned by top-level ``@routes(...)`` functions.
+
+    Mirrors ``jenkins/scripts/cbts/cbts/rules/modeling_v2_source.py`` without importing
+    ``jenkins/``, which is absent in sparse checkouts.
+    """
+    bound: dict[str, set[str | None]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            target = None
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                target = node.module.split(".")[0]
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                bound.setdefault(name, set()).add(target)
+    found: set[str] = set()
+    for function in tree.body:
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) or not any(
+            _is_routes_decorator(d) for d in function.decorator_list
+        ):
+            continue
+        todo = list(function.body)
+        while todo:
+            node = todo.pop()
+            if isinstance(node, ast.Return):
+                targets = (
+                    bound.get(node.value.id, set()) if isinstance(node.value, ast.Name) else set()
+                )
+                if len(targets) != 1 or None in targets:
+                    return set()
+                found.update(t for t in targets if t is not None)
+            elif not isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+            ):
+                todo.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _family_registered(registry: Path, family: str, repo_root: Path) -> tuple[bool, str]:
+    """Verify ``models/__init__.py`` imports ``family``'s routing module."""
+    if not registry.is_file():
+        return False, f"missing: {registry}"
+    rel = registry.relative_to(repo_root).as_posix()
+    try:
+        tree = ast.parse(registry.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeError) as exc:
+        return False, f"invalid Python in {rel}: {exc}"
+    models_pkg = f"{MODELING_V2_PACKAGE.replace('/', '.')}.models"
+    fam_pkg = f"{models_pkg}.{family}"
+    routing_mod = f"{fam_pkg}.routing"
+    for node in tree.body:
+        if isinstance(node, ast.Import) and any(a.name == routing_mod for a in node.names):
+            return True, f"{rel} imports {family} routing"
+        if isinstance(node, ast.ImportFrom) and node.level in (0, 1):
+            module = f"{models_pkg}.{node.module}" if node.level else node.module
+            if module == routing_mod or (
+                module == fam_pkg and any(a.name == "routing" for a in node.names)
+            ):
+                return True, f"{rel} imports {family} routing"
+    return (
+        False,
+        f"{rel} does not import {family}'s routing module; add "
+        f"`from .{family} import routing as {family}_routing`",
+    )
+
+
 def check_routing(repo_root: Path, family: str, target_rel: str) -> list[Check]:
-    """The target is reachable: routing names it."""
-    routing = repo_root / MODELING_V2_PACKAGE / "models" / family / "routing.py"
+    """Check statically that routing can select the target.
+
+    Requires a top-level ``@routes`` function in ``routing.py`` returning a class from the
+    target directory, and a top-level import of the family's ``routing`` module in
+    ``models/__init__.py``.
+    """
+    models_dir = repo_root / MODELING_V2_PACKAGE / "models"
+    routing = models_dir / family / "routing.py"
     if not routing.is_file():
         return [Check(name="routing:module", passed=False, detail=f"missing: {routing}")]
+    try:
+        tree = ast.parse(routing.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeError) as exc:
+        return [
+            Check(name="routing:module", passed=False, detail=f"invalid Python in {routing}: {exc}")
+        ]
 
-    text = routing.read_text(encoding="utf-8")
-    # Routing imports the target where it returns it, relative to the family
-    # package (``from .<target>.modeling import ...``); an
-    # absolute ``models.<family>.<target>`` form names it too.
+    target_name = Path(target_rel.rstrip("/")).name
     dotted = target_rel.split(f"{MODELING_V2_PACKAGE}/", 1)[-1].replace("/", ".").rstrip(".")
-    relative = f"from .{Path(target_rel.rstrip('/')).name}."
-    referenced = dotted in text or relative in text
+    routed = target_name in _routed_targets(tree)
+    registered, reg_detail = _family_registered(models_dir / "__init__.py", family, repo_root)
     return [
         Check(
             name="routing:target",
-            passed=referenced,
+            passed=routed,
             detail=(
-                f"{routing.name} references {dotted}"
-                if referenced
-                else f"{routing.name} does not reference {dotted}; the target would "
-                f"never be selected, and under `auto` the built-in implementation "
-                f"would answer instead"
+                f"{routing.name} routes to {dotted}"
+                if routed
+                else f"Cannot verify {dotted} in {routing.name}. Return a class imported via "
+                f"`from .{target_name}... import <Class>` in a top-level @routes(...) function."
             ),
         ),
+        Check(name="routing:registry", passed=registered, detail=reg_detail),
     ]
 
 
@@ -811,41 +965,100 @@ def _iter_test_db_blocks(parsed: Any) -> list[dict[str, Any]]:
     return blocks
 
 
-def _test_db_matches(yml: Path, wanted: str) -> list[tuple[str, str]]:
-    """Matching ``(stage, selector)`` pairs in ``yml`` that select ``wanted``.
+def _entry_selector(entry: str, wanted: str) -> str | None:
+    """Return a selector only if pytest can reach the file from the explicit path."""
+    parts = entry.split(maxsplit=1)
+    if not parts:
+        return None
+    path, sep, node = parts[0].partition("::")
+    is_unit = wanted.startswith("unittest/")
+    base = posixpath.normpath(path) if is_unit else path.rstrip("/")
+    if (not is_unit or base != ".") and wanted != base and not wanted.startswith(base + "/"):
+        return None
+    selector = base + sep + node
+    if len(parts) == 1 or "--ignore" not in parts[1] or wanted == base:
+        return selector
+
+    # Pytest checks descendants during collection, not the explicit starting path.
+    try:
+        options = iter(shlex.split(parts[1]))
+    except ValueError:
+        return None
+    for option in options:
+        flag, sep, value = option.partition("=")
+        if flag not in ("--ignore", "--ignore-glob"):
+            continue
+        pattern = posixpath.normpath(value if sep else next(options, ""))
+        path = wanted
+        while path and path != base:
+            if (flag == "--ignore" and path == pattern) or (
+                flag == "--ignore-glob" and fnmatch.fnmatchcase(path, pattern)
+            ):
+                return None
+            path = posixpath.dirname(path)
+    return selector
+
+
+def _is_qa_test_selector(selector: str, wanted: str) -> bool:
+    """Whether ``selector`` names a test item in ``wanted`` (not a directory, file or class)."""
+    path, sep, node = selector.partition("::")
+    if path != wanted or not sep:
+        return False
+    return node.split("::")[-1].partition("[")[0].startswith("test")
+
+
+def _list_entries(path: Path, *, qa: bool) -> Iterable[tuple[str, str]]:
+    """Read test-db blocks, QA text lists and QA YAML case lists."""
+    text = path.read_text(encoding="utf-8")
+    if path.suffix == ".txt":
+        for line in text.splitlines():
+            if line.strip() and not line.lstrip().startswith("#"):
+                yield "qa", line.partition(" | ")[0]
+        return
+    data = yaml.safe_load(text)
+    if qa and isinstance(data, dict) and isinstance(data.get("tests"), list):
+        for case in data["tests"]:
+            if isinstance(case, dict) and isinstance(case.get("case"), str):
+                yield "qa", case["case"]
+    if not qa and isinstance(data, list):
+        for entry in data:
+            if isinstance(entry, str):
+                yield "", entry
+    for block in _iter_test_db_blocks(data):
+        terms = (block.get("condition") or {}).get("terms") or {}
+        stage = str(terms.get("stage") or "") if isinstance(terms, dict) else ""
+        for entry in block.get("tests") or ():
+            if isinstance(entry, str):
+                yield ("qa", entry.partition(" | ")[0]) if qa else (stage, entry)
+
+
+def _list_matches(repo_root: Path, wanted: str) -> Iterable[tuple[str, str, str]]:
+    """Yield source, stage and selector. Only accuracy tests can use QA lists.
 
     Raises:
-        ValueError: ``yml`` names ``wanted`` but is not valid YAML, so CI cannot read it.
+        ValueError: A YAML list names ``wanted`` but is not valid YAML, so CI cannot read it.
     """
-    text = yml.read_text(encoding="utf-8")
-    raw_pairs: list[tuple[str, str]] = []
-    try:
-        parsed = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        if wanted in text:
-            raise ValueError(f"{yml.name} names {wanted} but is not valid YAML: {exc}") from exc
-        return []
-    blocks = _iter_test_db_blocks(parsed)
-    if blocks:
-        for block in blocks:
-            terms = (block.get("condition") or {}).get("terms") or {}
-            stage = str(terms.get("stage") or "") if isinstance(terms, dict) else ""
-            for item in block.get("tests") or ():
-                if isinstance(item, str) and item.strip():
-                    raw_pairs.append((stage, item.strip().split()[0]))
-    else:
-        for entry in re.findall(r"^\s*-\s+(\S+)", text, re.MULTILINE):
-            raw_pairs.append(("", entry))
-    matches: list[tuple[str, str]] = []
-    for stage, entry in raw_pairs:
-        path = entry.split("::")[0].rstrip("/")
-        if wanted == path or wanted.startswith(f"{path}/"):
-            matches.append((stage, entry))
-    return matches
+    db, qa = repo_root / TEST_DB_DIR, repo_root / QA_LISTS_DIR
+    lists = sorted(db.glob("*.yml"))
+    if wanted.startswith("accuracy/"):
+        lists.extend(
+            sorted(p for p in qa.rglob("*") if p.suffix in (".txt", ".yml") and p.is_file())
+        )
+    for path in lists:
+        is_qa = path.is_relative_to(qa)
+        label = f"qa/{path.relative_to(qa).as_posix()}" if is_qa else path.name
+        try:
+            for stage, entry in _list_entries(path, qa=is_qa):
+                selector = _entry_selector(entry, wanted)
+                if selector is not None:
+                    yield label, stage, selector
+        except yaml.YAMLError as exc:
+            if wanted in path.read_text(encoding="utf-8"):
+                raise ValueError(f"{label} names {wanted} but is not valid YAML: {exc}") from exc
 
 
 def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
-    """The target's e2e test is in the tree and on a list CI actually reads."""
+    """The target has an accuracy test on a test-db or QA list."""
     test_path = repo_root / ACCURACY_TESTS_DIR / accuracy_test
     checks = [
         Check(
@@ -859,51 +1072,44 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
         checks.append(Check(name="tests:test-db", passed=False, detail=manifest_error))
         return checks
 
-    db = repo_root / TEST_DB_DIR
-    # Test-db entries name tests relative to the defs root, by file or by a directory above it.
+    # Test-db and QA entries name accuracy tests relative to the defs root.
     wanted = f"{Path(ACCURACY_TESTS_DIR).name}/{accuracy_test}"
     listed: list[str] = []
     unscoped: list[str] = []
     invalid_selectors: list[str] = []
     by_stage: dict[str, list[str]] = {}
-    if db.is_dir():
-        for yml in sorted(db.glob("*.yml")):
-            try:
-                matches = _test_db_matches(yml, wanted)
-            except ValueError as exc:
-                checks.append(Check(name="tests:test-db", passed=False, detail=str(exc)))
-                return checks
-            if not matches:
-                continue
-            listed.append(yml.name)
-            for stage, entry in matches:
-                if case_ids is not None:
-                    matched = _E2E_CASE_SELECTOR.match(entry)
-                    path, sep, _ = entry.partition("::")
-                    if not sep:
-                        unscoped.append(f"{yml.name}:{entry}")
-                    elif path != wanted or matched is None:
-                        invalid_selectors.append(f"{yml.name}:{entry} (invalid path or test node)")
-                    else:
-                        cls_name, cid = matched.group(1), matched.group(2)
-                        if expected_cls and cls_name != expected_cls:
-                            invalid_selectors.append(
-                                f"{yml.name}:{entry} (expected class {expected_cls})"
-                            )
-                        elif cid not in case_ids:
-                            invalid_selectors.append(
-                                f"{yml.name}:{entry} (unknown case id {cid!r})"
-                            )
-                if stage:
-                    selector = entry.partition("::")[2] or entry
-                    by_stage.setdefault(stage, []).append(f"{yml.name}:{selector}")
+    try:
+        matches = list(_list_matches(repo_root, wanted))
+    except ValueError as exc:
+        return [*checks, Check(name="tests:test-db", passed=False, detail=str(exc))]
+    for label, stage, entry in matches:
+        if label not in listed:
+            listed.append(label)
+        if stage == "qa" and not _is_qa_test_selector(entry, wanted):
+            invalid_selectors.append(f"{label}:{entry} (QA lists require a test selector)")
+        elif case_ids is not None:
+            matched = _E2E_CASE_SELECTOR.match(entry)
+            path, sep, _ = entry.partition("::")
+            if not sep:
+                unscoped.append(f"{label}:{entry}")
+            elif path != wanted or matched is None:
+                invalid_selectors.append(f"{label}:{entry} (invalid path or test node)")
+            else:
+                cls_name, cid = matched.group(1), matched.group(2)
+                if expected_cls and cls_name != expected_cls:
+                    invalid_selectors.append(f"{label}:{entry} (expected class {expected_cls})")
+                elif cid not in case_ids:
+                    invalid_selectors.append(f"{label}:{entry} (unknown case id {cid!r})")
+        if stage:
+            selector = entry.partition("::")[2] or entry
+            by_stage.setdefault(stage, []).append(f"{label}:{selector}")
     if invalid_selectors:
         checks.append(
             Check(
                 name="tests:test-db",
                 passed=False,
                 detail=(
-                    f"{accuracy_test} has invalid test-db selector(s): "
+                    f"{accuracy_test} has invalid test-list selector(s): "
                     + "; ".join(invalid_selectors)
                 ),
             )
@@ -917,8 +1123,8 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
                 detail=(
                     f"{accuracy_test} has {len(case_ids)} cases in e2e_cases.yaml but has "
                     f"unscoped registration(s): {', '.join(unscoped)}; register individual case "
-                    "IDs (`::Test...::test_e2e[<case-id>]`) tiered across pre_merge (1-2 core "
-                    "cases) and post_merge"
+                    "IDs (`::Test...::test_e2e[<case-id>]`); in test-db lists, tier them across "
+                    "pre_merge (1-2 core cases) and post_merge"
                 ),
             )
         )
@@ -926,7 +1132,7 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
     detail = (
         f"{accuracy_test} is listed in {', '.join(listed)}"
         if listed
-        else f"{accuracy_test} appears in no {TEST_DB_DIR}/*.yml; CI would never run it"
+        else f"{accuracy_test} appears in no {TEST_DB_DIR}/*.yml or {QA_LISTS_DIR} list"
     )
     if listed and by_stage:
         summary = "; ".join(
@@ -963,7 +1169,7 @@ def _selects(entry: str, node: str) -> bool:
     file, _, rest = node.partition("::")
     path = path.rstrip("/")
     if file != path:
-        return file.startswith(f"{path}/") and not chosen
+        return (path == "." or file.startswith(f"{path}/")) and not chosen
     return (
         not chosen or not rest or rest == chosen or rest.startswith((f"{chosen}::", f"{chosen}["))
     )
@@ -997,8 +1203,6 @@ def check_ci_test_registration(repo_root: Path, nodes: Mapping[str, Sequence[str
             detail=f"missing: {', '.join(missing)}" if missing else ", ".join(files),
         )
     ]
-    db = repo_root / TEST_DB_DIR
-    lists = sorted(db.glob("*.yml")) if db.is_dir() else []
     listed: list[str] = []
     problems: list[str] = []
     for feature, ids in nodes.items():
@@ -1009,12 +1213,19 @@ def check_ci_test_registration(repo_root: Path, nodes: Mapping[str, Sequence[str
             if not name:
                 unnamed.append(node)
                 continue
-            for yml in lists:
-                try:
-                    matches = _test_db_matches(yml, name.partition("::")[0])
-                except ValueError as exc:
-                    return [*checks, Check(name="tests:test-db", passed=False, detail=str(exc))]
-                hits += [f"{yml.name}:{entry}" for _, entry in matches if _selects(entry, name)]
+            file = name.partition("::")[0]
+            try:
+                for label, stage, entry in _list_matches(repo_root, file):
+                    if stage == "qa":
+                        matched = _is_qa_test_selector(entry, file) and (
+                            entry == name or entry.startswith((f"{name}::", f"{name}["))
+                        )
+                    else:
+                        matched = _selects(entry, name)
+                    if matched:
+                        hits.append(f"{label}:{entry}")
+            except ValueError as exc:
+                return [*checks, Check(name="tests:test-db", passed=False, detail=str(exc))]
         if hits:
             listed.append(f"`{feature}.e2e` is listed in {', '.join(dict.fromkeys(hits))}")
         elif unnamed:
@@ -1025,7 +1236,7 @@ def check_ci_test_registration(repo_root: Path, nodes: Mapping[str, Sequence[str
         else:
             problems.append(
                 f"`{feature}.e2e` runs {', '.join(ids)} instead of a generated e2e test, and no "
-                f"{TEST_DB_DIR}/*.yml selects any of it; CI would never run it"
+                "applicable test-db or QA list selects those nodes; CI would never run it"
             )
     checks.append(
         Check(
@@ -1048,7 +1259,7 @@ def check_tree_committed(repo_root: Path, paths: Sequence[str]) -> list[Check]:
         return []
     try:
         result = subprocess.run(
-            ["git", "status", "--porcelain", "--", *paths],
+            ["git", "-c", "core.checkStat=minimal", "status", "--porcelain", "--", *paths],
             cwd=repo_root,
             capture_output=True,
             text=True,
@@ -1136,9 +1347,13 @@ def verify_delivery(
     """
     root = Path(repo_root)
     checks: list[Check] = []
+    base = ""
+    if (root / ".git").exists():
+        refs = [commit_policy.base_ref] if commit_policy and commit_policy.base_ref else []
+        base = resolve_base(root, refs or DEFAULT_BASE_REFS)
 
     checks.extend(check_target(root, target_rel))
-    checks.extend(_dependency_checks(root, target_rel))
+    checks.extend(_dependency_checks(root, target_rel, changed_paths(root, base) if base else None))
     checks.extend(check_routing(root, family, target_rel))
     checks.extend(
         check_accuracy_reference(
@@ -1174,6 +1389,7 @@ __all__ = [
     "check_ci_test_registration",
     "check_test_registration",
     "check_tree_committed",
+    "changed_paths",
     "entry_contract",
     "imported_model_ops",
     "verify_delivery",
