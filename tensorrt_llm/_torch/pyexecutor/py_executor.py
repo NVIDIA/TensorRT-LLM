@@ -1825,7 +1825,8 @@ class PyExecutor:
             self._is_kv_manager_v2
             and self._execution_config.defer_generation_only_release)
         # The overlap loop of an attention-DP disaggregated context worker
-        # schedules late when its model reports the layers it enqueues.
+        # schedules late when its model reports the layers it enqueues;
+        # without attention DP, TLLM_OVERLAP_CTX_FINISH_FIRST applies instead.
         late_context_schedule = model_hooks.late_context_schedule
         if (late_context_schedule is not None and self._is_kv_manager_v2
                 and self.kv_cache_transceiver is not None
