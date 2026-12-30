@@ -127,6 +127,10 @@ public:
         return mDoneHandles;
     }
 
+    //! Collect handles whose REQUEST_DONE row is still buffered/in-outbox or in an unacknowledged frame
+    //! (used on session disconnect to reclaim undelivered CONTEXT_DONE handoffs while preserving delivered ones).
+    [[nodiscard]] std::vector<uint64_t> collectUndeliveredDoneHandles(SessionOutbox* outbox);
+
 private:
     static constexpr size_t kMaxRetainedDoneHandles = 16384U;
 
@@ -135,6 +139,7 @@ private:
         uint64_t frameSeq = 0U;
         uint64_t accountedBytes = 0U;
         uint64_t wireBytes = 0U;
+        std::vector<uint64_t> doneHandles{};
     };
 
     size_t drainOutboxRows(SessionOutbox& outbox);

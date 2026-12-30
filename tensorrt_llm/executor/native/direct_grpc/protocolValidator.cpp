@@ -1028,14 +1028,25 @@ pbv1::RetryScope retryScopeForPhase(pbv1::Phase phase, bool retryable) noexcept
     return pbv1::RETRY_SCOPE_SAME_REQUEST;
 }
 
-ProtocolValidator::ProtocolValidator(pbv1::Capabilities capabilities)
+ProtocolValidator::ProtocolValidator(pbv1::Capabilities capabilities, HmacKeyMap hmacKeys)
     : mCaps(std::move(capabilities))
+    , mHmacKeys(std::move(hmacKeys))
 {
 }
 
 void ProtocolValidator::setCapabilities(pbv1::Capabilities capabilities)
 {
     mCaps = std::move(capabilities);
+}
+
+void ProtocolValidator::setHmacKeys(HmacKeyMap hmacKeys)
+{
+    mHmacKeys = std::move(hmacKeys);
+}
+
+HmacKeyMap const& ProtocolValidator::hmacKeys() const noexcept
+{
+    return mHmacKeys;
 }
 
 pbv1::Capabilities const& ProtocolValidator::capabilities() const noexcept
@@ -1141,16 +1152,14 @@ std::optional<ValidationError> ProtocolValidator::validateRequest(pbv1::Request 
     }
     else
     {
-        if (!mCaps.has_disagg() || mCaps.disagg().transfer_backend().empty())
+        uint64_t const nowUnixMs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        DisaggValidationResult const disaggRes = validateDisaggRequest(request, mCaps, mHmacKeys, nowUnixMs);
+        if (!disaggRes.ok)
         {
-            return makeError(index, handle, pbv1::ERROR_CODE_DISAGG_UNAVAILABLE, pbv1::RETRY_SCOPE_NONE, "phase",
-                "Disaggregated serving is not enabled on this engine");
-        }
-        auto const& phases = mCaps.disagg().phases();
-        if (std::find(phases.begin(), phases.end(), phase) == phases.end())
-        {
-            return makeError(index, handle, pbv1::ERROR_CODE_PHASE_NOT_SUPPORTED, pbv1::RETRY_SCOPE_NONE, "phase",
-                "Requested disagg phase is not supported by this engine");
+            return makeError(
+                index, handle, disaggRes.errorCode, disaggRes.retryScope, disaggRes.field, disaggRes.message);
         }
     }
 

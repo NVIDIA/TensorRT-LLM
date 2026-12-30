@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "direct_grpc/disaggWire.h"
 #include "engine/v1/capabilities.pb.h"
 #include "engine/v1/common.pb.h"
 #include "engine/v1/request.pb.h"
@@ -149,10 +150,16 @@ struct BatchValidationResult
 class ProtocolValidator
 {
 public:
-    explicit ProtocolValidator(::trtllm::engine::v1::Capabilities capabilities = {});
+    explicit ProtocolValidator(::trtllm::engine::v1::Capabilities capabilities = {}, HmacKeyMap hmacKeys = {});
 
     //! Replace the capabilities snapshot atomically under caller synchronization.
     void setCapabilities(::trtllm::engine::v1::Capabilities capabilities);
+
+    //! Replace HMAC verification keys used for SignedHandoff and RendezvousTicket validation.
+    void setHmacKeys(HmacKeyMap hmacKeys);
+
+    //! Return configured HMAC verification keys.
+    [[nodiscard]] HmacKeyMap const& hmacKeys() const noexcept;
 
     //! Return the full (unfiltered) capabilities snapshot.
     [[nodiscard]] ::trtllm::engine::v1::Capabilities const& capabilities() const noexcept;
@@ -174,6 +181,7 @@ public:
 
 private:
     ::trtllm::engine::v1::Capabilities mCaps;
+    HmacKeyMap mHmacKeys{};
 };
 
 } // namespace tensorrt_llm::executor::direct_grpc
