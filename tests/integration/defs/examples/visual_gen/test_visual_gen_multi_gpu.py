@@ -17,7 +17,7 @@
 import glob
 import os
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
@@ -525,15 +525,21 @@ def test_wan22_t2v_ce_lpips_against_golden(
     )
 
 
-def _wan22_fp8_ce_quality_worker(rank, world_size, model_path, output_dir):
-    """Compare NCCL and CE row reductions on the same loaded FP8 model and seed."""
+def _wan22_fp8_ce_quality_worker(
+    rank: int, world_size: int, model_path: str, output_dir: str
+) -> None:
+    """Compare eager and captured CE requests on one warmed FP8 model."""
     import json
-    from pathlib import Path
+    import queue
 
     from defs.examples.visual_gen.visual_gen_test_utils import _lpips_deterministic_algorithms
 
+    from tensorrt_llm._torch.visual_gen.executor import DiffusionExecutor, DiffusionRequest
+    from tensorrt_llm._torch.visual_gen.memory_monitor import WorkerMemoryMonitor
+    from tensorrt_llm._torch.visual_gen.pipeline import token_sharded_ce_workspaces
     from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
     from tensorrt_llm.visual_gen.args import VisualGenArgs
+    from tensorrt_llm.visual_gen.params import VisualGenParams
 
     args = VisualGenArgs(
         model=model_path,
@@ -545,56 +551,130 @@ def _wan22_fp8_ce_quality_worker(rank, world_size, model_path, output_dir):
             "tp_reduce_scatter_mode": "copy_engine",
         },
         attention_config={"backend": "VANILLA"},
-        torch_compile_config={"enable": False},
-        cuda_graph_config={"enable": False},
+        torch_compile_config={"enable": False, "enable_autotune": False},
+        cuda_graph_config={"enable": True},
+        compilation_config={"resolutions": [(512, 512)], "num_frames": [61]},
     )
     with _lpips_deterministic_algorithms(fully_eager=True), torch.no_grad():
-        pipeline = PipelineLoader(args, device=f"cuda:{rank}").load(skip_warmup=True)
-        helpers = [getattr(pipeline, name).sharder._tp for name in ("transformer", "transformer_2")]
-        calls = [0]
-        for helper in helpers:
-            assert helper.gather_mode == helper.reduce_scatter_mode == "copy_engine"
-            original = helper.ce_gemm_reduce_scatter
-
-            def counted(*a, _original=original, **kwargs):
-                calls[0] += 1
-                return _original(*a, **kwargs)
-
-            helper.ce_gemm_reduce_scatter = counted
-        counts = {}
+        torch.cuda.reset_peak_memory_stats(rank)
+        pipeline = PipelineLoader(args, device=f"cuda:{rank}").load()
+        metrics = {
+            "rank": rank,
+            "startup_peak_allocated_bytes": torch.cuda.max_memory_allocated(rank),
+            "startup_peak_reserved_bytes": torch.cuda.max_memory_reserved(rank),
+            "arms": {},
+        }
         try:
-            for mode in ("nccl", "copy_engine"):
-                for helper in helpers:
-                    helper.reduce_scatter_mode = mode
-                calls[0] = 0
-                result = pipeline.forward(
-                    prompt=WAN22_LPIPS_PROMPT,
-                    negative_prompt=WAN22_LPIPS_NEGATIVE_PROMPT,
-                    height=512,
-                    width=512,
-                    num_frames=61,
-                    num_inference_steps=WAN22_LPIPS_NUM_INFERENCE_STEPS,
-                    guidance_scale=WAN22_LPIPS_GUIDANCE_SCALE,
-                    seed=WAN22_LPIPS_SEED,
-                )
-                # This geometry reaches 8192 rows/destination at TP4 with batched CFG.
-                # A small golden geometry would silently test NCCL fallback in both arms.
-                assert (calls[0] > 0) == (mode == "copy_engine"), (mode, calls[0])
-                assert all(helper.plan.local_rows >= 8192 for helper in helpers)
-                assert all(helper.effective_gather_mode == "copy_engine" for helper in helpers)
-                counts[mode] = calls[0]
-                if rank == 0:
-                    assert result.video is not None and result.video.float().std().item() > 0
-                    _save_lpips_video_mp4(
-                        result.video.detach().cpu(),
-                        Path(output_dir) / f"wan22_fp8_{mode}.mp4",
-                        WAN22_LPIPS_FRAME_RATE,
+            helpers = [model.sharder._tp for _, model in pipeline.transformer_quant_models()]
+            assert helpers
+            assert all(h.gather_mode == h.reduce_scatter_mode == "copy_engine" for h in helpers)
+            assert pipeline.warmup_cache_key(512, 512, num_frames=61) in pipeline._warmed_up_shapes
+            runners = pipeline._cuda_graph_runners
+            assert runners and all(runner.graphs for runner in runners.values())
+            graph_counts = {name: len(runner.graphs) for name, runner in runners.items()}
+            workspaces = token_sharded_ce_workspaces(pipeline)
+            assert {type(w).__name__ for w in workspaces} == {"CeAllGather", "CeReduceScatter"}
+            assert all(w._captured for w in workspaces)
+
+            # Exercise real executor requests without starting IPC sender threads.
+            executor = DiffusionExecutor.__new__(DiffusionExecutor)
+            executor.pipeline = pipeline
+            executor.visual_gen_args = args
+            executor.rank, executor.world_size, executor.device_id = rank, world_size, rank
+            executor.in_client_process = True
+            executor._request_status_group = None
+            executor.response_queue = queue.Queue()
+            executor.memory_monitor = WorkerMemoryMonitor(rank, rank, world_size)
+            drains = dict.fromkeys(workspaces, 0)
+            with ExitStack() as instrumentation:
+                for workspace in workspaces:
+                    original = workspace.drain
+
+                    def drain(_workspace=workspace, _original=original) -> None:
+                        drains[_workspace] += 1
+                        _original()
+
+                    instrumentation.enter_context(patch.object(workspace, "drain", drain))
+                for request_id, (label, mode, graphs) in enumerate(
+                    (
+                        ("nccl", "nccl", False),
+                        ("copy_engine", "copy_engine", False),
+                        ("copy_engine_cuda_graph", "copy_engine", True),
                     )
+                ):
+                    for helper in helpers:
+                        helper.reduce_scatter_mode = mode
+                    before = {w: (w.ce_use_count, w._replays, drains[w]) for w in workspaces}
+                    request = DiffusionRequest(
+                        request_id=request_id,
+                        prompt=[WAN22_LPIPS_PROMPT],
+                        params=VisualGenParams(
+                            negative_prompt=WAN22_LPIPS_NEGATIVE_PROMPT,
+                            height=512,
+                            width=512,
+                            num_frames=61,
+                            num_inference_steps=WAN22_LPIPS_NUM_INFERENCE_STEPS,
+                            guidance_scale=WAN22_LPIPS_GUIDANCE_SCALE,
+                            seed=WAN22_LPIPS_SEED,
+                        ),
+                    )
+                    torch.cuda.synchronize(rank)
+                    torch.cuda.reset_peak_memory_stats(rank)
+                    with ExitStack() as execution:
+                        if not graphs:
+                            for runner in runners.values():
+                                execution.enter_context(patch.object(runner, "enabled", False))
+                        executor.process_request(request)
+                    torch.cuda.synchronize(rank)
+                    arm = {
+                        "peak_allocated_bytes": torch.cuda.max_memory_allocated(rank),
+                        "peak_reserved_bytes": torch.cuda.max_memory_reserved(rank),
+                        "workspaces": {},
+                    }
+                    for workspace in workspaces:
+                        used, replays, drained = before[workspace]
+                        name = type(workspace).__name__
+                        expected_ce = name == "CeAllGather" or mode == "copy_engine"
+                        assert (workspace.ce_use_count > used) == expected_ce, (label, name)
+                        assert (workspace._replays > replays) == graphs, (label, name)
+                        assert drains[workspace] > drained, (label, name)
+                        assert not any(workspace._in_flight) and not workspace._needs_recovery
+                        arm["workspaces"][name] = {
+                            "ce_uses": workspace.ce_use_count - used,
+                            "replays": workspace._replays - replays,
+                            "drains": drains[workspace] - drained,
+                        }
+                    assert graph_counts == {name: len(r.graphs) for name, r in runners.items()}
+                    assert all(h.plan.local_rows >= 8192 for h in helpers)
+                    assert all(h.effective_gather_mode == "copy_engine" for h in helpers)
+                    assert all(h.effective_reduce_scatter_mode == mode for h in helpers)
+                    metrics["arms"][label] = arm
+                    if rank == 0:
+                        response = executor.response_queue.get_nowait()
+                        assert response.error_msg is None, response.error_msg
+                        assert response.output is not None
+                        result = response.output
+                        try:
+                            result.to_tensor()
+                            assert (
+                                result.video is not None and result.video.float().std().item() > 0
+                            )
+                            _save_lpips_video_mp4(
+                                result.video.detach().cpu(),
+                                Path(output_dir) / f"wan22_fp8_{label}.mp4",
+                                WAN22_LPIPS_FRAME_RATE,
+                            )
+                        finally:
+                            result.release_handles()
+                        del response, result
+            per_rank = [None] * world_size
+            dist.all_gather_object(per_rank, metrics, group=executor._request_status_group)
             if rank == 0:
-                (Path(output_dir) / "collective_calls.json").write_text(json.dumps(counts) + "\n")
+                report = json.dumps(per_rank, indent=2) + "\n"
+                (Path(output_dir) / "ce_quality_metrics.json").write_text(report)
+                print("CE_QUALITY_METRICS " + report, flush=True)
         finally:
-            for helper in helpers:
-                helper.close()
+            pipeline.cleanup()
 
 
 @pytest.mark.skip_less_device(4)
@@ -622,4 +702,18 @@ def test_wan22_fp8_ce_reduce_scatter_quality(_visual_gen_deps, tmp_path):
         score,
         WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD,
         label="FP8 copy-engine reduce-scatter vs same-build NCCL",
+    )
+
+    graph_score = _run_lpips_eval(
+        tmp_path,
+        "wan22_fp8_ce_cuda_graph",
+        "video",
+        WAN22_LPIPS_PROMPT,
+        tmp_path / "wan22_fp8_copy_engine.mp4",
+        tmp_path / "wan22_fp8_copy_engine_cuda_graph.mp4",
+    )
+    _assert_lpips_below_threshold(
+        graph_score,
+        WAN_MULTI_GPU_EXACT_WITHIN_BUILD_LPIPS_THRESHOLD,
+        label="FP8 CUDA-graph CE vs same-build eager CE",
     )
