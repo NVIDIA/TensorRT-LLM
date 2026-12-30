@@ -1548,6 +1548,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         throw e
                     } catch (Exception e) {
                         echo "[Prepare Container] Non-fatal failure: ${e.message}. GPU agent job will fall back to base sqsh + full install."
+                        infraLog.warn("fat_sqsh.prepare_failed")
                     }
                 } else {
                     echo "No fat sqsh builder configured; skipping Prepare Container."
@@ -3366,6 +3367,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     throw e
                 } catch (Exception e) {
                     echo "[Prepare Container] Non-fatal failure: ${e.message}. GPU job will fall back to base sqsh + full install."
+                    if (useFatBuilder) {
+                        infraLog.warn("fat_sqsh.prepare_failed")
+                    }
                 }
             }
 
