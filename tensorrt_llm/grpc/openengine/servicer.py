@@ -58,6 +58,7 @@ from .metrics import OpenEngineMetrics, RequestMetrics
 from .preparation import _decode_preparation, _prepared_decode_from_request
 from .request_mapping import (
     _load_prepared_input,
+    _media_options,
     _metadata_from_context,
     _prepare_input_from_request,
     _validate_media_placeholders,
@@ -333,12 +334,14 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         input_executor: Executor | None = None,
         media_executor: Executor | None = None,
         max_media_preparations: int = 4,
+        media_io_kwargs: dict[str, Any] | None = None,
     ) -> None:
         if type(max_media_preparations) is not int or max_media_preparations < 1:
             raise ValueError("max_media_preparations must be a positive integer")
         self._frontend = frontend
         self._input_executor = input_executor
         self._media_executor = media_executor
+        self._media_defaults = _media_options(media_io_kwargs, from_server=True)
         self._media_admission = asyncio.Semaphore(max_media_preparations)
         self._llm = llm
         cache_directory = os.environ.get("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR")
@@ -579,7 +582,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
 
             encoder_action = validate_encoder(request, self.encoder_role)
             prepared_input = _prepare_input_from_request(
-                request, self._llm, self._media_capabilities
+                request, self._llm, self._media_capabilities, self._media_defaults
             )
             facts = resolve_engine_facts(self._llm)
             sampling_params = sampling_params_from_request(
@@ -592,6 +595,22 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             disaggregated_params = disaggregated_params_from_request(
                 request, is_remote=facts.remote is not None
             )
+            is_prefill = (
+                disaggregated_params is not None
+                and disaggregated_params.request_type == "context_only"
+            )
+            if prepared_input.mm_processor_kwargs and (is_prefill or encoder_action == "consume"):
+                raise UnsupportedFeatureError(
+                    "Media prefill and encoder handoff do not support mm_processor_kwargs."
+                )
+            if (
+                is_prefill
+                and any(handler.name == "video" for _, handler in prepared_input.media)
+                and (prepared_input.media_kwargs or {}).get("video")
+            ):
+                raise UnsupportedFeatureError(
+                    "Video prefill requires server defaults. Remove media_io_kwargs.video."
+                )
             if facts.remote is not None:
                 if disaggregated_params is None:
                     if not facts.supports_disagg_request_type("context_and_generation"):
@@ -617,7 +636,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                     raise UnsupportedFeatureError(
                         "encoder handoffs require a prefill or aggregated request"
                     )
-                if disaggregated_params.request_type == "context_only" and not callable(
+                if is_prefill and not callable(
                     getattr(self._llm.input_processor, "capture_decode_state", None)
                 ):
                     raise UnsupportedFeatureError(
@@ -701,11 +720,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 capture_decode_state = getattr(
                     self._llm.input_processor, "capture_decode_state", None
                 )
-                if (
-                    disaggregated_params is not None
-                    and disaggregated_params.request_type == "context_only"
-                    and callable(capture_decode_state)
-                ):
+                if is_prefill and callable(capture_decode_state):
                     with capture_decode_state() as capture:
                         result = prepare()
                     try:
@@ -725,7 +740,13 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             async def prepare_inputs() -> Any:
                 nonlocal disaggregated_params
                 if not prepared_input.media:
-                    return await _load_prepared_input(prepared_input, self._llm)
+                    inputs = await _load_prepared_input(prepared_input, self._llm)
+                    if not prepared_input.mm_processor_kwargs:
+                        return inputs
+                    work = local_request.preprocessing = _PreprocessingWork()
+                    return work.run(
+                        partial(self._llm.preprocess, inputs, sampling_params, disaggregated_params)
+                    )
                 await self._media_admission.acquire()
                 lease = _PreparationLease(self._media_admission)
                 try:
@@ -824,7 +845,9 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 ):
                     raise
                 except Exception as error:
-                    # Unexpected preparation failures are worker errors, not bad inputs.
+                    if is_request_rejection(error):
+                        await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
+                        return
                     if request_metrics is not None:
                         request_metrics.engine_failed()
                     logger.error(f"OpenEngine request {request_id} could not be prepared: {error}")
@@ -858,10 +881,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         format_state = _OpenEngineFormatState(
             request_id=request_id,
             sampling_params=sampling_params,
-            is_context_only=(
-                disaggregated_params is not None
-                and disaggregated_params.request_type == "context_only"
-            ),
+            is_context_only=is_prefill,
             kv_transfer_backend=live_kv_transfer_backend,
             stop_texts=_stop_texts(sampling_params),
             exclude_stop=not sampling_params.include_stop_str_in_output,

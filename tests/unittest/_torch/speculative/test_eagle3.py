@@ -29,7 +29,6 @@ from utils.spawn_process import SpawnProcessContext, spawn_process
 from utils.util import skip_num_gpus_less_than, skip_pre_blackwell
 
 from tensorrt_llm import LLM, SamplingParams
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.sparse.dsa import (
     DSACacheManagerV2, DSAtrtllmAttentionMetadata)
 from tensorrt_llm._torch.attention.backends.trtllm import \
@@ -40,9 +39,11 @@ from tensorrt_llm._torch.pyexecutor._util import (
     _derive_draft_max_attention_window,
     _expand_attention_window_pattern_to_global_layers)
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
+from tensorrt_llm._torch.pyexecutor.device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import \
     _extend_full_attention_windows_for_spec_decode
-from tensorrt_llm._torch.speculative.eagle3 import (Eagle3OneModelSpecMetadata,
+from tensorrt_llm._torch.speculative.eagle3 import (Eagle3CopySite,
+                                                    Eagle3OneModelSpecMetadata,
                                                     MTPEagleWorker)
 from tensorrt_llm._torch.speculative.eagle3_dynamic_tree import \
     Eagle3OneModelDynamicTreeWorker
@@ -579,8 +580,10 @@ def test_eagle3_prepare_skipped_uploads_keep_slot_ids_current() -> None:
                                        dtype=torch.int,
                                        device="cuda")
     md.slot_ids = torch.full((8, ), -1, dtype=torch.long, device="cuda")
-    md._batch_indices_upload = DeviceCopyBuffer(md.batch_indices_cuda)
-    md._slot_ids_upload = DeviceCopyBuffer(md.slot_ids)
+    md._batch_indices_upload = DeviceCopyBuffer(
+        md.batch_indices_cuda, site=Eagle3CopySite.BATCH_INDICES)
+    md._slot_ids_upload = DeviceCopyBuffer(md.slot_ids,
+                                           site=Eagle3CopySite.SLOT_IDS)
     md.spec_resource_manager = SimpleNamespace(slot_manager=SimpleNamespace(
         get_slot=lambda rid: slots[rid]))
     md.spec_dec_mode = SimpleNamespace(is_mtp_eagle_one_model=lambda: True)

@@ -225,22 +225,55 @@ def test_state_workspace_rejects_invalid_buffer(monkeypatch, buffer_index, inval
 @pytest.mark.parametrize("with_offsets", [False, True])
 @pytest.mark.parametrize("with_workspace", [False, True])
 def test_state_workspace_dispatch(monkeypatch, with_workspace, with_offsets):
-    """Do not pass the FlashInfer-only options to the Triton fallback."""
+    """Verify that the real resolver selects the expected backend and forwards workspace options."""
     from unittest.mock import Mock
 
+    import tensorrt_llm._torch.modules.fla.chunk as triton_chunk
+    import tensorrt_llm._torch.modules.fla.flashinfer_chunk as flashinfer_chunk
     import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
 
-    impl = Mock()
-    monkeypatch.setattr(mixer, "_resolve_chunk_gated_delta_rule", lambda: impl)
+    flashinfer_impl = Mock(name="flashinfer_chunk_gated_delta_rule")
+    triton_impl = Mock(name="triton_chunk_gated_delta_rule")
+    monkeypatch.setattr(flashinfer_chunk, "chunk_gated_delta_rule", flashinfer_impl)
+    monkeypatch.setattr(triton_chunk, "chunk_gated_delta_rule", triton_impl)
+
     workspace = (torch.empty(1), torch.empty(1)) if with_workspace else None
     offsets = torch.zeros(2, dtype=torch.int64) if with_offsets else None
-    mixer.chunk_gated_delta_rule(state_workspace=workspace, cu_seqlens_cpu=offsets)
     expected = {}
     if with_workspace:
         expected["state_workspace"] = workspace
         if with_offsets:
             expected["cu_seqlens_cpu"] = offsets
-    assert impl.call_args.kwargs == expected
+
+    routes = [(None, True, flashinfer_impl), ("1", True, flashinfer_impl)]
+    if not with_workspace:
+        routes.extend([("0", True, triton_impl), (None, False, triton_impl)])
+
+    try:
+        for env, arch_supported, selected_impl in routes:
+            flashinfer_impl.reset_mock()
+            triton_impl.reset_mock()
+            if env is None:
+                monkeypatch.delenv("TLLM_USE_FLASHINFER_GDN_PREFILL", raising=False)
+            else:
+                monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", env)
+            monkeypatch.setattr(
+                mixer,
+                "is_flashinfer_gdn_prefill_supported_arch",
+                lambda supported=arch_supported: supported,
+            )
+            mixer._resolve_chunk_gated_delta_rule.cache_clear()
+
+            result = mixer.chunk_gated_delta_rule(state_workspace=workspace, cu_seqlens_cpu=offsets)
+
+            other_impl = triton_impl if selected_impl is flashinfer_impl else flashinfer_impl
+            selected_impl.assert_called_once()
+            assert selected_impl.call_args.args == ()
+            assert selected_impl.call_args.kwargs == expected
+            assert result is selected_impl.return_value
+            other_impl.assert_not_called()
+    finally:
+        mixer._resolve_chunk_gated_delta_rule.cache_clear()
 
 
 def test_prefill_cu_seqlens_cpu_matches_mamba_metadata():

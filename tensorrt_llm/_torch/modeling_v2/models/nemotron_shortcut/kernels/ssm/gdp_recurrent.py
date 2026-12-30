@@ -94,15 +94,31 @@ def supports_ordered_prefill(q, k, v, log_decay, beta, pool) -> bool:
     )
 
 
-def ordered_prefill(q, k, v, log_decay, beta, pool, slots, resumed, bounds) -> torch.Tensor:
-    """Ordered Householder GDP prefill updating ``pool[slots]`` for non-negative slots."""
+def ordered_prefill(
+    q,
+    k,
+    v,
+    log_decay,
+    beta,
+    pool,
+    slots,
+    resumed,
+    bounds,
+    *,
+    prepared_state: bool = False,
+) -> torch.Tensor:
+    """Ordered Householder GDP prefill updating ``pool[slots]`` (or ``pool`` in place)."""
     tokens, heads, key_dim = q.shape
     steps, value_dim = v.shape[1], v.shape[-1]
     if not bounds.is_contiguous():
         bounds = bounds.contiguous()
-    safe_slots = slots.clamp(min=0).long()
-    valid = (slots >= 0) & resumed.bool()
-    initial = torch.where(valid[:, None, None, None], pool[safe_slots], 0.0)
+    if prepared_state:
+        # Caller already gathered resumed states and zeroed fresh rows into contiguous FP32 ``pool``.
+        initial = pool if pool.is_contiguous() else pool.contiguous()
+    else:
+        safe_slots = slots.clamp(min=0).long()
+        valid = (slots >= 0) & resumed.bool()
+        initial = torch.where(valid[:, None, None, None], pool[safe_slots], 0.0)
     out = q.new_empty((tokens, heads, value_dim))
     if slots.numel() > 0:
         _ordered_recurrence[(slots.numel() * heads, value_dim // _VALUE_TILE)](
@@ -128,5 +144,9 @@ def ordered_prefill(q, k, v, log_decay, beta, pool, slots, resumed, bounds) -> t
             num_warps=1,
             num_stages=3,
         )
-        scatter_fp32_to_state(initial, pool, slots)
+        if prepared_state:
+            if initial.data_ptr() != pool.data_ptr():
+                pool.copy_(initial)
+        else:
+            scatter_fp32_to_state(initial, pool, slots)
     return out

@@ -50,6 +50,7 @@ from ...device.constants import (
 
 
 from ...device.layout import (
+    warp_tmem_base,
     TASK_CACHE_LANE_IDX,
     TASK_CACHE_TMEM_BASE_OFFSET,
     TASK_CACHE_WARP_GRP_THREAD_IDX,
@@ -569,7 +570,7 @@ class TmemSResource(MlaResource):
         if cutlass.const_expr(cfg.single_kv_pipe):
             stage_col_offset = stage_info.stage_idx * Int32(cfg.tmem_s_cols)
         base_addr = (
-            task_cache[TASK_CACHE_TMEM_BASE_OFFSET]
+            warp_tmem_base(task_cache)
             + Int32(self.tmem_alloc.offset)
             + stage_col_offset
         )
@@ -945,6 +946,12 @@ class TmemSResource(MlaResource):
                     reduced_max[scale_idx]
                 )
                 self.new_max_state[scale_idx] = new_max_vals[scale_idx]
+            if cutlass.const_expr(cfg.one_insts_kv_swap):
+                # Two score stages share one maximum buffer. Finish every
+                # reload before the next tile can update that buffer.
+                prims.barrier_cta_sync(
+                    barrier_id=self.sync_barrier_id, thread_count=WARPGROUP_THREADS
+                )
         for scale_idx in cutlass.range_constexpr(num_scale_groups):
             if cutlass.const_expr(cfg.defer_sparse_max_update):
                 old_anchor = old_max_vals[scale_idx]

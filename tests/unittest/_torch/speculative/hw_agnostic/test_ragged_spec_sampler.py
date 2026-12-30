@@ -1228,6 +1228,9 @@ def test_publisher_exact_copy_owns_two_pending_steps(cpu_sampler, monkeypatch, d
         def record(self):
             self.recorded = True
 
+        def query(self) -> bool:
+            return False
+
         def synchronize(self):
             assert self.recorded
 
