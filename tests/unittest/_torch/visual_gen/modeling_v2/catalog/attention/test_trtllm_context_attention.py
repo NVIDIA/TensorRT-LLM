@@ -127,3 +127,30 @@ def test_invalid_qkv_rejected_before_launch(q_heads, kv_length, blocks, error):
         trtllm_context_attention(
             q, kv, kv, workspace, counters, num_heads=2, sage_block_sizes=blocks
         )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("separate_kv", "dtype"),
+    [
+        pytest.param(True, torch.float32, id="separate-kv"),
+        pytest.param(False, torch.bfloat16, id="bf16-sinks"),
+    ],
+)
+def test_invalid_sinks_rejected_before_launch(separate_kv, dtype):
+    kv = torch.empty((1, 4, 2, 128), dtype=torch.bfloat16)
+    q, blocks = (kv, (1, 16, 1)) if separate_kv else (kv.repeat(1, 1, 3, 1), (0, 0, 0))
+    kv = kv if separate_kv else None
+    workspace = TrtllmContextWorkspace(1, 4, q.device)
+    counters = torch.zeros(2, dtype=torch.uint32)
+    with pytest.raises(ValueError, match="Attention sinks require"):
+        trtllm_context_attention(
+            q,
+            kv,
+            kv,
+            workspace,
+            counters,
+            num_heads=2,
+            sage_block_sizes=blocks,
+            attention_sinks=torch.zeros(2, dtype=dtype),
+        )

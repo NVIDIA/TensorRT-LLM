@@ -139,13 +139,17 @@ def _validate_inputs(
         raise ValueError(
             "The positive query head count must be a multiple of the positive KV head count."
         )
+    # Centering K, as Sage can do, would shift every logit except the sink's.
     if attention_sinks is not None and (
-        attention_sinks.dtype != torch.float32
+        k is not None
+        or attention_sinks.dtype != torch.float32
         or attention_sinks.shape != (num_heads,)
         or attention_sinks.device != q.device
         or not attention_sinks.is_contiguous()
     ):
-        raise ValueError("Attention sinks require one contiguous FP32 logit per query head.")
+        raise ValueError(
+            "Attention sinks require packed QKV and one contiguous FP32 logit per query head."
+        )
     return kv_heads
 
 
@@ -156,7 +160,7 @@ class TrtllmContextAttention(AttentionOpWrapper):
     tensors. Returns [B,S,Hq,D] in the query dtype. The caller owns the workspace
     and two uint32 counters. Native runners with block-count instrumentation add
     total and skipped blocks to those counters. ``attention_sinks`` holds one learned
-    logit per query head. Each adds softmax mass and no value.
+    logit per query head, for packed QKV only. Each adds softmax mass and no value.
     """
 
     ARCHS = frozenset({Arch.SM_100})

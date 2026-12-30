@@ -58,6 +58,8 @@ from ..weights import load_transformer_weights
 # The audio latents are denoised with the video, although the pipeline does not decode them.
 _NUM_AUDIO_LATENTS = 250
 _AUDIO_GUIDANCE_SCALE = 7.0
+# The training resolutions of the conditioning image are multiples of two latent pixels.
+_IMAGE_STRIDE = 2 * VAE_SPATIAL_STRIDE
 _SUPPORTED_PARALLELISM = {
     "cfg_size",
     "ulysses_size",
@@ -96,6 +98,8 @@ def _fit_image(image: Image.Image, long_side: int) -> Image.Image:
         if width > height
         else (width * long_side // height, long_side)
     )
+    if min(canvas) < _IMAGE_STRIDE:
+        raise ValueError(f"The first frame is too narrow: {width}x{height}.")
     scale = min(canvas[0] / width, canvas[1] / height)
     size = (max(1, round(width * scale)), max(1, round(height * scale)))
     fitted = Image.new("RGB", canvas, (255, 255, 255))
@@ -223,19 +227,17 @@ class Magi2PreviewPipeline(BasePipeline):
         """[S,5120] features of ``prompt`` and the [1,5120] mean over its image reference."""
         ids, mark = tokenize(self.tokenizer, prompt_to_text(prompt), FIGURE_MARK)
         shape = (ids.shape[1], self.config.text_channels)
-        features = torch.empty(shape, dtype=torch.bfloat16, device=self.device)
-        if ids.numel():
-            error = None
-            if self.rank == 0:
-                try:
-                    ids = ids.to(self.device)
-                    out = self.text_encoder(input_ids=ids, use_cache=False)
-                    features = out.last_hidden_state[0]
-                except Exception as exc:
-                    error = exc
-            synchronize_media_prepare_status(error)
-            if self.world_size > 1:
-                dist.broadcast(features, src=0)
+        error = None
+        try:
+            features = torch.empty(shape, dtype=torch.bfloat16, device=self.device)
+            if self.rank == 0 and ids.numel():
+                out = self.text_encoder(input_ids=ids.to(self.device), use_cache=False)
+                features = out.last_hidden_state[0]
+        except Exception as exc:
+            error = exc
+        synchronize_media_prepare_status(error)
+        if self.world_size > 1 and ids.numel():
+            dist.broadcast(features, src=0)
         image_mark = (
             features[mark].mean(0, keepdim=True) if mark else features.new_zeros(1, shape[1])
         )
@@ -250,8 +252,7 @@ class Magi2PreviewPipeline(BasePipeline):
         except (OSError, Image.DecompressionBombError) as exc:
             raise ValueError(f"The first frame could not be decoded: {exc}") from exc
         image = _fit_image(image, long_side)
-        # The training resolutions of the conditioning image are multiples of two latent pixels.
-        pixels = VideoProcessor(vae_scale_factor=2 * VAE_SPATIAL_STRIDE).preprocess(image)
+        pixels = VideoProcessor(vae_scale_factor=_IMAGE_STRIDE).preprocess(image)
         return encode_image(self.image_vae, pixels.unsqueeze(2).to(self.device))[0]
 
     def _predict_flow(

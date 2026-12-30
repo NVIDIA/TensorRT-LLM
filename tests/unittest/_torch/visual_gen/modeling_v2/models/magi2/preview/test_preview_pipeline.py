@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from PIL import Image
 from safetensors.torch import load_file
 
 # Importing models applies every family's pipeline registration.
@@ -15,6 +16,7 @@ from tensorrt_llm._torch.visual_gen import models  # noqa: F401
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.magi2.preview.pipeline import (
     Magi2PreviewPipeline,
+    _fit_image,
     _scheduler,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_registry import AutoPipeline
@@ -63,6 +65,12 @@ def test_unsupported_options_fail_before_the_weights_load(checkpoint, option, na
     config = DiffusionPipelineConfig.from_pretrained(checkpoint, args=args)
     with pytest.raises(NotImplementedError, match=name):
         Magi2PreviewPipeline(config)
+
+
+def test_first_frame_keeps_its_aspect_ratio_or_is_rejected() -> None:
+    assert _fit_image(Image.new("RGB", (1920, 1080)), 896).size == (896, 504)
+    with pytest.raises(ValueError, match="too narrow"):
+        _fit_image(Image.new("RGB", (4000, 100)), 896)
 
 
 def _toy_transformer(video, audio, text, timestep, *_):
