@@ -117,7 +117,8 @@ def _fused_expand_group_quant_fp8(
 
         # Compute source row: unpermuted_idx = k_rank * num_source_tokens + token_id
         unpermuted_idx = tl.load(perm_to_unperm_ptr + token_index)
-        source_row = unpermuted_idx % num_source_tokens
+        # Padded dispatch buffers can span more than 2**31 elements.
+        source_row = (unpermuted_idx % num_source_tokens).to(tl.int64)
 
         output_s_int32 = 0
         for group_index in tl.range(4):
@@ -311,8 +312,8 @@ def fused_gather_finalize_kernel(
             scale = tl.load(scales_ptr + k_offset)
             acc += h3_val.to(tl.float32) * scale
 
-    # Store result
-    output_offset = pid_row * unpadded_dim_size + hidden_offsets
+    # The output covers the full dispatch buffer, including inactive rows.
+    output_offset = pid_row.to(tl.int64) * unpadded_dim_size + hidden_offsets
     tl.store(output_ptr + output_offset, acc.to(output_ptr.dtype.element_ty), mask=valid_hidden)
 
 
@@ -572,7 +573,11 @@ def run_deepgemm_fp8_block_scales_moe(
     expected_m = fp8_utils.ceil_div(topk_slot_ids.numel(), local_num_experts)
 
     # Padding and quantization
-    m_max = fp8_utils.align(x.shape[0], 128)
+    # The dispatch tensor can include unused rows beyond the live-row workspace.
+    workspace_rows = workspace["workspace_0"].numel() // (
+        local_num_experts * max(hidden_size, intermediate_size)
+    )
+    m_max = min(fp8_utils.align(x.shape[0], 128), workspace_rows)
     act_input_fp8 = set_strides(workspace["workspace_0"], local_num_experts, m_max, hidden_size)
 
     m_padded = fp8_utils.align(m_max, 4)

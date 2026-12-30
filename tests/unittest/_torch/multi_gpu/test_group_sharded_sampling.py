@@ -435,6 +435,9 @@ def test_group_sharded_verify_matches_replicated_head(mpi_pool_executor, group_s
 def _run_sm103_dep4(world: int) -> bool:
     from unittest.mock import patch
 
+    # Resolve torch.ops in the worker so cloudpickle does not capture it.
+    import torch
+
     from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
 
     rank = tensorrt_llm.mpi_rank()

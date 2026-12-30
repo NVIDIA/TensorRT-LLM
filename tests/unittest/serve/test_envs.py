@@ -76,11 +76,11 @@ def test_scope_files_cover_the_serve_tree_and_the_cli() -> None:
         path.relative_to(REPO_ROOT).as_posix() for path in scope_files(REPO_ROOT, visual_gen=True)
     }
     assert visual_gen_relative == {
-        "tensorrt_llm/serve/openai_video_routes.py",
-        "tensorrt_llm/serve/visual_gen_utils.py",
-        "tensorrt_llm/serve/visual_gen_metrics.py",
-        "tensorrt_llm/serve/_visual_gen_errors.py",
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in (REPO_ROOT / "tensorrt_llm/serve/api/visual_gen").rglob("*.py")
     }
+    assert "tensorrt_llm/serve/api/visual_gen/media.py" in visual_gen_relative
+    assert "tensorrt_llm/serve/api/visual_gen/utils.py" in visual_gen_relative
     assert visual_gen_relative <= relative
 
 
@@ -694,6 +694,7 @@ NAMES = ((), (), ("0",), ("1",), ("abc",), ("12",))
 EXPECTED = {
     # Deployment switches.
     "TRTLLM_SERVER_DISABLE_GC": FLAG_OFF_UNLESS_1,
+    "TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT": OPTIONAL_INT,
     "TRTLLM_DISAGG_SERVER_DISABLE_GC": FLAG_ON_UNLESS_SET_OTHERWISE,
     "TRTLLM_RESPONSES_API_DISABLE_STORE": NON_EMPTY,
     "TRTLLM_RUNTIME_CONTROL_API_KEY": RAW,
@@ -702,11 +703,13 @@ EXPECTED = {
     "TRTLLM_KVCACHE_TIME_OUTPUT_PATH": RAW_EMPTY_DEFAULT,
     "TRTLLM_KIMI_PARAM_POLICY": FLAG_OFF_UNLESS_1,
     "TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR": FLAG_OFF_UNLESS_1,
+    "TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT": FLAG_OFF_UNLESS_1,
     "TRTLLM_DISAGG_NO_RETRY": FLAG_OFF_UNLESS_1,
     "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY": FLAG_OFF_UNLESS_1,
     "TRTLLM_DISAGG_COORDINATOR_RESERVATION_TIMEOUT": FLOAT_DEFAULT_180,
     "TRTLLM_DISAGG_COORDINATOR_PORT": OPTIONAL_INT,
     "TRTLLM_DISAGG_COORDINATOR_UDS": FLAG_ON_UNLESS_SET_OTHERWISE,
+    "TRTLLM_DISAGG_LOCAL_GENERATION": FLAG_OFF_UNLESS_1,
     "TLLM_FRONTEND_READY_TIMEOUT": FLOAT_DEFAULT_300,
     "TRTLLM_ANTHROPIC_BATCH_CONCURRENCY": RAW,
     "TRTLLM_ANTHROPIC_BATCH_MAX_RETAINED": RAW,
@@ -752,6 +755,7 @@ EXPECTED = {
     "TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT": RAW,
     "TLLM_DISAGG_COLOCATED_INSTANCES": RAW,
     "TLLM_EXECUTOR_ATTACH_INFO": PRESENT,
+    "TLLM_REMOTE_FRONTEND_ATTACHED": FLAG_OFF_UNLESS_1,
     "TLLM_EXECUTOR_FRONTEND_ID": REQUIRED_INT,
     "TLLM_FRONTEND_READY_FD": RAW,
     "TLLM_FRONTEND_AFFINITY_FD": RAW,

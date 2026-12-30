@@ -9,7 +9,7 @@ from torch.nn import functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SM10X_ARCHS
 
 from .block_scaled import nvfp4_roundtrip
 
@@ -17,7 +17,7 @@ from .block_scaled import nvfp4_roundtrip
 class Nvfp4MaskedGemm(OpWrapper):
     """Project each expert's active prefix; inactive output rows are unspecified."""
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = SM10X_ARCHS
     CELLS = (
         Cell(
             why="64-value K tile with empty experts and distinct calibration scalars",

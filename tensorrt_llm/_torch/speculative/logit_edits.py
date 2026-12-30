@@ -36,9 +36,11 @@ The tables have fixed capacities (:data:`MAX_BIAS_TOKENS`, :data:`MAX_BAD_WORDS`
 :data:`MAX_BAD_WORD_LEN`); a request that exceeds one is rejected at admission
 (:func:`rejection_reason`).
 
-Slots that hold no edits keep their neutral rows, so the pass changes nothing
-for them, and it only reads and writes ``[rows, capacity]`` tensors: its cost
-does not grow with the vocabulary.
+Slots that hold no edits keep their neutral rows, so the table passes change
+nothing for them, and they only read and write ``[rows, capacity]`` tensors: their
+cost does not grow with the vocabulary. The worker then shifts every row whose
+slot samples below temperature 1 by its maximum (``shift_rows``), a pass over the
+whole vocabulary that changes no argmax or softmax.
 """
 
 from dataclasses import dataclass, field
@@ -46,10 +48,16 @@ from typing import Callable, Optional, Sequence
 
 import torch
 
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
+from tensorrt_llm.sampling_params import EmbeddingBias
 
 from ..pyexecutor.sampler.sampler_common import slot_owner_ref
+
+# The forms SamplingParams.embedding_bias takes; LlmRequest.py_embedding_bias is always sparse.
+_EmbeddingBiasInput = EmbeddingBias | torch.Tensor | list[float]
 
 __all__ = [
     "MAX_BAD_WORDS",
@@ -77,23 +85,30 @@ _ANY_TOKEN = -1
 _NO_TOKEN = -2
 
 
-def _nonzero_bias_count(embedding_bias: Optional[torch.Tensor]) -> int:
+def _bias_pairs(embedding_bias: Optional[_EmbeddingBiasInput]) -> list[tuple[int, float]]:
+    """The nonzero ``(token_id, bias)`` entries of a sparse (``EmbeddingBias``) or dense bias."""
     if embedding_bias is None:
-        return 0
-    return int(torch.count_nonzero(embedding_bias))
+        return []
+    if isinstance(embedding_bias, tuple):
+        # A repeated token takes its last value, as in the OpenAI frontend's logit_bias.
+        entries = {int(token): float(value) for token, value in embedding_bias}
+        return [(token, value) for token, value in entries.items() if value != 0]
+    dense = torch.as_tensor(embedding_bias).reshape(-1)
+    ids = torch.nonzero(dense).reshape(-1)
+    return list(zip(ids.tolist(), dense[ids].tolist()))
 
 
 def rejection_reason(
-    embedding_bias: Optional[torch.Tensor],
+    embedding_bias: Optional[_EmbeddingBiasInput],
     bad_words: Optional[Sequence[Sequence[int]]],
 ) -> Optional[str]:
     """Why a request's edits do not fit the per-slot tables, or None when they do.
 
     Args:
-        embedding_bias: the request's ``[vocab_size]`` bias, or None.
+        embedding_bias: the request's bias, sparse or ``[vocab_size]`` dense, or None.
         bad_words: the request's bad words as token sequences, or None.
     """
-    num_biased = _nonzero_bias_count(embedding_bias)
+    num_biased = len(_bias_pairs(embedding_bias))
     if num_biased > MAX_BIAS_TOKENS:
         return (
             f"embedding_bias sets {num_biased} tokens, but one-model speculative decoding "
@@ -133,7 +148,7 @@ class LogitEditState:
     neutral.
 
     The neutral values are a zero bias on token 0 and rules that are not valid,
-    so a slot that was never filled leaves its logits untouched.
+    so the tables of a slot that was never filled leave its logits untouched.
     """
 
     vocab_size: int
@@ -154,6 +169,10 @@ class LogitEditState:
     after ``_NO_TOKEN``. Maintained for every slot, read only by rules with a prefix."""
     tail_offsets: torch.Tensor
     """int64 [_TAIL_LEN]; arange, for the tail windows."""
+    shift_rows: torch.Tensor
+    """bool [rows, 1]; whether the slot's edited rows are shifted by their maximum, which is
+    whether it samples at a temperature below 1 (see ``SpecWorkerBase._edit_target_logits``).
+    True where unknown. Uploaded whole from ``_slot_shifts`` when a slot changes occupant."""
 
     # Host bookkeeping. The request object that last took each slot is compared by
     # identity, not by request id: warmup dummy requests reuse the ids real requests get.
@@ -161,6 +180,10 @@ class LogitEditState:
     # Whether a slot's device rows differ from the neutral ones.
     _slot_has_bias: list = field(default_factory=list, repr=False)
     _slot_has_bans: list = field(default_factory=list, repr=False)
+    # Host copy of ``shift_rows``, and whether the device copy may differ from it (its upload
+    # failed or was dropped).
+    _slot_shifts: list = field(default_factory=list, repr=False)
+    _shift_rows_stale: bool = field(default=False, repr=False)
 
     @classmethod
     def create(
@@ -180,28 +203,26 @@ class LogitEditState:
             ban_valid=torch.zeros((rows, MAX_BAD_WORDS), dtype=torch.bool, device=device),
             tail=torch.full((rows, _TAIL_LEN), _NO_TOKEN, dtype=torch.int32, device=device),
             tail_offsets=torch.arange(_TAIL_LEN, dtype=torch.int64, device=device),
+            shift_rows=torch.ones((rows, 1), dtype=torch.bool, device=device),
             _slot_owner=[None] * rows,
             _slot_has_bias=[False] * rows,
             _slot_has_bans=[False] * rows,
+            _slot_shifts=[True] * rows,
         )
 
     def _bias_entries(self, request) -> tuple[list[int], list[float]]:
         """The nonzero entries of the request's bias that address a token of the vocabulary."""
-        bias = getattr(request, "py_embedding_bias", None)
-        if bias is None:
-            return [], []
-        bias = bias.detach().reshape(-1).to(device="cpu", dtype=torch.float32)
-        ids = torch.nonzero(bias, as_tuple=False).reshape(-1)
-        if ids.numel() and int(ids[-1]) >= self.vocab_size:
+        pairs = _bias_pairs(getattr(request, "py_embedding_bias", None))
+        in_vocab = [(token, value) for token, value in pairs if 0 <= token < self.vocab_size]
+        if len(in_vocab) < len(pairs):
             logger.warning_once(
-                f"embedding_bias has {bias.numel()} entries but the vocabulary has "
-                f"{self.vocab_size} tokens; the entries past the vocabulary are ignored.",
+                f"embedding_bias addresses tokens outside the vocabulary of {self.vocab_size} "
+                "tokens; those entries are ignored.",
                 key="spec_embedding_bias_past_vocab",
             )
-            ids = ids[ids < self.vocab_size]
         # Admission rejects a request with more entries (see rejection_reason).
-        assert ids.numel() <= MAX_BIAS_TOKENS, "embedding_bias exceeds the per-slot bias table"
-        return ids.tolist(), bias[ids].tolist()
+        assert len(in_vocab) <= MAX_BIAS_TOKENS, "embedding_bias exceeds the per-slot bias table"
+        return [token for token, _ in in_vocab], [value for _, value in in_vocab]
 
     def _ban_rules(self, request) -> tuple[list[list[int]], list[int]]:
         """The request's bad words as ``(prefixes, tokens)`` rows of the rule table."""
@@ -269,6 +290,14 @@ class LogitEditState:
                     ban_prefixes.append(prefixes + [[_ANY_TOKEN] * _TAIL_LEN] * pad)
                     ban_tokens.append(tokens + [0] * pad)
                     ban_valid.append([True] * len(tokens) + [False] * pad)
+                # Normalized when the step's sampling parameters were gathered; greedy rows
+                # hold a sentinel below 1.
+                params = getattr(request, "py_spec_sampling_params", None)
+                shift = params is None or params.temperature < 1.0
+                if shift != self._slot_shifts[slot]:
+                    # Stale until the copy below is through, even if an upload before it raises.
+                    self._slot_shifts[slot] = shift
+                    self._shift_rows_stale = True
                 loaded.append((slot, slot_owner_ref(request), bool(ids), bool(tokens)))
 
             # Only rules with a prefix read the tail; skip the token-history copy otherwise.
@@ -301,11 +330,29 @@ class LogitEditState:
             self.ban_valid.index_copy_(0, slots, upload(ban_valid, torch.bool))
         if tail_slots:
             self.tail.index_copy_(0, upload(tail_slots, torch.int64), upload(tails, torch.int32))
+        # A few bytes per slot, uploaded whole whenever a slot gets a new occupant, not only when
+        # a flag changes. The device copy then does not depend on a discarded copy reporting it.
+        # A merged copy reports a discard through on_drop. An in-graph flush holds that callback
+        # until the graph's replay is queued. A discard before then calls it, and queueing the
+        # replay, which issues the copy, releases it uncalled. The requests of a failed step
+        # leave their slots, so the next step uploads the flags again.
+        if loaded or self._shift_rows_stale:
+            device_copy.copy(
+                CopySite.SPEC_LOGIT_SHIFT_ROWS,
+                self.shift_rows,
+                torch.tensor(self._slot_shifts, dtype=torch.bool, pin_memory=pin).reshape(-1, 1),
+                on_drop=self._mark_shift_rows_stale,
+            )
+            self._shift_rows_stale = False
 
         for slot, owner, has_bias, has_bans in loaded:
             self._slot_owner[slot] = owner
             self._slot_has_bias[slot] = has_bias
             self._slot_has_bans[slot] = has_bans
+
+    def _mark_shift_rows_stale(self) -> None:
+        """Called when a staged ``shift_rows`` copy is discarded: the next step uploads it again."""
+        self._shift_rows_stale = True
 
 
 def apply_embedding_bias(

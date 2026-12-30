@@ -27,14 +27,17 @@ the implementation steps below.
 
 ## Modeling V2 targets
 
-Route the target to a `MultimodalModelForCausalLM` subclass. Declare its V2
-decoder in `llm_class` and its towers in `mm_encoder_specs`. Use the shared
-`encode_multimodal_inputs`, `prepare_multimodal_inputs` and `forward` unless the
-target has a clear reason to override one. Every V2 multimodal target must
-pass the CPU conformance test. Follow the P0 and P1 feature table for the
-specific tower and processor methods, cache requirements and performance impact.
-See the [V2 multimodal target contract](../../../tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets)
+Route the target to a `MultimodalModelForCausalLM` subclass with `llm_class` and
+`mm_encoder_specs`; do not inherit `MultimodalModelMixin` directly. Use the
+shared `encode_multimodal_inputs`, `prepare_multimodal_inputs`, and `forward`
+unless the target has a clear reason to override one. Follow the
+[Multimodal composite rules](../../../tensorrt_llm/_torch/modeling_v2/CODE_RULES.md#multimodal-composite)
+(MRO, `text_embedding_layer.weight`, `supports_encoder_cache`, ragged fused
+attention, `multimodal_data_device_paths`), the
+[V2 multimodal target contract](../../../tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets),
 and the [Qwen examples](../../../tensorrt_llm/_torch/modeling_v2/models/qwen4_exp).
+Every V2 multimodal target must appear in `_v2_composites()` and pass
+`tests/unittest/_torch/multimodal/conformance/test_runtime_features.py`.
 
 ## Modeling V1 wrappers
 
@@ -224,7 +227,7 @@ CPU-bound work (decode / resize / normalize / mel-spectrogram / frame extraction
 - HF AutoProcessor + image_processor + tokenizer run inside the input processor's `call_with_text_prompt` (dispatched from `__call__`) — *not* in the model worker.
 - URL/bytes media goes through `async_load_image` / `async_load_video` / `async_load_audio` (all wrap blocking decode in `asyncio.to_thread`). Never call `PIL.Image.open(...).load()` / `cv2.VideoCapture` / `soundfile.read` synchronously on the request hot path.
 - Pin host tensors before H2D with `prefer_pinned()` (False under Confidential Compute (CC), True otherwise). The engine pins `multimodal_data` automatically via `to_device(..., pin_memory=prefer_pinned())`.
-- **Declare `multimodal_data_device_paths`** on the model — list of dotted paths (e.g. `["image.pixel_values", "image.image_grid_thw", "video.pixel_values_videos", "video.video_grid_thw", "multimodal_embedding"]`) telling the engine which fields go to CUDA. Anything not listed stays on CPU.
+- **Declare `multimodal_data_device_paths`** on the model — list of dotted paths (e.g. `["image.pixel_values", "image.image_grid_thw", "video.pixel_values_videos", "video.video_grid_thw", "multimodal_embedding"]`) telling the engine which fields go to CUDA. Anything not listed stays on CPU. Include every tensor that `encode_multimodal_inputs` later moves with `.to(device)` so side-stream prefetch avoids pageable H2D syncs.
 - Optional tokenized+MM fast path: set `supports_token_id_mm_expansion = True` (a `ClassVar`, default `False`) and implement `get_text_with_mm_placeholders` + `expand_prompt_token_ids_for_mm`. The base-class `__call__` then routes `prompt_token_ids + multi_modal_data` (no `prompt`) requests through `call_with_token_ids`, skipping redundant detokenization. When the flag is `False` (most VLMs), the base class detokenizes `prompt_token_ids → prompt` and re-runs `call_with_text_prompt`, so token-ID inputs still work — just less efficiently. Only LlavaNext + Nemotron H multimodal opt in today.
 - Forward `mm_processor_kwargs` from `inputs.get("mm_processor_kwargs", {})` to the HF processor (callers tune things like video sample rate via this).
 
@@ -254,8 +257,13 @@ producer items and calls the same hook once per compatible modality run. For exa
 in one encoder group; the hook must not assume it receives the complete request.
 Within each call, concatenate requests' `pixel_values` /
 `image_grid_thw` / mel frames, build one ad-hoc `attn_metadata` whose `seq_lens` preserves item
-boundaries, and run the encoder blocks once. Never loop over requests and call the encoder once
-per request.
+boundaries, and run the encoder blocks once. Never loop over requests, images, or video frames in
+Python to call the encoder or manual eager `F.softmax` attention one item at a time. Pack all items
+into one ragged/varlen attention call (using `catalog.attention.thop_attention` in encoder-only mode
+for Modeling V2 towers, or a fused TRT-LLM / FlashAttention backend for Modeling V1 towers). For a
+Modeling V1 tower that cannot pack, add a code comment with the reason. For a Modeling V2 tower, a
+code comment is not enough. Name the rule break and reason in the pull request description per
+`CODE_RULES.md`.
 
 **Pattern (Qwen3-VL).** `encode_multimodal_by_groups` concatenates items for compatible
 modalities, runs one encoder call, and restores request/prompt order from
@@ -539,7 +547,12 @@ Follow `CONTRIBUTING.md`. Title `[JIRA/NVBUG/None][type] description`, `git comm
 
 ## Pre-PR checklist
 
-**Architecture & registration**
+**Modeling V2 targets (in addition to Input processor, Performance contracts, and Docs below)**
+- [ ] Target subclasses `MultimodalModelForCausalLM` (not direct `MultimodalModelMixin`) with `llm_class` and `mm_encoder_specs`.
+- [ ] Target appears in `_v2_composites()` and passes `tests/unittest/_torch/multimodal/conformance/test_runtime_features.py`.
+- [ ] Satisfies [CODE_RULES.md#multimodal-composite](../../../tensorrt_llm/_torch/modeling_v2/CODE_RULES.md#multimodal-composite) (`text_embedding_layer.weight`, `supports_encoder_cache`, ragged fused encoder attention, `multimodal_data_device_paths`, and PR description and README.md table notes for any disabled P0 features or text-only fast paths).
+
+**Architecture & registration (Modeling V1 wrappers)**
 - [ ] Decorator stack in correct order: `@support_multimodal_disaggregated` (outermost, optional) → `@register_vision_encoder` → `@register_auto_model` → `@register_input_processor` (innermost).
 - [ ] Model inherits `MultimodalModelMixin`; an overridden `forward` calls `prepare_multimodal_inputs` and takes no raw MM tensor args.
 - [ ] `multimodal_data_device_paths` lists every GPU-resident mm field.

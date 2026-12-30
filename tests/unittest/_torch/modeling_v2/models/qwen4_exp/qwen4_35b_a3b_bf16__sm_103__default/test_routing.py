@@ -8,9 +8,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_bf16__sm_103__default import (
-    vision as _bf16_vision,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.common import vision as _bf16_vision
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_bf16__sm_103__default import (
     weights as _bf16_weights,
 )

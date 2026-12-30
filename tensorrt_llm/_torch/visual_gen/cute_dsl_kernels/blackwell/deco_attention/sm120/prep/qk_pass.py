@@ -39,9 +39,9 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
-from ...common.expmath import bf16x2, f2u, round_m3, u2f, warp_max
+from ...common.expmath import bf16x2, f2u, quad_max, round_m3, u2f, warp_max
 from ...common.hot_tile import SCORE_PARTS
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
+from ...common.mem import gptr, load_invariant, load_vector, row_addr, sptr, store_vector, tok_addr
 from ...constants import (
     COMP_CHANNELS,
     E2M1_MAX,
@@ -61,7 +61,7 @@ from ..ptx.shared import (
     st_global_b32_v2_hint,
 )
 from ..valid_len import valid_len
-from .basis import of_side, row_addr, tok_addr
+from .basis import of_side
 
 QK_THREADS = 256
 # most Q heads per K/V head for which the Q'/K' pass scores the keys (register limit)
@@ -142,8 +142,7 @@ def _quant_block(x0: Float32, x1: Float32, x2: Float32, x3: Float32):
     a0, a1, a2, a3 = (cute.math.abs(x) for x in (x0, x1, x2, x3))
     am = cute.arch.fmax(cute.arch.fmax(a0, a1), cute.arch.fmax(a2, a3))
     am = cute.arch.fmax(Float32(0.0), am)
-    am = cute.arch.fmax(am, cute.arch.shuffle_sync_bfly(am, offset=1))
-    am = cute.arch.fmax(am, cute.arch.shuffle_sync_bfly(am, offset=2))
+    am = quad_max(am)
     sc = round_m3(am * Float32(1.0 / E2M1_MAX))
     inv = Float32(cutlass.select_(sc > Float32(1e-30), cute.arch.rcp_approx(sc), Float32(0.0)))
     cw = f32x4_to_e2m1x4(x0 * inv, x1 * inv, x2 * inv, x3 * inv)

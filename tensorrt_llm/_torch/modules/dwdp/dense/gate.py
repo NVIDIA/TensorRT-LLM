@@ -79,7 +79,7 @@ def _check_standalone(copy_mode: CopyMode) -> None:
     if mpi_disabled():
         _reject(
             "the MPI backend (the standalone dense group is an MPI sub-communicator over the "
-            "attention-DP group)",
+            "attention-DP or Ulysses CP group)",
             "TLLM_DISABLE_MPI=1",
         )
     if copy_mode is not CopyMode.GATHER:

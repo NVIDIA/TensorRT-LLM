@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import IntFlag, auto
@@ -71,7 +74,7 @@ class SpecRegion(NamedTuple):
     Associates a memory region with its semantic specifier.
     """
 
-    memory: MemRegion | MemRegionGroup
+    memory: MemRegionGroup
     spec: RegionSpec = None
 
 

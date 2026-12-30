@@ -57,6 +57,9 @@ class ChannelTag(enum.IntEnum):
     CONTROL_MESSAGE = 0x06
 
 
+ENGINE_DEAD_SENTINEL_SUB_TAG = 0xFFFFFFFF
+
+
 _VALID_CHANNEL_TAGS = frozenset(int(t) for t in ChannelTag)
 
 
@@ -204,6 +207,7 @@ class WireStats:
 
 __all__ = [
     "ChannelTag",
+    "ENGINE_DEAD_SENTINEL_SUB_TAG",
     "FRAME_MAGIC",
     "FrameAuthError",
     "FrameFormatError",

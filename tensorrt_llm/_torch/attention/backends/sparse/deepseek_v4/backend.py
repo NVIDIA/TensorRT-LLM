@@ -45,7 +45,7 @@ from .metadata import DeepseekV4TrtllmAttentionMetadata
 from .params import DeepseekV4AttentionType, DeepSeekV4Params
 
 if TYPE_CHECKING:
-    from tensorrt_llm.llmapi.llm_args import SparseAttentionConfig
+    from tensorrt_llm.llmapi.llm_args import DeepSeekV4SparseAttentionConfig
 
 
 def _alloc_nvfp4_compress_fp8_scratch(
@@ -115,7 +115,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
         mla_params: Optional[MLAParams] = None,
         skip_create_weights_in_init: bool = False,
         attention_chunk_size: Optional[int] = None,
-        sparse_attention_config: Optional["SparseAttentionConfig"] = None,
+        sparse_attention_config: Optional["DeepSeekV4SparseAttentionConfig"] = None,
         sparse_params: Optional[DeepSeekV4Params] = None,
         dtype: Optional[torch.dtype] = None,
         aux_stream: Optional[torch.cuda.Stream] = None,
@@ -379,13 +379,13 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             attention_input_type == AttentionInputType.generation_only
             and has_fp8_kv_cache
             and forward_args.fmha_scheduler_counter is not None
-            and forward_args.mla_bmm1_scale is not None
-            and forward_args.mla_bmm2_scale is not None
+            and forward_args.bmm1_scale is not None
+            and forward_args.bmm2_scale is not None
         ):
             sched_kwargs = dict(
                 fmha_tile_counter=forward_args.fmha_scheduler_counter,
-                bmm1_scale=forward_args.mla_bmm1_scale,
-                bmm2_scale=forward_args.mla_bmm2_scale,
+                bmm1_scale=forward_args.bmm1_scale,
+                bmm2_scale=forward_args.bmm2_scale,
                 # Mirrors attentionOp.cpp: quant_scale_o is the attention-output
                 # quant scale, and both dequant scales are the KV cache scale.
                 # The Triton kernel always dereferences quant_scale_o, so an absent
@@ -432,7 +432,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
 
         if self.use_fp8_ds_mla:
             return result
-        global_indices = result
+        global_indices: torch.Tensor = result
 
         if (
             self.compress_ratio > 1

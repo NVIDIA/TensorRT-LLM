@@ -167,7 +167,8 @@ def test_occurrence_penalty_applies_to_ragged_packed_rows(monkeypatch):
     )
 
     assert torch.equal(logits, torch.zeros_like(logits))
-    assert penalized[:, 0].tolist() == [3.0, 7.0, 7.0, 9.0, 9.0, 9.0, 9.0]
+    # The edit pass shifts each row by its maximum; column 1 holds the shift.
+    assert (penalized[:, 0] - penalized[:, 1]).tolist() == [3.0, 7.0, 7.0, 9.0, 9.0, 9.0, 9.0]
     assert captured["row_slots"].numel() == logits.shape[0]
     assert captured["intra_valid"].sum().item() == 7
 
@@ -1221,6 +1222,9 @@ def test_publisher_exact_copy_owns_two_pending_steps(cpu_sampler, monkeypatch, d
     from tensorrt_llm._torch.speculative.dspark import _publish_policy_window_output
 
     class Event:
+        def __init__(self, **flags: bool) -> None:  # host_completion_event passes blocking=True
+            pass
+
         def record(self):
             self.recorded = True
 

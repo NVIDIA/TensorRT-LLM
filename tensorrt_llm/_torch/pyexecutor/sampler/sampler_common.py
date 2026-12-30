@@ -52,6 +52,26 @@ DEFAULT_BEAM_IDX = 0
 # Step index to use when no speculative decoding is used but a step index is required
 DEFAULT_STEP_IDX = 0
 
+# Logit dtypes accepted at the TorchSampler boundary. In-place logit modifiers
+# (embedding bias, occurrence penalties, token bans) compute in float32 and
+# write back in the input dtype; all sampling math, probabilities, logprobs,
+# and beam-search state are computed and stored in float32.
+SUPPORTED_LOGIT_DTYPES: tuple[torch.dtype, ...] = (
+    torch.float32,
+    torch.bfloat16,
+    torch.float16,
+)
+
+
+def validate_logits_dtype(logits: torch.Tensor) -> None:
+    """Validate that ``logits`` uses one of :data:`SUPPORTED_LOGIT_DTYPES`."""
+    if logits.dtype not in SUPPORTED_LOGIT_DTYPES:
+        supported = ", ".join(str(dtype) for dtype in SUPPORTED_LOGIT_DTYPES)
+        raise ValueError(
+            f"Unsupported logits dtype {logits.dtype}; TorchSampler supports ({supported})."
+        )
+
+
 FinishReasonsList: TypeAlias = list[list[list[int]]]
 
 
@@ -287,14 +307,16 @@ class _BatchedSamplingResult:
     # Next tokens for all requests:
     next_tokens_cuda_int: torch.Tensor
 
-    # Processed logprobs for single-beam token rows, ordered consistently with
-    # processed_logprobs_reqs_indices after excluding beam-search requests.
-    # Raw logprobs are selected directly from logits; beam search uses its own history.
-    logprobs_cuda: torch.Tensor | None = None
+    # Selected processed logprobs ``(sampled_vals, sampled_ranks, topk_vals, topk_indices)``
+    # for single-beam token rows, ordered consistently with processed_logprobs_reqs_indices
+    # after excluding beam-search requests. Computed without retaining a full-vocab buffer.
+    processed_logprobs_selected: (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+    ) = None
 
     # Requests requesting processed logprobs (incl. beam-search requests), same ordering as req_indices.
     processed_logprobs_reqs_indices: list[int] = field(default_factory=list)
-    # Index of first unused row of logprobs_cuda
+    # Number of single-beam processed logprobs rows in processed_logprobs_selected.
     processed_logprobs_end: int = 0
 
     # Requests requesting raw logprobs (incl. beam-search requests), ordered consistently with original

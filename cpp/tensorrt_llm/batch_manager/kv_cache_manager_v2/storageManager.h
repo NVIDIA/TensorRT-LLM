@@ -27,9 +27,11 @@
 #include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
+#include "kv_cache_manager_v2/storage/remoteIoPool.h"
 #include "tensorrt_llm/common/assert.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -43,6 +45,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -272,9 +275,28 @@ public:
     void adjustCacheLevel(CacheLevel level, std::optional<size_t> newQuota,
         TypedVec<PoolGroupIndex, float> const& ratioList,
         TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages);
+    //! Best-effort non-relocating resize of \p level toward \p targetQuota (rounded down to the
+    //! allocation granularity). Safe while ACTIVE KvCaches exist: shrinking only drops tail
+    //! DROPPABLE pages (regardless of retention priority and without offloading them to colder
+    //! tiers) and free slots above the highest non-droppable local slot index (respecting each pool
+    //! group's minimum slot floor and optional \p extraMinSlots floor), and expanding grows tail
+    //! backing without relocating pages, stepping down on allocation failure and zeroing newly
+    //! exposed GPU slots before publishing them. Returns true if the level quota reached
+    //! \p targetQuota or moved toward it.
+    bool adjustCacheLevelBestEfforts(CacheLevel level, size_t targetQuota,
+        TypedVec<PoolGroupIndex, float> const& ratioList,
+        TypedVec<PoolGroupIndex, SlotCount> const& extraMinSlots = {});
     void shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
         std::vector<SharedPtr<Page>> const& persistentPages, LocalityDomainId localityDomainId = LocalityDomainId{0});
+    //! Non-relocating tail shrink of one (poolGroup, localityDomain) toward \p minTargetSlots. Drops only tail
+    //! DROPPABLE pages above the highest non-droppable local slot index and returns the resulting slot count.
+    SlotCount shrinkPoolGroupTailNoRelocate(CacheLevel level, PoolGroupIndex pgIdx, SlotCount minTargetSlots,
+        LocalityDomainId localityDomainId = LocalityDomainId{0});
     void expandPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
+        LocalityDomainId localityDomainId = LocalityDomainId{0});
+    //! Best-effort expand of one (poolGroup, localityDomain) toward \p targetNumSlots, stepping down on OOM.
+    //! Returns the resulting slot count.
+    SlotCount expandPoolGroupBestEfforts(CacheLevel level, PoolGroupIndex pgIdx, SlotCount targetNumSlots,
         LocalityDomainId localityDomainId = LocalityDomainId{0});
 
     // ---- Migration ---------------------------------------------------------
@@ -540,6 +562,32 @@ public:
 
     [[nodiscard]] DiskCopyCounters diskCopyCounters() const noexcept;
 
+    [[nodiscard]] bool asyncRemoteIoEnabled() const noexcept
+    {
+        return mRemoteIoPool != nullptr;
+    }
+
+    [[nodiscard]] size_t pageStagingBytes() const noexcept
+    {
+        return mPageStagingManager != nullptr ? mPageStagingManager->totalSize() : 0;
+    }
+
+    enum class RetainedCopyInsertFaultStage : uint8_t
+    {
+        kNone = 0,
+        kListAlloc = 1,
+        kMapEmplace = 2,
+    };
+
+    void setBackgroundRemoteWriteDelayForTesting(std::chrono::nanoseconds delay);
+    void injectRemoteWriteFailuresForTesting(size_t count) noexcept;
+    void injectRemoteAdmissionFailuresForTesting(size_t count, size_t skip = 0) noexcept;
+    void injectRemoteWaitFailuresForTesting(size_t count, size_t skip = 0) noexcept;
+    void injectRetainedCopyInsertFailureForTesting(
+        RetainedCopyInsertFaultStage stage, size_t count, size_t skip = 0) noexcept;
+    void setPoisonTeardownTimeoutForTesting(std::chrono::milliseconds timeout) noexcept;
+    void waitRemoteIoIdle();
+
     friend class KvCacheManager;
     // White-box test introspection reaches computePoolGroupSlotsForBatch() via friendship
     // (mirrors Python's _compute_slots_for_batch).
@@ -684,7 +732,7 @@ private:
     [[nodiscard]] LayerGroupId getMigrationBatchingLayerGroupId(
         CacheLevel dstLevel, CacheLevel srcLevel, LifeCycleId lifeCycle) const;
     void submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
-        PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
+        PageIndexPair const* pageIndices, size_t numPages, CUstream stream, bool requireRemoteWriteConfirm = false);
 
     //! The level's storage when it is a remote level (storage/remoteMem.h), else null.
     [[nodiscard]] RemoteCacheLevelStorage* remoteLevel(CacheLevel level) const;
@@ -700,16 +748,28 @@ private:
     //! A fault or timeout fails the client (RemoteMemError).
     void runRemoteTransfer(RemoteMemClient& client, bool write, std::vector<RemoteIo> const& ios, size_t bytes,
         CUstream stream, std::unique_ptr<StagingBuffer>& staging);
+    //! Reaps completed async remote staging leases and transfers timed-out unquiesced entries to
+    //! mUnquiescedRemoteTransfers. Must be called on the serialized StorageManager thread.
+    void reapCompletedAsyncRemoteStaging() noexcept;
+    //! Acquires a staging slice for an asynchronous remote transfer, reaping completed handles and waiting for
+    //! in-flight tasks (promoting background write-through first) when staging is temporarily full.
+    [[nodiscard]] std::unique_ptr<StagingBuffer> acquireAsyncRemoteStaging(size_t minBytes, size_t maxBytes,
+        size_t sizeGranularity, size_t alignment, CUstream stream, RemoteMemClient const* srcClient,
+        RemoteMemClient const* dstClient);
+    //! Per-batch byte cap for pipelined async remote transfers so multiple workers can hold staging concurrently.
+    [[nodiscard]] size_t asyncRemoteBatchCap(size_t pageBytes) const noexcept;
+    //! Remaining byte budget for background remote write-through tasks.
+    [[nodiscard]] size_t backgroundRemoteWriteBudget() const noexcept;
     //! The client of a remote tier's rendezvous directory, created on first use; null for any other tier.
     SharedPtr<RemoteMemClient> remoteClientFor(CacheTierConfig const& tier);
-    //! A hot-to-remote or remote-to-hot migration: the cold-page codec runs against the page-staging buffer and the
-    //! remote level's client moves the bytes. Separate from the disk path.
+    //! Copy hot pools directly for mapped memory with the default codec. Otherwise run the codec on staging.
     void submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
-        PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
-    //! A cold-to-cold migration where either side is a remote level, through the page-staging buffer. A failed
-    //! transfer on the host throws RemoteMemError before any page is pointed at its new slot.
+        PageIndexPair const* pageIndices, size_t numPages, CUstream stream, bool requireRemoteWriteConfirm = false);
+    //! Copy encoded pages directly within one mapped client or between that client and local memory.
+    //! Stage transfers across clients so a failed read or write retires only the affected client.
     void submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel srcLevel, PoolGroupIndex dstPgIdx,
-        PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream);
+        PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
+        bool requireRemoteWriteConfirm = false);
 
     template <typename Submit>
     bool submitColdPageCodec(PageIndexLocation location, PageIndexPair const* pageIndices, size_t numPages,
@@ -736,6 +796,7 @@ private:
     void recordDroppedPage(Page const& page, bool belowPriorityThreshold = false);
 
     bool mEnableStats;
+    bool const mUsesDefaultConcatCodec;
     std::map<std::pair<CacheLevel, PoolGroupIndex>, StorageMovementStatistics> mMovementStats;
     LifeCycleRegistry const& mLifeCycles;
     std::shared_ptr<EventSink> mEventSink;
@@ -814,22 +875,19 @@ private:
     // Optional model-sized page staging is owned here and borrowed by CopyEngine.
     std::unique_ptr<StagingBufferManager> mPageStagingManager;
     std::unique_ptr<CopyEngine> mCopyEngine;
-    // One remote-memory client per rendezvous directory, shared by this manager's levels that name it. The page
-    // staging buffer is registered with each and deregistered before the staging is freed.
-    std::vector<SharedPtr<RemoteMemClient>> mRemoteClients;
+    // Pre-owned behind unique_ptr so unsafe poisoned teardown can leak the complete bundle (clients, mutexes, donors,
+    // claims, unquiesced attempts, and staging leases) via .release() with zero allocations.
+    std::unique_ptr<std::vector<SharedPtr<RemoteMemClient>>> mRemoteClients{
+        std::make_unique<std::vector<SharedPtr<RemoteMemClient>>>()};
 
-    //! A host-concluded remote transfer that had not quiesced by its deadline, and the staging lease it may still
-    //! access: kept out of use until it quiesces (reapQuiescedRemoteTransfers), leaked with its client at teardown
-    //! if it never does.
-    struct UnquiescedRemoteTransfer
-    {
-        std::unique_ptr<RemoteTransferAttempt> attempt;
-        std::unique_ptr<StagingBuffer> staging;
-        RemoteMemClient* client;
-    };
-
-    std::vector<UnquiescedRemoteTransfer> mUnquiescedRemoteTransfers;
+    // Preallocated list nodes are spliced here without allocating after transfer submission, so unquiesced transfers
+    // and their staging leases can never be dropped on OOM.
+    std::unique_ptr<std::list<UnquiescedRemoteTransfer>> mUnquiescedRemoteTransfers{
+        std::make_unique<std::list<UnquiescedRemoteTransfer>>()};
+    std::unique_ptr<RemoteIoPool> mRemoteIoPool;
+    std::chrono::milliseconds mPoisonTeardownTimeout{std::chrono::seconds(2)};
     bool mHasRemoteLevel = false;
+    bool mLeakPageStaging = false;
     // The deepest level that still takes pages: the last level, until trailing remote levels fail.
     CacheLevel mLastLiveLevel{0};
     // Failed remote levels takeNewlyFailedRemoteLevels() has returned.
@@ -863,6 +921,11 @@ private:
     //! still satisfied.
     size_t mHostSparsePoolQuota = 0;
 
+    //! Per-level pre-shrink slot counts saved by adjustCacheLevelBestEfforts when a live shrink
+    //! runs, so a subsequent best-effort expand restores the exact pool groups and locality domains
+    //! that actually lent memory instead of re-proportioning with the post-shrink ratio.
+    std::map<CacheLevel, TypedVec<PoolGroupIndex, TypedVec<LocalityDomainId, SlotCount>>> mBestEffortRestoreTargets;
+
     // All GPU cache levels borrow this allocator. It must outlive mLevels.
     std::unique_ptr<PooledPhysMemAllocator> mGpuPhysMemAllocator;
     RetentionExpiryQueue mRetentionExpiries;
@@ -877,6 +940,9 @@ private:
     // Allocated only when a codec requests device indices; protected through codec completion.
     std::unique_ptr<StagingBufferManager> mIndexStagingManager;
 
+    using RetainedCopyWrite = std::variant<std::monostate, std::shared_ptr<BackgroundDiskWrites const>,
+        std::shared_ptr<BackgroundRemoteWrites const>>;
+
     struct RetainedCopy
     {
         Page* page;
@@ -886,14 +952,14 @@ private:
         // Set while a fallen page is about to take this slot back, so reclaiming skips it.
         bool reserved;
         // The write-through that made this copy, while it may still be running; promoted if an eviction takes the
-        // copy back before it finishes. Null for copies kept after a restore.
-        std::shared_ptr<BackgroundDiskWrites const> write;
+        // copy back before it finishes. Monostate for copies kept after a restore.
+        RetainedCopyWrite write;
     };
 
     using RetainedCopyList = std::list<RetainedCopy>;
 
-    void addRetainedCopy(Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot,
-        std::shared_ptr<BackgroundDiskWrites const> write = nullptr);
+    void addRetainedCopy(
+        Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot, RetainedCopyWrite write = std::monostate{});
     //! Takes \p page's retained copy at \p level back as its slot. If the copy's write is still running, it is
     //! promoted to a required write; the slot's ready event orders the page after it.
     [[nodiscard]] std::optional<Slot> takeRetainedCopy(Page const& page, CacheLevel level);
@@ -906,8 +972,8 @@ private:
     void releaseAllRetainedCopies(std::optional<CacheLevel> level);
     void eraseRetainedCopy(RetainedCopyList::iterator iter);
 
-    TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk tier
-    TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk tier
+    TypedVec<CacheLevel, bool> mKeepCopyAfterRestoreAt;   // per level: keepCopyAfterRestore of that disk/remote tier
+    TypedVec<CacheLevel, float> mProtectedCopyFractionAt; // per level: protectedCopyFraction of that disk/remote tier
     //! Retained copies the pool group may hold ahead of pages whose only copy is at \p level.
     [[nodiscard]] SlotCount protectedCopyShare(CacheLevel level, PoolGroupIndex pgIdx) const;
     // Oldest first.
@@ -915,18 +981,22 @@ private:
     std::unordered_map<Page const*, RetainedCopyList::iterator> mRetainedByPage;
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> mNumRetainedCopies;
     DiskCopyCounters mDiskCopyCounters; // `retained` is filled in by diskCopyCounters()
+    RetainedCopyInsertFaultStage mRetainedCopyFaultStage{RetainedCopyInsertFaultStage::kNone};
+    size_t mRetainedCopyFaultSkips{0};
+    size_t mRetainedCopyFaultCount{0};
+    bool consumeInjectedRetainedCopyInsertFailure(RetainedCopyInsertFaultStage stage) noexcept;
 
-    // Write-through: pages evicted GPU -> host are also copied to free disk slots as retained copies, as background
-    // writes. It never evicts or reclaims anything to make room.
-    void writeThroughToDisk(CacheLevel hostLevel, std::vector<SharedPtr<Page>> const& pages);
+    // Write-through: pages evicted GPU -> host are also copied to free disk or remote slots as retained copies, as
+    // background writes. It never evicts or reclaims anything to make room.
+    void writeThroughToCold(CacheLevel hostLevel, std::vector<SharedPtr<Page>> const& pages);
     // Completion event of a write-through still reading this host page, or a null event. The caller waits for it,
     // so a pending write is promoted to a required one.
-    [[nodiscard]] CachedCudaEvent pendingDiskWrite(Page const& page) const;
+    [[nodiscard]] CachedCudaEvent pendingColdWrite(Page const& page) const;
     // If the copy's write is still in flight, promote it to a required write (something is about to wait for it) and
     // return true.
     bool promoteIfPending(RetainedCopy const& copy) const;
-    bool mDiskWriteThrough{false};              // any disk tier writes through
-    TypedVec<CacheLevel, bool> mWriteThroughAt; // per level: writeThrough of that disk tier
+    bool mColdWriteThrough{false};              // any disk or remote tier writes through
+    TypedVec<CacheLevel, bool> mWriteThroughAt; // per level: writeThrough of that disk or remote tier
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

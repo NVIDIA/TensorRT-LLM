@@ -30,6 +30,7 @@ def methods = unit.AST.modules[0].methods.findAll {
 def binding = new Binding([
     TESTER_CORES: 4,
     TESTER_CPU_ONLY_CORES: 2,
+    FLASHINFER_CCACHE_DEFAULT: '${TRTLLM_FLASHINFER_CCACHE:-1}',
     MODEL_CACHE_DIR: 'models',
     ENABLE_UPLOAD_TEST_RESULTS: false,
     DETAILED_LOG: 'detailed_log',

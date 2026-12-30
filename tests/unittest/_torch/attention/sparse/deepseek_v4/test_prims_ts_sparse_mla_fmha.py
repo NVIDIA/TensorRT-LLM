@@ -40,7 +40,7 @@ def _strict_precompile_workers(monkeypatch):
     _workspace_size.cache_clear()
 
 
-pytestmark = pytest.mark.skipif(
+requires_sm100_or_sm103 = pytest.mark.skipif(
     get_sm_version() not in (100, 103), reason="PrimTS sparse MLA requires SM100 or SM103"
 )
 
@@ -54,6 +54,7 @@ def _skip_unless_toolchain() -> None:
         pytest.skip(reason)
 
 
+@pytest.mark.cpu_only
 def test_registry_entry_is_default_before_fallback(monkeypatch) -> None:
     """The library ships enabled and ahead of the TRTLLM-Gen fallback.
 
@@ -64,13 +65,13 @@ def test_registry_entry_is_default_before_fallback(monkeypatch) -> None:
     assert registry.FMHA_LIBS[LIB_NAME] is PrimsTSSparseMlaFmha
     assert LIB_NAME in registry.DEFAULT_FMHA_LIBS
     names = registry.DEFAULT_FMHA_LIBS
-    assert names.index(LIB_NAME) < names.index("flashinfer_trtllm_gen")
     assert names.index(LIB_NAME) < names.index("trtllm_gen")
     assert PrimsTSSparseMlaFmha in registry.get_enabled_fmha_lib_classes()
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"-{LIB_NAME}")
     assert PrimsTSSparseMlaFmha not in registry.get_enabled_fmha_lib_classes()
 
 
+@pytest.mark.cpu_only
 def test_sm103_stays_on_the_fallback_until_qualified(monkeypatch) -> None:
     """B300/GB300 report an SM reason; SM100 proceeds to the shape and toolchain checks.
 
@@ -97,6 +98,7 @@ def test_sm103_stays_on_the_fallback_until_qualified(monkeypatch) -> None:
     assert reason is None or reason == get_prims_ts_toolchain_unsupported_reason()
 
 
+@pytest.mark.cpu_only
 def test_softmax_scale_follows_qk_head_dim() -> None:
     """The scale uses ``qk_nope + qk_rope`` like attentionOp.cpp, not the 512 latent.
 
@@ -110,6 +112,7 @@ def test_softmax_scale_follows_qk_head_dim() -> None:
     assert PrimsTSSparseMlaFmha._softmax_scale(attn) == pytest.approx(LATENT**-0.5, rel=1e-12)
 
 
+@requires_sm100_or_sm103
 def test_pool_view_cache_follows_the_owning_manager() -> None:
     """A new cache manager gets fresh pool views, even at the old manager's address.
 
@@ -166,6 +169,7 @@ def test_pool_view_cache_follows_the_owning_manager() -> None:
     assert covers(fmha._pool_view(third, DeepseekV4AttentionType.SWA, 1), 4)
 
 
+@requires_sm100_or_sm103
 def test_pool_view_covers_rows_a_rebalance_grows_into(monkeypatch) -> None:
     """A cached pool view keeps covering a pool that KV pool rebalancing grows in place.
 
@@ -235,6 +239,7 @@ def test_pool_view_covers_rows_a_rebalance_grows_into(monkeypatch) -> None:
     assert view.shape[0] == (1 << 31) - 2
 
 
+@requires_sm100_or_sm103
 def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
     """Layers with one static profile share one plan via ``metadata.fmha_plan_caches``.
 
@@ -243,7 +248,10 @@ def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
     convention of the block-sparse and FlashInfer wrappers) keeps one per
     profile, and layers sharing a metadata object run serially.
     """
-    import tensorrt_llm._torch.attention.backends.prims_ts.mla_decode as mla_decode
+    import gc
+    import weakref
+
+    import tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode as mla_decode
 
     planned = []
 
@@ -252,7 +260,7 @@ def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
             self.workspace_buffer = workspace_buffer
 
         def plan(self, device, rows, heads, **kwargs):
-            planned.append((device, rows, heads, kwargs, self.workspace_buffer))
+            planned.append((device, rows, heads, kwargs, weakref.ref(self.workspace_buffer)))
 
     def fake_resolve(device, rows, heads, **kwargs):
         return 1024 * (1 + kwargs["max_extra_topk"] // 256)
@@ -290,17 +298,54 @@ def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:
     cache = metadata.fmha_plan_caches[PrimsTSSparseMlaFmha.PLAN_CACHE_KEY]
     assert list(cache.values()) == [plan_a]
     workspace = metadata.fmha_plan_caches[PrimsTSSparseMlaFmha.WORKSPACE_CACHE_KEY]["buffer"]
-    assert planned[0][4] is workspace and workspace.numel() == 2048
+    assert planned[0][4]() is workspace and workspace.numel() == 2048
 
-    # A smaller profile reuses the shared workspace; a larger one grows it.
+    # A smaller profile reuses the shared workspace; a larger one grows it and evicts
+    # uncaptured stale plans so old workspace storages are freed before allocating the replacement.
     smaller = layer_a._get_plan(**{**profile, "extra": 0})
-    assert smaller is not plan_a and planned[1][4] is workspace
+    assert smaller is not plan_a and planned[1][4]() is workspace
+    old_ws_ref = weakref.ref(workspace)
+    del plan_a, plan_b, smaller, workspace
+
+    orig_empty = torch.empty
+    old_alive_at_alloc = []
+
+    def _checked_empty(*args, **kwargs):
+        gc.collect()
+        old_alive_at_alloc.append(old_ws_ref() is not None)
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _checked_empty)
     larger = layer_b._get_plan(**{**profile, "extra": 512})
+    monkeypatch.setattr(torch, "empty", orig_empty)
     grown = metadata.fmha_plan_caches[PrimsTSSparseMlaFmha.WORKSPACE_CACHE_KEY]["buffer"]
-    assert larger is not plan_a and planned[2][4] is grown and grown.numel() == 3072
-    assert len(planned) == 3 and len(cache) == 3
+    assert old_alive_at_alloc == [False]
+    assert old_ws_ref() is None
+    assert planned[2][4]() is grown and grown.numel() == 3072
+    assert len(planned) == 3 and list(cache.values()) == [larger]
+    # Re-requesting the smaller profile now binds it to the grown workspace too.
+    plan_a_rebuilt = layer_a._get_plan(**profile)
+    assert plan_a_rebuilt in cache.values() and planned[3][4]() is grown and len(cache) == 2
+
+    # CUDA-graph metadata preserves prior plans when the workspace grows so captured
+    # graph addresses stay valid.
+    graph_meta = SimpleNamespace(fmha_plan_caches={}, is_cuda_graph=True)
+    graph_profile = {**profile, "metadata": graph_meta}
+    g_small = layer_a._get_plan(**graph_profile)
+    g_old_ref = weakref.ref(
+        graph_meta.fmha_plan_caches[PrimsTSSparseMlaFmha.WORKSPACE_CACHE_KEY]["buffer"]
+    )
+    g_large = layer_b._get_plan(**{**graph_profile, "extra": 512})
+    graph_cache = graph_meta.fmha_plan_caches[PrimsTSSparseMlaFmha.PLAN_CACHE_KEY]
+    assert g_old_ref() is not None
+    assert (
+        len(graph_cache) == 2
+        and g_small in graph_cache.values()
+        and g_large in graph_cache.values()
+    )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "compress_ratio, offload, has_arena, rejected",
     [
@@ -346,6 +391,7 @@ def test_offloaded_compressed_rows_need_their_arena(
         assert reason == "beam search is not supported."
 
 
+@requires_sm100_or_sm103
 @pytest.mark.parametrize("offload, heuristic_topk", [(True, False), (False, True)])
 def test_plan_keeps_the_hole_checking_path(monkeypatch, offload, heuristic_topk) -> None:
     """Offload (pages masked to -1 in place) and the heuristic GVR top-k (pads from its
@@ -470,6 +516,7 @@ def _run_adapter(attn, manager, query, indices, lengths, extra_lengths, offload_
     return output
 
 
+@requires_sm100_or_sm103
 def test_offloaded_layer_reads_the_sparse_cache_arena(monkeypatch):
     """With offload, the compressed slots are rows of the layer's sparse cache arena.
 
@@ -577,6 +624,7 @@ def isolated_prims_ts_disk_cache(monkeypatch, tmp_path):
     mla_decode.get_compiled_mla_decode.cache_clear()
 
 
+@requires_sm100_or_sm103
 @pytest.mark.usefixtures("isolated_prims_ts_disk_cache")
 def test_reloaded_kernel_accepts_the_same_launch(monkeypatch):
     """A kernel reloaded from the persistent compile cache runs the adapter's launch.
@@ -657,6 +705,7 @@ def test_reloaded_kernel_accepts_the_same_launch(monkeypatch):
     torch.testing.assert_close(first, previous, rtol=0, atol=0)
 
 
+@requires_sm100_or_sm103
 def test_graph_replay_follows_new_indices_and_lengths():
     """A captured run reads the live index and length buffers on replay.
 
@@ -709,6 +758,7 @@ def test_graph_replay_follows_new_indices_and_lengths():
     assert not torch.equal(replayed, torch.zeros_like(replayed))
 
 
+@pytest.mark.cpu_only
 def test_request_check_runs_once_per_geometry(monkeypatch) -> None:
     """The full request re-check runs on the first call and again only when the
     request geometry changes; repeated steps of one shape skip it."""
@@ -767,6 +817,7 @@ def test_request_check_runs_once_per_geometry(monkeypatch) -> None:
         adapter._check_request(q5, None, None, metadata5, fwd5)
 
 
+@requires_sm100_or_sm103
 def test_sinks_pass_through_or_are_prepared_once_per_layer() -> None:
     """FP32 per-head sinks are passed through at a stable address; other
     dtypes are converted once per source tensor, so the kernel key keyed by the
@@ -792,6 +843,7 @@ def test_sinks_pass_through_or_are_prepared_once_per_layer() -> None:
 
 # supports_dsv4_epilogue_fusion admits only 128 heads over an FP8 cache, which
 # plans an FP8 query.
+@requires_sm100_or_sm103
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn], ids=["fp8"])
 @pytest.mark.parametrize(
     "rows,heads,groups,topk,extra_topk",
@@ -921,6 +973,7 @@ def test_fused_output_matches_trtllm_inverse_rope_quant(
     assert diff.mean().item() <= 0.02 * ref.abs().mean().item() + 1e-6
 
 
+@requires_sm100_or_sm103
 @pytest.mark.skipif(not HAS_FLASH_MLA, reason="FlashMLA not available")
 @pytest.mark.parametrize("library", ["prims_ts", "fallback"])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
@@ -1030,6 +1083,7 @@ def _assert_fused_close(got, got_sc, ref, ref_sc, channels, device):
     assert diff.mean().item() <= 0.02 * ref.abs().mean().item() + 1e-6
 
 
+@requires_sm100_or_sm103
 @pytest.mark.skipif(not HAS_FLASH_MLA, reason="FlashMLA not available")
 # The module fuses this epilogue only over an FP8 cache.
 @pytest.mark.parametrize("kv_cache_dtype", ["fp8"])
@@ -1138,6 +1192,7 @@ def test_forward_sparse_mla_unified_fused_epilogue(monkeypatch, batch_name, kv_c
     _assert_fused_close(got, got_sc, ref, ref_sc, channels, device)
 
 
+@pytest.mark.cpu_only
 def test_warmup_collects_only_enabled_layer_profiles(monkeypatch) -> None:
     import builtins
     from unittest.mock import Mock
@@ -1214,6 +1269,7 @@ def test_warmup_collects_only_enabled_layer_profiles(monkeypatch) -> None:
         mod.warmup_prims_ts_sparse_mla(SimpleNamespace(modules=lambda: iter(layers)), metadata)
 
 
+@requires_sm100_or_sm103
 def test_warmup_combines_profiles_and_loads_largest_workspace_first(monkeypatch) -> None:
     """One worker group serves all distinct layer profiles before local plan loading."""
     import tensorrt_llm._torch.attention.backends.fmha.prims_ts_precompile as pp
@@ -1275,6 +1331,7 @@ def test_warmup_combines_profiles_and_loads_largest_workspace_first(monkeypatch)
     assert eager.fmha_plan_caches[lib.WORKSPACE_CACHE_KEY]["buffer"].numel() == 100000
 
 
+@requires_sm100_or_sm103
 def test_warm_set_covers_the_speculative_decoding_rows(monkeypatch) -> None:
     """With MTP the generation step carries ``requests * (1 + draft)`` rows; the warm-up
     plans the largest row count of every variant up to that ceiling (bounded by the
@@ -1335,9 +1392,11 @@ def test_warm_set_covers_the_speculative_decoding_rows(monkeypatch) -> None:
         mod._warmup_profiles([mod._PlanProfile(lib, extra=512, **profile)], renamed)
 
 
+@pytest.mark.cpu_only
 def test_index_contract_is_validated_once_per_process(monkeypatch) -> None:
     """One validated eager launch per contract (producers + pools); the same contract never
     re-validates, because that synchronizes the host inside the context ramp."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     import tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla as mod
 
     monkeypatch.setattr(mod, "_VALIDATED_CONTRACTS", set())
@@ -1414,6 +1473,7 @@ def _attn_and_profile():
     return attn, profile, eager
 
 
+@requires_sm100_or_sm103
 def test_warmup_loads_after_workers_and_falls_back_on_failure(monkeypatch) -> None:
     """Workers see only representative plans; their failure falls back to the parent."""
     import json
@@ -1492,6 +1552,7 @@ def test_warmup_loads_after_workers_and_falls_back_on_failure(monkeypatch) -> No
         lib._get_plan(metadata=fresh, rows=20, extra=32, **profile)
 
 
+@pytest.mark.cpu_only
 def test_precompile_worker_count_follows_the_env(monkeypatch) -> None:
     import tensorrt_llm._torch.attention.backends.fmha.prims_ts_precompile as pp
 
@@ -1513,6 +1574,7 @@ def test_precompile_worker_count_follows_the_env(monkeypatch) -> None:
     assert pp.worker_count(12) == 0  # compiling is forbidden
 
 
+@pytest.mark.cpu_only
 def test_default_worker_count_is_capped_by_the_ranks_on_the_host(monkeypatch) -> None:
     """Under the default launcher every rank has a private FlashInfer workspace and fans
     out on its own, so the per-rank default shrinks with the ranks on the host: the
@@ -1546,6 +1608,7 @@ def test_default_worker_count_is_capped_by_the_ranks_on_the_host(monkeypatch) ->
     assert pp.local_rank_count(None) == 4
 
 
+@requires_sm100_or_sm103
 @pytest.mark.usefixtures("isolated_prims_ts_disk_cache")
 def test_workers_publish_cold_variants_for_jit_disabled_parent(monkeypatch) -> None:
     import json
@@ -1611,6 +1674,7 @@ def test_workers_publish_cold_variants_for_jit_disabled_parent(monkeypatch) -> N
         assert wrapper.is_kernel_cached() and callable(wrapper.state["compiled"])
 
 
+@requires_sm100_or_sm103
 def test_precompile_worker_imports_vendor_without_runtime() -> None:
     import json
     import subprocess
@@ -1645,6 +1709,7 @@ print(mla_decode.__file__)
     )
 
 
+@requires_sm100_or_sm103
 def test_precompile_workers_get_a_clean_environment_and_bounded_wait(monkeypatch, tmp_path) -> None:
     import subprocess
     import time

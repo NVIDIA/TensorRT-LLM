@@ -6242,6 +6242,74 @@ class TestRetention(TestKVCacheManagerV2):
             with self.subTest(level=level), self.assertRaises(IndexError):
                 self.manager.prefetch_reuse(ReuseScope(), [1, 2, 3, 4], CacheLevel(level))
 
+    def test_restore_reuses_host_slots_before_evicting_more_prefixes(self) -> None:
+        # Full-attention and SWA layers have distinct slot sizes, so each lifecycle owns an
+        # exclusive pool group. With a 2:1 split over 6 MiB, both the full-attention tier
+        # (2 KiB/page) and the SWA tier (1 KiB/page) hold 2,048 four-token pages per level.
+        base_cfg = KVCacheManagerConfig(
+            tokens_per_block=4,
+            cache_tiers=[
+                GpuCacheTierConfig(quota=6 << 20),
+                HostCacheTierConfig(quota=6 << 20),
+            ],
+            layers=[
+                AttentionLayerConfig(
+                    layer_id=LayerId(0),
+                    buffers=[
+                        BufferConfig(role=Role.KEY, size=1024),
+                        BufferConfig(role=Role.VALUE, size=1024),
+                    ],
+                ),
+                AttentionLayerConfig(
+                    layer_id=LayerId(1),
+                    buffers=[
+                        BufferConfig(role=Role.KEY, size=512),
+                        BufferConfig(role=Role.VALUE, size=512),
+                    ],
+                    sliding_window_size=16,
+                    num_sink_tokens=0,
+                ),
+            ],
+            initial_pool_ratio=[2 / 3, 1 / 3],
+        )
+        self.assertFalse(base_cfg._batch_host_restores)
+        tokens = list(range(16384))
+        prefix = tokens[:4096]
+        survivor = tokens[6144:8192]
+        for batch_host_restores in (False, True):
+            with self.subTest(batch_host_restores=batch_host_restores):
+                self.cfg = replace(base_cfg, _batch_host_restores=batch_host_restores)
+                self.engine = FakeEngine(self.cfg)
+                self.manager = KVCacheManager(self.cfg)
+                try:
+                    for seq in (
+                        prefix,
+                        tokens[4096:6144],
+                        survivor,
+                        tokens[8192:12288],
+                        tokens[12288:],
+                    ):
+                        self._cache(seq)
+                        self._close_caches()
+
+                    # Restore the oldest prefix. Batched restore reuses its host slots to hold
+                    # the pages leaving the GPU, whereas unbatched restore evicts the survivor.
+                    cache = self._new_cache(prefix)
+                    self.assertEqual(list(cache.cached_tokens_by_level), [0, len(prefix)])
+                    self.assertTrue(cache.resume(self.stream.handle))
+                    self.assertEqual(cache.num_committed_tokens, len(prefix))
+                    self.engine.execute([Step(cache, [], prefix)], self.stream.handle)
+                    survivor_reuse = self.manager.probe_reuse(None, survivor)
+                    if batch_host_restores:
+                        self.assertEqual(survivor_reuse, len(survivor))
+                    else:
+                        self.assertLess(survivor_reuse, len(survivor))
+                    self.stream.synchronize()
+                finally:
+                    self._close_caches()
+                    self.manager.shutdown()
+                    del self.manager
+
     def test_offload_reload_preserves_priority_and_partial_reuse(self) -> None:
         fresh_cfg = create_config(4, 2 << 20, 0, 0, 1, None, 0, 65536)
         self.assertEqual(
@@ -8808,6 +8876,107 @@ class TestResizeQuota(TestKVCacheManagerV2):
 
         for kv_cache in kv_cache_lst:
             kv_cache.close()
+        self.manager.shutdown()
+
+    def test_resize_quota_best_efforts_with_active_cache(self) -> None:
+        if self.disk_tier_options:
+            self.skipTest("GPU-only best-efforts resize test does not configure a disk tier")
+        self.prepare(64 << 20, 0, 0, 2, None, 0, tokens_per_block=32, kv_buf_size=262144)
+        gpu_level = CacheLevel(0)
+        tokens_per_block = self.cfg.tokens_per_block
+        stream_holder = CachedCudaStream()
+        stream = cast(CudaStream, stream_holder.handle)
+        initial_quota = self.manager.get_quota(gpu_level)
+        lg = self.manager.get_layer_group_id(LayerId(0))
+
+        # Hold low-index pages in an ACTIVE cache while committing DROPPABLE blocks into higher slots.
+        active = self.manager.create_kv_cache()
+        self.assertTrue(active.resume(stream))
+        self.assertTrue(active.resize(tokens_per_block * 2))
+        active_pages_before = list(active.get_base_page_indices(lg))
+
+        # Write a deterministic non-uniform pattern into active block 0's layer-0 K buffer and
+        # verify it survives both best-effort shrink and expansion untouched.
+        import cuda.bindings.runtime as cudart
+
+        kv_buf_bytes = 262144
+        key_base = self.manager.get_mem_pool_base_address(LayerId(0), "key")
+        key_stride = self.manager.get_page_stride(LayerId(0), "key")
+        key_page_indices = self.manager.get_page_index_converter(LayerId(0), "key")(
+            active_pages_before
+        )
+        active0_key_addr = key_base + key_page_indices[0] * key_stride
+        pattern = bytes((i * 31 + 7) & 0xFF for i in range(kv_buf_bytes))
+        src_buf = (ctypes.c_ubyte * kv_buf_bytes).from_buffer_copy(pattern)
+        (err,) = cudart.cudaMemcpy(
+            active0_key_addr,
+            ctypes.addressof(src_buf),
+            kv_buf_bytes,
+            cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+        )
+        self.assertEqual(int(err), 0)
+
+        def _assert_active0_key_intact() -> None:
+            dst_buf = (ctypes.c_ubyte * kv_buf_bytes)()
+            (copy_err,) = cudart.cudaMemcpy(
+                ctypes.addressof(dst_buf),
+                active0_key_addr,
+                kv_buf_bytes,
+                cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+            )
+            self.assertEqual(int(copy_err), 0)
+            self.assertEqual(bytes(dst_buf), pattern)
+
+        with self.assertRaises(RuntimeError):
+            self.manager.resize(gpu_level, 16 << 20, best_efforts=False)
+        self.assertEqual(self.manager.get_quota(gpu_level), initial_quota)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_active0_key_intact()
+
+        seed = self.manager.create_kv_cache()
+        self.assertTrue(seed.resume(stream))
+        seed_tokens = [self.next_token() for _ in range(tokens_per_block * 24)]
+        for capacity in range(tokens_per_block, len(seed_tokens) + 1, tokens_per_block):
+            self.assertTrue(seed.resize(capacity))
+        seed.commit(seed_tokens)
+        seed.close()
+        self.assertEqual(self.manager.probe_reuse(input_tokens=seed_tokens), len(seed_tokens))
+
+        # Best-effort shrink with min_batch_constraints holds at least ceil(24 / 0.97) == 25 slots
+        # (25 MiB at 1 MiB/slot) even when requesting 16 MiB.
+        min_batch = [
+            BatchDesc(kv_caches=[KVCacheDesc(capacity=tokens_per_block * 24, history_length=0)])
+        ]
+        self.assertTrue(
+            self.manager.resize(
+                gpu_level, 16 << 20, best_efforts=True, min_batch_constraints=min_batch
+            )
+        )
+        floored_quota = self.manager.get_quota(gpu_level)
+        self.assertGreaterEqual(floored_quota, 25 << 20)
+        self.assertLess(floored_quota, initial_quota)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_active0_key_intact()
+
+        self.assertTrue(self.manager.resize(gpu_level, 16 << 20, best_efforts=True))
+        shrunk_quota = self.manager.get_quota(gpu_level)
+        self.assertLess(shrunk_quota, floored_quota)
+        self.assertEqual(shrunk_quota, 16 << 20)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_active0_key_intact()
+        # Tail reusable blocks above the shrink cutoff are dropped, while prefix blocks below the
+        # cutoff remain reusable.
+        retained_reuse = self.manager.probe_reuse(input_tokens=seed_tokens)
+        self.assertGreater(retained_reuse, 0)
+        self.assertLess(retained_reuse, len(seed_tokens))
+
+        # Best-effort expand restores quota while the cache remains ACTIVE.
+        self.assertTrue(self.manager.resize(gpu_level, initial_quota, best_efforts=True))
+        self.assertEqual(self.manager.get_quota(gpu_level), initial_quota)
+        self.assertEqual(list(active.get_base_page_indices(lg)), active_pages_before)
+        _assert_active0_key_intact()
+
+        active.close()
         self.manager.shutdown()
 
 

@@ -25,8 +25,10 @@ from starlette.datastructures import Headers
 from starlette.types import Message
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole, extract_disagg_cfg
-from tensorrt_llm.serve import anthropic_adapter, openai_disagg_server
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve import openai_disagg_server
+from tensorrt_llm.serve._base import app_builder
+from tensorrt_llm.serve.api.anthropic import adapter as anthropic_adapter
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
@@ -65,8 +67,8 @@ async def test_server_keep_alive_timeout_is_passed_to_uvicorn(
     config_factory = Mock(return_value=uvicorn_config)
     uvicorn_server = SimpleNamespace(serve=AsyncMock(), started=True)
     server_factory = Mock(return_value=uvicorn_server)
-    monkeypatch.setattr(openai_disagg_server.uvicorn, "Config", config_factory)
-    monkeypatch.setattr(openai_disagg_server.uvicorn, "Server", server_factory)
+    monkeypatch.setattr(app_builder.uvicorn, "Config", config_factory)
+    monkeypatch.setattr(app_builder, "create_uvicorn_server", server_factory)
 
     await server(host="localhost", port=8000)
 
@@ -99,10 +101,8 @@ async def test_single_process_server_fails_seat_waiters_when_shutdown_begins(tmp
                 await asyncio.sleep(0.02)
 
         uvicorn_server.serve = serve
-        monkeypatch.setattr(openai_disagg_server.uvicorn, "Config", Mock())
-        monkeypatch.setattr(
-            openai_disagg_server, "create_uvicorn_server", Mock(return_value=uvicorn_server)
-        )
+        monkeypatch.setattr(app_builder.uvicorn, "Config", Mock())
+        monkeypatch.setattr(app_builder, "create_uvicorn_server", Mock(return_value=uvicorn_server))
         await asyncio.wait_for(server(host="127.0.0.1", port=0), timeout=10)
         fail.assert_awaited_once()
 
@@ -211,7 +211,9 @@ async def test_fleet_public_cluster_info_hides_topology_only_with_auth_key(tmp_p
     with isolated_serve_env(tmp_path) as env:
         server = env.build_disagg_server(DisaggConfig(fleet=True))
         server._coordinator.is_ready = AsyncMock(return_value=True)
-        server._coordinator.cluster_info = AsyncMock(return_value=full_info)
+        server._coordinator.cluster_info = AsyncMock(
+            return_value={**full_info, "local_generation_owner_pid": 123}
+        )
 
         # Unauthenticated fleet keeps existing full response.
         server._config.internal_request_auth_key = None
@@ -520,8 +522,12 @@ async def test_first_chunk_wait_cancels_and_closes_upstream(cancel_task: bool) -
 
 
 @pytest.mark.asyncio
-async def test_client_disconnect_before_first_chunk_ends_request_quietly(streaming_server):
+@pytest.mark.parametrize("protected", [False, True])
+async def test_client_disconnect_before_first_chunk_ends_request_quietly(
+    streaming_server, protected
+):
     """An early disconnect returns a plain response instead of raising into the ASGI server."""
+    streaming_server._service.context_cancellation_enabled = protected
     started = asyncio.Event()
     closed = asyncio.Event()
     disconnected = asyncio.Event()
@@ -604,12 +610,16 @@ async def _failing_generation_stream():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["completion", "chat"])
-async def test_stream_failing_before_first_chunk_returns_http_error(kind, streaming_server):
+@pytest.mark.parametrize("protected", [False, True])
+async def test_stream_failing_before_first_chunk_returns_http_error(
+    kind, streaming_server, protected
+):
     """A generation server that fails its KV transfer yields no chunk; answer 500, not a cut 200."""
 
     async def entry_point(request, hooks):
         return _failing_generation_stream()
 
+    streaming_server._service.context_cancellation_enabled = protected
     request = _stream_request(kind)
     wrapper = streaming_server._wrap_entry_point(entry_point, type(request))
 
@@ -794,7 +804,8 @@ async def test_anthropic_stream_failing_before_first_chunk_ends_with_error_event
     """/v1/messages keeps its 200 and ends a stream that fails before its first chunk with an error."""
     server = streaming_server
     server._service = SimpleNamespace(
-        openai_chat_completion=AsyncMock(return_value=_failing_generation_stream())
+        context_cancellation_enabled=False,
+        openai_chat_completion=AsyncMock(return_value=_failing_generation_stream()),
     )
 
     response = await server.anthropic_messages(
@@ -809,8 +820,9 @@ async def test_anthropic_stream_failing_before_first_chunk_ends_with_error_event
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("protected", [False, True])
 async def test_anthropic_stream_pings_while_the_first_chunk_is_pending(
-    monkeypatch, streaming_server
+    monkeypatch, streaming_server, protected
 ):
     """/v1/messages does not wait for the first chunk, so pings keep a slow stream alive."""
     monkeypatch.setattr(anthropic_adapter, "STREAM_PING_INTERVAL_S", 0.01)
@@ -823,13 +835,15 @@ async def test_anthropic_stream_pings_while_the_first_chunk_is_pending(
 
     server = streaming_server
     server._service = SimpleNamespace(
-        openai_chat_completion=AsyncMock(return_value=slow_generation_stream())
+        context_cancellation_enabled=protected,
+        openai_chat_completion=AsyncMock(return_value=slow_generation_stream()),
     )
 
     response = await asyncio.wait_for(
         server.anthropic_messages(_anthropic_stream_request(), _streaming_raw_request()),
         timeout=10,
     )
+    assert isinstance(response, openai_disagg_server.ClosingStreamingResponse) is protected
     body = response.body_iterator
     first = await asyncio.wait_for(body.__anext__(), timeout=10)
     release.set()

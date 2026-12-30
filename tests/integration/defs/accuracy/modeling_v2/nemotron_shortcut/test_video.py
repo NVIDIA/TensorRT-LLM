@@ -10,7 +10,7 @@ from PIL import Image
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.inputs.multimodal_data import VideoData
 
-from ._engine import shortcut_text_engine
+from ._engine import shared_precision_params, shortcut_text_engine
 
 
 @pytest.mark.parametrize("precision", ["nvfp4"])
@@ -63,12 +63,15 @@ def test_decoded_video_frames(model_root, precision, tmp_path):
     }
     options = SamplingParams(add_special_tokens=False)
     plain = create_input_processor(str(model), tokenizer)
-    raw_ids, _ = create_input_processor_with_hash(plain)(request, options)
+    raw_ids, raw_extra = create_input_processor_with_hash(plain)(request, options)
     prompt = tokenizer.decode(raw_ids, skip_special_tokens=False)
     for n, index in enumerate(indices, 1):
         assert f"Frame {n} sampled at {index / 4:.2f} seconds" in prompt
 
     ids, extra = create_input_processor_with_hash(processor)(request, options)
+    # EVS keeps other patches of the clip, so the clip has another item digest.
+    digest, raw_digest = (e["multimodal_input"].multimodal_hashes for e in (extra, raw_extra))
+    assert len(digest) == len(raw_digest) == 1 and digest != raw_digest
     data = extra["multimodal_data"]["video"]
     patch = processor.config.image_token_id
     template = data["templates"][0]
@@ -81,13 +84,14 @@ def test_decoded_video_frames(model_root, precision, tmp_path):
         assert actual.equal(expected)
 
 
-@pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["nvfp4"])
+@pytest.mark.parametrize("precision_tp", shared_precision_params("nvfp4", include_sm90_tp8=False))
 @pytest.mark.parametrize("rate", [0.0, 0.5], ids=["unpruned", "evs"])
-def test_evs_conditioned_video(model_root, precision, rate, record_property):
+def test_evs_conditioned_video(model_root, precision_tp, rate, record_property):
+    precision, tp = precision_tp
     model = model_root / precision
     with shortcut_text_engine(
         model,
+        tp=tp,
         disable_mm_encoder=False,
         multimodal_config={"video_pruning_rate": rate},
         max_batch_size=1,

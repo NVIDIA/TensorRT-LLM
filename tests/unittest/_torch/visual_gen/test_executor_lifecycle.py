@@ -158,6 +158,7 @@ def _rendezvous_worker(**worker_kwargs) -> None:
         default_generation_params={},
         extra_param_specs={},
         supports_image_edit=False,
+        supports_dynamic_batching=False,
         ref_slot_specs={},
         cleanup=MagicMock(),
     )
@@ -520,6 +521,205 @@ def test_worker_failure_propagates_to_external_launcher() -> None:
 
     log_error.assert_called_once_with("Worker failed: worker initialization failed")
     print_exc.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("rank", "in_client_process", "error_type", "failure_stage", "expected_exit"),
+    [
+        (0, True, executor_module.CeTransportUnrecoverableError, "serve", True),
+        (0, True, executor_module.CeTransportUnrecoverableError, "setup", True),
+        (0, False, executor_module.CeTransportUnrecoverableError, "serve", False),
+        (1, False, executor_module.CeTransportUnrecoverableError, "serve", False),
+        (0, True, RuntimeError, "serve", False),
+        (0, True, RuntimeError, "setup", False),
+        (0, True, RuntimeError, "cleanup", False),
+        (0, False, RuntimeError, "serve", False),
+    ],
+)
+def test_external_worker_failure_exit_policy(
+    rank: int,
+    in_client_process: bool,
+    error_type: type[Exception],
+    failure_stage: str,
+    expected_exit: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE", "LOCAL_RANK"):
+        monkeypatch.setenv(var, "0")
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+
+    events = []
+    failure = error_type("inference failed")
+    worker = SimpleNamespace(
+        serve_forever=MagicMock(side_effect=failure if failure_stage == "serve" else None),
+        memory_monitor=SimpleNamespace(release=lambda: events.append("release")),
+        pipeline=SimpleNamespace(
+            cleanup=MagicMock(side_effect=failure if failure_stage == "cleanup" else None)
+        ),
+    )
+    executor_factory = (
+        MagicMock(side_effect=failure) if failure_stage == "setup" else lambda **_: worker
+    )
+
+    def exit_process(code: int) -> None:
+        assert code == 1
+        events.append("exit")
+        raise SystemExit(code)
+
+    with (
+        patch.object(executor_module.logger, "set_level"),
+        patch.object(executor_module.logger, "error", side_effect=lambda _: events.append("log")),
+        patch.object(
+            executor_module.traceback,
+            "print_exc",
+            side_effect=lambda: events.append("traceback"),
+        ),
+        patch.object(executor_module.torch.cuda, "is_available", return_value=False),
+        patch.object(executor_module, "init_torch_distributed"),
+        patch.object(executor_module.os, "_exit", side_effect=exit_process) as exit_mock,
+        pytest.raises(SystemExit if expected_exit else error_type),
+    ):
+        run_diffusion_worker(
+            rank=rank,
+            world_size=2,
+            master_addr="127.0.0.1",
+            master_port=29500,
+            request_queue_addr=None,
+            response_queue_addr=None,
+            visual_gen_args=MagicMock(),
+            in_client_process=in_client_process,
+            executor_factory=executor_factory,
+        )
+
+    if expected_exit:
+        assert events == ["log", "traceback", "exit"]
+        exit_mock.assert_called_once_with(1)
+    else:
+        assert events == ([] if failure_stage == "setup" else ["release"]) + [
+            "log",
+            "traceback",
+        ]
+        exit_mock.assert_not_called()
+
+
+def test_failed_response_send_exits_worker() -> None:
+    worker = executor_module.DiffusionExecutor.__new__(executor_module.DiffusionExecutor)
+    worker.device_id = 0
+    worker.response_queue_addr = "tcp://127.0.0.1:2"
+    worker.resp_hmac_key = b"key"
+    worker._sender_failure_callback = None
+    worker.response_queue = executor_module.queue.Queue()
+    worker.response_queue.put(executor_module.DiffusionResponse(request_id=7))
+    worker.response_queue.put(None)
+    response_socket = SimpleNamespace(setsockopt=MagicMock())
+    responses_ipc = SimpleNamespace(
+        put=MagicMock(side_effect=RuntimeError("response send failed")),
+        socket=response_socket,
+        close=MagicMock(),
+    )
+    with (
+        patch.object(executor_module, "ZeroMqQueue", return_value=responses_ipc),
+        patch.object(executor_module.os, "_exit", side_effect=SystemExit(1)) as exit_mock,
+        pytest.raises(SystemExit),
+    ):
+        worker._sender_loop()
+
+    responses_ipc.put.assert_called_once()
+    exit_mock.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize("failure_stage", ["socket_setup", "send"])
+def test_external_non_ce_sender_failure_reports_without_exiting(failure_stage: str) -> None:
+    worker = executor_module.DiffusionExecutor.__new__(executor_module.DiffusionExecutor)
+    worker.device_id = 0
+    worker.response_queue_addr = "tcp://127.0.0.1:2"
+    worker.resp_hmac_key = b"key"
+    worker.response_queue = executor_module.queue.Queue()
+    worker.response_queue.put(executor_module.DiffusionResponse(request_id=7))
+    client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+    client._event_loop = MagicMock()
+    client._shutdown_started = False
+    worker._sender_failure_callback = client._report_sender_failure
+    worker._sender_failure_event = threading.Event()
+    responses_ipc = SimpleNamespace(
+        put=MagicMock(side_effect=RuntimeError("response send failed")),
+        socket=SimpleNamespace(setsockopt=MagicMock()),
+        close=MagicMock(),
+    )
+    socket_error = RuntimeError("response socket setup failed")
+    with (
+        patch.object(
+            executor_module,
+            "ZeroMqQueue",
+            side_effect=socket_error if failure_stage == "socket_setup" else None,
+            return_value=responses_ipc,
+        ),
+        patch.object(executor_module.os, "_exit") as exit_mock,
+        patch.object(executor_module.traceback, "print_exc"),
+    ):
+        worker._sender_loop()
+
+    error = socket_error if failure_stage == "socket_setup" else "response send failed"
+    reason = f"DiffusionClient: response sender failed: {error}"
+    assert client._sender_failure_reason == reason
+    client._event_loop.call_soon_threadsafe.assert_called_once_with(
+        client._abort_worker_group, reason
+    )
+    assert worker._sender_failure_event.is_set()
+    exit_mock.assert_not_called()
+    if failure_stage == "send":
+        responses_ipc.put.assert_called_once()
+        responses_ipc.close.assert_called_once()
+
+
+@pytest.mark.parametrize("dynamic_batching", [False, True])
+def test_external_non_ce_sender_failure_wakes_worker(dynamic_batching: bool) -> None:
+    worker = executor_module.DiffusionExecutor.__new__(executor_module.DiffusionExecutor)
+    worker.rank = 0
+    worker.world_size = 2
+    worker.device_id = 0
+    worker.pipeline = SimpleNamespace(supports_dynamic_batching=dynamic_batching)
+    worker.visual_gen_args = SimpleNamespace(
+        batching_config=SimpleNamespace(
+            max_batch_size=2 if dynamic_batching else 1,
+            max_queue_delay_ms=60_000,
+        ),
+        cache_config=None,
+    )
+    worker._sender_failure_callback = MagicMock()
+    worker._sender_failure_event = threading.Event()
+    worker.sender_thread = None
+    request = SimpleNamespace(refs_from_shm=MagicMock())
+
+    def receive(*, timeout: float):
+        assert timeout == executor_module.POLL_TIMEOUT
+        if not dynamic_batching:
+            worker._sender_failure_event.set()
+            raise executor_module.queue.Empty
+        return request
+
+    def poll(timeout: float):
+        assert 0 <= timeout <= executor_module.POLL_TIMEOUT
+        worker._sender_failure_event.set()
+        return False
+
+    worker.requests_ipc = SimpleNamespace(
+        get=MagicMock(side_effect=receive),
+        poll=MagicMock(side_effect=poll),
+    )
+    worker._broadcast_request = MagicMock(return_value=None)
+    with (
+        patch("tensorrt_llm._torch.visual_gen.batching.request_batch_key", return_value="same"),
+        patch("tensorrt_llm._torch.visual_gen.batching.request_sample_count", return_value=1),
+    ):
+        worker.serve_forever()
+
+    worker.requests_ipc.get.assert_called_once()
+    if dynamic_batching:
+        worker.requests_ipc.poll.assert_called_once()
+    else:
+        worker.requests_ipc.poll.assert_not_called()
+    worker._broadcast_request.assert_called_once_with(None)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native parent monitoring is Linux-specific")
@@ -949,6 +1149,7 @@ def test_cleanup_is_registered_before_waiting_for_ready() -> None:
     spawner = MagicMock()
     args = MagicMock()
     args.parallel_config.n_workers = 1
+    args.parallel_config.ulysses_head_plan = None
 
     with (
         patch.object(executor_module, "_detect_external_launch", return_value=None),

@@ -437,8 +437,11 @@ def test_trtllm_windowed_non_causal_long_context():
     )
 
 
-def test_trtllm_windowed_non_causal_replays_under_cuda_graph():
-    """Captured once, replayed with new queries, block K/V and lengths."""
+def test_trtllm_windowed_non_causal_replays_under_cuda_graph() -> None:
+    """Replay new queries, block K/V and lengths after a larger eager batch grows the workspace."""
+    from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
+
     ops = _trtllm_gen_ops_or_skip()
     torch.manual_seed(11)
     ctx_lens = [100, 4_090, 5_000]
@@ -446,9 +449,26 @@ def test_trtllm_windowed_non_causal_replays_under_cuda_graph():
     case.append_block()
     out = torch.empty(len(ctx_lens) * 7, 16, 128, dtype=torch.bfloat16, device="cuda")
     case.run(False, (4095, 4095), out)  # warm up outside capture
+    old_bytes, old_ptr = case.workspace.nbytes, case.workspace.data_ptr()
+    captured_ptrs: list[int] = []
+    run_generation = TrtllmGenFmha.run_generation
+
+    def record_workspace(fmha: TrtllmGenFmha, params: FmhaParams) -> None:
+        captured_ptrs.append(params.workspace.data_ptr())
+        run_generation(fmha, params)
+
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with patch.object(TrtllmGenFmha, "run_generation", record_workspace), torch.cuda.graph(graph):
         case.run(False, (4095, 4095), out)
+    assert captured_ptrs and old_ptr not in captured_ptrs
+
+    # A larger batch must move the caller's scratch storage before the small graph replays.
+    larger = _PagedCase(ops, [64] * 8, 7, 16, 1, 128, 64)
+    larger.workspace = case.workspace
+    larger.append_block()
+    larger.run(False, (63, 63))
+    assert case.workspace.nbytes > old_bytes
+    assert case.workspace.data_ptr() != old_ptr
 
     # New data in the same buffers: shorter contexts, fresh queries and block.
     new_ctx = [90, 4_089, 4_999]

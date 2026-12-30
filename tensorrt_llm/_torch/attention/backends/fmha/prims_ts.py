@@ -49,12 +49,14 @@ from .registry import fmha_lib
 from .utils import get_kv_page_offset, get_multi_processor_count_for_device
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.attention.backends.prims_ts.context import (
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.context import (
         BatchPrefillPagedTSWrapper,
         BatchPrefillTSWrapper,
     )
-    from tensorrt_llm._torch.attention.backends.prims_ts.decode import BatchDecodePagedTSWrapper
-    from tensorrt_llm._torch.attention.backends.prims_ts.mla_decode import (
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode import (
+        BatchDecodePagedTSWrapper,
+    )
+    from tensorrt_llm._torch.attention.backends.prims_ts.variants.mla_decode import (
         BatchMLADecodePagedTSWrapper,
     )
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -92,6 +94,8 @@ def _rebind_decode_plan(wrapper: BatchDecodePagedTSWrapper, root_bytes: torch.Te
     )
 
     state = wrapper.plan_state
+    if state is None:
+        return False
     scratch_bytes = state.workspace_buffer.numel() * state.workspace_buffer.element_size()
     # The tail prepare_workspace reserves for this batch's scratch (_get_decode_workspace).
     offset = (root_bytes.numel() - scratch_bytes) // _WORKSPACE_ALIGNMENT * _WORKSPACE_ALIGNMENT
@@ -128,6 +132,8 @@ def _rebind_mla_decode_plan(
     )
 
     state = wrapper.plan_state
+    if state is None:
+        return False
     try:
         validate_workspace_buffer(
             root_bytes, device=state.device, required_bytes=state.workspace_layout.total_bytes
@@ -924,8 +930,8 @@ class PrimsTSFmha(PhasedFmha):
                 "query device, with at least one element per query element."
             )
         for name, scale in (
-            ("mla_bmm1_scale", fwd.mla_bmm1_scale),
-            ("mla_bmm2_scale", fwd.mla_bmm2_scale),
+            ("bmm1_scale", fwd.bmm1_scale),
+            ("bmm2_scale", fwd.bmm2_scale),
         ):
             if (
                 scale is None
@@ -952,8 +958,8 @@ class PrimsTSFmha(PhasedFmha):
                 )
             # The producer stores the regular BMM1 scale at index 0, and its
             # log2 version at index 1. PrimTS expects the regular scale.
-            bmm1_scale = float(fwd.mla_bmm1_scale.view(-1)[0].item())
-            bmm2_scale = float(fwd.mla_bmm2_scale.view(-1)[0].item())
+            bmm1_scale = float(fwd.bmm1_scale.view(-1)[0].item())
+            bmm2_scale = float(fwd.bmm2_scale.view(-1)[0].item())
             if not all(math.isfinite(scale) and scale > 0 for scale in (bmm1_scale, bmm2_scale)):
                 raise RuntimeError("PrimTS FP8 MLA scales must be finite and positive.")
             self._mla_fp8_scales = (bmm1_scale, bmm2_scale)

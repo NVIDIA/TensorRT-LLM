@@ -62,7 +62,7 @@ The checkpoint is in the Hugging Face format: `config.json` (`model_type: kimi_k
 
 All three run FP8 KV caches and DFlash2 speculative decoding.
 
-Routing takes the attention-TP performance target for TEP8 with an FP8 KV cache, and the attention-DP performance target for DEP16. Every other admitted deployment, including the checkpoint's BF16 latents (`kv_cache_config.dtype: auto`), runs the general target `kimi_k31_pro_mxfp4__sm_10x__default`. With `modeling_v2: require`, a deployment no target accepts fails at startup with the first rule it breaks (see `routing.py` in the family directory).
+Routing takes the attention-TP performance target for TEP8 with an FP8 KV cache, and the attention-DP performance target for DEP16. It takes the Helix performance target `kimi_k31_pro_mxfp4__sm_103__helix8` for a disaggregated generation server with Helix CP 8 (TP 1), a MoE TP split (TP8 x EP1, TP4 x EP2 or TP2 x EP4), DFlash2, FP8 index keys, a cache transceiver and no block reuse, on GPUs with multicast memory. Every other admitted deployment, including the checkpoint's BF16 latents (`kv_cache_config.dtype: auto`), runs the general target `kimi_k31_pro_mxfp4__sm_10x__default`. With `modeling_v2: require`, a deployment no target accepts fails at startup with the first rule it breaks (see `routing.py` in the family directory).
 
 | Feature | Status |
 | :-- | :-- |
@@ -381,7 +381,7 @@ Disaggregated serving runs separate context (prefill) and generation (decode) se
   export UCX_CUDA_IPC_ENABLE_MNNVL=y  # KV transfer over NVLink across trays
   export TRTLLM_KV_TRANSFER_NUM_THREADS=8
   # Context servers only:
-  export TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS=16384 TLLM_V2_CTX_DEMOTE_MAX_ITERS=100  # short cached turns go ahead of long uncached prefills
+  export TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS=16384 TLLM_V2_CTX_DEMOTE_MAX_ITERS=100  # prioritize short turns before prefill starts when preemption is unavailable
   export TLLM_MULTIMODAL_DISAGGREGATED=1                                             # text-only context server
   # Generation servers only: the DSA indexer's logits workspace, which the KV cache budget reserves.
   export TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET=536870912

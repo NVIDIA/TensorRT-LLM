@@ -66,15 +66,16 @@ from ..models.checkpoints.mx import model_loading as mx_loading
 from ..models.checkpoints.weight_load_plan import WeightLoadPlan
 from ..models.modeling_utils import (DecoderModelForCausalLM,
                                      ModelLoaderMetricNames,
+                                     declares_recurrent_state,
                                      get_registered_model_class, timing_metric)
+from ..modules.dwdp.dense.manager import get_global_dense_dwdp_manager
 from ..modules.embedding import Embedding, LMHead
 from ..modules.linear import Linear
 from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
-                           resolve_auto_ssm_cache_dtype,
+from .config_utils import (is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
                            resolve_mamba_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
 from .runtime_hooks import class_runtime_hooks
@@ -100,14 +101,17 @@ _WEIGHT_LOAD_THREADS_ENV = "TLLM_WEIGHT_LOAD_THREADS"
 # TorchLlmArgs fields that only the model classes listing them in
 # `model_specific_llm_args` implement.
 _MODEL_SPECIFIC_LLM_ARGS = ("replicate_embedding",
-                            "mnnvl_allreduce_fp8_payload")
+                            "mnnvl_allreduce_fp8_payload", "engram_config")
 
 
 def _reject_unsupported_model_llm_args(llm_args: TorchLlmArgs,
                                        model_cls: type) -> None:
     supported = getattr(model_cls, "model_specific_llm_args", frozenset())
     for name in _MODEL_SPECIFIC_LLM_ARGS:
-        if getattr(llm_args, name) and name not in supported:
+        value = getattr(llm_args, name, None)
+        if name == "engram_config":
+            value = value.fabric_sharing if value is not None else None
+        if value and name not in supported:
             raise ValueError(f"{name} is not supported by {model_cls.__name__}")
 
 
@@ -134,18 +138,20 @@ def _validate_and_adjust_mamba_snapshot_config(
         llm_args: TorchLlmArgs,
         model_cls: Optional[type] = None) -> None:
     """Validate snapshot reuse after the model and V2 setting are resolved."""
-    if not is_hybrid_linear(config.pretrained_config):
+    if not declares_recurrent_state(config):
         return
 
     kv_cache_config = llm_args.kv_cache_config
     state_config = kv_cache_config.mamba_state_config
+    block_reuse_config = kv_cache_config.block_reuse_config
     target = (model_cls if model_cls is not None else getattr(
         config, "modeling_v2_target", None))
+    cleared_periodic_snapshot = False
     # Models that opt into `supports_periodic_conversation_snapshots = True` can
     # capture interior periodic checkpoints in-forward without forcing extra
     # chunk boundaries; all other models keep explicit stable-boundary-only
     # conversation reuse.
-    if (kv_cache_config.block_reuse_config.policy == "per_conversation"
+    if (block_reuse_config.policy == "per_conversation"
             and state_config.periodic_snapshot_interval != 0
             and getattr(target, "supports_periodic_conversation_snapshots",
                         False) is not True):
@@ -157,7 +163,10 @@ def _validate_and_adjust_mamba_snapshot_config(
             "periodic Mamba snapshots; setting it to 0.")
         state_config = state_config.model_copy(
             update={"periodic_snapshot_interval": 0})
-        kv_cache_config.mamba_state_config = state_config
+        kv_cache_config = kv_cache_config.model_copy(
+            update={"mamba_state_config": state_config})
+        llm_args.kv_cache_config = kv_cache_config
+        cleared_periodic_snapshot = True
     has_additional_snapshots = bool(
         state_config.additional_snapshot_offsets_from_start
         or state_config.additional_snapshot_offsets_from_end)
@@ -169,15 +178,48 @@ def _validate_and_adjust_mamba_snapshot_config(
             "the model configuration.")
 
     has_periodic_snapshots = state_config.periodic_snapshot_interval > 0
+    has_branch_snapshots = (block_reuse_config.enable_branch_snapshot
+                            and kv_cache_config.use_kv_cache_manager_v2 is True)
     if (kv_cache_config.enable_block_reuse and not has_periodic_snapshots
-            and not has_additional_snapshots):
-        logger.warning(
-            "Disabling KV cache block reuse for the hybrid Mamba model "
-            "because no Mamba state snapshot policy is configured. Set "
-            "kv_cache_config.mamba_state_config.periodic_snapshot_interval "
-            "to a positive value or provide additional snapshot offsets to "
-            "enable block reuse.")
-        kv_cache_config.enable_block_reuse = False
+            and not has_additional_snapshots and not has_branch_snapshots):
+        updates: dict[str, Any] = {"enable_block_reuse": False}
+        if block_reuse_config.swa_endpoint_rewind_tokens > 0:
+            rewind_tokens = block_reuse_config.swa_endpoint_rewind_tokens
+            logger.warning(
+                "Clearing kv_cache_config.block_reuse_config."
+                f"swa_endpoint_rewind_tokens={rewind_tokens} because KV cache "
+                "block reuse is disabled for the hybrid Mamba model.")
+            updates["block_reuse_config"] = block_reuse_config.model_copy(
+                update={"swa_endpoint_rewind_tokens": 0})
+        if (kv_cache_config.disk_keep_copy_after_restore
+                or kv_cache_config.disk_write_through):
+            logger.warning(
+                "kv_cache_config.disk_keep_copy_after_restore and "
+                "disk_write_through have no effect with "
+                "enable_block_reuse=False: they act only on reusable blocks.")
+        has_explicit_reuse_option = (
+            "enable_block_reuse" in kv_cache_config.model_fields_set
+            or cleared_periodic_snapshot
+            or block_reuse_config.swa_endpoint_rewind_tokens > 0
+            or "policy" in block_reuse_config.model_fields_set
+            or "max_num_turns" in block_reuse_config.model_fields_set
+            or block_reuse_config.drop_extended_turns
+            or kv_cache_config.disk_keep_copy_after_restore
+            or kv_cache_config.disk_write_through)
+        if has_explicit_reuse_option:
+            logger.warning(
+                "Disabling KV cache block reuse for the hybrid Mamba model "
+                "because no Mamba state snapshot policy is configured. Set "
+                "kv_cache_config.mamba_state_config."
+                "periodic_snapshot_interval to a positive value, provide "
+                "additional snapshot offsets, or enable "
+                "kv_cache_config.block_reuse_config.enable_branch_snapshot "
+                "to enable block reuse.")
+        else:
+            logger.info(
+                "Disabling KV cache block reuse for the hybrid Mamba model "
+                "because no Mamba state snapshot policy is configured.")
+        llm_args.kv_cache_config = kv_cache_config.model_copy(update=updates)
 
 
 def effective_mamba_ssm_cache_dtype(config: ModelConfig,
@@ -941,7 +983,8 @@ def _reject_node_shared_engram_update(model: torch.nn.Module,
                 "refit in place because importers map the host-NUMA table "
                 "read-only and every process on the node shares it (reloading "
                 "would remap its UVA pointer under captured CUDA graphs). "
-                "Launch with TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1 to allocate "
+                "Remove engram_config.fabric_sharing and launch with "
+                "TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1 to allocate "
                 "private refittable tables (adds one pinned host copy per "
                 "process, ~98 GB per FP8 table).")
 
@@ -1535,6 +1578,7 @@ class ModelLoader:
             # No config to resolve a model class from; still resolve the
             # "auto" sentinel so it never leaks past config loading.
             _resolve_transceiver_runtime_auto(llm_args)
+            llm_args.kv_cache_config = llm_args.kv_cache_config.model_copy()
             _resolve_kv_cache_manager_v2_auto(llm_args)
             return llm_args, None
 
@@ -1620,6 +1664,7 @@ class ModelLoader:
         # Resolve "auto" sentinel values after model defaults are applied.
         _resolve_transceiver_runtime_auto(llm_args, preference_cls,
                                           config.pretrained_config)
+        llm_args.kv_cache_config = llm_args.kv_cache_config.model_copy()
         if (original_kv_cache_manager_setting == "auto" and
             (llm_args.kv_cache_config.dtype == "nvfp4" or
              (llm_args.kv_cache_config.dtype == "auto"
@@ -2257,8 +2302,11 @@ class ModelLoader:
         if self.spec_config is not None:
             object.__setattr__(self.spec_config, "_k31_trust_remote_code",
                                bool(self.llm_args.trust_remote_code))
+        config.extra_attrs["engram_config"] = self.llm_args.engram_config
         config.extra_attrs["bounded_replay_on_generation"] = (
             self.llm_args.bounded_replay_on_generation)
+        config.extra_attrs[
+            "dense_dwdp_manager"] = get_global_dense_dwdp_manager()
         config.extra_attrs["breakable_prefill_cuda_graph"] = (
             self.llm_args.prefill_cuda_graph_backend ==
             PrefillCudaGraphBackend.BREAKABLE)
@@ -2350,3 +2398,8 @@ class ModelLoader:
                     f"max_draft_len. Extra MTP layer instances will share "
                     f"checkpoint weights via mod-indexing.")
         return config
+
+
+DEFER_MATERIALIZATION_ATTR = memory_init.DEFER_MATERIALIZATION_ATTR
+is_deferred_tensor = memory_init.is_deferred_tensor
+has_deferred_tensors = memory_init.has_deferred_tensors

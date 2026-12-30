@@ -16,6 +16,7 @@
 
 #include "DevKernel.h"
 #include "routing/RoutingKernel.h"
+#include "routing/RoutingMiniMax2SingleCta.h"
 #include "runner.h"
 #include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/kernels/trtllmGenKernels/batchedGemm/KernelRunner.h"
@@ -231,6 +232,12 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
         routingData.mLocalExpertsStrideLog2 = 0;
         routingData.mNumLocalExperts = localNumExperts;
 
+        // Small decode batches of the 128-expert / top-4 case on SM100 / SM103 take one single-CTA kernel with
+        // the same outputs; every other call keeps the routingCustom kernels.
+        if (moe::dev::routing::routingMiniMax2SingleCta::run(routingData, numFusedSharedExpert, nGroup, stream))
+        {
+            return;
+        }
         moe::dev::routing::routingCustom::run(routingData, stream);
     }
     else if (routingMethodType == RoutingMethodType::DeepSeekV3)

@@ -91,8 +91,9 @@ script name).
 ## 4. Persistence and merge
 
 Every process writes its own compact SQLite (`.cbtscov.<stage>.<host>.X<rand>.pid<N>.sqlite`), on a
-5s periodic snapshot plus `atexit`; the pytest process also flushes at `pytest_sessionfinish`. A
-channel subscriber additionally flushes synchronously on every context switch, before ACK-ing it
+5s periodic snapshot (skipped while the record is unchanged and the PID matches) plus `atexit`; the
+pytest process also flushes at `pytest_sessionfinish`. A channel subscriber additionally flushes
+synchronously on every context switch, before ACK-ing it
 (`ContextSubscriber._pump`) — the periodic snapshot is a backstop for a test still in progress, not
 what a confirmed-dead subscriber's already-superseded tests rely on. Leaf, platform-level and final
 databases share schema version 5, so one reducer merges every level:
@@ -127,7 +128,7 @@ This section is what forces the concessions on the consumer side.
 
 `_on_py_start` drops `<lambda>` and `<genexpr>` frames (`_SKIP_QUALNAMES`): selection has no
 static-analysis path to resolve a changed line to either, so a recorded row would have no consumer; see
-`../selection/SELECTION.md` §4.1 for why. This is conservative, not a hard limit.
+`../selection/SELECTION.md` §2 for why. This is conservative, not a hard limit.
 
 Note: list/set/dict comprehensions need no entry here either, for an unrelated reason - PEP 709 inlines
 them into the enclosing frame on Python 3.12+, so no code object exists for either side to see.

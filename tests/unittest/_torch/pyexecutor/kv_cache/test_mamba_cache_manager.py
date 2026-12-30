@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import PagePriorityCallback
     from tensorrt_llm.runtime.kv_cache_manager_v2 import TokenIdExt
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer as LegacyDeviceCopyBuffer
 from tensorrt_llm._torch import virtual_memory
 from tensorrt_llm._torch.attention.backends.fp4_mla import (
     FP4_MLA_ATTENTION_BACKEND_ENV,
@@ -2258,7 +2257,7 @@ def test_promote_mamba_state_fuses_replay_bookkeeping(
         replay_pnat=replay_pnat,
         replay_cache_buf_idx=replay_cache_buf_idx,
         dummy_request_mask=dummy_request_mask,
-        replay_step_width=4,
+        step_width=4,
         replay_history_size=MIN_REPLAY_HISTORY_SIZE,
     )
 
@@ -2306,7 +2305,7 @@ def test_promote_mamba_state_advances_replay_rows_at_replay_slots():
             replay_pnat=replay_pnat,
             replay_cache_buf_idx=replay_cache_buf_idx,
             dummy_request_mask=dummy_request_mask,
-            replay_step_width=4,
+            step_width=4,
             replay_history_size=MIN_REPLAY_HISTORY_SIZE,
             **kwargs,
         )
@@ -2339,7 +2338,9 @@ def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch,
     mgr = object.__new__(CppMambaHybridCacheManager)
     mgr.local_num_mamba_layers = 1
     mgr._use_replay_state_update = replay
-    mgr._dummy_request_mask_buffer = LegacyDeviceCopyBuffer(torch.tensor([False, True]))
+    mgr._dummy_request_mask_buffer = DeviceCopyBuffer(
+        torch.tensor([False, True]), site=CopySite.RECURRENT_DUMMY_MASK
+    )
     mgr.prev_num_accepted_tokens = torch.tensor([13, 7], dtype=torch.int32)
     mgr.cache_buf_idx = torch.tensor([1, 0], dtype=torch.int32)
     mgr.replay_step_width = 4
@@ -2364,7 +2365,9 @@ def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch,
     )
 
     if not hasattr(mgr, "_dummy_request_mask"):
-        mgr._dummy_request_mask_buffer = LegacyDeviceCopyBuffer(torch.zeros(64, dtype=torch.bool))
+        mgr._dummy_request_mask_buffer = DeviceCopyBuffer(
+            torch.zeros(64, dtype=torch.bool), site=CopySite.RECURRENT_DUMMY_MASK
+        )
     mgr.update_mamba_states(
         (SimpleNamespace(num_seqs=2, num_contexts=0)),
         torch.tensor([3, 2], dtype=torch.int32),
@@ -2389,7 +2392,7 @@ def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch,
     assert kwargs["replay_pnat"] is mgr.prev_num_accepted_tokens
     assert kwargs["replay_cache_buf_idx"] is mgr.cache_buf_idx
     assert kwargs["dummy_request_mask"].tolist() == [False, True]
-    assert kwargs["replay_step_width"] == 4
+    assert kwargs["step_width"] == 4
     assert kwargs["replay_history_size"] == MIN_REPLAY_HISTORY_SIZE
     # The replay slots are the destination state slots.
     assert kwargs.get("replay_indices") is None
@@ -2449,7 +2452,9 @@ def test_v2_hybrid_fused_replay_promotion_matches_unfused_path():
             SimpleNamespace(
                 num_seqs=batch_size,
                 num_contexts=0,
-                mamba_metadata=SimpleNamespace(replay_state_indices=replay_slots),
+                mamba_metadata=SimpleNamespace(
+                    replay_state_indices=replay_slots, replay_active_width=4
+                ),
             ),
             num_accepted,
             state_indices=slots,
@@ -4182,7 +4187,9 @@ def test_cpp_hybrid_state_indices_skip_context_placeholders(
     mgr.recurrent_states_pool_index = 0
     mgr.blocks_per_window = {LinearCacheType.RECURRENT_STATES.value: (1264, 0)}
     mgr._host_state_indices = torch.zeros(1, dtype=torch.int32)
-    mgr._state_indices_buffer = LegacyDeviceCopyBuffer(torch.zeros(1, dtype=torch.int32))
+    mgr._state_indices_buffer = DeviceCopyBuffer(
+        torch.zeros(1, dtype=torch.int32), site=CopySite.RECURRENT_STATE_INDICES
+    )
     mgr._row_indices = torch.arange(1, dtype=torch.long)
     mgr._request_id_to_state_index = {}
     mgr._request_id_to_is_dummy = {}
@@ -8864,6 +8871,7 @@ def test_v2_gdn_replay_commits_before_advancing_bookkeeping(monkeypatch):
             num_contexts=0,
             mamba_metadata=SimpleNamespace(
                 replay_num_decodes=batch_size,
+                replay_active_width=4,
                 replay_work_items=torch.empty((batch_size, 4), dtype=torch.int32),
                 replay_n_writes=torch.empty(1, dtype=torch.int32),
             ),
@@ -10747,7 +10755,9 @@ def test_v2_gdn_private_replay_update_advances_replay_rows(manager_cls):
         metadata = SimpleNamespace(
             num_seqs=2,
             num_contexts=0,
-            mamba_metadata=SimpleNamespace(replay_state_indices=replay_slots),
+            mamba_metadata=SimpleNamespace(
+                replay_state_indices=replay_slots, replay_active_width=4
+            ),
         )
 
         mgr.update_mamba_states(metadata, accepted, state_indices=state_slots)

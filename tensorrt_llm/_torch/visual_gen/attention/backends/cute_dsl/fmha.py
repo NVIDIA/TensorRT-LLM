@@ -92,11 +92,10 @@ def _resolve_skip_softmax_threshold_scale_factor(
             )
         # Prefer the phase the CUDA-graph runner resolved host-side; the tensor
         # read is a `.item()`, which is illegal while a graph is being captured.
-        runtime_params = sparse_params.scheduler.get_runtime_params(
+        threshold_scale_factor, _ = sparse_params.scheduler.resolve_thresholds(
             timestep=timestep,
             graph_phase=resolved_extra_key("sparse_attn_phase"),
         )
-        threshold_scale_factor = runtime_params.threshold_scale_factor_prefill
     if threshold_scale_factor is None or threshold_scale_factor <= 0.0:
         return None
     return threshold_scale_factor

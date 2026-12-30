@@ -95,6 +95,7 @@ def test_runner_teardown_finishes_upload_before_pinned_buffer_reuse() -> None:
 
     runner.release_graphs()
     assert uploaded.query()
+    assert not runner._host_uploader._rings
     del runner
     replacement = torch.empty(expected.shape, dtype=expected.dtype, pin_memory=True)
     replacement.fill_(-1)

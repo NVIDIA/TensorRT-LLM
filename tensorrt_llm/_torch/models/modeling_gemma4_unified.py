@@ -53,6 +53,7 @@ import json
 import math
 import os
 import re
+from dataclasses import replace
 from typing import Dict
 
 import numpy as np
@@ -77,6 +78,7 @@ from ...inputs import (
     register_input_processor,
 )
 from ...inputs.multimodal import MultimodalItemMetadata
+from ...inputs.tokenization import _tokenize_text
 from ..modules.layer_norm import LayerNorm
 from ..modules.linear import Linear
 from .modeling_gemma4 import Gemma4ForCausalLM
@@ -196,6 +198,9 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
     in `gemma4_unified_processing.py` so all modalities keep working.
     """
 
+    supports_tokenization_cache = False
+    media_tokenizer = None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # AutoProcessor may fail outright (None) or fall back to a bare tokenizer
@@ -229,7 +234,7 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
         metadata = BaseMultimodalInputProcessor.get_mm_item_metadata(
             self, prompt_token_ids, multimodal_data, mm_item_order
         )
-        if metadata is None:
+        if metadata is None or metadata.output_embedding_lengths is None:
             # Unhashed inputs still need lengths for the encoder-free projections.
             lengths = {}
             for modality in ("image", "video"):
@@ -237,7 +242,9 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
                 pixels = data.get("pixel_values")
                 if pixels is not None and pixels.ndim == 3:
                     # Each merged patch projects directly to a text embedding.
-                    _, lengths[modality] = self._vision_item_lengths(data, pooling_area=1)
+                    _, lengths[modality] = self._vision_item_lengths(
+                        data, modality, mm_item_order if prompt_token_ids else None, pooling_area=1
+                    )
             if (audio := multimodal_data.get("audio")) is not None:
                 mask = audio.get("audio_features_mask")
                 features = audio["audio_features"]
@@ -248,15 +255,31 @@ class Gemma4UnifiedInputProcessor(Gemma4InputProcessor):
                     else mask.reshape(clips, -1).bool().sum(dim=-1).tolist()
                 )
             if not lengths:
-                return None
-            refs = (
-                [(entry["modality"], entry["index"]) for entry in mm_item_order]
-                if mm_item_order
-                else [(m, i) for m, counts in lengths.items() for i in range(len(counts))]
-            )
-            metadata = MultimodalItemMetadata(
-                refs, output_embedding_lengths=[lengths[m][i] for m, i in refs]
-            )
+                return metadata
+            if metadata is None:
+                if mm_item_order:
+                    refs = [(entry["modality"], entry["index"]) for entry in mm_item_order]
+                elif len(lengths) == 1:
+                    refs = [(m, i) for m, counts in lengths.items() for i in range(len(counts))]
+                else:
+                    # Each modality has its own token: order the items by their first slot.
+                    ids = torch.as_tensor(prompt_token_ids)
+                    starts = []
+                    for m, counts in lengths.items():
+                        slots = (ids == getattr(self.config, f"{m}_token_id")).nonzero().flatten()
+                        first = 0
+                        for i, count in enumerate(counts):
+                            starts.append(
+                                (int(slots[first]) if first < len(slots) else len(ids), m, i)
+                            )
+                            first += count
+                    refs = [(m, i) for _, m, i in sorted(starts)]
+                metadata = MultimodalItemMetadata(refs)
+            if all(m in lengths for m, _ in metadata.item_refs):
+                metadata = replace(
+                    metadata,
+                    output_embedding_lengths=[lengths[m][i] for m, i in metadata.item_refs],
+                )
         metadata.input_partitions.update(_gemma4_input_partitions(multimodal_data, metadata))
         return metadata
 
@@ -1318,7 +1341,9 @@ class Gemma4UnifiedProcessorShim:
             ]
 
         if text is not None:
-            text_inputs = self.tokenizer(text, return_tensors=return_tensors, padding=True)
+            text_inputs = _tokenize_text(
+                self.tokenizer, text, return_tensors=return_tensors, padding=True
+            )
             data["input_ids"] = text_inputs["input_ids"]
 
         return BatchFeature(data=data)
