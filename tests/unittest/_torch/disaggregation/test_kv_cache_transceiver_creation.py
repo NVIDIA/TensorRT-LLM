@@ -74,6 +74,7 @@ def _local_tp_helix() -> Mapping:
     )
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize(
     "mapping,reason",
     [
@@ -198,6 +199,7 @@ def test_python_runtime_accepts_v2_manager(monkeypatch: pytest.MonkeyPatch) -> N
     )
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("runtime", ["CPP", None, "auto"])
 def test_cpp_deprecation_warning_is_emitted_once(
     runtime: str | None, monkeypatch: pytest.MonkeyPatch
@@ -271,6 +273,7 @@ def test_cpp_transceiver_rejects_v2_manager(
     constructor.assert_not_called()
 
 
+@pytest.mark.post_merge
 @pytest.mark.parametrize("transceiver_runtime", ["CPP", "auto"])
 def test_cpp_transceiver_rejects_mixed_mamba_manager(transceiver_runtime: str) -> None:
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=transceiver_runtime)
@@ -301,10 +304,10 @@ def test_python_runtime_rejects_separate_legacy_mamba_manager() -> None:
 @pytest.mark.parametrize(
     ("manager_cls", "keeps_recurrent_state"),
     [
-        (KVCacheManager, False),
+        pytest.param(KVCacheManager, False, marks=pytest.mark.post_merge),
         (KVCacheManagerV2, False),
-        (CppMambaHybridCacheManager, True),
-        (MixedMambaHybridCacheManager, True),
+        pytest.param(CppMambaHybridCacheManager, True, marks=pytest.mark.post_merge),
+        pytest.param(MixedMambaHybridCacheManager, True, marks=pytest.mark.post_merge),
         (MambaHybridCacheManagerV2, True),
     ],
 )
