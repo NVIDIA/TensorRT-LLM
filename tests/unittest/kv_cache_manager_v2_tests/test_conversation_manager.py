@@ -92,8 +92,14 @@ def test_cached_block_keys_match_native_hash_chain(native_cache: SimpleNamespace
         assert cache._get_committed_prefix_key(length) == deque(keys, maxlen=1)[0][1]
     assert cache._get_committed_prefix_key(0) is None
     assert cache._get_committed_prefix_key(20) is None
+    lengths = (16, 0, 4, 7, 20, 4)
+    assert cache._get_committed_prefix_keys(lengths) == [
+        cache._get_committed_prefix_key(n) for n in lengths
+    ]
+    assert cache._get_committed_prefix_keys([]) == []
     cache.close()
     assert cache._get_committed_prefix_key(4) is None
+    assert cache._get_committed_prefix_keys([4, 16]) == [None, None]
 
 
 def test_oldest_plan_evicts_beyond_turn_limit_native(native_cache: SimpleNamespace) -> None:

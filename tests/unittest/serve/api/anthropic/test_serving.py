@@ -17,6 +17,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 
 import pytest
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -197,7 +198,15 @@ def test_streaming_result_is_reframed_as_event_stream_from_the_backends_iterator
     backend = _Backend(result=stream)
     seen = {}
 
-    async def fake_reframe(openai_sse, model, request_id=None):
+    async def fake_reframe(
+        openai_sse: AsyncIterator[str | bytes],
+        model: str,
+        request_id: int | None = None,
+        *,
+        shield_reader_close: bool,
+    ) -> AsyncIterator[str]:
+        """Check the ordinary backend's close policy without wrapping its iterator."""
+        assert shield_reader_close is False
         seen["iterator"] = openai_sse
         seen["model"] = model
         yield "event: ping\ndata: {}\n\n"
