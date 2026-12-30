@@ -337,6 +337,7 @@ l0_a100:
   # Post-merge real-scheduler smoke for the gen-only benchmark insufficient-KV fail-fast;
   # the CPU tests under unittest/_torch/disaggregation guard the error chain pre-merge.
   - disaggregated/test_disaggregated.py::test_disaggregated_benchmark_gen_only_insufficient_kv
+  - unittest/_torch/modeling/test_modeling_bert.py
   - unittest/_torch/modeling/test_modeling_nemotron_h.py
   # MTP prompt_embeds paths with their own engines; marked post_merge, so the
   # pre-merge test_llm_prompt_embeds.py entry leaves them out.
