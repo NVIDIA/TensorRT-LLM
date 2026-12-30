@@ -297,6 +297,9 @@ slurm_install_setup() {
                 _fat_root="$resourcePathNode"
             else
                 echo "WARNING: SKIP_INSTALL=1 but pre-baked TensorRT-LLM tree was not found under $_fat_sqsh_dir or $resourcePathNode; falling back to full install."
+                if [[ -n "${jobWorkspace:-}" && -n "${SLURM_JOB_ID:-}" ]]; then
+                    touch "$jobWorkspace/prebaked_tree_missing.$SLURM_JOB_ID" || true
+                fi
             fi
         fi
         if [[ -n "$_fat_root" ]]; then

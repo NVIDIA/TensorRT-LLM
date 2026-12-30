@@ -308,6 +308,7 @@ def _run_slurm_install(
             "TEST_RESOURCE_DIR": str(resource_dir),
             "INSTALL_STUB_LOG": str(tmp_path / "install_args.txt"),
             "SLURM_LOCALID": "0",
+            "jobWorkspace": str(workspace),
             "SLURM_JOB_ID": "4321",
             "SLURM_STEP_ID": "0",
             "SLURM_STEP_NUM_NODES": str(step_num_nodes),
@@ -389,6 +390,7 @@ def test_slurm_install_fat_sqsh_falls_back_when_prebaked_tree_missing(tmp_path: 
     run = _run_slurm_install(tmp_path, [0], fat=True, populate_fat_dir=False)
     assert run.returncode == 42, run.output
     assert "falling back to full install" in run.stdout
+    assert (tmp_path / "job-workspace" / "prebaked_tree_missing.4321").is_file()
     assert len(run.fetch_calls) == 1
     assert run.fetch_calls[0]["args"][0] == ARTIFACT_PATH
     assert not run.netrc_at_extraction
