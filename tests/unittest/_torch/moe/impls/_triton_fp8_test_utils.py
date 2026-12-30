@@ -113,6 +113,12 @@ LAGUNA_TOP_K = 8
 SHAPES = [
     MoeShape("tiny", num_tokens=64, hidden=256, intermediate=512, num_experts=8, top_k=2),
     MoeShape("tiny_topk1", num_tokens=64, hidden=256, intermediate=512, num_experts=8, top_k=1),
+    # Enough rows per expert for the prefill block size
+    MoeShape("tiny_prefill", num_tokens=320, hidden=256, intermediate=512, num_experts=8, top_k=2),
+    # The same, through the unfused second-GEMM store
+    MoeShape(
+        "tiny_prefill_topk1", num_tokens=640, hidden=256, intermediate=512, num_experts=8, top_k=1
+    ),
     # DeepSeek-V3-Lite routes over 72 experts, which is not a power of 2.
     MoeShape("experts_72", num_tokens=64, hidden=256, intermediate=512, num_experts=72, top_k=6),
     MoeShape(
@@ -136,6 +142,15 @@ SHAPES = [
 # The BF16 reference is intentionally simple and slow, so keep the large shape
 # available for manual experiments but out of the correctness parametrization.
 CORRECTNESS_SHAPES = [s for s in SHAPES if s.name != "laguna_bench"]
+
+# Global shapes split over EP_SIZE ranks: 80 and 16 rows per local expert slot,
+# so both tile heights.
+EP_SIZE = 2
+EP_SHAPES = [
+    MoeShape("ep2_prefill", num_tokens=320, hidden=256, intermediate=512, num_experts=16, top_k=2),
+    MoeShape("ep2_decode", num_tokens=64, hidden=256, intermediate=512, num_experts=16, top_k=2),
+]
+SHAPES_BY_NAME = {s.name: s for s in SHAPES + EP_SHAPES}
 
 
 def _make_inputs(
