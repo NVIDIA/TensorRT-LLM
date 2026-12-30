@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, Dict
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 import transformers
@@ -746,6 +747,41 @@ def test_mistral_item_metadata_separates_patch_and_embedding_units():
 
 
 @pytest.mark.cpu_only
+def test_hf_processor_packs_default_tensor_fields() -> None:
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers.models.pixtral.processing_pixtral import PixtralProcessorKwargs
+
+    from tensorrt_llm.inputs.multimodal import _call_hf_processor
+
+    vocab = {"[IMG]": 0, "[IMG_BREAK]": 1, "[IMG_END]": 2, "a": 3}
+    backend = Tokenizer(WordLevel(vocab, unk_token="a"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend)
+    proc = _make_dummy_processor()
+    proc._processor = transformers.PixtralProcessor(
+        image_processor=transformers.PixtralImageProcessor(), tokenizer=tokenizer
+    )
+    with mock.patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+        ids, extra = proc.call_with_text_prompt(
+            {"prompt": "a [IMG_BREAK] a"}, tensorrt_llm.SamplingParams()
+        )
+    assert ids == [3, 1, 3] and extra is None
+    packed = [call.args[0].tolist() for call in convert.call_args_list]
+    assert [ids] in packed and [[1, 1, 1]] in packed
+
+    common = PixtralProcessorKwargs._defaults["common_kwargs"].copy()
+    inputs = dict(text="a", return_tensors="pt")
+    with mock.patch.object(torch, "from_numpy", wraps=torch.from_numpy) as convert:
+        result = _call_hf_processor(proc._processor, inputs)
+    convert.assert_not_called()
+    assert PixtralProcessorKwargs._defaults["common_kwargs"] == common
+    expected: Any = proc._processor(**inputs)
+    torch.testing.assert_close(result.data, expected.data, check_stride=True)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "sizes, encoder_lengths, embedding_lengths",
     [
@@ -774,15 +810,21 @@ def test_native_processed_images_preserve_item_sizes(
     )
     tokenizer.mistral.encode_chat_completion.return_value = encoded
     proc._processor = modeling_mistral.MistralCommonImageProcessor(tokenizer, proc.dtype)
-    input_ids, extra = proc.call_with_text_prompt(
-        {
-            "prompt": "Describe these images.",
-            "multi_modal_data": {"image": [Image.new("RGB", (w, h)) for h, w in sizes]},
-        },
-        tensorrt_llm.SamplingParams(),
-    )
+    with mock.patch.object(torch, "tensor", wraps=torch.tensor) as convert:
+        input_ids, extra = proc.call_with_text_prompt(
+            {
+                "prompt": "Describe these images.",
+                "multi_modal_data": {"image": [Image.new("RGB", (w, h)) for h, w in sizes]},
+            },
+            tensorrt_llm.SamplingParams(),
+        )
 
     assert input_ids == [1, 2, 3]
+    assert any(
+        isinstance(call.args[0], np.ndarray) and call.args[0].tolist() == [encoded.tokens]
+        for call in convert.call_args_list
+        if call.args
+    )
     image = extra["multimodal_data"]["image"]
     assert image["image_sizes"] == sizes
     assert image["pixel_values"].shape == (
