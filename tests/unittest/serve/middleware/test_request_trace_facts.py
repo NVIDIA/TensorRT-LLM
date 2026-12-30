@@ -29,6 +29,7 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import aiohttp
 import numpy as np
@@ -895,13 +896,14 @@ async def test_trace_start_cancellation_closes_writer(serve_env, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_openai_http_client_send_request_stamps_internal_disagg_hop_header():
+async def test_openai_http_client_send_request_stamps_internal_disagg_hop_header(monkeypatch):
     from tensorrt_llm.serve.openai_client import ServerRole
     from tensorrt_llm.serve.openai_protocol.chat import (
         ChatCompletionRequest,
         ChatCompletionResponse,
     )
 
+    monkeypatch.setattr("tensorrt_llm.serve.openai_client.ClientMetricsCollector", Mock())
     seen_headers = {}
     finished = []
 
@@ -936,7 +938,7 @@ async def test_openai_http_client_send_request_stamps_internal_disagg_hop_header
             }
 
     class _FakeSession:
-        def post(self, url, *, data=None, headers=None, timeout=None):
+        def post(self, url, *, data=None, headers=None, timeout=None, allow_redirects=None):
             seen_headers.update(headers or {})
             return _FakeResponse()
 
