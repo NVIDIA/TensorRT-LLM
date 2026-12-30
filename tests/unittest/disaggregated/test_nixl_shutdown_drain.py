@@ -129,6 +129,87 @@ class TestShutdownDrain:
         agent.shutdown()
         assert backend.check_xfer_state.call_count == attempts
 
+    def test_worker_retires_failed_transfer_on_retry(self, agent: NixlTransferAgent) -> None:
+        from tensorrt_llm._torch.disaggregation.nixl._agent_py import TransferState
+
+        backend = agent.agent
+        backend.check_xfer_state.side_effect = ["PROC", ConnectionError("peer disconnected")]
+        status = agent.submit_transfer_requests(Mock())
+        worker = _worker(agent, _REGION)
+        with patch.object(agent, "_DRAIN_TIMEOUT_MS", 0):
+            worker.shutdown()
+        backend.deregister_memory.assert_not_called()
+        assert agent.has_active_transfers
+
+        worker.shutdown()
+        assert status._state == TransferState.ERROR
+        assert not status.is_completed()
+        assert not status.wait(timeout_ms=100)
+        assert backend.check_xfer_state.call_args_list == [call(status.handle)] * 2
+        assert not agent.has_active_transfers
+        backend.deregister_memory.assert_called_once()
+        assert not worker._registered_mem
+        assert worker._agent is None
+        assert agent.agent is None
+
+    def test_prune_failed_peer_does_not_block_submit(self, agent: NixlTransferAgent) -> None:
+        backend = agent.agent
+        backend.check_xfer_state.side_effect = [ConnectionError("peer disconnected"), "DONE"]
+        failed = agent.submit_transfer_requests(Mock(remote_name="failed"))
+        agent._until_prune = 1
+        healthy = agent.submit_transfer_requests(Mock(remote_name="healthy"))
+
+        assert agent._active_transfers == {healthy}
+        assert not failed.is_completed()
+        assert healthy.wait(timeout_ms=100)
+        assert backend.check_xfer_state.call_args_list == [
+            call(failed.handle),
+            call(healthy.handle),
+        ]
+        assert not agent.has_active_transfers
+        agent.shutdown()
+
+    @pytest.mark.parametrize("success", [True, False])
+    def test_concurrent_poll_retires_once(self, agent: NixlTransferAgent, success: bool) -> None:
+        polling = threading.Event()
+        resume = threading.Event()
+        backend = agent.agent
+
+        def poll(handle: int) -> str:
+            polling.set()
+            assert resume.wait(5)
+            if not success:
+                raise ConnectionError("peer disconnected")
+            return "DONE"
+
+        backend.check_xfer_state.side_effect = poll
+        with patch.object(agent, "_retire_transfer", wraps=agent._retire_transfer) as retire:
+            status = agent.submit_transfer_requests(Mock())
+        lock = status._lock
+
+        def acquire() -> None:
+            # Release the first poll only when the second caller contends for the lock.
+            if lock.locked():
+                resume.set()
+            assert lock.acquire(timeout=5)
+
+        with patch.object(status, "_lock") as guard, ThreadPoolExecutor(max_workers=1) as pool:
+            guard.__enter__.side_effect = acquire
+            guard.__exit__.side_effect = lock.__exit__
+            first = pool.submit(status.is_completed)
+            try:
+                assert polling.wait(5)
+                assert status.wait(timeout_ms=5000) is success
+                assert resume.is_set()
+            finally:
+                resume.set()
+            assert first.result(timeout=5) is success
+
+        backend.check_xfer_state.assert_called_once_with(status.handle)
+        retire.assert_called_once_with(status)
+        assert not agent._active_transfers
+        agent.shutdown()
+
     def test_inline_completion(self, agent: NixlTransferAgent) -> None:
         agent.agent.transfer.return_value = "DONE"
         agent.submit_transfer_requests(Mock())
@@ -206,7 +287,10 @@ class TestShutdownDrain:
         assert not worker._registered_mem
         assert worker._agent is None
 
-    def test_shutdown_during_submit(self, agent: NixlTransferAgent) -> None:
+    @pytest.mark.parametrize(("timeout_ms", "states"), [(0, ["DONE"]), (5000, ["PROC", "DONE"])])
+    def test_shutdown_during_submit(
+        self, agent: NixlTransferAgent, timeout_ms: int, states: list[str]
+    ) -> None:
         posted = threading.Event()
         resume = threading.Event()
         backend = agent.agent
@@ -216,22 +300,43 @@ class TestShutdownDrain:
             assert resume.wait(5)
             return "PROC"
 
+        wait = agent._activity.wait
+        polls = iter(states)
+
+        def wait_for_submit(timeout: float | None = None) -> bool:
+            # Let transfer() return only after shutdown starts waiting for publication.
+            assert timeout is not None and timeout > 0
+            resume.set()
+            return wait(timeout)
+
+        def poll(handle: int) -> str:
+            assert agent.agent is backend
+            return next(polls)
+
         backend.transfer.side_effect = post
-        agent._DRAIN_TIMEOUT_MS = 0
+        backend.check_xfer_state.side_effect = poll
+        agent._DRAIN_TIMEOUT_MS = timeout_ms
         with ThreadPoolExecutor(max_workers=1) as pool:
             result = pool.submit(agent.submit_transfer_requests, Mock())
             try:
                 assert posted.wait(5)
-                with pytest.raises(RuntimeError, match="in-flight"):
-                    agent.shutdown()
-                assert agent.agent is backend
+                if timeout_ms:
+                    with patch.object(agent._activity, "wait", side_effect=wait_for_submit):
+                        agent.shutdown()
+                    assert agent.agent is None
+                else:
+                    with pytest.raises(RuntimeError, match="in-flight"):
+                        agent.shutdown()
+                    assert agent.agent is backend
             finally:
                 resume.set()
             status = result.result(timeout=5)
-        agent.shutdown()
+        if not timeout_ms:
+            agent.shutdown()
         assert agent.agent is None
+        assert not agent.has_active_transfers
+        assert backend.check_xfer_state.call_args_list == [call(status.handle)] * len(states)
         assert status.is_completed()
-        backend.check_xfer_state.assert_called_once_with(status.handle)
         with pytest.raises(RuntimeError, match="shutdown"):
             agent.submit_transfer_requests(Mock())
 

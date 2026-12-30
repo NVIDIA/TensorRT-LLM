@@ -79,11 +79,19 @@ class NixlTransferStatus(TransferStatus):
         with self._lock:
             if self._state in (TransferState.DONE, TransferState.ERROR):
                 return self._state
-            state = self.agent.check_xfer_state(self.handle)
-            self._state = TransferState.ERROR if state == "ERR" else TransferState(state)
+            try:
+                result = self.agent.check_xfer_state(self.handle)
+            except Exception as exc:
+                # NIXL 1.6 maps terminal errors to distinct direct subclasses of Exception.
+                self._state = TransferState.ERROR
+                result = f"{type(exc).__name__}: {exc}"
+            else:
+                self._state = TransferState.ERROR if result == "ERR" else TransferState(result)
             if self._state in (TransferState.DONE, TransferState.ERROR) and self._on_terminal:
                 self._on_terminal(self)
                 self._on_terminal = None
+            if self._state == TransferState.ERROR:
+                logger.error("NIXL transfer failed (agent=%s): %s", self.agent.name, result)
             return self._state
 
     def is_completed(self) -> bool:
@@ -97,7 +105,6 @@ class NixlTransferStatus(TransferStatus):
             if status == TransferState.DONE:
                 return True
             if status == TransferState.ERROR:
-                logger.error("NIXL transfer entered ERROR state (agent=%s).", self.agent.name)
                 return False
             if deadline is not None:
                 remaining = deadline - time.monotonic()
