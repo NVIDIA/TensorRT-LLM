@@ -739,6 +739,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     mKeepCopyAfterRestoreAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     mProtectedCopyFractionAt = TypedVec<CacheLevel, float>(numCacheLevels(), 1.0F);
     mWriteThroughAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
+    mDiskOffloadMinPriorityAt = TypedVec<CacheLevel, Priority>(numCacheLevels(), 0);
     bool hasDiskWriteThrough = false;
     for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
     {
@@ -746,6 +747,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         {
             mKeepCopyAfterRestoreAt[level] = disk->keepCopyAfterRestore;
             mProtectedCopyFractionAt[level] = disk->protectedCopyFraction;
+            mDiskOffloadMinPriorityAt[level] = disk->offloadMinPriority;
             // Write-through copies pages as they are evicted into the host tier right above this disk tier. Without
             // one (no host cache, or a KV connector that takes the host tier's place) it would never run.
             bool const hostAbove
@@ -759,6 +761,16 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             mWriteThroughAt[level] = disk->writeThrough && hostAbove;
             hasDiskWriteThrough = hasDiskWriteThrough || mWriteThroughAt[level];
             mColdWriteThrough = mColdWriteThrough || mWriteThroughAt[level];
+            if (hostAbove && disk->offloadMinPriority > mColdTierOffloadMinPriority)
+            {
+                Priority const promoteTarget = std::min(kPriorityMax, std::max(disk->offloadMinPriority, Priority{50}));
+                mDiskPromoteBelowPriority = std::max(mDiskPromoteBelowPriority, disk->offloadMinPriority);
+                mDiskPromoteTargetPriority = std::max(mDiskPromoteTargetPriority, promoteTarget);
+                mLevels.at(kHotLevel).controller.setFlatPriorityRange(
+                    mColdTierOffloadMinPriority, mDiskPromoteTargetPriority);
+                mLevels.at(CacheLevel{level.value() - 1})
+                    .controller.setFlatPriorityRange(mColdTierOffloadMinPriority, promoteTarget);
+            }
             configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
         }
         else if (auto const* remote = std::get_if<RemoteCacheTierConfig>(&config.cacheTiers[level]))
@@ -3186,6 +3198,12 @@ void StorageManager::addRetainedCopy(
     ++mDiskCopyCounters.created;
 }
 
+bool StorageManager::hasRetainedCopy(Page const& page, CacheLevel level) const noexcept
+{
+    auto const it = mRetainedByPage.find(&page);
+    return it != mRetainedByPage.end() && it->second->level == level;
+}
+
 bool StorageManager::validateRetainedCopy(Page const& page, CacheLevel level)
 {
     auto it = mRetainedByPage.find(&page);
@@ -3390,10 +3408,11 @@ void StorageManager::writeThroughToCold(CacheLevel hostLevel, std::vector<Shared
             return;
         }
     }
+    Priority const minColdPrio = coldTier == CacheTier::DISK ? mDiskOffloadMinPriorityAt.at(coldLevel) : Priority{0};
     std::map<LayerGroupId, std::vector<SharedPtr<Page>>> batches;
     for (auto const& page : pages)
     {
-        if (page->cacheLevel == hostLevel && hasFinalContent(*page)
+        if (page->cacheLevel == hostLevel && hasFinalContent(*page) && page->priority() >= minColdPrio
             && mRetainedByPage.find(page.get()) == mRetainedByPage.end())
         {
             batches[getMigrationBatchingLayerGroupId(coldLevel, hostLevel, page->lifeCycle)].push_back(page);
@@ -3612,6 +3631,20 @@ void StorageManager::updatePriority(Page& page, Priority priority)
         {
             mEventSink->addPriorityUpdated(committed.block->key, oldPriority, priority, page.lifeCycle);
         }
+    }
+}
+
+void StorageManager::promoteOnReuseLock(Page& page)
+{
+    if (mDiskPromoteBelowPriority == 0 || !page.isCommitted())
+    {
+        return;
+    }
+    Priority const prio = page.priority();
+    if (prio >= mColdTierOffloadMinPriority && prio < mDiskPromoteBelowPriority && prio < mDiskPromoteTargetPriority)
+    {
+        TLLM_CHECK_DEBUG(!page.scheduledForEviction() && page.status() == PageStatus::LOCKED);
+        updatePriority(page, mDiskPromoteTargetPriority);
     }
 }
 
@@ -3885,8 +3918,12 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         for (auto iter = pages.begin(); iter != pages.end();)
         {
             auto const& page = *iter;
-            if (page->cacheLevel == kHotLevel && page->status() == PageStatus::DROPPABLE
-                && page->priority() < mColdTierOffloadMinPriority)
+            bool const dropAtHot = page->cacheLevel == kHotLevel && page->status() == PageStatus::DROPPABLE
+                && page->priority() < mColdTierOffloadMinPriority;
+            bool const dropAtHostForDisk = cacheTier(lvlId) == CacheTier::DISK && page->cacheLevel < lvlId
+                && cacheTier(page->cacheLevel) == CacheTier::HOST_MEM && page->status() == PageStatus::DROPPABLE
+                && page->priority() < mDiskOffloadMinPriorityAt.at(lvlId) && !hasRetainedCopy(*page, lvlId);
+            if (dropAtHot || dropAtHostForDisk)
             {
                 belowOffloadThreshold.at(page->lifeCycle).push_back(std::move(*iter));
                 iter = pages.erase(iter);
@@ -4321,13 +4358,29 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         }
     }
     rescheduleEvictedPagesOnFailure.cancel();
-    if (dropRecorder)
-        for (auto const& pages : belowOffloadThreshold)
-            if (!pages.empty())
-                dropRecorder(pages, kHotLevel);
     for (auto const& pages : belowOffloadThreshold)
     {
-        recordDroppedPages(pages, true);
+        if (pages.empty())
+        {
+            continue;
+        }
+        std::map<CacheLevel, std::vector<SharedPtr<Page>>> byLevel;
+        for (auto const& page : pages)
+        {
+            byLevel[page->cacheLevel].push_back(page);
+        }
+        for (auto const& [fromLevel, levelPages] : byLevel)
+        {
+            if (fromLevel != kHotLevel && cacheTier(fromLevel) == CacheTier::HOST_MEM)
+            {
+                _handOffEvictedPages(levelPages, fromLevel);
+            }
+            if (dropRecorder)
+            {
+                dropRecorder(levelPages, fromLevel);
+            }
+            recordDroppedPages(levelPages, true);
+        }
     }
     restoreBelowThreshold.cancel();
 }

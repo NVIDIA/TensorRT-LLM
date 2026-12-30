@@ -244,6 +244,9 @@ public:
 
     //! Change priority only while detached from its current priority queue.
     void updatePriority(Page& page, Priority priority);
+    //! Promote a committed host-only page in [coldTierOffloadMinPriority, diskOffloadMinPriority)
+    //! to the promoted target priority when a cache locks it for reuse.
+    void promoteOnReuseLock(Page& page);
     void cancelRetentionExpiry(Page& page);
     void scheduleRetentionExpiry(Page& page);
     void refreshRetention();
@@ -963,6 +966,7 @@ private:
     //! Takes \p page's retained copy at \p level back as its slot. If the copy's write is still running, it is
     //! promoted to a required write; the slot's ready event orders the page after it.
     [[nodiscard]] std::optional<Slot> takeRetainedCopy(Page const& page, CacheLevel level);
+    [[nodiscard]] bool hasRetainedCopy(Page const& page, CacheLevel level) const noexcept;
     //! Whether \p page has a reusable retained copy at \p level: its write is still running, or has finished
     //! without error. A copy whose write failed is released instead. A running write that later fails leaves the
     //! page where a failed required write would.
@@ -997,6 +1001,9 @@ private:
     bool promoteIfPending(RetainedCopy const& copy) const;
     bool mColdWriteThrough{false};              // any disk or remote tier writes through
     TypedVec<CacheLevel, bool> mWriteThroughAt; // per level: writeThrough of that disk or remote tier
+    TypedVec<CacheLevel, Priority> mDiskOffloadMinPriorityAt;
+    Priority mDiskPromoteBelowPriority{0};
+    Priority mDiskPromoteTargetPriority{0};
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

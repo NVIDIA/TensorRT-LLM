@@ -171,6 +171,10 @@ void DiskCacheTierConfig::validate() const
     {
         throw std::invalid_argument("DiskCacheTierConfig: protectedCopyFraction must be between 0 and 1");
     }
+    if (offloadMinPriority < kPriorityMin || offloadMinPriority > kPriorityMax)
+    {
+        throw std::invalid_argument("DiskCacheTierConfig: offloadMinPriority must be between 0 and 100");
+    }
 }
 
 void RemoteCacheTierConfig::validate() const

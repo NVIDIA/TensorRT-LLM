@@ -114,6 +114,12 @@ struct DiskCacheTierConfig
     //! lower value keeps more distinct pages on disk (capacity-bound deployments).
     float protectedCopyFraction = 1.0F;
 
+    //! Minimum priority to write an unreferenced host page to this disk tier. Pages below this priority skip
+    //! write-through and drop during host eviction. When this value exceeds coldTierOffloadMinPriority, pages in
+    //! [coldTierOffloadMinPriority, offloadMinPriority) share the promoted eviction bucket on GPU and host. The
+    //! manager promotes these pages on their first reuse lock.
+    Priority offloadMinPriority = 0;
+
     [[nodiscard]] CacheTier tier() const noexcept
     {
         return CacheTier::DISK;

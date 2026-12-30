@@ -765,6 +765,10 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     for (auto const& t : targets)
         locks.emplace_back(t.page->lock(kvCache, t.beamIndex, t.ordinal, t.lifeCycle,
             /*skipWait=*/true));
+    for (auto const& t : targets)
+    {
+        storeMgr->promoteOnReuseLock(*t.page);
+    }
     releaseOnFailure.cancel();
     return locks;
 }
