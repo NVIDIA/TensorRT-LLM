@@ -82,6 +82,7 @@ def _manager(
     pretrained_config: SimpleNamespace | None = None,
     kv_cache_config: KvCacheConfig | None = None,
     max_batch_size: int = MAX_BATCH_SIZE,
+    max_seq_len: int = 1024,
 ) -> DSACacheManagerV2:
     sparse_config = DeepSeekSparseAttentionConfig(
         index_head_dim=128,
@@ -94,7 +95,7 @@ def _manager(
     )
     if kv_cache_config is None:
         kv_cache_config = KvCacheConfig(
-            enable_block_reuse=False, max_tokens=16384, host_cache_size=0
+            enable_block_reuse=False, max_tokens=max(16384, max_seq_len), host_cache_size=0
         )
     return DSACacheManagerV2(
         kv_cache_config=kv_cache_config,
@@ -103,7 +104,7 @@ def _manager(
         num_kv_heads=1,
         head_dim=HEAD_DIM,
         tokens_per_block=TOKENS_PER_BLOCK,
-        max_seq_len=1024,
+        max_seq_len=max_seq_len,
         max_batch_size=max_batch_size,
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=dtype,
@@ -256,7 +257,23 @@ def test_offload_refuses_mixed_precision_kv(manager):
 
 
 def test_decode_step_writes_fetches_and_advances_history(manager):
-    prompt_len = 3 * TOKENS_PER_BLOCK + 5
+    _check_decode_step(manager, prompt_len=3 * TOKENS_PER_BLOCK + 5)
+
+
+def test_decode_step_beyond_the_compact_probe_limit() -> None:
+    manager = _manager(num_layers=1, max_batch_size=1, max_seq_len=1 << 20)
+    try:
+        (layer,) = manager.kv_cache_manager_py_config.layers
+        assert isinstance(layer, AttentionLayerConfig)
+        assert layer.sparse_cache is not None
+        assert layer.sparse_cache.wide_probe
+        # Fetch ordinal 262,143 and reserve ordinal 262,144 for the next write.
+        _check_decode_step(manager, prompt_len=1 << 18)
+    finally:
+        manager.shutdown()
+
+
+def _check_decode_step(manager: DSACacheManagerV2, prompt_len: int) -> None:
     request = _request(7, prompt_len)
     assert manager.prepare_disagg_gen_init(request)
     assert manager.try_allocate_generation(request)
@@ -267,7 +284,7 @@ def test_decode_step_writes_fetches_and_advances_history(manager):
     state = allocate_sparse_offload_state(
         lambda name, shape, dtype: torch.empty(shape, dtype=dtype, device="cuda"),
         descriptors,
-        max_batch_size=MAX_BATCH_SIZE,
+        max_batch_size=manager.max_batch_size,
         topk=TOPK,
     )
     manager.prepare_sparse_batch([request.py_request_id])
@@ -282,8 +299,8 @@ def test_decode_step_writes_fetches_and_advances_history(manager):
     request_indices = torch.zeros(1, dtype=torch.int32, device="cuda")
     kv_lengths = torch.tensor([prompt_len + 1], dtype=torch.int32, device="cuda")
     out = torch.empty((1, TOPK), dtype=torch.int32, device="cuda")
-    assert state.batch_rows.tolist() == [0] + [-1] * (MAX_BATCH_SIZE - 1)
-    for layer in range(NUM_LAYERS):
+    assert state.batch_rows.tolist() == [0] + [-1] * (manager.max_batch_size - 1)
+    for layer in descriptors:
         writes = manager.prepare_sparse_write_indices(state, layer)
         assert writes[0, 0].item() >= 0
         assert (writes[1:, 0] == -1).all()
@@ -308,6 +325,9 @@ def test_decode_step_writes_fetches_and_advances_history(manager):
         assert fetched[0, 0, -1].item() == -1
         rows_in_arena = descriptors[layer].arena_row_counts[0]
         assert max(merged) < rows_in_arena
+
+    resident = _introspection.sparse_cache_resident_ordinals(cache, descriptors[0].group_id)
+    assert prompt_len - 1 in resident and prompt_len in resident
 
     scheduled = SimpleNamespace(context_requests=[], generation_requests=[request])
     manager.update_forward_resources(scheduled, wait_for_input_copy=lambda: None)

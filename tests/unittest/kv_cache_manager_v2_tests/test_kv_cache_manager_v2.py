@@ -1591,6 +1591,7 @@ class TestSparseResolve(unittest.TestCase):
         max_in_flight_units: int = 0,
         num_rows: int = 1,
         inactive_rows: list[int] | None = None,
+        wide_probe: bool = False,
     ):
         entries = len(resident) // (num_layers * num_rows)
         width = len(selected) // (num_layers * num_rows)
@@ -1607,6 +1608,7 @@ class TestSparseResolve(unittest.TestCase):
             capacity,
             max_in_flight_units,
             inactive_rows,
+            wide_probe=wide_probe,
         )
 
     def test_an_empty_cache_misses_everything(self):
@@ -1803,6 +1805,65 @@ class TestSparseResolve(unittest.TestCase):
                     result.in_flight_slot,
                     [resident.index(history + i) for i in range(in_flight)],
                 )
+
+    def test_long_ordinals_preserve_hits_misses_and_the_next_write(self) -> None:
+        limit = 1 << 20
+        # These two history units have identical low 18 bits and hash to the same position.
+        low, high = 7, (1 << 18) + 7
+        result = self._resolve(
+            [low, high, limit, -1, -1, -1],
+            [high, low, limit - 1, -1],
+            history_units=limit,
+            capacity_units=limit + 1,
+            max_in_flight_units=1,
+            wide_probe=True,
+        )
+        self.assertEqual(result.out_slot[:2], [1, 0])
+        self.assertEqual(result.out_slot[3], -1)
+        self.assertEqual(result.in_flight_slot, [2])
+        self.assertEqual(result.miss_count, [1])
+        self.assertEqual(result.miss_ordinal[0], limit - 1)
+        self.assertEqual(result.resident_ordinal[result.out_slot[2]], limit - 1)
+
+        prepared = self._resolve(
+            self._free(4),
+            [],
+            history_units=limit,
+            capacity_units=limit + 1,
+            max_in_flight_units=1,
+            wide_probe=True,
+        )
+        self.assertEqual(prepared.resident_ordinal[prepared.in_flight_slot[0]], limit)
+
+    def test_wide_resolve_with_a_smaller_probe_table(self) -> None:
+        import cuda.bindings.runtime as cudart
+
+        status, device = cudart.cudaGetDevice()
+        self.assertEqual(status, cudart.cudaError_t.cudaSuccess)
+        status, props = cudart.cudaGetDeviceProperties(device)
+        self.assertEqual(status, cudart.cudaError_t.cudaSuccess)
+        if props.sharedMemPerBlockOptin < 192 * 1024:
+            self.skipTest("This resolve shape needs at least 192 KiB of shared memory per block")
+        if props.sharedMemPerBlockOptin >= 255_072:
+            self.skipTest("The preferred layout can fit, so this shape may bypass the fallback")
+
+        # With 4,097 keys the preferred wide table takes 128 KiB. The whole layout
+        # exceeds the 227 KiB block budget on Hopper and Blackwell; the 64 KiB table fits.
+        width, entries = 4096, 8192
+        history = (1 << 20) - 1
+        selected = list(range(history - width, history))
+        resident = selected[::2] + [history] + self._free(entries - width // 2 - 1)
+        result = self._resolve(
+            resident,
+            selected,
+            history_units=history,
+            capacity_units=history + 1,
+            max_in_flight_units=1,
+            wide_probe=True,
+        )
+        self.assertEqual(result.miss_count, [width // 2])
+        self.assertEqual([result.resident_ordinal[slot] for slot in result.out_slot], selected)
+        self.assertEqual(result.in_flight_slot, [width // 2])
 
     def test_hits_outrank_units_fetched_this_step(self) -> None:
         """Both entries are used this step, and the history flag is what separates them."""
@@ -3571,6 +3632,7 @@ class TestSelectionId(unittest.TestCase):
                 max_cached_units=overrides.get("max_cached_units", {}).get(layer, 4),
                 unit_tokens=overrides.get("unit_tokens", {}).get(layer, cls.TOKENS_PER_BLOCK),
                 selection_id=selection_id,
+                wide_probe=overrides.get("wide_probe", {}).get(layer, False),
             )
 
         return KVCacheManagerConfig(
@@ -3615,9 +3677,10 @@ class TestSelectionId(unittest.TestCase):
         self.assertIn("names a layer that set none of its own", str(caught.exception))
 
     def test_sharers_must_agree_on_what_they_select(self):
-        with self.assertRaises(AssertionError) as caught:
+        with self.assertRaisesRegex(AssertionError, "must agree on"):
             self._config([5, 5], max_cached_units={1: 8})
-        self.assertIn("must agree on", str(caught.exception))
+        with self.assertRaisesRegex(AssertionError, "must agree on"):
+            self._config([5, 5], wide_probe={1: True})
 
     def test_a_layer_may_name_its_own_id(self):
         """Naming yourself is not sharing, so it collides with nothing."""
@@ -3983,7 +4046,7 @@ class TestSparseDataPath(unittest.TestCase):
         """Token-group write-back needs a growing unit, and its groups must tile the unit."""
 
         def layer(
-            layer_id: int, *, grain: int, partial: bool, sparse: bool = True
+            layer_id: int, *, grain: int, partial: bool, sparse: bool = True, wide: bool = False
         ) -> AttentionLayerConfig:
             return AttentionLayerConfig(
                 layer_id,
@@ -3998,6 +4061,7 @@ class TestSparseDataPath(unittest.TestCase):
                     max_cached_units=self.CELLS,
                     unit_tokens=self.TPB,
                     include_partial_units=partial,
+                    wide_probe=wide,
                 )
                 if sparse
                 else None,
@@ -4030,6 +4094,13 @@ class TestSparseDataPath(unittest.TestCase):
             ),
             "one arena, one setting": (
                 lambda: [layer(0, grain=1, partial=True), layer(1, grain=0, partial=False)],
+                "must declare the same sparse_cache",
+            ),
+            "one arena, one probe width": (
+                lambda: [
+                    layer(0, grain=1, partial=True),
+                    layer(1, grain=1, partial=True, wide=True),
+                ],
                 "must declare the same sparse_cache",
             ),
         }

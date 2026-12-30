@@ -1199,6 +1199,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
                 num_selected_units=topk,
                 unit_tokens=DEEPSEEK_V4_SPARSE_RATIO,
                 tokens_per_block=self.tokens_per_block,
+                max_seq_len=self.max_seq_len,
                 gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
             )
 

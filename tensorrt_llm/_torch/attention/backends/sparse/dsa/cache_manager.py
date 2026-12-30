@@ -1001,6 +1001,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
                 num_selected_units=self._sparse_offload_topk,
                 unit_tokens=DSA_SPARSE_UNIT_TOKENS,
                 tokens_per_block=self.tokens_per_block,
+                max_seq_len=self.max_seq_len,
                 gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
                 selection_id=selection_id(local_layer_idx),
             )

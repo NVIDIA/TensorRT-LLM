@@ -138,6 +138,7 @@ struct SparseResolveArgs
     //! Which of the life cycle's selections this call resolves: the metadata row every
     //! sparse buffer of every layer naming that selection shares.
     int32_t selectionSlot;
+    bool wideProbe = false; //!< Use the long-ordinal probe word.
 
     //! [numRows][selectionWidth] unit ordinals, negative where the selection is padded.
     //! Ordinals must be unique within a row; duplicates would be resolved as separate
@@ -229,17 +230,12 @@ struct SparseResolveArgs
     SparseHitMiss* hitMiss = nullptr;
 };
 
-//! Shared memory one CTA needs for `entriesPerSelection` entries and `selectionWidth`
-//! selections. The probe index grows as next_pow2(2 * (selectionWidth + maxInFlightUnits));
-//! the staged entry words and their classification grow linearly with entriesPerSelection.
-[[nodiscard]] size_t sparseResolveSharedBytes(
-    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits);
-
 //! Return the resolve's shared-memory requirement after checking it against the current
 //! device's opt-in limit less the kernel's static shared memory. Used when constructing
 //! a Batch and before launching the kernel; also opts the kernel in to that limit.
+//! Prefer a half-full probe table and allow up to two-thirds load if the preferred layout exceeds the limit.
 [[nodiscard]] size_t checkedSparseResolveSharedBytes(
-    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits);
+    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe);
 
 //! Multiprocessors `device` has, which is the one part of the grid sizing below that costs
 //! a driver call and so the one part worth holding on to.
