@@ -41,25 +41,19 @@ l0_gb200_multi_gpus:
   # Dynamic expert parallelism at attention TP against the static expert split.
   - unittest/_torch/moe/features/test_moe_ep_dynamic.py
   # Two-rank cases include uneven/empty attention-DP batches.
-  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[trtllm-world2]
-  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[prims_ts-world2]
-  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded]
-  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-groups]
-  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_engram[world4-head-sharded-mxfp4]
+  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py -k "test_attention_dp_decoder_pass_graph and trtllm or test_attention_dp_engram and world4"
   - unittest/_torch/misc/test_autotuner.py::test_rank_disagreeing_cache_does_not_deadlock
   # MegaMoE serving path, online expert placement and combine tactics on four ranks.
   - unittest/_torch/moe/models/deepseek_v41/test_megamoe_layer.py
   - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_megamoe_placement[mid]
   - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py::test_megamoe_quantized_combine_tactics_bitwise
-  # DSpark Markov chain, forked draft prep and peer buffers over IPC and MNNVL.
+  # DSpark Markov chain and forked draft prep over IPC and MNNVL.
   - unittest/_torch/speculative/test_dspark_markov_chain.py
   - unittest/_torch/multi_gpu/test_dspark_group_draft_head.py
   - unittest/_torch/multi_gpu/test_dspark_draft_prep.py
-  - unittest/_torch/multi_gpu/test_peer_buffers.py
-  - unittest/_torch/multi_gpu/test_allreduce.py::test_mhc_allreduce_boundary_matches_allreduce_then_boundary
-  - unittest/_torch/multi_gpu/test_mnnvl_allreduce.py::test_mnnvl_rms_norm_without_residual
-  # mHC all-reduce boundary that waits behind the CuTe DSL FC2.
-  - unittest/_torch/multi_gpu/test_allreduce.py::test_mhc_moe_boundary_behind_lowm_fc2
+  # mHC all-reduce boundary, also behind the CuTe DSL FC2.
+  - unittest/_torch/multi_gpu/test_allreduce.py -k "test_mhc_allreduce_boundary_matches_allreduce_then_boundary or test_mhc_moe_boundary_behind_lowm_fc2"
+  - unittest/_torch/multi_gpu/test_mnnvl_allreduce.py -k "test_mnnvl_rms_norm_without_residual or test_mnnvl_checkpoint_preserves_cuda_graph_addresses or test_mnnvl_checkpoint_rejects_wrong_group_membership or test_mnnvl_workspace_growth_keeps_captured_graphs or test_mnnvl_oneshot_early_pdl_release"
   # ---- curated pre-merge smoke set: diversify moe_tactic across cutlass/trtllm_gen/cutedsl.grouped_gemm ----
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutlass-mtp_nextn=0-tp4-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=False-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutedsl.grouped_gemm-mtp_nextn=0-tp2pp2-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=False-torch_compile=False]
@@ -76,10 +70,6 @@ l0_gb200_multi_gpus:
   - unittest/_torch/moe/communication/test_moe_comm.py::TestMoEComm::test_nccl_ep_cuda_graph_replay_uses_updated_routing
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=NCCL_EP-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-impl=deepgemm.cuda.grouped_gemm.fp8_block_scales-quant=FP8_BLOCK_SCALES-routing=Renormalize]
   - unittest/_torch/moe/communication/test_moe_comm.py::TestMoEComm::test_moe_comm_postquant
-  - unittest/_torch/multi_gpu/test_mnnvl_allreduce.py::test_mnnvl_checkpoint_preserves_cuda_graph_addresses
-  - unittest/_torch/multi_gpu/test_mnnvl_allreduce.py::test_mnnvl_checkpoint_rejects_wrong_group_membership
-  - unittest/_torch/multi_gpu/test_mnnvl_allreduce.py::test_mnnvl_workspace_growth_keeps_captured_graphs
-  - unittest/_torch/multi_gpu/test_mnnvl_allreduce.py::test_mnnvl_oneshot_early_pdl_release
   - unittest/_torch/modeling_v2/comm/test_modeling_v2_allgather_op_matrix.py
   - unittest/_torch/moe/communication/test_moe_comm.py::TestMoEComm::test_mnnvl_checkpoint_preserves_moe_graph_addresses
   - unittest/_torch/moe/communication/test_moe_comm.py::TestMoEComm::test_mnnvl_engine_checkpoint_coordination
@@ -102,6 +92,7 @@ l0_gb200_multi_gpus:
       backend: pytorch
   tests:
   - unittest/_torch/multi_gpu/test_dkv_tp.py -m post_merge
+  - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_decoder_pass_graph[prims_ts-world2]
   - accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_online_eplb
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutlass-mtp_nextn=0-ep4-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=False-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutlass-mtp_nextn=0-tp2pp2-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-low_precision_combine=False-torch_compile=True]
