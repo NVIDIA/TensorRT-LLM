@@ -1675,7 +1675,13 @@ class CoordinatorClient(DisaggCoordinator):
             # Revoke every stale route before GEN preparation or a joining CTX can yield.
             ctx = self._ctx_router
             local = ctx._local if isinstance(ctx, CoordinatorDelegatingRouter) else ctx
-            local.retire_context_registrations(context_admissions)
+            profiles = info.get("worker_profiles", {})
+            local.retire_context_registrations(
+                context_admissions,
+                expected_profiles=None
+                if isinstance(ctx, CoordinatorDelegatingRouter)
+                else profiles,
+            )
             await self._sync_router_servers(
                 self._gen_router,
                 server_lists.get("generation", []),
@@ -1692,6 +1698,7 @@ class CoordinatorClient(DisaggCoordinator):
                         context_admissions,
                         self._request_timeout_s,
                         mirror=isinstance(ctx, CoordinatorDelegatingRouter),
+                        expected_profiles=profiles,
                     ),
                     timeout=self._request_timeout_s,
                 )
@@ -1720,6 +1727,13 @@ class CoordinatorClient(DisaggCoordinator):
             return
         desired = set(servers)
         current = set(router.servers)
+        # Withdraw stale profile assignments before any join can fail. Ordinary
+        # pools keep their previous servers until replacements are ready.
+        for server in current:
+            cached = router.server_infos().get(server, {}).get("worker_profiles")
+            if cached and (server not in desired or cached != profiles.get(server)):
+                await router.remove_server(server)
+        current = set(router.servers)
         # A complete switch can occur between two polls without changing the address.
         # Re-probe local routes so the epoch and KV endpoint come from the same snapshot.
         for server in desired:
@@ -1742,7 +1756,7 @@ class CoordinatorClient(DisaggCoordinator):
             raise RuntimeError(
                 f"Servers are not prepared for {router.server_role.name}: {sorted(unprepared)}"
             )
-        for server in set(router.servers) - desired:
+        for server in current - desired:
             await router.remove_server(server)
 
     async def cluster_info(self) -> Dict[str, Any]:

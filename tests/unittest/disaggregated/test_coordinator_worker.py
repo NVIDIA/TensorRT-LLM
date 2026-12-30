@@ -1273,10 +1273,15 @@ async def test_stateless_router_syncs_coordinator_server_add_remove():
 
 
 @pytest.mark.asyncio
-async def test_stateless_router_keeps_old_server_when_replacement_is_unprepared():
+@pytest.mark.parametrize("profiled", [False, True])
+async def test_stateless_router_keeps_old_server_when_replacement_is_unprepared(profiled):
     config = _make_config(["ctx-old:8000"], [], "round_robin", "round_robin")
     client = CoordinatorClient("http://coordinator", config)
     client.ctx_router._prepared_ready_servers.add("ctx-old:8000")
+    if profiled:
+        client.ctx_router.server_infos()["ctx-old:8000"] = {
+            "worker_profiles": {"worker_id": "ctx", "profile_epoch": 0}
+        }
     client.ctx_router._fetch_server_info = AsyncMock(
         side_effect=RuntimeError("server info unavailable")
     )
@@ -1286,7 +1291,7 @@ async def test_stateless_router_keeps_old_server_when_replacement_is_unprepared(
             {"server_lists": {"context": ["ctx-new:8001"], "generation": []}}
         )
 
-    assert client.ctx_router.servers == ["ctx-old:8000"]
+    assert client.ctx_router.servers == ([] if profiled else ["ctx-old:8000"])
     await client.stop()
 
 
@@ -2744,6 +2749,18 @@ async def test_fleet_matching_cancellation_mode_prepares_before_ready(
                 info["context_admissions"]["ctx:8000"] = "replacement"
                 await client._apply_cluster_info(info)
                 assert local._fetch_server_info.await_count == 2
+                if router == "round_robin":
+                    profile = {"worker_id": "ctx", "profile_epoch": 1}
+                    info["worker_profiles"] = {"ctx:8000": profile}
+                    probe = local._fetch_server_info.return_value
+                    probe["worker_profiles"] = dict(profile, profile_epoch=2)
+                    with pytest.raises(ServerPreparationPending, match="profile changed"):
+                        await client._apply_cluster_info(info)
+                    assert not local.servers and not client._is_ready
+                    probe["worker_profiles"] = profile
+                    await client._apply_cluster_info(info)
+                    assert local.server_infos()["ctx:8000"]["worker_profiles"] == profile
+                    assert local._fetch_server_info.await_count == 4
                 del info["context_admissions"]
                 with pytest.raises(RuntimeError, match="did not publish CTX admissions"):
                     await client._apply_cluster_info(info)
