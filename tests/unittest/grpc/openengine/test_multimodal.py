@@ -1317,6 +1317,31 @@ async def test_text_only_input_mapping_is_unchanged():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", ["hello", [1, 2, 3]], ids=["text", "token_ids"])
+async def test_processor_options_without_media(
+    image_video_llm: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, prompt: str | list[int]
+) -> None:
+    llm = _ImageLlm(image_video_llm.input_processor, image_video_llm._hf_model_config)
+    prepared = PreprocessedInputs(prompt_token_ids=[42])
+    preprocess = Mock(return_value=prepared)
+    monkeypatch.setattr(llm, "preprocess", preprocess)
+    server = OpenEngineInferenceServicer(llm, "test")
+    request = generation_pb2.GenerateRequest(request_id="text", model="test")
+    if isinstance(prompt, str):
+        request.prompt = prompt
+    else:
+        request.token_ids.ids.extend(prompt)
+    request.extra.update({"mm_processor_kwargs": '{"max_pixels": 4096}'})
+
+    async for _ in server.Generate(request, FakeServicerContext()):
+        pass
+
+    preprocess.assert_called_once()
+    assert preprocess.call_args.args[0]["mm_processor_kwargs"] == {"max_pixels": 4096}
+    assert llm.generate_kwargs["inputs"] is prepared
+
+
+@pytest.mark.asyncio
 async def test_processor_options_require_json_object_text() -> None:
     request = generation_pb2.GenerateRequest(prompt="hello")
     for value in (None, 1, [], {}, "{", "[]", "false"):
