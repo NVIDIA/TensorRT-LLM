@@ -9960,6 +9960,7 @@ _GLM_TYPING_CASES = [
     _glm_enum_case([None, 1, 2], "1", 1),
     _glm_enum_case([None, 1, 2], "null", None),
     _glm_enum_case(["1", None], "1", "1"),
+    _glm_enum_case([None, 1, True], "1", "1"),
     _glm_enum_case([None, True], "true", True),
     _glm_enum_case([1.25, None], "1.25", 1.25),
     _glm_enum_case([None, [1]], "[1]", [1]),
@@ -9970,8 +9971,9 @@ _GLM_TYPING_CASES = [
 _GLM_TYPING_CASE_IDS = [
     "undeclared tool", "undeclared key", "property without a type",
     "declared integer", "declared boolean", "nullable integer enum",
-    "null in integer enum", "nullable string enum", "nullable boolean enum",
-    "nullable number enum", "nullable array enum", "nullable object enum"
+    "null in integer enum", "nullable string enum", "mixed nullable enum",
+    "nullable boolean enum", "nullable number enum", "nullable array enum",
+    "nullable object enum"
 ]
 
 _GLM_TOOLS = [_glm_typed_tool("f", code="string", n="integer", opts="object")]
