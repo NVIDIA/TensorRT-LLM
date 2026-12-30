@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import ipaddress
 import os
 import socket
@@ -31,6 +32,7 @@ __all__ = [
     "ensure_deepgemm_torch_distributed",
     "ensure_lamport_torch_distributed",
     "moe_ep_process_group",
+    "resolve_gloo_socket_ifname_address",
 ]
 
 
@@ -40,6 +42,168 @@ def _resolve_hostname_address() -> str:
         return socket.gethostbyname(socket.gethostname())
     except OSError:
         return "127.0.0.1"
+
+
+_IFF_RUNNING = 0x40
+_NCCL_MAX_IFS = 16
+
+
+class _SockAddr(ctypes.Structure):
+    _fields_ = [("sa_family", ctypes.c_ushort), ("sa_data", ctypes.c_ubyte * 14)]
+
+
+class _IfAddrs(ctypes.Structure):
+    pass
+
+
+_IfAddrs._fields_ = [
+    ("ifa_next", ctypes.POINTER(_IfAddrs)),
+    ("ifa_name", ctypes.c_char_p),
+    ("ifa_flags", ctypes.c_uint),
+    ("ifa_addr", ctypes.POINTER(_SockAddr)),
+]
+
+
+def _ipv4_of_interface(ifname: str) -> str | None:
+    """Return the first IPv4 address bound to ``ifname``, or None."""
+    try:
+        import fcntl
+        import struct
+
+        encoded = os.fsencode(ifname)
+        if len(encoded) > 15:
+            return None
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            packed = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", encoded))
+        return socket.inet_ntoa(packed[20:24])
+    except (OSError, UnicodeError):
+        return None
+
+
+def _iter_running_ipv4_interfaces() -> list[tuple[str, str]]:
+    """Return ``(ifname, ipv4)`` pairs for running AF_INET records in ``getifaddrs()`` order.
+
+    Decodes raw Linux interface and address-label names (e.g. ``eth0:1``) via
+    ``os.fsdecode()`` so non-UTF-8 bytes in unrelated names never abort lookup.
+    """
+    try:
+        libc = ctypes.CDLL(None)
+        libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
+        libc.getifaddrs.restype = ctypes.c_int
+        libc.freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
+        libc.freeifaddrs.restype = None
+    except (AttributeError, OSError):
+        return []
+    head = ctypes.POINTER(_IfAddrs)()
+    if libc.getifaddrs(ctypes.byref(head)) != 0:
+        return []
+    result: list[tuple[str, str]] = []
+    try:
+        cur = head
+        while cur:
+            entry = cur.contents
+            if (
+                entry.ifa_name
+                and (entry.ifa_flags & _IFF_RUNNING)
+                and entry.ifa_addr
+                and entry.ifa_addr.contents.sa_family == socket.AF_INET
+            ):
+                addr = socket.inet_ntoa(bytes(entry.ifa_addr.contents.sa_data[2:6]))
+                result.append((os.fsdecode(entry.ifa_name), addr))
+            cur = entry.ifa_next
+    finally:
+        libc.freeifaddrs(head)
+    return result
+
+
+def _routable_ipv4_of_interface(ifname: str) -> str | None:
+    """Return the bound IPv4 address of ``ifname`` when it is routable unicast, else None."""
+    addr = _ipv4_of_interface(ifname)
+    if addr is not None and _parse_routable_unicast_ip(addr) is not None:
+        return addr
+    return None
+
+
+def resolve_gloo_socket_ifname_address() -> str | None:
+    """Return a routable IPv4 address from ``GLOO_SOCKET_IFNAME``, or None.
+
+    Values of at most one OS byte are skipped to match PyTorch ``ProcessGroupGloo``.
+    As this TCPStore helper's policy, leading-``^`` lists are skipped because they
+    do not name a positive interface to bind (PyTorch Gloo takes comma-separated
+    interface names literally).
+    """
+    raw = os.environ.get("GLOO_SOCKET_IFNAME", "")
+    if not raw or raw.startswith("^") or len(os.fsencode(raw)) <= 1:
+        return None
+    for ifname in raw.split(","):
+        if not ifname:
+            continue
+        addr = _routable_ipv4_of_interface(ifname)
+        if addr is not None:
+            return addr
+    return None
+
+
+def _pick_nccl_rendezvous_host(
+    fallback: Callable[[], str] = _resolve_hostname_address,
+) -> str:
+    """Pick a routable IPv4 host for an NCCL-only rank-0 TCPStore without mutating env vars.
+
+    Matches NCCL's interface scan (``os/linux.cc``, ``misc/socket.cc``,
+    ``misc/utils.cc``): skips IPv4 selection when ``NCCL_SOCKET_FAMILY=AF_INET6``,
+    skips values of at most one OS byte, consumes at most one leading ``=`` for
+    list-wide exact matching, strips optional ``:port`` qualifiers from selector
+    entries while preserving remaining token bytes verbatim, bounds the selector
+    to NCCL's 16-entry ``MAX_IFS`` limit,
+    scans running ``AF_INET`` address records (including address labels such as
+    ``eth0:1``) in kernel ``getifaddrs()`` order while preserving raw Linux name
+    bytes via surrogateescape, and stops at the first running record matching
+    the positive token list (returning its address if routable unicast, or
+    falling back otherwise rather than scanning on to a later interface).
+    As this TCPStore helper's policy, leading-``^`` exclusion lists are skipped
+    because they do not name a positive interface to bind (NCCL applies exclusions).
+    """
+    if os.environ.get("NCCL_SOCKET_FAMILY") == "AF_INET6":
+        return fallback()
+    raw = os.environ.get("NCCL_SOCKET_IFNAME", "")
+    if not raw or raw.startswith("^") or len(os.fsencode(raw)) <= 1:
+        return fallback()
+    exact = raw.startswith("=")
+    if exact:
+        raw = raw[1:]
+    tokens = [name for tok in raw.split(",") if (name := tok.split(":", 1)[0])][:_NCCL_MAX_IFS]
+    if not tokens:
+        return fallback()
+    for name, addr in _iter_running_ipv4_interfaces():
+        matched = (
+            any(name == tok for tok in tokens)
+            if exact
+            else any(name.startswith(tok) for tok in tokens)
+        )
+        if matched:
+            return addr if _parse_routable_unicast_ip(addr) is not None else fallback()
+    return fallback()
+
+
+def _pick_rendezvous_host() -> str:
+    """Pick a routable IPv4 host for the CuTe DSL rank-0 TCPStore without mutating env vars."""
+    for env_key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
+        raw = os.environ.get(env_key, "").strip()
+        # This TCPStore helper skips leading '^' lists (e.g. '^lo,docker0') because
+        # they exclude interfaces rather than naming a positive interface to bind.
+        if not raw or raw.startswith("^"):
+            continue
+        for token in raw.split(","):
+            ifname = token.strip()
+            if not ifname or ifname.startswith("^"):
+                continue
+            ifname = ifname.lstrip("=")
+            if not ifname:
+                continue
+            addr = _routable_ipv4_of_interface(ifname)
+            if addr is not None:
+                return addr
+    return _resolve_hostname_address()
 
 
 def _is_loopback_address(addr: str) -> bool:
@@ -58,7 +222,7 @@ def _create_mpi_tcp_store(
     world_size: int,
     *,
     tag: str,
-    resolve_host: Callable[[], str] = _resolve_hostname_address,
+    resolve_host: Callable[[], str] = _pick_nccl_rendezvous_host,
     prefer_launcher_addr: bool = False,
     check_multihost_loopback: bool = True,
     honor_use_libuv: bool = False,
@@ -275,39 +439,6 @@ def init_torch_distributed(
     )
 
 
-def _ipv4_of_interface(ifname: str) -> str | None:
-    """Return the first IPv4 address bound to ``ifname``, or None."""
-    try:
-        import fcntl
-        import struct
-
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            packed = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", ifname.encode()[:15]))
-        return socket.inet_ntoa(packed[20:24])
-    except OSError:
-        return None
-
-
-def _pick_rendezvous_host() -> str:
-    """Pick a routable IPv4 host for the rank-0 TCPStore without mutating env vars."""
-    for env_key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
-        raw = os.environ.get(env_key, "").strip()
-        # A leading '^' in NCCL/GLOO_SOCKET_IFNAME is an exclusion list (e.g. '^lo,docker0').
-        if not raw or raw.startswith("^"):
-            continue
-        for token in raw.split(","):
-            ifname = token.strip()
-            if not ifname or ifname.startswith("^"):
-                continue
-            ifname = ifname.lstrip("=")
-            if not ifname:
-                continue
-            addr = _ipv4_of_interface(ifname)
-            if addr is not None and _parse_routable_unicast_ip(addr) is not None:
-                return addr
-    return _resolve_hostname_address()
-
-
 def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
     """Bootstrap a torch.distributed NCCL WORLD group under the MPI orchestrator.
 
@@ -510,7 +641,7 @@ def ensure_lamport_torch_distributed(
         rank,
         world,
         tag="Lamport",
-        resolve_host=resolve_host,
+        resolve_host=lambda: _pick_nccl_rendezvous_host(resolve_host),
         prefer_launcher_addr=True,
         check_multihost_loopback=False,
         honor_use_libuv=True,

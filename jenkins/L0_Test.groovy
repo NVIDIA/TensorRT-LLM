@@ -2467,7 +2467,7 @@ def prefetchTestlistReads(pipeline, String stageName, String postTag, String dir
     def prefetched = [:]
     pipeline.sh "mkdir -p '${dir}'"
     prefetchBuildArtifact(pipeline, prefetched, "${ARTIFACT_PATH}/waive_list/waives.txt", dir)
-    if (env.gitlabCommit) {
+    if (shouldRefreshTestWaives()) {
         prefetchBuildArtifact(pipeline, prefetched,
             "${ARTIFACT_PATH}/waive_list/waives_TOT_initial_${env.gitlabCommit}.txt", dir)
     }
@@ -5809,9 +5809,13 @@ def mergeWaivesTxt(pipeline, llmSrc, stageName, Map prefetched=null) {
     }
 }
 
+boolean shouldRefreshTestWaives() {
+    return !isInfraDryRun() && globalVars[RUN_MODE] != "nightly_release" && env.gitlabCommit
+}
+
 // Python handles waive rules and report formatting; Jenkins owns stage marking and interruptions.
 boolean refreshFailedTestWaives(String llmSrc, String stageName, Map options = [:], Map prefetched = null) {
-    if (isInfraDryRun() || !env.gitlabCommit) {
+    if (!shouldRefreshTestWaives()) {
         return false
     }
     def status = null
