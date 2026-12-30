@@ -554,6 +554,12 @@ def main():
         )
         return
 
+    if not args.cluster:
+        queried_path = os.path.splitext(NEW_TEST_DURATION)[0] + ".queried.json"
+        with open(queried_path, "w") as file:
+            json.dump(dict(sorted(with_pytest_split_keys(fresh_durations).items())), file, indent=3)
+            file.write("\n")
+
     test_durations = dict(sorted(with_pytest_split_keys(test_durations).items()))
 
     with open(NEW_TEST_DURATION, "w") as file:
@@ -563,7 +569,6 @@ def main():
     print("\nSummary:")
     print(f"  OpenSearch index       : {OPENSEARCH_INDEX}")
     print(f"  Days looked back       : {args.days}")
-    print(f"  Fresh duration entries : {len(with_pytest_split_keys(fresh_durations))}")
     print(f"  Unique tests in output : {len(test_durations)}")
     print(f"  Output written to      : {NEW_TEST_DURATION}")
 
