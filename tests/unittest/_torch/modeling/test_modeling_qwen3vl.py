@@ -4447,6 +4447,8 @@ def test_normalization_startup_follows_encoder_dtype(
         "video",
         "mixed",
         "video_float",
+        "image_with_fps",
+        "image_with_videos_kwargs",
         "custom_mean",
         "custom_std",
         "resize",
@@ -4517,6 +4519,8 @@ def test_normalization_processor_uses_config(
         "custom_std": {"image_std": [0.2, 0.3, 0.4]},
         "resize": {"do_resize": False},
         "nested": {"images_kwargs": {"do_normalize": False}},
+        "image_with_fps": {"fps": 4.0},
+        "image_with_videos_kwargs": {"videos_kwargs": {"fps": 4.0}},
         "disable_rescale": {"do_rescale": False},
         "disable_normalize": {"do_normalize": False},
         "rescale_factor": {"rescale_factor": 1 / 128},
@@ -4536,6 +4540,7 @@ def test_normalization_processor_uses_config(
         "array",
         "video",
         "mixed",
+        "image_with_fps",
         "no_normalize",
         "default_float64",
     )
@@ -4584,11 +4589,46 @@ def test_normalization_video_frame_options() -> None:
 
     for override in (
         {**options, "do_normalize": False},
-        {"max_frames": 1},
-        {"videos_kwargs": {"fps": 4.0}},
+        {"videos_kwargs": {"fps": 4.0, "do_rescale": False}},
+        {"fps": 4.0, "videos_kwargs": {"image_mean": [0.2, 0.4, 0.6]}},
+        {"do_resize": False, "videos_kwargs": {"fps": 4.0}},
     ):
+        processor._vision_gpu_normalize = False
+        expected = processor._preprocess(prompt, media, override)
+        processor._vision_gpu_normalize = True
         result = processor._preprocess(prompt, media, override)
         assert "vision_normalization" not in result
+        assert torch.equal(result["pixel_values_videos"], expected["pixel_values_videos"])
+
+    with pytest.raises(ValueError, match="fps was specified both directly and in videos_kwargs"):
+        processor._preprocess(prompt, media, {"fps": 4.0, "videos_kwargs": {"fps": 4.0}})
+
+
+@pytest.mark.cpu_only
+def test_normalization_video_float_output_retries_with_nested_host_options() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_qwen_media_processor("qwen3")
+    frames = np.full((4, 64, 64, 3), 42, dtype=np.uint8)
+    media = {"video": [VideoData(frames, {"fps": 30.0})]}
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>"
+    options = {"videos_kwargs": {"num_frames": 2}}
+    processor._vision_gpu_normalize = False
+    reference = processor._preprocess(prompt, media, options)
+    processor._vision_gpu_normalize = True
+    process = processor.processor.__call__
+
+    def float_output(**kwargs):
+        output = process(**kwargs)
+        output["pixel_values_videos"] = output["pixel_values_videos"].float()
+        return output
+
+    with patch.object(type(processor.processor), "__call__", side_effect=float_output) as call:
+        result = processor._preprocess(prompt, media, options)
+    assert call.call_count == 2
+    assert "videos_kwargs" in call.call_args.kwargs
+    assert "vision_normalization" not in result
+    assert torch.equal(result["pixel_values_videos"], reference["pixel_values_videos"])
 
 
 @pytest.mark.parametrize(
@@ -4600,7 +4640,17 @@ def test_normalization_video_frame_options() -> None:
         ),
     ],
 )
-def test_normalization_sampled_video_matches_cpu_processor(device: str) -> None:
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"num_frames": 1},
+        {"fps": 4.0, "min_frames": 1, "max_frames": 1, "video_metadata": {"fps": 30.0}},
+        {"videos_kwargs": {"num_frames": 1, "video_metadata": {"fps": 30.0}}},
+        {"fps": 4.0, "videos_kwargs": {"min_frames": 1, "max_frames": 1}},
+    ],
+    ids=["count", "bounded", "nested", "split"],
+)
+def test_normalization_sampled_video_matches_cpu_processor(device: str, options: dict) -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
     processor = _make_qwen_media_processor("qwen3")
@@ -4608,11 +4658,12 @@ def test_normalization_sampled_video_matches_cpu_processor(device: str) -> None:
     frames[0], frames[1] = (32, 96, 192), (192, 32, 96)
     media = {"video": [VideoData(frames, {"fps": 30.0})]}
     prompt = "<|vision_start|><|video_pad|><|vision_end|>"
-    options = {"num_frames": 1}
+    original = copy.deepcopy(options)
     processor._vision_gpu_normalize = False
     reference = processor._preprocess(prompt, media, options)
     processor._vision_gpu_normalize = True
     result = processor._preprocess(prompt, media, options)
+    assert options == original
     assert torch.equal(result["video_grid_thw"], reference["video_grid_thw"])
     assert torch.equal(result["input_ids"], reference["input_ids"])
     raw = result["pixel_values_videos"]
@@ -4623,6 +4674,32 @@ def test_normalization_sampled_video_matches_cpu_processor(device: str) -> None:
     spec = result["vision_normalization"]["video"]
     actual = normalize_vision_pixels(rgb.to(device), spec).view(raw.shape)
     assert torch.equal(actual.cpu(), reference["pixel_values_videos"].to(spec.out_dtype))
+
+
+@pytest.mark.cpu_only
+def test_normalization_mixed_media_with_nested_sampling() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_qwen_media_processor("qwen3")
+    frames = np.random.default_rng(42).integers(0, 256, (4, 64, 64, 3), dtype=np.uint8)
+    media = {"image": [frames[0]], "video": [VideoData(frames, {"fps": 30.0})]}
+    prompt = (
+        "<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|video_pad|><|vision_end|>"
+    )
+    options = {"videos_kwargs": {"num_frames": 2}}
+    processor._vision_gpu_normalize = False
+    reference = processor._preprocess(prompt, media, options)
+    processor._vision_gpu_normalize = True
+    result = processor._preprocess(prompt, media, options)
+    assert torch.equal(result["input_ids"], reference["input_ids"])
+    for modality, key in (("image", "pixel_values"), ("video", "pixel_values_videos")):
+        grid = f"{modality}_grid_thw"
+        assert torch.equal(result[grid], reference[grid])
+        raw = result[key]
+        assert raw.dtype == torch.uint8
+        spec = result["vision_normalization"][modality]
+        actual = normalize_vision_pixels(raw.view(-1, 3, raw.shape[-1] // 3), spec).view(raw.shape)
+        assert torch.equal(actual, reference[key].to(spec.out_dtype))
 
 
 @pytest.mark.cpu_only

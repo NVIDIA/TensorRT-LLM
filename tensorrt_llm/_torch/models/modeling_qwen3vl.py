@@ -61,6 +61,7 @@ from ...inputs.multimodal import (
     _compute_mm_masks,
 )
 from ...inputs.tokenization import _tokenize_text
+from ...inputs.video import video_processor_options
 from ...logger import logger
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
@@ -439,7 +440,13 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             processor_kwargs["input_ids"] = [input_ids]
         else:
             processor_kwargs["text"] = [text]
+        host_kwargs = processor_kwargs
         if normalization:
+            # HF ignores top-level pixel options when videos_kwargs is present. Only the
+            # resolved frame plan and implicit rescaling remain in that scope here.
+            processor_kwargs = processor_kwargs.copy()
+            if videos and "videos_kwargs" in processor_kwargs:
+                processor_kwargs.update(processor_kwargs.pop("videos_kwargs"))
             processor_kwargs.update(do_rescale=False, do_normalize=False)
         processed = _call_hf_processor(processor, processor_kwargs)
         if normalization:
@@ -452,21 +459,20 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             ):
                 # The processor returned non-uint8 pixels even with rescale and normalize off, so
                 # the device lookup table cannot be applied. Rerun it with the host settings.
-                processor_kwargs["do_rescale"] = proc_kwargs["do_rescale"]
-                processor_kwargs.pop("do_normalize")
-                return _call_hf_processor(self.processor, processor_kwargs)
+                return _call_hf_processor(processor, host_kwargs)
             processed["vision_normalization"] = normalization
         return processed
 
     def _get_vision_normalization(
         self, mm_data: dict[str, Any], mm_processor_kwargs: dict[str, Any]
     ) -> dict[str, VisionNormalization]:
-        # These options select frames without changing how the processor scales pixels.
-        if not self._vision_gpu_normalize or mm_processor_kwargs.keys() - {
-            "do_sample_frames",
-            "fps",
-            "num_frames",
-        }:
+        if not self._vision_gpu_normalize:
+            return {}
+        # Only video requests have passed through prepare_video_inputs.
+        if mm_data.get("video"):
+            if video_processor_options(mm_processor_kwargs):
+                return {}
+        elif mm_processor_kwargs.keys() - {"do_sample_frames", "fps", "num_frames"}:
             return {}
 
         normalization = {}
