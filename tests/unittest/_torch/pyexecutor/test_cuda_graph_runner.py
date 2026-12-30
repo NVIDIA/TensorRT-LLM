@@ -384,8 +384,11 @@ class CaptureStateTestCase(unittest.TestCase):
         attn_metadata.kv_lens_cuda = torch.tensor([4095], dtype=torch.int32)
         attn_metadata.kv_lens_runtime = torch.tensor([4096, 7], dtype=torch.int32)
 
+        spec_config = SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL)
         saved = _save_spec_decode_capture_state(
-            attn_metadata, enable_spec_decode=True, save_host_lens=True
+            attn_metadata,
+            enable_spec_decode=True,
+            save_host_lens=_draft_loop_advances_host_lens(spec_config),
         )
 
         # CUDA graph capture performs two eager warmup forwards. A speculative
@@ -420,7 +423,7 @@ class CaptureStateTestCase(unittest.TestCase):
             (SpeculativeDecodingMode.EAGLE3_ONE_MODEL, True),
             (SpeculativeDecodingMode.DRAFT_TARGET_ONE_MODEL, True),
             (SpeculativeDecodingMode.MTP, False),
-            (SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, False),
+            (SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL, True),
             (SpeculativeDecodingMode.NGRAM, False),
             (SpeculativeDecodingMode.NONE, False),
         ):
