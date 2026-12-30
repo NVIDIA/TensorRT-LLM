@@ -69,22 +69,44 @@ def merge_waive_list(cur_list, main_list, remove_lines, output_file):
 MAINTENANCE_PIPELINES = {'pre_merge', 'post_merge', 'nightly_release', 'dryrun'}
 
 
-def parse_maintenance_config(content, source='<maintenance>'):
-    """Parse stage rules and their inherited reasons."""
+def parse_maintenance_config(content: str,
+                             source: str = '<maintenance>',
+                             *,
+                             strict: bool = True) -> list[dict]:
+    """Validate PR changes or recover usable rules from a target or base."""
+
+    def report_error(message: str) -> None:
+        if strict:
+            raise ValueError(message)
+        print(f'WARNING: {message}', file=sys.stderr)
+
+    lines = [line.strip() for line in content.splitlines()]
+    # Older PRs require a plain Reason: header before any stage.
+    header = next((line for line in lines if line and not line.startswith('#')),
+                  '')
+    shared_reason = ''
+    if header.startswith('Reason:'):
+        shared_reason = header.split(':', 1)[1].strip()
+    elif strict:
+        raise ValueError(
+            f"{source}: The first non-empty, non-comment line must be 'Reason: <reason>'."
+        )
+
     reason = ''
     rules = []
-    for number, raw_line in enumerate(content.splitlines(), 1):
-        line = raw_line.strip()
+    for number, line in enumerate(lines, 1):
         location = f'{source}:{number}'
         if line.startswith(('# Reason:', 'Reason:')):
             reason = line.split(':', 1)[1].strip()
             if not reason:
-                raise ValueError(f'{location}: Maintenance reason is empty.')
+                report_error(f'{location}: Maintenance reason is empty.')
+                reason = shared_reason
             continue
         if not line or line.startswith('#'):
             continue
         if not reason:
-            raise ValueError(f'{location}: Stage requires a preceding reason.')
+            report_error(f'{location}: Stage requires a preceding reason.')
+            continue
         pipelines = []
         if line.startswith('['):
             scope, separator, line = line[1:].partition(']')
@@ -92,30 +114,17 @@ def parse_maintenance_config(content, source='<maintenance>'):
             if (not separator or not all(pipelines)
                     or not set(pipelines) <= MAINTENANCE_PIPELINES
                     or len(set(pipelines)) != len(pipelines)):
-                raise ValueError(f'{location}: Invalid pipeline scope.')
+                report_error(f'{location}: Invalid pipeline scope.')
+                continue
             pipelines.sort()
             line = line.strip()
         if not re.fullmatch(r'[-+\w*]+', line, re.ASCII):
-            raise ValueError(f'{location}: Invalid stage pattern: {line!r}.')
-        rule = dict(pipelines=pipelines, pattern=line, reason=reason)
-        if rule in rules:
-            raise ValueError(f'{location}: Duplicate maintenance rule.')
-        rules.append(rule)
-    return rules
-
-
-def check_maintenance_config(content, source):
-    """Require the shared header in files that older PRs must read."""
-    for raw_line in content.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith('#'):
+            report_error(f'{location}: Invalid stage pattern: {line!r}.')
             continue
-        if line.startswith('Reason:'):
-            return parse_maintenance_config(content, source)
-        break
-    raise ValueError(
-        f"{source}: The first non-empty, non-comment line must be 'Reason: <reason>'."
-    )
+        rule = dict(pipelines=pipelines, pattern=line, reason=reason)
+        if rule not in rules:
+            rules.append(rule)
+    return rules
 
 
 def write_maintenance_entries(rules, output_file):
@@ -202,11 +211,14 @@ def _merge_maintenance_rules(base_rules, pr_rules, target_rules):
     return ordered
 
 
-def merge_maintenance_config(cur_config, main_config, diff_file, output_file):
+def merge_maintenance_config(cur_config: str, main_config: str, diff_file: str,
+                             output_file: str) -> None:
     """Apply the PR's semantic rule changes to the latest target snapshot."""
-    with open(main_config, encoding='utf-8') as source:
-        target_rules = parse_maintenance_config(source.read(), main_config)
-    with open(diff_file, encoding='utf-8') as source:
+    with open(main_config, encoding='utf-8', errors='replace') as source:
+        target_rules = parse_maintenance_config(source.read(),
+                                                main_config,
+                                                strict=False)
+    with open(diff_file, encoding='utf-8', errors='replace') as source:
         diff = source.read()
     if not diff.strip():
         write_maintenance_entries(target_rules, output_file)
@@ -216,9 +228,17 @@ def merge_maintenance_config(cur_config, main_config, diff_file, output_file):
             'Deleting or renaming the maintenance config is not allowed.')
     with open(cur_config, encoding='utf-8') as source:
         content = source.read()
-    pr_rules = check_maintenance_config(content, cur_config)
-    base_rules = parse_maintenance_config(
-        maintenance_base_content(content, diff), f'{cur_config} (PR base)')
+    pr_rules = parse_maintenance_config(content, cur_config)
+    try:
+        base_content = maintenance_base_content(content, diff)
+    except ValueError as error:
+        print(f'WARNING: {error} Using target rules without PR changes.',
+              file=sys.stderr)
+        write_maintenance_entries(target_rules, output_file)
+        return
+    base_rules = parse_maintenance_config(base_content,
+                                          f'{cur_config} (PR base)',
+                                          strict=False)
     merged = _merge_maintenance_rules(base_rules, pr_rules, target_rules)
     write_maintenance_entries(merged, output_file)
 
@@ -242,7 +262,7 @@ if __name__ == '__main__':
     if args.check_maintenance:
         try:
             with open(args.check_maintenance, encoding='utf-8') as source:
-                rules = check_maintenance_config(source.read(),
+                rules = parse_maintenance_config(source.read(),
                                                  args.check_maintenance)
         except ValueError as error:
             parser.error(str(error))
