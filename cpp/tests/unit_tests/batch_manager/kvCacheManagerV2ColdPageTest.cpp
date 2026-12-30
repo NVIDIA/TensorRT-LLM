@@ -18,6 +18,7 @@
 #include "kvCacheManagerV2TestUtils.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/blockRadixTree.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/eventSink.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/introspection.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
@@ -112,6 +113,7 @@ public:
         LayerGroupId id, void* cold, PageIndexPair const* indices, size_t count, cudaStream_t stream) noexcept override
     {
         ++encodeCalls;
+        encodedPages += count;
         return copy(id, cold, indices, count, stream, true);
     }
 
@@ -123,6 +125,7 @@ public:
     }
 
     int encodeCalls = 0;
+    size_t encodedPages = 0;
     int decodeCalls = 0;
 
 private:
@@ -2219,6 +2222,313 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
         EXPECT_FALSE(manager->resize(kHotLevel, size_t{256} << 20, /*bestEfforts=*/true));
         EXPECT_EQ(storage.getStatistics(kHotLevel, hotPg).total, expandedSlots);
     }
+}
+
+class RecordingLevelEventSink final : public EventSink
+{
+public:
+    void addStoredBlock(Block const&) override {}
+
+    void addStoredLifeCycle(Block const&, LifeCycleId) override {}
+
+    void addRemovedBlock(Digest const&) override {}
+
+    void addRemovedLifeCycle(Digest const&, LifeCycleId) override {}
+
+    void addCacheLevelUpdated(Digest const&, CacheLevel oldLevel, CacheLevel newLevel, LifeCycleId) override
+    {
+        levelUpdates.emplace_back(oldLevel, newLevel);
+    }
+
+    std::vector<std::pair<CacheLevel, CacheLevel>> levelUpdates;
+};
+
+TEST_F(KvCacheManagerV2DiskIoTest, BypassHostForCompletedRetainedDiskCopy)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.keepCopyAfterRestore = true;
+    disk.directIo = false;
+
+    auto eventSink = std::make_shared<RecordingLevelEventSink>();
+    auto codec = std::make_unique<OptionalTestColdPageCodec>();
+    auto* codecObserver = codec.get();
+    mManager = std::make_shared<KvCacheManager>(makeHostDiskTierConfig(std::move(disk)), eventSink, std::move(codec));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    std::vector<TokenIdExt> tokens;
+    auto const span = makeTokenSpan(tokens, 16, /*firstToken=*/2000);
+    auto pages = commitPrefix(span, 16);
+    ASSERT_EQ(pages.size(), 4U);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+
+    // Move pages from GPU to Host to Disk so Disk owns the committed copies.
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        pressure(kHostLevel);
+        storage().flushDiskIo();
+    }
+    for (auto const* page : pages)
+    {
+        EXPECT_EQ(page->cacheLevel, kDiskLevel);
+    }
+
+    // Restore pages to GPU and keep retained copies on Disk.
+    {
+        auto reader = mManager->createKvCache({}, span, mNextCacheId++);
+        ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        reader->close();
+    }
+    EXPECT_EQ(storage().diskCopyCounters().retained, 4U);
+
+    // Evict GPU pages. All 4 droppable pages hold completed retained Disk copies and bypass Host.
+    auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+    auto const hostFreeBefore = storage().getStatistics(kHostLevel, hostGroup).free;
+    auto const encodeBefore = codecObserver->encodeCalls;
+    auto const reusedBefore = storage().diskCopyCounters().reused;
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+    eventSink->levelUpdates.clear();
+
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        storage().flushDiskIo();
+    }
+
+    EXPECT_EQ(codecObserver->encodeCalls, encodeBefore);
+    EXPECT_EQ(storage().getStatistics(kHostLevel, hostGroup).free, hostFreeBefore);
+    EXPECT_EQ(storage().diskCopyCounters().reused, reusedBefore + 4U);
+    auto const ioStats = mManager->getAndResetDiskIoStats();
+    EXPECT_EQ(ioStats.writeBytes, 0U);
+    EXPECT_EQ(ioStats.writeOps, 0U);
+    for (auto const* page : pages)
+    {
+        EXPECT_EQ(page->cacheLevel, kDiskLevel);
+    }
+    size_t directTransitions = 0;
+    for (auto const& [oldLvl, newLvl] : eventSink->levelUpdates)
+    {
+        if (oldLvl == kHotLevel && newLvl == kDiskLevel)
+        {
+            ++directTransitions;
+        }
+    }
+    EXPECT_EQ(directTransitions, 4U);
+
+    // Poison GPU storage and verify bit-exact restore from the reused Disk slots.
+    auto const hotGroup = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
+    auto const pageBytes = storage().slotSize(hotGroup)[PoolIndex{0}];
+    auto const totalHotSlots = storage().getStatistics(kHotLevel, hotGroup).total;
+    auto const hotBase = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, SlotId{0}, PoolIndex{0}));
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(hotBase), 0xCC, pageBytes * totalHotSlots, mStream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+
+    auto verifier = mManager->createKvCache({}, span, mNextCacheId++);
+    ASSERT_TRUE(verifier->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    auto const pageIndices = verifier->getBasePageIndices(mLifeCycle);
+    std::vector<uint8_t> hostBuf(pageBytes);
+    for (size_t i = 0; i < 4U; ++i)
+    {
+        auto const addr
+            = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, SlotId{pageIndices[i]}, PoolIndex{0}));
+        ASSERT_EQ(cudaMemcpy(hostBuf.data(), reinterpret_cast<void const*>(addr), pageBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        uint8_t const expected = static_cast<uint8_t>(kPattern + (i & 0x3F));
+        EXPECT_TRUE(std::all_of(hostBuf.begin(), hostBuf.end(), [expected](uint8_t b) { return b == expected; }));
+    }
+    verifier->close();
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, DoesNotBypassHostForPendingWriteThroughOrHeldPages)
+{
+    DiskCacheTierConfig disk{4 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.keepCopyAfterRestore = true;
+    disk.writeThrough = true;
+    disk.directIo = false;
+
+    auto codec = std::make_unique<OptionalTestColdPageCodec>();
+    auto* codecObserver = codec.get();
+    mManager = std::make_shared<KvCacheManager>(makeHostDiskTierConfig(std::move(disk)), nullptr, std::move(codec));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    static_cast<void>(mManager->getAndResetDiskIoStats());
+
+    std::vector<TokenIdExt> tokens;
+    auto const span = makeTokenSpan(tokens, 16, /*firstToken=*/3000);
+    auto pages = commitPrefix(span, 16);
+    ASSERT_EQ(pages.size(), 4U);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+
+    // Case A: pages with a pending write-through copy (kPending) migrate from GPU to Host without blocking.
+    setDiskIoPausedForTesting(true);
+    auto unpauseGuard = FuncGuard([]() { setDiskIoPausedForTesting(false); });
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+    }
+    EXPECT_EQ(storage().diskCopyCounters().retained, 4U);
+
+    {
+        auto reader = mManager->createKvCache({}, span, mNextCacheId++);
+        ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        reader->close();
+    }
+    auto const encodeBeforePending = codecObserver->encodeCalls;
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+    }
+    EXPECT_GT(codecObserver->encodeCalls, encodeBeforePending);
+    for (auto const* page : pages)
+    {
+        EXPECT_EQ(page->cacheLevel, kHostLevel);
+    }
+    unpauseGuard.run();
+    {
+        auto const apiLock = mManager->lockExclusive();
+        storage().flushDiskIo();
+        pressure(kHostLevel);
+        storage().flushDiskIo();
+    }
+
+    // Case B: HELD suspended pages with completed retained Disk copies migrate from GPU to Host.
+    auto holder = mManager->createKvCache({}, span, mNextCacheId++);
+    ASSERT_TRUE(holder->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    holder->suspend();
+    EXPECT_EQ(storage().diskCopyCounters().retained, 4U);
+
+    auto const encodeBeforeHeld = codecObserver->encodeCalls;
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+    }
+    EXPECT_GT(codecObserver->encodeCalls, encodeBeforeHeld);
+    for (auto const* page : pages)
+    {
+        EXPECT_EQ(page->cacheLevel, kHostLevel);
+    }
+    ASSERT_TRUE(holder->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    holder->close();
+}
+
+TEST_F(KvCacheManagerV2DiskIoTest, FullDiskHeldPressureReclaimsBypassedPagesWithoutGpuToDiskCopy)
+{
+    KVCacheManagerConfig config;
+    config.tokensPerBlock = 4;
+    constexpr size_t kSlotBytes = 512ULL << 10;
+    constexpr size_t kColdBytes = kSlotBytes + 64;
+    config.cacheTiers.emplace_back(GpuCacheTierConfig{16 * kSlotBytes});
+    config.cacheTiers.emplace_back(HostCacheTierConfig{2 * kColdBytes});
+    DiskCacheTierConfig disk{4 * kColdBytes, "/tmp"};
+    disk.numIoThreads = 4;
+    disk.keepCopyAfterRestore = true;
+    disk.directIo = false;
+    config.cacheTiers.emplace_back(std::move(disk));
+    AttentionLayerConfig layer;
+    layer.layerId = 0;
+    layer.buffers.push_back(BufferConfig{"key", kSlotBytes, std::nullopt});
+    config.layers.emplace_back(std::move(layer));
+    config.enableStats = true;
+
+    auto codec = std::make_unique<OptionalTestColdPageCodec>();
+    auto* codecObserver = codec.get();
+    mManager = std::make_shared<KvCacheManager>(config, nullptr, std::move(codec));
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+
+    auto const hotGroup = storage().getPoolGroupIndex(kHotLevel, mLifeCycle);
+    auto const hostGroup = storage().getPoolGroupIndex(kHostLevel, mLifeCycle);
+    auto const diskGroup = storage().getPoolGroupIndex(kDiskLevel, mLifeCycle);
+    auto const gpuTotal = storage().getStatistics(kHotLevel, hotGroup).total;
+    auto const hostTotal = storage().getStatistics(kHostLevel, hostGroup).total;
+    auto const diskTotal = storage().getStatistics(kDiskLevel, diskGroup).total;
+    ASSERT_GE(hostTotal, 1);
+    ASSERT_GE(diskTotal, 2);
+    ASSERT_GE(gpuTotal, hostTotal + 2 * diskTotal);
+
+    // Fill Disk with diskTotal committed blocks, then restore them to GPU so every Disk slot holds a retained copy.
+    std::vector<TokenIdExt> reuseTokens;
+    auto const reuseSpan = makeTokenSpan(reuseTokens, diskTotal * 4, /*firstToken=*/4000);
+    auto reusePages = commitPrefix(reuseSpan, diskTotal * 4);
+    ASSERT_EQ(reusePages.size(), static_cast<size_t>(diskTotal));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    {
+        auto const apiLock = mManager->lockExclusive();
+        pressure(kHotLevel);
+        pressure(kHostLevel);
+        storage().flushDiskIo();
+    }
+    {
+        auto reader = mManager->createKvCache({}, reuseSpan, mNextCacheId++);
+        ASSERT_TRUE(reader->resume(reinterpret_cast<CUstream>(mStream)));
+        ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+        reader->close();
+    }
+    ASSERT_EQ(storage().diskCopyCounters().retained, static_cast<uint64_t>(diskTotal));
+
+    // Hold (hostTotal + diskTotal) GPU pages in a suspended request so hostTotal pages fill Host and diskTotal pages
+    // displace all retained Disk copies.
+    auto const heldBlocks = hostTotal + diskTotal;
+    auto held = mManager->createKvCache({}, {}, mNextCacheId++);
+    ASSERT_TRUE(held->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(held->resize(heldBlocks * 4));
+    auto const pageBytes = storage().slotSize(hotGroup)[PoolIndex{0}];
+    auto const heldIndices = held->getBasePageIndices(mLifeCycle);
+    for (int i = 0; i < heldBlocks; ++i)
+    {
+        auto const addr
+            = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, SlotId{heldIndices[i]}, PoolIndex{0}));
+        ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(addr), static_cast<uint8_t>(0xA0 + i), pageBytes, mStream),
+            cudaSuccess);
+    }
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    held->suspend();
+
+    size_t droppedAtHot = 0;
+    DropRecorder dropRecorder = [&](std::vector<SharedPtr<Page>> const& dropped, CacheLevel level)
+    {
+        if (level == kHotLevel)
+        {
+            droppedAtHot += dropped.size();
+        }
+    };
+    auto const encodedPagesBefore = codecObserver->encodedPages;
+    {
+        auto const apiLock = mManager->lockExclusive();
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage().numPoolGroups(kHotLevel), SlotCount{0});
+        goals[hotGroup] = storage().getStatistics(kHotLevel, hotGroup).total;
+        storage().prepareFreeSlots(kHotLevel, goals, {}, dropRecorder);
+        storage().flushDiskIo();
+    }
+
+    // Drop all bypassed droppable pages directly without GPU-to-Disk CopyEngine encoding. Encode only the HELD pages
+    // (hostTotal to Host and diskTotal to Disk).
+    EXPECT_EQ(droppedAtHot, static_cast<size_t>(diskTotal));
+    EXPECT_EQ(codecObserver->encodedPages - encodedPagesBefore, static_cast<size_t>(heldBlocks));
+    EXPECT_EQ(storage().diskCopyCounters().retained, 0U);
+    EXPECT_EQ(storage().getStatistics(kHotLevel, hotGroup).free, storage().getStatistics(kHotLevel, hotGroup).total);
+
+    // Verify that held pages resume with bit-exact contents.
+    ASSERT_TRUE(held->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    auto const resumedIndices = held->getBasePageIndices(mLifeCycle);
+    std::vector<uint8_t> hostBuf(pageBytes);
+    for (int i = 0; i < heldBlocks; ++i)
+    {
+        auto const addr
+            = std::get<MemAddress>(storage().slotAddress(kHotLevel, hotGroup, SlotId{resumedIndices[i]}, PoolIndex{0}));
+        ASSERT_EQ(cudaMemcpy(hostBuf.data(), reinterpret_cast<void const*>(addr), pageBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+        uint8_t const expected = static_cast<uint8_t>(0xA0 + i);
+        EXPECT_TRUE(std::all_of(hostBuf.begin(), hostBuf.end(), [expected](uint8_t b) { return b == expected; }));
+    }
+    held->close();
 }
 
 } // namespace

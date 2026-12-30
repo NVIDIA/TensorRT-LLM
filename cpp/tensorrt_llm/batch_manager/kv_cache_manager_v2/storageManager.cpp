@@ -3948,9 +3948,58 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             { return count + slotCountValueFromSize(pagesByLifeCycle.at(lifeCycle).size()); });
     };
 
+    // Droppable GPU pages that hold a completed retained copy on the adjacent disk tier skip host allocation and D2H
+    // migration. They fall directly to that disk tier to reclaim their retained slots.
+    PagesByLifeCycle bypassedToDisk(numLifeCycles());
+    if (!isLast && cacheTier(lvlId) == CacheTier::HOST_MEM)
+    {
+        CacheLevel const diskLevel = lvlId + 1;
+        if (cacheTier(diskLevel) == CacheTier::DISK && numRetainedCopies(diskLevel) > 0)
+        {
+            auto canBypassHostToRetainedDisk = [&](Page const& page) -> bool
+            {
+                if (page.cacheLevel != kHotLevel || page.status() != PageStatus::DROPPABLE
+                    || !validateRetainedCopy(page, diskLevel))
+                {
+                    return false;
+                }
+                auto const it = mRetainedByPage.find(&page);
+                if (it == mRetainedByPage.end() || it->second->level != diskLevel)
+                {
+                    return false;
+                }
+                auto const& copy = *it->second;
+                return copy.ioTicket != nullptr
+                    ? copy.ioTicket->query() == DiskReadStatus::kOk
+                    : (copy.slot.readyEvent.isClosed() || copy.slot.readyEvent.queryComplete());
+            };
+            for (LifeCycleId lifeCycle{0}; lifeCycle < fallenPages.size(); ++lifeCycle)
+            {
+                auto& pages = fallenPages.at(lifeCycle);
+                PageQueue remaining;
+                while (!pages.empty())
+                {
+                    auto page = std::move(pages.front());
+                    pages.pop_front();
+                    if (canBypassHostToRetainedDisk(*page))
+                    {
+                        keepAlive.push_back(page);
+                        bypassedToDisk.at(lifeCycle).push_back(std::move(page));
+                    }
+                    else
+                    {
+                        remaining.push_back(std::move(page));
+                    }
+                }
+                pages = std::move(remaining);
+            }
+        }
+    }
+
     // Keep-disk-copy: a fallen page whose copy is retained at this level takes that slot back, so it needs no free
     // slot here. Reserve those copies, then reclaim other retained copies only for what eviction cannot cover.
     PagesByLifeCycle keptPages(numLifeCycles());
+    std::vector<SharedPtr<Page>> reclaimedBypassed;
     // Kept pages came out of the caller's fallenPages, which may hold their only references. If this frame fails
     // before accepting them, hand them back so the caller's rollback reschedules them instead of dropping them.
     bool keptPagesAccepted = false;
@@ -4056,9 +4105,16 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                             ++mDiskCopyCounters.reclaimed;
                             ++room;
                         }
-                        fallenPages.at(lifeCycle).push_back(std::move(*it));
+                        if ((*it)->cacheLevel == kHotLevel && cacheTier(lvlId) == CacheTier::DISK)
+                        {
+                            reclaimedBypassed.push_back(std::move(*it));
+                        }
+                        else
+                        {
+                            fallenPages.at(lifeCycle).push_back(std::move(*it));
+                            movedKeptPages = true;
+                        }
                         it = kept.erase(it);
-                        movedKeptPages = true;
                     }
                 }
             }
@@ -4270,6 +4326,17 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
     }
     if (!isLast)
     {
+        for (LifeCycleId lifeCycle{0}; lifeCycle < bypassedToDisk.size(); ++lifeCycle)
+        {
+            auto& bypassed = bypassedToDisk.at(lifeCycle);
+            if (!bypassed.empty())
+            {
+                auto& fallen = fallenPages.at(lifeCycle);
+                fallen.insert(
+                    fallen.end(), std::make_move_iterator(bypassed.begin()), std::make_move_iterator(bypassed.end()));
+                bypassed.clear();
+            }
+        }
         sortFallenPagesByPriority(fallenPages);
         _prepareFreeSlots(goals, lvlId + 1, fallenPages, keepAlive, migrationRecorder, dropRecorder, localityDomainId);
     }
@@ -4321,6 +4388,17 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         }
     }
     rescheduleEvictedPagesOnFailure.cancel();
+    if (!reclaimedBypassed.empty())
+    {
+        if (dropRecorder)
+        {
+            dropRecorder(reclaimedBypassed, kHotLevel);
+        }
+        for (auto const& page : reclaimedBypassed)
+        {
+            recordDroppedPage(*page);
+        }
+    }
     if (dropRecorder)
         for (auto const& pages : belowOffloadThreshold)
             if (!pages.empty())
