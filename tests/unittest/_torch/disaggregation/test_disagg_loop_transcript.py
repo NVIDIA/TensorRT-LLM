@@ -238,7 +238,7 @@ _SCHEDULE_HEAD = [
     ("handle_errors_synced",),
     ("start_deferred_gen_receives",),
     ("prepare_context_schedulable", []),
-    ("poll_gen_transfers",),
+    ("poll_gen_transfers", "batch_full=None"),
     ("check_transfer_timeouts",),
     ("admit", []),
     ("align_gen_admission_across_cp", []),
@@ -493,7 +493,7 @@ def test_overlap_kv_events_keep_adp_collectives_aligned(
         }
         executor._enqueue_responses = lambda responses: calls.append(("enqueue_responses",))
 
-        def handle_responses(*, emit_first_iter: bool) -> list:
+        def handle_responses(*, emit_first_iter: bool, include_latest_logits: bool = False) -> list:
             executor._enqueue_responses([])
             return []
 

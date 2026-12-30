@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import PagePriorityCallback
     from tensorrt_llm.runtime.kv_cache_manager_v2 import TokenIdExt
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer as LegacyDeviceCopyBuffer
 from tensorrt_llm._torch import virtual_memory
 from tensorrt_llm._torch.attention.backends.fp4_mla import (
     FP4_MLA_ATTENTION_BACKEND_ENV,
@@ -2339,7 +2338,9 @@ def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch,
     mgr = object.__new__(CppMambaHybridCacheManager)
     mgr.local_num_mamba_layers = 1
     mgr._use_replay_state_update = replay
-    mgr._dummy_request_mask_buffer = LegacyDeviceCopyBuffer(torch.tensor([False, True]))
+    mgr._dummy_request_mask_buffer = DeviceCopyBuffer(
+        torch.tensor([False, True]), site=CopySite.RECURRENT_DUMMY_MASK
+    )
     mgr.prev_num_accepted_tokens = torch.tensor([13, 7], dtype=torch.int32)
     mgr.cache_buf_idx = torch.tensor([1, 0], dtype=torch.int32)
     mgr.replay_step_width = 4
@@ -2364,7 +2365,9 @@ def test_cpp_hybrid_replay_bookkeeping_is_fused_into_conv_promotion(monkeypatch,
     )
 
     if not hasattr(mgr, "_dummy_request_mask"):
-        mgr._dummy_request_mask_buffer = LegacyDeviceCopyBuffer(torch.zeros(64, dtype=torch.bool))
+        mgr._dummy_request_mask_buffer = DeviceCopyBuffer(
+            torch.zeros(64, dtype=torch.bool), site=CopySite.RECURRENT_DUMMY_MASK
+        )
     mgr.update_mamba_states(
         (SimpleNamespace(num_seqs=2, num_contexts=0)),
         torch.tensor([3, 2], dtype=torch.int32),
@@ -4184,7 +4187,9 @@ def test_cpp_hybrid_state_indices_skip_context_placeholders(
     mgr.recurrent_states_pool_index = 0
     mgr.blocks_per_window = {LinearCacheType.RECURRENT_STATES.value: (1264, 0)}
     mgr._host_state_indices = torch.zeros(1, dtype=torch.int32)
-    mgr._state_indices_buffer = LegacyDeviceCopyBuffer(torch.zeros(1, dtype=torch.int32))
+    mgr._state_indices_buffer = DeviceCopyBuffer(
+        torch.zeros(1, dtype=torch.int32), site=CopySite.RECURRENT_STATE_INDICES
+    )
     mgr._row_indices = torch.arange(1, dtype=torch.long)
     mgr._request_id_to_state_index = {}
     mgr._request_id_to_is_dummy = {}

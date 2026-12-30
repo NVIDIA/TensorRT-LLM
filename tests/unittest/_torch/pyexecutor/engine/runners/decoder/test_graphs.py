@@ -132,6 +132,27 @@ def test_context_promotion_follows_the_cache_capability(promotes: bool) -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("keeps_recurrent_state", [False, True])
+def test_context_promotion_skips_recurrent_caches(keeps_recurrent_state: bool) -> None:
+    """A recurrent cache keeps final contexts as contexts, even if the model has no flag."""
+    graphs = decoder_graphs(decoder_config(), model=torch.nn.Identity())
+    graphs.cuda_graph_runner.enabled = True
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [_make_request_stub(10, prompt_len=1)]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        SimpleNamespace(context_swa_layer_limit=None, keeps_recurrent_state=keeps_recurrent_state),
+        enable_spec_decode=False,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    assert promoted_ids == (frozenset() if keeps_recurrent_state else frozenset({10}))
+    assert (graph_batch is batch) is keeps_recurrent_state
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("model_kind", ["plain", "qwen3-next", "qwen3.5-vl", "qwen4-exp"])
 def test_zero_draft_context_promotion_preserves_gdn_state_reset(model_kind: str) -> None:
     from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5VLModel
@@ -164,6 +185,72 @@ def test_zero_draft_context_promotion_preserves_gdn_state_reset(model_kind: str)
         batch,
         SimpleNamespace(context_swa_layer_limit=None),
         enable_spec_decode=True,
+        runtime_draft_len=0,
+        ced_enabled=False,
+    )
+
+    blocked = model_kind != "plain"
+    assert promoted_ids == (frozenset() if blocked else frozenset({10}))
+    assert (graph_batch is batch) is blocked
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("prompt_len", [1, 4], ids=["fresh", "cached"])
+@pytest.mark.parametrize("zero_draft_spec", [False, True], ids=["no-spec", "zero-draft-mtp"])
+@pytest.mark.parametrize(
+    "model_kind",
+    ["plain", "nemotron-h", "kimi-linear", "kimi-k3-vl", "glm5-next", "glm5-next-vl"],
+)
+def test_context_promotion_preserves_recurrent_state_reset(
+    model_kind: str, zero_draft_spec: bool, prompt_len: int
+) -> None:
+    """These models reset a fresh slot's Mamba2 or KDA state only in the context forward.
+
+    A final one-token context row therefore stays a context row. With three cached tokens, a
+    zero-draft KDA MTP replay step would otherwise store a stale prompt-end snapshot. The plain
+    model is the control: its row is promoted.
+    """
+    from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextForCausalLM
+    from tensorrt_llm._torch.models.modeling_glm5_next_vision import Glm5NextVLM
+    from tensorrt_llm._torch.models.modeling_kimi_k3_vl import KimiK3ForConditionalGeneration
+    from tensorrt_llm._torch.models.modeling_kimi_linear import KimiLinearForCausalLM
+    from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHForCausalLM
+
+    text_cls, wrapper_cls = {
+        "plain": (torch.nn.Identity, None),
+        "nemotron-h": (NemotronHForCausalLM, None),
+        "kimi-linear": (KimiLinearForCausalLM, None),
+        "kimi-k3-vl": (KimiLinearForCausalLM, KimiK3ForConditionalGeneration),
+        "glm5-next": (Glm5NextForCausalLM, None),
+        "glm5-next-vl": (Glm5NextForCausalLM, Glm5NextVLM),
+    }[model_kind]
+    text_model = text_cls.__new__(text_cls)
+    torch.nn.Module.__init__(text_model)
+    model: torch.nn.Module = text_model
+    if wrapper_cls is not None:
+        # KimiK3ForConditionalGeneration's `model` property returns `llm.model`.
+        text_model.model = torch.nn.Identity()
+        wrapper = wrapper_cls.__new__(wrapper_cls)
+        torch.nn.Module.__init__(wrapper)
+        wrapper.llm = text_model
+        model = wrapper
+
+    spec_config = (
+        MTPDecodingConfig(max_draft_len=3, draft_len_schedule={1: 3, 2: 0})
+        if zero_draft_spec
+        else None
+    )
+    graphs = decoder_graphs(decoder_config(spec_config=spec_config), model=model)
+    graphs.cuda_graph_runner.enabled = True
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [_make_request_stub(10, prompt_len=prompt_len)]
+    batch.generation_requests = [_make_request_stub(11)]
+
+    graph_batch, promoted_ids = graphs.promote_final_contexts(
+        batch,
+        # The KDA managers promote final contexts unless KDA 2FP4 is on.
+        SimpleNamespace(context_swa_layer_limit=None, promotes_final_contexts=True),
+        enable_spec_decode=zero_draft_spec,
         runtime_draft_len=0,
         ced_enabled=False,
     )

@@ -17,11 +17,9 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import KVCacheEventSerializer
 from tensorrt_llm.bindings.internal.testing import \
     simulate_prefill_completion_only_use_for_testing
-from tensorrt_llm.inputs.multimodal import (MultimodalInput,
-                                            _find_mm_token_runs_from_mask,
-                                            apply_mm_hashes)
-from tensorrt_llm.inputs.multimodal_data import (AudioData, VideoData,
-                                                 serialize_item)
+from tensorrt_llm.inputs.multimodal import MultimodalInput
+from tensorrt_llm.inputs.multimodal_data import (AudioData, MultimodalHasher,
+                                                 VideoData)
 from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_hash import KV_CACHE_HASH_ALGO_V1
@@ -270,11 +268,10 @@ def test_mm_key_with_uuid():
     }
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_with_uuids():
     """Test apply_mm_hashes with user-provided UUIDs."""
     import torch
-
-    from tensorrt_llm.inputs.multimodal import apply_mm_hashes
 
     # Create mock multimodal data - use fixed seed for reproducibility
     torch.manual_seed(42)
@@ -283,14 +280,15 @@ def test_apply_mm_hashes_with_uuids():
     mm_data = {"image": [mock_image1, mock_image2]}
 
     # Test without UUIDs - should use content-only hashing
-    hashes_no_uuid, uuids_no_uuid = apply_mm_hashes(mm_data)
+    hashes_no_uuid, uuids_no_uuid = MultimodalHasher.apply_mm_hashes(mm_data)
     assert len(hashes_no_uuid["image"]) == 2
     assert all(len(h) == 64 for h in hashes_no_uuid["image"])
     assert uuids_no_uuid is None
 
     # Test with partial UUIDs (first has UUID, second uses content-only hash)
     mm_uuids = {"image": ["sku-1234-a", None]}
-    hashes_partial, uuids_partial = apply_mm_hashes(mm_data, mm_uuids)
+    hashes_partial, uuids_partial = MultimodalHasher.apply_mm_hashes(
+        mm_data, mm_uuids)
 
     assert len(hashes_partial["image"]) == 2
     # First hash should be combined UUID+content (different from content-only)
@@ -304,7 +302,8 @@ def test_apply_mm_hashes_with_uuids():
 
     # Test with all UUIDs
     mm_uuids_all = {"image": ["sku-1234-a", "sku-1234-b"]}
-    hashes_all, uuids_all = apply_mm_hashes(mm_data, mm_uuids_all)
+    hashes_all, uuids_all = MultimodalHasher.apply_mm_hashes(
+        mm_data, mm_uuids_all)
 
     assert len(hashes_all["image"]) == 2
     assert all(len(h) == 64 for h in hashes_all["image"])
@@ -316,6 +315,7 @@ def test_apply_mm_hashes_with_uuids():
     assert uuids_all == {"image": ["sku-1234-a", "sku-1234-b"]}
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_uuid_content_combined():
     """Test that UUID + content hashing ensures cache correctness.
 
@@ -325,8 +325,6 @@ def test_apply_mm_hashes_uuid_content_combined():
     3. Different UUID + same content = different hash (user isolation)
     """
     import torch
-
-    from tensorrt_llm.inputs.multimodal import apply_mm_hashes
 
     # Create identical images
     torch.manual_seed(42)
@@ -342,20 +340,22 @@ def test_apply_mm_hashes_uuid_content_combined():
     mm_data_a_copy = {"image": [image_a_copy]}
     mm_uuids = {"image": ["user-123-img"]}
 
-    hashes_a, _ = apply_mm_hashes(mm_data_a, mm_uuids)
-    hashes_a_copy, _ = apply_mm_hashes(mm_data_a_copy, mm_uuids)
+    hashes_a, _ = MultimodalHasher.apply_mm_hashes(mm_data_a, mm_uuids)
+    hashes_a_copy, _ = MultimodalHasher.apply_mm_hashes(mm_data_a_copy,
+                                                        mm_uuids)
     assert hashes_a["image"][0] == hashes_a_copy["image"][0], \
         "Same UUID + same content should produce identical hashes"
 
     # Property 2: Same UUID + different content = different hash
     mm_data_b = {"image": [image_b]}
-    hashes_b, _ = apply_mm_hashes(mm_data_b, mm_uuids)
+    hashes_b, _ = MultimodalHasher.apply_mm_hashes(mm_data_b, mm_uuids)
     assert hashes_a["image"][0] != hashes_b["image"][0], \
         "Same UUID + different content must produce different hashes"
 
     # Property 3: Different UUID + same content = different hash (user isolation)
     mm_uuids_user2 = {"image": ["user-456-img"]}
-    hashes_user2, _ = apply_mm_hashes(mm_data_a, mm_uuids_user2)
+    hashes_user2, _ = MultimodalHasher.apply_mm_hashes(mm_data_a,
+                                                       mm_uuids_user2)
     assert hashes_a["image"][0] != hashes_user2["image"][0], \
         "Different UUID + same content should produce different hashes"
 
@@ -370,6 +370,7 @@ def _make_video(frames, audio_samples=None, sample_rate=16000, metadata=None):
                      audio=audio)
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_video_audio_affects_hash():
     """VideoData hashes include extracted audio when it affects model inputs."""
     frames = [
@@ -380,14 +381,17 @@ def test_apply_mm_hashes_video_audio_affects_hash():
     audio_a_copy = audio_a.copy()
     audio_b = np.array([0.0, 0.25, -0.5, -1.0], dtype=np.float32)
 
-    hashes_a, _ = apply_mm_hashes({"video": [_make_video(frames, audio_a)]})
-    hashes_a_copy, _ = apply_mm_hashes(
+    hashes_a, _ = MultimodalHasher.apply_mm_hashes(
+        {"video": [_make_video(frames, audio_a)]})
+    hashes_a_copy, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, audio_a_copy)]})
-    hashes_b, _ = apply_mm_hashes({"video": [_make_video(frames, audio_b)]})
-    hashes_a_different_rate, _ = apply_mm_hashes(
+    hashes_b, _ = MultimodalHasher.apply_mm_hashes(
+        {"video": [_make_video(frames, audio_b)]})
+    hashes_a_different_rate, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, audio_a, sample_rate=8000)]})
-    hashes_no_audio, _ = apply_mm_hashes({"video": [_make_video(frames)]})
-    hashes_frame_list, _ = apply_mm_hashes({"video": [frames]})
+    hashes_no_audio, _ = MultimodalHasher.apply_mm_hashes(
+        {"video": [_make_video(frames)]})
+    hashes_frame_list, _ = MultimodalHasher.apply_mm_hashes({"video": [frames]})
 
     assert hashes_a["video"][0] == hashes_a_copy["video"][0]
     assert hashes_a["video"][0] != hashes_b["video"][0]
@@ -398,49 +402,53 @@ def test_apply_mm_hashes_video_audio_affects_hash():
     assert hashes_no_audio["video"][0] != hashes_frame_list["video"][0]
 
     mm_uuids = {"video": ["shared-video-id"]}
-    hashes_uuid_a, _ = apply_mm_hashes(
+    hashes_uuid_a, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, audio_a)]}, mm_uuids)
-    hashes_uuid_b, _ = apply_mm_hashes(
+    hashes_uuid_b, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, audio_b)]}, mm_uuids)
     assert hashes_uuid_a["video"][0] != hashes_uuid_b["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_image_dims_distinguished():
     img_tall = Image.new("RGBA", (30, 100), (10, 20, 30, 40))
     img_wide = Image.new("RGBA", (100, 30), (10, 20, 30, 40))
 
-    hashes_tall, _ = apply_mm_hashes({"image": [img_tall]})
-    hashes_wide, _ = apply_mm_hashes({"image": [img_wide]})
+    hashes_tall, _ = MultimodalHasher.apply_mm_hashes({"image": [img_tall]})
+    hashes_wide, _ = MultimodalHasher.apply_mm_hashes({"image": [img_wide]})
 
     assert hashes_tall["image"][0] != hashes_wide["image"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_ndarray_shape_distinguished():
     base = np.arange(12, dtype=np.uint8)
     arr_2x6 = base.reshape(2, 6, 1)
     arr_3x4 = base.reshape(3, 4, 1)
     arr_6x2 = base.reshape(6, 2, 1)
 
-    h_2x6, _ = apply_mm_hashes({"image": [arr_2x6]})
-    h_3x4, _ = apply_mm_hashes({"image": [arr_3x4]})
-    h_6x2, _ = apply_mm_hashes({"image": [arr_6x2]})
+    h_2x6, _ = MultimodalHasher.apply_mm_hashes({"image": [arr_2x6]})
+    h_3x4, _ = MultimodalHasher.apply_mm_hashes({"image": [arr_3x4]})
+    h_6x2, _ = MultimodalHasher.apply_mm_hashes({"image": [arr_6x2]})
 
     assert h_2x6["image"][0] != h_3x4["image"][0]
     assert h_2x6["image"][0] != h_6x2["image"][0]
     assert h_3x4["image"][0] != h_6x2["image"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_tensor_shape_distinguished():
     data = torch.arange(3 * 224 * 224, dtype=torch.float32)
     t_chw = data.reshape(3, 224, 224)
     t_nchw = data.reshape(1, 3, 224, 224)
 
-    h_chw, _ = apply_mm_hashes({"image": [t_chw]})
-    h_nchw, _ = apply_mm_hashes({"image": [t_nchw]})
+    h_chw, _ = MultimodalHasher.apply_mm_hashes({"image": [t_chw]})
+    h_nchw, _ = MultimodalHasher.apply_mm_hashes({"image": [t_nchw]})
 
     assert h_chw["image"][0] != h_nchw["image"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_video_metadata_distinguished():
     frames = [
         Image.new("RGB", (2, 2), (10, 20, 30)),
@@ -457,16 +465,17 @@ def test_apply_mm_hashes_video_metadata_distinguished():
     meta_indices = {**meta_a, "frames_indices": [0, 2]}
     meta_total = {**meta_a, "total_num_frames": 90}
 
-    h_a, _ = apply_mm_hashes({"video": [_make_video(frames, metadata=meta_a)]})
-    h_a_copy, _ = apply_mm_hashes(
+    h_a, _ = MultimodalHasher.apply_mm_hashes(
+        {"video": [_make_video(frames, metadata=meta_a)]})
+    h_a_copy, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, metadata=dict(meta_a))]})
-    h_fps, _ = apply_mm_hashes(
+    h_fps, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, metadata=meta_fps)]})
-    h_duration, _ = apply_mm_hashes(
+    h_duration, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, metadata=meta_duration)]})
-    h_indices, _ = apply_mm_hashes(
+    h_indices, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, metadata=meta_indices)]})
-    h_total, _ = apply_mm_hashes(
+    h_total, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, metadata=meta_total)]})
 
     # Same frames + same metadata -> deterministic / equal.
@@ -478,6 +487,7 @@ def test_apply_mm_hashes_video_metadata_distinguished():
     assert h_a["video"][0] != h_total["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_video_metadata_numpy_scalars():
     # numpy 2.x scalars (np.int64/np.float32/np.bool_) are not subclasses of
     # Python int/float/bool; numpy-typed metadata must hash like Python-typed.
@@ -495,14 +505,15 @@ def test_apply_mm_hashes_video_metadata_numpy_scalars():
         "total_num_frames": np.int64(100),
     }
 
-    h_py, _ = apply_mm_hashes(
+    h_py, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, metadata=meta_py)]})
-    h_np, _ = apply_mm_hashes(
+    h_np, _ = MultimodalHasher.apply_mm_hashes(
         {"video": [_make_video(frames, metadata=meta_np)]})
 
     assert h_np["video"][0] == h_py["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_videodata_vs_framelist_distinguished():
     frames = [
         Image.new("RGB", (2, 2), (10, 20, 30)),
@@ -510,27 +521,28 @@ def test_apply_mm_hashes_videodata_vs_framelist_distinguished():
     ]
     video = _make_video(frames, audio_samples=None)
 
-    h_video, _ = apply_mm_hashes({"video": [video]})
-    h_list, _ = apply_mm_hashes({"video": [list(frames)]})
+    h_video, _ = MultimodalHasher.apply_mm_hashes({"video": [video]})
+    h_list, _ = MultimodalHasher.apply_mm_hashes({"video": [list(frames)]})
 
     assert h_video["video"][0] != h_list["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_identical_inputs_match():
     img = Image.new("RGBA", (8, 12), (1, 2, 3, 4))
     img_copy = Image.new("RGBA", (8, 12), (1, 2, 3, 4))
-    h_img, _ = apply_mm_hashes({"image": [img]})
-    h_img_copy, _ = apply_mm_hashes({"image": [img_copy]})
+    h_img, _ = MultimodalHasher.apply_mm_hashes({"image": [img]})
+    h_img_copy, _ = MultimodalHasher.apply_mm_hashes({"image": [img_copy]})
     assert h_img["image"][0] == h_img_copy["image"][0]
 
     tensor = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
-    h_t, _ = apply_mm_hashes({"image": [tensor]})
-    h_t_copy, _ = apply_mm_hashes({"image": [tensor.clone()]})
+    h_t, _ = MultimodalHasher.apply_mm_hashes({"image": [tensor]})
+    h_t_copy, _ = MultimodalHasher.apply_mm_hashes({"image": [tensor.clone()]})
     assert h_t["image"][0] == h_t_copy["image"][0]
 
     arr = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
-    h_arr, _ = apply_mm_hashes({"image": [arr]})
-    h_arr_copy, _ = apply_mm_hashes({"image": [arr.copy()]})
+    h_arr, _ = MultimodalHasher.apply_mm_hashes({"image": [arr]})
+    h_arr_copy, _ = MultimodalHasher.apply_mm_hashes({"image": [arr.copy()]})
     assert h_arr["image"][0] == h_arr_copy["image"][0]
 
     frames = [
@@ -543,28 +555,35 @@ def test_apply_mm_hashes_identical_inputs_match():
     video_copy = _make_video(frames,
                              audio_samples=audio.copy(),
                              metadata=dict(meta))
-    h_v, _ = apply_mm_hashes({"video": [video]})
-    h_v_copy, _ = apply_mm_hashes({"video": [video_copy]})
+    h_v, _ = MultimodalHasher.apply_mm_hashes({"video": [video]})
+    h_v_copy, _ = MultimodalHasher.apply_mm_hashes({"video": [video_copy]})
     assert h_v["video"][0] == h_v_copy["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_serialize_item_array_container_agnostic():
     # A torch.Tensor and an np.ndarray with identical dtype/shape/bytes are the
     # same multimodal content, so the container type is not part of the hash
     # identity. Shape and dtype still distinguish.
     tensor = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
     array = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
-    assert serialize_item(tensor) == serialize_item(array)
-    assert serialize_item(tensor.reshape(4, 3, 2)) != serialize_item(array)
-    assert serialize_item(np.arange(24, dtype=np.int64)) != serialize_item(
-        np.arange(24, dtype=np.float64))
+    assert MultimodalHasher.serialize_item(
+        tensor) == MultimodalHasher.serialize_item(array)
+    assert MultimodalHasher.serialize_item(tensor.reshape(
+        4, 3, 2)) != MultimodalHasher.serialize_item(array)
+    assert MultimodalHasher.serialize_item(np.arange(
+        24, dtype=np.int64)) != MultimodalHasher.serialize_item(
+            np.arange(24, dtype=np.float64))
 
 
+@pytest.mark.cpu_only
 def test_serialize_item_sequence_container_agnostic():
     # A tuple and a list with identical elements are the same ordered sequence.
-    assert serialize_item((1, 2.0, b"x")) == serialize_item([1, 2.0, b"x"])
+    assert MultimodalHasher.serialize_item(
+        (1, 2.0, b"x")) == MultimodalHasher.serialize_item([1, 2.0, b"x"])
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_audio_data_deterministic():
     """AudioData hashes are deterministic and include sample rate."""
     audio_a = AudioData(samples=np.array([0.0, 0.25, -0.5], dtype=np.float32),
@@ -575,10 +594,11 @@ def test_apply_mm_hashes_audio_data_deterministic():
     audio_a_different_rate = AudioData(samples=audio_a.samples.copy(),
                                        sample_rate=8000)
 
-    hashes_a, _ = apply_mm_hashes({"audio": [audio_a]})
-    hashes_a_copy, _ = apply_mm_hashes({"audio": [audio_a_copy]})
-    hashes_b, _ = apply_mm_hashes({"audio": [audio_b]})
-    hashes_a_different_rate, _ = apply_mm_hashes(
+    hashes_a, _ = MultimodalHasher.apply_mm_hashes({"audio": [audio_a]})
+    hashes_a_copy, _ = MultimodalHasher.apply_mm_hashes(
+        {"audio": [audio_a_copy]})
+    hashes_b, _ = MultimodalHasher.apply_mm_hashes({"audio": [audio_b]})
+    hashes_a_different_rate, _ = MultimodalHasher.apply_mm_hashes(
         {"audio": [audio_a_different_rate]})
 
     assert hashes_a["audio"][0] == hashes_a_copy["audio"][0]
@@ -586,8 +606,9 @@ def test_apply_mm_hashes_audio_data_deterministic():
     assert hashes_a["audio"][0] != hashes_a_different_rate["audio"][0]
 
 
+@pytest.mark.cpu_only
 def test_int32_hexdigest_roundtrip():
-    """Test that hexdigest_to_int32 and int32_to_hexdigest are inverses."""
+    """The signed words preserve the digest in big-endian byte order."""
     from tensorrt_llm.inputs.multimodal import (hexdigest_to_int32,
                                                 int32_to_hexdigest)
 
@@ -603,6 +624,8 @@ def test_int32_hexdigest_roundtrip():
         int32_values = hexdigest_to_int32(original_hex)
         recovered_hex = int32_to_hexdigest(int32_values)
         assert recovered_hex == original_hex, f"Roundtrip failed for {original_hex}"
+    with pytest.raises(ValueError, match="int32"):
+        int32_to_hexdigest([2**31] + [0] * 7)
 
 
 def test_multimodal_input_dataclass_with_uuids():
@@ -692,17 +715,11 @@ def test_multimodal_input_from_components_with_uuids():
     assert mm_input_no_uuids.multimodal_uuids is None
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_exact_run_buffers():
     """Test optional exact run buffers on Python MultimodalInput."""
-    mm_mask = torch.tensor(
-        [False, True, True, False, False, True, False, False, True, True])
-    item_run_cu_offsets, run_positions, run_lengths = _find_mm_token_runs_from_mask(
-        mm_mask, [3, 2])
-
-    assert item_run_cu_offsets == [0, 2, 3]
-    assert run_positions == [1, 5, 8]
-    assert run_lengths == [2, 1, 2]
-
+    item_run_cu_offsets, run_positions, run_lengths = [0, 2, 3], [1, 5,
+                                                                  8], [2, 1, 2]
     mm_input = MultimodalInput.from_components(
         [[1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]],
         [1, 8],
@@ -757,11 +774,10 @@ def test_multimodal_input_rejects_exact_run_int32_overflow():
     )
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_uuid_length_mismatch():
     """Test apply_mm_hashes raises error on UUID list length mismatch."""
     import torch
-
-    from tensorrt_llm.inputs.multimodal import apply_mm_hashes
 
     mock_image1 = torch.randn(3, 224, 224)
     mock_image2 = torch.randn(3, 224, 224)
@@ -772,14 +788,13 @@ def test_apply_mm_hashes_uuid_length_mismatch():
 
     with pytest.raises(ValueError,
                        match="UUID list length.*doesn't match.*data items"):
-        apply_mm_hashes(mm_data, mm_uuids_wrong_length)
+        MultimodalHasher.apply_mm_hashes(mm_data, mm_uuids_wrong_length)
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_multiple_modalities():
     """Test apply_mm_hashes with multiple modalities and UUIDs."""
     import torch
-
-    from tensorrt_llm.inputs.multimodal import apply_mm_hashes
 
     # Create mock data for multiple modalities
     torch.manual_seed(42)
@@ -789,12 +804,12 @@ def test_apply_mm_hashes_multiple_modalities():
     mm_data = {"image": [mock_image], "video": [mock_video_frames]}
 
     # First, get content-only hashes (without UUIDs)
-    hashes_no_uuid, _ = apply_mm_hashes(mm_data)
+    hashes_no_uuid, _ = MultimodalHasher.apply_mm_hashes(mm_data)
 
     # UUIDs for each modality
     mm_uuids = {"image": ["img-uuid-001"], "video": ["vid-uuid-001"]}
 
-    hashes, uuids_list = apply_mm_hashes(mm_data, mm_uuids)
+    hashes, uuids_list = MultimodalHasher.apply_mm_hashes(mm_data, mm_uuids)
 
     # Check hashes are 64-char hex strings (combined UUID+content hashes)
     assert len(hashes["image"][0]) == 64

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
-from ..pyexecutor.config_utils import is_glm5_next, match_nemotron_h_layer_types
+from ..pyexecutor.config_utils import match_nemotron_h_layer_types
 from ..pyexecutor.sampler import TorchSampler
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
 from ..speculative.interface import SpecMetadata
@@ -786,17 +786,22 @@ def update_spec_config_from_draft_model_config(spec_config,
     spec_config._num_draft_hidden_layers = num_layers
 
 
-def get_spec_worker(spec_config,
-                    model_config,
-                    mapping,
-                    use_separate_draft_kv_cache: bool = False,
-                    key_exchange=None,
-                    spec_decode_fast_paths: bool = False):
+def get_spec_worker(
+        spec_config,
+        model_config,
+        mapping,
+        use_separate_draft_kv_cache: bool = False,
+        key_exchange=None,
+        spec_decode_fast_paths: bool = False,
+        *,
+        standalone_dspark_worker_cls: Optional[type[DSparkWorker]] = None):
     """The one-engine worker of spec_config. key_exchange: the TP key
     exchange (ll_exchange.TPKeyExchange) the linear Eagle3 / MTP-Eagle
     worker samples vocabulary-sharded logits with, or None.
     spec_decode_fast_paths: the model takes the one-engine speculative fast
-    paths (SpecDecOneEngineForCausalLM.spec_decode_fast_paths)."""
+    paths (SpecDecOneEngineForCausalLM.spec_decode_fast_paths).
+    standalone_dspark_worker_cls: the target's worker for a standalone
+    DSpark checkpoint. Other worker selections are unchanged."""
     spec_dec_mode = spec_config.spec_dec_mode
     if spec_dec_mode.is_mtp_vanilla():
         return MTPWorker(spec_config,
@@ -846,7 +851,8 @@ def get_spec_worker(spec_config,
                                          use_separate_draft_kv_cache)
             return DSv4DSparkWorker(spec_config, mapping,
                                     use_separate_draft_kv_cache)
-        return DSparkWorker(spec_config, mapping, use_separate_draft_kv_cache)
+        worker_cls = standalone_dspark_worker_cls or DSparkWorker
+        return worker_cls(spec_config, mapping, use_separate_draft_kv_cache)
     if spec_dec_mode.is_sa():
         return SAWorker(spec_config, model_config, mapping)
     if spec_dec_mode.is_draft_target_one_model():
@@ -911,10 +917,9 @@ def get_draft_kv_for_metadata(spec_config, resource_manager):
         return draft
     target = resource_manager.get_resource_manager(
         ResourceManagerType.KV_CACHE_MANAGER)
-    if getattr(target, "holds_draft_layers", False) is True:
-        return None
     get_view = getattr(target, "get_draft_kv_cache_view", None)
-    return get_view() if get_view is not None else None
+    view = get_view() if get_view is not None else None
+    return None if view is target else view
 
 
 def update_spec_config_from_model_config(spec_config,
@@ -923,7 +928,8 @@ def update_spec_config_from_model_config(spec_config,
     from tensorrt_llm.llmapi.llm_args import (MTPDecodingConfig,
                                               _MTPDraftCheckpointType)
 
-    from ..models.modeling_utils import (resolve_language_model_config,
+    from ..models.modeling_utils import (resolve_allows_separate_draft_kv_cache,
+                                         resolve_language_model_config,
                                          resolve_num_mtp_layers)
     if not isinstance(spec_config, MTPDecodingConfig):
         return
@@ -933,11 +939,8 @@ def update_spec_config_from_model_config(spec_config,
             and architectures[0] in _GEMMA4_SHARED_KV_TARGET_ARCHITECTURES):
         spec_config._use_shared_kv_cache = (
             spec_config.spec_dec_mode.is_mtp_eagle_one_model())
-    if is_glm5_next(model_config):
-        # The glm_kpool slot tables live in the recurrent metadata and are not
-        # switched by draft_kv_cache_context. Keep the MTP layers in the
-        # target KV cache manager so that one table is valid for both target
-        # and draft layers.
+    if not resolve_allows_separate_draft_kv_cache(model_config,
+                                                  target_model_cls):
         spec_config._allow_separate_draft_kv_cache = False
 
     # The target implementation owns the contract for its MTP drafter. Some one-model MTP

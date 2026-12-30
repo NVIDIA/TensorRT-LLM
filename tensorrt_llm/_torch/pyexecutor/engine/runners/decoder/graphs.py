@@ -6,6 +6,7 @@
 import contextlib
 import functools
 import os
+import types
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Protocol
@@ -41,12 +42,14 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     KVCacheManager,
     ResourceManager,
     ResourceManagerType,
+    cache_keeps_recurrent_state,
 )
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
 from tensorrt_llm._torch.pyexecutor.sampler import SampleStateTensors
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import RemoteTailPhase
+from tensorrt_llm._torch.pyexecutor.steady_graph import SteadyStage
 from tensorrt_llm._torch.speculative import (
     SpecMetadata,
     prepare_attn_metadata_for_draft_replay,
@@ -82,6 +85,57 @@ if TYPE_CHECKING:
 # CUDA graphs; the short prefill iterations these graphs speed up rarely
 # schedule more, and their breaks run eagerly.
 _BREAK_GRAPH_NUM_CONTEXTS = (1, 2)
+
+
+def _steady_program(model: torch.nn.Module) -> bool:
+    """Only the stock V4.1 DSpark path manages its sampling state outside Torch replay."""
+    if type(model).__module__ != "tensorrt_llm._torch.models.modeling_deepseekv41":
+        return False
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41ForCausalLM
+    from tensorrt_llm._torch.models.modeling_dspark_v41 import DSv41DSparkForCausalLM
+    from tensorrt_llm._torch.pyexecutor.forward_hot_reload import ADAPTER_ENV
+    from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
+
+    return (
+        type(model) is DeepseekV41ForCausalLM
+        and type(getattr(model, "draft_model", None)) is DSv41DSparkForCausalLM
+        and type(getattr(model, "spec_worker", None)) is DSv41DSparkWorker
+        and not os.environ.get(ADAPTER_ENV)
+    )
+
+
+def _has_native_forward(module: torch.nn.Module) -> bool:
+    """Accept the class method, including the eager NCCL window scope around it."""
+    if "forward" not in vars(module):
+        return True
+    from tensorrt_llm._torch import nccl_window_tensor_scope
+
+    forward = vars(module)["forward"]
+    if isinstance(forward, types.FunctionType) and forward.__globals__ is vars(
+        nccl_window_tensor_scope
+    ):
+        forward = getattr(forward, "__wrapped__", None)
+    return (
+        isinstance(forward, types.MethodType)
+        and forward.__self__ is module
+        and forward.__func__ is type(module).forward
+    )
+
+
+def _allow_steady_capture(model: torch.nn.Module, metadata: AttentionMetadata) -> bool:
+    # Raw graph launches bypass Torch's per-replay generator updates. A custom
+    # forward or hook may use a generator even if it inherits the Engram hook.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+
+    if type(metadata) is not CSA2TrtllmMetadata or not _steady_program(model):
+        return False
+    hooks = torch.nn.modules.module
+    if hooks._global_forward_hooks or hooks._global_forward_pre_hooks:
+        return False
+    return all(
+        _has_native_forward(module) and not module._forward_hooks and not module._forward_pre_hooks
+        for module in model.modules()
+    )
 
 
 def _skip_warmup_pass_requested() -> bool:
@@ -315,6 +369,11 @@ class DecoderCudaGraphs:
         self._config = config
         self.mapping = mapping
         self.model = model
+        # Decide before the input preparer warms the optional staging variants.
+        if _steady_program(model):
+            cuda_graph_runner.steady_program = (
+                config.steady_decode_prepare and not config.guided_decoding_enabled
+            )
         self.sparse_attention_config = sparse_attention_config
         self._metrics = metrics
         self._dummy_requests = dummy_requests
@@ -829,6 +888,9 @@ class DecoderCudaGraphs:
             # a fresh final-context row would skip its cache-slot reset.
             and not self._model_uses_ple_recurrent_state
             and not self._model_resets_recurrent_state_in_context
+            # Only the context forward sets up a recurrent cache's state for a
+            # final context. This also covers Modeling V2 targets without the flag.
+            and not cache_keeps_recurrent_state(kv_cache_manager)
             and self.mapping.cp_size == 1
             # Promoted rows are re-sorted by domain with the generation rows,
             # while sampling still walks the semantic batch in its own order.
@@ -872,7 +934,11 @@ class DecoderCudaGraphs:
         ``llm``.
         """
         model = getattr(self.model, "_orig_mod", self.model)
-        causal_lm = getattr(get_top_level_model(model), "llm", model)
+        # Check ``llm`` first: a wrapper whose ``model`` property returns the text
+        # model (KimiK3ForConditionalGeneration) would unwrap past it.
+        causal_lm = getattr(model, "llm", None)
+        if causal_lm is None:
+            causal_lm = getattr(get_top_level_model(model), "llm", model)
         return bool(getattr(causal_lm, "resets_recurrent_state_in_context", False))
 
     @functools.cached_property
@@ -904,7 +970,7 @@ class DecoderCudaGraphs:
         position_id_offsets: torch.Tensor | None,
         is_dummy: bool = False,
         static_inputs_staged: int = 0,
-        pre_replay_staged: bool = False,
+        pre_replay_staged: bool | SteadyStage = False,
     ) -> Any:
         """Run the model by replaying the graph for ``key``, capturing it first if needed.
 
@@ -947,9 +1013,13 @@ class DecoderCudaGraphs:
         position_id_offsets: torch.Tensor | None,
         is_dummy: bool = False,
         static_inputs_staged: int = 0,
-        pre_replay_staged: bool = False,
+        pre_replay_staged: bool | SteadyStage = False,
     ) -> Any:
         breakable_runner = self.breakable_cuda_graph_runner
+        needs_capture = key is not None and self.cuda_graph_runner.needs_capture(key)
+        if (key is None or needs_capture) and isinstance(pre_replay_staged, SteadyStage):
+            # The previously selected capture is no longer available.
+            pre_replay_staged.eager()
         if key is None:
             num_tokens = inputs["input_ids"].shape[0]
             can_run_breakable_graph = (
@@ -966,7 +1036,6 @@ class DecoderCudaGraphs:
                 outputs = run_model(inputs)
         else:
             capture_outputs = None
-            needs_capture = self.cuda_graph_runner.needs_capture(key)
             if needs_capture:
 
                 def capture_model(model_inputs: dict[str, Any]) -> Any:
@@ -982,6 +1051,12 @@ class DecoderCudaGraphs:
                     # Serving replays the timeouts current at capture.
                     capture_scope=functools.partial(moe_comm_serving_timeouts, quiet=True),
                     record_tensor_ptrs=self._capturing_in_one_pass,
+                    allow_steady=(
+                        self._inputs is not None
+                        and self.cuda_graph_runner.keep_steady_graphs is True
+                        and self._inputs.guided_decoder is None
+                        and _allow_steady_capture(self.model, attn_metadata)
+                    ),
                     can_capture=lambda: self._agreement.agree_flag(
                         attn_metadata.is_cuda_graph_capture_ready()
                     ),
