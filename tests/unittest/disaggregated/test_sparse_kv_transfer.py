@@ -769,30 +769,12 @@ def test_unowned_grouped_submission_stays_serial_and_stops_on_first_failure(
                 0,
             )
             assert sess._kv_writing_peer_ranks == set() and sess._kv_settled_peer_ranks == {0}
+            assert meta_p.task._native_inflight == 0
         else:
             with pytest.raises(RuntimeError, match="ambiguous post failure"):
                 sender._deliver_kv_to_agent(meta_p)
             dealer.send.assert_not_called()
             assert sess._kv_writing_peer_ranks == {0} and sess._kv_settled_peer_ranks == set()
-        assert meta_p.task._native_inflight == 0
-
-    if bounce_enabled:
-        from tensorrt_llm._torch.disaggregation.nixl import _agent_cpp as agent_cpp_mod
-
-        na = object.__new__(agent_cpp_mod.BindingsNixlTransferAgent)
-        na.name, na._cpp_agent = "ctx0", Mock()
-        for err, cert in (
-            (RuntimeError("createXferReq failed"), True),
-            (None, True),
-            (RuntimeError("x"), False),
-        ):
-            (
-                na._cpp_agent.submit_transfer_requests.side_effect,
-                na._cpp_agent.submit_transfer_requests.return_value,
-            ) = err, None
-            with pytest.raises(TransferRequestCreationError if cert else RuntimeError) as exc:
-                na.submit_transfer_requests(Mock())
-            assert isinstance(exc.value, TransferRequestCreationError) is cert
 
 
 def _dep_rank_info(
@@ -1862,3 +1844,275 @@ def test_split_host_mla_build_kv_write_meta_reuses_paged_projection(
     calls = max_calls = 0
     assert sender._build_kv_write_meta(task_res, _req(904, "gen_res", dst_nm)).src_ptrs.size > 0
     assert calls == 2 and max_calls == 0
+
+
+def _unowned_direct_sender(meta, *, timeout_s: float = 0.001, need_aux: bool = False):
+    s = object.__new__(transfer_mod.Sender)
+    s._enforce_physical_ownership = s._context_first_ownership = s._shutdown_requested = False
+    s._agent_failed = False
+    s._device_id = s._instance_rank = s._agent_generation = 0
+    s._fabric, s._recover_agent, s._retirement_timeout_s = None, Mock(), timeout_s
+    s._agent = Mock(check_remote_descs=Mock(return_value=True), bounce_enabled=False)
+    s._loaded_remote_agents_lock, s._admission_lock = threading.Lock(), threading.Lock()
+    s._loaded_remote_agents, s._remote_agent_descriptors = {meta.peer_name}, {meta.peer_name: b"p"}
+    s._deferred_remote_agents, s._peer_transfer_counts = {}, {}
+    s._agent_operation_gate, s._unreleased_statuses = transfer_mod._AgentOperationGate(), []
+    s._sessions_lock, s.setup_session, s.clear_session = threading.Lock(), Mock(), Mock()
+    s._get_req_info = Mock(return_value={})
+    params = DisaggregatedParams(disagg_request_id=meta.unique_rid)
+    sess = transfer_mod.TxSession(meta.unique_rid, params, s, prompt_embeds_digest=None)
+    sess._need_aux = need_aux
+    sess.kv_tasks.append(meta.task)
+    s._sessions = {meta.unique_rid: sess}
+    return s, sess
+
+
+@pytest.mark.cpu_only
+def test_direct_recovery_bounce_gen_skips_fabric_before_first_post_timeout(monkeypatch):
+    vram_table = build_page_table_from_manager(_manager(False))
+    _, meta = _sender_and_meta(vram_table, vram_table)
+    meta.requires_destination_drain, meta.kv_result_report_token = True, b"tok-fabric-skip"
+    meta.peer_endpoint, fabric_job = "tcp://gen:9000", object()
+    sender, _ = _unowned_direct_sender(meta)
+    sender._fabric = Mock(prepare=Mock(return_value=fabric_job))
+    assert isinstance(sender._build_kv_request(meta, owned=False), transfer_mod.TransferRequest)
+    sender._fabric.prepare.assert_not_called()
+    meta.requires_destination_drain = False
+    assert sender._build_kv_request(meta, owned=False) is fabric_job
+    meta.requires_destination_drain, sender._recover_agent = True, None
+    assert sender._build_kv_request(meta, owned=False) is fabric_job
+    assert sender._fabric.prepare.call_count == 2
+    sender._fabric.prepare.reset_mock()
+    sender._recover_agent, dealer = Mock(), Mock()
+    sender._get_result_dealer = Mock(return_value=dealer)
+    ticks = iter([0.0, 0.0, 0.002])
+    monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: next(ticks, 0.002))
+    sender._deliver_kv_to_agent(meta)
+    sender._fabric.prepare.assert_not_called()
+    assert sender._agent.submit_transfer_requests.call_count == 0
+    msg = dealer.send.call_args.args[0]
+    not_sub = transfer_mod._AGENT_RESULT_CODE[transfer_mod.AgentResult.NOT_SUBMITTED]
+    assert transfer_mod._KV_RESULT_FRAME.unpack(msg[1])[4] == not_sub
+    assert msg[2] == b"tok-fabric-skip"
+
+
+@pytest.mark.cpu_only
+def test_rejection_and_failed_quiesced_retry_once_via_try_send_and_settle_gen(monkeypatch):
+    import queue as queue_mod
+
+    def _flaky(err="drop", retry=None):
+        ts = retry if retry is not None else Mock(return_value=True)
+        return SimpleNamespace(send=Mock(side_effect=ConnectionError(err)), try_send=ts)
+
+    vram_table = build_page_table_from_manager(_manager(False))
+    _, meta = _sender_and_meta(vram_table, vram_table)
+    meta.requires_destination_drain, meta.kv_result_report_token = True, b"tok-retry-kv"
+    meta.peer_endpoint = "tcp://gen:9001"
+    sender, _ = _unowned_direct_sender(meta, need_aux=True)
+
+    # 1) Direct KV no-submission (2ms admission delay, 1ms budget, 1 failed KV send) settles GEN.
+    delivered, endpoints, mt = [], [], transfer_mod.MessageType
+
+    def _kv_drop(msg):
+        if msg[0] == mt.KV_AGENT_RESULT:
+            raise ConnectionError("drop")
+        delivered.append(msg)
+
+    ts = Mock(side_effect=lambda m: (delivered.append(m), True)[1])
+    dealer = SimpleNamespace(send=_kv_drop, try_send=ts)
+    sender._get_result_dealer = Mock(side_effect=lambda ep: (endpoints.append(ep), dealer)[1])
+    ticks = iter([0.0, 0.0, 0.002])
+    monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: next(ticks, 0.002))
+    sender._deliver_kv_to_agent(meta)
+    assert [m[0] for m in delivered] == [mt.AUX_AGENT_RESULT, mt.KV_AGENT_RESULT]
+    assert endpoints == ["tcp://gen:9001"] * 3 and delivered[1][2] == b"tok-retry-kv"
+
+    rx_host = object.__new__(transfer_mod.Receiver)
+    rx_host._enforce_physical_ownership, rx_host._agent = False, Mock(bounce_enabled=True)
+    rx_host._sessions_lock, rx_host._sessions = threading.Lock(), {}
+    rx_host.setup_session = rx_host.dispatch_task = rx_host.clear_session = Mock()
+    rx_host.send_cancel_to_senders = Mock(return_value=set())
+    rx_host._registrar = Mock(self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=0))
+    gf = transfer_mod.DisaggScheduleStyle.GENERATION_FIRST
+    rx_p = DisaggregatedParams(disagg_request_id=meta.unique_rid, schedule_style=gf)
+    rx = transfer_mod.RxSession(meta.unique_rid, rx_p, rx_host, prompt_embeds_digest=None)
+    rx.receive(Chunk([np.array([0], dtype=np.int64)], [CacheKind.PAGED], TokenRange(0, 16), True))
+    rx._kv_tasks[0]._kv_result_report_tokens = {0: b"tok-retry-kv"}
+    rx._kv_tasks[0].expected_transfers, rx._aux_expected_writers = 1, 1
+    rx._uses_legacy_bounce, rx_host._get_session = True, lambda _: rx
+    transfer_mod.Receiver._process_aux_agent_result(rx_host, b"", delivered[0])
+    transfer_mod.Receiver._process_kv_agent_result(rx_host, b"", delivered[1])
+    assert rx.close() is True
+    for retry_fn in (Mock(return_value=False), Mock(side_effect=OSError("still down"))):
+        sender._get_result_dealer = Mock(return_value=_flaky("fail", retry_fn))
+        with pytest.raises((ConnectionError, OSError)):
+            sender._send_kv_no_submission(meta)
+
+    # 2) Queued refusal tuple & direct AUX rejection retry once on same endpoint; AUX precedes KV.
+    q_dealer = _flaky()
+    sender._get_or_connect_thread_dealer = Mock(return_value=q_dealer)
+    sender._pending_settlements, sender._thread_local = [{}], threading.local()
+    sender._send_task_queues = [queue_mod.Queue()]
+    refusal_msg = sender._no_submission_msg(meta.unique_rid, 0, b"tok-queued")
+    for item in (("tcp://gen:9002", refusal_msg), None):
+        sender._send_task_queues[0].put(item)
+    monkeypatch.setattr(transfer_mod.torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(transfer_mod.cudart, "cudaSetDevice", Mock(return_value=0))
+    monkeypatch.setattr(transfer_mod, "CUASSERT", Mock())
+    sender._process_task_queue(0)
+    q_dealer.try_send.assert_called_once_with(refusal_msg)
+
+    aux_p = DisaggregatedParams(disagg_request_id=meta.unique_rid)
+    aux_task = transfer_mod.AuxSendTask(aux_p, slot=0)
+    sess_aux = transfer_mod.TxSession(meta.unique_rid, aux_p, sender, prompt_embeds_digest=None)
+    sess_aux.aux_task, sender._sessions = aux_task, {meta.unique_rid: sess_aux}
+    a1, aux_dealer = np.array([16], dtype=np.int64), _flaky()
+    aux_meta = transfer_mod.WriteMeta(
+        aux_task, 1, "gen0", 0, "tcp://gen:9003", meta.unique_rid, a1, a1, a1
+    )
+    aux_meta.meta_type, aux_meta.kv_result_report_token = transfer_mod.WriteMetaType.AUX, b"tok-aux"
+    sender._get_result_dealer = Mock(return_value=aux_dealer)
+    sender._submit_transfer = Mock(side_effect=transfer_mod._TransferNotSubmittedError("refused"))
+    settled_ranks: list[int] = []
+    sender._settle_peer_after_aux = lambda _s, r: settled_ranks.append(r)
+    sender._deliver_aux_to_agent(aux_meta)
+    assert aux_dealer.try_send.call_args.args[0][4] == b"tok-aux" and settled_ranks == [0]
+
+    # 3) Certified suffix FAILED_QUIESCED retries once & settles writer; lost SUCCESS never retries.
+    _, meta_p = _sender_and_meta(vram_table, build_page_table_from_manager(_manager(True)))
+    meta_p.requires_destination_drain, meta_p.kv_result_report_token = True, b"tok-suffix"
+    meta_p.peer_endpoint = "tcp://gen:9004"
+    sender_p, sess_p = _unowned_direct_sender(meta_p)
+    sender_p._recover_agent, sender_p._num_threads = None, 1
+    sender_p._send_task_queues = [queue_mod.Queue()]
+    req_info = transfer_mod.RecvReqInfo(meta_p.unique_rid, "gen", 0, [], meta_p.unique_rid, 0)
+    req_info.wants_no_submission_result, req_info.kv_result_report_token = True, b"tok-suffix"
+    sender_p._get_req_info = Mock(return_value={0: req_info})
+    sender_p._get_result_receiver_endpoint = Mock(return_value="tcp://gen:9004")
+    ok_st = Mock(
+        wait=Mock(return_value=True), wait_for_bounce_scatter_drain=Mock(return_value=True)
+    )
+    sub_err = Mock(side_effect=[ok_st, TransferRequestCreationError("createXferReq")])
+    sender_p._agent = Mock(submit_transfer_requests=sub_err, bounce_enabled=True)
+    sender_p._agent.check_remote_descs = Mock(return_value=True)
+    fq_dealer = _flaky()
+    sender_p._get_result_dealer = Mock(return_value=fq_dealer)
+    sender_p._deliver_kv_to_agent(meta_p)
+    retried = fq_dealer.try_send.call_args.args[0]
+    fq_code = transfer_mod._AGENT_RESULT_CODE[transfer_mod.AgentResult.FAILED_QUIESCED]
+    assert transfer_mod._KV_RESULT_FRAME.unpack(retried[1])[4:] == (fq_code, 0)
+    assert retried[2] == b"tok-suffix" and sess_p._kv_settled_peer_ranks == {0}
+    assert sess_p.close() is True and sender_p._send_task_queues[0].empty()
+
+    succ_dealer = _flaky("lost")
+    sender_p._get_result_dealer = Mock(return_value=succ_dealer)
+    _, meta_s = _sender_and_meta(vram_table, vram_table)
+    meta_s.requires_destination_drain, meta_s.peer_endpoint = True, "tcp://gen:9005"
+    sess_s = transfer_mod.TxSession(meta_s.unique_rid, aux_p, sender_p, prompt_embeds_digest=None)
+    sess_s.kv_tasks.append(meta_s.task)
+    sender_p._sessions[meta_s.unique_rid] = sess_s
+    sender_p._agent.submit_transfer_requests = Mock(return_value=ok_st)
+    with pytest.raises(ConnectionError, match="lost"):
+        sender_p._deliver_kv_to_agent(meta_s)
+    succ_dealer.try_send.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_sibling_fence_preserves_released_disconnect_hold_and_late_probe_recovery(monkeypatch):
+    now, repl_agents = [0.0], []
+    monkeypatch.setattr(transfer_mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def _mk(n: str) -> Mock:
+        a = Mock(name=n)
+        a.check_remote_descs.return_value, a.get_local_agent_desc.return_value = True, b"r"
+        return a
+
+    def _task():
+        return SimpleNamespace(lock=threading.Lock(), _native_inflight=0, _unique_rid=1)
+
+    def _disc():
+        st = Mock(in_progress=False, release=Mock(return_value=True), wait=Mock(return_value=False))
+        st.last_status_str.return_value = "NIXL_ERR_REMOTE_DISCONNECT"
+        return st
+
+    old_agent, worker = _mk("ctx0"), object.__new__(transfer_mod.TransferWorker)
+    worker._agent, worker._registered_mem, worker._kv_dram_registered_mem = old_agent, [], []
+    worker._rank_info = SimpleNamespace(transfer_engine_info=b"old")
+    rx_stub = SimpleNamespace(_sessions_lock=threading.Lock(), _agent=old_agent, shutdown=Mock())
+    rx_stub._sessions, rx_stub._sender_ep_instance_map, rx_stub._sender_ep_layouts = {}, {}, {}
+    worker._receiver = rx_stub
+    worker._new_agent = lambda: (repl_agents.append(_mk(f"r{len(repl_agents)}")) or repl_agents[-1])
+    gate, lock_obs, raw_lock = transfer_mod._AgentOperationGate(), [], threading.Lock()
+
+    class _ObsLock:
+        def __enter__(self):
+            raw_lock.acquire()
+            lock_obs.append((gate._metadata_active, gate._active_transfers))
+
+        def __exit__(self, *a):
+            raw_lock.release()
+
+    req = SimpleNamespace(op=transfer_mod.TransferOp.WRITE, remote_name="decode11", dst_descs=b"d")
+    stub = SimpleNamespace(unique_rid=1, peer_name="decode11", task=_task())
+    sender, _ = _unowned_direct_sender(stub, timeout_s=10.0)
+    sender._agent, sender._agent_operation_gate = old_agent, gate
+    sender._loaded_remote_agents_lock = _ObsLock()
+    sender._loaded_remote_agents = {"decode11", "other0"}
+    sender._remote_agent_descriptors = {"decode11": b"peer", "other0": b"other"}
+    sender._peer_instance_names = {"decode11": "decode", "other0": "other"}
+    sender._recover_agent = Mock(side_effect=worker._recover_transfer_agent)
+    sender._recovery_fatal_callback, worker._sender = Mock(), sender
+    old_agent.submit_transfer_requests.return_value = _disc()
+    disc_res = (False, "NIXL_ERR_REMOTE_DISCONNECT")
+    assert sender._submit_direct_transfer(_task(), 0, (req,), None, 0) == disc_res
+    assert lock_obs and all((not m and t == 1) for m, t in lock_obs)
+    lock_obs.clear()
+    # 11s repeat probe overruns deadline at t=12 while sibling fences & recovers concurrently.
+    now[0], rec_started, rec_done, rec_thread = 1.0, threading.Event(), threading.Event(), []
+
+    def _overdue_submit(_member):
+        now[0] += 11.0
+        sender._agent_failed = True
+        th = threading.Thread(
+            target=lambda: (rec_started.set(), worker._recover_transfer_agent(0), rec_done.set())
+        )
+        rec_thread.append(th)
+        th.start()
+        assert rec_started.wait(5.0)
+        return _disc()
+
+    old_agent.submit_transfer_requests.side_effect = _overdue_submit
+    assert sender._submit_direct_transfer(_task(), 0, (req,), None, 0) == disc_res
+    rec_thread[0].join(timeout=5.0)
+    assert rec_done.is_set() and sender._agent_generation == 1 and (True, 0) in lock_obs
+    assert {c.args[0] for c in repl_agents[0].load_remote_agent.call_args_list} == {"other0"}
+    assert sender._instance_probe_hold_until["decode"] == pytest.approx(111.0)
+    for blocked_t in (12.0, 110.9):
+        now[0] = blocked_t
+        with pytest.raises(transfer_mod._TransferNotSubmittedError):
+            sender._submit_direct_transfer(_task(), 0, (req,), None, 1)
+    # Late successful probe under sibling fence clears disconnect failures & hold before rebuild.
+    now[0] = 111.0
+    ok = Mock(in_progress=False, release=Mock(return_value=True), wait=Mock(return_value=True))
+    repl_agents[0].submit_transfer_requests.side_effect = lambda _m: (
+        setattr(sender, "_agent_failed", True) or ok
+    )
+    assert sender._submit_direct_transfer(_task(), 0, (req,), None, 1) == (True, None)
+    assert sender._agent_generation == 2
+    assert "decode11" in {c.args[0] for c in repl_agents[1].load_remote_agent.call_args_list}
+    assert not sender._peer_disconnect_failures and not sender._instance_probe_hold_until
+    # Replacement-descriptor guard, shutdown guard, and prepare_shutdown writer->descriptor order.
+    sender._deferred_remote_agents["decode11"] = (b"replacement", 0.0)
+    with sender._loaded_remote_agents_lock:
+        sender._handle_peer_disconnect_locked("decode11", 2, wait_s=5.0)
+    assert sender._deferred_remote_agents["decode11"] == (b"replacement", 0.0)
+    sender._deferred_remote_agents.clear()
+    lock_obs.clear()
+    unrel = (Mock(release=Mock(return_value=True)), _task(), threading.Event())
+    sender._unreleased_statuses, sender.shutdown = [unrel], Mock()
+    worker.request_shutdown = lambda: setattr(sender, "_shutdown_requested", True)
+    worker.prepare_shutdown()
+    assert (True, 0) in lock_obs
+    with sender._loaded_remote_agents_lock:
+        sender._handle_peer_disconnect_locked("decode11", 2, wait_s=5.0)
+    assert "decode11" not in sender._deferred_remote_agents

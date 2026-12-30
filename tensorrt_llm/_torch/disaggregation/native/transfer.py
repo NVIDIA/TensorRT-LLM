@@ -1269,23 +1269,44 @@ class Sender(SenderBase):
             kv_result_report_token=token,
         )
 
+    def _send_result_frame_with_retry(
+        self,
+        endpoint: Optional[str],
+        message: list[bytes],
+        *,
+        use_thread_dealer: bool = False,
+    ) -> None:
+        get_dealer = (
+            self._get_or_connect_thread_dealer if use_thread_dealer else self._get_result_dealer
+        )
+        try:
+            get_dealer(endpoint).send(message)
+        except Exception:
+            dealer = get_dealer(endpoint)
+            try_send = getattr(dealer, "try_send", None)
+            if callable(try_send) and try_send(message) is True:
+                return
+            raise
+
     def _send_aux_failed(self, write_meta: WriteMeta) -> None:
-        self._get_result_dealer(write_meta.peer_endpoint).send(
+        self._send_result_frame_with_retry(
+            write_meta.peer_endpoint,
             _make_aux_result_msg(
                 self._instance_rank,
                 write_meta.unique_rid,
                 AgentResult.FAILED,
                 kv_result_report_token=write_meta.kv_result_report_token,
-            )
+            ),
         )
 
     def _send_kv_no_submission(self, write_meta: WriteMeta) -> None:
-        self._get_result_dealer(write_meta.peer_endpoint).send(
+        self._send_result_frame_with_retry(
+            write_meta.peer_endpoint,
             self._no_submission_msg(
                 write_meta.unique_rid,
                 write_meta.receiver_slice_id,
                 write_meta.kv_result_report_token,
-            )
+            ),
         )
 
     def _send_peer_no_submission(self, write_meta: WriteMeta, aux_failure: Optional[bool]) -> None:
@@ -1610,7 +1631,7 @@ class Sender(SenderBase):
         *,
         probed_names: Optional[set[str] | frozenset[str]] = None,
     ) -> None:
-        if succeeded_generation != self._agent_generation or self._agent_failed:
+        if succeeded_generation != self._agent_generation or self._shutdown_requested:
             return
         failures = getattr(self, "_peer_disconnect_failures", None)
         heard_seq = getattr(self, "_peer_disconnect_heard_seq", None)
@@ -1685,7 +1706,6 @@ class Sender(SenderBase):
     ) -> None:
         if (
             failed_generation != self._agent_generation
-            or self._agent_failed
             or self._shutdown_requested
             or name in self._deferred_remote_agents
         ):
@@ -1818,8 +1838,8 @@ class Sender(SenderBase):
                     )
 
         with (
-            self._peer_transfers(requests, on_release=finalize_peer_state) as active_probes,
             self._agent_operation_gate.transfer(),
+            self._peer_transfers(requests, on_release=finalize_peer_state) as active_probes,
         ):
             probed_peers.update(active_probes)
             generation = self._agent_generation
@@ -2294,7 +2314,9 @@ class Sender(SenderBase):
                 if isinstance(write_meta, tuple):
                     endpoint, message = write_meta
                     try:
-                        self._get_or_connect_thread_dealer(endpoint).send(message)
+                        self._send_result_frame_with_retry(
+                            endpoint, message, use_thread_dealer=True
+                        )
                     except Exception as e:
                         logger.warning(f"failed to send transfer rejection: {e}")
                     continue
@@ -2468,7 +2490,10 @@ class Sender(SenderBase):
         """The KV write as a fabric job when eligible, else the transfer-agent request.
 
         Fabric writes serve only device-to-device writes of tasks without physical ownership
-        enforcement; every other write keeps the transfer agent.
+        enforcement; every other write keeps the transfer agent. When GEN requires destination
+        drain evidence and this unowned sender uses direct recovery, even a healthy VRAM singleton
+        uses the transfer agent (losing fabric acceleration) so a pre-post refusal cannot report
+        NOT_SUBMITTED after a fabric batch has already written destination bytes.
         """
 
         def make_agent_request():
@@ -2477,6 +2502,10 @@ class Sender(SenderBase):
         if (
             self._fabric is not None
             and not owned
+            and not (
+                getattr(self, "_recover_agent", None) is not None
+                and getattr(write_meta, "requires_destination_drain", False)
+            )
             and len(write_meta.transfer_groups) <= 1
             and all(
                 group.src_memory_type == "VRAM" and group.dst_memory_type == "VRAM"
@@ -2712,7 +2741,10 @@ class Sender(SenderBase):
             return
         tracked = not owned and isinstance(session, TxSession)
         try:
-            self._get_result_dealer(write_meta.peer_endpoint).send(result_msg)
+            if agent_result == AgentResult.FAILED_QUIESCED:
+                self._send_result_frame_with_retry(write_meta.peer_endpoint, result_msg)
+            else:
+                self._get_result_dealer(write_meta.peer_endpoint).send(result_msg)
         except Exception:
             if tracked:
                 # The write itself finished; let cancellation or retirement
@@ -2813,13 +2845,14 @@ class Sender(SenderBase):
                 # eligible claimant. Keep the claim at the send boundary so
                 # duplicate dispatch cannot publish contradictory evidence.
                 if session._claim_aux_terminal_result(write_meta.peer_rank):
-                    self._get_result_dealer(write_meta.peer_endpoint).send(
+                    self._send_result_frame_with_retry(
+                        write_meta.peer_endpoint,
                         _make_aux_result_msg(
                             self._instance_rank,
                             write_meta.unique_rid,
                             AgentResult.FAILED,
                             kv_result_report_token=write_meta.kv_result_report_token,
-                        )
+                        ),
                     )
                 return
             if timer:
@@ -2889,19 +2922,21 @@ class Sender(SenderBase):
                     write_meta, None, bounce_status=pending_bounce_status, session=session
                 )
                 return
-            self._get_result_dealer(write_meta.peer_endpoint).send(
-                _make_aux_result_msg(
-                    self._instance_rank,
-                    write_meta.unique_rid,
-                    agent_result,
-                    kv_result_report_token=write_meta.kv_result_report_token,
-                    first_gen_log_probs=(
-                        getattr(session, "_first_gen_log_probs", None)
-                        if agent_result == AgentResult.SUCCESS
-                        else None
-                    ),
-                )
+            aux_msg = _make_aux_result_msg(
+                self._instance_rank,
+                write_meta.unique_rid,
+                agent_result,
+                kv_result_report_token=write_meta.kv_result_report_token,
+                first_gen_log_probs=(
+                    getattr(session, "_first_gen_log_probs", None)
+                    if agent_result == AgentResult.SUCCESS
+                    else None
+                ),
             )
+            if agent_result == AgentResult.SUCCESS:
+                self._get_result_dealer(write_meta.peer_endpoint).send(aux_msg)
+            else:
+                self._send_result_frame_with_retry(write_meta.peer_endpoint, aux_msg)
             if not owned:
                 self._settle_peer_after_aux(session, write_meta.peer_rank)
 
@@ -7691,8 +7726,8 @@ class TransferWorker:
                 raise TimeoutError("NIXL agent reconstruction exceeded its retirement deadline")
 
         sender, receiver = self._sender, self._receiver
-        # Match registration's lock order: descriptor lock, then writer gate.
-        with sender._loaded_remote_agents_lock, sender._agent_operation_gate.metadata():
+        # Match direct-transfer lock order: writer gate, then descriptor lock.
+        with sender._agent_operation_gate.metadata(), sender._loaded_remote_agents_lock:
             if failed_generation != sender._agent_generation or not sender._agent_failed:
                 return True
             pending = []
@@ -7927,7 +7962,7 @@ class TransferWorker:
                 recovery_thread.join()
         sender = getattr(self, "_sender", None)
         if sender is not None and getattr(sender, "_unreleased_statuses", ()):
-            with sender._loaded_remote_agents_lock, sender._agent_operation_gate.metadata():
+            with sender._agent_operation_gate.metadata(), sender._loaded_remote_agents_lock:
                 if self._agent is not None:
                     self._agent.shutdown()
                     self._agent = None
