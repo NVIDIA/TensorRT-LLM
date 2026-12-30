@@ -21,9 +21,10 @@ timing instead of timing the tactic again while all of it is unchanged:
 * the op, the runner (class and ``unique_id``), the shapes, dtypes and layouts of the inputs, the
   tactic, and how the AutoTuner times (cold L2, CUDA graphs, timer);
 * the GPU (name and compute capability), the CUDA and driver versions;
-* the Python source of the runner: the files of its class and of its bases, and of the kernel
-  modules that they reference (:func:`runner_fingerprint`), and the versions of the libraries that
-  build kernels at run time (CuTe DSL, Triton, FlashInfer, torch);
+* the Python source that the runner runs: its class and bases, and the functions, classes and
+  constants of the kernel modules that their code uses, transitively (:func:`runner_fingerprint`).
+  A change elsewhere in these files does not change it. It also includes the versions of the
+  libraries that build kernels at run time (CuTe DSL, Triton, FlashInfer, torch);
 * each TensorRT-LLM kernel that the tactic launched, by its device code
   (:mod:`tensorrt_llm._torch.autotuner_kernel_ids`). An entry names the libraries that hold its
   kernels, and a later process computes the identities of these libraries only.
@@ -39,7 +40,10 @@ Set ``TRTLLM_AUTOTUNER_TIMING_CACHE_WRITE=0`` to only read it.
 """
 
 import atexit
+import dis
 import hashlib
+import importlib.util
+import inspect
 import json
 import math
 import os
@@ -54,7 +58,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from tensorrt_llm.logger import logger
 
-from .autotuner_kernel_ids import KernelIds, canonical_name
+from .autotuner_kernel_ids import KernelIds, canonical_name, start_prefetch
 
 TIMING_CACHE_DIR_ENV = "TRTLLM_AUTOTUNER_TIMING_CACHE_DIR"
 #: Set to 0 to read the directory only.
@@ -129,39 +133,12 @@ def tactic_id(tactic: Any) -> Optional[str]:
 _FINGERPRINTS: Dict[type, Optional[str]] = {}
 _FILE_DIGESTS: Dict[str, str] = {}
 _LOCK = threading.Lock()
+#: Constants whose value is part of a fingerprint, when their repr is at most this long.
+_MAX_CONSTANT_REPR = 1 << 16
 
 
 def _in_kernel_package(name: str) -> bool:
     return any(name == p or name.startswith(p + ".") for p in _KERNEL_PACKAGES)
-
-
-def _source_files(cls: type) -> List[str]:
-    """The files of ``cls`` and its bases, and of the kernel modules that they reference, two
-    imports deep."""
-    files, queue, seen = set(), [], set()
-    for base in cls.__mro__:
-        module = sys.modules.get(base.__module__)
-        path = getattr(module, "__file__", None)
-        if (module is None or base.__module__ == "tensorrt_llm._torch.autotuner"
-                or not path or not base.__module__.startswith("tensorrt_llm")):
-            continue
-        files.add(os.path.realpath(path))
-        queue.append((module, 0))
-    while queue:
-        module, depth = queue.pop(0)
-        if module.__name__ in seen or depth >= 2:
-            continue
-        seen.add(module.__name__)
-        for value in list(vars(module).values()):
-            target = value if isinstance(value, types.ModuleType) else sys.modules.get(
-                getattr(value, "__module__", None) or "")
-            if target is None or not _in_kernel_package(target.__name__):
-                continue
-            path = getattr(target, "__file__", None)
-            if path and os.path.isfile(path):
-                files.add(os.path.realpath(path))
-                queue.append((target, depth + 1))
-    return sorted(files)
 
 
 def _file_digest(path: str) -> str:
@@ -175,20 +152,116 @@ def _file_digest(path: str) -> str:
     return digest
 
 
+def _code_objects(code: types.CodeType) -> Iterable[types.CodeType]:
+    yield code
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            yield from _code_objects(const)
+
+
+def _functions(obj: Any) -> List[types.FunctionType]:
+    """The Python functions of a function or of the attributes of a class."""
+    if isinstance(obj, types.FunctionType):
+        return [obj]
+    out = []
+    for value in vars(obj).values():
+        if isinstance(value, (staticmethod, classmethod)):
+            value = value.__func__
+        if isinstance(value, property):
+            out += [f for f in (value.fget, value.fset, value.fdel) if f is not None]
+        elif isinstance(value, types.FunctionType):
+            out.append(value)
+        elif isinstance(value, type) and value.__module__ == obj.__module__:
+            out += _functions(value)
+    return [inspect.unwrap(f) for f in out]
+
+
+def _references(function: types.FunctionType) -> Iterable[Tuple[str, Any]]:
+    """``(name, value)`` of the module globals, imports and module attributes that ``function``
+    uses."""
+    scope = function.__globals__
+    package = scope.get("__package__") or ""
+    for code in _code_objects(function.__code__):
+        names = set(code.co_names)
+        modules = []
+        for name in names:
+            if name in scope:
+                yield name, scope[name]
+                if isinstance(scope[name], types.ModuleType):
+                    modules.append(scope[name])
+        instructions = list(dis.get_instructions(code))
+        for index, instruction in enumerate(instructions):
+            if instruction.opname != "IMPORT_NAME":
+                continue
+            level = instructions[index - 2].argval if index >= 2 else 0
+            level = level if isinstance(level, int) else 0
+            try:
+                full = importlib.util.resolve_name("." * level + instruction.argval, package)
+            except (ImportError, ValueError, TypeError):
+                continue
+            module = sys.modules.get(full)
+            if module is not None:
+                modules.append(module)
+        for module in modules:
+            for name in names:
+                if name in vars(module):
+                    yield f"{module.__name__}.{name}", vars(module)[name]
+
+
+def _in_scope(obj: Any, modules: Set[str]) -> bool:
+    module = getattr(obj, "__module__", None) or ""
+    return module in modules or _in_kernel_package(module)
+
+
+def _source_parts(cls: type) -> Dict[str, str]:
+    """Digests of the source of ``cls``, of its bases, and of the functions, classes and constants
+    of the kernel modules that their code uses, transitively."""
+    bases = [b for b in cls.__mro__ if b.__module__.startswith("tensorrt_llm")
+             and b.__module__ != "tensorrt_llm._torch.autotuner"]
+    modules = {b.__module__ for b in bases}
+    parts: Dict[str, str] = {}
+    queue: List[Any] = list(bases)
+    seen: Set[int] = set()
+    while queue:
+        obj = queue.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        key = f"{obj.__module__}.{obj.__qualname__}"
+        try:
+            parts[key] = hashlib.sha256(inspect.getsource(obj).encode()).hexdigest()
+        except (OSError, TypeError):
+            path = getattr(sys.modules.get(obj.__module__), "__file__", None)
+            if not path:
+                raise OSError(f"no source of {key}")
+            parts[key] = _file_digest(path)
+        for function in _functions(obj):
+            for name, value in _references(function):
+                try:
+                    value = inspect.unwrap(value) if callable(value) else value
+                except ValueError:  # a cycle of __wrapped__
+                    continue
+                if isinstance(value, (types.FunctionType, type)):
+                    if _in_scope(value, modules):
+                        queue.append(value)
+                elif isinstance(value, (bool, int, float, str, bytes, tuple, frozenset, list,
+                                        dict)):
+                    text = repr(value)
+                    if len(text) <= _MAX_CONSTANT_REPR and " at 0x" not in text:
+                        parts[f"{function.__module__}:{name}"] = text
+    return parts
+
+
 def runner_fingerprint(cls: type) -> Optional[str]:
-    """Digest of the Python source of runner class ``cls`` and of the libraries of
-    :data:`_LIBRARIES`, or None when its source is not found."""
+    """Digest of the Python source that runner class ``cls`` runs (:func:`_source_parts`) and of
+    the libraries of :data:`_LIBRARIES`, or None when its source is not found."""
     with _LOCK:
         if cls in _FINGERPRINTS:
             return _FINGERPRINTS[cls]
     try:
-        files = _source_files(cls)
-        parts = [f"{cls.__module__}.{cls.__qualname__}"]
-        for path in files:
-            marker = path.rfind("/tensorrt_llm/")
-            parts.append(f"{path[marker + 1:] if marker >= 0 else path}:{_file_digest(path)}")
-        parts += [f"{name}=={_version(name)}" for name in _LIBRARIES]
-        fingerprint = _digest(parts) if files else None
+        parts = _source_parts(cls)
+        parts.update({name: _version(name) for name in _LIBRARIES})
+        fingerprint = _digest([f"{cls.__module__}.{cls.__qualname__}", parts])
     except OSError:
         fingerprint = None
     with _LOCK:
@@ -405,6 +478,25 @@ class TimingCache:
                 logger.warning_once(f"[AutoTuner] timing cache: cannot write {directory}: {e}",
                                     key="autotuner_timing_cache_write")
                 self.write = False
+
+
+_PREFETCHED: Set[str] = set()
+
+
+def prefetch_kernel_ids() -> None:
+    """Start the computation of the kernel identity tables that the cache of
+    :envvar:`TRTLLM_AUTOTUNER_TIMING_CACHE_DIR` needs, in a background process, once per process.
+
+    A process that writes timings needs the tables of all libraries; a process that only reads
+    them needs the tables of the libraries that the timings name.
+    """
+    path = os.environ.get(TIMING_CACHE_DIR_ENV, "").strip()
+    if not path or path in _PREFETCHED:
+        return
+    _PREFETCHED.add(path)
+    directory = Path(os.path.expanduser(path))
+    write = os.environ.get(TIMING_CACHE_WRITE_ENV, "1") != "0"
+    start_prefetch(directory, None if write else directory / ENTRIES_DIR)
 
 
 def eligible(runner: Any, tuning_config: Any) -> bool:
