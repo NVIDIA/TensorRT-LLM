@@ -1126,6 +1126,7 @@ class TestRequestLocalMediaPaths:
     async def test_audio_loaded_inside_allowed_directory(self, monkeypatch, media_dirs):
         import numpy as np
         import soundfile
+        from blake3 import blake3
 
         allowed, _ = media_dirs
         monkeypatch.setenv(self._ENV, str(allowed))
@@ -1134,7 +1135,7 @@ class TestRequestLocalMediaPaths:
         audio = await self._load(str(path), kind="audio_url")
         assert audio.sample_rate == 16000
         assert len(audio.samples) == 160
-        assert audio.raw_bytes_hash
+        assert audio.raw_bytes_hash == blake3(path.read_bytes()).hexdigest()
 
     @pytest.mark.asyncio
     async def test_video_loaded_inside_allowed_directory(self, monkeypatch, media_dirs):
