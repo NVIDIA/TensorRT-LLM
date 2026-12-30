@@ -207,6 +207,7 @@ def BUILD_CONFIGS = [
     reinstallDependencies: true,
     wheelDirectory: "",
     imageKey: "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE",
+    checkPackageLocation: true, // TODO remove once glibc 2.43 waives are removed from packageLocationTest.cpp
   ],
   (CONFIG_LINUX_AARCH64_WHEEL_PY312): [
     (WHEEL_EXTRA_ARGS): "--nixl_root /opt/nvidia/nvda_nixl",
@@ -772,6 +773,9 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
 
     int buildJobs = (buildFlags[BUILD_JOBS_FOR_CONFIG] ?: BUILD_JOBS) as int
     def cppTestArgs = buildFlags[CPP_TEST_BUNDLE] ? "--extra-cmake-vars TRTLLM_BUILD_CPP_TEST_BUNDLE=ON --extra-make-targets google-tests" : ""
+    if (buildFlags.checkPackageLocation) {
+        cppTestArgs = "--extra-make-targets packageLocationTest"
+    }
     def wheelArchs = is_linux_x86_64 ? X86_64_WHEEL_ARCHS : AARCH64_WHEEL_ARCHS
     def platformArgs = publishWheel ? " --plat-name ${buildFlags.platformTag}" : ""
 
@@ -804,6 +808,14 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
                 echo "Wheel build failed (${retryReason}); retrying with -j ${newJobs} (was ${buildJobs}), retry ${buildRetries}/${BUILD_RETRY_MAX_RETRIES}."
                 buildJobs = newJobs
             }
+        }
+    }
+
+    if (buildFlags.checkPackageLocation) {
+        stage("Check long-path package loading") {
+            def loaderCases = "^PackageLocationTest[.](RealLoaderLongOriginDirectoryDoesNotOverflow|LongPathSymlinkDotDotPreservesPhysicalPackageIdentity)\$"
+            sh "${shellHeader}${SKIP_CHILD_SHELL_INIT} && cd ${LLM_ROOT} && " +
+                "ctest --test-dir cpp/build/tests/unit_tests/common --output-on-failure --no-tests=error --timeout 60 -R '${loaderCases}'"
         }
     }
 

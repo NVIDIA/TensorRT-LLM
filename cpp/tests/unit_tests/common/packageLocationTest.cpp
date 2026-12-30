@@ -45,6 +45,9 @@
 #if defined(__linux__)
 #include <elf.h>
 #endif
+#if defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
 #include <fcntl.h>
 #include <memory>
 #include <sys/stat.h>
@@ -741,6 +744,13 @@ TEST_F(PackageLocationTest, RealLoaderAbsoluteSymlinkedLibsDirectory)
 
 TEST_F(PackageLocationTest, RealLoaderLongOriginDirectoryDoesNotOverflow)
 {
+#if defined(__GLIBC__)
+    if (std::strcmp(gnu_get_libc_version(), "2.43") == 0)
+    {
+        GTEST_SKIP() << "glibc 2.43 can hang in relative dlopen when the working directory exceeds PATH_MAX";
+    }
+#endif
+
     auto const probeSource = getProbeLibPath();
     ASSERT_TRUE(fs::exists(probeSource)) << "Missing probe library: " << probeSource;
 
@@ -1652,6 +1662,13 @@ TEST_F(PackageLocationTest, BoundaryLength4093AbsoluteAndRelativeLoadsResolveAnd
 
 TEST_F(PackageLocationTest, LongPathSymlinkDotDotPreservesPhysicalPackageIdentity)
 {
+#if defined(__GLIBC__)
+    if (std::strcmp(gnu_get_libc_version(), "2.43") == 0)
+    {
+        GTEST_SKIP() << "glibc 2.43 can hang in relative dlopen when the working directory exceeds PATH_MAX";
+    }
+#endif
+
     auto const probeSource = getProbeLibPath();
     ASSERT_TRUE(fs::exists(probeSource)) << "Missing probe library: " << probeSource;
 
