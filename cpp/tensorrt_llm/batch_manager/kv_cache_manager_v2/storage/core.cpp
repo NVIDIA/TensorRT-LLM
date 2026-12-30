@@ -118,7 +118,7 @@ SlotAllocator::SlotAllocator(
 SlotAllocator::~SlotAllocator()
 {
     // Mirrors Python SlotAllocator.__del__ (assert_critical checks).
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
         KVCM2_CHECK_FATAL_WITH_INFO(slotCountToSizeT(mNumReadyRecycledSlots) == mRecycledSlots.size(),
             "SlotAllocator destroyed with unfinished events — did you call synchronize()?");
@@ -303,7 +303,7 @@ bool SlotAllocator::finishShrink()
     if (shrinkInProgress() && slotCountValueFromSize(mOverflowSlots.size()) == expectedOverflow)
     {
         // Validate uniqueness of slot IDs in overflow (debug only).
-        if (TLLM_UNLIKELY(gDebug))
+        if (gDebug) [[unlikely]]
         {
             std::set<SlotId> ids;
             for (auto const& s : mOverflowSlots)
@@ -717,7 +717,7 @@ PoolGroupBase::~PoolGroupBase()
 SlotCount PoolGroupBase::numSlots(LocalityDomainId localityDomainId) const noexcept
 {
     SlotCount n = mSlotAllocators[localityDomainId]->numSlots();
-    if (TLLM_UNLIKELY(gDebug))
+    if (gDebug) [[unlikely]]
     {
         // Mirrors Python PoolGroupBase.num_slots: assert num_slots <= self._get_num_slots_from_pools()
         [[maybe_unused]] SlotCount poolSlots = getNumSlotsFromPools(localityDomainId);
