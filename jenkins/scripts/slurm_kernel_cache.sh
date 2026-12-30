@@ -20,9 +20,10 @@
 # runs unless the launch script sets TRTLLM_CI_KERNEL_CACHE_STORE (the store, mounted in the
 # container) together with TRTLLM_CI_KERNEL_CACHE_SCOPE (the stage).
 # TRTLLM_CI_KERNEL_CACHE_NAME names the run whose kernels the job adds; without it, the job only
-# loads, which a read-only store allows. L0_Test.groovy sets it in post-merge pipelines only. A
-# named job of one node also prunes the store after it stores. No function here fails the job: a
-# step that fails leaves the run cold, as it is without a store.
+# loads, which a read-only store allows. L0_Test.groovy sets it in post-merge pipelines only. It
+# also sets TRTLLM_CI_KERNEL_CACHE_PRUNE=1 in one of their stages for each cluster: that job also
+# prunes the store. No function here fails the job: a step that fails leaves the run cold, as it is
+# without a store.
 #
 # Callers set jobWorkspace.
 
@@ -137,13 +138,14 @@ _kernel_cache_store() {
         --commit "${gitlabCommit:-}" || true
 }
 
-# After the store of a named job with $1 nodes: remove from the store the kernels that no run added
-# or read in the last 10 days. Of the jobs that prune at the same time, one prunes each type of
-# kernels, at most once an hour. Only jobs of one node prune, because the prune keeps every node of
-# the job allocated until it ends.
+# At the end of a named job with TRTLLM_CI_KERNEL_CACHE_PRUNE=1, on node 0 only ($1 is the node):
+# remove from the store the kernels that no run added or read in the last 10 days. Of the jobs that
+# prune at the same time, one prunes each type of kernels, at most once an hour. The prune keeps
+# every node of the job allocated until it ends.
 _kernel_cache_prune() {
     local module start_ms
-    [ "$1" = "1" ] && module=$(_kernel_cache_module) || return 0
+    [ "${TRTLLM_CI_KERNEL_CACHE_PRUNE:-}" = "1" ] && [ "$1" = "0" ] && module=$(_kernel_cache_module) ||
+        return 0
     start_ms=$(_kernel_cache_now_ms)
     timeout 600 python3 -I "$module" prune --store "$TRTLLM_CI_KERNEL_CACHE_STORE" --timeout 300 ||
         true
@@ -167,9 +169,10 @@ kernel_cache_export() {
 # records its exit code. The first task of each node then adds the node's new kernels to the store
 # once every task of the step recorded the exit code 0: the step passed, and no task can still be
 # writing a file of the kernel cache directory. The first task waits 15 minutes at most for the
-# codes, and without them adds nothing. It adds nothing as soon as a task records another code. A
-# passed job of one node then prunes the store. A failed job adds nothing and quarantines nothing:
-# a failure does not tell which kernels of the store, if any, it came from.
+# codes, and without them adds nothing. It adds nothing as soon as a task records another code. In
+# the job that prunes, the first task of node 0 then prunes the store, also when the step failed. A
+# failed job adds nothing and quarantines nothing: a failure does not tell which kernels of the
+# store, if any, it came from.
 # The servers of a disaggregated run stop before its benchmark decides whether the run passed, so
 # its steps store nothing here: its last step does, with kernel_cache_store_node.
 kernel_cache_finish() {
@@ -193,16 +196,14 @@ kernel_cache_finish() {
         *) echo "Not storing the kernels of node ${_kc_nodeid}: a task of the step ended with exit code $verdict" ;;
     esac
     _kernel_cache_phase "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"kernel_cache_store\",\"start_ms\":${start_ms},\"end_ms\":$(_kernel_cache_now_ms),\"meta\":{\"verdict\":\"${verdict}\"}}"
-    if [ "$verdict" = "0" ]; then
-        _kernel_cache_prune "${_kc_nnodes:-}"
-    fi
+    _kernel_cache_prune "$_kc_nodeid"
     return 0
 }
 
 # The last step of a disaggregated run, which jenkins/scripts/perf/disaggregated/
 # slurm_launch_draft.sh starts on one task of each node once the benchmark passed and every server
-# step ended with exit code 0: in a named run, add the node's new kernels to the store. A job of one
-# node then prunes the store.
+# step ended with exit code 0: in a named run, add the node's new kernels to the store. In the job
+# that prunes, node 0 then prunes the store.
 kernel_cache_store_node() {
     [ -n "${TRTLLM_CI_KERNEL_CACHE_STORE:-}" ] && [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] &&
         [ -n "${jobWorkspace:-}" ] || return 0
@@ -210,5 +211,5 @@ kernel_cache_store_node() {
     start_ms=$(_kernel_cache_now_ms)
     _kernel_cache_store "${SLURM_NODEID:-0}"
     _kernel_cache_phase "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"kernel_cache_store\",\"start_ms\":${start_ms},\"end_ms\":$(_kernel_cache_now_ms),\"meta\":{\"verdict\":\"0\"}}"
-    _kernel_cache_prune "${SLURM_JOB_NUM_NODES:-}"
+    _kernel_cache_prune "${SLURM_NODEID:-0}"
 }

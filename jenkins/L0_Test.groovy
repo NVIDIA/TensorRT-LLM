@@ -372,8 +372,9 @@ CBTS_EXCLUDE_STAGES = [] as Set
 // (tensorrt_llm/kernel_cache.py) from the store of its Slurm cluster, which the Jenkins
 // environment variable TRTLLM_CI_KERNEL_CACHE_HOST_DIRS names: comma-separated <cluster>=<directory>
 // entries, each a directory that exists on every node of the cluster and that only the CI user can
-// write to. Only the stages of post-merge pipelines change it: they add their kernels, and their
-// jobs of one node remove the kernels that no run added or read in the last 10 days
+// write to. Only the stages of post-merge pipelines change it: they add their kernels. The stage
+// that TRTLLM_CI_KERNEL_CACHE_PRUNE_STAGES names for the cluster, in comma-separated <cluster>=<stage>
+// entries, also removes the kernels that no run added or read in the last 10 days
 // (jenkins/scripts/slurm_kernel_cache.sh). Stages on other clusters share nothing.
 // Where the store is mounted in the test container.
 KERNEL_CACHE_STORE_MOUNT = "/trtllm_ci_kernel_cache_store"
@@ -2207,34 +2208,44 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
     return mounts
 }
 
-// Returns the store directory that TRTLLM_CI_KERNEL_CACHE_HOST_DIRS names for the Slurm cluster,
-// or null when it names none.
-def getKernelCacheHostDir(String clusterName)
+// Returns the value that the Jenkins environment variable, of comma-separated <cluster>=<value>
+// entries, gives the Slurm cluster, or null when it gives none.
+def getKernelCacheClusterValue(String variable, String clusterName)
 {
-    def setting = env.TRTLLM_CI_KERNEL_CACHE_HOST_DIRS?.toString()?.trim()
+    def setting = env."${variable}"?.toString()?.trim()
     if (!setting || !clusterName) {
         return null
     }
     for (entry in setting.tokenize(",")) {
         def parts = entry.tokenize("=")
-        if (parts.size() != 2 || parts[0].trim() != clusterName) {
-            continue
+        if (parts.size() == 2 && parts[0].trim() == clusterName) {
+            return parts[1].trim()
         }
-        def hostDir = parts[1].trim()
-        if (!(hostDir ==~ /(\/[A-Za-z0-9_][A-Za-z0-9._-]*)+/)) {
-            echo "WARNING: Ignoring the kernel cache store '${hostDir}' of cluster ${clusterName}: not an absolute path of [A-Za-z0-9._-] names."
-            return null
-        }
-        return hostDir
     }
     return null
 }
 
+// Returns the store directory that TRTLLM_CI_KERNEL_CACHE_HOST_DIRS names for the Slurm cluster,
+// or null when it names none.
+def getKernelCacheHostDir(String clusterName)
+{
+    def hostDir = getKernelCacheClusterValue("TRTLLM_CI_KERNEL_CACHE_HOST_DIRS", clusterName)
+    if (hostDir == null) {
+        return null
+    }
+    if (!(hostDir ==~ /(\/[A-Za-z0-9_][A-Za-z0-9._-]*)+/)) {
+        echo "WARNING: Ignoring the kernel cache store '${hostDir}' of cluster ${clusterName}: not an absolute path of [A-Za-z0-9._-] names."
+        return null
+    }
+    return hostDir
+}
+
 // Returns the container mount and the launch-script exports with which a stage on the Slurm
 // cluster loads the JIT kernels of the cluster's store (jenkins/scripts/slurm_kernel_cache.sh),
-// or null when the cluster has no store. A stage of a post-merge pipeline also adds its kernels and
-// prunes the store; any other stage, such as a post-merge stage that a pull request runs, gets the
-// store read-only and no run name, so it only loads.
+// or null when the cluster has no store. A stage of a post-merge pipeline also adds its kernels, and
+// the stage that TRTLLM_CI_KERNEL_CACHE_PRUNE_STAGES names for the cluster then prunes the store.
+// Any other stage, such as a post-merge stage that a pull request runs, gets the store read-only
+// and no run name, so it only loads.
 def getKernelCacheLaunch(String stageName, String clusterName)
 {
     if (isInfraDryRun()) {
@@ -2260,6 +2271,10 @@ def getKernelCacheLaunch(String stageName, String clusterName)
     // test_perf_sanity.py reports.
     def jobName = (env.JOB_NAME ?: "job").replaceAll(/[^A-Za-z0-9._-]/, "_")
     exports.add("export TRTLLM_CI_KERNEL_CACHE_NAME=${postMergeBuildNumber}-${jobName}")
+    def pruneStage = getKernelCacheClusterValue("TRTLLM_CI_KERNEL_CACHE_PRUNE_STAGES", clusterName)
+    if (pruneStage && stageName == pruneStage) {
+        exports.add("export TRTLLM_CI_KERNEL_CACHE_PRUNE=1")
+    }
     return [
         mount: "${hostDir}:${KERNEL_CACHE_STORE_MOUNT}",
         exports: exports.join("\n"),
