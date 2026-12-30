@@ -81,6 +81,7 @@ def _manager() -> Mock:
     manager._sparse_kv_offload = None
     manager.kv_compression_manages_history = False
     manager._get_disagg_prealloc_tokens.return_value = 0
+    manager._disk_tier_enabled = False
     manager.num_locality_domains = 1
     manager._keep_growth_block = False
     manager.num_extra_kv_tokens = 0
