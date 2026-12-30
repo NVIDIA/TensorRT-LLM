@@ -2239,6 +2239,11 @@ def _fuse_megamoe_shared_expert_group(fmt: str, mlps, required: Optional[bool]) 
                 "Fusion requires a supported FP8 block-scale MLP. "
                 f"All layers with {fmt} combine keep their shared experts separate."
             )
+        else:
+            logger.warning(
+                f"All layers with {fmt} combine keep their shared experts separate. "
+                "A draft layer did not support fusion before the weight transforms."
+            )
         for mlp in mlps:
             mlp.experts.backend.decline_shared_expert()
         return False

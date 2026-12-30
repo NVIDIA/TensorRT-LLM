@@ -2190,15 +2190,20 @@ def test_shared_projection_global_peak(rank, down, monkeypatch) -> None:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "target_scale,draft_scale,fuse",
-    [(1.5, 2**-127, False), (1.0, 1.5, False), (1.0, 2**-127, True)],
+    [
+        (1.5, 2**-127, False),
+        (1.0, 1.5, False),
+        (1.0, 2**-127, True),
+        (None, 1.5, False),
+        (None, 1.0, True),
+    ],
 )
 def test_shared_projection_draft_fusion(target_scale, draft_scale, fuse) -> None:
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.models.modeling_deepseekv4 import (
-        draft_shared_expert_constraints,
-        fuse_megamoe_shared_experts,
-    )
+    from tensorrt_llm._torch.models import modeling_deepseekv4
+    from tensorrt_llm._torch.models.checkpoints.model_hooks import walk_full_post_load
+    from tensorrt_llm._torch.models.modeling_dspark import DSv4DSparkDraftModel
     from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
     from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import build_shared_expert_weights
 
@@ -2221,19 +2226,53 @@ def test_shared_projection_draft_fusion(target_scale, draft_scale, fuse) -> None
         experts = SimpleNamespace(
             backend=backend, num_fused_shared_expert=1, layer_idx=0, fuse_shared_expert=MagicMock()
         )
-        return SimpleNamespace(mlp=SimpleNamespace(experts=experts, shared_experts=shared))
+        backend.decline_shared_expert.side_effect = lambda: setattr(
+            experts, "num_fused_shared_expert", 0
+        )
+        return SimpleNamespace(
+            mlp=SimpleNamespace(experts=experts, shared_experts=shared),
+            self_attn=torch.nn.Identity(),
+        )
 
-    draft = layer("bf16", draft_scale)
-    required = draft_shared_expert_constraints([draft])
-    # A subsequent draft transform may round the scales. It cannot undo a raw veto.
-    draft.mlp.shared_experts.gate_up_proj.weight_scale.fill_(1)
-    draft.mlp.shared_experts.down_proj.weight_scale.fill_(1)
-    target = layer("bf16", target_scale)
+    host = torch.nn.Module()
+    draft = DSv4DSparkDraftModel.__new__(DSv4DSparkDraftModel)
+    torch.nn.Module.__init__(draft)
+    host.draft_model = draft
+    draft._use_bf16_linear = False
+    draft._bind_attn_projections = MagicMock()
+    stage = layer("bf16", draft_scale)
     other = layer("16e2m1xbf16", 1.0)
-    decisions = fuse_megamoe_shared_experts([target, draft, other], required=required)
-    assert decisions == {"bf16": fuse, "16e2m1xbf16": True}
-    for item in (target, draft):
+    draft.mtp_layers = [stage, other]
+    draft.post_load_weights({})
+    for item in draft.mtp_layers:
+        item.mlp.experts.fuse_shared_expert.assert_not_called()
+        item.mlp.experts.backend.decline_shared_expert.assert_not_called()
+
+    # Rounding during the explicit load must not erase a raw scale veto.
+    stage.mlp.shared_experts.gate_up_proj.weight_scale.fill_(1)
+    stage.mlp.shared_experts.down_proj.weight_scale.fill_(1)
+    group = [stage]
+    if target_scale is not None:
+        # The built-in host shares the decision. V2 has independent workspaces.
+        group.append(layer("bf16", target_scale))
+
+        def decide_for_host():
+            decisions = modeling_deepseekv4.fuse_megamoe_shared_experts(
+                [*group, other], required=draft.shared_expert_constraints
+            )
+            assert decisions == {"bf16": fuse, "16e2m1xbf16": True}
+
+        host.post_load_weights = decide_for_host
+
+    with patch.object(modeling_deepseekv4.logger, "warning") as warn:
+        walk_full_post_load(host)
+        draft.post_load_weights()
+        assert warn.call_count == int(not fuse)
+    for item in group:
         assert (item.mlp.shared_experts is None) == fuse
-        assert item.mlp.experts.fuse_shared_expert.called == fuse
-        assert item.mlp.experts.backend.decline_shared_expert.called != fuse
+        assert item.mlp.experts.fuse_shared_expert.call_count == int(fuse)
+        assert item.mlp.experts.backend.decline_shared_expert.call_count == int(not fuse)
     assert other.mlp.shared_experts is None
+    other.mlp.experts.fuse_shared_expert.assert_called_once()
+    other.mlp.experts.backend.decline_shared_expert.assert_not_called()
+    draft._bind_attn_projections.assert_called_once()
