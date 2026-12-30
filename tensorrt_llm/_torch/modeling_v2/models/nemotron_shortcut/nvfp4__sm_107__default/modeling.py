@@ -73,9 +73,9 @@ class Nvfp4Sm107Decoder(ShortcutDecoder):
                 # Independent K splits can round the same replicated output to different BF16 bits.
                 replicated = spec.is_replicated_tp_part(self.tp_size, self.heads_kv_global)
                 part.low_m = self.nvfp4_low_m and not replicated
-                part.high_m_preq = part.low_m and "shared" not in name
                 part.deterministic = self.batch_invariant or replicated
                 if isinstance(part, Nvfp4Projection):
+                    part.high_m_preq = part.low_m and "shared" not in name
                     part.fixed_cutlass = replicated
             parts.append(part)
         view = parts[0] if len(parts) == 1 else parts
@@ -83,10 +83,6 @@ class Nvfp4Sm107Decoder(ShortcutDecoder):
 
     def build_layer_views(self) -> None:
         super().build_layer_views()
-        if self._moe_stream is not None:
-            from ..kernels.rubin_tcgen05 import register_fi_side_stream
-
-            register_fi_side_stream(self._moe_stream)
         if self.nvfp4_low_m and self.w:
             dev = next(iter(self.w.values())).device
             if dev.type == "cuda":

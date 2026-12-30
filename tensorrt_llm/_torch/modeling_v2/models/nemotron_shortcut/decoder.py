@@ -984,9 +984,9 @@ class ShortcutDecoder(DecoderModel):
         dev = next(iter(self.w.values())).device
         if self.index is not None:
             self.index.bind(md, dev)
-        sm100_103 = not isinstance(self, Sm90ShortcutDecoder) and archs.is_sm10x(dev)
+        is_sm10x = not isinstance(self, Sm90ShortcutDecoder) and archs.is_sm10x(dev)
         row_cap = self._dep_lamport_row_cap(md)
-        if sm100_103 and self.attn_dp and not self.batch_invariant and self._dep_lam is None:
+        if is_sm10x and self.attn_dp and not self.batch_invariant and self._dep_lam is None:
             uniform_rows = (
                 _DEP_LAMPORT_UNIFORM_MAX_ROWS
                 if row_cap is None
@@ -1017,7 +1017,7 @@ class ShortcutDecoder(DecoderModel):
                 device=dev,
             )
         if (
-            sm100_103
+            is_sm10x
             and self.attn_dp
             and not self.batch_invariant
             and self._on_bind_cache_layout is not None
@@ -1029,7 +1029,7 @@ class ShortcutDecoder(DecoderModel):
         if dev.type == "cuda" and not self.batch_invariant and self._moe_stream is None:
             n_layers = self.num_layers
             self._moe_stream = torch.cuda.Stream(device=dev)
-            if torch.cuda.get_device_capability(dev) == archs.SM_107:
+            if archs.is_sm107(dev):
                 from .kernels.rubin_tcgen05 import register_fi_side_stream
 
                 register_fi_side_stream(self._moe_stream)
@@ -1048,7 +1048,7 @@ class ShortcutDecoder(DecoderModel):
             int(AllReduceStrategy.AUTO),
         )
         if (
-            sm100_103
+            is_sm10x
             and self.tp_size > 1
             and self._mapping is not None
             and not self.batch_invariant
@@ -2620,9 +2620,9 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
-        sm100_103 = not isinstance(self, ShortcutSm90ForCausalLM) and archs.is_sm10x()
+        is_sm10x = not isinstance(self, ShortcutSm90ForCausalLM) and archs.is_sm10x()
         if (
-            sm100_103
+            is_sm10x
             and getattr(self.model, "is_last_pp", False)
             and self.lm_head is not None
             and getattr(self.lm_head, "weight", None) is not None

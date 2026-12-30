@@ -167,8 +167,11 @@ def _get_sm107_fp8_tuning():
     from tensorrt_llm._torch.modules import low_m_mma_gemm as warp_mma
 
     class Sm107Fp8MmaRunner(TunableRunner):
+        def __init__(self, runner_id: str) -> None:
+            self._runner_id = runner_id
+
         def unique_id(self):
-            return ("shortcut_sm107_fp8_mma",)
+            return (self._runner_id,)
 
         def get_valid_tactics(self, inputs, profile, **kwargs):
             x, weight = inputs[0], inputs[1]
@@ -192,55 +195,25 @@ def _get_sm107_fp8_tuning():
                 tactic=None if tactic == -1 else tactic,
             )
 
-    class Sm107Fp8CublasRunner(TunableRunner):
+    class Sm107Fp8ScaledMmRunner(TunableRunner):
+        def __init__(self, runner_id: str, gemm_fn, *, is_preq: bool) -> None:
+            self._runner_id = runner_id
+            self._gemm_fn = gemm_fn
+            self._is_preq = is_preq
+
         def unique_id(self):
-            return ("shortcut_sm107_fp8_cublas",)
+            return (self._runner_id,)
 
         def get_valid_tactics(self, inputs, profile, **kwargs):
             return [0]
 
         def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            x, weight, weight_scale, input_scale = inputs
-            packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, input_scale)
-            return cublas_scaled_mm_sm107(packed, weight, input_scale, weight_scale, x.dtype)
-
-    class Sm107Fp8TorchMmRunner(TunableRunner):
-        def unique_id(self):
-            return ("shortcut_sm107_fp8_torch_mm",)
-
-        def get_valid_tactics(self, inputs, profile, **kwargs):
-            return [0]
-
-        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            x, weight, weight_scale, input_scale = inputs
-            packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, input_scale)
-            return torch_scaled_mm_sm107(packed, weight, input_scale, weight_scale, x.dtype)
-
-    class Sm107Fp8PreqCublasRunner(TunableRunner):
-        def unique_id(self):
-            return ("shortcut_sm107_fp8_preq_cublas",)
-
-        def get_valid_tactics(self, inputs, profile, **kwargs):
-            return [0]
-
-        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            x, weight, weight_scale, input_scale, packed = inputs
-            return cublas_scaled_mm_sm107(packed, weight, input_scale, weight_scale, x.dtype)
-
-    class Sm107Fp8PreqTorchMmRunner(TunableRunner):
-        def unique_id(self):
-            return ("shortcut_sm107_fp8_preq_torch_mm",)
-
-        def get_valid_tactics(self, inputs, profile, **kwargs):
-            return [0]
-
-        def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            x, weight, weight_scale, input_scale, packed = inputs
-            return torch_scaled_mm_sm107(packed, weight, input_scale, weight_scale, x.dtype)
-
-    class Sm107Fp8PreqMmaRunner(Sm107Fp8MmaRunner):
-        def unique_id(self):
-            return ("shortcut_sm107_fp8_preq_mma",)
+            if self._is_preq:
+                x, weight, weight_scale, input_scale, packed = inputs
+            else:
+                x, weight, weight_scale, input_scale = inputs
+                packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, input_scale)
+            return self._gemm_fn(packed, weight, input_scale, weight_scale, x.dtype)
 
     spec = (
         DynamicTensorSpec(
@@ -250,28 +223,25 @@ def _get_sm107_fp8_tuning():
             map_to_tuning_buckets=_sm107_fp8_bucket,
         ),
     )
-    cfg = TuningConfig(
-        dynamic_tensor_specs=spec,
-        use_cold_l2_cache=True,
-        use_cuda_graph=True,
-        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
-    )
-    pcfg = TuningConfig(
-        dynamic_tensor_specs=spec,
-        constraint_specs=(ConstraintSpec(4, 0, lambda shapes: shapes[0][0]),),
-        use_cold_l2_cache=True,
-        use_cuda_graph=True,
-        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
-    )
+
+    def _bundle(op_name: str, prefix: str, *, is_preq: bool):
+        mma_r = Sm107Fp8MmaRunner(f"{prefix}_mma")
+        cub_r = Sm107Fp8ScaledMmRunner(f"{prefix}_cublas", cublas_scaled_mm_sm107, is_preq=is_preq)
+        th_r = Sm107Fp8ScaledMmRunner(f"{prefix}_torch_mm", torch_scaled_mm_sm107, is_preq=is_preq)
+        cfg = TuningConfig(
+            dynamic_tensor_specs=spec,
+            constraint_specs=(
+                (ConstraintSpec(4, 0, lambda shapes: shapes[0][0]),) if is_preq else ()
+            ),
+            use_cold_l2_cache=True,
+            use_cuda_graph=True,
+            distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
+        )
+        return (op_name, [mma_r, cub_r, th_r], mma_r, cfg)
+
     _SM107_FP8_TUNING_CACHE = (
-        Sm107Fp8MmaRunner(),
-        Sm107Fp8CublasRunner(),
-        Sm107Fp8TorchMmRunner(),
-        cfg,
-        Sm107Fp8PreqMmaRunner(),
-        Sm107Fp8PreqCublasRunner(),
-        Sm107Fp8PreqTorchMmRunner(),
-        pcfg,
+        _bundle(_SM107_FP8_OP, "shortcut_sm107_fp8", is_preq=False),
+        _bundle(_SM107_FP8_PREQ_OP, "shortcut_sm107_fp8_preq", is_preq=True),
     )
     return _SM107_FP8_TUNING_CACHE
 
@@ -295,27 +265,11 @@ def _tuned_sm107_fp8_low_m(
     is_preq = packed is not None
     if rows > _SM107_FP8_MAX_M and tuner.is_tuning_mode and not tuner.skip_dynamic_tuning_buckets:
         try:
-            mma_r, cub_r, th_r, cfg, pmma_r, pcub_r, pth_r, pcfg = _get_sm107_fp8_tuning()
-            if is_preq:
-                tuner.choose_one(
-                    _SM107_FP8_PREQ_OP,
-                    [pmma_r, pcub_r, pth_r],
-                    pcfg,
-                    [
-                        x[:_SM107_FP8_MAX_M].contiguous(),
-                        weight,
-                        weight_scale,
-                        input_scale,
-                        packed[:_SM107_FP8_MAX_M].contiguous(),
-                    ],
-                )
-            else:
-                tuner.choose_one(
-                    _SM107_FP8_OP,
-                    [mma_r, cub_r, th_r],
-                    cfg,
-                    [x[:_SM107_FP8_MAX_M].contiguous(), weight, weight_scale, input_scale],
-                )
+            op_name, runners, _, cfg = _get_sm107_fp8_tuning()[is_preq]
+            inputs = [x[:_SM107_FP8_MAX_M].contiguous(), weight, weight_scale, input_scale]
+            if packed is not None:
+                inputs.append(packed[:_SM107_FP8_MAX_M].contiguous())
+            tuner.choose_one(op_name, runners, cfg, inputs)
         except Exception:  # noqa: BLE001
             pass
         return None
@@ -326,18 +280,14 @@ def _tuned_sm107_fp8_low_m(
         return None
     capturing = torch.cuda.is_current_stream_capturing()
     try:
-        mma_r, cub_r, th_r, cfg, pmma_r, pcub_r, pth_r, pcfg = _get_sm107_fp8_tuning()
-        if is_preq:
-            inputs = [x, weight, weight_scale, input_scale, packed]
-            runner, tactic = tuner.choose_one(
-                _SM107_FP8_PREQ_OP, [pmma_r, pcub_r, pth_r], pcfg, inputs
-            )
-            if runner in (pcub_r, pth_r):
-                return runner(inputs, tactic=tactic)
-            return None if (capturing and tactic == -1) else pmma_r(inputs, tactic=tactic)
-        inputs = [x, weight, weight_scale, input_scale]
-        runner, tactic = tuner.choose_one(_SM107_FP8_OP, [mma_r, cub_r, th_r], cfg, inputs)
-        if runner in (cub_r, th_r):
+        op_name, runners, mma_r, cfg = _get_sm107_fp8_tuning()[is_preq]
+        inputs = (
+            [x, weight, weight_scale, input_scale, packed]
+            if packed is not None
+            else [x, weight, weight_scale, input_scale]
+        )
+        runner, tactic = tuner.choose_one(op_name, runners, cfg, inputs)
+        if runner is not mma_r:
             return runner(inputs, tactic=tactic)
         return None if (capturing and tactic == -1) else mma_r(inputs, tactic=tactic)
     except Exception:  # noqa: BLE001
@@ -353,7 +303,6 @@ class Fp8Projection:
     input_scale: torch.Tensor
     weight_scale: torch.Tensor
     low_m: bool = False
-    high_m_preq: bool = False
     deterministic: bool = False
 
     def apply(self, x: torch.Tensor, *, quantized: torch.Tensor | None = None) -> torch.Tensor:

@@ -18,7 +18,8 @@ from .ops.norm.mtp_embed_eh_norm import mtp_embed_eh_norm
 from .ops.norm.mtp_embed_eh_norm_fp8 import mtp_embed_eh_norm_fp8
 from .ops.norm.mtp_embed_eh_norm_nvfp4 import mtp_embed_eh_norm_nvfp4
 
-# Diagnostic A/B switch (default on): run MTP step-0 sparse attention + o_proj only on picked rows.
+# Run MTP step-0 sparse attention and o_proj only on picked rows (default on).
+# Set "0" to force full-batch MTP step-0 attention for A/B profiling.
 _MTP_PICK_ATTN = os.environ.get("TLLM_SHORTCUT_MTP_PICK_ATTN", "1") != "0"
 
 

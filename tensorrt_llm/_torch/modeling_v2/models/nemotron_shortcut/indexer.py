@@ -47,7 +47,8 @@ from .ops.attention.union_sparse_attention import (
 _PREFILL_ROWS = 16
 _DECODE_ROWS = 16
 _SCORE_COLS = 64
-# Diagnostic A/B override (default unset -> 6 GiB on >=200 GiB GPUs, else 1 GiB): score-buffer budget per prefill pass.
+# Score-buffer byte budget per prefill pass (default unset: 6 GiB on >=200 GiB GPUs, else 1 GiB).
+# Set a byte count to tune prefill score memory vs. pass count.
 _PREFILL_SCORE_BYTES_ENV = int(os.environ.get("TLLM_SHORTCUT_PREFILL_SCORE_BYTES", "0"))
 _PREFILL_SCORE_BYTES = 1 << 30
 _LARGE_GPU_PREFILL_SCORE_BYTES = 6 << 30
@@ -330,6 +331,7 @@ class IndexPlan:
         enable_pdl: bool = True,
         nvfp4_kv_store: Any = qsa_paged_kv_store_nvfp4,
         nvfp4_sparse_gqa: Any = qsa_paged_sparse_gqa_nvfp4,
+        num_sms: int | None = None,
     ) -> None:
         self.layout = layout
         self.offsets = offsets
@@ -348,6 +350,7 @@ class IndexPlan:
         self.enable_pdl = enable_pdl
         self.nvfp4_kv_store = nvfp4_kv_store
         self.nvfp4_sparse_gqa = nvfp4_sparse_gqa
+        self.num_sms = num_sms
         self.causal_indices = None
         self.block_table = (
             offsets[:, 0] // layout.slot_scale
@@ -552,8 +555,11 @@ class IndexPlan:
                 l_dtype = torch.float16 if self.fp16_logits else torch.float32
                 l_stride = _logits_stride(max_len_p, self.fp16_logits, archs.is_sm107(q.device))
                 logits_p = torch.empty((m, l_stride), dtype=l_dtype, device=q.device)[:, :max_len_p]
+                num_sms = (
+                    self.num_sms or torch.cuda.get_device_properties(q.device).multi_processor_count
+                )
                 splits_p = min(
-                    triton.cdiv(16 * 212, max(1, m)), triton.cdiv(max_len_p, _SCORE_COLS)
+                    triton.cdiv(16 * num_sms, max(1, m)), triton.cdiv(max_len_p, _SCORE_COLS)
                 )
                 # Both scorers use the first row's page table for the entire tile.
                 # Adjacent picked rows can belong to different requests.
@@ -1442,15 +1448,7 @@ class IndexState:
         prefill_tile_m = (
             _DECODE_ROWS
             if self.batch_invariant
-            else (
-                32
-                if (
-                    nvfp4_index
-                    and seq.is_cuda
-                    and torch.cuda.get_device_capability(seq.device) == archs.SM_107
-                )
-                else _PREFILL_ROWS
-            )
+            else (32 if (nvfp4_index and archs.is_sm107(seq.device)) else _PREFILL_ROWS)
         )
         if sparse_step:
             if all_dense or num_ctx == len(seq_lens):
@@ -1527,6 +1525,7 @@ class IndexState:
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+            num_sms=self.num_sms,
         )
 
     def plan(self, md: Any, n_rows: int) -> IndexPlan:
@@ -1648,4 +1647,5 @@ class IndexState:
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+            num_sms=self.num_sms,
         )

@@ -72,23 +72,6 @@ def sm10x_names() -> str:
     return _format_names(SM10X)
 
 
-def is_sm100_or_sm103(device: Any = None) -> bool:
-    """Return whether the active CUDA device is SM100 or SM103."""
-    if not torch.cuda.is_available():
-        return False
-    if isinstance(device, torch.device) and device.type != "cuda":
-        return False
-    try:
-        cap = (
-            torch.cuda.get_device_capability(device)
-            if device is not None
-            else torch.cuda.get_device_capability()
-        )
-    except (AttributeError, RuntimeError, ValueError):
-        return False
-    return cap in (SM_100, SM_103)
-
-
 def is_sm10x(device: Any = None) -> bool:
     """Return whether the active CUDA device is SM100, SM103, or SM107."""
     if not torch.cuda.is_available():

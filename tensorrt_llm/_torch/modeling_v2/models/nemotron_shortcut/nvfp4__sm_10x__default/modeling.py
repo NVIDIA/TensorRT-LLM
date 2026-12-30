@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Mixed-precision text-generation target for Blackwell and Rubin."""
+"""Mixed-precision text-generation target for Blackwell (SM100/SM103)."""
 
 from __future__ import annotations
 
