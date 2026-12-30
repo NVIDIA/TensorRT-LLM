@@ -20,6 +20,7 @@ import json
 import os
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -42,6 +43,10 @@ from examples.configs.database.database import (  # noqa: E402
 )
 
 MODEL_INFO = {
+    "reflection/Beam-1.0-501B-A23B-NVFP4": {
+        "display_name": "Reflection Beam 1.0 (NVFP4)",
+        "url": "https://huggingface.co/reflection/Beam-1.0-501B-A23B-NVFP4",
+    },
     "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4": {
         "display_name": "Nemotron v3 Super (NVFP4)",
         "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4",
@@ -151,6 +156,7 @@ class CuratedRow:
     config_github_url: str
     config_raw_url: str
     command: str
+    recipe_page: str | None
 
 
 def _model_display_and_url(model: str) -> tuple[str, str]:
@@ -203,7 +209,6 @@ def build_curated_rows(yaml_path: Path) -> list[CuratedRow]:
             for path in (entry.recipe_page, entry.config_path):
                 if not (repo_root / path).is_file():
                     raise ValueError(f"Missing recipe file: {path}")
-            continue
         if entry.disagg:
             continue
         model_display_name, model_url = _model_display_and_url(entry.model)
@@ -211,7 +216,7 @@ def build_curated_rows(yaml_path: Path) -> list[CuratedRow]:
         config_filename = os.path.basename(config_path)
         config_github_url = f"https://github.com/NVIDIA/TensorRT-LLM/blob/main/{config_path}"
         config_raw_url = f"https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/main/{config_path}"
-        command = _serve_command(entry.model, config_path)
+        command = "" if entry.recipe_page else _serve_command(entry.model, config_path)
         rows.append(
             CuratedRow(
                 model=entry.model,
@@ -224,6 +229,7 @@ def build_curated_rows(yaml_path: Path) -> list[CuratedRow]:
                 config_github_url=config_github_url,
                 config_raw_url=config_raw_url,
                 command=command,
+                recipe_page=entry.recipe_page,
             )
         )
     return rows
@@ -305,7 +311,10 @@ def build_rows(yaml_path: Path) -> list[RecipeRow]:
 
 
 def generate_json(
-    yaml_path: Path, output_file: Path, curated_yaml_path: Path | None = None
+    yaml_path: Path,
+    output_file: Path,
+    curated_yaml_path: Path | None = None,
+    get_target_uri: Callable[[str], str] | None = None,
 ) -> None:
     rows = build_rows(yaml_path)
 
@@ -326,8 +335,14 @@ def generate_json(
     curated_entries = []
     if curated_yaml_path and curated_yaml_path.exists():
         curated_rows = build_curated_rows(curated_yaml_path)
-        curated_entries = [asdict(r) for r in curated_rows]
         for crow in curated_rows:
+            item = asdict(crow)
+            if page := item.pop("recipe_page"):
+                docname = Path(page).relative_to("docs/source").with_suffix("").as_posix()
+                item["recipe_url"] = (
+                    get_target_uri(docname) if get_target_uri else f"{docname}.html"
+                )
+            curated_entries.append(item)
             if crow.model not in models:
                 models[crow.model] = {
                     "display_name": crow.model_display_name,

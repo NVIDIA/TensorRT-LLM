@@ -271,9 +271,21 @@ class TestConfigDatabaseSync(unittest.TestCase):
         guide = Path("docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md")
         self.assertIn(guide.name, (REPO_ROOT / guide.with_name("index.rst")).read_text())
         content = (REPO_ROOT / guide).read_text()
-        commands = {row.config_path for row in _module.build_curated_rows(curated)}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "config_db.json"
+            generate_json(_module.DATABASE_LIST_PATH, output, curated)
+            cards = json.loads(output.read_text())["curated_entries"]
+        beam_cards = [card for card in cards if card["model"] == beam[0].model]
+        self.assertCountEqual(
+            [card["config_path"] for card in beam_cards],
+            [entry.config_path for entry in beam if not entry.disagg],
+        )
+        for card in beam_cards:
+            self.assertEqual(
+                card["recipe_url"], guide.relative_to("docs/source").with_suffix(".html").as_posix()
+            )
+            self.assertFalse(card["command"])
         for entry in beam:
-            self.assertNotIn(entry.config_path, commands)
             self.assertEqual(entry.recipe_page, guide.as_posix())
             self.assertIn(f"](../../../{entry.config_path})", content)
         # The installed database module and the checkout supplying the lookup can differ.
@@ -295,7 +307,9 @@ class TestConfigDatabaseSync(unittest.TestCase):
             for path in files:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.touch()
-            self.assertEqual(_module.build_curated_rows(lookup), [])
+            (row,) = _module.build_curated_rows(lookup)
+            self.assertEqual(row.recipe_page, guide.as_posix())
+            self.assertFalse(row.command)
             for path in files:
                 path.unlink()
                 with self.assertRaises(ValueError) as raised:

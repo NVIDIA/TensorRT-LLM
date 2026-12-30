@@ -58,7 +58,12 @@ def _write_config_db_json(app) -> None:
     out_static.mkdir(parents=True, exist_ok=True)
     out_path = out_static / "config_db.json"
     curated_path = CURATED_LIST_PATH if CURATED_LIST_PATH.exists() else None
-    generate_json(Path(DATABASE_LIST_PATH), output_file=out_path, curated_yaml_path=curated_path)
+    generate_json(
+        Path(DATABASE_LIST_PATH),
+        output_file=out_path,
+        curated_yaml_path=curated_path,
+        get_target_uri=builder.get_target_uri,
+    )
     LOGGER.info("Wrote config selector database: %s", out_path)
 
 
