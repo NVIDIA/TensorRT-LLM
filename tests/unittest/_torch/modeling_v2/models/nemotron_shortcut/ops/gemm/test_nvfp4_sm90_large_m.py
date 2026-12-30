@@ -200,12 +200,13 @@ def _check_cell(cell: Cell, device: str, certify: Callable[..., None]) -> None:
 
 
 @pytest.mark.cpu_only
-def test_is_valid_rejects_a_workspace_that_shares_bytes_with_an_operand(
+def test_is_valid_rejects_a_workspace_that_gives_a_wrong_product(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The dequant kernel writes the workspace while it reads the Marlin operands, and before
     cuBLAS reads `x`. A workspace that shares a byte with `x` or with the Marlin words is
-    refused; the same operands with a separate workspace pass."""
+    refused; the same operands with a separate workspace pass. `torch.mm` reads a negated
+    view of the workspace as the negated weights, so a negated workspace is refused too."""
     monkeypatch.setattr(nvfp4_marlin, "_marlin_weight_words", _marlin_words_on_cpu)
     cell = next(
         c
@@ -227,3 +228,7 @@ def test_is_valid_rejects_a_workspace_that_shares_bytes_with_an_operand(
     shared_weight = words[: weight.numel()].view_as(weight).copy_(weight)
     with pytest.raises(AssertionError):
         nvfp4_sm90_large_m_mm.is_valid(x, shared_weight, *args[2:9], words.view(torch.bfloat16))
+
+    # A negated view of a separate workspace passes every other check.
+    with pytest.raises(AssertionError, match="negated"):
+        nvfp4_sm90_large_m_mm.is_valid(*args[:9], torch._neg_view(workspace))

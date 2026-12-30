@@ -14,6 +14,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.nvfp4_sm90_fused.clamped_relu2 import nvfp4_clamped_relu2_kernel
 from ...moe import soft_clamped_relu2
+from ..spans import plain_bits
 
 __all__ = ["nvfp4_sm90_clamped_relu2", "warm_up_clamped_relu2"]
 
@@ -126,6 +127,8 @@ class Nvfp4Sm90ClampedRelu2(OpWrapper):
         # The kernel loads and stores BF16; other dtypes would be read as BF16 bits.
         if x.dtype != torch.bfloat16:
             raise ValueError("x must be BF16")
+        # The op gives the kernel a contiguous `x` as it is, and the kernel reads its stored bits.
+        assert plain_bits(x), "the kernel reads the stored bits: no negated or conjugated view"
 
 
 nvfp4_sm90_clamped_relu2 = Nvfp4Sm90ClampedRelu2()

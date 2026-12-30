@@ -23,7 +23,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 from ...kernels.nvfp4_sm90_large_m.marlin_dequant import dequant_marlin_rows
-from ..spans import spans_apart
+from ..spans import plain_bits, spans_apart
 from .nvfp4_marlin import _dequant_marlin_nvfp4_2d, nvfp4_marlin_mm
 
 __all__ = [
@@ -219,6 +219,11 @@ class Nvfp4Sm90LargeMDense(OpWrapper):
         assert workspace.dtype == torch.bfloat16 and workspace.ndim == 1
         assert workspace.is_contiguous() and workspace.data_ptr() % 16 == 0
         assert workspace.device == x.device
+        # The kernel writes the decoded weights through the pointer, and `torch.mm` reads them
+        # through the workspace view: a negated view gives the product of negated weights.
+        assert plain_bits(workspace), (
+            "the kernel writes the stored bits: no negated or conjugated view"
+        )
         # The kernel writes decoded weights into the workspace while it reads the Marlin
         # operands, and before cuBLAS reads `x`: a shared byte gives a wrong product.
         for operand in (x, weight, scale, global_scale):
