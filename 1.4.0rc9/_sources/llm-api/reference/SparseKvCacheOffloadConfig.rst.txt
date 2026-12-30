@@ -1,0 +1,11 @@
+SparseKvCacheOffloadConfig
+==========================
+
+.. autoclass:: tensorrt_llm.llmapi.SparseKvCacheOffloadConfig
+    :members:
+    :undoc-members:
+    :show-inheritance:
+    :special-members: __init__
+    :member-order: groupwise
+    :inherited-members:
+    :exclude-members: model_fields_set,model_parametrized_name,validate,model_rebuild,model_dump_json,model_json_schema,model_config,model_post_init,schema_json,parse_obj,from_orm,model_copy,model_extra,model_computed_fields,Config,model_dump,model_construct,parse_raw,dict,model_validate_json,schema,construct,json,parse_file,update_forward_refs,model_validate,copy,model_fields,model_validate_strings

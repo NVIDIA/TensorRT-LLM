@@ -1,0 +1,8 @@
+Attention-DP KV Cache Connector
+===============================
+Source https://github.com/NVIDIA/TensorRT-LLM/blob/dd6025c101a451707f95c70f4a6054cf6ff01b64/examples/llm-api/llm_kv_cache_connector_adp.py.
+
+.. literalinclude:: ../../../examples/llm-api/llm_kv_cache_connector_adp.py
+    :lines: 1-2,6-64
+    :language: python
+    :linenos:
