@@ -156,11 +156,22 @@ class GenerationDecodeTarget(StagedDecodeTarget):
         ):
             rows = range(QUERY_ROWS, batch * QUERY_ROWS + 1, QUERY_ROWS)
         core.comm = prepare_expert_exchange(core, plan is not None, rows[-1])
-        if core.comm is None and self.replica_plan is not None:
-            raise RuntimeError(
-                f"Ergo DEP{self.ranks} generation requires the NVLink one-sided expert exchange on "
-                "every rank: one NVLink domain, its sentinel kernel and the same settings everywhere"
+        if core.comm is None and (plan is not None or self.replica_plan is not None):
+            needs = (
+                "one NVLink domain of aarch64 hosts, its sentinel kernel, TRTLLM_FORCE_COMM_METHOD "
+                "unset or NVLINK_ONE_SIDED, TRTLLM_NVLINK_ONE_SIDED_A2A_SENTINEL_MAX_TOKENS unset or "
+                f"at least {rows[-1]}, and the same settings on every rank"
             )
+            if self.replica_plan is not None:
+                raise RuntimeError(
+                    f"Ergo DEP{self.ranks} generation requires the NVLink one-sided expert "
+                    f"exchange: {needs}"
+                )
+            if core.model_config.mapping.rank == 0:
+                logger.warning(
+                    f"Ergo DEP{self.ranks} generation uses the standard expert exchange; the NVLink "
+                    f"one-sided exchange needs {needs}"
+                )
         if core.comm is not None:
             self._verify_rows = rows
             # All ranks capture the same batches. Only eligible graphs need the extra workspace.
