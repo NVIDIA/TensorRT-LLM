@@ -17,8 +17,7 @@ name: FMHA Kernel Selection Sync
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
     paths:
       - "tensorrt_llm/_torch/attention/backends/fmha/**"
       - "tensorrt_llm/_torch/attention/backends/prims_ts/**"
@@ -50,15 +49,12 @@ on:
       - "3rdparty/vendor_patches/flashinfer-prims-ts.patch"
       - "3rdparty/fetch_content.json"
       - "3rdparty/patches/flashmla*.patch"
-  schedule:
-    # Weekly fingerprint drift safety net (Monday 06:00 UTC).
-    - cron: "0 6 * * 1"
   workflow_dispatch:
     inputs:
       base_ref:
-        description: "Git base ref/SHA (leave empty for fingerprint drift check)"
-        required: false
-        default: ""
+        description: "Git base ref/SHA"
+        required: true
+        default: "HEAD~1"
       head_ref:
         description: "Git head ref/SHA"
         required: false
@@ -84,26 +80,21 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       needs_update: ${{ steps.detect.outputs.needs_update }}
-      needs_benchmark: ${{ steps.detect.outputs.needs_benchmark }}
-      affected_backends: ${{ steps.detect.outputs.affected_backends }}
       base_ref: ${{ steps.refs.outputs.base_ref }}
       head_ref: ${{ steps.refs.outputs.head_ref }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Validate existing Schema v2 FMHA perf tables
-        run: |
-          python3 scripts/fmha_selection/validate_perf_tables.py --check-catalog
+      - name: Validate Schema v2 FMHA perf tables
+        run: python3 scripts/fmha_selection/perf_tables.py validate --check-catalog
 
-      - name: Resolve git comparison range
+      - name: Resolve git range
         id: refs
         shell: bash
         run: |
@@ -117,83 +108,42 @@ jobs:
             fi
             echo "base_ref=$BEFORE" >> "$GITHUB_OUTPUT"
             echo "head_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          else
             echo "base_ref=${{ inputs.base_ref }}" >> "$GITHUB_OUTPUT"
             echo "head_ref=${{ inputs.head_ref }}" >> "$GITHUB_OUTPUT"
-          else
-            # Scheduled weekly drift scan compares live AST against backend_fingerprints.json.
-            echo "base_ref=" >> "$GITHUB_OUTPUT"
-            echo "head_ref=HEAD" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Detect FMHA backend updates and build benchmark plan
+      - name: Detect FMHA changes & build benchmark plan
         id: detect
         shell: bash
         run: |
           mkdir -p .fmha_sync_artifacts
-          ARGS=(
-            --repo-root .
-            --head "${{ steps.refs.outputs.head_ref }}"
-            --format json
-            --output .fmha_sync_artifacts/change_manifest.json
-            --benchmark-plan-output .fmha_sync_artifacts/benchmark_plan.json
-          )
-          if [ -n "${{ steps.refs.outputs.base_ref }}" ]; then
-            ARGS+=(--base "${{ steps.refs.outputs.base_ref }}")
-          fi
+          ARGS=(--repo-root . --base "${{ steps.refs.outputs.base_ref }}" --head "${{ steps.refs.outputs.head_ref }}")
           SM_LIST="${{ inputs.sm_versions || vars.FMHA_SYNC_SM_VERSIONS }}"
-          if [ -n "$SM_LIST" ]; then
-            ARGS+=(--sm-versions "$SM_LIST")
-          fi
+          [ -n "$SM_LIST" ] && ARGS+=(--sm-versions "$SM_LIST")
 
           set +e
-          python3 scripts/fmha_selection/detect_fmha_changes.py "${ARGS[@]}"
+          python3 scripts/fmha_selection/detect_fmha_changes.py "${ARGS[@]}" \
+            --format json --output .fmha_sync_artifacts/change_manifest.json \
+            --benchmark-plan-output .fmha_sync_artifacts/benchmark_plan.json
           RC=$?
           set -e
-          if [ "$RC" -ne 0 ] && [ "$RC" -ne 2 ]; then
-            exit "$RC"
-          fi
+          [ "$RC" -eq 0 ] || [ "$RC" -eq 2 ] || exit "$RC"
 
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          from pathlib import Path
+          NEEDS_UPDATE=$([ "$RC" -eq 2 ] && echo "true" || echo "false")
+          echo "needs_update=$NEEDS_UPDATE" >> "$GITHUB_OUTPUT"
 
-          m = json.loads(Path(".fmha_sync_artifacts/change_manifest.json").read_text())
-          print(f"needs_update={str(bool(m['needs_update'])).lower()}")
-          print(f"needs_benchmark={str(bool(m['needs_benchmark'])).lower()}")
-          backends = ",".join(sorted({b["table_backend"] for b in m["affected_backends"]}))
-          print(f"affected_backends={backends}")
-          PY
-
-          python3 scripts/fmha_selection/detect_fmha_changes.py \
-            --repo-root . \
-            ${{ steps.refs.outputs.base_ref != '' && format('--base {0}', steps.refs.outputs.base_ref) || '' }} \
-            --head "${{ steps.refs.outputs.head_ref }}" \
-            --format markdown \
-            --output .fmha_sync_artifacts/triage_summary.md || true
+          python3 scripts/fmha_selection/detect_fmha_changes.py "${ARGS[@]}" \
+            --format markdown --output .fmha_sync_artifacts/triage_summary.md || true
           cat .fmha_sync_artifacts/triage_summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Render dry-run agent prompt artifact
-        if: steps.detect.outputs.needs_update == 'true'
-        shell: bash
-        run: |
-          ARGS=(
-            --repo-root .
-            --head "${{ steps.refs.outputs.head_ref }}"
-            --work-dir .fmha_sync_artifacts
-            --runner dry-run
-            --repo-url "${{ github.server_url }}/${{ github.repository }}"
-          )
-          if [ -n "${{ steps.refs.outputs.base_ref }}" ]; then
-            ARGS+=(--base "${{ steps.refs.outputs.base_ref }}")
+          if [ "$NEEDS_UPDATE" = "true" ]; then
+            python3 scripts/fmha_selection/trigger_perf_table_update.py "${ARGS[@]}" \
+              --work-dir .fmha_sync_artifacts --runner dry-run \
+              --repo-url "${{ github.server_url }}/${{ github.repository }}" || [ $? -eq 2 ]
           fi
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            ARGS+=(--source-pr "${{ github.event.pull_request.html_url }}")
-          fi
-          python3 scripts/fmha_selection/trigger_perf_table_update.py "${ARGS[@]}" || [ $? -eq 2 ]
 
-      - name: Upload FMHA sync artifacts
-        if: steps.detect.outputs.needs_update == 'true'
+      - if: steps.detect.outputs.needs_update == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: fmha-selection-sync-artifacts
@@ -207,13 +157,12 @@ jobs:
     permissions:
       pull-requests: write
     steps:
-      - name: Download triage artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: fmha-selection-sync-artifacts
           path: .fmha_sync_artifacts
 
-      - name: Post or update advisory comment on PR
+      - name: Post or update advisory comment
         uses: actions/github-script@v7
         with:
           script: |
@@ -224,56 +173,33 @@ jobs:
               marker,
               summary.trim(),
               "",
-              "> Once this PR merges to `main`, the `FMHA Kernel Selection Sync` workflow will",
-              "> automatically dispatch the updater agent (`.devin/skills/fmha-perf-table-updater/SKILL.md`)",
-              "> to benchmark ONLY the affected backend(s) and open a follow-up perf-table sync PR.",
-              "> To run locally before merge:",
-              "> ```bash",
-              "> python3 scripts/fmha_selection/trigger_perf_table_update.py --base origin/main --head HEAD --runner devin-cli",
-              "> ```",
+              "> After merge to `main`, `FMHA Kernel Selection Sync` will automatically dispatch",
+              "> the updater agent (`.devin/skills/fmha-perf-table-updater/SKILL.md`) to re-benchmark",
+              "> ONLY affected backend(s) and open a perf-table sync PR.",
             ].join("\n");
-
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner,
-              repo,
-              issue_number,
-            });
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
             const existing = comments.find((c) => c.body && c.body.includes(marker));
             if (existing) {
-              await github.rest.issues.updateComment({
-                owner,
-                repo,
-                comment_id: existing.id,
-                body,
-              });
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
             } else {
-              await github.rest.issues.createComment({
-                owner,
-                repo,
-                issue_number,
-                body,
-              });
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
 
   dispatch-agent:
     needs: detect-and-validate
-    if: >-
-      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      && needs.detect-and-validate.outputs.needs_update == 'true'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.detect-and-validate.outputs.needs_update == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       issues: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
@@ -283,32 +209,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          REQUESTED_RUNNER="${{ inputs.runner || vars.FMHA_SYNC_RUNNER || 'auto' }}"
-          if [ "$REQUESTED_RUNNER" = "auto" ]; then
-            if [ -n "${DEVIN_API_KEY:-}" ]; then
-              RUNNER="devin-api"
-            else
-              RUNNER="github-issue"
-            fi
-          else
-            RUNNER="$REQUESTED_RUNNER"
+          RUNNER="${{ inputs.runner || vars.FMHA_SYNC_RUNNER || 'auto' }}"
+          if [ "$RUNNER" = "auto" ]; then
+            RUNNER=$([ -n "${DEVIN_API_KEY:-}" ] && echo "devin-api" || echo "github-issue")
           fi
-
           ARGS=(
             --repo-root .
+            --base "${{ needs.detect-and-validate.outputs.base_ref }}"
             --head "${{ needs.detect-and-validate.outputs.head_ref }}"
             --work-dir .fmha_sync_artifacts
             --runner "$RUNNER"
             --repo-url "${{ github.server_url }}/${{ github.repository }}"
-            --source-pr "${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}"
+            --source-ref "${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}"
           )
-          if [ -n "${{ needs.detect-and-validate.outputs.base_ref }}" ]; then
-            ARGS+=(--base "${{ needs.detect-and-validate.outputs.base_ref }}")
-          fi
           SM_LIST="${{ inputs.sm_versions || vars.FMHA_SYNC_SM_VERSIONS }}"
-          if [ -n "$SM_LIST" ]; then
-            ARGS+=(--sm-versions "$SM_LIST")
-          fi
-
-          echo "Dispatching FMHA selection updater agent via runner=$RUNNER"
+          [ -n "$SM_LIST" ] && ARGS+=(--sm-versions "$SM_LIST")
           python3 scripts/fmha_selection/trigger_perf_table_update.py "${ARGS[@]}" || [ $? -eq 2 ]

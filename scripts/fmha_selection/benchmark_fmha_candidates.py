@@ -23,7 +23,7 @@ latency across ``(batch_size, kv_len)`` grids with optional binary-search crosso
 refinement.
 
 Output ``benchmark_results.json`` follows the exact Schema v2 ``records[]`` contract
-consumed by ``update_perf_tables.py`` and ``FmhaPerfTableStore.ingest_benchmark_results()``.
+consumed by ``perf_tables.py update`` and ``FmhaPerfTableStore.ingest_benchmark_results()``.
 Hardcoded heuristic ``_is_perf_favorable`` gates are bypassed by default via
 ``bypass_fmha_perf_gates()`` so optimized kernels can be measured across all shapes.
 """
