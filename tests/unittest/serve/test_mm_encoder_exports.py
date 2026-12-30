@@ -41,6 +41,7 @@ def _export(tensor: torch.Tensor) -> tuple[dict, Path]:
     [
         (1, None),
         (2, None),
+        (1, "missing_handles"),
         (2, "send_error"),
         (2, "disconnected"),
         (2, "metrics"),
@@ -70,14 +71,17 @@ async def test_encoder_export_delivery(
         server._extract_metrics.side_effect = RuntimeError("metrics failed")
 
     tensors = (torch.full((2, 1024), float(i)) for i in range(count))
-    embeddings, files = zip(*map(_export, tensors), strict=True)
+    if failure == "missing_handles":
+        embeddings, files = (), ()
+    else:
+        embeddings, files = zip(*map(_export, tensors), strict=True)
     position_ids, position_ids_file = _export(torch.zeros(3, 1024))
     position_deltas, position_deltas_file = _export(torch.zeros(1024))
     promise = SimpleNamespace(
         request_id="1",
         aresult=AsyncMock(),
         disaggregated_params=DisaggregatedParams(
-            multimodal_embedding_handles=list(embeddings),
+            multimodal_embedding_handles=list(embeddings) or None,
             mrope_position_ids_handle=position_ids,
             mrope_position_deltas_handle=position_deltas,
         ),
@@ -95,18 +99,19 @@ async def test_encoder_export_delivery(
     gc.collect()
     assert all(path.exists() for path in (*files, position_ids_file, position_deltas_file))
 
+    has_client = count == 2 and failure in (None, "disconnected")
     raw_request = Request(
         {
             "type": "http",
             "headers": [],
             "state": {
-                "no_client_connection": failure != "disconnected",
+                "no_client_connection": not has_client,
                 "perf_metrics_records": [],
             },
         }
     )
-    if failure == "disconnected":
-        raw_request.is_disconnected = AsyncMock(return_value=True)
+    if has_client:
+        raw_request.is_disconnected = AsyncMock(return_value=failure == "disconnected")
 
     with patch("tensorrt_llm.serve.chat_utils._load_request_media", return_value=object()):
         if failure in ("cancel", "cancel_error"):
@@ -141,6 +146,12 @@ async def test_encoder_export_delivery(
 
     assert not position_ids_file.exists()
     assert not position_deltas_file.exists()
+    if failure == "missing_handles":
+        assert response.status_code == 500
+        error = json.loads(bytes(response.body))
+        assert error["message"] == "Multimodal embedding handle missing in response"
+        return
+
     if failure == "metrics":
         promise.aresult.assert_awaited_once()
         server._extract_metrics.assert_awaited_once_with(promise, raw_request)
@@ -163,7 +174,9 @@ async def test_encoder_export_delivery(
         assert not any(path.exists() for path in files)
         return
 
-    await response({"type": "http"}, AsyncMock(), AsyncMock())
+    send = AsyncMock()
+    await response({"type": "http"}, AsyncMock(), send)
+    send.assert_awaited_with({"type": "http.response.body", "body": response.body})
     delivered = json.loads(response.body)["choices"][0]["mm_embedding_handle"]
     assert delivered == (embeddings[0] if count == 1 else list(embeddings))
     handles = [delivered] if count == 1 else delivered

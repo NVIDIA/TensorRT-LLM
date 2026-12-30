@@ -3589,6 +3589,8 @@ class OpenAIServer:
             with ExitStack() as exports:
                 response = await create_mm_embedding_response(promise, exports)
                 await self._extract_metrics(promise, raw_request)
+                if isinstance(response, Response):
+                    return response
                 return _EncoderResponse(response.model_dump(), raw_request,
                                         exports)
 
