@@ -524,13 +524,25 @@ class Fp4MoeRunnerTables(OpWrapper):
         Cell(
             why="SM103 tep8 decode, dynamic EP rank 0, six rows: the paired CuTe FC1 and FC2 on 18 tiles",
             spec=dict(
-                n=6, finalize=False, cute_fc2=True, cute_pair=True, dynamic_rank=0, arch=Arch.SM_103
+                n=6,
+                finalize=False,
+                cute_fc2=True,
+                cute_pair=True,
+                fc2_tile_k=256,
+                dynamic_rank=0,
+                arch=Arch.SM_103,
             ),
         ),
         Cell(
             why="SM103 tep8 decode, dynamic EP rank 1, six rows: the paired CuTe FC1 and FC2 on 18 tiles",
             spec=dict(
-                n=6, finalize=False, cute_fc2=True, cute_pair=True, dynamic_rank=1, arch=Arch.SM_103
+                n=6,
+                finalize=False,
+                cute_fc2=True,
+                cute_pair=True,
+                fc2_tile_k=256,
+                dynamic_rank=1,
+                arch=Arch.SM_103,
             ),
         ),
         Cell(
@@ -540,6 +552,7 @@ class Fp4MoeRunnerTables(OpWrapper):
                 finalize=False,
                 cute_fc2=True,
                 cute_pair=True,
+                fc2_tile_k=256,
                 dynamic_rank=(3, 4),
                 arch=Arch.SM_103,
             ),

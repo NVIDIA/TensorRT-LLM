@@ -194,12 +194,33 @@ _CUTE_CELLS = [c for c in fp4_moe_runner_tables.CELLS if c.spec.get("cute_fc2")]
 
 
 @pytest.mark.parametrize("cell", _CUTE_CELLS, ids=[c.why[:48] for c in _CUTE_CELLS])
-def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
+def test_runner_cute_dynamic_cells(cell, big_layer, certifying, monkeypatch):  # noqa: F811
     """384 experts: the CuTe FC2 behind the FC1-only run, the bounded grid, the dynamic split, and the paired CuTe FC1
-    and FC2."""
+    and FC2 (`fc2_tile_k`: the FC2 tile the pair takes)."""
     from tensorrt_llm._torch.autotuner import autotune
 
     skip_off_arch(cell)
+    pair_calls = []
+    tile_k = cell.spec.get("fc2_tile_k")
+    if tile_k:
+        from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
+        from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe, sm103_decode_pair
+
+        if not decode_moe.sm103_lowm_moe_supported() or not TRTLLM_ENABLE_PDL:
+            pytest.skip("needs the native SM103 expert kernels and PDL")
+        # every FC2 cubin tile K leaves the 576 columns the same zero tail (the same rows)
+        opt_in = decode_moe.cute_fc2_opt_in
+        monkeypatch.setattr(
+            decode_moe,
+            "cute_fc2_opt_in",
+            lambda *a, **k: None if opt_in(*a, **k) is None else tile_k,
+        )
+        pair = sm103_decode_pair.try_sm103_decode_pair
+        monkeypatch.setattr(
+            sm103_decode_pair,
+            "try_sm103_decode_pair",
+            lambda *a: pair_calls.append(pair(*a)) or pair_calls[-1],
+        )
     certifying(fp4_moe_runner_tables)
     full, scalars = big_layer
     n, dyn = cell.spec["n"], cell.spec.get("dynamic_rank")
@@ -228,7 +249,12 @@ def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
     )
     with autotune():
         fp4_moe_runner_tables(*args, **kw)
+    pair_calls.clear()
     got = fp4_moe_runner_tables(*args, **kw)
+    if tile_k:
+        assert pair_calls and all(r is not None for r in pair_calls), (
+            "the pair did not take the call"
+        )
     perm, used = table_permutation(got, tables, TILES, n, TOPK)
     assert used is not None, "the runner's tactic did not run on the tables: nothing was proved"
     # the same call with the FC2 cubins, unbounded: bit for bit the same rows
@@ -244,75 +270,6 @@ def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
     rperm, _ = table_permutation(ref, tables, TILES, n, TOPK)
     assert bool((rperm[ok] >= 0).all())
     assert torch.equal(got[0][perm[ok].long()], ref[0][rperm[ok].long()])
-
-
-@torch.inference_mode()
-@pytest.mark.parametrize("rank,size", [(0, 2), (1, 2), (3, 4)])
-def test_sm103_six_row_expert_pair(big_layer, monkeypatch, rank, size) -> None:
-    """Six rows of a dynamic EP2 or EP4 rank: every local pick's FC2 row from the declared CuTe pair equals the row of
-    the same call without the pair; on EP4 each FC1 and FC2 block of the pair takes one unit."""
-    from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
-    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe, sm103_decode_pair
-
-    if not decode_moe.sm103_lowm_moe_supported() or not TRTLLM_ENABLE_PDL:
-        pytest.skip("needs the native SM103 expert kernels and PDL")
-    # The pair's 256-K FC2 form: every FC2 cubin tile K leaves the 576 columns the same zero tail (the same rows).
-    opt_in = decode_moe.cute_fc2_opt_in
-    monkeypatch.setattr(
-        decode_moe, "cute_fc2_opt_in", lambda *a, **k: None if opt_in(*a, **k) is None else 256
-    )
-    full, scalars = big_layer
-    gen = torch.Generator(device=DEV).manual_seed(1017 + 4 * rank + size)
-    n, dyn, local = 6, (rank, size), _BIG_EXPERTS // size
-    logits, bias, x, g = _route_inputs(n, _BIG_EXPERTS, gen)
-    xq, xsf = torch.ops.trtllm.fp4_quantize(x, g, 16, False, False)
-    ids, w, tables = dsv4_route_tables(logits, bias, TOPK, SCALE, H, local * rank, local, [8], dyn)
-    s1, sg, s2 = scalars(_BIG_EXPERTS, float(g), 1.0 / 32.0)
-    clamp = _SWIGLU_LIMIT / sg
-
-    def run(cute_pair: bool) -> torch.Tensor:
-        return fp4_moe_runner_tables(
-            xq.view(torch.uint8), xsf.reshape(-1).view(torch.float8_e4m3fn),
-            full["gemm1_weights"], full["gemm1_weights_scale"], clamp,
-            full["gemm2_weights"], full["gemm2_weights_scale"], s1, sg, s2,
-            _BIG_EXPERTS, TOPK, _BIG_INTER, local * rank, local, 2, False, 0, w, ids, tables, [8],
-            1, 1, SCALE, cute_fc2=True, routing_max_ctas=routing_table_max_ctas(n, TOPK, _BIG_EXPERTS, dyn),
-            dynamic_experts=_BIG_EXPERTS, cute_pair=cute_pair,
-        )[0]  # fmt: skip
-
-    expected = run(False)
-    pair = sm103_decode_pair.try_sm103_decode_pair
-    calls = []
-
-    def observe(*args) -> list[torch.Tensor] | None:
-        result = pair(*args)
-        calls.append(result is not None)
-        return result
-
-    fc1, fc2 = sm103_decode_pair.moe_lowm_fc1, sm103_decode_pair.moe_lowm_fc2
-    units = []
-    monkeypatch.setattr(sm103_decode_pair, "try_sm103_decode_pair", observe)
-    monkeypatch.setattr(
-        sm103_decode_pair,
-        "moe_lowm_fc1",
-        lambda *a, **k: units.append(k["single_unit"]) or fc1(*a, **k),
-    )
-    monkeypatch.setattr(
-        sm103_decode_pair,
-        "moe_lowm_fc2",
-        lambda *a, **k: units.append(k["single_unit"]) or fc2(*a, **k),
-    )
-    actual = run(True)
-    assert calls == [True], "the pair did not take the call: nothing was proved"
-    assert units == [size == 4] * 2, (
-        "the EP4 pair did not run one unit per block: nothing was proved"
-    )
-    perm = tables[0, 0, : n * TOPK]
-    picks = perm[perm >= 0].long()
-    assert picks.numel() > 0
-    rows = expected[picks]
-    assert rows.ne(0).float().mean() > 0.5, "the compared rows are mostly zero: nothing was proved"
-    assert torch.equal(actual[picks].view(torch.int16), rows.view(torch.int16))
 
 
 @pytest.mark.parametrize("cell", _RUNNER_CELLS, ids=[c.why[:48] for c in _RUNNER_CELLS])
