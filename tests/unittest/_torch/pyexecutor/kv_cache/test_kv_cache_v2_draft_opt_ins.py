@@ -171,3 +171,84 @@ def test_guarded_copies_leave_the_bytes_of_always_copying(seed, patch):
     if patch:
         # The pinned staging ring wrapped around.
         assert manager.block_offset_patches > manager.BLOCK_OFFSET_PATCH_SLOTS
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("same_stream", [False, True])
+def test_patch_block_offsets_synchronizes_distinct_streams(monkeypatch, same_stream):
+    import numpy as np
+
+    events = []
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_stream(self, other: "_FakeStream") -> None:
+            events.append((f"{self.name}.wait_stream", other.name))
+
+    class _FakeEvent:
+        def record(self, stream: _FakeStream) -> None:
+            events.append(("event.record", stream.name))
+
+        def synchronize(self) -> None:
+            events.append(("event.synchronize",))
+
+    class _StreamCtx:
+        def __init__(self, stream: _FakeStream) -> None:
+            self.stream = stream
+
+        def __enter__(self) -> None:
+            events.append(("enter_stream", self.stream.name))
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            events.append(("exit_stream", self.stream.name))
+
+    manager_stream = _FakeStream("manager")
+    current_stream = manager_stream if same_stream else _FakeStream("current")
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: _StreamCtx(s))
+    monkeypatch.setattr(kvm, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(kvm, "host_completion_event", lambda _kind: _FakeEvent())
+
+    manager = object.__new__(KVCacheManagerV2)
+    manager._stream = manager_stream
+    manager.index_scales = torch.tensor([2], dtype=torch.int32)
+    manager.kv_offset = torch.tensor([1], dtype=torch.int32)
+    manager._block_offset_images = None
+    manager._block_offset_patch_ring = None
+    manager.block_offset_patches = 0
+
+    dst = torch.zeros((1, 2, 2, 4), dtype=torch.int32)
+    orig_copy_ = torch.Tensor.copy_
+
+    def _tracked_copy_(self, src, non_blocking=False):
+        events.append(("copy_", non_blocking))
+        return orig_copy_(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", _tracked_copy_)
+
+    previous = np.array([[[0, 1, 2, 3], [4, 5, 6, 7]]], dtype=np.int32)
+    current = np.array([[[0, 9, 2, 3], [4, 5, 6, 7]]], dtype=np.int32)
+    changed = previous != current
+
+    assert manager._patch_block_offsets(
+        dst, storage=123, previous=previous, current=current, changed=changed
+    )
+
+    if same_stream:
+        assert events == [
+            ("copy_", True),
+            ("event.record", "manager"),
+        ]
+    else:
+        assert events == [
+            ("manager.wait_stream", "current"),
+            ("enter_stream", "manager"),
+            ("copy_", True),
+            ("exit_stream", "manager"),
+            ("current.wait_stream", "manager"),
+            ("event.record", "manager"),
+        ]
