@@ -258,7 +258,8 @@ class PeerRegistrar:
         # Appended draft layers carry the target's KV heads per rank, so they
         # move with the target's head mapping only when both sides shard heads
         # alike. A K-only (MLA) cache keeps the whole latent on every rank, and
-        # a manager hosting draft layers reshards them by their own views.
+        # two managers that both reshard draft layers by their own views may
+        # differ in attention TP size.
         if (
             self._ri.num_draft_layers
             and not (self._ri.attention.is_mla and peer_ri.attention.is_mla)
