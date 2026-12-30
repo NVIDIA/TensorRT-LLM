@@ -443,7 +443,16 @@ def _moe_block_size(num_tokens: int) -> int:
         "sorted_len",
         "num_blocks",
         "fill_span",
-    ]
+    ],
+    do_not_specialize_on_alignment=[
+        "ids_ptr",
+        "scores_ptr",
+        "local_ids_ptr",
+        "local_scores_ptr",
+        "counts_ptr",
+        "sorted_ids_ptr",
+        "block_experts_ptr",
+    ],
 )
 def _marlin_route_count_kernel(
     ids_ptr,
@@ -836,10 +845,11 @@ def precompile_wgmma_experts(device: torch.device, local_experts: Iterable[int])
     capture. A WGMMA call before it raises RuntimeError.
     """
     _wgmma_moe().precompile(device)
-    expert_ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
-    scores = torch.zeros((1, 1), dtype=torch.float32, device=device)
-    for num_local in sorted(set(local_experts)):
-        _marlin_route_align(expert_ids, scores, 0, num_local, _WGMMA_BLOCK_MS[0])
+    with torch.cuda.device(device):
+        expert_ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
+        scores = torch.zeros((1, 1), dtype=torch.float32, device=device)
+        for num_local in sorted(set(local_experts)):
+            _marlin_route_align(expert_ids, scores, 0, num_local, _WGMMA_BLOCK_MS[0])
 
 
 def _uses_wgmma(num_tokens: int, inter: int, latent: int) -> bool:
