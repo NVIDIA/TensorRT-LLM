@@ -311,9 +311,6 @@ slurm_install_setup() {
             download_cpp_tests
             remove_artifactory_netrc
         else
-            if [[ "${SKIP_INSTALL:-0}" == "1" && -n "${jobWorkspace:-}" && -n "${SLURM_JOB_ID:-}" ]]; then
-                touch "$jobWorkspace/prebaked_tree_missing.$SLURM_JOB_ID" || true
-            fi
             cd "$resourcePathNode"
             archive_path="$resourcePathNode/$tarName"
             # Minimal base images (e.g. stock ubuntu:24.04) omit curl, which fetch_build_artifact.sh requires.

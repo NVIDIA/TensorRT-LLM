@@ -308,7 +308,6 @@ def _run_slurm_install(
             "TEST_RESOURCE_DIR": str(resource_dir),
             "INSTALL_STUB_LOG": str(tmp_path / "install_args.txt"),
             "SLURM_LOCALID": "0",
-            "jobWorkspace": str(workspace),
             "SLURM_JOB_ID": "4321",
             "SLURM_STEP_ID": "0",
             "SLURM_STEP_NUM_NODES": str(step_num_nodes),
@@ -394,7 +393,6 @@ def test_slurm_install_fat_sqsh_falls_back_when_prebaked_tree_missing(tmp_path: 
     assert run.fetch_calls[0]["args"][0] == ARTIFACT_PATH
     assert not run.netrc_at_extraction
     assert not run.netrc.exists()
-    assert (tmp_path / "job-workspace" / "prebaked_tree_missing.4321").is_file()
 
 
 def test_slurm_install_missing_cpp_bundle_fails(tmp_path: Path) -> None:

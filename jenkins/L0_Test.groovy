@@ -2544,7 +2544,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     String customSuffix = "${getShortenedJenkinsInstanceName()}-${env.BUILD_TAG}-${UUID.randomUUID().toString().replaceAll("-", "").substring(0, 6)}".toLowerCase()
     def jobUID = "${cluster.host}-multi_node_test-${customSuffix}"
     def jobWorkspace = "/home/svc_tensorrt/bloom/scripts/${jobUID}"
-    String reportedFallbackJobId = null
     def disaggMultiNodeMode = stageName.contains("Disagg-PerfSanity")
     def aggMultiNodeMode = !disaggMultiNodeMode && nodeCount > 1 && stageName.contains("PerfSanity")
     def singleNvlinkDomainMode = stageName.contains("SingleNvlinkDomain")
@@ -3086,9 +3085,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     echo "Env NVIDIA_VISIBLE_DEVICES: \$NVIDIA_VISIBLE_DEVICES"
 
                     ${srunPrologue}
-                    if ${useFatBuilder && srunPrologue} && [ "\${SKIP_INSTALL:-0}" != "1" ]; then
-                        touch "\$jobWorkspace/fat_sqsh_not_ready.\$SLURM_JOB_ID" || true
-                    fi
                 """.replaceAll("(?m)^\\s*", "")
 
                 if (!isInfraDryRun() && (disaggMultiNodeMode || aggMultiNodeMode)) {
@@ -3540,15 +3536,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     echo "=== [Run Pytest] Tracking GPU SLURM job_id=\$jobId END: \$(date '+%Y-%m-%d %H:%M:%S') node=\${NODE_LIST:-UNKNOWN} status=\$STATUS exit_code=\$EXIT_CODE ==="
                     # Record the verdict and always exit 0: a re-run can't change a
                     # terminal state, so numRetries should only fire on transport loss.
-                    # Return one fallback reason per job, even if multiple ranks had to install.
-                    fallback=""
-                    for reason in fat_sqsh_not_ready prebaked_tree_missing; do
-                        if [ -f "${jobWorkspace}/\$reason.\$jobId" ]; then
-                            fallback="|\$reason"
-                            break
-                        fi
-                    done
-                    printf '%s|%s%s\n' "\$STATUS" "\$EXIT_CODE" "\$fallback" > "${jobWorkspace}/slurm_job_result.txt"
+                    printf '%s|%s\n' "\$STATUS" "\$EXIT_CODE" > "${jobWorkspace}/slurm_job_result.txt"
                     if [[ "\$STATUS" == "COMPLETED" && \$EXIT_CODE -eq 0 ]]; then
                         echo "Pytest succeed in Slurm job \$jobId"
                     else
@@ -3716,16 +3704,12 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     removeCheckpointNetrc(pipeline, watcher.netrcDir)
                 }
 
-                // Verdict: "<STATE>|<EXIT_CODE>[|<FALLBACK_REASON>]"; success is COMPLETED + exit 0.
+                // Verdict: "<STATE>|<EXIT_CODE>"; success is COMPLETED + exit 0.
                 // STATE may contain spaces.
                 def jobResult = readSlurmWorkspaceFile(pipeline, remote, "${jobWorkspace}/slurm_job_result.txt", stageName, 3)
                 def resultFields = jobResult ? jobResult.tokenize('|') : []
                 def jobState = resultFields ? resultFields[0]?.tokenize(' ')?.getAt(0) : null
                 def jobExit = resultFields.size() > 1 ? resultFields[1] : null
-                if (resultFields.size() > 2 && reportedFallbackJobId != slurmJobId) {
-                    infraLog.warn("FAT_SQSH_FALLBACK", "reason=${resultFields[2]}")
-                    reportedFallbackJobId = slurmJobId
-                }
                 if (jobState != "COMPLETED" || jobExit != "0") {
                     // Verdict unreadable: fall back to an authoritative sacct query.
                     def slurmState = jobState ?: querySlurmJobState(pipeline, cluster, partition.clusterName, slurmJobId)
