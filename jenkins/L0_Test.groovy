@@ -1548,7 +1548,8 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         throw e
                     } catch (Exception e) {
                         echo "[Prepare Container] Non-fatal failure: ${e.message}. GPU agent job will fall back to base sqsh + full install."
-                        infraLog.warn("fat_sqsh.prepare_failed")
+                        infraLog.warn("FAT_SQSH_PREPARE_FAILED",
+                            "stage=${stageName} cluster=${partition.clusterName} reason=prepare_failed fat_sqsh=${fatSqshPath}")
                     }
                 } else {
                     echo "No fat sqsh builder configured; skipping Prepare Container."
@@ -2621,6 +2622,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def waivesListPathLocal = infraDryRun
                 ? "${llmPath}/infra_dry_run_waives.txt"
                 : "${llmSrcLocal}/tests/integration/test_lists/waives.txt"
+            def fatSqshPath = ""
             def slurmJobLogPath = "${jobWorkspace}/job-output.log"
             def scriptLaunchPathLocal = Utils.createTempLocation(pipeline, "./slurm_launch.sh")
             def scriptLaunchPathNode = "${jobWorkspace}/${jobUID}-slurm_launch.sh"
@@ -2673,7 +2675,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     sh "cd ${llmPath} && tar -zxf ${tarName}"
                 }
                 // One name for the builder, Prepare Container and the srun prologue.
-                def fatSqshPath = ""
                 if (allowFatSqsh && (cluster.fatBuilderArgs != null || cluster.containerRuntime.toString() == "ENROOT")) {
                     fatSqshPath = computeFatSqshPath("${cluster.scratchPath}/users/svc_tensorrt/fat_sqsh", llmTarArtifactPath, scriptFatBuildLocalPath).path
                 }
@@ -3368,7 +3369,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 } catch (Exception e) {
                     echo "[Prepare Container] Non-fatal failure: ${e.message}. GPU job will fall back to base sqsh + full install."
                     if (useFatBuilder) {
-                        infraLog.warn("fat_sqsh.prepare_failed")
+                        infraLog.warn("FAT_SQSH_PREPARE_FAILED",
+                            "stage=${stageName} cluster=${partition.clusterName} reason=prepare_failed fat_sqsh=${fatSqshPath}")
                     }
                 }
             }
