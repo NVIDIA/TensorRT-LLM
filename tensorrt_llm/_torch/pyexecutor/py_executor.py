@@ -14,7 +14,7 @@ import threading
 import time
 import traceback
 import weakref
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
 from queue import Queue
@@ -4706,15 +4706,26 @@ class PyExecutor:
         if ExecutorMemoryType.KV_CACHE in tags and self.kv_region is not None:
             self.kv_region.check_sleep_peers()
 
-    def _sleep_graph_runners(self) -> list[CUDAGraphRunner]:
+    def _sleep_graph_runners(self, tags=None) -> list[CUDAGraphRunner]:
         runners = []
-        for engine in (getattr(self, "model_engine",
-                               None), getattr(self, "draft_model_engine",
-                                              None)):
-            runner = getattr(engine, "cuda_graph_runner", None)
-            if runner is not None and not any(runner is saved
-                                              for saved in runners):
-                runners.append(runner)
+        for tag, engine in (
+            (ExecutorMemoryType.MODEL_ENGINE_MAIN,
+             getattr(self, "model_engine", None)),
+            (ExecutorMemoryType.MODEL_ENGINE_DRAFT,
+             getattr(self, "draft_model_engine", None)),
+        ):
+            if tags is not None and tag not in tags:
+                continue
+            # Layouts can share padding requests but own separate graph state.
+            layouts = getattr(engine, "_layout_runners", None)
+            owners = [engine]
+            if isinstance(layouts, dict):
+                owners.extend(owner for _, owner in layouts.values())
+            for owner in owners:
+                runner = getattr(owner, "cuda_graph_runner", None)
+                if runner is not None and not any(runner is saved
+                                                  for saved in runners):
+                    runners.append(runner)
         return runners
 
     def _release_sleep_internal_caches(self) -> None:
@@ -4808,14 +4819,8 @@ class PyExecutor:
     def _notify_graph_runners_of_memory_change(
             self, tags: set[ExecutorMemoryType] | tuple[str, ...]) -> None:
         tag_set = {ExecutorMemoryType(t) for t in tags}
-        engines = []
-        if ExecutorMemoryType.MODEL_ENGINE_MAIN in tag_set:
-            engines.append(getattr(self, "model_engine", None))
-        if ExecutorMemoryType.MODEL_ENGINE_DRAFT in tag_set:
-            engines.append(getattr(self, "draft_model_engine", None))
-        for engine in engines:
-            cgr = getattr(engine, "cuda_graph_runner", None)
-            if cgr is not None and hasattr(cgr, "on_engine_memory_change"):
+        for cgr in self._sleep_graph_runners(tag_set):
+            if hasattr(cgr, "on_engine_memory_change"):
                 cgr.on_engine_memory_change()
 
     def materialize_memory(self,
@@ -10420,8 +10425,13 @@ class PyExecutor:
             except Exception:
                 self._role_switch_result = None
                 raise
-            # Only a confirmed all-rank drain timeout can reopen the source.
-            receipts = result.result(timeout=timeout + 5)
+            # The rank vote owns the deadline. A local timeout cannot distinguish
+            # a slow rollback from a commit. Keep the operation alive for retries.
+            while not wait([result], timeout=1).done:
+                if self.is_shutdown or self.execution_error is not None:
+                    raise RuntimeError("Executor stopped during profile switch"
+                                       ) from self.execution_error
+            receipts = result.result()
             self.executor_request_queue.finish_role_switch(
                 target.role if receipts is not None else None, epoch)
             self._role_switch_result = None
@@ -10482,13 +10492,18 @@ class PyExecutor:
         torch.cuda.synchronize()
         self._retire_inflight_batch_for_control()
         # Retirement can start a new asynchronous send.
-        if not all(self.dist.tp_allgather(drained())):
+        ready = drained()
+        remaining = self._role_switch_deadline - time.monotonic(
+        ) if self.dist.rank == 0 else None
+        votes = self.dist.tp_allgather((ready, remaining))
+        remaining = votes[0][1]
+        if remaining <= 0 or not all(ready for ready, _ in votes):
             return
 
         if native:
             fenced = False
             try:
-                transport.prepare_profile_switch()
+                transport.prepare_profile_switch(remaining)
                 fenced = True
             except RuntimeError as exc:
                 logger.debug(f"Profile switch awaiting KV retirement: {exc}")

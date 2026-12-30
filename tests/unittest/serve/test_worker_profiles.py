@@ -234,28 +234,45 @@ async def test_coordinator_refreshes_selected_worker_only():
 
     async def send(address, cmd):
         assert address == "one" and ctx.servers == ["two"]
-        return await worker.switch(cmd)
+        result = await worker.switch(cmd)
+        if coordinator._send.await_count == 1:
+            raise TimeoutError("Lost reply after commit")
+        return result
 
     coordinator._send = AsyncMock(side_effect=send)
     for epoch, name in enumerate(("b", "c")):
         command = SwitchProfile(
             worker_id=worker.worker_id, expected_epoch=epoch, operation_id=name, target_profile=name
         )
-        result = await coordinator.switch(command)
-        assert result == await coordinator.switch(command)
+        if epoch == 0:
+            with pytest.raises(TimeoutError, match="Lost reply"):
+                await coordinator.switch(command)
+            assert worker.epoch == 1 and ctx.servers == ["two"]
+            with pytest.raises(ValueError, match="already switching"):
+                await coordinator.switch(command.model_copy(update={"operation_id": "new"}))
+        result, replay = await asyncio.gather(
+            coordinator.switch(command), coordinator.switch(command)
+        )
+        assert result == replay == await coordinator.switch(command)
         assert result["profile_epoch"] == epoch + 1
         assert ctx.server_infos()["two"] == {"untouched": True}
         active = ctx if name == "b" else gen
         refreshed = active.server_infos()["one"]["worker_profiles"]
         assert refreshed["active_profile"] == name
         assert refreshed["enable_attention_dp"] == (name == "c")
-    assert coordinator._send.await_count == 2
+    assert coordinator._send.await_count == 3
     assert ctx.servers == ["two"] and gen.servers == ["three", "one"]
 
 
 @pytest.mark.asyncio
-async def test_authenticated_control_route():
+@pytest.mark.parametrize("standalone", [False, True])
+async def test_authenticated_control_route(monkeypatch, standalone):
+    from yarl import URL
+
     from tensorrt_llm.serve.api.ops.worker_profiles.api_router import attach_coordinator
+    from tensorrt_llm.serve.coordinator_auth import CoordinatorRequestSigner
+    from tensorrt_llm.serve.coordinator_server import CoordinatorServer
+    from tensorrt_llm.serve.kv_hints import KvHintsRoute
     from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
 
     endpoint = "/switch_worker_profile"
@@ -264,7 +281,15 @@ async def test_authenticated_control_route():
     router = SimpleNamespace(
         server_infos=lambda: {"one": {"worker_profiles": worker.info()}}, prepared_servers={"one"}
     )
-    attach_coordinator(app, SimpleNamespace(ctx_router=router, gen_router=None), "test-key")
+    service = SimpleNamespace(ctx_router=router, gen_router=None, cluster_storage=None)
+    if standalone:
+        monkeypatch.setenv("TRTLLM_RUNTIME_CONTROL_API_KEY", "test-key")
+        app = CoordinatorServer(service, request_auth_key="internal").app
+    else:
+        app.router.route_class = KvHintsRoute
+        attach_coordinator(app, service, "test-key")
+    route = next(route for route in app.routes if route.path == endpoint)
+    assert type(route) is app.router.route_class
     command = SwitchProfile(
         worker_id=worker.worker_id, expected_epoch=0, operation_id="same", target_profile="a"
     )
@@ -273,6 +298,10 @@ async def test_authenticated_control_route():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         assert (await client.post(endpoint, content=body, headers=headers)).status_code == 401
         headers.update(build_runtime_control_auth_headers("test-key", "POST", endpoint, body))
+        if standalone:
+            assert (await client.post(endpoint, content=body, headers=headers)).status_code == 401
+            signer = CoordinatorRequestSigner("internal")
+            headers.update(signer.headers("POST", URL(endpoint), body))
         reply = await client.post(endpoint, content=body, headers=headers)
         assert reply.status_code == 200 and reply.json()["profile_epoch"] == 0
         assert (await client.post(endpoint, content=body, headers=headers)).status_code == 401

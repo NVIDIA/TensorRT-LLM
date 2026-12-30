@@ -848,12 +848,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             gathered = [x for part in self._dist.pp_allgather(gathered) for x in part]
         return gathered
 
-    def prepare_profile_switch(self) -> None:
+    def prepare_profile_switch(self, timeout: float) -> None:
         """Fence the resident transport without changing its registrations."""
         with self._get_shutdown_lock():
             if self.has_pending_agent_recovery or self.has_pending_sleep_sessions():
                 raise RuntimeError("Outstanding KV transfers during profile switch")
-            self._transfer_worker.fence_transfers(for_sleep=False)
+            self._transfer_worker.fence_transfers(for_sleep=False, timeout=timeout)
 
     def finish_profile_switch(self) -> None:
         with self._get_shutdown_lock():

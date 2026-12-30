@@ -37,7 +37,7 @@ Use eight four-GPU GB300 nodes with PMIx, Pyxis, Linux, and shared storage.
 Use a clean source checkout and a Python 3.12 aarch64 image with TensorRT-LLM 1.4.0rc8.
 The allocator shim requires the exact rc8 symbol names and the single-handle layout of `PhysMemWrapper`.
 Do not preload the shim in other applications.
-The batch node needs a C++17 compiler, Python, PyYAML, and curl.
+The batch node needs Python, PyYAML, and curl. The worker image needs a C++17 compiler for the allocator shim.
 Provide a populated FlashInfer workspace with its `.cache` directory and the matching FMHA cubins.
 Allow space for two 512 GiB disk tiers per prefill rank on local storage.
 

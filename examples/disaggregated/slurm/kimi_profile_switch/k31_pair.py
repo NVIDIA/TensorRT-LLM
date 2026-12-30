@@ -93,7 +93,7 @@ def build(worker: BaseWorker, create: Callable[..., PyExecutor], args: dict) -> 
     dep.k31_peer, tep.k31_peer = tep, dep
     prepare_resident(dep, tep)
     connect(dep, tep)
-    tep.kv_cache_transceiver.prepare_profile_switch()
+    tep.kv_cache_transceiver.prepare_profile_switch(timeout=5.0)
     for obj in (dep, tep):
         obj.k31_go = threading.Event()
         obj.k31_owner = worker

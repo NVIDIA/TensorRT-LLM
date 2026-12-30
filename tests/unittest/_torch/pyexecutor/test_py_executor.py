@@ -7284,7 +7284,15 @@ def test_sleep_recreates_internal_caches_in_order(
         events.append("dummy_release") or variants
     )
     runner.restore_padding_dummies.side_effect = lambda *_: events.append("dummy_restore")
-    executor.model_engine = types.SimpleNamespace(cuda_graph_runner=runner)
+    inactive = Mock(spec=CUDAGraphRunner)
+    inactive.release_padding_dummies.return_value = ()
+    executor.model_engine = types.SimpleNamespace(
+        cuda_graph_runner=runner,
+        _layout_runners={
+            True: (None, types.SimpleNamespace(cuda_graph_runner=runner)),
+            False: (None, types.SimpleNamespace(cuda_graph_runner=inactive)),
+        },
+    )
     executor.draft_model_engine = executor.model_engine
     executor.resource_manager = types.SimpleNamespace(resource_managers={"main": manager})
 
@@ -7314,6 +7322,9 @@ def test_sleep_recreates_internal_caches_in_order(
         runner.restore_padding_dummies.assert_called_once_with(executor.resource_manager, variants)
     else:
         runner.restore_padding_dummies.assert_not_called()
+    inactive.release_padding_dummies.assert_called_once_with(executor.resource_manager)
+    if outcome != "failed_release":
+        inactive.restore_padding_dummies.assert_called_once_with(executor.resource_manager, ())
     assert events == expected
     assert bool(executor._sleeping_memory_tags) == (outcome == "failed_release")
 

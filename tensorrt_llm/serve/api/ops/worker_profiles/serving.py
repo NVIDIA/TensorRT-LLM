@@ -14,6 +14,16 @@ from tensorrt_llm.serve.openai_protocol.control import SwitchProfile
 from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_headers
 
 
+def _remember(operations, key, command, task):
+    """Keep recent replies without evicting a running transition."""
+    if len(operations) >= 256:
+        for previous, (_, pending) in operations.items():
+            if pending.done():
+                del operations[previous]
+                break
+    operations[key] = (command, task)
+
+
 class WorkerProfileServing:
     """All state transitions and HTTP admission run on the serving event loop."""
 
@@ -65,7 +75,7 @@ class WorkerProfileServing:
         if target != self.current:
             self.state = "DRAINING"
         task = asyncio.create_task(self._run(command, target))
-        self._operations[command.operation_id] = (command, task)
+        _remember(self._operations, command.operation_id, command, task)
         return await asyncio.shield(task)
 
     async def _run(self, command, target):
@@ -114,7 +124,10 @@ class ProfileCoordinator:
                 raise ValueError("Conflicting operation_id")
             return await asyncio.shield(task)
         if command.worker_id in self.busy:
-            raise ValueError("Worker is already switching")
+            original, address, router, worker = self.busy[command.worker_id]
+            if command != original:
+                raise ValueError("Worker is already switching")
+            return await self._start(command, address, router, worker)
         for role, router in self.routers.items():
             for address, info in router.server_infos().items():
                 worker = info.get("worker_profiles")
@@ -126,43 +139,59 @@ class ProfileCoordinator:
                 if command.target_profile not in profiles:
                     raise ValueError("Unknown target_profile")
                 target_role = profiles[command.target_profile]
-                available = router.prepared_servers.difference(self.busy.values())
+                available = router.prepared_servers.difference(
+                    address for _, address, _, _ in self.busy.values()
+                )
                 if target_role != role and len(available) <= 1:
                     raise ValueError("Cannot switch the last worker of a role")
-                self.busy[command.worker_id] = address
-                task = asyncio.create_task(self._move(command, address, router, worker))
-                self.operations[key] = (command, task)
-                return await asyncio.shield(task)
+                self.busy[command.worker_id] = (command, address, router, worker)
+                return await self._start(command, address, router, worker)
         raise ValueError("Unknown worker_id")
+
+    async def _start(self, command, address, source, worker):
+        key = (command.worker_id, command.operation_id)
+        task = asyncio.create_task(self._move(command, address, source, worker))
+        _remember(self.operations, key, command, task)
+        return await asyncio.shield(task)
 
     async def _move(self, command, address, source, worker):
         try:
-            if command.target_profile == worker["active_profile"]:
-                return dict(
-                    worker, operation_id=command.operation_id, target_profile=command.target_profile
-                )
-            await source.remove_server(address)
-            # Ambiguous outcomes stay withdrawn. Never restore a cached route.
-            result = await self._send(address, command)
-            epoch = command.expected_epoch + (0 if "error" in result else 1)
-            name = worker["active_profile"] if "error" in result else command.target_profile
-            role = next(p["role"] for p in worker["profiles"] if p["name"] == name)
-            expected = dict(
-                worker_id=command.worker_id,
-                profile_epoch=epoch,
-                active_profile=name,
-                role=role,
-                state="ACTIVE",
+            result = await self._apply(command, address, source, worker)
+        except BaseException:
+            # Keep the original route private. Only the same command may reconcile it.
+            self.operations.pop((command.worker_id, command.operation_id), None)
+            raise
+        self.busy.pop(command.worker_id)
+        return result
+
+    async def _apply(self, command, address, source, worker):
+        if command.target_profile == worker["active_profile"]:
+            return dict(
+                worker, operation_id=command.operation_id, target_profile=command.target_profile
             )
-            if result.get("operation_id") != command.operation_id or any(
-                result.get(k) != v for k, v in expected.items()
-            ):
-                raise RuntimeError("Unconfirmed profile switch, worker withdrawn")
-            if not await self.routers[role].add_server(address, expected_profile=expected):
-                raise RuntimeError("Failed to refresh worker metadata, worker withdrawn")
-            return result
-        finally:
-            self.busy.pop(command.worker_id, None)
+        if address in source.servers:
+            await source.remove_server(address)
+        # Ambiguous outcomes stay withdrawn. Never restore a cached route.
+        result = await self._send(address, command)
+        epoch = command.expected_epoch + (0 if "error" in result else 1)
+        name = worker["active_profile"] if "error" in result else command.target_profile
+        role = next(p["role"] for p in worker["profiles"] if p["name"] == name)
+        expected = dict(
+            worker_id=command.worker_id,
+            profile_epoch=epoch,
+            active_profile=name,
+            role=role,
+            state="ACTIVE",
+        )
+        if (
+            result.get("operation_id") != command.operation_id
+            or result.get("target_profile") != command.target_profile
+            or any(result.get(k) != v for k, v in expected.items())
+        ):
+            raise RuntimeError("Unconfirmed profile switch, worker withdrawn")
+        if not await self.routers[role].add_server(address, expected_profile=expected):
+            raise RuntimeError("Failed to refresh worker metadata, worker withdrawn")
+        return result
 
     async def _send(self, address, command):
         path = "/switch_worker_profile"

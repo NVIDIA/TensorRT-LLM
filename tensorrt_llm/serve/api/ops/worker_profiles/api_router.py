@@ -3,6 +3,9 @@
 
 """Authenticated, worker-scoped profile control."""
 
+import asyncio
+
+import aiohttp
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
@@ -20,7 +23,9 @@ def attach_router(app: FastAPI) -> None:
     worker = getattr(app.state, "ops_serving_worker_profiles", None)
     if worker is None:
         return
-    _mount(app, app.state.profile_auth)
+    router = make_router(dependencies=[Depends(app.state.profile_auth)])
+    router.add_api_route("/switch_worker_profile", switch_worker_profile, methods=["POST"])
+    app.include_router(router)
 
 
 def attach_coordinator(app, coordinator, key):
@@ -42,20 +47,22 @@ def attach_coordinator(app, coordinator, key):
             raise HTTPException(401, str(exc)) from exc
 
     app.state.ops_serving_worker_profiles = ProfileCoordinator(coordinator, key)
-    _mount(app, authenticate)
+    # Use the host application's route class for coordinator requests.
+    app.add_api_route(
+        "/switch_worker_profile",
+        switch_worker_profile,
+        methods=["POST"],
+        dependencies=[Depends(authenticate)],
+    )
 
 
-def _mount(app, authenticate):
-    router = make_router(dependencies=[Depends(authenticate)])
-
-    @router.post("/switch_worker_profile")
-    async def switch_worker_profile(command: SwitchProfile, request: Request):
-        service = request.app.state.ops_serving_worker_profiles
-        try:
-            result = await service.switch(command)
-        except ValueError as exc:
-            info = service.info() if hasattr(service, "info") else {}
-            return JSONResponse(dict(info, error=str(exc)), 409)
-        return JSONResponse(result, 409 if "error" in result else 200)
-
-    app.include_router(router)
+async def switch_worker_profile(command: SwitchProfile, request: Request):
+    service = request.app.state.ops_serving_worker_profiles
+    try:
+        result = await service.switch(command)
+    except ValueError as exc:
+        info = service.info() if hasattr(service, "info") else {}
+        return JSONResponse(dict(info, error=str(exc)), 409)
+    except (RuntimeError, asyncio.TimeoutError, aiohttp.ClientError) as exc:
+        raise HTTPException(503, "Profile switch unconfirmed. Retry the same operation.") from exc
+    return JSONResponse(result, 409 if "error" in result else 200)

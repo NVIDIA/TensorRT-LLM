@@ -238,6 +238,25 @@ class TestHandleControlRequest:
         assert ex._role_switch_result.result(timeout=0) is None
         assert not ex.control_requests and not ex.order and not cuda_sync
 
+    def test_profile_switch_deadline_during_retirement(self, cuda_sync):
+        from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+
+        ex = _ControlExecutor(drain=True)
+        transport = MagicMock(spec=KvCacheTransceiverV2)
+        ex.kv_cache_transceiver = transport
+        ex.control_requests[0].role_switch = ("GENERATION", 1, False)
+        ex.dist = SimpleNamespace(rank=0, tp_allgather=lambda item: [item, item])
+
+        def retire():
+            ex._role_switch_deadline = time.monotonic() - 1
+
+        ex._retire_inflight_batch_for_control = retire
+        ex._handle_control_request()
+        ex._handle_control_request()
+        transport.prepare_profile_switch.assert_not_called()
+        assert ex._role_switch_result.result(timeout=0) is None
+        assert not ex.control_requests
+
     @pytest.mark.parametrize("matching", [False, True])
     def test_profile_switch_requires_matching_rank_receipts(self, monkeypatch, cuda_sync, matching):
         from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
@@ -284,6 +303,7 @@ class TestHandleControlRequest:
         assert ex.scheduler.max_num_requests == 64
         ex._handle_control_request()
         transport.prepare_profile_switch.assert_called_once()
+        assert 0 < transport.prepare_profile_switch.call_args.args[0] <= 60
         if matching:
             transport.finish_profile_switch.assert_called_once()
             assert len(ex._role_switch_result.result(timeout=0)) == 2

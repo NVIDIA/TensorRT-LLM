@@ -10,6 +10,19 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+namespace
+{
+void* loadedLibrary(char const* name)
+{
+    void* library = dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
+    if (!library)
+    {
+        throw std::runtime_error(name);
+    }
+    return library;
+}
+} // namespace
+
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 enum class CacheTier : int;
@@ -22,11 +35,7 @@ std::size_t tierAllocationGranularity(CacheTier tier, std::size_t quota)
     }
     static auto const original = []
     {
-        void* library = dlopen("libtensorrt_llm.so", RTLD_LAZY | RTLD_NOLOAD);
-        if (!library)
-        {
-            throw std::runtime_error("rc8 library not loaded");
-        }
+        void* library = loadedLibrary("libtensorrt_llm.so");
         auto fn = reinterpret_cast<decltype(&tierAllocationGranularity)>(dlsym(library,
             "_ZN12tensorrt_llm13batch_manager19kv_cache_manager_v225tierAllocationGranularityENS1_9CacheTierEm"));
         if (!fn || fn == &tierAllocationGranularity)
@@ -70,8 +79,8 @@ extern "C" void k31_construct(unsigned long long* handle, std::size_t bytes, voi
     if (used < count && bytes == K31_CHUNK_MIB * (1ULL << 20))
     {
         using Retain = int (*)(unsigned long long*, void*);
-        static auto const retain = reinterpret_cast<Retain>(
-            dlsym(dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD), "cuMemRetainAllocationHandle"));
+        static auto const retain
+            = reinterpret_cast<Retain>(dlsym(loadedLibrary("libcuda.so.1"), "cuMemRetainAllocationHandle"));
         if (!retain || retain(handle, reinterpret_cast<void*>(sources[used])) != 0)
         {
             throw std::runtime_error("cannot retain DEP KV allocation");
@@ -79,9 +88,8 @@ extern "C" void k31_construct(unsigned long long* handle, std::size_t bytes, voi
         ++used;
         return;
     }
-    static auto const original
-        = reinterpret_cast<decltype(&k31_construct)>(dlsym(dlopen("libtensorrt_llm.so", RTLD_LAZY | RTLD_NOLOAD),
-            "_ZN12tensorrt_llm13batch_manager19kv_cache_manager_v214PhysMemWrapperC1EmRK22CUmemAllocationProp_st"));
+    static auto const original = reinterpret_cast<decltype(&k31_construct)>(dlsym(loadedLibrary("libtensorrt_llm.so"),
+        "_ZN12tensorrt_llm13batch_manager19kv_cache_manager_v214PhysMemWrapperC1EmRK22CUmemAllocationProp_st"));
     if (!original || original == &k31_construct)
     {
         throw std::runtime_error("rc8 physical KV allocator missing");
@@ -115,9 +123,8 @@ std::uintptr_t hostMmap(std::size_t size)
     std::lock_guard<std::mutex> lock(hostMutex());
     if (hostFd < 0)
     {
-        static auto const original
-            = reinterpret_cast<decltype(&hostMmap)>(dlsym(dlopen("libtensorrt_llm.so", RTLD_LAZY | RTLD_NOLOAD),
-                "_ZN12tensorrt_llm13batch_manager19kv_cache_manager_v28hostMmapEm"));
+        static auto const original = reinterpret_cast<decltype(&hostMmap)>(dlsym(
+            loadedLibrary("libtensorrt_llm.so"), "_ZN12tensorrt_llm13batch_manager19kv_cache_manager_v28hostMmapEm"));
         if (!original || original == &hostMmap)
         {
             throw std::runtime_error("rc8 host allocator missing");

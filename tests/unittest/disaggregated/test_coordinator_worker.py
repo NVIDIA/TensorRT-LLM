@@ -681,6 +681,21 @@ async def test_cluster_info_updates_readiness_and_local_servers():
     client.ctx_router.remove_server.assert_awaited_once_with("ctx-old:8001")
     client.ctx_router.add_server.assert_awaited_once_with("ctx-new:8001")
     client.ctx_router.prepare_servers.assert_awaited_once()
+
+    server = "ctx-new:8001"
+    profile = {"worker_id": "same", "profile_epoch": 1, "state": "ACTIVE"}
+    client.ctx_router.server_infos()[server]["worker_profiles"] = dict(profile, profile_epoch=0)
+    updated = {"worker_profiles": profile, "disaggregated_params": {"endpoint": "new"}}
+    client.ctx_router._fetch_server_info = AsyncMock(return_value=updated)
+    snapshot = {
+        "is_ready": True,
+        "server_lists": {"context": [server], "generation": []},
+        "worker_profiles": {server: profile},
+    }
+    await client._apply_cluster_info(snapshot)
+    await client._apply_cluster_info(snapshot)
+    client.ctx_router._fetch_server_info.assert_awaited_once()
+    assert client.ctx_router.server_infos()[server] == updated
     await client.stop()
 
 
@@ -888,7 +903,7 @@ async def test_single_generation_route_keeps_token_weight_validation() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["metadata", "cluster", "seat_limit", "prediction"])
+@pytest.mark.parametrize("mode", ["metadata", "cluster", "seat_limit", "prediction", "profile"])
 async def test_owner_omits_static_route_for_ineligible_singleton(mode: str) -> None:
     args = {"max_requests_per_server": 1} if mode == "seat_limit" else {}
     config = _make_config([], ["gen:8000"], "round_robin", "load_balancing", gen_router_args=args)
@@ -903,6 +918,10 @@ async def test_owner_omits_static_route_for_ineligible_singleton(mode: str) -> N
             config, _client_factory, metadata_config=metadata, allow_local_generation=True
         )
     try:
+        if mode == "profile":
+            owner.gen_router.server_infos()["gen:8000"] = {
+                "worker_profiles": {"worker_id": "gen", "profile_epoch": 1}
+            }
         info = await owner.cluster_info()
         assert info["server_lists"]["generation"] == ["gen:8000"]
         assert "local_generation_owner_pid" not in info

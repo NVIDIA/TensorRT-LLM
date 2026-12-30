@@ -24,10 +24,11 @@ cp "$K31_SOURCE/examples/disaggregated/slurm/kimi_profile_switch/"{chunk.cpp,k31
 mapfile -t hosts < <(scontrol show hostnames "$SLURM_JOB_NODELIST" | sort -V)
 echo "$SLURM_JOB_ID ${hosts[*]}"
 export K31_CHUNK_MIB=512
-g++ -std=c++17 -O2 -shared -fPIC -DK31_CHUNK_MIB="$K31_CHUNK_MIB" chunk.cpp -o chunk.so -ldl
 python3 prepare.py "${hosts[0]}" "${hosts[4]}"
 python3 -c 'import secrets; print(secrets.token_hex(32))' > .control
 container=(--container-image="$K31_IMAGE" --no-container-mount-home --container-workdir=/tmp --container-mounts="$K31_MOUNTS")
+srun --exact -N1 -n1 -w "${hosts[0]}" --mpi=none -c1 --gres=gpu:1 "${container[@]}" \
+    g++ -std=c++17 -O2 -shared -fPIC -DK31_CHUNK_MIB="$K31_CHUNK_MIB" "$RUN/chunk.cpp" -o "$RUN/chunk.so" -ldl
 pids=()
 cleanup() {
     for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done

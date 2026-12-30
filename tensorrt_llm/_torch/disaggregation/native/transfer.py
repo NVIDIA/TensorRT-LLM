@@ -6440,16 +6440,23 @@ class Receiver(ReceiverBase):
                 if self._sleep_tracker is not None:
                     # Only publication opens a route. A late cancel must never recreate it.
                     dealer = self._dealers.get(endpoint)
-                    proof = writer
+                    if dealer is None:
+                        continue
                     if live_session is not None and live_session._sleep_sender_info:
                         name, routes = live_session._sleep_sender_info
-                        token = live_session.writer_token(routes.index(endpoint))
-                        if token is None:
+                        tokens = live_session.cancel_tokens(routes.index(endpoint))
+                        if not tokens:
                             continue
-                        proof = (name, token)
-                    frames = [*message, proof[0].encode(), proof[1]] if proof else message
-                    if dealer is None or not dealer.try_send(frames):
-                        continue
+                        # Try every slice even when one send encounters backpressure.
+                        queued = True
+                        for token in tokens:
+                            queued &= dealer.try_send([*message, name.encode(), token])
+                        if not queued:
+                            continue
+                    else:
+                        frames = [*message, writer[0].encode(), writer[1]] if writer else message
+                        if not dealer.try_send(frames):
+                            continue
                 else:
                     dealer = self._get_or_connect_dealer(endpoint)
                     if not dealer.try_send(message, wait_for_lock=not nonblocking):
@@ -7599,6 +7606,25 @@ class RxSession(RxSessionBase):
                 return token
         return None
 
+    def cancel_tokens(self, rank: int) -> list[bytes]:
+        """Bounce senders replay a refusal or a drain proof for each published slice."""
+        if not self._uses_legacy_bounce or len(self._kv_tasks) <= 1:
+            token = self.writer_token(rank)
+            return [token] if token is not None else []
+        return [
+            task._kv_result_report_tokens[rank]
+            for task in self._kv_tasks
+            if task._legacy_published
+            and (
+                rank in self._legacy_outstanding_writers(task)
+                or (
+                    task.slice_id == 0
+                    and self._terminal_aux_awaits_writers()
+                    and rank in self._outstanding_aux_writers(task)
+                )
+            )
+        ]
+
     def notify_sleep_cancel_locked(self, targets: set[str], tracker: SleepWriterTracker) -> None:
         """Queue live cancellations under the session lock and track backpressure."""
         if self._closed:
@@ -8327,7 +8353,7 @@ class TransferWorker:
             tracker.retry(self._receiver, force=True)
         self.fence_transfers(for_sleep=True)
 
-    def fence_transfers(self, *, for_sleep: bool) -> None:
+    def fence_transfers(self, *, for_sleep: bool, timeout: float = _SLEEP_DRAIN_TIMEOUT_S) -> None:
         """Close both directions and retire queued writes before changing KV ownership."""
         tracker = self._receiver._sleep_tracker
         sender = self._sender
@@ -8340,7 +8366,7 @@ class TransferWorker:
                 or sender._pending_session_quiescence
             ):
                 raise RuntimeError("KV transfer worker has unretired sends or peer publications")
-        deadline = time.monotonic() + _SLEEP_DRAIN_TIMEOUT_S
+        deadline = time.monotonic() + min(timeout, _SLEEP_DRAIN_TIMEOUT_S)
         try:
             if for_sleep and tracker:
                 tracker.wait_for_retirement(self._receiver, deadline)

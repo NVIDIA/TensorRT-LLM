@@ -2400,6 +2400,46 @@ def test_direct_cancel_retries_after_lost_quiescence_ack(
     rx._aux_buffer.free_slot.assert_called_once_with(2)
 
 
+def test_bounce_retries_refusal_for_each_outstanding_slice() -> None:
+    tokens = [b"0123456789abcdef", b"fedcba9876543210"]
+    rx = _published_receive(601, {0: tokens[0]}, sleep=True)
+    rx._uses_legacy_bounce = True
+    rx._sleep_sender_info = ("old", ("ctx",))
+    first = rx._kv_tasks[0]
+    second = transfer.KVRecvTask(601, first._chunk, 1, first._params, None)
+    second._kv_result_report_tokens = {0: tokens[1]}
+    rx._kv_tasks.append(second)
+    first._legacy_published = second._legacy_published = True
+    receiver = rx._receiver
+    dealer = Mock()
+    receiver._dealers = {"ctx": dealer}
+    _, sender, _ = _make_sleep_worker()
+    sender._messenger = Mock()
+    for index, token in enumerate(tokens):
+        info = _make_recv_req_info(601, token, slice_id=index)
+        sender._respond_with_kv(
+            b"peer", [b"REQUEST_DATA", info.to_bytes(), token, transfer.msgpack.packb(("old", 0))]
+        )
+    sender._messenger.reset_mock()  # Drop both initial refusals.
+
+    def replay(frames):
+        sender._handle_cancel_session(frames, b"peer")
+        return True
+
+    dealer.try_send.side_effect = replay
+    for expected in (tokens, tokens[1:]):
+        dealer.reset_mock()
+        assert receiver.send_cancel_to_senders(
+            601, {"ctx"}, receiver_identity=("gen", 0), live_session=rx
+        ) == {"ctx"}
+        assert [c.args[0][-1] for c in dealer.try_send.call_args_list] == expected
+        # Deliver only the first reply. The retry must request the missing proof.
+        response = sender._messenger.send.call_args_list[0].args[0]
+        receiver._process_kv_agent_result(response[0], response[1:])
+        sender._messenger.reset_mock()
+    assert not rx._bounce_writers_pending()
+
+
 def test_explicit_routed_cancel_after_wake_restores_session_quiesced() -> None:
     rid = 706
     token1 = b"9000000000000000"

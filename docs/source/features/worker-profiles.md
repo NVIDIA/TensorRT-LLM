@@ -163,6 +163,36 @@ for name in ("gen-small", "gen", "ctx", "gen"):
     print(state["active_profile"], state["role"], state["profile_epoch"])
 ```
 
+### Standalone coordinator authentication
+
+The example above uses the frontend JSON API.
+A standalone coordinator returns MessagePack for `GET /cluster_info` and JSON for the profile switch.
+When you set `internal_request_auth_key`, sign both requests with `CoordinatorRequestSigner`.
+The switch also requires the runtime control signature.
+Use the same request body for both signatures. Generate new headers on each retry.
+
+```python
+import msgpack
+from yarl import URL
+
+from tensorrt_llm.serve.coordinator_auth import CoordinatorRequestSigner
+
+signer = CoordinatorRequestSigner(os.environ["COORDINATOR_INTERNAL_KEY"])
+cluster_url = url + "/cluster_info"
+cluster_headers = signer.headers("GET", URL(cluster_url), b"")
+cluster = requests.get(cluster_url, headers=cluster_headers, timeout=5, allow_redirects=False)
+cluster.raise_for_status()
+worker = msgpack.unpackb(cluster.content, raw=False)["worker_profiles"][address]
+
+
+def send_switch(command):
+    body = json.dumps(command).encode()
+    headers = signer.headers("POST", URL(url + path), body)
+    headers.update(build_runtime_control_auth_headers(key, "POST", path, body))
+    headers["Content-Type"] = "application/json"
+    return requests.post(url + path, data=body, headers=headers, timeout=75, allow_redirects=False)
+```
+
 ## Check the result
 
 The coordinator removes the target address from routing before the worker drains requests and KV transfers.
@@ -173,7 +203,9 @@ Check `server_lists` and `worker_profiles` in `GET /cluster_info` after the swit
 - **HTTP 409.** Check the response and refresh the cluster state. The coordinator rejects stale epochs and moves that remove the last worker of a role.
   The worker also rejects inference requests with stale assignments.
 - **Lost response.** Retry the same command with the same operation ID and a fresh signature.
-  Reusing an operation ID for a different command causes a conflict.
+  The coordinator keeps the route withdrawn until it confirms the result against fresh worker metadata.
+  A conflicting command cannot replace a pending operation. Use a unique ID for each new operation.
+  The coordinator and worker retain up to 256 recent replies each.
 - **Drain timeout.** A confirmed timeout keeps the previous profile and epoch.
 - **Unconfirmed activation.** The coordinator keeps the worker out of routing. Inspect the worker's `GET /server_info` and rank logs before recovery.
   A restarted worker has a new identity.

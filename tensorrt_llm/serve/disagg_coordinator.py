@@ -1013,6 +1013,7 @@ class DisaggCoordinatorService(DisaggCoordinator):
             and self._config.disagg_cluster_config is None
             and isinstance(gen, LoadBalancingRouter)
             and gen.unweighted_singleton is not None
+            and not gen.server_infos().get(gen.unweighted_singleton, {}).get("worker_profiles")
             and self._output_length_predictor is None
         ):
             # The address is already in server_lists. Never cache transfer parameters.
@@ -1618,6 +1619,7 @@ class CoordinatorClient(DisaggCoordinator):
             if (
                 info.get("local_generation_owner_pid") == self._local_owner_pid
                 and len(servers) == 1
+                and servers[0] not in info.get("worker_profiles", {})
             ):
                 if self._owner_socket is None:
                     try:
@@ -1674,7 +1676,11 @@ class CoordinatorClient(DisaggCoordinator):
             ctx = self._ctx_router
             local = ctx._local if isinstance(ctx, CoordinatorDelegatingRouter) else ctx
             local.retire_context_registrations(context_admissions)
-            await self._sync_router_servers(self._gen_router, server_lists.get("generation", []))
+            await self._sync_router_servers(
+                self._gen_router,
+                server_lists.get("generation", []),
+                info.get("worker_profiles", {}),
+            )
             self._sync_render_fingerprints(info)
             # The request gate checks the independently published CTX pool as well.
             self._is_ready = bool(info.get("is_ready"))
@@ -1700,17 +1706,33 @@ class CoordinatorClient(DisaggCoordinator):
             return
         if server_lists is None:
             return
-        await self._sync_router_servers(self._ctx_router, server_lists.get("context", []))
-        await self._sync_router_servers(self._gen_router, server_lists.get("generation", []))
+        await self._sync_router_servers(
+            self._ctx_router, server_lists.get("context", []), info.get("worker_profiles", {})
+        )
+        await self._sync_router_servers(
+            self._gen_router, server_lists.get("generation", []), info.get("worker_profiles", {})
+        )
 
     @staticmethod
-    async def _sync_router_servers(router: Router, servers: list[str]) -> None:
+    async def _sync_router_servers(router: Router, servers: list[str], profiles: dict) -> None:
         if isinstance(router, CoordinatorDelegatingRouter):
             await router.sync_servers(servers)
             return
         desired = set(servers)
-        for server in desired - set(router.servers):
-            if not await router.add_server(server):
+        current = set(router.servers)
+        # A complete switch can occur between two polls without changing the address.
+        # Re-probe local routes so the epoch and KV endpoint come from the same snapshot.
+        for server in desired:
+            expected = profiles.get(server)
+            if expected:
+                cached = router.server_infos().get(server, {}).get("worker_profiles")
+                if server in current and cached == expected:
+                    continue
+                if not await router.add_server(server, expected_profile=expected):
+                    raise ServerPreparationPending(
+                        f"Waiting for profile confirmation from {server}"
+                    )
+            elif server not in current and not await router.add_server(server):
                 raise RuntimeError(
                     f"Failed to prepare {server} before adding it to the {router.server_role.name} router"
                 )

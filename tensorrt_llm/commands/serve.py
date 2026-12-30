@@ -891,7 +891,7 @@ def launch_server(
         if get_zmq_wire_mode() == "strict":
             raise ValueError(
                 "Worker assignments require the native request envelope")
-        runtime_control_api_key = envs.TRTLLM_RUNTIME_CONTROL_API_KEY
+        runtime_control_api_key = runtime_control_api_key or envs.TRTLLM_RUNTIME_CONTROL_API_KEY
         if not runtime_control_api_key:
             raise ValueError(
                 "Worker profiles require TRTLLM_RUNTIME_CONTROL_API_KEY")
