@@ -233,6 +233,9 @@ struct SparseResolveArgs
     unsigned char* workspace = nullptr;
     size_t workspaceStride = 0;
     int resolveThreads = 0;
+    //! Force per-chunk validity tracking on one-chunk multi-position layouts, such as
+    //! diagnostic probes with partial residents or explicit chunk masks.
+    bool trackValidity = false;
 };
 
 //! Bytes per row of the probe, eviction and miss arrays including alignment.
@@ -525,6 +528,10 @@ void launchSparseFlushList(SparseFlushListArgs const& args, CUstream stream);
 //!
 //! Rejects shapes that are inconsistent or need more shared memory than the device allows.
 void launchSparseResolve(SparseResolveArgs const& args, CUstream stream);
+
+//! Launch a resolve whose CTA width and dynamic shared-memory opt-in were already prepared
+//! in the owning Batch CUDA context during setup.
+void launchPreparedSparseResolve(SparseResolveArgs const& args, CUstream stream);
 
 //! Linear O(Q * K) SMEM open-addressed Fibonacci-hash deduplication of speculative verify
 //! selections `[batch, qLen, topkWidth]` into a per-request union `[batch, qLen * topkWidth]`

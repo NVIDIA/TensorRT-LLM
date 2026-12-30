@@ -112,17 +112,24 @@ struct SmemLayout
     size_t missIdx = 0;
     size_t missOrd = 0;
     size_t missMask = 0;
-    size_t partOrd = 0;
     size_t partSlot = 0;
     size_t partNeed = 0;
     size_t hist = 0;
     size_t total = 0;
 };
 
+//! One-chunk multi-position serving batches have no chunk masks and keep every resident
+//! entry whole. Single-position and multi-chunk layouts track per-chunk validity bytes.
+__host__ __device__ [[nodiscard]] constexpr bool sparseResolveTracksValidity(
+    bool hasMultipleChunks, int32_t maxInFlightUnits) noexcept
+{
+    return hasMultipleChunks || maxInFlightUnits <= 1;
+}
+
 //! @param required Length of the virtual list the probe walks: in-flight units first,
 //! then the selection.
 __host__ __device__ inline SmemLayout smemLayout(
-    int32_t tableSize, int32_t entries, int32_t required, bool multiChunk) noexcept
+    int32_t tableSize, int32_t entries, int32_t required, bool trackValidity) noexcept
 {
     SmemLayout layout;
     size_t offset = 0;
@@ -138,14 +145,12 @@ __host__ __device__ inline SmemLayout smemLayout(
     offset = alignUp16(offset + sizeof(uint16_t) * static_cast<size_t>(required));
     layout.missOrd = offset;
     offset = alignUp16(offset + sizeof(int32_t) * static_cast<size_t>(required));
-    if (multiChunk)
+    if (trackValidity)
     {
         layout.valid = offset;
         offset = alignUp16(offset + sizeof(uint8_t) * static_cast<size_t>(entries));
         layout.missMask = offset;
         offset = alignUp16(offset + sizeof(uint8_t) * static_cast<size_t>(required));
-        layout.partOrd = offset;
-        offset = alignUp16(offset + sizeof(int32_t) * static_cast<size_t>(required));
         layout.partSlot = offset;
         offset = alignUp16(offset + sizeof(uint16_t) * static_cast<size_t>(required));
         layout.partNeed = offset;
@@ -385,10 +390,32 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     static_assert(kResolveThreads >= kAgeBuckets, "A resolve CTA must cover the eviction histogram");
     using Scan = cub::BlockScan<int32_t, kResolveThreads>;
     extern __shared__ __align__(16) unsigned char smem[];
-    // The preceding grid may own the selected indices or the same device scratch.
-    gridDependencyWait();
     int32_t const selection = args.selectionSlot;
     int32_t const row = static_cast<int32_t>(blockIdx.x);
+    int32_t const entries = args.arena.entriesPerSelection;
+    int32_t const width = args.selectionWidth;
+    uint32_t const mask = static_cast<uint32_t>(tableSize) - 1U;
+    int32_t const tid = static_cast<int32_t>(threadIdx.x);
+    bool const trackValidity
+        = sparseResolveTracksValidity(args.arena.unitChunks > 1 || args.trackValidity, args.maxInFlightUnits);
+    SmemLayout const layout = smemLayout(tableSize, entries, args.maxInFlightUnits + width, trackValidity);
+    if (args.workspace == nullptr)
+    {
+        // Shared memory is CTA-private, so clearing it overlaps an early-releasing predecessor.
+        QueryTable const smemTable{
+            reinterpret_cast<uint32_t*>(smem + layout.keys), reinterpret_cast<uint16_t*>(smem + layout.slots)};
+        for (int32_t i = tid; i < tableSize; i += kResolveThreads)
+        {
+            smemTable.clear(i);
+        }
+        auto* const smemHist = reinterpret_cast<int32_t*>(smem + layout.hist);
+        for (int32_t b = tid; b < kAgeBuckets; b += kResolveThreads)
+        {
+            smemHist[b] = 0;
+        }
+    }
+    // The preceding grid may own the selected indices, published inputs, or the shared workspace.
+    gridDependencyWait();
     SparseLeaseIndex const lease = args.leases[row];
     if (lease == kNoSparseLease)
     {
@@ -396,10 +423,6 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         // outputs keep whatever the caller initialised them to.
         return;
     }
-    int32_t const entries = args.arena.entriesPerSelection;
-    int32_t const width = args.selectionWidth;
-    uint32_t const mask = static_cast<uint32_t>(tableSize) - 1U;
-    int32_t const tid = static_cast<int32_t>(threadIdx.x);
     auto const stepAge = static_cast<uint32_t>(*args.stepAge);
     bool const rebase = SparseEntry::rebaseDue(stepAge);
 
@@ -416,9 +439,6 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     KVCM2_SPARSE_REQUIRE(capacityUnits <= kMaxTableOrdinal + 1);
     int32_t const required = inFlight + width;
 
-    // Single-position callers can supply chunk masks even on a one-chunk layout.
-    bool const multiChunk = args.arena.unitChunks > 1 || args.maxInFlightUnits <= 1;
-    SmemLayout const layout = smemLayout(tableSize, entries, args.maxInFlightUnits + width, multiChunk);
     auto* const base = args.workspace ? args.workspace + static_cast<size_t>(row) * args.workspaceStride : smem;
     QueryTable const table{
         reinterpret_cast<uint32_t*>(base + layout.keys), reinterpret_cast<uint16_t*>(base + layout.slots)};
@@ -428,7 +448,6 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
     auto* missIdx = reinterpret_cast<uint16_t*>(base + layout.missIdx);
     auto* missOrd = reinterpret_cast<int32_t*>(base + layout.missOrd);
     auto* missMask = base + layout.missMask;
-    auto* partOrd = reinterpret_cast<int32_t*>(base + layout.partOrd);
     auto* partSlot = reinterpret_cast<uint16_t*>(base + layout.partSlot);
     auto* partNeed = base + layout.partNeed;
     auto* hist = reinterpret_cast<int32_t*>(base + layout.hist);
@@ -477,13 +496,16 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         takenAtThreshold = 0;
         victimCounter = 0;
     }
-    for (int32_t i = tid; i < tableSize; i += kResolveThreads)
+    if (args.workspace != nullptr)
     {
-        table.clear(i);
-    }
-    for (int32_t b = tid; b < kAgeBuckets; b += kResolveThreads)
-    {
-        hist[b] = 0;
+        for (int32_t i = tid; i < tableSize; i += kResolveThreads)
+        {
+            table.clear(i);
+        }
+        for (int32_t b = tid; b < kAgeBuckets; b += kResolveThreads)
+        {
+            hist[b] = 0;
+        }
     }
     __syncthreads();
 
@@ -520,7 +542,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
             entry[s] = word;
         }
         entryCache[s] = word;
-        if (multiChunk)
+        if (trackValidity)
         {
             validCache[s] = validGlobal[s];
         }
@@ -558,16 +580,26 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         if (slot != kNoSparseSlot)
         {
             (i < inFlight ? inFlightSlot[i] : outSlot[i - inFlight]) = slot;
-            // Resident, but the entry may hold only some of the chunks this selection reads.
-            // The check reads the validity the call started with: nothing writes the bytes
-            // until the pass below, after every probe.
-            auto const need = multiChunk ? static_cast<uint8_t>(want & ~validCache[slot]) : uint8_t{0};
-            if (need != 0)
+            if (i < inFlight)
             {
-                int32_t const j = atomicAdd(&numPartial, 1);
-                partOrd[j] = ord;
-                partSlot[j] = static_cast<uint16_t>(slot);
-                partNeed[j] = need;
+                // The model writes every chunk of a live in-flight unit, so never fetch it.
+                if (trackValidity && validCache[slot] != chunkFull)
+                {
+                    validGlobal[slot] = chunkFull;
+                }
+            }
+            else if (ord < historyUnits)
+            {
+                // Resident, but the entry may hold only some of the chunks this selection reads.
+                // The check reads the validity the call started with: nothing writes the bytes
+                // until the pass below, after every probe.
+                auto const need = trackValidity ? static_cast<uint8_t>(want & ~validCache[slot]) : uint8_t{0};
+                if (need != 0)
+                {
+                    int32_t const j = atomicAdd(&numPartial, 1);
+                    partSlot[j] = static_cast<uint16_t>(slot);
+                    partNeed[j] = need;
+                }
             }
         }
         else if (i < inFlight && ord < copyableUnits)
@@ -582,7 +614,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
             int32_t const j = atomicAdd(&numMiss, 1);
             missOrd[j] = ord;
             missIdx[j] = static_cast<uint16_t>(i);
-            if (multiChunk)
+            if (trackValidity)
             {
                 missMask[j] = want;
             }
@@ -641,7 +673,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         validGlobal[slot] = static_cast<uint8_t>(validCache[slot] | partNeed[j]);
         auto const c = copyBase + claimedMisses + j;
         args.work.row[c] = row;
-        args.work.ordinal[c] = partOrd[j];
+        args.work.ordinal[c] = SparseEntry::ordinal(entryCache[slot]);
         args.work.slot[c] = slot;
         if (args.work.mask != nullptr)
         {
@@ -701,7 +733,7 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         (position < inFlight ? inFlightSlot[position] : outSlot[position - inFlight]) = s;
         // The cell holds nothing of its previous unit. An in-flight unit is whole once
         // written; a selected one holds the chunks its copy brings.
-        uint8_t const chunks = !multiChunk || position < inFlight ? chunkFull : missMask[j];
+        uint8_t const chunks = !trackValidity || position < inFlight ? chunkFull : missMask[j];
         validGlobal[s] = chunks;
         // Fetch complete history only. An in-flight miss is just reserved: the one with a
         // host prefix was left to write preparation above, so no copy queued here can land
@@ -1504,7 +1536,8 @@ size_t sparseResolveSharedBytes(
             && maxInFlightUnits >= 0 && selectionWidth <= kMaxTableSlot - maxInFlightUnits,
         "Sparse resolve entries and required units must fit the 16-bit slot and miss indices");
     int32_t const required = maxInFlightUnits + selectionWidth;
-    return smemLayout(probeCapacity(required), entriesPerSelection, required, multiChunk).total;
+    bool const trackValidity = sparseResolveTracksValidity(multiChunk, maxInFlightUnits);
+    return smemLayout(probeCapacity(required), entriesPerSelection, required, trackValidity).total;
 }
 
 namespace
@@ -1575,6 +1608,11 @@ public:
         return mDevice;
     }
 
+    [[nodiscard]] CUcontext context() const noexcept
+    {
+        return mSavedContext;
+    }
+
 private:
     CUcontext mSavedContext = nullptr;
     CUdevice mDevice = 0;
@@ -1602,10 +1640,22 @@ size_t queryKernelConfiguredDynamicSharedMax(void const* function)
     return static_cast<size_t>(std::max(0, attr.maxDynamicSharedSizeBytes));
 }
 
+uint64_t contextCacheKey(CUcontext context) noexcept
+{
+#if CUDA_VERSION >= 12000
+    unsigned long long id = 0;
+    if (cuCtxGetId(context, &id) == CUDA_SUCCESS)
+    {
+        return static_cast<uint64_t>(id);
+    }
+#endif
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(context));
+}
+
 struct SharedOptInRegistry
 {
     std::mutex mutex;
-    std::map<std::pair<CUdevice, void const*>, size_t> limits;
+    std::map<std::pair<uint64_t, void const*>, size_t> limits;
 };
 
 SharedOptInRegistry& sharedOptInRegistry()
@@ -1614,12 +1664,12 @@ SharedOptInRegistry& sharedOptInRegistry()
     return *registry;
 }
 
-//! Opt a kernel instantiation into maximum dynamic shared memory at most once per device.
+//! Opt a kernel instantiation into maximum dynamic shared memory at most once per CUDA context.
 //! Must be called with the target runtime device already aligned (under RuntimeDeviceScope).
-size_t ensureSparseResolveSharedOptIn(CUdevice device, void const* function)
+size_t ensureSparseResolveSharedOptIn(CUcontext context, CUdevice device, void const* function)
 {
     auto& registry = sharedOptInRegistry();
-    std::pair<CUdevice, void const*> const key{device, function};
+    std::pair<uint64_t, void const*> const key{contextCacheKey(context), function};
     {
         std::lock_guard<std::mutex> const lock(registry.mutex);
         if (auto const it = registry.limits.find(key); it != registry.limits.end())
@@ -1643,38 +1693,29 @@ bool isStreamCapturing(CUstream stream) noexcept
         && status != cudaStreamCaptureStatusNone;
 }
 
-//! Per-device dynamic SMEM limit query and one-time opt-in cache for a kernel function.
-//! When `allowOptIn` is true, configures extended SMEM opt-in once per `(device, fn)` and caches
-//! the configured limit. When `allowOptIn` is false (during CUDA graph capture), returns the
-//! cached opted-in limit if already initialized, or the kernel's currently configured allowance
-//! without mutating kernel attributes or caching the unconfigured hardware opt-in ceiling.
-size_t getKernelDynamicSharedLimit(CUdevice device, void const* fn, bool allowOptIn)
+//! Per-context dynamic SMEM limit query and one-time opt-in cache for a kernel function.
+//! When `allowOptIn` is true, configures extended SMEM opt-in once per `(context, fn)` and caches
+//! the configured limit. When `allowOptIn` is false (during CUDA graph capture), queries the
+//! capturing context's actual configured allowance without mutating attributes or trusting cache.
+size_t getKernelDynamicSharedLimit(CUcontext context, CUdevice device, void const* fn, bool allowOptIn)
 {
-    auto& registry = sharedOptInRegistry();
-    std::pair<CUdevice, void const*> const key{device, fn};
-    {
-        std::lock_guard<std::mutex> const lock(registry.mutex);
-        if (auto const it = registry.limits.find(key); it != registry.limits.end())
-        {
-            return it->second;
-        }
-    }
     if (allowOptIn)
     {
-        return ensureSparseResolveSharedOptIn(device, fn);
+        return ensureSparseResolveSharedOptIn(context, device, fn);
     }
     return queryKernelConfiguredDynamicSharedMax(fn);
 }
 
-size_t getMergeVerifyDynamicSharedLimit(CUdevice device, bool allowOptIn)
-{
-    return getKernelDynamicSharedLimit(device, reinterpret_cast<void const*>(&mergeVerifySelectionsKernel), allowOptIn);
-}
-
-size_t getMergeAndSelectVerifyHistoryDynamicSharedLimit(CUdevice device, bool allowOptIn)
+size_t getMergeVerifyDynamicSharedLimit(CUcontext context, CUdevice device, bool allowOptIn)
 {
     return getKernelDynamicSharedLimit(
-        device, reinterpret_cast<void const*>(&mergeAndSelectVerifyHistoryKernel), allowOptIn);
+        context, device, reinterpret_cast<void const*>(&mergeVerifySelectionsKernel), allowOptIn);
+}
+
+size_t getMergeAndSelectVerifyHistoryDynamicSharedLimit(CUcontext context, CUdevice device, bool allowOptIn)
+{
+    return getKernelDynamicSharedLimit(
+        context, device, reinterpret_cast<void const*>(&mergeAndSelectVerifyHistoryKernel), allowOptIn);
 }
 
 } // namespace
@@ -1702,7 +1743,10 @@ size_t sparseResolveSharedLimitBytes()
 //! leave a smaller tail on a grid that does not fill the device.
 //!
 //! The Batch stores the decision for all launches on this life cycle.
-int sparseResolveThreads(size_t shared)
+namespace
+{
+
+int sparseResolveThreadsImpl(size_t shared, bool allowOptIn)
 {
     RuntimeDeviceScope const runtimeScope;
     void const* const narrowKernel = reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow>);
@@ -1710,8 +1754,12 @@ int sparseResolveThreads(size_t shared)
     if (shared > 0)
     {
         // Opt in both instantiations before querying occupancy and before graph capture.
-        ensureSparseResolveSharedOptIn(runtimeScope.device(), narrowKernel);
-        ensureSparseResolveSharedOptIn(runtimeScope.device(), wideKernel);
+        size_t const configured = std::min(
+            getKernelDynamicSharedLimit(runtimeScope.context(), runtimeScope.device(), narrowKernel, allowOptIn),
+            getKernelDynamicSharedLimit(runtimeScope.context(), runtimeScope.device(), wideKernel, allowOptIn));
+        TLLM_CHECK_WITH_INFO(shared <= configured,
+            "Sparse resolve: needs " + std::to_string(shared) + " bytes SMEM (above context limit "
+                + std::to_string(configured) + ")");
     }
 
     // The query adds the instantiation's own static shared memory to what is passed here,
@@ -1734,7 +1782,17 @@ int sparseResolveThreads(size_t shared)
     return wideWarps > narrowWarps ? kResolveThreadsWide : kResolveThreadsNarrow;
 }
 
-void launchSparseResolve(SparseResolveArgs const& args, CUstream stream)
+} // namespace
+
+int sparseResolveThreads(size_t shared)
+{
+    return sparseResolveThreadsImpl(shared, !isStreamCapturing(nullptr));
+}
+
+namespace
+{
+
+void launchSparseResolveImpl(SparseResolveArgs const& args, CUstream stream, bool prepared)
 {
     TLLM_CHECK_WITH_INFO(args.arena.numSelections > 0 && args.arena.entriesPerSelection > 0 && args.selectionWidth >= 0
             && args.numRows > 0,
@@ -1780,8 +1838,8 @@ void launchSparseResolve(SparseResolveArgs const& args, CUstream stream)
         return;
     }
 
-    bool const multiChunk = args.arena.unitChunks > 1 || args.maxInFlightUnits <= 1;
-    TLLM_CHECK_WITH_INFO(multiChunk || args.unitMask == nullptr,
+    bool const multiChunk = args.arena.unitChunks > 1 || args.trackValidity;
+    TLLM_CHECK_WITH_INFO(sparseResolveTracksValidity(multiChunk, args.maxInFlightUnits) || args.unitMask == nullptr,
         "Multi-position writes with one chunk per unit require unmasked selections");
     size_t const needed = sparseResolveSharedBytes(
         args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits, multiChunk);
@@ -1792,35 +1850,48 @@ void launchSparseResolve(SparseResolveArgs const& args, CUstream stream)
     size_t const shared = args.workspace == nullptr ? needed : 0;
     int32_t const tableSize = probeCapacity(args.selectionWidth + args.maxInFlightUnits);
     int threads = args.resolveThreads;
-    if (threads == 0)
+    if (!prepared)
     {
-        // Standalone callers have no Batch setup and may have no in-flight array.
-        TLLM_CHECK_WITH_INFO(shared <= sparseResolveSharedLimitBytes(),
-            "Standalone sparse resolve exceeds the device's shared memory limit");
-        threads = sparseResolveThreads(shared);
+        bool const capturing = isStreamCapturing(stream);
+        if (threads == 0)
+        {
+            threads = sparseResolveThreadsImpl(shared, !capturing);
+        }
+        else if (shared > 0)
+        {
+            RuntimeDeviceScope const runtimeScope;
+            void const* const kernel = threads == kResolveThreadsWide
+                ? reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide>)
+                : reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow>);
+            size_t const limit
+                = getKernelDynamicSharedLimit(runtimeScope.context(), runtimeScope.device(), kernel, !capturing);
+            TLLM_CHECK_WITH_INFO(shared <= limit,
+                "Standalone sparse resolve needs " + std::to_string(shared) + " bytes SMEM (above "
+                    + (capturing ? "configured pre-capture " : "device ") + "limit " + std::to_string(limit) + ")");
+        }
     }
     TLLM_CHECK_WITH_INFO(threads == kResolveThreadsWide || threads == kResolveThreadsNarrow,
         "Sparse resolve requires a configured CTA width");
     if (threads == kResolveThreadsWide)
     {
-        if (shared > 0)
-        {
-            RuntimeDeviceScope const runtimeScope;
-            ensureSparseResolveSharedOptIn(
-                runtimeScope.device(), reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsWide>));
-        }
         tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve", sparseResolveKernel<kResolveThreadsWide>, grid,
             dim3(kResolveThreadsWide), shared, reinterpret_cast<cudaStream_t>(stream), args, tableSize);
         return;
     }
-    if (shared > 0)
-    {
-        RuntimeDeviceScope const runtimeScope;
-        ensureSparseResolveSharedOptIn(
-            runtimeScope.device(), reinterpret_cast<void const*>(&sparseResolveKernel<kResolveThreadsNarrow>));
-    }
     tensorrt_llm::common::launchWithPdlWhenEnabled("sparseResolve", sparseResolveKernel<kResolveThreadsNarrow>, grid,
         dim3(kResolveThreadsNarrow), shared, reinterpret_cast<cudaStream_t>(stream), args, tableSize);
+}
+
+} // namespace
+
+void launchPreparedSparseResolve(SparseResolveArgs const& args, CUstream stream)
+{
+    launchSparseResolveImpl(args, stream, /*prepared=*/true);
+}
+
+void launchSparseResolve(SparseResolveArgs const& args, CUstream stream)
+{
+    launchSparseResolveImpl(args, stream, /*prepared=*/false);
 }
 
 size_t mergeVerifySelectionsSmemBytes(int32_t width) noexcept
@@ -1844,7 +1915,7 @@ size_t mergeVerifySelectionsSmemLimitBytes()
     // Opt into extended dynamic SMEM eagerly when not stream-capturing so a subsequent
     // cold-device CUDA-graph capture never invokes cudaFuncSetAttribute during launch.
     bool const allowOptIn = !isStreamCapturing(nullptr);
-    return getMergeVerifyDynamicSharedLimit(runtimeScope.device(), allowOptIn);
+    return getMergeVerifyDynamicSharedLimit(runtimeScope.context(), runtimeScope.device(), allowOptIn);
 }
 
 void launchMergeVerifySelections(MergeVerifySelectionsArgs const& args, CUstream stream)
@@ -1867,7 +1938,7 @@ void launchMergeVerifySelections(MergeVerifySelectionsArgs const& args, CUstream
     RuntimeDeviceScope const runtimeScope;
     bool const capturing = isStreamCapturing(stream);
     bool const allowOptIn = shared > 0 && !capturing;
-    size_t const limit = getMergeVerifyDynamicSharedLimit(runtimeScope.device(), allowOptIn);
+    size_t const limit = getMergeVerifyDynamicSharedLimit(runtimeScope.context(), runtimeScope.device(), allowOptIn);
     TLLM_CHECK_WITH_INFO(shared <= limit,
         "launchMergeVerifySelections: needs " + std::to_string(shared) + " bytes SMEM (above "
             + (capturing ? "configured pre-capture " : "device ") + "limit " + std::to_string(limit)
@@ -1882,7 +1953,7 @@ size_t mergeAndSelectVerifyHistorySmemLimitBytes()
 {
     RuntimeDeviceScope const runtimeScope;
     bool const allowOptIn = !isStreamCapturing(nullptr);
-    return getMergeAndSelectVerifyHistoryDynamicSharedLimit(runtimeScope.device(), allowOptIn);
+    return getMergeAndSelectVerifyHistoryDynamicSharedLimit(runtimeScope.context(), runtimeScope.device(), allowOptIn);
 }
 
 void launchMergeAndSelectVerifyHistory(MergeAndSelectVerifyHistoryArgs const& args, CUstream stream)
@@ -1907,7 +1978,8 @@ void launchMergeAndSelectVerifyHistory(MergeAndSelectVerifyHistoryArgs const& ar
     RuntimeDeviceScope const runtimeScope;
     bool const capturing = isStreamCapturing(stream);
     bool const allowOptIn = shared > 0 && !capturing;
-    size_t const limit = getMergeAndSelectVerifyHistoryDynamicSharedLimit(runtimeScope.device(), allowOptIn);
+    size_t const limit
+        = getMergeAndSelectVerifyHistoryDynamicSharedLimit(runtimeScope.context(), runtimeScope.device(), allowOptIn);
     TLLM_CHECK_WITH_INFO(shared <= limit,
         "launchMergeAndSelectVerifyHistory: needs " + std::to_string(shared) + " bytes SMEM (above "
             + (capturing ? "configured pre-capture " : "device ") + "limit " + std::to_string(limit)

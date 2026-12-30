@@ -17,6 +17,7 @@
 
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/batch.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/config.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/introspection.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/sparseCacheKernels.h"
@@ -225,6 +226,64 @@ TEST(KvCacheManagerV2SparseOffloadTest, FlushSparseUnitsCoversUnalignedPartialUn
     // while 63 -> 129 crosses 3 units (exceeding capacity 2).
     runAdvance(/*maxInputTokens=*/2, /*target=*/65, /*expectThrow=*/false);
     runAdvance(/*maxInputTokens=*/66, /*target=*/129, /*expectThrow=*/true);
+    ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(KvCacheManagerV2SparseOffloadTest, SparseResolveBoundaryValidityAndConfig)
+{
+    using V = std::vector<int32_t>;
+    EXPECT_EQ(sparseResolveSharedBytes(8192, 6144, 1, false), 210000U);
+    EXPECT_EQ(sparseResolveSharedBytes(16, 4, 0, false), sparseResolveSharedBytes(16, 4, 0, true));
+    EXPECT_EQ(sparseResolveSharedBytes(16, 4, 1, false), sparseResolveSharedBytes(16, 4, 1, true));
+    EXPECT_LT(sparseResolveSharedBytes(16, 4, 2, false), sparseResolveSharedBytes(16, 4, 2, true));
+
+    auto makeLayer = [](int id, int sel, int cap, int maxIn, size_t bytes)
+    {
+        return AttentionLayerConfig{.layerId = id,
+            .buffers = {BufferConfig{.role = "index", .size = 4096},
+                BufferConfig{.role = "value", .size = bytes, .isSparse = true}},
+            .sparseCache = SparseCacheConfig{
+                .numSelectedBlocks = sel, .maxCachedUnits = cap, .unitTokens = 64, .maxInputTokens = maxIn}};
+    };
+    auto makeConfig = [&](std::vector<LayerConfig> layers)
+    {
+        return KVCacheManagerConfig{.tokensPerBlock = 64,
+            .cacheTiers = {GpuCacheTierConfig{16ULL << 20}, HostCacheTierConfig{8ULL << 20}},
+            .layers = std::move(layers),
+            .hostSparsePoolQuota = 16ULL << 20};
+    };
+    EXPECT_THROW(makeConfig({makeLayer(0, 4, 16, 1, 64), makeLayer(1, 4, 16, 64, 64)}).validate(), AssertionError);
+    EXPECT_NO_THROW(makeConfig({makeLayer(0, 4, 16, 1, 64), makeLayer(1, 4, 16, 64, 0)}).validate());
+
+    if (!initCudaContext())
+    {
+        GTEST_SKIP() << "No CUDA device available";
+    }
+    auto const probe = KvCacheIntrospection::sparseResolve({1, 2, 0}, {}, 1, 3, {0}, 1, {1}, {3}, 2, {}, 1, {1, 1, 0});
+    EXPECT_EQ(probe.missCount, (V{1}));
+    EXPECT_EQ(probe.missTotal, (V{1}));
+    EXPECT_EQ(probe.missOrdinal, (V{0}));
+    EXPECT_EQ(probe.missSlot, (V{2}));
+    EXPECT_EQ(probe.missMask, (V{1}));
+    EXPECT_EQ(probe.outSlot, (V{2}));
+    EXPECT_EQ(probe.inFlightSlot, (V{0, 1}));
+    EXPECT_EQ(probe.validChunks, (V{1, 1, 1}));
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    std::vector<IndexTableSpec> const tables
+        = {IndexTableSpec{.buffers = {BufferId{0, "index"}}}, IndexTableSpec{.buffers = {BufferId{0, "value"}}}};
+    auto buildBatch = [&](int sel, int cap, int maxIn)
+    {
+        auto mgr = std::make_shared<KvCacheManager>(makeConfig({makeLayer(0, sel, cap, maxIn, 64)}));
+        Batch batch(*mgr, reinterpret_cast<CUstream>(stream), tables, 1, 4);
+    };
+    if (sparseResolveSharedLimitBytes() >= 210000U)
+    {
+        EXPECT_NO_THROW(buildBatch(6144, 8192, 1));
+    }
+    EXPECT_THROW(buildBatch(10240, 12288, 1), std::runtime_error);
+    EXPECT_NO_THROW(buildBatch(10240, 12288, 2));
     ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 

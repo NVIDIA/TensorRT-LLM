@@ -467,6 +467,23 @@ void KVCacheManagerConfig::validate() const
 
     _validateSelectionIds(layers);
 
+    std::optional<int> activeSparseInputTokens;
+    for (auto const& layer : layers)
+    {
+        auto const* attn = std::get_if<AttentionLayerConfig>(&layer);
+        if (attn == nullptr || !attn->sparseCache.has_value()
+            || !std::any_of(attn->buffers.begin(), attn->buffers.end(),
+                [](BufferConfig const& b) { return b.isSparse && b.size != 0; }))
+        {
+            continue;
+        }
+        if (activeSparseInputTokens.has_value() && *activeSparseInputTokens != attn->sparseCache->maxInputTokens)
+        {
+            throw AssertionError("KVCacheManagerConfig: active sparse fetch layers must share max_input_tokens");
+        }
+        activeSparseInputTokens = attn->sparseCache->maxInputTokens;
+    }
+
     // SSM-specific validation.
     bool hasSSM = false;
     for (auto const& layer : layers)

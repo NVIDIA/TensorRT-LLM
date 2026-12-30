@@ -315,22 +315,26 @@ void Batch::_allocateCopyDesc()
 
 int32_t Batch::_flushCapacity(LifeCycleId lifeCycle) const
 {
-    // For whole-unit flushes, a row advancing `t` tokens crosses at most `t / unitTokens + 1`
-    // units. With `includePartialUnits`, it can also touch a trailing partial unit, for at most
-    // `t / unitTokens + 2` units (`ceil((t + unitTokens - 1) / unitTokens) <= t / unitTokens + 2`).
-    // Across the batch, this gives `maxTotalInputTokens / unitTokens + extraPerRow * maxBatchSize`.
-    // This aggregate bound works because the list is compacted across rows.
+    // A row advancing `t` tokens touches at most `t` units, at most `maxInFlightUnits` units,
+    // and at most `t / unitTokens + (includePartialUnits ? 2 : 1)` units. Across the batch,
+    // the compacted list needs no more than the minimum of all three aggregate bounds.
     int const unitTokens = mManager->sparseCacheUnitTokens(lifeCycle);
+    int64_t const rowCap
+        = static_cast<int64_t>(mMaxBatchSize) * static_cast<int64_t>(mManager->_sparseCacheMaxInFlightUnits(lifeCycle));
     if (mMaxTotalInputTokens.has_value() && unitTokens > 0)
     {
+        int64_t const tokenCap = static_cast<int64_t>(*mMaxTotalInputTokens);
         int64_t const extraPerRow = mManager->sparseCacheIncludesPartialUnits(lifeCycle) ? 2 : 1;
-        int64_t const cap = static_cast<int64_t>(*mMaxTotalInputTokens / unitTokens) + extraPerRow * mMaxBatchSize;
+        int64_t const boundaryCap = static_cast<int64_t>(*mMaxTotalInputTokens / unitTokens)
+            + extraPerRow * static_cast<int64_t>(mMaxBatchSize);
+        int64_t const cap = std::min({tokenCap, rowCap, boundaryCap});
         TLLM_CHECK_WITH_INFO(cap <= INT32_MAX, "Sparse flush capacity exceeds int32");
         return static_cast<int32_t>(cap);
     }
     // Without a budget, a step is assumed to advance capacity by the in-flight headroom in
     // every row at once, which is what a decode step does.
-    return mMaxBatchSize * mManager->_sparseCacheMaxInFlightUnits(lifeCycle);
+    TLLM_CHECK_WITH_INFO(rowCap <= INT32_MAX, "Sparse flush capacity exceeds int32");
+    return static_cast<int32_t>(rowCap);
 }
 
 Batch::LayoutGenerator Batch::_layoutStepScratchForLifecycle(LifeCycleId lcId)
@@ -2161,7 +2165,7 @@ void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t
     resolve.workspace = scratch.resolveWorkspace;
     resolve.workspaceStride = scratch.workspaceStride;
     resolve.resolveThreads = scratch.resolveThreads;
-    launchSparseResolve(resolve, stream);
+    launchPreparedSparseResolve(resolve, stream);
 }
 
 void Batch::fetchResolvedPages(std::vector<BufferId> const& buffers, int32_t const* selected, int selectionWidth,
@@ -2317,9 +2321,8 @@ void Batch::_buildSparseArenas()
         // Plan the launch in the Batch's own context before staging uploads or graph capture.
         auto& scratch = mScratch[lcId];
         int const inFlight = mManager->_sparseCacheMaxInFlightUnits(lcId);
-        bool const multiChunk = shape.unitChunks > 1 || inFlight == 1;
         size_t const needed = sparseResolveSharedBytes(
-            shape.entriesPerSelection, mManager->_sparseCacheSelectionWidth(lcId), inFlight, multiChunk);
+            shape.entriesPerSelection, mManager->_sparseCacheSelectionWidth(lcId), inFlight, shape.unitChunks > 1);
         size_t const limit = sparseResolveSharedLimitBytes();
         if (needed > limit)
         {

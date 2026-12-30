@@ -271,7 +271,9 @@ void KvCacheManager::_computeSparseCacheShape()
         shape.includePartialUnits = cache.includePartialUnits;
         shape.maxInputTokens = cache.maxInputTokens;
         shape.maxInFlightUnits = cache.maxInFlightUnits();
-        mMaxSparseInputLength = std::min(mMaxSparseInputLength.value_or(cache.maxInputTokens), cache.maxInputTokens);
+        TLLM_CHECK_WITH_INFO(!mMaxSparseInputLength.has_value() || *mMaxSparseInputLength == cache.maxInputTokens,
+            "Active sparse fetch lifecycles must declare the same max_input_tokens");
+        mMaxSparseInputLength = cache.maxInputTokens;
 
         int64_t const capacity = static_cast<int64_t>(SparseCacheConfig::kMaxUnitOrdinal + 1) * cache.unitTokens;
         mMaxSparseCapacity = static_cast<int>(std::min<int64_t>(mMaxSparseCapacity, capacity));
