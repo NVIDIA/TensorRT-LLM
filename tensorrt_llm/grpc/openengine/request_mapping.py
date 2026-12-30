@@ -5,6 +5,7 @@
 
 import asyncio
 import importlib
+import json
 import math
 import threading
 from collections import Counter
@@ -184,6 +185,7 @@ class _PreparedInput:
     capabilities: MediaCapabilities | None
     media_defaults: dict[str, dict[str, Any]] | None = None
     media_kwargs: dict[str, dict[str, Any]] | None = None
+    mm_processor_kwargs: dict[str, Any] | None = None
 
 
 def conversation_affinity_enabled(llm: Any) -> bool:
@@ -452,6 +454,23 @@ def _base_input_from_request(
     raise ValueError("exactly one of prompt or token_ids must be set")
 
 
+def _processor_options(value: object) -> dict[str, Any] | None:
+    """Parse JSON text so processor validation and item hashes retain HTTP number types."""
+    message = "mm_processor_kwargs must be a JSON object encoded as a string"
+
+    if not isinstance(value, str):
+        raise ValueError(message)
+    if not value:
+        return None
+    try:
+        options = json.loads(value)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(message) from error
+    if options is not None and not isinstance(options, dict):
+        raise ValueError(message)
+    return options or None
+
+
 def _media_options(options: Any, *, from_server: bool = False) -> dict[str, dict[str, Any]]:
     """Validate modality objects and restore integer video options from Struct numbers."""
     if options is None:
@@ -501,10 +520,6 @@ def _media_io_for_model(
         preferences = input_processor.get_preferred_media_io_kwargs() or {}
         _validate_media_io_kwargs(preferences)
         defaults = preferences.get(modality)
-        if modality == "video":
-            selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(input_processor)
-            if selector is not None:
-                runtime_kwargs = {**(runtime_kwargs or {}), "select_video_frames": selector}
 
     if server_kwargs:
         defaults = {**(defaults or {}), **server_kwargs}
@@ -604,12 +619,23 @@ def _video_loader_factory(
         budget._peak_limit, options.get("max_decoded_frame_bytes", budget._peak_limit)
     )
     options["decoded_memory_reserver"] = budget.reserve
-    video_io = _media_io_for_model(
-        llm, "video", VideoMediaIO, options, (prepared.media_defaults or {}).get("video")
-    )
+    defaults = (prepared.media_defaults or {}).get("video")
+    # Share the default loader. Request metadata can give each video its own frame plan.
+    loaders = {}
+    video_io = None
+    for index, (_, handler) in enumerate(prepared.media):
+        if handler.name != "video":
+            continue
+        if video_io is None or prepared.mm_processor_kwargs:
+            selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(
+                getattr(llm, "input_processor", None), prepared.mm_processor_kwargs, len(loaders)
+            )
+            runtime = options if selector is None else {**options, "select_video_frames": selector}
+            video_io = _media_io_for_model(llm, "video", VideoMediaIO, runtime, defaults)
+        loaders[index] = video_io
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
-        return await _load_media_item(item, video_io, index, "video")
+        return await _load_media_item(item, loaders[index], index, "video")
 
     return load
 
@@ -716,15 +742,15 @@ def _prepare_input_from_request(
 ) -> _PreparedInput:
     """Validate request media without starting any fetch or decode work."""
     media_kwargs = None
-    if (
-        isinstance(request, generation_pb2.GenerateRequest)
-        and not request.kv.HasField("session")
-        and "media_io_kwargs" in request.extra.fields
-    ):
-        media_kwargs = _media_options(request.extra["media_io_kwargs"])
+    mm_processor_kwargs = None
+    if isinstance(request, generation_pb2.GenerateRequest) and not request.kv.HasField("session"):
+        if "media_io_kwargs" in request.extra.fields:
+            media_kwargs = _media_options(request.extra["media_io_kwargs"])
+        if "mm_processor_kwargs" in request.extra.fields:
+            mm_processor_kwargs = _processor_options(request.extra["mm_processor_kwargs"])
     inputs = _base_input_from_request(request, llm)
     if not request.media:
-        return _PreparedInput(inputs, (), None)
+        return _PreparedInput(inputs, (), None, mm_processor_kwargs=mm_processor_kwargs)
 
     capabilities = media_capabilities or media_capabilities_for_model(llm)
     modalities = capabilities.modalities
@@ -755,7 +781,9 @@ def _prepare_input_from_request(
     for index, (item, handler) in enumerate(media):
         handler.validate(item, index)
 
-    return _PreparedInput(inputs, media, capabilities, media_defaults, media_kwargs)
+    return _PreparedInput(
+        inputs, media, capabilities, media_defaults, media_kwargs, mm_processor_kwargs
+    )
 
 
 def _count_token_sequences(
@@ -863,8 +891,15 @@ def _validate_media_placeholders(
 
 async def _load_prepared_input(prepared: _PreparedInput, llm: Any) -> str | dict[str, Any]:
     """Fetch and decode media from an already validated request plan."""
-    if not prepared.media:
+    if not prepared.media and not prepared.mm_processor_kwargs:
         return prepared.inputs
+    mapped: dict[str, Any] = (
+        {"prompt": prepared.inputs} if isinstance(prepared.inputs, str) else dict(prepared.inputs)
+    )
+    if prepared.mm_processor_kwargs:
+        mapped["mm_processor_kwargs"] = prepared.mm_processor_kwargs
+    if not prepared.media:
+        return mapped
 
     capabilities = prepared.capabilities
     if capabilities is None:
@@ -915,9 +950,6 @@ async def _load_prepared_input(prepared: _PreparedInput, llm: Any) -> str | dict
             }
         )
 
-    mapped: dict[str, Any] = (
-        {"prompt": prepared.inputs} if isinstance(prepared.inputs, str) else dict(prepared.inputs)
-    )
     mapped["multi_modal_data"] = grouped_media
     if any(item.uuid for item, _ in prepared.media):
         mapped["multi_modal_uuids"] = grouped_uuids

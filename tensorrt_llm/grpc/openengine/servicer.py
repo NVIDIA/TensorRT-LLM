@@ -593,9 +593,20 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             disaggregated_params = disaggregated_params_from_request(
                 request, is_remote=facts.remote is not None
             )
-            if (
+            is_prefill = (
                 disaggregated_params is not None
                 and disaggregated_params.request_type == "context_only"
+            )
+            if (
+                prepared_input.media
+                and prepared_input.mm_processor_kwargs
+                and (is_prefill or encoder_action == "consume")
+            ):
+                raise UnsupportedFeatureError(
+                    "Media prefill and encoder handoff do not support mm_processor_kwargs."
+                )
+            if (
+                is_prefill
                 and any(handler.name == "video" for _, handler in prepared_input.media)
                 and (prepared_input.media_kwargs or {}).get("video")
             ):
@@ -734,7 +745,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
 
             async def prepare_inputs() -> Any:
                 nonlocal disaggregated_params
-                if not prepared_input.media:
+                if not prepared_input.media and not prepared_input.mm_processor_kwargs:
                     return await _load_prepared_input(prepared_input, self._llm)
                 await self._media_admission.acquire()
                 lease = _PreparationLease(self._media_admission)
@@ -834,7 +845,9 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 ):
                     raise
                 except Exception as error:
-                    # Unexpected preparation failures are worker errors, not bad inputs.
+                    # HTTP chat treats processor failures with request options as bad input.
+                    if prepared_input.mm_processor_kwargs:
+                        raise ValueError(str(error)) from error
                     if request_metrics is not None:
                         request_metrics.engine_failed()
                     logger.error(f"OpenEngine request {request_id} could not be prepared: {error}")
@@ -868,10 +881,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         format_state = _OpenEngineFormatState(
             request_id=request_id,
             sampling_params=sampling_params,
-            is_context_only=(
-                disaggregated_params is not None
-                and disaggregated_params.request_type == "context_only"
-            ),
+            is_context_only=is_prefill,
             kv_transfer_backend=live_kv_transfer_backend,
             stop_texts=_stop_texts(sampling_params),
             exclude_stop=not sampling_params.include_stop_str_in_output,
