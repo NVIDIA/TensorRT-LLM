@@ -68,6 +68,7 @@ class AttentionLayerConfig:
     def v_head_dim(self) -> int:
         return self.mla_params.v_head_dim if self.mla_params is not None else self.head_dim
 
+    # Native FMHA reads max_positions here. Forward can increase it as the RoPE tables grow.
     rope_params: RopeParams = field(default_factory=RopeParams)
     q_scaling: float = 1.0
 
@@ -98,9 +99,12 @@ class AttentionLayerConfig:
     def rope_append(self) -> bool | None:
         return self.mla_params.rope_append if self.mla_params is not None else None
 
+    # Native FMHA reads both tensors here. Forward can replace them as the tables grow.
     rotary_inv_freq: torch.Tensor | None = None
     rotary_cos_sin: torch.Tensor | None = None
     position_embedding_type: PositionEmbeddingType = PositionEmbeddingType.learned_absolute
+    # These counters belong to one forward call. Keep the buffer here while
+    # the native FMHA interface reads it from AttentionLayerParams.
     skip_softmax_stat: torch.Tensor = cpp_field()
     quant_mode: QuantMode = QuantMode(0)
     kv_cache_dtype: str = "auto"
@@ -118,6 +122,8 @@ class AttentionLayerConfig:
     def uses_dsa_sparse_mla(self) -> bool:
         return getattr(self.sparse_params, "algorithm", None) in ("deepseek_v4", "dsa")
 
+    # Forward caches the KV manager's local layer index here because PrimTS
+    # reads it directly during FMHA selection.
     local_layer_idx: int | None = None
     gqa_decode: GqaDecodeSetup | None = None
     # Temporary workaround for legacy DSA dispatch order.

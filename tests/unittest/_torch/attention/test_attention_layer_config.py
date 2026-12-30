@@ -144,12 +144,11 @@ def test_backend_registers_extensions_before_fmha_selection(monkeypatch, cpu_lay
             sparse_params=params,
             extensions=(tuning,),
         )
-        assert (
-            backend._nvfp4_compress_scale_quant_orig
-            is backend.attn_layer_config.kv_scale_quant_orig
-        )
-        assert not hasattr(backend.attn_layer_config, "_nvfp4_compress_scale_quant_orig")
-        assert not hasattr(backend.attn_layer_config, "attn_sink")
+        config = backend.attn_layer_config
+        settings = config.get_extension(DeepSeekV4LayerConfig)
+        assert settings._nvfp4_compress_scale_quant_orig is config.kv_scale_quant_orig
+        assert not hasattr(backend, "_nvfp4_compress_scale_quant_orig")
+        assert not hasattr(config, "attn_sink")
 
     first, second = configs
     assert first.get_extension(DeepSeekV4LayerConfig) is not second.get_extension(
@@ -179,6 +178,8 @@ def test_csa2_registers_resolved_settings_and_caller_extension(monkeypatch, cpu_
     assert settings.compute_backend == "trtllm"
     assert settings.swa_cache_format == "swa_fp8"
     assert settings.staging_dtype == torch.bfloat16
+    assert not settings._is_swa_layer
+    assert not hasattr(backend, "_is_swa_layer")
     assert config.kv_cache_dtype == "auto"
     assert not (settings.fused_context or settings.fused_decode or settings.gen_fmha_layer)
 

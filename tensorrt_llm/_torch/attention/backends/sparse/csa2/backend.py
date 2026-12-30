@@ -375,7 +375,6 @@ class CSA2TrtllmAttention(TrtllmAttention):
             if layout is not None and 0 <= layer_idx < len(layout.compress_ratios)
             else None
         )
-        self._is_swa_layer = layer is not None and layer.mode == CSA2Mode.SWA
         gen_fmha_layer = (
             native_fp8 and layer is not None and layer.compress_ratio == _GEN_FMHA_COMPRESS_RATIO
         )
@@ -394,6 +393,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
                     staging_dtype=staging_dtype,
                     fused_context=fused_context,
                     fused_decode=fused_decode,
+                    _is_swa_layer=layer is not None and layer.mode == CSA2Mode.SWA,
                     gen_fmha_layer=gen_fmha_layer,
                 ),
                 *kwargs.pop("extensions", ()),
@@ -497,7 +497,7 @@ class CSA2TrtllmAttention(TrtllmAttention):
     def fused_context_writes_mxfp8(self, unit_q: bool, groups: int, device_index: int) -> bool:
         """Whether this fused context tile can produce the grouped block-32 projection input."""
         return (
-            self._is_swa_layer
+            self.attn_layer_config._is_swa_layer
             and unit_q
             and groups == 8
             and gen_fmha.sm103_engine_supported(device_index)
@@ -826,7 +826,9 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 scale,
                 positions,
                 cos_sin,
-                full_swa_window=self._is_swa_layer and state.metadata.csa2_full_swa_window,
+                full_swa_window=(
+                    self.attn_layer_config._is_swa_layer and state.metadata.csa2_full_swa_window
+                ),
             )
             if state.output_fp8 is not None:
                 state.output_fp8_written = True

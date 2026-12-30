@@ -14,7 +14,7 @@
 # limitations under the License.
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ....attention.backends.layer_config import AttentionLayerConfigExtension
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 @dataclass(kw_only=True, eq=False)
 class VisualGenLayerConfig(AttentionLayerConfigExtension):
-    """Layout, quantization and VC-Attention shapes for one diffusion layer."""
+    """Layout and quantization settings for one diffusion layer."""
 
     dtype: torch.dtype | None = None
     preferred_layout: AttentionTensorLayout = AttentionTensorLayout.NHD
@@ -36,5 +36,3 @@ class VisualGenLayerConfig(AttentionLayerConfigExtension):
     is_dense_layer: bool = False
     dense_fp8_prequantized: bool = False
     dense_fp8_fp8_output: bool = False
-    vc_graph_shapes: set[tuple[int, int, int]] = field(default_factory=set)
-    vc_shape: tuple[int, int, int] | None = None

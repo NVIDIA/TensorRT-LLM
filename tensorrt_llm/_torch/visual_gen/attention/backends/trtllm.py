@@ -404,6 +404,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         # FLUX.2 edit) use _vc_eager_preprocessor, which keeps the current shape's only.
         self._vc_preprocessor: Optional["VCAttentionPreprocessor"] = None
         self._vc_eager_preprocessor: Optional["VCAttentionPreprocessor"] = None
+        self._vc_graph_shapes: set[tuple[int, int, int]] = set()
+        self._vc_shape: Optional[tuple[int, int, int]] = None
         if isinstance(quant_attention_config, VCQuantAttentionConfig):
             if sparse_params is not None:
                 raise ValueError("VC-Attention does not compose with sparse attention.")
@@ -497,8 +499,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
         separate preprocessor.
         """
         del timestep
-        attn_layer_config = self.attn_layer_config
-        quant_cfg = attn_layer_config.quant_attention_config
+        quant_cfg = self.attn_layer_config.quant_attention_config
         assert isinstance(quant_cfg, VCQuantAttentionConfig)
         denoise_step = mode = None
         preprocessor = self._vc_preprocessor
@@ -506,8 +507,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             shape = (batch_size, kv_seq_len, self.num_kv_heads)
             phase = resolved_extra_key("vc_smooth_phase")
             if phase is not None:
-                attn_layer_config.vc_graph_shapes.add(shape)
-                if shape == attn_layer_config.vc_shape:
+                self._vc_graph_shapes.add(shape)
+                if shape == self._vc_shape:
                     # The runner's preprocessor groups this shape from now on, and eager calls
                     # at it use that one: drop the eager copy.
                     from ....attention.backends.prims_ts.vc_attention.quantization import (
@@ -515,7 +516,7 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                     )
 
                     self._vc_eager_preprocessor = VCAttentionPreprocessor()
-                    attn_layer_config.vc_shape = None
+                    self._vc_shape = None
                 mode = VC_PHASE_MODES[phase]
                 # The runner warms a new graph up with eager calls before the
                 # capture. A warm refresh in those calls would advance the
@@ -531,20 +532,17 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                 # step refreshes, as these are the real calls), so the runner's preprocessor
                 # never sees a step, which would start an extra regroup per request. Other
                 # shapes keep one eager grouping, apart from the runner's.
-                if shape in attn_layer_config.vc_graph_shapes:
+                if shape in self._vc_graph_shapes:
                     mode = VC_PHASE_MODES.get(vc_smooth_phase(denoise_step))
                     denoise_step = None
                 else:
-                    if (
-                        attn_layer_config.vc_shape is not None
-                        and shape != attn_layer_config.vc_shape
-                    ):
+                    if self._vc_shape is not None and shape != self._vc_shape:
                         from ....attention.backends.prims_ts.vc_attention.quantization import (
                             VCAttentionPreprocessor,
                         )
 
                         self._vc_eager_preprocessor = VCAttentionPreprocessor()
-                    attn_layer_config.vc_shape = shape
+                    self._vc_shape = shape
                     preprocessor = self._vc_eager_preprocessor
         return prepare_vc_operands(
             q.view(batch_size, seq_len, self.num_heads, self.head_dim),

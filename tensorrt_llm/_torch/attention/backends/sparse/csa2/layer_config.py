@@ -34,4 +34,5 @@ class CSA2LayerConfig(AttentionLayerConfigExtension):
     staging_dtype: torch.dtype
     fused_context: bool
     fused_decode: bool
+    _is_swa_layer: bool
     gen_fmha_layer: bool

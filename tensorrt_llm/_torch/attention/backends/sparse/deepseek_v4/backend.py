@@ -91,12 +91,14 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                 (source_quant_mode & ~QuantMode.NVFP4_KV_CACHE) | QuantMode.FP8_KV_CACHE
             )
             attn_layer_config._nvfp4_global_scale = 448.0 * 6.0 / _get_nvfp4_mla_kv_cache_amax()
-            self._nvfp4_compress_scale_quant_orig = torch.full_like(
+            attn_layer_config._nvfp4_compress_scale_quant_orig = torch.full_like(
                 self.kv_cache_scaling_factor, 1.0 / attn_layer_config._nvfp4_global_scale
             )
         else:
             attn_layer_config._nvfp4_global_scale = 1.0
-            self._nvfp4_compress_scale_quant_orig = attn_layer_config.kv_scale_quant_orig
+            attn_layer_config._nvfp4_compress_scale_quant_orig = (
+                attn_layer_config.kv_scale_quant_orig
+            )
 
     def update_quant_config(self, new_quant_config: Optional[QuantConfig]):
         super().update_quant_config(new_quant_config)
@@ -484,7 +486,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                     scale_pool,
                     compressed_indices,
                     scratch,
-                    self._nvfp4_compress_scale_quant_orig,
+                    attn_layer_config._nvfp4_compress_scale_quant_orig,
                     kv_cache_manager.nvfp4_residual_dim,
                     data_pool.shape[0],
                 )
@@ -507,7 +509,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                         scale_pool,
                         compressed_indices,
                         scratch[:num_scratch_rows].view(*compressed_indices.shape, self.head_dim),
-                        self._nvfp4_compress_scale_quant_orig,
+                        attn_layer_config._nvfp4_compress_scale_quant_orig,
                         kv_cache_manager.nvfp4_residual_dim,
                         num_pool_tokens,
                     )
@@ -547,7 +549,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
                             compressed_kv_lengths,
                             compressed_indices,
                             scratch[:scratch_capacity].unsqueeze(1),
-                            self._nvfp4_compress_scale_quant_orig,
+                            attn_layer_config._nvfp4_compress_scale_quant_orig,
                             kv_cache_manager.nvfp4_residual_dim,
                             max_compressed_kv_tokens,
                             num_pool_tokens,

@@ -21,10 +21,11 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.layer_config import AttentionLayerConfigExtension
+from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
     default_sparse_layer_ids,
 )
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseBackendForwardArgs
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.msa.cache_manager import (
     NVFP4_INDEX_K_DIM,
     MiniMaxM31KVCacheManagerV2,
@@ -53,7 +54,7 @@ def _log_once(key: str, message: str) -> None:
 class Mxfp8OutputRequest:
     """A layer's request to receive its sparse decode output quantized to MXFP8, for its o_proj.
 
-    The layer sets `msa_mxfp8_output` on its config for a generation-only forward of `rows` rows.
+    The backend passes this request to the decode FMHA for one generation-only call of `rows` rows.
     When the Q8KV4 decode covers every row of the step in one call, it leaves the BF16 output unwritten,
     sets `output` to it, and sets `data` / `scales` to its MXFP8 form, bitwise equal to
     `trtllm::mxfp8_quantize(output, True)`. These are the kernel plan's buffers, valid until the next layer's decode.
@@ -66,9 +67,9 @@ class Mxfp8OutputRequest:
     scales: Optional[torch.Tensor] = None
 
 
-@dataclass(kw_only=True, eq=False)
-class DepMsaLayerConfig(AttentionLayerConfigExtension):
-    msa_mxfp8_output: Mxfp8OutputRequest | None = None
+@dataclass(kw_only=True, slots=True)
+class _DepMsaForwardArgs(SparseBackendForwardArgs):
+    msa_mxfp8_output: Mxfp8OutputRequest
 
 
 class DepMsaDecodeFmha(M31MsaDecodeFmha):
@@ -124,7 +125,8 @@ class DepMsaDecodeFmha(M31MsaDecodeFmha):
             v_global_scale=v_scale,
         )
         plan_cache = params.meta.fmha_plan_caches.setdefault(_q8kv4_decode.PLAN_CACHE_KEY, {})
-        request = getattr(attn, "msa_mxfp8_output", None)
+        args = params.fwd.sparse_backend_args
+        request = args.msa_mxfp8_output if isinstance(args, _DepMsaForwardArgs) else None
         if request is not None and params.token_offset == 0 and int(num_tokens) == request.rows:
             quantized = _q8kv4_decode.try_decode_mxfp8(
                 *decode_args, plan_cache=plan_cache, **decode_kwargs
@@ -199,6 +201,23 @@ class DepMsaSparseAttention(MiniMaxM31MsaSparseAttention):
 
     Metadata = DepMsaMetadata
     prepended_fmha_lib_classes = (DepMsaDecodeFmha, M31MsaPrefillFmha)
+    msa_mxfp8_output: Mxfp8OutputRequest | None = None
+
+    def sparse_attn_predict(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        metadata,
+        forward_args: AttentionForwardArgs,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        args = forward_args.sparse_backend_args
+        if self.msa_mxfp8_output is not None and args is not None:
+            forward_args.sparse_backend_args = _DepMsaForwardArgs(
+                topk_indices=args.topk_indices,
+                block_sparse_inputs=args.block_sparse_inputs,
+                msa_mxfp8_output=self.msa_mxfp8_output,
+            )
+        return super().sparse_attn_predict(q, k, metadata, forward_args)
 
     def run_indexer(
         self,
@@ -314,7 +333,6 @@ def use_dep_backend(module) -> bool:
         pos_embd_params=None,
         skip_create_weights_in_init=True,
         sparse_params=stock.sparse_params,
-        extensions=(DepMsaLayerConfig(),),
         mla_params=None,
         attention_chunk_size=attn_layer_config.attention_chunk_size,
         dtype=None,
@@ -341,16 +359,16 @@ def sparse_attention_classes() -> Any:
 
 @contextlib.contextmanager
 def mxfp8_output_request(attn_backend, request: Optional[Mxfp8OutputRequest]):
-    """Set `request` on the layer config for one attention call."""
+    """Set `request` on the backend for one attention call."""
     if request is None:
         yield
         return
-    attn_layer_config = attn_backend.attn_layer_config
-    attn_layer_config.msa_mxfp8_output = request
+    previous = attn_backend.msa_mxfp8_output
+    attn_backend.msa_mxfp8_output = request
     try:
         yield
     finally:
-        attn_layer_config.msa_mxfp8_output = None
+        attn_backend.msa_mxfp8_output = previous
 
 
 def runtime_hooks_fields() -> Dict[str, Any]:

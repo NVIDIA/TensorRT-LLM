@@ -303,6 +303,8 @@ class GlmKpoolSparseAttention(TrtllmAttention):
                 f"glm_kpool latent cache is MQA-style (one KV head), got {self.num_kv_heads}"
             )
         self._native_decode = GlmKpoolNativeDecode()
+        # Cache the native FP8 kernel scale on the host before CUDA graph capture.
+        self._native_bmm1_scale: float | None = None
 
     @classmethod
     def support_fused_rope(cls) -> bool:
@@ -947,10 +949,10 @@ class GlmKpoolSparseAttention(TrtllmAttention):
         ):
             if (
                 native_fp8
-                and self.attn_layer_config._native_bmm1_scale is None
+                and self._native_bmm1_scale is None
                 and not torch.cuda.is_current_stream_capturing()
             ):
-                self.attn_layer_config._native_bmm1_scale = (
+                self._native_bmm1_scale = (
                     float(self.attn_layer_config.kv_scale_quant_orig)
                     * self.attn_layer_config.softmax_scale
                 )
@@ -961,7 +963,7 @@ class GlmKpoolSparseAttention(TrtllmAttention):
                 self.attn_layer_config.softmax_scale,
                 metadata,
                 kv_scale=self.attn_layer_config.kv_scale_quant_orig if native_fp8 else 1.0,
-                bmm1_scale=self.attn_layer_config._native_bmm1_scale if native_fp8 else None,
+                bmm1_scale=self._native_bmm1_scale if native_fp8 else None,
             )
         else:
             out = self._dispatch_sparse_core(q, kv_rows, topk_rows)

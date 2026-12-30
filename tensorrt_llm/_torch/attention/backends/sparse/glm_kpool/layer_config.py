@@ -28,5 +28,3 @@ class GlmKpoolLayerConfig(AttentionLayerConfigExtension):
     _kernel_output_width: int
     _split_topk: bool
     _indexer_fp8: bool
-    # Cache the native FP8 kernel scale on the host before CUDA graph capture.
-    _native_bmm1_scale: float | None = None

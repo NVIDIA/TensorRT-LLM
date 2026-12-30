@@ -15,8 +15,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ...layer_config import AttentionLayerConfigExtension
+
+if TYPE_CHECKING:
+    import torch
 
 
 @dataclass(kw_only=True, eq=False)
@@ -26,3 +30,4 @@ class DeepSeekV4LayerConfig(AttentionLayerConfigExtension):
     compress_ratio: int
     _uses_nvfp4_compress: bool = False
     _nvfp4_global_scale: float = 1.0
+    _nvfp4_compress_scale_quant_orig: torch.Tensor | None = None
