@@ -212,7 +212,7 @@ def _refresh_graphs_after_refit(
     from tensorrt_llm._torch.pyexecutor import py_executor
 
     executor.dist = SimpleNamespace(
-        world_size=len(votes or [()]), mapping=None, allgather=lambda vote: votes
+        world_size=len(votes or [()]), mapping=None, allgather=MagicMock(return_value=votes)
     )
     with (
         patch("torch.cuda.current_stream"),
@@ -282,11 +282,12 @@ def test_ranks_agree_on_graph_release_and_recapture(
 ) -> None:
     """Every rank acts on the votes of all ranks, not only on its own state."""
     votes = [(moved, kv_owner is None) for moved, kv_owner in ranks]
-    for moved, kv_owner in ranks:
+    for (moved, kv_owner), vote in zip(ranks, votes, strict=True):
         executor = _make_refit_executor(moved, kv_owner)
 
         _refresh_graphs_after_refit(executor, votes)
 
+        executor.dist.allgather.assert_called_once_with(vote)
         engine = executor.model_engine
         assert engine.release_cuda_graphs_for_refit.call_count == 1
         assert engine.recapture_cuda_graphs_after_refit.call_count == recaptures
