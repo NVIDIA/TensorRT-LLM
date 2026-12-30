@@ -131,6 +131,7 @@ class TestFlashInferAttention(unittest.TestCase):
             flashinfer_backend._get_attention_layer_indices(
                 FakeHybridManager()), [10, 30])
 
+    @pytest.mark.post_merge
     def test_attention_layer_indices_support_v1_manager(self) -> None:
 
         class FakeV1Manager:

@@ -18,6 +18,10 @@ l0_dgx_b300:
       stage: post_merge
       backend: cpp
   tests:
+  - cpp/test_multi_gpu.py::test_cache_transceiver[2proc-ucx_kvcache-103] ISOLATION
+  - cpp/test_multi_gpu.py::test_cache_transceiver[8proc-nixl_kvcache-103] ISOLATION
+  - cpp/test_multi_gpu.py::test_cache_transceiver[8proc-ucx_kvcache-103] ISOLATION
+  - cpp/test_multi_gpu.py::test_cache_transceiver[8proc-mooncake_kvcache-103] ISOLATION
   - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledByDefault-103]
   - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledBelowLowerBound-103]
   - cpp/test_multi_gpu.py::test_prefill_reducescatter[DisabledWithoutLaunchOrdering-103]

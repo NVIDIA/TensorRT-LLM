@@ -4956,10 +4956,9 @@ class KvCacheCreator:
         decoder generation step. It uses ``CacheType.CROSS`` with decoder
         layer count but encoder-side KV geometry.
 
-        The manager class mirrors the self pool (``KVCacheManager`` for V1,
-        ``KVCacheManagerV2`` for V2) so that both pools share the same
-        runtime ABI and scheduler integration. V1 is the default and the
-        production target for encoder-decoder models.
+        The self-attention and cross-attention pools use the same manager
+        class to share the runtime ABI and scheduler integration. Both use
+        ``KVCacheManagerV2`` by default.
 
         CrossAttention writes model-dtype K/V, regardless of the self-attention
         KV quantization. Use the same unquantized config as the cost estimate.
