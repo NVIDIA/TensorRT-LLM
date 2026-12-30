@@ -274,11 +274,14 @@ def test_gdn_postprocess_boundary_and_native_fallback(monkeypatch: pytest.Monkey
     projection.forward = consume
     module.out_proj = projection
     marker = object()
-    # A merged QKVZ+b+a projection appends two 48-element slices per token.
-    _, merged_z, _ = _inputs(769, 16480)
-    for gate, stride in ((z, 16384), (merged_z, 16480)):
+    # Cover QKVZ, merged QKVZ+b+a, padded rows and a broadcast gate.
+    for stride in (16384, 16480, 16496, 16497, 0):
+        if stride == 0:
+            gate = z[:1].expand_as(z)
+        else:
+            gate = z if stride == 16384 else _inputs(769, stride)[1]
         assert gate.stride() == (stride, 128, 1) and gate.storage_offset() == 10240
-        reference = rms_norm_gated_token_major(x, gate, weight, 1e-6).view(769, 6144)
+        reference = rms_norm_gated_token_major(x, gate.contiguous(), weight, 1e-6).view(769, 6144)
         for rows in (767, 768, 769):
             actual = module._postprocess_gdn_output(
                 x[: rows * 48], gate[:rows], all_reduce_params=marker
@@ -299,10 +302,12 @@ def test_gdn_postprocess_boundary_and_native_fallback(monkeypatch: pytest.Monkey
         )
         monkeypatch.delenv(_DISABLE)
 
-    _, other_z, _ = _inputs(769, 16496)
-    other_expected = rms_norm_gated_token_major(x, other_z, weight, 1e-6).view(769, 6144)
+    # Padding between heads still requires the standard path.
+    padded = F.pad(z, (0, 1))[:, :, :128]
+    assert padded.stride()[1:] == (129, 1)
+    other_expected = rms_norm_gated_token_major(x, padded, weight, 1e-6).view(769, 6144)
     torch.testing.assert_close(
-        module._postprocess_gdn_output(x, other_z), other_expected, atol=0, rtol=0
+        module._postprocess_gdn_output(x, padded), other_expected, atol=0, rtol=0
     )
     expected = rms_norm_gated_token_major(x, z, weight, 1e-6).view(769, 6144)
     projection.use_cute_dsl_blockscaling_mm = True

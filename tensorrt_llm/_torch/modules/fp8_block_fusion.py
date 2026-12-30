@@ -42,8 +42,6 @@ INTERMEDIATE_SIZE = 17408
 OUTPUT_GATE_SHAPE = (24, 256)
 GDN_SHAPE = (48, 128)
 GDN_MIN_TOKENS = 768
-# QKVZ alone or QKVZ followed by 48 b and 48 a values.
-GDN_GATE_STRIDES = ((16384, 128, 1), (16480, 128, 1))
 
 
 def qwen_eager_fusion_disabled() -> bool:
@@ -141,7 +139,7 @@ def can_fuse_output_gate(
 def can_fuse_gdn_norm(
     norm: RMSNormGated, projection: Linear, attn_out: torch.Tensor, z: torch.Tensor
 ) -> bool:
-    """Check the gate view in a separate or merged QKVZ projection."""
+    """Check that each token has a contiguous gate block, regardless of the projection width."""
     if z.ndim != 3:
         return False
     tokens, heads, head_dim = z.shape
@@ -158,7 +156,7 @@ def can_fuse_gdn_norm(
         and norm.weight.device == attn_out.device
         and z.dtype == torch.bfloat16
         and z.device == attn_out.device
-        and z.stride() in GDN_GATE_STRIDES
+        and z.stride()[1:] == (head_dim, 1)
         and attn_out.shape == (tokens * heads, head_dim)
         and attn_out.is_contiguous()
         and projection.weight.shape == (HIDDEN_SIZE, width)

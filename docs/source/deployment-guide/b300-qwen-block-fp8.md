@@ -17,7 +17,7 @@ eligibility. The 152-SM Gate/Up kernel still needs validation on GB300 hardware.
 | --- | --- | --- |
 | Output gate and activation quantization | SM 10.x, at least 1024 rows, 24 heads of 256 channels | Automatic. Set `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1` to disable. |
 | Gemma residual RMSNorm and activation quantization | SM 10.x, at least 1024 rows, dense Gate/Up input width 5120 | Automatic. Same eager fusion switch. |
-| Gated DeltaNet (GDN) gated RMSNorm and activation quantization | SM 10.x, at least 768 rows, 48 heads of 128 channels, gate row stride 16384 (QKVZ) or 16480 (merged BF16 QKVZ, b and a) | Automatic. Same eager fusion switch. Other row strides use the standard path. |
+| Gated DeltaNet (GDN) gated RMSNorm and activation quantization | SM 10.x, at least 768 rows, 48 heads of 128 channels, gate strides `(any, 128, 1)`, output projection weights `[5120, 6144]` | Automatic. Same eager fusion switch. Each token needs a contiguous gate block. |
 | Gate/Up GEMM, SwiGLU and activation quantization | SM103 with 148 SMs (B300) or 152 SMs (GB300), at least 1024 rows, weights `[34816, 5120]`, matching native kernel | Automatic. Same eager fusion switch. |
 | GDN fused convolution with 32-token tiles | SM103, at least 1024 BF16 tokens, 128-channel heads and convolution width 4 | Off. Set `TRTLLM_GDN_FUSED_CONV=1` for fused convolution. Other eligible inputs use 16-token tiles. |
 

@@ -125,10 +125,8 @@ def _fake_gate(input: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, t
     return allocate_packed_fp8(input, input.shape[1])
 
 
-@triton.jit(do_not_specialize=["M", "LD"])
-def _gdn_norm_quant_kernel(
-    X, Z, W, Q, SF, M, LD, ZS: tl.constexpr, EPS: tl.constexpr, R: tl.constexpr
-) -> None:
+@triton.jit(do_not_specialize=["M", "LD", "ZS"])
+def _gdn_norm_quant_kernel(X, Z, W, Q, SF, M, LD, ZS, EPS: tl.constexpr, R: tl.constexpr) -> None:
     row = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
     group = tl.program_id(1)
     heads = group * 4 + tl.arange(0, 4)
@@ -171,8 +169,8 @@ def gdn_norm_fp8_block_quant(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize BF16 ``x[M*48,128]``, gate by ``z[M,48,128]``, then quantize.
 
-    ``weight[128]`` is BF16. The gate's token stride may exceed 6144; its
-    head block is contiguous. Returns FP8 ``[M,6144]`` and column-major packed
+    ``weight[128]`` is BF16. Each token has a contiguous gate block.
+    The token stride can vary. Returns FP8 ``[M,6144]`` and column-major packed
     UE8M0 ``[M,12]`` scales with the leading dimension rounded up to four.
     """
     m = z.shape[0]
