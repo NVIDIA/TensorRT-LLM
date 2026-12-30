@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1010,8 +1011,8 @@ class TestRequestLocalMediaPaths:
         return allowed, other
 
     @staticmethod
-    async def _load(url, kind="image_url"):
-        tracker = MultimodalDataTracker(model_type="dummy")
+    async def _load(url: str, kind: str = "image_url", processor: object | None = None) -> Any:
+        tracker = MultimodalDataTracker(model_type="dummy", processor=processor)
         part = {"type": kind, kind: {"url": url}}
         loaded = await parse_chat_message_content_part(part, tracker)["data"]
         # The chat loader returns an image with the digest of its encoded bytes.
@@ -1126,7 +1127,6 @@ class TestRequestLocalMediaPaths:
     async def test_audio_loaded_inside_allowed_directory(self, monkeypatch, media_dirs):
         import numpy as np
         import soundfile
-        from blake3 import blake3
 
         allowed, _ = media_dirs
         monkeypatch.setenv(self._ENV, str(allowed))
@@ -1136,6 +1136,9 @@ class TestRequestLocalMediaPaths:
         assert audio.sample_rate == 16000
         assert len(audio.samples) == 160
         assert audio.raw_bytes_hash == blake3(path.read_bytes()).hexdigest()
+        plain = await self._load(str(path), kind="audio_url", processor=object())
+        assert isinstance(plain, tuple) and plain[1] == 16000
+        np.testing.assert_array_equal(plain[0], audio.samples)
 
     @pytest.mark.asyncio
     async def test_video_loaded_inside_allowed_directory(self, monkeypatch, media_dirs):

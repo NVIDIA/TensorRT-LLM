@@ -134,10 +134,10 @@ the request as the hashing wrapper holds it before the processor call: the
 prompt or prompt token IDs, `mm_processor_kwargs` and the decoded media. The
 hook reads the request inputs only, not the processed output. It is not
 called for audio. The audio loader keeps the file's sample rate and channels.
-No request option changes them. The loader provides `raw_bytes_hash` to
-identify the encoded audio. The processor receives the samples and rate.
-For a separate video track, the hash also identifies the first stream,
-mono layout and resolved sample rate. See [multimodal cache identification](../features/kvcache.md#multimodal-uuid-support-for-cache-identification).
+No request option changes them. When the processor identifies items, the
+loader provides `raw_bytes_hash` for encoded audio. The processor receives
+the samples and rate. When you submit an extracted audio track separately,
+its hash uses the samples and sample rate. See [multimodal cache identification](../features/kvcache.md#multimodal-uuid-support-for-cache-identification).
 
 The default hook adds nothing. Qwen-VL adds the resolved
 `do_rescale` setting. The shared video code includes the sampling options

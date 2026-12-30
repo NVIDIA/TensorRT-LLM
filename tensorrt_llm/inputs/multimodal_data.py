@@ -608,12 +608,18 @@ class BaseModalityData:
 
 @dataclass
 class AudioData(BaseModalityData):
-    """Structured audio payload."""
+    """Structured audio payload.
+
+    Attributes:
+        samples: Decoded audio samples as an array or tensor.
+        sample_rate: Sample rate in Hz.
+        raw_bytes_hash: BLAKE3 hex digest of the encoded audio bytes.
+            When absent, the hash uses the samples and sample rate.
+    """
 
     samples: np.ndarray | torch.Tensor
     sample_rate: int
     raw_bytes_hash: str | None = None
-    _video_track: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.samples, (np.ndarray, torch.Tensor)):
@@ -621,16 +627,15 @@ class AudioData(BaseModalityData):
         if not isinstance(self.sample_rate, int):
             self.sample_rate = int(self.sample_rate)
 
+    def _processor_input(self) -> tuple[np.ndarray | torch.Tensor, int]:
+        return self.samples, self.sample_rate
+
     def update_hash(self, hasher: ContentHasher) -> None:
-        if self.raw_bytes_hash is None:
-            MultimodalHasher._update_chunks(hasher, MultimodalHasher._audio_chunks(self))
+        if self.raw_bytes_hash is not None:
+            chunks = (b"<audio>", b"<raw_bytes>", self.raw_bytes_hash.encode("utf-8"))
+            MultimodalHasher._update_chunks(hasher, chunks)
             return
-        chunks = (b"<audio>", b"<raw_bytes>", self.raw_bytes_hash.encode("utf-8"))
-        MultimodalHasher._update_chunks(hasher, chunks)
-        if self._video_track:
-            # The video loader extracts the first audio stream in mono.
-            hasher.update(b"<video_track:0:mono>")
-            hasher.update(MultimodalHasher.serialize_item(self.sample_rate))
+        MultimodalHasher._update_chunks(hasher, MultimodalHasher._audio_chunks(self))
 
 
 @dataclass
@@ -644,6 +649,9 @@ class ImageData(BaseModalityData):
 
     image: Any
     raw_bytes_hash: str
+
+    def _processor_input(self) -> Any:
+        return self.image
 
     def update_hash(self, hasher: ContentHasher) -> None:
         chunks = (b"<image>", b"<raw_bytes>", self.raw_bytes_hash.encode("utf-8"))
@@ -692,5 +700,4 @@ class VideoData(BaseModalityData):
     def update_hash(self, hasher: ContentHasher) -> None:
         MultimodalHasher._update_chunks(hasher, MultimodalHasher._video_chunks(self))
         if self.audio is not None:
-            # A combined video item includes the decoded samples of its attached track.
-            MultimodalHasher._update_chunks(hasher, MultimodalHasher._audio_chunks(self.audio))
+            self.audio.update_hash(hasher)

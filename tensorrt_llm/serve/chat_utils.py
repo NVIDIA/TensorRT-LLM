@@ -22,12 +22,12 @@ from typing_extensions import Required
 
 from tensorrt_llm.inputs import (ContentFormat, ConversationMessage,
                                  MultimodalData, MultimodalDataTracker)
-from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, AudioMediaIO,
-                                          BaseMediaIO, ImageMediaIO,
+from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
                                           is_local_media_url)
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
-from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
+from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
+                                          _identifies_media_items)
 from tensorrt_llm.inputs.tensor_payload import async_load_base64_tensor_sized
 from tensorrt_llm.inputs.utils import (NATIVE_MISTRAL_MODEL_TYPES,
                                        apply_mm_placeholders,
@@ -213,6 +213,8 @@ def _make_media_io(
     modality: str,
     server_config: Optional[MultimodalServerConfig],
     request_kwargs: Optional[Dict[str, Dict[str, Any]]],
+    *,
+    processor: object | None = None,
 ) -> BaseMediaIO:
     """Construct a configured MediaIO instance for one modality on one request."""
     server_kwargs = (server_config.media_io_kwargs
@@ -226,8 +228,7 @@ def _make_media_io(
         server_kwargs.get(modality),
         request_kwargs.get(modality),
     )
-    return loader.sourced() if isinstance(loader, (ImageMediaIO,
-                                                   AudioMediaIO)) else loader
+    return loader.sourced() if _identifies_media_items(processor) else loader
 
 
 async def _load_request_media(media_io: BaseMediaIO, url: str) -> Any:
@@ -286,7 +287,8 @@ def parse_chat_message_content_part(
         str_content = cast(str, content)
         image_io = _make_media_io("image",
                                   mm_data_tracker._multimodal_server_config,
-                                  mm_data_tracker.request_media_io_kwargs)
+                                  mm_data_tracker.request_media_io_kwargs,
+                                  processor=mm_data_tracker._processor)
         return MultimodalData(modality="image",
                               data=_load_request_media(image_io, str_content),
                               is_embedding=False)
@@ -310,7 +312,8 @@ def parse_chat_message_content_part(
         str_content = cast(str, content)
         audio_io = _make_media_io("audio",
                                   mm_data_tracker._multimodal_server_config,
-                                  mm_data_tracker.request_media_io_kwargs)
+                                  mm_data_tracker.request_media_io_kwargs,
+                                  processor=mm_data_tracker._processor)
         return MultimodalData(modality="audio",
                               data=_load_request_media(audio_io, str_content),
                               is_embedding=False)
@@ -328,7 +331,8 @@ def parse_chat_message_content_part(
         audio_url = f"data:audio/{audio_format};base64,{audio_data}"
         audio_io = _make_media_io("audio",
                                   mm_data_tracker._multimodal_server_config,
-                                  mm_data_tracker.request_media_io_kwargs)
+                                  mm_data_tracker.request_media_io_kwargs,
+                                  processor=mm_data_tracker._processor)
         return MultimodalData(
             modality="audio",
             data=audio_io.with_base64_limit().async_load(audio_url),

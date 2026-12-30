@@ -27,7 +27,11 @@ from tensorrt_llm.inputs.media_io import (
 )
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES, AudioData, ImageData
-from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY, BaseMultimodalInputProcessor
+from tensorrt_llm.inputs.registry import (
+    INPUT_PROCESSOR_REGISTRY,
+    BaseMultimodalInputProcessor,
+    _identifies_media_items,
+)
 from tensorrt_llm.llmapi.llm import _processor_option_errors
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
@@ -602,8 +606,9 @@ def _image_loader_factory(
 ) -> _MediaLoader:
     if (prepared.media_defaults or {}).get("image") or (prepared.media_kwargs or {}).get("image"):
         raise ValueError("media_io_kwargs.image has no supported options for image input")
-    # The image is identified by its encoded bytes, as on the HTTP chat route.
-    image_io = _media_io_for_model(llm, "image", ImageMediaIO).sourced()
+    image_io = _media_io_for_model(llm, "image", ImageMediaIO)
+    if _identifies_media_items(getattr(llm, "input_processor", None)):
+        image_io = image_io.sourced()
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
         return await _load_media_item(item, image_io, index, "image")
@@ -648,7 +653,9 @@ def _audio_loader_factory(
     options["decoded_memory_reserver"] = budget.reserve
     audio_io = _media_io_for_model(
         llm, "audio", AudioMediaIO, options, (prepared.media_defaults or {}).get("audio")
-    ).sourced()
+    )
+    if _identifies_media_items(getattr(llm, "input_processor", None)):
+        audio_io = audio_io.sourced()
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
         return await _load_media_item(item, audio_io, index, "audio")

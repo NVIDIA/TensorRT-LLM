@@ -528,7 +528,7 @@ def test_raw_image_locator_matches_server_pixels_and_identity(
     assert identity(Path(f"cam:1{path.suffix}")) == expected
 
 
-def test_audio_identity_uses_encoded_bytes(tmp_path, mocker) -> None:
+def test_audio_identity_uses_encoded_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import soundfile
 
     from tensorrt_llm.inputs import media_io
@@ -537,10 +537,10 @@ def test_audio_identity_uses_encoded_bytes(tmp_path, mocker) -> None:
     soundfile.write(path, np.arange(8, dtype=np.int16), 16000)
     data = path.read_bytes()
     url = "https://example.com/tone.wav"
-    mocker.patch.object(media_io, "_safe_request_get", return_value=SimpleNamespace(content=data))
+    monkeypatch.setattr(media_io, "_safe_request_get", lambda _: SimpleNamespace(content=data))
 
     class Processor(_KwargsHashFakeProcessor):
-        def __call__(self, inputs, sampling_params):
+        def __call__(self, inputs: dict, sampling_params: object) -> tuple[list[int], dict]:
             (audio,) = inputs["multi_modal_data"]["audio"]
             assert isinstance(audio, tuple) and audio[1] == 16000
             return [10, 101, 102, 20], {"multimodal_data": {"audio": {}}}
@@ -559,6 +559,7 @@ def test_audio_identity_uses_encoded_bytes(tmp_path, mocker) -> None:
     # Trailing bytes do not change the decoded samples.
     assert expected != identity(data + b"extra")
     assert expected != identity((loaded.samples, loaded.sample_rate))
+    assert expected != identity(AudioData(loaded.samples, loaded.sample_rate))
     assert loaded.samples.dtype == np.float32
     loaded.samples = loaded.samples.astype(np.float64)
     assert expected == identity(loaded)

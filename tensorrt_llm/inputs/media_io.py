@@ -1723,12 +1723,7 @@ def _load_video_by_cv2(
                 audio_samples, audio_sample_rate = extract_audio_from_video(
                     audio_source, decoded_memory_reserver=decoded_memory_reserver
                 )
-                video_data.audio = AudioData(
-                    audio_samples,
-                    audio_sample_rate,
-                    raw_bytes_hash=raw_bytes_hash,
-                    _video_track=True,
-                )
+                video_data.audio = AudioData(samples=audio_samples, sample_rate=audio_sample_rate)
             except ValueError as e:
                 if "No audio stream found" in str(e):
                     logger.warning("Video has no audio track, skipping audio extraction.")
@@ -2209,7 +2204,12 @@ class BaseMediaIO(ABC, Generic[_MediaT]):
     _sourced = False
 
     def sourced(self) -> Self:
-        """Return a copy that includes the source digest with decoded images and audio."""
+        """Return a copy for the hashing wrapper.
+
+        Its `load_bytes` returns an internal `ImageData` or `AudioData` with the digest
+        of the encoded bytes. A loader that hands media to a caller stays plain.
+        `VideoMediaIO` always records the digest and ignores this setting.
+        """
         loader = copy.copy(self)
         loader._sourced = True
         return loader
@@ -2380,7 +2380,7 @@ class ImageMediaIO(BaseMediaIO[Union[Image.Image, torch.Tensor, np.ndarray]]):
         return self.load_bytes(base64.b64decode(data))
 
 
-class AudioMediaIO(BaseMediaIO[Tuple[np.ndarray, int] | AudioData]):
+class AudioMediaIO(BaseMediaIO[tuple[np.ndarray, int] | AudioData]):
     """I/O for the audio modality."""
 
     _data_uri_mime_prefix: ClassVar[Optional[str]] = "audio/"
