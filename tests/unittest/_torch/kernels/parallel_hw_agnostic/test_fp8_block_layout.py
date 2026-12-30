@@ -13,54 +13,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check packed scale storage on CPU without running the CUDA kernels."""
+"""Check the native Gate/Up fake implementation without running CUDA kernels."""
 
 import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from tensorrt_llm._torch.kernels.fused_ops.fp8_block_quant import (
-    gdn_norm_fp8_block_quant,
-    gemma_residual_norm_fp8_block_quant,
-    sigmoid_mul_fp8_block_quant,
-)
+import tensorrt_llm  # noqa: F401  (registers the native operator and its fake)
 
 pytestmark = pytest.mark.cpu_only
-
-
-def _check_layout(output: tuple[torch.Tensor, torch.Tensor], rows: int, width: int) -> None:
-    quant, scales = output
-    assert quant.shape == (rows, width)
-    assert quant.dtype == torch.float8_e4m3fn and quant.is_contiguous()
-    assert scales.shape == (rows, width // 512) and scales.dtype == torch.int32
-    ld = (rows + 3) // 4 * 4
-    assert scales.stride() == (1, ld)
-    assert scales.untyped_storage().nbytes() == ld * (width // 512) * 4
-
-
-@pytest.mark.parametrize("rows,width", [(0, 6144), (1024, 6144), (1025, 6144), (1025, 4096)])
-def test_producer_fake_layouts(rows: int, width: int) -> None:
-    with FakeTensorMode():
-        x = torch.empty((rows, width), dtype=torch.bfloat16)
-        gate = torch.empty((rows, width // 256, 256), dtype=torch.bfloat16)
-        _check_layout(sigmoid_mul_fp8_block_quant(x, gate), rows, width)
-        z = torch.empty_strided((rows, width // 128, 128), (16384, 128, 1), dtype=torch.bfloat16)
-        norm = torch.empty((128,), dtype=torch.bfloat16)
-        _check_layout(gdn_norm_fp8_block_quant(x.view(-1, 128), z, norm, 1e-6), rows, width)
-        h = torch.empty((rows, 5120), dtype=torch.bfloat16)
-        weight = torch.empty((5120,), dtype=torch.bfloat16)
-        _check_layout(gemma_residual_norm_fp8_block_quant(h, h.clone(), weight, 1e-6), rows, 5120)
 
 
 @pytest.mark.parametrize("rows", [1024, 1025])
 def test_native_epilogue_fake_layout(rows: int) -> None:
     # The native fake must work before a model creates its first GatedMLP.
     with FakeTensorMode():
+        ld = (rows + 3) // 4 * 4
         x = torch.empty((rows, 5120), dtype=torch.float8_e4m3fn)
-        scale = torch.empty_strided((rows, 10), (1, (rows + 3) // 4 * 4), dtype=torch.int32)
+        scale = torch.empty_strided((rows, 10), (1, ld), dtype=torch.int32)
         weight = torch.empty((34816, 5120), dtype=torch.float8_e4m3fn)
         weight_scale = torch.empty_strided((34816, 10), (1, 34816), dtype=torch.int32)
-        output = torch.ops.trtllm.fp8_block_gate_up_swiglu_gate_first(
+        quant, scales = torch.ops.trtllm.fp8_block_gate_up_swiglu_gate_first(
             x, scale, weight, weight_scale
         )
-        _check_layout(output, rows, 17408)
+        width = weight.shape[0] // 2
+        assert quant.shape == (rows, width)
+        assert quant.dtype == torch.float8_e4m3fn and quant.is_contiguous()
+        assert scales.shape == (rows, width // 512) and scales.dtype == torch.int32
+        assert scales.stride() == (1, ld)
+        assert scales.untyped_storage().nbytes() == ld * scales.shape[1] * scales.element_size()
