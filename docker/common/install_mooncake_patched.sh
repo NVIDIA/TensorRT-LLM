@@ -54,6 +54,8 @@ shopt -s nullglob
 PATCHES=("${PATCH_DIR}"/mooncake_"${COMPONENT}"_*.patch)
 shopt -u nullglob
 [ "${#PATCHES[@]}" -gt 0 ] || { echo "no mooncake_${COMPONENT}_*.patch in ${PATCH_DIR}" >&2; exit 1; }
+# Byte order whatever the locale, so 02_*.patch < 02b_*.patch < 03_*.patch.
+mapfile -t PATCHES < <(printf '%s\n' "${PATCHES[@]}" | LC_ALL=C sort)
 
 apt-get update
 apt-get install -y --no-install-recommends \
