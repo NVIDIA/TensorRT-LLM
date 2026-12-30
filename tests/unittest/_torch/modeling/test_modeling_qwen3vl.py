@@ -1415,7 +1415,9 @@ def test_flash_next_fp8_vision_cuda_graph_replay_matches_eager(
     )
 
     tower = one_block_tower(vision)
-    grids = [torch.tensor([[1, 4, 4], [1, 4, 8]]), torch.tensor([[1, 4, 8], [1, 4, 4]])]
+    two_frames = torch.tensor([[1, 4, 4], [1, 4, 8]])
+    three_frames = torch.tensor([[3, 4, 4]])
+    grids = [two_frames, three_frames, two_frames, two_frames.flip(0)]
     pixels = torch.randn(48, tower.pixel_width, dtype=tower.dtype, device="cuda")
     expected = [tower(pixels, grid) for grid in grids]
     monkeypatch.setattr(vision, "VISION_CALL_MAX_PATCHES", 65)
@@ -1425,9 +1427,12 @@ def test_flash_next_fp8_vision_cuda_graph_replay_matches_eager(
         MultimodalEncoderCudaGraphConfig(max_batch_size=2), max_num_tokens=128
     )
     try:
-        monkeypatch.setattr(tower, "_run_blocks_eager", lambda *a, **kw: pytest.fail("graph miss"))
-        actual = [tower(pixels, grid) for grid in grids]
-        torch.testing.assert_close(actual, expected, rtol=5e-2, atol=5e-2)
+        eager = MagicMock(wraps=tower._run_blocks_eager)
+        monkeypatch.setattr(tower, "_run_blocks_eager", eager)
+        for grid, reference, calls in zip(grids, expected, (0, 1, 1, 1), strict=True):
+            actual = tower(pixels, grid)
+            assert eager.call_count == calls
+            torch.testing.assert_close(actual, reference, rtol=5e-2, atol=5e-2)
         captured = tower._blocks_graph_runner._captured[(65, 3)]
         assert captured.metadata.lengths.tolist() == [32, 16, 17]
     finally:
