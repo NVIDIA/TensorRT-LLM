@@ -2191,5 +2191,62 @@ def test_deepseek_v4_sparse_mla_mixed_batch(context_lengths: List[int]):
     print("\nMixed batch test PASSED!")
 
 
+@pytest.mark.parametrize("local_num_heads", [8, 16, 32])
+def test_deepseek_v4_hopper_bf16_passes_native_small_heads(monkeypatch, local_num_heads: int):
+    """The Hopper BF16 FlashMLA path passes native 8/16/32 query heads to the kernel, not 64."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import (
+        flash_mla as dsv4_flash_mla,
+    )
+
+    seen_heads: list[int] = []
+
+    def fake_flash_mla_sparse_fwd(q, kv, indices, scale, d_v=None):
+        seen_heads.append(q.shape[1])
+        return (
+            torch.zeros((q.shape[0], q.shape[1], d_v), dtype=q.dtype),
+            torch.zeros((q.shape[0], q.shape[1]), dtype=torch.float32),
+            torch.zeros((q.shape[0], q.shape[1]), dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(dsv4_flash_mla, "flash_mla_sparse_fwd", fake_flash_mla_sparse_fwd)
+
+    num_tokens, window_size = 2, 4
+    qk_head_dim, v_head_dim = 6, 4
+    mla = object.__new__(dsv4_flash_mla.DeepSeekV4FlashMLA)
+    mla._layer_idx = 0
+    mla._compress_ratio = 1
+    mla._num_heads = local_num_heads
+    mla._qk_nope_head_dim = 4
+    mla._qk_rope_head_dim = 2
+    mla._kv_lora_rank = 4
+    mla._v_head_dim = v_head_dim
+    mla._attention = SimpleNamespace(attn_sink=None)
+    mla._prepare_q_and_cache = lambda *args, **kwargs: None
+    mla._prepare_pool_indices = lambda *args, **kwargs: (
+        torch.zeros((num_tokens, window_size), dtype=torch.int32),
+        1,
+        window_size,
+    )
+    mla._prepare_bf16_pool = lambda pool, indices: (
+        torch.zeros((indices.numel(), 1, qk_head_dim), dtype=torch.bfloat16),
+        indices,
+    )
+    metadata = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(
+            get_buffers=lambda layer_idx, attention_type: torch.zeros(1, dtype=torch.uint8)
+        )
+    )
+    q = torch.zeros((num_tokens, local_num_heads * qk_head_dim), dtype=torch.bfloat16)
+    latent_cache = torch.zeros((num_tokens, qk_head_dim), dtype=torch.bfloat16)
+    output = torch.zeros((num_tokens, local_num_heads * v_head_dim), dtype=torch.bfloat16)
+
+    ret = mla._forward_bf16(q, latent_cache, metadata, output, None, 1.0, is_generation=False)
+
+    assert ret is output
+    assert seen_heads == [local_num_heads]
+
+
 if __name__ == "__main__":
     _run_deepseek_v4_sparse_mla(context_lengths=[4399], generation_seq_len_q=1)

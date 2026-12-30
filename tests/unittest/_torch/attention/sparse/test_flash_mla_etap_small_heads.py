@@ -154,12 +154,35 @@ def test_flash_mla_sparse_etap_split_kv(
     sm_scale = d_qk**-0.5
     ref = _ref_sparse_mla_bf16(q, kv, indices, sm_scale, d_v=512, attn_sink=sink)
 
-    for splits in ("1", "2", "4", "8", "16"):
-        monkeypatch.setenv("FLASH_MLA_ETAP_SPLITS", splits)
+    num_sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    max_splits = min(32, num_sms // s_q, topk // 128)
+    partial_state_elems = s_q * heads * (512 + 2)
+    peaks: dict[int, int] = {}
+    for splits in (1, 2, 4, 8, 16):
+        monkeypatch.setenv("FLASH_MLA_ETAP_SPLITS", str(splits))
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
         got = flash_mla_sparse_fwd(q, kv, indices, sm_scale, d_v=512, attn_sink=sink)
+        torch.cuda.synchronize()
+        peaks[splits] = torch.cuda.max_memory_allocated()
         torch.testing.assert_close(got[0], ref[0], atol=2e-2, rtol=3e-2)
         torch.testing.assert_close(got[1], ref[1], atol=2e-4, rtol=2e-4)
         torch.testing.assert_close(got[2], ref[2], atol=2e-4, rtol=2e-4)
+        del got
+
+    # The split path allocates a [s_q, splits, h_q, d_v + 2] FP32 partial state buffer; the
+    # single-split path allocates none, so the peak must grow by at least that buffer.
+    for splits in (2, 4, 8, 16):
+        expected_splits = splits if splits <= max_splits else 1 << (max_splits.bit_length() - 1)
+        split_bytes = partial_state_elems * expected_splits * 4
+        assert peaks[splits] - peaks[1] >= split_bytes, (
+            f"FLASH_MLA_ETAP_SPLITS={splits} did not allocate the split-KV partial state buffer"
+        )
+
+    for invalid in ("0", "33", "4x", ""):
+        monkeypatch.setenv("FLASH_MLA_ETAP_SPLITS", invalid)
+        with pytest.raises(ValueError, match="FLASH_MLA_ETAP_SPLITS"):
+            flash_mla_sparse_fwd(q, kv, indices, sm_scale, d_v=512, attn_sink=sink)
 
     tl = torch.tensor([0, 1, 64, topk], device="cuda", dtype=torch.int32)
     monkeypatch.setenv("FLASH_MLA_ETAP_SPLITS", "8")
@@ -170,13 +193,29 @@ def test_flash_mla_sparse_etap_split_kv(
     torch.testing.assert_close(got_tl[2], ref_tl[2], atol=2e-4, rtol=2e-4)
 
     monkeypatch.delenv("FLASH_MLA_ETAP_SPLITS", raising=False)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         got_graph = flash_mla_sparse_fwd(q, kv, indices, sm_scale, d_v=512, attn_sink=sink)
+    torch.cuda.synchronize()
+    graph_peak = torch.cuda.max_memory_allocated()
     graph.replay()
     torch.testing.assert_close(got_graph[0], ref[0], atol=2e-2, rtol=3e-2)
     torch.testing.assert_close(got_graph[1], ref[1], atol=2e-4, rtol=2e-4)
     torch.testing.assert_close(got_graph[2], ref[2], atol=2e-4, rtol=2e-4)
+
+    auto_split_names = {"NVIDIA H20", "NVIDIA H100 80GB HBM3", "NVIDIA H200"}
+    sm_version = get_sm_version()
+    auto_split = (100 <= sm_version < 110) or (
+        sm_version == 90 and torch.cuda.get_device_name(q.device) in auto_split_names
+    )
+    if auto_split:
+        auto_splits = 1 << (max_splits.bit_length() - 1)
+        graph_split_bytes = partial_state_elems * auto_splits * 4
+        assert graph_peak - peaks[1] >= graph_split_bytes, (
+            "CUDA graph capture did not enable the ETAP split-KV partial state buffer"
+        )
 
 
 @pytest.mark.parametrize("heads", [64, 128])

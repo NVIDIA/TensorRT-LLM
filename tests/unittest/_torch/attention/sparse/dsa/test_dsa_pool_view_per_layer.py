@@ -173,10 +173,18 @@ def test_transform_local_topk_uses_per_layer_pool_on_mixed_manager(monkeypatch):
     assert asked == [3, 91]
 
 
+@pytest.mark.parametrize(
+    "sm_version,num_heads_tp,kernel_heads",
+    [(100, 1, 128), (90, 8, 8), (90, 16, 16), (90, 32, 32)],
+    ids=["sm100-pad128", "sm90-h8", "sm90-h16", "sm90-h32"],
+)
 @pytest.mark.parametrize("mode", ["get_local_layer_idx", "layer_offsets"])
-def test_bf16_caller_derives_local_layer_for_pool_view(monkeypatch, mode):
+def test_bf16_caller_derives_local_layer_for_pool_view(
+    monkeypatch, mode, sm_version, num_heads_tp, kernel_heads
+):
     """``forward_sparse_mla_kvcache_bf16`` passes the derived local layer index, not the global index,
-    to ``_ensure_pool_view_cached`` and forwards the selected pool view to FlashMLA."""
+    to ``_ensure_pool_view_cached``, forwards the selected pool view to FlashMLA, and hands the kernel
+    the native 8/16/32 query heads on SM90 (128 padded heads on SM100)."""
     from tensorrt_llm._torch.attention.backends.sparse.dsa import module as dsa_module
 
     global_layer_idx, local_layer_idx = 5, 91
@@ -220,7 +228,7 @@ def test_bf16_caller_derives_local_layer_for_pool_view(monkeypatch, mode):
     md._num_tokens = 2
     md.req_idx_per_token = torch.tensor([0, 0], dtype=torch.int32)
 
-    num_tokens, num_heads_tp = 2, 1
+    num_tokens = 2
     qk_nope_head_dim, qk_rope_head_dim, kv_lora_rank, v_head_dim = 4, 2, 4, 4
     topk_indices = torch.zeros((num_tokens, 4), dtype=torch.int32)
     mqa_attrs = {
@@ -247,14 +255,16 @@ def test_bf16_caller_derives_local_layer_for_pool_view(monkeypatch, mode):
     )
 
     captured_pools: list[torch.Tensor] = []
+    captured_heads: list[int] = []
 
     def fake_flash_mla_sparse_fwd(q_concat, kv_cache_pool, _topk, _scale):
         captured_pools.append(kv_cache_pool)
+        captured_heads.append(q_concat.shape[1])
         return (
             torch.zeros((q_concat.shape[0], q_concat.shape[1], kv_lora_rank), dtype=q_concat.dtype),
         )
 
-    monkeypatch.setattr(dsa_module, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(dsa_module, "get_sm_version", lambda: sm_version)
     monkeypatch.setattr(dsa_module, "flash_mla_sparse_fwd", fake_flash_mla_sparse_fwd)
 
     q = torch.zeros(
@@ -272,6 +282,7 @@ def test_bf16_caller_derives_local_layer_for_pool_view(monkeypatch, mode):
     assert len(captured_pools) == 1
     assert captured_pools[0].data_ptr() == selected_pool.data_ptr()
     assert tuple(captured_pools[0].shape) == (_SLOTS * _FP8_PAGES * _TOKENS_PER_BLOCK, 1, _HEAD_DIM)
+    assert captured_heads == [kernel_heads]
 
 
 def test_grouped_remap_mixed_pool_guards_and_cache_refresh(monkeypatch):
