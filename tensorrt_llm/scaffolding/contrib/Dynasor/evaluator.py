@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # This code is adapted from the Qwen2.5-Math project by the QwenLM team
 # Original source: https://github.com/QwenLM/Qwen2.5-Math
 # Thank you to the original authors for their valuable contribution
@@ -16,11 +18,9 @@ from math import isclose
 from typing import Any, Callable, List, Optional, Union
 
 import regex
-from latex2sympy2 import latex2sympy
 from sympy import N, simplify
 from sympy.parsing.latex import parse_latex
 from sympy.parsing.sympy_parser import parse_expr
-from word2number import w2n
 
 
 def _fix_fracs(string: str) -> str:
@@ -118,6 +118,8 @@ def convert_word_number(text: str) -> str:
     Returns:
         A string with numerical representations of numbers.
     """
+    from word2number import w2n
+
     try:
         text = str(w2n.word_to_num(text))
     except:
@@ -720,7 +722,7 @@ def math_equal(
     # print("Judge:", prediction, reference)
     if prediction is None or reference is None:
         return False
-    if str(prediction.strip().lower()) == str(reference.strip().lower()):
+    if str(prediction).strip().lower() == str(reference).strip().lower():
         return True
     if (reference in ["A", "B", "C", "D", "E"]
             and choice_answer_clean(prediction) == reference):
@@ -961,6 +963,8 @@ def symbolic_equal(a: str, b: str) -> bool:
         Returns:
             A sympy expression if parsing is successful, the original string otherwise.
         """
+        from latex2sympy2 import latex2sympy
+
         for f in [parse_latex, parse_expr, latex2sympy]:
             try:
                 return f(s.replace("\\\\", "\\"))
@@ -971,42 +975,43 @@ def symbolic_equal(a: str, b: str) -> bool:
                     pass
         return s
 
-    a = _parse(a)
-    b = _parse(b)
+    parsed_a = _parse(a)
+    parsed_b = _parse(b)
 
     # direct equal
     try:
-        if str(a) == str(b) or a == b:
+        if str(parsed_a) == str(parsed_b) or parsed_a == parsed_b:
             return True
     except:
         pass
 
     # simplify equal
     try:
-        if a.equals(b) or simplify(a - b) == 0:
+        if parsed_a.equals(parsed_b) or simplify(parsed_a - parsed_b) == 0:
             return True
     except:
         pass
 
     # equation equal
     try:
-        if (abs(a.lhs - a.rhs)).equals(abs(b.lhs - b.rhs)):
+        if (abs(parsed_a.lhs - parsed_a.rhs)).equals(
+                abs(parsed_b.lhs - parsed_b.rhs)):
             return True
     except:
         pass
 
     try:
-        if numeric_equal(float(N(a)), float(N(b))):
+        if numeric_equal(float(N(parsed_a)), float(N(parsed_b))):
             return True
     except:
         pass
 
     # matrix
     try:
-        # if a and b are matrix
-        if a.shape == b.shape:
-            _a = a.applyfunc(lambda x: round(x, 3))
-            _b = b.applyfunc(lambda x: round(x, 3))
+        # if parsed_a and parsed_b are matrix
+        if parsed_a.shape == parsed_b.shape:
+            _a = parsed_a.applyfunc(lambda x: round(x, 3))
+            _b = parsed_b.applyfunc(lambda x: round(x, 3))
             if _a.equals(_b):
                 return True
     except:

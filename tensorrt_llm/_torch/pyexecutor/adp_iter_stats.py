@@ -404,7 +404,11 @@ class ADPIterStatsBuffer:
                 updates["kv_transfer_outcomes"] = outcomes
         # Outcome counters describe the current endpoint, including work that
         # settled after the last measured batch or a queued/synthetic payload.
-        return replace(payload or RankIterStatsPayload(), **updates) if updates else payload
+        if not updates:
+            return payload
+        if payload is None:
+            return RankIterStatsPayload(**updates)
+        return replace(payload, **updates)
 
     @staticmethod
     def rank0_sent_payload(all_rank_states: List[RankState]) -> bool:

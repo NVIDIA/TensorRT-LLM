@@ -629,3 +629,16 @@ With tensor parallelism every rank normally builds all grammar masks itself. Set
 | No attention data parallelism, pipeline parallelism or context parallelism | yes |
 
 The flag is off by default and marked prototype.
+
+## Process-wide PyTorch settings for one-model speculative decoding
+
+One-model speculative decoding modes use `CapturableGuidedDecoder` (MTP, EAGLE 3 one-model, draft/target one-model, PARD, DFlash, DSpark, and SA).
+These modes run Python grammar callbacks as CUDA host functions that must acquire the Python GIL.
+
+When a process builds `CapturableGuidedDecoder`, TensorRT LLM applies two process-wide PyTorch settings until the process exits:
+
+- It sets the `torch.compile` stance to `force_eager`.
+- It disables optional `torch._native` CUDA op overrides when the PyTorch build provides them.
+
+Both settings prevent GIL deadlocks between pending CUDA host functions and kernel launches that hold the GIL.
+They apply to every PyTorch caller in that worker process, including unconstrained requests and the caller process in single-process mode.

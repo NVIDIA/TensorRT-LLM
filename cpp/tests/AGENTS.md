@@ -43,6 +43,8 @@ Include `gpu` in `LABELS` when the test requires a GPU.
   directory.
 - `<owner>-tests` (e.g., `common-tests`): builds tests registered to that
   component owner; not interchangeable with directory targets.
+- `thop-tests`: builds the Torch operator registration tests. Use
+  `cpp-tests-thop` for the entire Torch operator test directory.
 
 ### CI bundle and source-build fallback
 

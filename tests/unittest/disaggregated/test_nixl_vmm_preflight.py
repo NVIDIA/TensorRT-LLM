@@ -19,7 +19,10 @@ except ImportError:
     from cuda import cuda as cuda_driver
 
 from tensorrt_llm._torch.disaggregation.base.agent import RegMemoryDescs
-from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import BindingsNixlTransferAgent
+from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import (
+    BindingsNixlTransferAgent,
+    BindingsNixlTransferStatus,
+)
 from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (
     MemoryDescs,
     MemoryType,
@@ -93,6 +96,7 @@ def test_vmm_cross_chunk_preflight_and_invalid_remote_range():
             None,
         )
         status = sender.submit_transfer_requests(request)
+        assert isinstance(status, BindingsNixlTransferStatus)
         assert status.wait(timeout_ms=30_000)
         assert status.release()
         torch.cuda.synchronize()

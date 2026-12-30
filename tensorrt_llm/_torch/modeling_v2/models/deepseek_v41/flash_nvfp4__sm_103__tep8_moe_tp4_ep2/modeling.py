@@ -202,7 +202,7 @@ from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, opt_into_small_m_gemm, text_model_config
 from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
-from ..limits import checkpoint_dir, tep8_refused
+from ..limits import checkpoint_dir, require_peer_memory, tep8_refused
 from ..loaders import load_head
 from ..ops.engram.engram_ll_allgather import (
     engram_ll_allgather,
@@ -808,9 +808,8 @@ class _Layer(nn.Module):
             torch.cuda.current_stream().synchronize()
         # the split boundaries' one-shot all-reduce (`ModelingV2Core.post_load`)
         self.lamport = lamport
-        # Under attention TP every rank computes the same residual stream (replicated), so boundaries of up to 8 rows
-        # take their coefficients in one CUDA-core launch (the built-in `mHC._fma_coefficients_ready`): its TF32-rounded
-        # weight and an arrival ticket per boundary.
+        # Each TP rank has the same residual. Prepare a TF32-rounded weight and an arrival
+        # ticket per boundary for the single-launch mixer (TF32 MMA or FMA).
         self._fma = None
         if hc_fma_fits(1, self.dim, self.hc):
             self._fma = {
@@ -890,8 +889,8 @@ class _Layer(nn.Module):
 
     def _coefficients(self, which: str, residual: torch.Tensor, release_after_wait: bool = False):
         """The boundary's own (pre, post, comb) on the side stream -> (pre, post, comb, event to wait on). Up to 8 rows
-        in one CUDA-core launch (the built-in model's), which with `release_after_wait` lets its dependents launch from
-        its dependency wait on; else the mixer GEMM and bigfuse."""
+        use a single MMA or FMA launch. With release_after_wait, dependents can launch after
+        the dependency wait. Larger batches use the mixer GEMM and bigfuse."""
         scale, base = getattr(self, f"hc_{which}_scale"), getattr(self, f"hc_{which}_base")
         tail = (self.hc, self.sinkhorn, self.norm_eps, self.hc_eps, _HC_POST_MULT)
         fma = self._fma is not None and hc_fma_fits(residual.shape[0], self.dim, self.hc)
@@ -2021,6 +2020,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2(
         refused = tep8_refused(model_config)
         if refused:
             raise NoTarget(f"the deepseek_v41 tep8 target does not implement: {'; '.join(refused)}")
+        require_peer_memory(model_config)
         model_config = text_model_config(model_config)
         cfg = model_config.pretrained_config
         assert cfg is not None

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.fakes import FakeEncodeOnlyLLM
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.openai_protocol import RerankDocument, RerankRequest, RerankV2Request
@@ -67,12 +69,10 @@ class FakeBatcher:
         self.logits = iter(logits)
         self.inputs = []
 
-    def validate_input(self, token_ids):
-        assert token_ids
-
-    async def submit(self, token_ids):
-        self.inputs.append(token_ids)
-        return SimpleNamespace(logits=torch.tensor([next(self.logits)]))
+    async def submit_many(self, token_ids_list):
+        assert all(token_ids_list)
+        self.inputs.extend(token_ids_list)
+        return [SimpleNamespace(logits=torch.tensor([next(self.logits)])) for _ in token_ids_list]
 
 
 @contextmanager
@@ -83,6 +83,7 @@ def _server(tmp_path, logits, *, max_seq_len=4096, max_num_tokens=4096):
         )
         server.tokenizer = CharacterTokenizer()
         server.encode_batcher = FakeBatcher(logits)
+        assert isinstance(server.generator, FakeEncodeOnlyLLM)
         server.generator._encoder_executor.max_seq_len = max_seq_len
         server.generator._encoder_executor.max_num_tokens = max_num_tokens
         yield server
@@ -101,9 +102,30 @@ async def test_document_count_rejected_before_tokenization(tmp_path, request_typ
         response = await server._rerank(request)
 
         assert response.status_code == 400
-        assert "max_queue_size (2)" in response.body.decode()
+        assert "max_queue_size (2)" in bytes(response.body).decode()
         assert not server.tokenizer.mock_calls
         assert not server.encode_batcher.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", [RerankRequest, RerankV2Request])
+async def test_rerank_queue_full_enqueues_no_documents(tmp_path, request_type):
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(role=ServerRole.RERANK))
+        server.tokenizer = CharacterTokenizer()
+        server._encode_max_queue_size = 2
+        server._init_encode_batcher()
+        # Leave the worker stopped so the one free slot stays available.
+        queue = server.encode_batcher._queue
+        prior = Mock()
+        queue.put_nowait(prior)
+        request = request_type(model="reranker", query="query", documents=["a", "b"])
+
+        response = await asyncio.wait_for(server._rerank(request), timeout=5)
+
+        assert response.status_code == 429
+        assert queue.get_nowait() is prior
+        assert queue.empty()
 
 
 @pytest.mark.asyncio
@@ -114,7 +136,9 @@ async def test_document_count_at_limit_or_unbounded(tmp_path, request_type, queu
         server = env.build_openai_server(AggConfig(role=ServerRole.RERANK))
         server._encode_max_queue_size = queue_limit
         server.tokenizer = CharacterTokenizer()
-        server.encode_batcher = FakeBatcher([0.0, 1.0])
+        batcher = FakeBatcher([0.0, 1.0])
+        server.encode_batcher = batcher
+        assert isinstance(server.generator, FakeEncodeOnlyLLM)
         server.generator._encoder_executor.max_seq_len = 4096
         server.generator._encoder_executor.max_num_tokens = 4096
         request = request_type(model="reranker", query="query", documents=["a", "b"])
@@ -122,7 +146,7 @@ async def test_document_count_at_limit_or_unbounded(tmp_path, request_type, queu
         response = await server._rerank(request)
 
         assert response.status_code == 200
-        assert len(server.encode_batcher.inputs) == 2
+        assert len(batcher.inputs) == 2
 
 
 def test_official_prompt_with_default_and_custom_instruction():
@@ -341,8 +365,9 @@ async def test_v1_rerank_truncates_to_encoder_token_budget(tmp_path):
         response = await server._rerank(request)
 
         assert response.status_code == 200
-        assert len(server.encode_batcher.inputs) == 1
-        assert len(server.encode_batcher.inputs[0]) <= 512
+        batcher: FakeBatcher = server.encode_batcher
+        assert len(batcher.inputs) == 1
+        assert len(batcher.inputs[0]) <= 512
 
 
 @pytest.mark.asyncio

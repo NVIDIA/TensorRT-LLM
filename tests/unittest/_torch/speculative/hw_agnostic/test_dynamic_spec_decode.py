@@ -17,6 +17,7 @@ def enforce_single_worker(monkeypatch):
     yield
 
 
+@pytest.mark.post_merge
 def test_dynamic_draft_len(enforce_single_worker):
     def mock_get_draft_len_for_batch_size(draft_len_schedule, batch_size, max_total_draft_tokens):
         # The draft length for each iter will be 4-4-2-2-0-0-2-2-4-4-2-2-0-0-2-2-...

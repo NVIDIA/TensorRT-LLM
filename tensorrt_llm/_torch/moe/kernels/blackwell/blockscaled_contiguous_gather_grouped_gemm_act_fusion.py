@@ -26,7 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-from typing import Optional, Tuple, Type, Union
+from typing import Any, Optional, Tuple, Type, Union
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -35,8 +35,9 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
-from cutlass._mlir.dialects import math
+from cutlass._mlir.dialects import llvm, math
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.kernels.blackwell.custom_pipeline import PipelineCpAsyncUmma
 from tensorrt_llm._torch.kernels.blackwell.utils import (
@@ -73,6 +74,73 @@ def validate_activation_type(activation_type) -> ActivationType:
         f"got {activation_type.name}"
     )
     return activation_type
+
+
+@dsl_user_op
+def _round_bf16(a: cutlass.Float32, *, loc: Any = None, ip: Any = None) -> cutlass.Float32:
+    """Round ``a`` to nearest-even bfloat16 and widen the result to float32."""
+    return cutlass.Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [cutlass.Float32(a).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .b16 h;\ncvt.rn.bf16.f32 h, $1;\ncvt.f32.bf16 $0, h;\n}",
+            "=f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _clamped_relu2_bf16x2(
+    s0: cutlass.Float32,
+    s1: cutlass.Float32,
+    inv_clamp: cutlass.Float32,
+    clamp: cutlass.Float32,
+    *,
+    loc: Any = None,
+    ip: Any = None,
+) -> Tuple[cutlass.Float32, cutlass.Float32]:
+    """Compute packed BF16x2 clamped-ReLU2 outputs for two pre-scaled float32 lanes."""
+    h0 = _round_bf16(s0, loc=loc, ip=ip)
+    h1 = _round_bf16(s1, loc=loc, ip=ip)
+    t0 = cute.math.tanh(
+        h0 * cutlass.Float32(inv_clamp), approx=True, loc=loc, ip=ip
+    ) * cutlass.Float32(clamp)
+    t1 = cute.math.tanh(
+        h1 * cutlass.Float32(inv_clamp), approx=True, loc=loc, ip=ip
+    ) * cutlass.Float32(clamp)
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [
+            t0.ir_value(loc=loc, ip=ip),
+            t1.ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        ".reg .b32 p, z;\n"
+        ".reg .b16 lo, hi;\n"
+        "mov.b32 z, 0;\n"
+        "cvt.rn.bf16x2.f32 p, $3, $2;\n"
+        "max.bf16x2 p, p, z;\n"
+        "mul.rn.bf16x2 p, p, p;\n"
+        "mov.b32 {lo, hi}, p;\n"
+        "cvt.f32.bf16 $0, lo;\n"
+        "cvt.f32.bf16 $1, hi;\n"
+        "}",
+        "=f,=f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Float32(llvm.extractvalue(T.f32(), out, [0], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(T.f32(), out, [1], loc=loc, ip=ip)),
+    )
 
 
 """
@@ -297,6 +365,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         situ_linear_beta: Optional[float] = None,
         zero_fill: bool = False,
         weight_evict_first: bool = False,
+        relu2_clamp: Optional[float] = None,
+        has_row_scales: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel with
         gather operation and fused activation.
@@ -440,6 +510,20 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             swiglu_limit = float("inf")
         self.swiglu_limit = swiglu_limit
         self.has_swiglu_limit = swiglu_limit != float("inf")
+        if relu2_clamp is not None:
+            if self.activation_type != ActivationType.Relu2:
+                raise ValueError("relu2_clamp requires ActivationType.Relu2")
+            if not 0 < relu2_clamp < float("inf"):
+                raise ValueError("relu2_clamp must be finite and positive")
+            if self.has_swiglu_limit:
+                raise ValueError("relu2_clamp cannot be combined with swiglu_limit")
+        self.relu2_clamp = None if relu2_clamp is None else float(relu2_clamp)
+        self.has_relu2_clamp = self.relu2_clamp is not None
+        self.has_row_scales = bool(has_row_scales)
+        if self.has_row_scales and (
+            self.activation_type != ActivationType.Relu2 or use_expert_counts
+        ):
+            raise ValueError("row scales require sorted Relu2 inputs")
         self.use_expert_counts = use_expert_counts
         self.num_local_experts = num_local_experts
         self.num_tile_info_fields = 6 if self.use_expert_counts else 5
@@ -732,6 +816,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         epilogue_op: cutlass.Constexpr = lambda x: x,
         zero_addr: cutlass.Int64 = cutlass.Int64(0),
         zero_bytes: cutlass.Int64 = cutlass.Int64(0),
+        token_final_scales_tensor: Optional[cute.Tensor] = None,
     ):
         """Execute the contiguous grouped GEMM with gather operation and fused activation.
 
@@ -1066,6 +1151,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             zero_addr,
             zero_bytes,
             epilogue_op,
+            token_final_scales_tensor,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1153,6 +1239,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         zero_addr: cutlass.Int64,
         zero_bytes: cutlass.Int64,
         epilogue_op: cutlass.Constexpr,
+        token_final_scales_tensor: Optional[cute.Tensor] = None,
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
@@ -1439,6 +1526,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             self.cta_sync_barrier.arrive_and_wait()
 
         griddepcontrol_wait()
+        griddepcontrol_launch_dependents()
 
         #
         # Specialized Schedule Warp
@@ -2432,6 +2520,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
             if cutlass.const_expr(self.generate_sfc):
                 norm_const = norm_const_tensor[0]
+                inv_norm_const = cute.arch.rcp_approx(norm_const)
                 # (EPI_TILE_M, EPI_TILE_N, RestM, RestN, RestL)
                 gSFC_mnl = cute.local_tile(mSFC_mnl, epi_tile, (None, None, None))
 
@@ -2480,6 +2569,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             tile_info[1] = sInfo[(1, tile_info_consumer_state.index)]
             tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
             tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
+            if cutlass.const_expr(self.has_row_scales):
+                tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
             cute.arch.fence_proxy(
                 "async.shared",
@@ -2500,6 +2591,15 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 #
                 expert_idx = mma_tile_coord_mnl[2]
                 alpha_val = alpha_tuple[0][expert_idx]
+                row_scale = cutlass.Float32(1.0)
+                if cutlass.const_expr(self.has_row_scales):
+                    row_scale = cutlass.Float32(0.0)
+                    permuted_row = tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx
+                    if permuted_row < tile_info[4]:
+                        safe_idx = cutlass.max(
+                            token_id_mapping_tensor[permuted_row], cutlass.Int32(0)
+                        )
+                        row_scale = token_final_scales_tensor[safe_idx]
 
                 #
                 # Slice to per mma tile index
@@ -2612,7 +2712,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         acc_vec_gate = tTR_rAcc_gate.load()
                         self._apply_situ_epilogue(acc_vec_up, acc_vec_gate, alpha_val, tCompute)
                     elif cutlass.const_expr(self.activation_type == ActivationType.Relu2):
-                        self._apply_relu2_epilogue(acc_vec_up, alpha_val, tCompute)
+                        self._apply_relu2_epilogue(acc_vec_up, alpha_val, tCompute, row_scale)
 
                     if cutlass.const_expr(self.generate_sfc):
                         #
@@ -2700,14 +2800,16 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         # TODO: need to add f8x2 -> f32x2 conversion
                         tCrSFC_qpvscale_up = tCrSFC.load().to(cutlass.Float32)
                         fp32_max = cutlass.Float32(3.40282346638528859812e38)
+                        # Compute rcp(sf * rcp(norm_const)) to match CUDA fp4_quantize and FlashInfer.
                         if cutlass.const_expr(self.vectorized_f32):
                             for vi in cutlass.range_constexpr(0, cute.size(tCrSFC), 2):
-                                acc_scale = cute.arch.mul_packed_f32x2(
-                                    (
-                                        cute.arch.rcp_approx(tCrSFC_qpvscale_up[vi]),
-                                        cute.arch.rcp_approx(tCrSFC_qpvscale_up[vi + 1]),
-                                    ),
-                                    (norm_const, norm_const),
+                                denom0, denom1 = cute.arch.mul_packed_f32x2(
+                                    (tCrSFC_qpvscale_up[vi], tCrSFC_qpvscale_up[vi + 1]),
+                                    (inv_norm_const, inv_norm_const),
+                                )
+                                acc_scale = (
+                                    cute.arch.rcp_approx(denom0),
+                                    cute.arch.rcp_approx(denom1),
                                 )
                                 acc_scale_min0 = fmin(acc_scale[0], fp32_max, nan=True)
                                 acc_scale_min1 = fmin(acc_scale[1], fp32_max, nan=True)
@@ -2722,8 +2824,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         else:
                             for vi in cutlass.range_constexpr(cute.size(tCrSFC)):
                                 # TODO:Need to add E8M0 rcp approximation
-                                acc_scale = norm_const * cute.arch.rcp_approx(
-                                    tCrSFC_qpvscale_up[vi]
+                                acc_scale = cute.arch.rcp_approx(
+                                    tCrSFC_qpvscale_up[vi] * inv_norm_const
                                 )
                                 acc_scale = fmin(acc_scale, fp32_max, nan=True)
 
@@ -2787,6 +2889,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 tile_info[1] = sInfo[(1, tile_info_consumer_state.index)]
                 tile_info[2] = sInfo[(2, tile_info_consumer_state.index)]
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
+                if cutlass.const_expr(self.has_row_scales):
+                    tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
                 cute.arch.fence_proxy(
                     "async.shared",
@@ -2804,8 +2908,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             # Wait for C store complete
             #
             c_pipeline.producer_tail()
-
-        griddepcontrol_launch_dependents()
 
     # ------------------------------------------------------------------
     # Fused activation epilogues
@@ -2993,33 +3095,84 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 tCompute[i] = (tanh_g * sigmoid_f32(g, fastmath=True)) * tanh_u
 
     @cute.jit
+    def _apply_relu2_scalar(
+        self, scaled: cutlass.Float32, row_scale: cutlass.Float32
+    ) -> cutlass.Float32:
+        if cutlass.const_expr(self.has_relu2_clamp):
+            value = scaled.to(cutlass.BFloat16).to(cutlass.Float32)
+            value = cute.arch.fmax(value, 0.0)
+            inv_c = cutlass.Float32(1.0 / self.relu2_clamp)
+            c_f32 = cutlass.Float32(self.relu2_clamp)
+            value = cute.arch.fmax(c_f32 * cute.math.tanh(value * inv_c), 0.0)
+            value = value.to(cutlass.BFloat16).to(cutlass.Float32)
+            value = (value * value).to(cutlass.BFloat16).to(cutlass.Float32)
+            if cutlass.const_expr(self.has_row_scales):
+                value = (value * row_scale).to(cutlass.BFloat16).to(cutlass.Float32)
+        else:
+            value = cute.arch.fmax(scaled, 0.0)
+            value = (value * value) * row_scale
+        return value
+
+    @cute.jit
     def _apply_relu2_epilogue(
         self,
         acc_vec_up: cute.Tensor,
         alpha_val,
         tCompute: cute.Tensor,
+        row_scale: cutlass.Float32,
     ):
         """Relu2: ``tCompute[i] = relu(alpha * up[i]) ** 2``"""
-        if cutlass.const_expr(self.vectorized_f32):
+        if cutlass.const_expr(not self.has_relu2_clamp and not self.has_row_scales):
+            if cutlass.const_expr(self.vectorized_f32):
+                for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
+                    scaled = cute.arch.mul_packed_f32x2(
+                        (acc_vec_up[i], acc_vec_up[i + 1]),
+                        (cutlass.Float32(alpha_val), cutlass.Float32(alpha_val)),
+                    )
+                    relu0 = cute.arch.fmax(scaled[0], 0.0)
+                    relu1 = cute.arch.fmax(scaled[1], 0.0)
+                    (
+                        tCompute[i],
+                        tCompute[i + 1],
+                    ) = cute.arch.mul_packed_f32x2(
+                        (relu0, relu1),
+                        (relu0, relu1),
+                    )
+            else:
+                for i in cutlass.range_constexpr(cute.size(acc_vec_up.shape)):
+                    scaled = acc_vec_up[i] * cutlass.Float32(alpha_val)
+                    relu_val = cute.arch.fmax(scaled, 0.0)
+                    tCompute[i] = relu_val * relu_val
+        elif cutlass.const_expr(self.vectorized_f32 and self.has_relu2_clamp):
+            inv_c = cutlass.Float32(1.0 / self.relu2_clamp)
+            c_f32 = cutlass.Float32(self.relu2_clamp)
+            alpha_pair = (cutlass.Float32(alpha_val), cutlass.Float32(alpha_val))
+            row_scale_pair = (row_scale, row_scale)
+            for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
+                scaled = cute.arch.mul_packed_f32x2(
+                    (acc_vec_up[i], acc_vec_up[i + 1]),
+                    alpha_pair,
+                )
+                act0, act1 = _clamped_relu2_bf16x2(scaled[0], scaled[1], inv_c, c_f32)
+                if cutlass.const_expr(self.has_row_scales):
+                    weighted = cute.arch.mul_packed_f32x2((act0, act1), row_scale_pair)
+                    tCompute[i] = _round_bf16(weighted[0])
+                    tCompute[i + 1] = _round_bf16(weighted[1])
+                else:
+                    tCompute[i] = act0
+                    tCompute[i + 1] = act1
+        elif cutlass.const_expr(self.vectorized_f32):
             for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
                 scaled = cute.arch.mul_packed_f32x2(
                     (acc_vec_up[i], acc_vec_up[i + 1]),
                     (cutlass.Float32(alpha_val), cutlass.Float32(alpha_val)),
                 )
-                relu0 = cute.arch.fmax(scaled[0], 0.0)
-                relu1 = cute.arch.fmax(scaled[1], 0.0)
-                (
-                    tCompute[i],
-                    tCompute[i + 1],
-                ) = cute.arch.mul_packed_f32x2(
-                    (relu0, relu1),
-                    (relu0, relu1),
-                )
+                for j in cutlass.range_constexpr(2):
+                    tCompute[i + j] = self._apply_relu2_scalar(scaled[j], row_scale)
         else:
             for i in cutlass.range_constexpr(cute.size(acc_vec_up.shape)):
                 scaled = acc_vec_up[i] * cutlass.Float32(alpha_val)
-                relu_val = cute.arch.fmax(scaled, 0.0)
-                tCompute[i] = relu_val * relu_val
+                tCompute[i] = self._apply_relu2_scalar(scaled, row_scale)
 
     def epilog_tmem_copy_and_partition(
         self,
@@ -3672,6 +3825,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         activation_type: cutlass.Constexpr = ActivationType.Swiglu,
         zero_addr: cutlass.Int64 = cutlass.Int64(0),
         zero_bytes: cutlass.Int64 = cutlass.Int64(0),
+        token_final_scales_ptr: Optional[cute.Pointer] = None,
     ):
         """Single-B wrapper.
 
@@ -3720,6 +3874,11 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             num_non_exiting_tiles_ptr, layout=cute.make_layout((1,))
         )
         global_sf = cute.make_tensor(global_sf_ptr, layout=cute.make_layout((1,)))
+        token_final_scales = None
+        if cutlass.const_expr(token_final_scales_ptr is not None):
+            token_final_scales = cute.make_tensor(
+                token_final_scales_ptr, layout=cute.make_layout((orig_m * self.topk,))
+            )
 
         return self(
             a,
@@ -3740,7 +3899,15 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             epilogue_op=epilogue_op,
             zero_addr=zero_addr,
             zero_bytes=zero_bytes,
+            token_final_scales_tensor=token_final_scales,
         )
+
+
+BlockScaledContiguousGatherGroupedGemmKernel.kernel.set_name_prefix(
+    BlockScaledContiguousGatherGroupedGemmKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

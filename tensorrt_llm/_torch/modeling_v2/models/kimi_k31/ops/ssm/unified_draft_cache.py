@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The unified standalone draft cache of the Kimi K3.1 family's KV cache managers.
 
-A standalone DFlash2 drafter keeps one context-KV entry per target token. ``UnifiedDraftCacheMixin`` stores those
-entries as extra layers of the target's KV cache manager V2, so they share each request's allocation, reuse match and
+A standalone DFlash2 or DSpark drafter keeps one context-KV entry per target token. ``UnifiedDraftCacheMixin`` stores
+these entries as extra layers of the target's KV cache manager V2, sharing each request's allocation, reuse match and
 disaggregated transfer. The draft layers keep the drafter's sliding window, which no target layer has, so they never
 share a lifecycle or a pool with target layers; the manager checks this when it is built. The drafter's history (how
 many entries are valid, and the next position) is tracked here because it advances independently of the target's
@@ -11,8 +11,8 @@ history: rejected target tokens do not revoke draft entries.
 
 The mixin goes before the engine manager in the family manager's bases (``K31HybridCacheManager``). It overrides the
 engine methods that lay out the draft layers (``_lay_out_regions``), describe them (``_explicit_layer_spec``,
-``_get_pool_roles``, ``_is_local_mamba_layer``, ``get_layer_owner``, ``draft_layer_ids``, ``get_buffers``), size every
-allocation and the pools for them (``_kv_alloc_extra_tokens``, ``_generation_kv_capacity_headroom``, the quota
+``_get_pool_roles``, ``is_local_recurrent_layer``, ``get_layer_owner``, ``draft_layer_ids``, ``get_buffers``), size
+every allocation and the pools for them (``_kv_alloc_extra_tokens``, ``_generation_kv_capacity_headroom``, the quota
 conversions, ``_get_num_free_blocks_for_layers``) and keep the drafter's history over a request's life
 (``_resume_context_cache``, ``_create_kv_cache``, ``update_resources``, ``free_resources``, ``_shutdown_caches``).
 Before construction, the classmethod ``unified_draft_cache_kwargs`` declares the ``draft_*`` constructor arguments of
@@ -25,20 +25,32 @@ target's (they share the target's page and helix layout) and checks both peers k
 
 from __future__ import annotations
 
-from collections import deque
+import hashlib
+import os
+from collections import OrderedDict, deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Collection, Iterable, List, Optional, Sequence
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Collection, Iterable, Iterator, List, Optional, Sequence
 
+import numpy as np
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
     is_standalone_dspark,
 )
+from tensorrt_llm._torch.pyexecutor.conversation_activity import request_conversation_key
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    ConversationManager,
     KVCacheLayerOwner,
     KVCacheLayerSpec,
     Role,
+    _ConversationState,
     _estimate_cache_size_components,
+    _prefix_digests,
+    _RetainedTurn,
+    _token_words,
 )
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -51,6 +63,7 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
+    DEFAULT_BEAM_INDEX,
     AttentionLayerConfig,
     BatchDesc,
     BufferConfig,
@@ -58,6 +71,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     KVCacheDesc,
     LayerId,
     PageIndexMode,
+    ReusePolicy,
 )
 
 if TYPE_CHECKING:
@@ -65,7 +79,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
         KVCacheManagerConfig as KVCacheManagerConfigPy,
     )
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import PlannedDropHandle, TokenIdExt, _KVCache
 
 
 @dataclass(frozen=True)
@@ -85,6 +99,549 @@ class StandaloneDraftHistory:
             raise ValueError("Standalone draft history requires integer length and position")
         if self.valid_length < 0 or self.position < self.valid_length:
             raise ValueError("Invalid standalone draft history length or position")
+
+
+@contextmanager
+def _draft_window_candidates(kv_cache: _KVCache, input_tokens, backtrack: int):
+    """Hold native OPTIONAL candidates without onboarding their pages."""
+    candidate = kv_cache.manager.create_kv_cache(
+        reuse_scope=kv_cache.reuse_scope,
+        input_tokens=input_tokens,
+        optional_reuse_max_backtrack=backtrack,
+        locality_domain_id=kv_cache.locality_domain_id,
+    )
+    try:
+        yield candidate
+    finally:
+        candidate.discard_pending_stats()
+        candidate.close()
+
+
+def _committed_text_view(request: LlmRequest, end: int) -> np.ndarray | None:
+    # Text context commits use beam zero. The native match consumes this
+    # contiguous int32 view synchronously. Multimodal commits can contain
+    # content digests in place of the prompt IDs.
+    if (
+        request.multimodal_hashes is None
+        and getattr(request, "py_prompt_embeds", None) is None
+        and end <= request.prompt_len
+    ):
+        prompt = request.get_tokens_view(DEFAULT_BEAM_INDEX)
+        if end <= len(prompt):
+            return prompt[:end]
+    return None
+
+
+def _draft_window_match_tokens(
+    request: LlmRequest, kv_cache: _KVCache, end: int
+) -> Sequence[TokenIdExt]:
+    text = _committed_text_view(request, end)
+    return text if text is not None else kv_cache.committed_tokens
+
+
+_ConversationKey = tuple[str, int | None, str | None]
+_retiring_request: ContextVar[tuple[_KVCache, _ConversationKey, LlmRequest] | None] = ContextVar(
+    "kimi_retiring_request", default=None
+)
+
+
+class _TextPrefixDigests:
+    """BLAKE2b over native signed 64-bit token words, as in ConversationManager."""
+
+    _ENTRY_OVERHEAD_BYTES = 128
+
+    def __init__(self, max_bytes: int = 128 << 20) -> None:
+        self._max_bytes = max_bytes
+        self._bytes = 0
+        self._recent: OrderedDict[_ConversationKey, tuple[bytes, hashlib.blake2b, int]] = (
+            OrderedDict()
+        )
+        self._lock = Lock()
+
+    @classmethod
+    def _entry_bytes(cls, key: _ConversationKey, prefix_len: int) -> int:
+        conv_bytes = len(key[0].encode("utf-8")) if isinstance(key[0], str) else 0
+        salt_bytes = len(key[2].encode("utf-8")) if isinstance(key[2], str) else 0
+        return prefix_len + conv_bytes + salt_bytes + cls._ENTRY_OVERHEAD_BYTES
+
+    def clear(self) -> None:
+        with self._lock:
+            self._recent.clear()
+            self._bytes = 0
+
+    def digests(
+        self, key: _ConversationKey, tokens: np.ndarray, lengths: set[int]
+    ) -> dict[int, bytes]:
+        # Own the bytes before hashing: the request's view can be invalidated by its next update.
+        raw = tokens.tobytes()
+        words = np.frombuffer(raw, dtype=np.int32)
+        with self._lock:
+            saved = self._recent.get(key)
+            if saved is not None:
+                self._recent.move_to_end(key)
+        # Keep a complete block behind the last turn so short forks and retained earlier
+        # endpoints can share a checkpoint. Compare the entire prefix before resuming it.
+        block = 4096
+        anchor = max(0, len(words) // block - 1) * block
+        if saved is not None and not raw.startswith(saved[0]):
+            saved = None
+        saved_length = len(saved[0]) // words.itemsize if saved is not None else 0
+        hasher = hashlib.blake2b(digest_size=16)
+        position = 0
+        result = {}
+        anchor_bytes = anchor * words.itemsize
+        charge = self._entry_bytes(key, anchor_bytes)
+        keep = anchor > 0 and charge <= self._max_bytes
+        for length in sorted(lengths | {anchor} if keep else lengths):
+            if saved is not None and saved_length <= length:
+                hasher = saved[1].copy()
+                position = saved_length
+                saved = None
+            if position < length:
+                hasher.update(words[position:length].astype(np.int64))
+            if length in lengths:
+                result[length] = hasher.digest()
+            if keep and length == anchor and length != saved_length:
+                prefix = raw[:anchor_bytes]
+                with self._lock:
+                    old = self._recent.pop(key, None)
+                    if old is not None:
+                        self._bytes -= old[2]
+                    self._recent[key] = (prefix, hasher.copy(), charge)
+                    self._bytes += charge
+                    while self._bytes > self._max_bytes:
+                        _, (_, _, evicted_charge) = self._recent.popitem(last=False)
+                        self._bytes -= evicted_charge
+            position = length
+        return result
+
+
+class _SharedDropHandle:
+    """Reference-counted wrapper around one PlannedDropHandle shared across turns."""
+
+    __slots__ = ("_handle", "_refs")
+
+    def __init__(self, handle: PlannedDropHandle) -> None:
+        self._handle: PlannedDropHandle | None = handle
+        self._refs = 0
+
+    @property
+    def alive(self) -> bool:
+        return self._handle is not None and self._refs > 0
+
+    def acquire(self) -> "_SharedDropLease":
+        if self._handle is None:
+            raise RuntimeError("Cannot acquire a dropped _SharedDropHandle")
+        self._refs += 1
+        return _SharedDropLease(self)
+
+    def release(self) -> None:
+        if self._refs <= 0:
+            return
+        self._refs -= 1
+        if self._refs == 0 and self._handle is not None:
+            handle = self._handle
+            self._handle = None
+            handle.drop()
+
+
+class _SharedDropLease:
+    """Single-use lease on a ``_SharedDropHandle`` (idempotent on drop and GC)."""
+
+    __slots__ = ("_shared",)
+
+    def __init__(self, shared: _SharedDropHandle) -> None:
+        self._shared: _SharedDropHandle | None = shared
+
+    @property
+    def shared(self) -> _SharedDropHandle | None:
+        return self._shared
+
+    def drop(self) -> None:
+        shared = self._shared
+        if shared is None:
+            return
+        self._shared = None
+        shared.release()
+
+    def __del__(self) -> None:
+        self.drop()
+
+
+class _CompositeDropHandle:
+    """Drop multiple planned-drop handles together when a retained turn is retired."""
+
+    __slots__ = ("_base_handles", "_depth_leases", "bt16_prefix_keys", "bt16_from_end_depths")
+
+    def __init__(
+        self,
+        base_handles: Sequence[PlannedDropHandle],
+        *,
+        depth_leases: dict[int, _SharedDropLease] | None = None,
+        prefix_keys: dict[int, bytes] | None = None,
+        from_end_depths: frozenset[int] | None = None,
+    ) -> None:
+        self._base_handles = tuple(base_handles)
+        self._depth_leases: dict[int, _SharedDropLease] = dict(depth_leases) if depth_leases else {}
+        self.bt16_prefix_keys = prefix_keys
+        self.bt16_from_end_depths = from_end_depths
+
+    @property
+    def bt16_claimed_depths(self) -> frozenset[int]:
+        return frozenset(self._depth_leases)
+
+    def get_shared_handle(self, depth: int) -> _SharedDropHandle | None:
+        lease = self._depth_leases.get(depth)
+        if lease is None:
+            return None
+        shared = lease.shared
+        return shared if shared is not None and shared.alive else None
+
+    def attach_depth_lease(self, depth: int, lease: _SharedDropLease) -> None:
+        if depth in self._depth_leases:
+            lease.drop()
+            return
+        self._depth_leases[depth] = lease
+
+    def drop(self) -> None:
+        base_handles = self._base_handles
+        self._base_handles = ()
+        leases = tuple(self._depth_leases.values())
+        self._depth_leases.clear()
+        for handle in base_handles:
+            handle.drop()
+        for lease in leases:
+            lease.drop()
+
+    def __del__(self) -> None:
+        self._base_handles = ()
+        leases = tuple(self._depth_leases.values())
+        self._depth_leases.clear()
+        for lease in leases:
+            lease.drop()
+
+
+def _is_fixed_bt16_checkpoint(
+    depth: int, periodic_interval: int, from_start_offsets: frozenset[int]
+) -> bool:
+    """Whether ``depth`` is a periodic or start-offset checkpoint after BT16 alignment."""
+    if periodic_interval and (-depth) % periodic_interval < 16:
+        return True
+    return any(pt // 16 * 16 == depth for pt in from_start_offsets)
+
+
+def _plan_depth_drop(
+    request: LlmRequest,
+    kv_cache: _KVCache,
+    depth: int,
+    periodic_interval: int = 0,
+    from_start_offsets: frozenset[int] = frozenset(),
+) -> PlannedDropHandle | None:
+    """Build a planned drop handle for one non-fixed full-block checkpoint at ``depth``."""
+    block = kv_cache.tokens_per_block
+    if block != 64 or depth <= 0 or depth % block != 0 or depth > kv_cache.num_committed_tokens:
+        return None
+    if _is_fixed_bt16_checkpoint(depth, periodic_interval, from_start_offsets):
+        return None
+    expected_key = kv_cache._get_committed_prefix_key(depth)
+    if expected_key is None:
+        return None
+    tokens = _draft_window_match_tokens(request, kv_cache, depth)
+    if len(tokens) < depth:
+        return None
+    candidate = kv_cache.manager.create_kv_cache(
+        reuse_scope=kv_cache.reuse_scope,
+        input_tokens=tokens[:depth],
+        locality_domain_id=kv_cache.locality_domain_id,
+    )
+    try:
+        candidate.discard_pending_stats()
+        if (
+            candidate.num_committed_tokens != depth
+            or candidate._get_committed_prefix_key(depth) != expected_key
+        ):
+            return None
+        candidate.stop_committing()
+        return candidate.plan_committed_block_drop()
+    finally:
+        candidate.discard_pending_stats()
+        candidate.close()
+
+
+class _DraftWindowConversationManager(ConversationManager):
+    """Keep the newest turn's near-end KDA windows through a superseded turn's drop."""
+
+    def __init__(self, max_num_turns: int, window: int, end_offset: int):
+        super().__init__(max_num_turns, drop_extended_turns=True)
+        self._window = window
+        self._end_offset = end_offset
+        self._text_digests = _TextPrefixDigests()
+        self._bt16_fallback_drop = False
+        self._bt16_periodic_interval = 0
+        self._bt16_from_start: frozenset[int] = frozenset()
+        self._bt16_from_end: tuple[int, ...] = ()
+
+    def clear(self) -> None:
+        super().clear()
+        self._text_digests.clear()
+
+    def _turn_from_end_depths(self, end: int) -> set[int]:
+        return {
+            (end - offset) // 16 * 16
+            for offset in self._bt16_from_end
+            if offset > 0 and end - offset > 0
+        }
+
+    def _build_turn_handle(
+        self,
+        request: LlmRequest,
+        kv_cache: _KVCache,
+        base_handle: PlannedDropHandle,
+        state: _ConversationState,
+    ) -> PlannedDropHandle:
+        """Attach BT16 fallback/inherited-claim handles and complete-block prefix keys."""
+        end = kv_cache.num_committed_tokens
+        block = kv_cache.tokens_per_block
+        scope = kv_cache.reuse_scope
+        depth_leases: dict[int, _SharedDropLease] = {}
+        # Compute real complete-block prefix keys first so claim inheritance can verify exact
+        # prefix-key equality (preventing divergent forks from claiming unrelated prefix keys).
+        from_end_depths = self._turn_from_end_depths(request.prompt_len)
+        pkeys: dict[int, bytes] = {}
+        if block > 0:
+            check_depths = {end // 16 * 16} | from_end_depths
+            if end > block and end % 16 != 0 and end == request.prompt_len:
+                check_depths.add(end - end % block)
+            for d in check_depths:
+                if d > 0 and d % block == 0 and d <= end:
+                    pk = kv_cache._get_committed_prefix_key(d)
+                    if pk is not None:
+                        pkeys[d] = pk
+        base_handles: tuple[PlannedDropHandle, ...] = (base_handle,)
+        if self._bt16_fallback_drop and block == 64:
+            # 1. Claim this turn's own unaligned terminal fallback block (if non-fixed).
+            if end > block and end % 16 != 0 and end == request.prompt_len:
+                fb = end - end % block
+                h = _plan_depth_drop(
+                    request,
+                    kv_cache,
+                    fb,
+                    self._bt16_periodic_interval,
+                    self._bt16_from_start,
+                )
+                if h is not None:
+                    depth_leases[fb] = _SharedDropHandle(h).acquire()
+            elif (
+                end >= block
+                and end % block == 0
+                and request.prompt_len > end
+                and request.prompt_len % 16 != 0
+                and request.prompt_len - request.prompt_len % block == end
+                and not _is_fixed_bt16_checkpoint(
+                    end, self._bt16_periodic_interval, self._bt16_from_start
+                )
+            ):
+                # Unreusable unaligned terminal partial block was skipped at commit time, so
+                # `base_handle` already owns the fallback full-block checkpoint at `end`. Wrap
+                # it as a refcounted depth lease so chained `from_end` turns and kept sibling
+                # forks can inherit it without a redundant `_plan_depth_drop` radix walk.
+                depth_leases[end] = _SharedDropHandle(base_handle).acquire()
+                base_handles = ()
+            # 2. Inherit claims on any complete-block aligned from_end checkpoint that is
+            #    claimed by ANY currently retained turn in this scope WITH THE EXACT SAME
+            #    prefix key at that depth (chained 40,035 -> 41,024 -> 41,025 without ever
+            #    claiming a divergent fork's distinct prefix key!).
+            existing_claim_keys: dict[int, dict[bytes, _SharedDropHandle]] = {}
+            for t in state.retained_turns:
+                if t.reuse_scope != scope or not isinstance(t.drop_handle, _CompositeDropHandle):
+                    continue
+                t_keys = t.drop_handle.bt16_prefix_keys or {}
+                for d in t.drop_handle.bt16_claimed_depths:
+                    tk = t_keys.get(d)
+                    shared = t.drop_handle.get_shared_handle(d)
+                    if tk is not None and shared is not None:
+                        existing_claim_keys.setdefault(d, {}).setdefault(tk, shared)
+            for pt in from_end_depths:
+                pk = pkeys.get(pt)
+                if pk is None or pt in depth_leases:
+                    continue
+                donor_shared = existing_claim_keys.get(pt, {}).get(pk)
+                if donor_shared is None:
+                    continue
+                # Reuse the donor's refcounted PlannedDropHandle directly: it already holds
+                # the exact same (depth, prefix_key, scope) claim without re-hashing the prompt.
+                depth_leases[pt] = donor_shared.acquire()
+        if not depth_leases and not pkeys:
+            return base_handle
+        return _CompositeDropHandle(
+            base_handles,
+            depth_leases=depth_leases,
+            prefix_keys=pkeys or None,
+            from_end_depths=frozenset(from_end_depths) if from_end_depths else None,
+        )
+
+    def _protect_kept_siblings(
+        self,
+        request: LlmRequest,
+        kv_cache: _KVCache,
+        scope: Any,
+        to_drop: Sequence[_RetainedTurn],
+        kept: Sequence[_RetainedTurn],
+    ) -> None:
+        """Before dropping superseded turns, protect kept sibling forks sharing exact prefix keys.
+
+        Works identically for text and multimodal turns, and attaches a refcounted lease on
+        the retiring donor's ``_SharedDropHandle`` if re-planning returns ``None`` so any number
+        of kept siblings remain protected without nesting or double-dropping.
+        """
+        if not (to_drop and kept and self._bt16_fallback_drop):
+            return
+        dropping_by_key: dict[tuple[int, bytes], _SharedDropHandle] = {}
+        for t in to_drop:
+            if not isinstance(t.drop_handle, _CompositeDropHandle):
+                continue
+            t_keys = t.drop_handle.bt16_prefix_keys or {}
+            for d in t.drop_handle.bt16_claimed_depths:
+                tk = t_keys.get(d)
+                shared = t.drop_handle.get_shared_handle(d)
+                if tk is not None and shared is not None:
+                    dropping_by_key.setdefault((d, tk), shared)
+        if not dropping_by_key:
+            return
+        for fork in kept:
+            if fork.reuse_scope != scope:
+                continue
+            fork_claims = getattr(fork.drop_handle, "bt16_claimed_depths", frozenset())
+            fork_keys = getattr(fork.drop_handle, "bt16_prefix_keys", None) or {}
+            fork_from_end = getattr(fork.drop_handle, "bt16_from_end_depths", None)
+            needed = (
+                set(fork_from_end)
+                if fork_from_end is not None
+                else self._turn_from_end_depths(fork.num_committed_tokens)
+            ) - fork_claims
+            if not needed:
+                continue
+            for d in needed:
+                fk = fork_keys.get(d)
+                if fk is None:
+                    continue
+                donor_shared = dropping_by_key.get((d, fk))
+                if donor_shared is None or not donor_shared.alive:
+                    continue
+                lease = donor_shared.acquire()
+                if isinstance(fork.drop_handle, _CompositeDropHandle):
+                    fork.drop_handle.attach_depth_lease(d, lease)
+                else:
+                    fork.drop_handle = _CompositeDropHandle(
+                        (fork.drop_handle,),
+                        depth_leases={d: lease},
+                        prefix_keys=fork_keys or None,
+                    )
+
+    @staticmethod
+    def _prefix_key_digests(
+        kv_cache: _KVCache,
+        tokens: np.ndarray | None,
+        lengths: set[int],
+        state: _ConversationState,
+        scope: Any,
+        end: int,
+    ) -> dict[int, bytes] | None:
+        """O(1) exact prefix digests from native radix-tree block keys plus <=1 partial block tail."""
+        block = int(getattr(kv_cache, "tokens_per_block", 0) or 0)
+        get_key = getattr(kv_cache, "_get_committed_prefix_key", None)
+        if block <= 0 or get_key is None:
+            return None
+        # Only use tagged O(1) digests when EVERY retained turn in this scope uses the same tag,
+        # preventing mixed 16B/17B digest tags when a shorter fork arrives before a later extension.
+        for turn in state.retained_turns:
+            if turn.reuse_scope == scope:
+                d = turn.committed_digest
+                if len(d) != 17 or d[0] != 1:
+                    return None
+        is_text = isinstance(tokens, np.ndarray) and tokens.ndim == 1 and tokens.dtype == np.int32
+        committed_seq = None if is_text else kv_cache.committed_tokens
+        result: dict[int, bytes] = {}
+        for length in lengths | {end}:
+            fl = (length // block) * block
+            pk = b"" if fl == 0 else get_key(fl)
+            if pk is None:
+                return None
+            if length > fl:
+                if is_text:
+                    tail = tokens[fl:length].astype(np.int64).tobytes()
+                else:
+                    tail = _token_words(committed_seq[fl:length])
+            else:
+                tail = b""
+            result[length] = b"\x01" + hashlib.blake2b(pk + tail, digest_size=16).digest()
+        return result
+
+    def _retain_and_drop_extended(
+        self, state: _ConversationState, drop_handle: PlannedDropHandle, kv_cache: _KVCache
+    ) -> _RetainedTurn:
+        active = _retiring_request.get()
+        end = kv_cache.num_committed_tokens
+        if active is None or active[0] is not kv_cache:
+            return super()._retain_and_drop_extended(state, drop_handle, kv_cache)
+        _, key, request = active
+        drop_handle = self._build_turn_handle(request, kv_cache, drop_handle, state)
+        scope = kv_cache.reuse_scope
+        lengths = {
+            turn.num_committed_tokens
+            for turn in state.retained_turns
+            if turn.reuse_scope == scope and turn.num_committed_tokens <= end
+        }
+        tokens = _committed_text_view(request, end)
+        digests = self._prefix_key_digests(kv_cache, tokens, lengths, state, scope, end)
+        if digests is None:
+            if isinstance(tokens, np.ndarray) and tokens.ndim == 1 and tokens.dtype == np.int32:
+                digests = self._text_digests.digests(key, tokens, lengths | {end})
+            else:
+                # Non-array / multimodal path: compute exact prefix digests identically to
+                # ConversationManager._retain_and_drop_extended so sibling-fork protection
+                # runs uniformly for both text and multimodal turns!
+                words = _token_words(kv_cache.committed_tokens)
+                digests = _prefix_digests(words, list(lengths) + [end])
+        if lengths:
+            to_drop = []
+            kept = deque()
+            for turn in state.retained_turns:
+                if (
+                    turn.reuse_scope == scope
+                    and digests.get(turn.num_committed_tokens) == turn.committed_digest
+                ):
+                    to_drop.append(turn)
+                else:
+                    kept.append(turn)
+            self._protect_kept_siblings(request, kv_cache, scope, to_drop, kept)
+            state.retained_turns = kept
+            for turn in to_drop:
+                turn.drop_handle.drop()
+        return _RetainedTurn(
+            drop_handle, num_committed_tokens=end, reuse_scope=scope, committed_digest=digests[end]
+        )
+
+    def save_drop_plan(self, request: LlmRequest, kv_cache: _KVCache) -> None:
+        end = kv_cache.num_committed_tokens
+        key = request_conversation_key(request)
+        state = self._conversation_states.get(key)
+        if key is None or state is None or state.current_request_id != request.py_request_id:
+            return super().save_drop_plan(request, kv_cache)
+
+        context = _retiring_request.set((kv_cache, key, request))
+        try:
+            if any(
+                0 < end - turn.num_committed_tokens < self._window + self._end_offset
+                for turn in state.retained_turns
+            ):
+                # Hold complete windows for earlier checkpoints across the superseded plan's drop.
+                tokens = _draft_window_match_tokens(request, kv_cache, end)
+                with _draft_window_candidates(kv_cache, tokens, self._end_offset):
+                    return super().save_drop_plan(request, kv_cache)
+            return super().save_drop_plan(request, kv_cache)
+        finally:
+            _retiring_request.reset(context)
 
 
 @dataclass(frozen=True)
@@ -353,9 +910,12 @@ class UnifiedDraftCacheMixin:
     _standalone_draft_layer_ids: tuple[int, ...] = ()
     _standalone_draft_reserve: int = 0
     _draft_registered_as_model_layers: bool = False
+    _pp_draft_reservations_only: bool = False
     _unified_draft_layer_specs: dict = {}
     _pending_draft_history: Sequence[DraftHistoryUpdate] = ()
     _engine_generation_kv_capacity_headroom: int = 0
+    _optional_draft_group: Optional[int] = None
+    _draft_reuse_policy = ReusePolicy.REQUIRED
     draft_window_size: Optional[int] = None
 
     def __init__(
@@ -370,8 +930,10 @@ class UnifiedDraftCacheMixin:
         draft_total_num_kv_heads: Optional[int] = None,
         draft_scratch_tokens: int = 0,
         draft_window_size: Optional[int] = None,
+        pp_draft_reservations_only: bool = False,
         **kwargs,
     ) -> None:
+        self._pp_draft_reservations_only = pp_draft_reservations_only
         self._init_standalone_draft_cache(
             draft_num_layers=draft_num_layers,
             draft_num_kv_heads=draft_num_kv_heads,
@@ -386,6 +948,21 @@ class UnifiedDraftCacheMixin:
         )
         super().__init__(*args, **kwargs)
         self._check_standalone_draft_isolation()
+        if self._draft_reuse_policy == ReusePolicy.OPTIONAL:
+            layer = self.layer_offsets[self._standalone_draft_layer_ids[0]]
+            self._optional_draft_group = self.impl.get_buffer_group_id(layer, Role.KEY)
+            config = self.kv_cache_config
+            if (
+                self.conversation_manager is not None
+                and config.block_reuse_config.drop_extended_turns
+            ):
+                assert draft_window_size is not None
+                offsets = config.mamba_state_config.additional_snapshot_offsets_from_end
+                offset = max((n for n in offsets if 0 < n < draft_window_size), default=0)
+                if offset:
+                    self.conversation_manager = _DraftWindowConversationManager(
+                        config.block_reuse_config.max_num_turns, draft_window_size, offset
+                    )
         if self._standalone_draft_layer_ids and draft_cp_size != self._helix_cp_size:
             # Disaggregated transfer moves the draft pages as it moves the target's: one
             # physical page per rank and ledger block, [cp_rank::cp_size] under helix.
@@ -408,12 +985,53 @@ class UnifiedDraftCacheMixin:
     ) -> dict:
         """The ``draft_*`` constructor arguments of this deployment's unified draft cache, or ``{}`` for none.
 
-        A DFlash drafter keeps its context KV here under disaggregated serving, where it travels between the
-        servers, and an MLA drafter also under helix and, when it sets ``unified_draft_cache_when_aggregated``, in
-        every deployment (routing refuses the speculative and KV cache settings it cannot serve). Raises ``ValueError``
-        when the target model has no ``draft_model`` to keep there.
+        A windowed GQA DSpark drafter sends its paged context with the target in disaggregated
+        serving. DFlash also uses this cache under Helix or an MLA drafter's aggregated opt-in.
         """
+        if spec_config is None:
+            return {}
         draft_model = getattr(model_engine.model, "draft_model", None)
+        if not spec_config.spec_dec_mode.is_dflash():
+            # Main's general-target K31DSparkDraftModel declares _kv_factor == 1 and owns its
+            # context through the MLA/single-latent unified path below; SM103 perf targets run
+            # GQA DSpark (_kv_factor == 2, TRTLLM backend) with a windowed unified draft cache.
+            if getattr(draft_model, "_kv_factor", 2) != 1:
+                if (
+                    not is_disagg
+                    or not spec_config.spec_dec_mode.is_dspark()
+                    or spec_config.draft_is_embedded_in_target
+                    or spec_config.draft_len_schedule is not None
+                    or os.environ.get("TRTLLM_DISAGG_SHARED_DRAFT_KV", "auto") not in ("1", "auto")
+                    or draft_config is None
+                    or draft_model is None
+                    or getattr(draft_model, "_kv_factor", 2) != 2
+                    or draft_model.dflash_attention_backend != "TRTLLM"
+                ):
+                    return {}
+                # The loaded backbone resolves transformer_layer_config and per-layer mask overrides.
+                # Block attention counts leftward distance inclusively; the cache counts tokens.
+                left_bounds = {
+                    draft_model._resolve_block_attention(layer)[1][0]
+                    for layer in range(draft_config.pretrained_config.num_hidden_layers)
+                }
+                if len(left_bounds) != 1 or -1 in left_bounds:
+                    return {}
+                declaration = _draft_cache_kwargs(draft_model, draft_config, spec_config)
+                if (
+                    getattr(draft_model, "pp_draft_reservations_only", False) is True
+                    and mapping.pp_size > 1
+                    and not mapping.is_last_pp_rank()
+                ):
+                    # The non-owner keeps window pages for prefix admission. Half-width
+                    # rows retain the native physical slot counts at the allocation grain.
+                    heads = declaration["draft_num_kv_heads"]
+                    declaration["pp_draft_reservations_only"] = True
+                    if heads >= 2 and heads % 2 == 0:
+                        declaration.update(
+                            draft_num_kv_heads=heads // 2,
+                            draft_total_num_kv_heads=heads // 2,
+                        )
+                return dict(declaration, draft_window_size=left_bounds.pop() + 1)
         needs_mla = _needs_unified_mla_dflash(
             spec_config, draft_config, mapping, is_disagg, draft_model
         )
@@ -453,11 +1071,11 @@ class UnifiedDraftCacheMixin:
             return Role.KEY, Role.VALUE if spec.kv_factor == 2 else None
         return super()._get_pool_roles(pool_id)
 
-    def _is_local_mamba_layer(self, local_layer_idx: int) -> bool:
+    def is_local_recurrent_layer(self, local_layer_idx: int) -> bool:
         """Draft layers are attention layers."""
         if local_layer_idx in self._unified_draft_layer_specs:
             return False
-        return super()._is_local_mamba_layer(local_layer_idx)
+        return super().is_local_recurrent_layer(local_layer_idx)
 
     def get_layer_owner(self, global_layer_id: int) -> KVCacheLayerOwner:
         if global_layer_id in self._standalone_draft_layer_ids:
@@ -587,12 +1205,98 @@ class UnifiedDraftCacheMixin:
             layer for layer in local_layer_ids if layer not in self._unified_draft_layer_specs
         )
 
-    def _resume_context_cache(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
-        """The engine's resume; once a request's first context chunk resumed, its draft history starts."""
-        if not super()._resume_context_cache(req, kv_cache):
+    def _first_draft_snapshot(self, prefix: int) -> int:
+        """First endpoint that can publish after an empty, partially filled first page."""
+        assert self.draft_window_size is not None
+        block = self.tokens_per_block
+        window_blocks = (self.draft_window_size + block - 1) // block
+        return (prefix // block + 1 + window_blocks) * block
+
+    def _needs_cached_draft(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
+        assert self.draft_window_size is not None
+        prefix = kv_cache.num_committed_tokens
+        if prefix > max(0, req.prompt_len - self.draft_window_size):
+            return True
+        if prefix % self.tokens_per_block == 0:
             return False
-        if req.is_first_context_chunk:
-            self._init_draft_history_after_resume(req, kv_cache)
+        # A native page advertises coverage from its first token. If an intermediate
+        # snapshot could publish the page straddling the hit, its leading KV must
+        # also be restored. Once that page is stale, only fresh pages reach the tree.
+        first = self._first_draft_snapshot(prefix)
+        if req.prompt_len < first or any(
+            prefix < point < first for point in req.expect_snapshot_points
+        ):
+            return True
+        if self.kv_cache_config.block_reuse_config.enable_branch_snapshot:
+            # Branch planning runs after the admission rematch loop.
+            return any(
+                prefix < fork // self.tokens_per_block * self.tokens_per_block < first
+                for fork in (
+                    kv_cache._get_num_reusable_tokens_before_pruning(),
+                    self._context_fork_hints.get(req.py_request_id, 0),
+                )
+            )
+        return False
+
+    def request_prefix_snapshot(self, owner: LlmRequest, num_tokens: int) -> bool:
+        # The scheduler can ask for another block-aligned checkpoint between chunks.
+        if self._optional_draft_group is not None and num_tokens < getattr(
+            owner, "py_draft_first_snapshot", 0
+        ):
+            return False
+        return super().request_prefix_snapshot(owner, num_tokens)
+
+    def _mixed_precision_reuse_limit(
+        self, req: LlmRequest, kv_cache: _KVCache, back_off: int = 0
+    ) -> Optional[int]:
+        """Cap the native match before first resume if prefill needs missing draft KV."""
+        group = self._optional_draft_group
+        if group is None or req.is_disagg_generation_init_state:
+            return super()._mixed_precision_reuse_limit(req, kv_cache, back_off)
+        prefix = kv_cache.num_committed_tokens
+        if self._needs_cached_draft(req, kv_cache) and not kv_cache.reuse_status[group].complete:
+            assert self.draft_window_size is not None
+            first_read = max(0, req.prompt_len - self.draft_window_size)
+            if prefix > first_read:
+                # A window ending at E < P cannot supply [E, P). Rematch the
+                # recurrent state at or below E before prefill writes that gap.
+                tokens = self._context_reuse_tokens(req, prefix)
+                with _draft_window_candidates(kv_cache, tokens, prefix - first_read) as match:
+                    endpoint = match.reuse_status[group].endpoint
+                return max(first_read, min(endpoint, prefix - 1))
+            return prefix // self.tokens_per_block * self.tokens_per_block
+        return None
+
+    def _resume_context_cache(self, req: LlmRequest, kv_cache: _KVCache) -> bool:
+        """Select the GQA draft window on the first admission of a context request."""
+        rid = req.py_request_id
+        if (
+            not self._standalone_draft_layer_ids
+            or not req.is_first_context_chunk
+            or rid in self.draft_history
+        ):
+            return super()._resume_context_cache(req, kv_cache)
+        prefix = kv_cache.num_committed_tokens
+        group = self._optional_draft_group
+        if group is None:
+            if not super()._resume_context_cache(req, kv_cache):
+                return False
+            valid_length = prefix
+        else:
+            use_window = not req.is_disagg_generation_init_state and self._needs_cached_draft(
+                req, kv_cache
+            )
+            req.py_draft_first_snapshot = (
+                self._first_draft_snapshot(prefix)
+                if not use_window and prefix % self.tokens_per_block
+                else 0
+            )
+            if not self._resume_and_restore(rid, kv_cache, (group,) if use_window else ()):
+                return False
+            valid_length = prefix if use_window else 0
+        if self.draft_window_size is not None:
+            valid_length = min(valid_length, self.draft_window_size)
+        self.set_draft_history(rid, valid_length, prefix)
         return True
 
     def _create_kv_cache(
@@ -614,6 +1318,8 @@ class UnifiedDraftCacheMixin:
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False) -> None:
         super().free_resources(request, pin_on_release)
+        if self._optional_draft_group is not None:
+            request.py_draft_first_snapshot = 0
         if self._standalone_draft_layer_ids:
             self.draft_history.pop(request.py_request_id, None)
             self._draft_dummy_request_ids.discard(request.py_request_id)
@@ -738,6 +1444,9 @@ class UnifiedDraftCacheMixin:
         Disaggregated serving publishes the draft layers' count and dtype from it
         (``RankInfo.num_draft_layers`` / ``draft_kv_dtype``), so a peer that keeps the
         drafter's context differently, or not at all, is refused at registration.
+        Compact non-owner PP stages (``pp_draft_reservations_only``) offset their
+        local draft layer transfer IDs intentionally so they never collide with the
+        owner stage's live transfer IDs.
         """
         if self._standalone_draft_layer_ids:
             return self
@@ -773,24 +1482,47 @@ class UnifiedDraftCacheMixin:
             return 0
         return sum(self._draft_layer_sizes)
 
+    def get_disagg_global_layer_ids(self, layer_group_id: int) -> list[int]:
+        """Return global layer ids for disaggregated transfer, including non-model unified draft layers."""
+        local_layer_ids = list(
+            dict.fromkeys(int(buf.layer_id) for buf in self.impl.buffer_grouping[layer_group_id])
+        )
+        if local_layer_ids and all(
+            lid in self._unified_draft_layer_specs for lid in local_layer_ids
+        ):
+            scale = 2 if getattr(self, "_attention_cache_layout_policy", None) is not None else 1
+            return [
+                scale * int(self._unified_draft_layer_specs[lid].global_layer_id)
+                for lid in local_layer_ids
+            ]
+        return super().get_disagg_global_layer_ids(layer_group_id)
+
     def _append_standalone_draft_layers(
         self, config: KVCacheManagerConfigPy
     ) -> KVCacheManagerConfigPy:
         """Append the draft layers after every target layer.
 
-        The draft layers get global ids after the last model layer. They are
-        registered as model layers of this manager only when no virtual
-        layers (FP4 MLA HP-tail rings, mixed-precision twins) precede them,
-        so ``pp_layers`` stays a prefix of the native layer list.
+        The draft layers get global ids after the last model layer. Under PP=1 they are
+        registered as model layers of this manager when no virtual layers (FP4 MLA HP-tail
+        rings, mixed-precision twins) precede them, so ``pp_layers`` stays a prefix of the
+        native layer list. Under PP>1 they stay off ``pp_layers`` (preserving each stage's
+        ``layer_num_per_pp``) while using global ids starting at ``self.num_layers`` so every
+        PP stage and any PP=1 peer agree on the draft layers' global transfer ids.
         """
         if not self._draft_layer_sizes:
             return config
         if self.mapping.pp_size > 1:
-            raise NotImplementedError("A unified standalone draft cache requires pp_size == 1")
-        first_global_id = max(self.pp_layers, default=-1) + 1
+            first_global_id = int(self.num_layers)
+            if self._pp_draft_reservations_only:
+                # Reservation layers have no corresponding payload on a decode peer.
+                # Give them their own virtual IDs beyond the actual draft layer IDs
+                # so neither direction builds a transfer mapper for their reservation rows.
+                first_global_id += len(self._draft_layer_sizes)
+        else:
+            first_global_id = max(self.pp_layers, default=-1) + 1
         first_local_id = len(config.layers)
         num_draft_layers = len(self._draft_layer_sizes)
-        register_model_layers = first_local_id == len(self.pp_layers)
+        register_model_layers = self.mapping.pp_size == 1 and first_local_id == len(self.pp_layers)
         self._draft_registered_as_model_layers = register_model_layers
         # Rank-local geometry, indexed by native layer id like every other layer.
         padding = first_local_id - len(self.num_kv_heads_per_layer)
@@ -807,6 +1539,13 @@ class UnifiedDraftCacheMixin:
             range(first_global_id, first_global_id + num_draft_layers)
         )
         layers = list(config.layers)
+        if (
+            self.draft_window_size is not None
+            and self._draft_kv_factor == 2
+            and self._helix_cp_size == 1
+            and self.mixed_precision_reuse == "strict"
+        ):
+            self._draft_reuse_policy = ReusePolicy.OPTIONAL
         for offset, global_id in enumerate(self._standalone_draft_layer_ids):
             local_id = first_local_id + offset
             self._unified_draft_layer_specs[local_id] = KVCacheLayerSpec(
@@ -829,6 +1568,7 @@ class UnifiedDraftCacheMixin:
                     ],
                     sliding_window_size=self.draft_retention_window_size,
                     num_sink_tokens=None,
+                    reuse_policy=self._draft_reuse_policy,
                 )
             )
             self.layer_offsets[global_id] = local_id
@@ -915,6 +1655,8 @@ class UnifiedDraftCacheMixin:
         for HND, in the draft storage dtype; index it with
         :meth:`get_draft_block_table`.
         """
+        if self._pp_draft_reservations_only:
+            raise RuntimeError("Only the last PP context stage stores the drafter's K/V payload")
         if not 0 <= draft_layer_idx < len(self._standalone_draft_layer_ids):
             raise ValueError("No standalone draft cache layer at this index")
         layer_idx = self._standalone_draft_layer_ids[draft_layer_idx]
@@ -929,35 +1671,60 @@ class UnifiedDraftCacheMixin:
         """Allocated physical draft pages covering the request's global token positions."""
         return self.kv_cache_map[request_id].num_blocks
 
-    def get_draft_block_indices(
+    def _draft_block_rows(
         self,
         request_ids: List[int],
-        histories: Optional[Sequence[StandaloneDraftHistory]] = None,
-    ) -> List[List[int]]:
-        """Validated rank-local page indices of the allocated draft pages, without padding."""
+        histories: Optional[Sequence[StandaloneDraftHistory]],
+    ) -> Iterator[np.ndarray]:
+        """Validated draft rows backed by the live host page map when its numbering matches."""
+        caches = []
         for request_id in request_ids:
             cache = self.kv_cache_map.get(request_id)
             if cache is None or not cache.is_active:
                 raise ValueError(f"Standalone draft request {request_id} has no active cache")
-        expanded = self._helix_cp_size > 1
+            caches.append(cache)
         layer_idx = self._standalone_draft_layer_ids[0]
-        batch_indices = self.get_batch_cache_indices(request_ids, layer_idx, raw_indices=expanded)
-        if expanded:
-            converter = self.impl.get_page_index_converter(self.layer_offsets[layer_idx], Role.KEY)
-            batch_indices = [converter(indices, PageIndexMode.SHARED) for indices in batch_indices]
-        for row, indices in enumerate(batch_indices):
-            cache = self.kv_cache_map[request_ids[row]]
+        local_layer = self.layer_offsets[layer_idx]
+        pages_per_slot = 1
+        if self._helix_cp_size > 1:
+            raw_rows = self.get_batch_cache_indices(request_ids, layer_idx, raw_indices=True)
+            converter = self.impl.get_page_index_converter(local_layer, Role.KEY)
+            rows = (
+                np.asarray(converter(indices, PageIndexMode.SHARED), dtype=np.int32)
+                for indices in raw_rows
+            )
+        else:
+            pool_id = self._get_layer_execution_group(local_layer)
+            scale = self.get_layer_page_index_scale(layer_idx)
+            stride = self._get_cache_view_page_stride(scale, self.get_layer_kv_factor(layer_idx))
+            pages_per_slot = scale // stride
+            rows = (
+                np.frombuffer(cache.get_base_page_indices(pool_id), dtype=np.int32)[
+                    : cache.num_blocks
+                ]
+                for cache in caches
+            )
+
+        for row, indices in enumerate(rows):
+            request_id = request_ids[row]
+            cache = caches[row]
             if (
-                len(indices) != self.get_draft_num_blocks(request_ids[row])
+                len(indices) != self.get_draft_num_blocks(request_id)
                 or len(indices) > self.draft_max_blocks_per_seq
             ):
                 raise ValueError("Standalone draft cache has an incomplete or oversized page table")
+            if pages_per_slot != 1:
+                # Scale only physical page IDs. Use wide arithmetic before narrowing the table.
+                scaled = indices.astype(np.int64) * pages_per_slot
+                scaled[indices == BAD_PAGE_INDEX] = BAD_PAGE_INDEX
+                bounds = np.iinfo(np.int32)
+                if scaled.max(initial=0) > bounds.max or scaled.min(initial=0) < bounds.min:
+                    raise ValueError("Standalone draft page index exceeds the int32 page table")
+                indices = scaled.astype(np.int32)
             first_required_block = 0
             if self.draft_window_size is not None:
                 history = (
-                    histories[row]
-                    if histories is not None
-                    else self.get_draft_history(request_ids[row])
+                    histories[row] if histories is not None else self.get_draft_history(request_id)
                 )
                 # The pool keeps the window behind the committed tokens; a published history can
                 # trail them (its readback still pending) and start in an already released page.
@@ -966,11 +1733,19 @@ class UnifiedDraftCacheMixin:
                     history_start = max(history_start, history.position - history.valid_length)
                 # One table entry per ledger block (tokens_per_block x the helix CP size).
                 first_required_block = history_start // self._ledger_tokens_per_block
-            if any(index == BAD_PAGE_INDEX for index in indices[first_required_block:]):
+            if (indices[first_required_block:] == BAD_PAGE_INDEX).any():
                 raise ValueError(
                     "Draft cache contains missing pages in its required history or scratch"
                 )
-        return batch_indices
+            yield indices
+
+    def get_draft_block_indices(
+        self,
+        request_ids: List[int],
+        histories: Optional[Sequence[StandaloneDraftHistory]] = None,
+    ) -> List[List[int]]:
+        """Validated rank-local page indices of the allocated draft pages, without padding."""
+        return [indices.tolist() for indices in self._draft_block_rows(request_ids, histories)]
 
     def get_draft_block_table(
         self,
@@ -983,12 +1758,17 @@ class UnifiedDraftCacheMixin:
         draft history: its slot's context is empty, so the drafter stores its tokens from column 0, and its row lists
         only the pages it holds (a windowed pool has released a long request's leading pages).
         """
-        batch_indices = self.get_draft_block_indices(request_ids, histories)
-        table = torch.zeros((len(request_ids), self.draft_max_blocks_per_seq), dtype=torch.int32)
-        for row, indices in enumerate(batch_indices):
+        table = torch.zeros(
+            (len(request_ids), self.draft_max_blocks_per_seq),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=prefer_pinned(),
+        )
+        rows = table.numpy()
+        for row, indices in enumerate(self._draft_block_rows(request_ids, histories)):
             if request_ids[row] in self._draft_dummy_request_ids:
-                indices = [index for index in indices if index != BAD_PAGE_INDEX]
-            table[row, : len(indices)] = torch.tensor(indices, dtype=torch.int32)
+                indices = indices[indices != BAD_PAGE_INDEX]
+            rows[row, : len(indices)] = indices
         return table
 
     def get_draft_history(self, request_id: int) -> Optional[StandaloneDraftHistory]:
@@ -1021,18 +1801,3 @@ class UnifiedDraftCacheMixin:
             valid_length = prompt_len if window is None else min(prompt_len, window)
             self.set_draft_history(req.py_request_id, valid_length, prompt_len)
         return True
-
-    def _init_draft_history_after_resume(self, req: LlmRequest, kv_cache: _KVCache) -> None:
-        """Start a fresh request's draft history at its reused prefix.
-
-        The reuse match covers every cache domain. This runs once, after the
-        first resume succeeds, so overlap and chunk retries cannot rewind a
-        history that has already advanced on the device.
-        """
-        if not self._standalone_draft_layer_ids or req.py_request_id in self.draft_history:
-            return
-        reused = kv_cache.num_committed_tokens
-        valid_length = reused
-        if self.draft_window_size is not None:
-            valid_length = min(valid_length, self.draft_window_size)
-        self.set_draft_history(req.py_request_id, valid_length, reused)

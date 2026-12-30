@@ -23,7 +23,7 @@ from tensorrt_llm.serve.metadata_server import (
     create_metadata_server,
 )
 from tensorrt_llm.serve.openai_client import OpenAIHttpClient, _server_base_url
-from tensorrt_llm.serve.openai_protocol import CompletionRequest
+from tensorrt_llm.serve.openai_protocol import CompletionRequest, CompletionResponse
 
 pytestmark = pytest.mark.cpu_only
 
@@ -271,6 +271,7 @@ def test_etcd_dictionary_lists_only_the_trtllm_prefix():
     client.get_prefix.return_value = [
         (b"", SimpleNamespace(key=b"trtllm/a")),
         (b"", SimpleNamespace(key=b"trtllm/a/extra")),
+        (b"", SimpleNamespace(key=b"trtllm/\xff")),
         (b"", SimpleNamespace(key=b"trtllm/b")),
     ]
     with mock.patch.object(metadata_server_module.etcd3, "client", return_value=client):
@@ -405,6 +406,7 @@ async def test_send_request_reaches_server_url(isolated_prometheus_registry, wit
     try:
         request = CompletionRequest(model="m", prompt="hi", max_tokens=1)
         response = await client.send_request(request, server=server)
+        assert isinstance(response, CompletionResponse)
         assert response.choices[0].text == "ok"
         assert seen == ["/v1/completions"]
     finally:

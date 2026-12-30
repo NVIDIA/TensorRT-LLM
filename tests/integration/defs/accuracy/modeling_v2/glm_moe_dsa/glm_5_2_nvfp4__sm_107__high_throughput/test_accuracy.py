@@ -107,10 +107,11 @@ def _high_throughput_engine_kwargs(batch_size: int, draft_len: int) -> dict:
         ),
         env_overrides=dict(_HIGH_THROUGHPUT_ENV),
     )
-    kwargs["speculative_config"] = MTPDecodingConfig(
+    speculative_config = MTPDecodingConfig(
         max_draft_len=draft_len, use_relaxed_acceptance_for_thinking=False
     )
-    kwargs["speculative_config"]._allow_separate_draft_kv_cache = False
+    speculative_config._allow_separate_draft_kv_cache = False
+    kwargs["speculative_config"] = speculative_config
     return kwargs
 
 
@@ -208,6 +209,7 @@ def _drain_adp_stats(llm: LLM) -> list[dict]:
     return stats
 
 
+@pytest.mark.usefixtures("require_multicast")
 class TestModelingV2Glm52Nvfp4Sm107HighThroughput(LlmapiAccuracyTestHarness):
     @skip_no_rubin
     @pytest.mark.skip_less_mpi_world_size(_TP_SIZE)

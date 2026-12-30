@@ -37,7 +37,7 @@ from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
 
 from ..common import opt_into_small_m_gemm, text_model_config
 from ..image_input import refuse_image_request, refuse_image_step
-from ..limits import default_refused
+from ..limits import default_refused, require_peer_memory
 from ..loaders import load_head
 
 
@@ -71,6 +71,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Default(
             raise NoTarget(
                 f"the deepseek_v41 default target does not implement: {'; '.join(refused)}"
             )
+        require_peer_memory(model_config)
         model_config = text_model_config(model_config)
         core = _path(model_config.mapping)
         cfg = model_config.pretrained_config

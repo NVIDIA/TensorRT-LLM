@@ -148,6 +148,7 @@ def launch_dwdp_disaggregated_llm(
             response = client.completions.create(
                 model=model_name, prompt=prompt, stream=streaming, **kwargs
             )
+            assert isinstance(response, openai.types.Completion)
             result = Result(
                 id=0,
                 sampling_params=sampling_params,

@@ -36,6 +36,7 @@ from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMod
 from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
+from tensorrt_llm._torch.visual_gen.utils import Modality as TokenModality
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -105,6 +106,9 @@ class LTX2Attention(Attention):
         enable_sequence_parallel: bool = False,
         async_ulysses: bool = False,
         stage2_ulysses_group: Optional["torch_dist.ProcessGroup"] = None,
+        *,
+        modality: TokenModality,
+        kv_modality: TokenModality | None = None,
     ):
         from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 
@@ -115,6 +119,9 @@ class LTX2Attention(Attention):
         self._context_dim = context_dim if context_dim is not None else query_dim
         self.rope_type = rope_type
         self._is_cross_attn = context_dim is not None
+        self._tag_kwargs = {"token_tags": modality}
+        if kv_modality is not None:
+            self._tag_kwargs["kv_token_tags"] = kv_modality
 
         # Async-Ulysses opt-in: interleaves the Q/K/V GEMMs with the all-to-all on a side
         # stream. Gated on enable_sequence_parallel + async_ulysses + ulysses_size > 1.
@@ -432,7 +439,10 @@ class LTX2Attention(Attention):
                         q = apply_rotary_emb(q, pe, self.rope_type)
                         k = apply_rotary_emb(k, pe, self.rope_type)
 
-        attn_kwargs = {}
+        else:
+            raise ValueError(f"Unsupported QKV mode: {self.qkv_mode}")
+
+        attn_kwargs = dict(self._tag_kwargs)
         if key_padding_mask is not None:
             attn_kwargs["key_padding_mask"] = key_padding_mask
         out = self._attn_impl(q, k, v, timestep=timestep, **attn_kwargs)
@@ -539,8 +549,14 @@ class LTX2Attention(Attention):
             return self.to_v(kv_src).view(Bk, Sk, KV, D)
 
         issue_order = ("v", "q", "k") if self_attn else ("q", "k", "v")
-        out_4d = self.attn.forward_async(
-            compute_q, compute_k, compute_v, issue_order=issue_order, timestep=timestep
+        ulysses: UlyssesAttention = self.attn
+        out_4d = ulysses.forward_async(
+            compute_q,
+            compute_k,
+            compute_v,
+            issue_order=issue_order,
+            timestep=timestep,
+            **self._tag_kwargs,
         )
 
         # LTX-2 gated-attention scaling in 4D before to_out (gate on the Q input).
@@ -687,6 +703,7 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.attn1",
+            modality=TokenModality.VISUAL,
             enable_sequence_parallel=True,
             async_ulysses=_async_ulysses,
             stage2_ulysses_group=self._stage2_ulysses_group,
@@ -702,6 +719,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.attn2",
+            modality=TokenModality.VISUAL,
+            kv_modality=TokenModality.TEXT,
             enable_sequence_parallel=False,
         )
         self.ff = self._make_mlp(cfg, model_config, idx)
@@ -737,6 +756,7 @@ class BasicAVTransformerBlock(nn.Module):
             config=audio_self_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.audio_attn1",
+            modality=TokenModality.AUDIO,
             enable_sequence_parallel=not _LTX2_AUDIO_CONDITIONAL_SHARD,
             stage2_ulysses_group=self._stage2_ulysses_group,
         )
@@ -751,6 +771,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.audio_attn2",
+            modality=TokenModality.AUDIO,
+            kv_modality=TokenModality.TEXT,
             enable_sequence_parallel=False,
         )
         self.audio_ff = self._make_mlp(cfg, model_config, idx)
@@ -768,6 +790,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.audio_to_video_attn",
+            modality=TokenModality.VISUAL,
+            kv_modality=TokenModality.AUDIO,
             enable_sequence_parallel=False,
         )
         self.video_to_audio_attn = LTX2Attention(
@@ -781,6 +805,8 @@ class BasicAVTransformerBlock(nn.Module):
             config=model_config,
             layer_idx=idx,
             module_name=f"transformer_blocks.{idx}.video_to_audio_attn",
+            modality=TokenModality.AUDIO,
+            kv_modality=TokenModality.VISUAL,
             enable_sequence_parallel=True,
             async_ulysses=self._async_ulysses,
             stage2_ulysses_group=self._stage2_ulysses_group,

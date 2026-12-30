@@ -587,6 +587,14 @@ You can customize these by:
 - `format`: Generation content encoding. Image encoders: `"png"`, `"webp"`, `"jpeg"`. Tensor formats: `"safetensors"`, `"pt"`.
 - Accept-and-warn OpenAI-shape fields (no engine semantic): `model`, `quality`, `style`, `user`. Sending `quality`/`style` logs a server-side WARNING; sending `model` warns on mismatch. None of these change generation behavior.
 
+### Image Editing
+- Send input images in one of two mutually exclusive fields (PNG or JPEG only; at most 16 images, 50 MiB per image, and 256 MiB total):
+  - `image`: OpenAI's field. Accepts base64 strings in JSON or uploaded files in a multipart request.
+  - `image_reference`: JSON `{content, format, role}` object or a list of them, where `format` is `"path"` (a server-side file under `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`) or `"base64"`. `format: "url"` is rejected with HTTP 400.
+    ```json
+    {"prompt": "make it a watercolor", "image_reference": {"content": "/data/inputs/photo.png", "format": "path"}}
+    ```
+
 ### Video Generation
 - `prompt`: Text description (required)
 - `size` / `width` / `height`: same convention as image
@@ -617,6 +625,7 @@ You can customize these by:
 - `extra_params`: model-specific overflow (see below)
 - `response_format`: `"file"` (default; `FileResponse` byte download) or `"path"` (server-side output path JSON, for co-located clients)
 - `format`: Generation content encoding. Video encoders: `"mp4"`, `"avi"`, `"auto"`. Tensor formats: `"safetensors"`, `"pt"` (carries every generated tensor, including video, audio, or action, plus scalar metadata in one payload).
+- `x264_preset`, `x264_crf`: libx264 preset and constant rate factor (0 to 51) of this request's MP4. The server rejects them with HTTP 400 when the output is not an MP4.
 
 > **`response_format="path"`** (image and video) returns absolute server-side file paths under the server's media-storage directory (`TRTLLM_MEDIA_STORAGE_PATH`), for clients co-located with the server (shared filesystem). Enabled by default; set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject `path` requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is governed separately, by `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`.
 
@@ -630,7 +639,7 @@ Generated media is written under `TRTLLM_MEDIA_STORAGE_PATH`, whatever `response
 | unset, or set to an empty string | `$CWD/trtllm_generated/<yymmdd-hhmmss>/`, a new directory per server |
 | unset, and the working directory cannot be written | a temporary directory |
 
-The stamped directory keeps one run's output separable from the next, and lets two servers on one node write side by side. The server logs the directory it settled on as it starts, which is the way to find the fallback one. Nothing removes any of it: media accumulates until you delete it.
+The stamped directory keeps one run's output separable from the next, and lets two servers on one node write side by side. The server logs the directory it settled on as it starts, which is the way to find the fallback one. Nothing removes any of it: media accumulates until you delete it. A server killed while it saves can also leave a hidden `.visual_gen_save_*` directory there, which is safe to delete once no server writes to that directory. A server killed while it publishes a batch can also leave part of the batch under its final names, or an empty file at a final name where the file system has no hard links.
 
 #### Tensor-format consumer contract
 

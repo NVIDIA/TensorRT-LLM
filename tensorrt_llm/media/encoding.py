@@ -15,9 +15,10 @@ import tempfile
 import threading
 import wave
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
-from typing import IO, Any, List, Optional, Tuple, Union
+from typing import IO, Any, List, Literal, NamedTuple, Optional, Tuple, Union, cast, get_args
 
 import torch
 from PIL import Image
@@ -56,7 +57,7 @@ def _check_ffmpeg_available() -> bool:
     return bool(_FFMPEG_PATH)
 
 
-_X264_PRESETS = (
+X264Preset = Literal[
     "ultrafast",
     "superfast",
     "veryfast",
@@ -67,18 +68,34 @@ _X264_PRESETS = (
     "slower",
     "veryslow",
     "placebo",
-)
+]
 
 
-def _x264_preset() -> str:
+class X264Settings(NamedTuple):
+    """libx264 settings of one MP4 encode."""
+
+    preset: X264Preset = "medium"
+    crf: int = 23
+
+
+def _x264_preset() -> X264Preset:
     """libx264 preset; ``TRTLLM_VIDEO_ENCODING_X264_PRESET`` overrides the medium default."""
     preset = os.environ.get("TRTLLM_VIDEO_ENCODING_X264_PRESET", "medium").strip().lower()
-    if preset not in _X264_PRESETS:
+    if preset not in get_args(X264Preset):
         raise ValueError(
             f"TRTLLM_VIDEO_ENCODING_X264_PRESET={preset!r} is not a libx264 preset; "
-            f"expected one of {_X264_PRESETS}"
+            f"expected one of {get_args(X264Preset)}"
         )
-    return preset
+    return cast(X264Preset, preset)
+
+
+def _default_x264_settings() -> X264Settings:
+    """libx264 settings for what a save does not set: the preset above and CRF 23."""
+    return X264Settings(preset=_x264_preset())
+
+
+# libx264 settings of the current save, set by VisualGenOutput.save; None: the defaults.
+_x264_settings: ContextVar[Optional[X264Settings]] = ContextVar("x264_settings", default=None)
 
 
 _PIPE_MODE_ENV = "TRTLLM_VIDEO_ENCODING_PIPE"
@@ -395,18 +412,27 @@ class _FfmpegCliEncoder(_VideoEncoder):
             audio_output_args: list = []
             if audio is not None:
                 audio_tensor = self._validate_audio_tensor(audio)
-                # Pad only the encoding copy so -shortest preserves every video frame.
+                # Fit only the encoding copy to the video's length: pad short audio with silence
+                # and trim long audio, so the MP4 keeps every audio sample of the clip and ends
+                # with the video.
                 required_samples = math.ceil(num_frames * audio_sample_rate / frame_rate)
                 missing_samples = required_samples - audio_tensor.shape[0]
                 if missing_samples > 0:
                     audio_tensor = torch.nn.functional.pad(audio_tensor, (0, 0, 0, missing_samples))
+                audio_tensor = audio_tensor[:required_samples]
                 audio_np = audio_tensor.cpu().numpy()
                 tmp_audio_path = os.path.join(tmp_dir, "audio.wav")
                 self._write_wav(tmp_audio_path, audio_np, sample_rate=audio_sample_rate)
                 audio_input_args = ["-i", tmp_audio_path]
-                audio_output_args = ["-c:a", "aac", "-shortest"]
+                audio_output_args = ["-c:a", "aac"]
 
             ffmpeg_path = _get_ffmpeg_path()
+            # A save's own x264 settings apply to MP4 output; other containers use the
+            # server's preset and CRF 23.
+            if output_path.lower().endswith(".mp4"):
+                x264 = _x264_settings.get() or _default_x264_settings()
+            else:
+                x264 = _default_x264_settings()
             cmd = [
                 ffmpeg_path,
                 "-y",
@@ -426,9 +452,9 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 "-pix_fmt",
                 "yuv420p",
                 "-preset",
-                _x264_preset(),
+                x264.preset,
                 "-crf",
-                "23",
+                str(x264.crf),
                 *audio_output_args,
                 output_path,
             ]
@@ -861,16 +887,33 @@ def save_video(
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
+    format, written_path = _video_container(output_path, format)
+    if format not in _VIDEO_CONTAINERS:
+        logger.warning(f"Unsupported video format: {format}, defaulting to mp4")
+    return _save_encoded_video(video, audio, written_path, frame_rate, audio_sample_rate)
+
+
+_VIDEO_CONTAINERS = ("mp4", "avi")
+
+
+def _video_container(output_path: str, format: Optional[str]) -> Tuple[str, str]:
+    """Return the format and path that ``save_video`` writes.
+
+    ``format`` of ``None`` comes from the path's extension; an unsupported format is written
+    as ``.mp4``.
+    """
     if format is None:
         ext = os.path.splitext(output_path)[1].lower()
         format = ext[1:] if ext else "mp4"
     format = format.lower()
+    if format in _VIDEO_CONTAINERS:
+        return format, output_path
+    return format, output_path.rsplit(".", 1)[0] + ".mp4"
 
-    if format in ("mp4", "avi"):
-        return _save_encoded_video(video, audio, output_path, frame_rate, audio_sample_rate)
-    logger.warning(f"Unsupported video format: {format}, defaulting to mp4")
-    output_path = output_path.rsplit(".", 1)[0] + ".mp4"
-    return _save_encoded_video(video, audio, output_path, frame_rate, audio_sample_rate)
+
+def _writes_mp4(output_paths: List[str], format: Optional[str]) -> bool:
+    """Whether ``save_video`` writes an MP4 file for any of ``output_paths``."""
+    return any(_video_container(p, format)[1].lower().endswith(".mp4") for p in output_paths)
 
 
 def video_to_bytes(

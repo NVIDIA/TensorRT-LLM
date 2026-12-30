@@ -46,7 +46,7 @@ def _loads(*nodes: ast.AST) -> set[str]:
     }
 
 
-def _targets(statement: ast.stmt) -> list[str]:
+def _targets(statement: ast.Assign | ast.AnnAssign) -> list[str]:
     targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
     return [
         name.id for target in targets for name in ast.walk(target) if isinstance(name, ast.Name)
@@ -87,6 +87,7 @@ def _definitions(source: str) -> dict[str, _Definition]:
             )
             bind(node.name, ast.dump(node), _scope_reads(scopes[node.name]) | _loads(*header))
             if node.name == REFRESH:
+                assert isinstance(node, ast.FunctionDef)
                 refresh = node
         elif isinstance(node, ast.ImportFrom):
             for alias in node.names:

@@ -38,7 +38,7 @@ from agent_flow.agent_runtime import AgentConfig
 from agent_flow.backends.claude_code import CLI_PATH_ENV, cli_stderr_to, launched_cli
 
 from ...agents.roles import ROLES, resolve_role_agents
-from ...agents.turns import InProcessTurnExecutor, TurnRequest
+from ...agents.turns import ActivitySink, InProcessTurnExecutor, TurnRequest
 
 #: Where the probe's turns and files live, under the workspace.
 AGENT_PROBE_DIR = Path("gates") / "agent-probe"
@@ -65,7 +65,7 @@ PROBE_SYSTEM_PROMPT = (
 _OBJECT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _EXCERPT_CHARS = 1500
 
-LayerFactory = Callable[[AgentConfig, Path], Any]
+LayerFactory = Callable[[AgentConfig, Path, ActivitySink | None], Any]
 
 
 @dataclass(frozen=True)
@@ -287,7 +287,9 @@ def hint_for(evidence: str, *, environ: Mapping[str, str] | None = None) -> str:
     return "\n".join(f"- {hint}" for hint in hints)
 
 
-def make_probe_layer(agent: AgentConfig, workspace: Path) -> AgentLayer:
+def make_probe_layer(
+    agent: AgentConfig, workspace: Path, activity: ActivitySink | None = None
+) -> AgentLayer:
     """Probe the same backend configuration a role uses, with native CLI state untouched."""
     return AgentLayer(
         AgentLayerConfig(
@@ -304,6 +306,7 @@ def make_probe_layer(agent: AgentConfig, workspace: Path) -> AgentLayer:
                 plugins=False,
             ),
             print_activity=False,
+            on_activity=activity,
         )
     )
 
@@ -331,22 +334,20 @@ def _probe_one(
         reasoning_effort=probed.agent.reasoning_effort,
     )
     stderr: list[str] = []
-    layer = None
     try:
-        layer = layer_for(probed.agent, workspace)
-        executor = InProcessTurnExecutor(lambda _: layer, timeout_s=timeout_s, records=directory)
+        executor = InProcessTurnExecutor(
+            lambda _, activity: layer_for(probed.agent, workspace, activity),
+            timeout_s=timeout_s,
+            records=directory,
+        )
         with cli_stderr_to(stderr.append):
-            said = executor.run(request).text
+            said = executor.run(request)
         raised = ""
     # Whatever the turn raised -- a layer that could not be built, a refused
     # CLI, a process that would not start, the probe's own bound -- is the
     # evidence this probe exists for.
     except Exception as exc:  # noqa: BLE001
         said, raised = "", f"{type(exc).__name__}: {exc}"
-    finally:
-        close = getattr(layer, "__exit__", None)
-        if callable(close):
-            close(None, None, None)
     problem = f"the turn failed: {raised}" if raised else read_probe_file(out, nonce, head, repo)
     session = _latest_session(directory)
     sandbox, approval = session.get("sandbox"), session.get("approval_policy")

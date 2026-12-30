@@ -584,6 +584,15 @@ class _PeerBuffers:
                 del ipc
                 return None
             return cls(ipc.local_ptr, ipc.peer_ptrs, nbytes, "IPC", ipc)
+        return cls.create_mnnvl(mapping, nbytes, fill, comm)
+
+    @classmethod
+    def create_mnnvl(
+        cls, mapping: Mapping, nbytes: int, fill: int, comm: Any
+    ) -> Optional["_PeerBuffers"]:
+        """Allocate peer buffers once the caller has confirmed MNNVL support on all TP ranks."""
+        from .mnnvl_memory import TpMnnvlMemory
+
         try:
             mem = TpMnnvlMemory(mapping, nbytes)
         except RuntimeError as e:  # raised on every rank: the allocation agrees on failures
@@ -1443,6 +1452,7 @@ class TPGroupExchange:
 
     # Head dim (bytes) of the in-kernel all-gathers (rope_gather_args); 0: none.
     gather_head_dim: int = 0
+    _gather_grid_per_sm: int = _GROUP_GRID
 
     def __init__(
         self,
@@ -1577,7 +1587,7 @@ class TPGroupExchange:
             raise ValueError(f"payload of {n_words} words exceeds {self.max_words}")
         block = 256
         num_blocks = triton.cdiv(n_words, block)
-        _ll_group_kernel[(min(num_blocks, _GROUP_GRID * self._num_sms),)](
+        _ll_group_kernel[(min(num_blocks, self._gather_grid_per_sm * self._num_sms),)](
             src_words,
             out_words,
             self._state[channel],

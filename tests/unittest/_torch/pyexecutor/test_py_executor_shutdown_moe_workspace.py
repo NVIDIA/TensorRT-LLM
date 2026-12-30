@@ -15,12 +15,14 @@
 """PyExecutor.shutdown releases the process-wide MoE runner workspaces."""
 
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import MoERunner
+from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
@@ -86,8 +88,14 @@ def _record_workspace_release(monkeypatch, events: list) -> None:
 def test_shutdown_clears_moe_runner_workspaces_before_graph_release(monkeypatch):
     events = []
     _record_workspace_release(monkeypatch, events)
+    live_set: weakref.WeakSet[PyExecutor] = weakref.WeakSet()
+    monkeypatch.setattr(py_executor_mod, "_LIVE_EXECUTORS", live_set)
 
-    _executor(events).shutdown()
+    executor = _executor(events)
+    live_set.add(executor)
+    assert py_executor_mod.has_live_py_executors()
+
+    executor.shutdown()
 
     # The cached C++ runners outlive the executor, so their workspaces must be
     # released here, while the graph memory pools that may back them still exist.
@@ -96,13 +104,19 @@ def test_shutdown_clears_moe_runner_workspaces_before_graph_release(monkeypatch)
         "release_cuda_graphs",
         "resource_manager_shutdown",
     ]
+    assert not py_executor_mod.has_live_py_executors()
 
 
 def test_profiling_release_keeps_moe_runner_workspaces(monkeypatch):
     events = []
     _record_workspace_release(monkeypatch, events)
+    live_set: weakref.WeakSet[PyExecutor] = weakref.WeakSet()
+    monkeypatch.setattr(py_executor_mod, "_LIVE_EXECUTORS", live_set)
 
     # The profiling executor's model, and the graphs it owns, are reused.
-    _executor(events).release_resources()
+    executor = _executor(events)
+    live_set.add(executor)
+    executor.release_resources()
 
     assert events == ["release_cuda_graphs", "resource_manager_shutdown"]
+    assert py_executor_mod.has_live_py_executors()

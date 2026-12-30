@@ -178,8 +178,12 @@ class MoEOpBackend:
         cute_fc2_rows: int = 0,
         dynamic_experts: int = 0,
         sm103_lowm_moe_rows: int = 0,
-    ) -> List[torch.Tensor]:
-        """Run FP4 block scale MoE computation. ``prerouted``: routing the caller
+        sm103_draft_moe: bool = False,
+    ) -> Union[torch.Tensor, List[torch.Tensor]]:
+        """Run FP4 block scale MoE computation.
+
+        Return a tensor for finalized output or a list of tensors for unfinalized output.
+        ``prerouted``: routing the caller
         computed (native op backend only). ``decode_tuning``: the native NVFP4 op
         tunes for the model's decode steps and runs its decode kernels
         (``FP4BlockScaleMoERunner``); ``decode_engine_state`` /
@@ -372,6 +376,7 @@ class TRTLLMOpBackend(MoEOpBackend):
         cute_fc2_rows=0,
         dynamic_experts=0,
         sm103_lowm_moe_rows=0,
+        sm103_draft_moe=False,
     ):
         # The native runners take the block scales as one flat linear-layout
         # tensor (``fp4BlockScaleMoe.cpp`` checks ``dim() == 1``); the
@@ -565,8 +570,8 @@ class TRTLLMOpBackend(MoEOpBackend):
                 gemm1_weights_scale is not None
                 and gemm1_weights_scale.shape[-1] == hidden_size // 32
             ):
-                # mxfp4
-                if not do_finalize or routing_tables is not None:
+                # Keep the draft opt-in on finalized generation warmup too.
+                if not do_finalize or routing_tables is not None or sm103_draft_moe:
                     outputs = torch.ops.trtllm.mxe4m3_mxe2m1_block_scale_moe_runner_ext(
                         router_logits,
                         routing_bias,
@@ -604,6 +609,7 @@ class TRTLLMOpBackend(MoEOpBackend):
                         if routing_tables is None
                         else list(routing_tables.tiles),
                         cute_fc2_rows=cute_fc2_rows,
+                        sm103_draft_moe=sm103_draft_moe,
                     )
                     return outputs if not do_finalize else outputs[0]
                 return torch.ops.trtllm.mxe4m3_mxe2m1_block_scale_moe_runner(

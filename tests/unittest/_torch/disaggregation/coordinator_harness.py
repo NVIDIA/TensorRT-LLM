@@ -9,6 +9,8 @@ asked to do. Multi-rank tests build one harness per rank and share only
 ``dist``; everything else is rank-local.
 """
 
+__extra_import_path__ = ["."]
+
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -84,6 +86,8 @@ class CoordinatorHarness:
     multi-rank tests pass one FakeDist rank (or a stub of one CP rank) per
     harness instead, and that object then defines those sizes.
     """
+
+    taken_fences: list[int]
 
     def __init__(
         self,

@@ -41,8 +41,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings.executor import KvCacheTransferMode
 from tensorrt_llm.executor.mpi_session import split_mpi_env
-from tensorrt_llm.llmapi import RequestError
-from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
+from tensorrt_llm.llmapi import ConversationParams, RequestError
+from tensorrt_llm.llmapi.llm_args import (AttentionDpConfig,
+                                          CacheTransceiverConfig,
                                           CapacitySchedulerPolicy,
                                           KvCacheConfig, KvCacheConnectorConfig,
                                           NGramDecodingConfig, SchedulerConfig)
@@ -178,6 +179,7 @@ def model_with_connector(use_kv_cache_manager_v2):
             # degrades into a second V1 run.
             kv_cache_config = merged_kwargs.get("kv_cache_config")
             if kv_cache_config is not None:
+                assert isinstance(kv_cache_config, KvCacheConfig)
                 kv_cache_config.use_kv_cache_manager_v2 = use_kv_cache_manager_v2
 
             model = LLM(*args, **merged_kwargs)
@@ -1497,9 +1499,8 @@ def test_connector_max_utilization_is_rejected_on_v1_only(
     keeps the delta and would measure it against pages that are gone.
 
     V2 accepting is the load-bearing half. `KVCacheV2Scheduler` runs
-    `MAX_UTILIZATION` whatever policy is configured, so a guard that still
-    refused here would reject the policy V2 actually uses while admitting the
-    one it discards.
+    `MAX_UTILIZATION` unless `GUARANTEED_NO_EVICT` is set explicitly, so a
+    guard that still refused here would reject the policy V2 runs by default.
     """
     model_fn, _, _ = model_with_connector
     llm_kwargs = dict(scheduler_config=SchedulerConfig(
@@ -3080,6 +3081,16 @@ def test_connector_adp_persistent_pool(
 
     A single request exercises an idle owner; four equal requests exercise
     balanced batches; unequal prompt lengths exercise uneven prefill work.
+    Without the overlap scheduler, the consumer enables work-aware routing and
+    puts its requests in one conversation. That run is an executor-level smoke
+    run: every workload completes, and both owners prefill. The default router
+    also places these workloads on both owners, so this test cannot observe
+    which router the consumer built. These unit tests pin that choice:
+    test_constructor_initializes_remote_tail_adp_before_starting_worker in
+    test_remote_tail_adp_phase.py,
+    test_work_aware_routing_follows_the_worker_through_the_manager,
+    test_prefix_sharing_is_read_from_the_worker and
+    test_example_worker_shares_prefixes_across_ranks.
     """
     monkeypatch.delenv("TLLM_WORKER_USE_SINGLE_PROCESS", raising=False)
     monkeypatch.setenv("TRTLLM_TEST_CONNECTOR_CACHE_FOLDER", str(tmp_path))
@@ -3109,18 +3120,47 @@ def test_connector_adp_persistent_pool(
         tmp_path.glob("*.pt")), "The first executor must publish cache blocks"
     consumer_records = tmp_path / "consumer-loads"
     monkeypatch.setenv("TRTLLM_TEST_CONNECTOR_RECORDS", str(consumer_records))
-    with LLM(**kwargs) as consumer:
+    # The example worker declares shares_prefixes_across_ranks, so this builds
+    # WorkAwareADPRouter; the overlap run keeps the default router.
+    work_aware = disable_overlap_scheduler
+    consumer_kwargs = dict(kwargs)
+    conversation = None
+    if work_aware:
+        consumer_kwargs.update(
+            attention_dp_config=AttentionDpConfig(
+                enable_work_aware_routing=True),
+            enable_iter_perf_stats=True,
+            # Keep every iteration rather than the most recent 1000.
+            iter_stats_max_iterations=-1)
+        conversation = ConversationParams(conversation_id="persistent-pool")
+    stats = []
+    with LLM(**consumer_kwargs) as consumer:
         for prompts, token_ids in zip(workloads, expected):
-            outputs = consumer.generate(prompts, params)
+            outputs = consumer.generate(prompts,
+                                        params,
+                                        conversation_params=conversation)
             # Different warm/cold ADP batches can change floating-point
             # reduction order. The recording worker checks restored KV bytes;
             # here verify that every request completes its generation.
             assert [len(output.outputs[0].token_ids) for output in outputs
                     ] == [len(tokens) for tokens in token_ids]
+        if work_aware:
+            stats = consumer.get_stats(timeout=30)
     for rank in (0, 1):
         assert _connector_event_count(consumer_records, rank, "v2_layout") == 1
         assert _connector_event_count(consumer_records, rank,
                                       "loaded_blocks") > 0
+    if work_aware:
+        assert stats, "The consumer returned no iteration statistics."
+        # Under attention DP rank 0 reports one row per owner, tagged with
+        # attentionDpRank and carrying that owner's batch counters.
+        for owner in (0, 1):
+            context_tokens = sum(
+                entry.get("inflightBatchingStats", {}).get("numCtxTokens", 0)
+                for entry in stats if entry.get("attentionDpRank", 0) == owner)
+            assert context_tokens > 0, (
+                f"Owner {owner} prefilled nothing: the consumer placed no "
+                "request on it.")
 
 
 @pytest.mark.threadleak(enabled=False)

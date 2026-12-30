@@ -88,6 +88,11 @@ torch::Tensor symmetric_dequantize_per_tensor(torch::Tensor input, torch::Tensor
 std::tuple<torch::Tensor, torch::Tensor> vectorized_per_token_fp8_quant(torch::Tensor input);
 std::tuple<torch::Tensor, torch::Tensor> warp_per_token_fp8_quant(torch::Tensor input, bool enablePdl);
 
+std::tuple<torch::Tensor, torch::Tensor> quantize_mxe4m3_host(torch::Tensor x_fp32, bool is_sf_swizzled_layout = true);
+
+torch::Tensor dequantize_mxe4m3_host(
+    torch::Tensor value_e4m3, torch::Tensor scale_ue8m08sf, bool is_sf_swizzled_layout = true);
+
 } // namespace torch_ext
 
 TRTLLM_NAMESPACE_END

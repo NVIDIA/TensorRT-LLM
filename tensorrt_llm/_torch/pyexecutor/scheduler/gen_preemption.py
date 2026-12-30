@@ -18,6 +18,7 @@ from tensorrt_llm.logger import logger
 
 from ..llm_request import LlmRequest, LlmRequestState
 from .gen_admission_queue import STATS_LOG_PERIOD_S, GenAdmissionConfig, GenAdmissionWaitingQueue
+from .scheduler import get_llm_scheduler
 
 
 def paused_cap(max_num_active_requests: int) -> int:
@@ -386,7 +387,7 @@ class GenPreemption:
 
 
 def _unsupported(ex) -> Optional[str]:
-    if not hasattr(ex.scheduler, "set_gen_paused_ids"):
+    if not hasattr(get_llm_scheduler(ex.scheduler), "set_gen_paused_ids"):
         return "needs the KV cache manager V2 scheduler"
     if not ex._gen_admission.needs_clock:
         return "needs the auto GEN admission policy (0 < TLLM_GEN_ADMISSION_TTFT_PERCENTILE < 99)"
@@ -400,8 +401,7 @@ def _unsupported(ex) -> Optional[str]:
         if mgr is not None:
             name = type(mgr).__name__
             pools.append((f"{name} index pool", getattr(mgr, "max_admissible_sequences", None)))
-            if hasattr(mgr, "_max_resident_sequences"):
-                pools.append((f"{name} recurrent state pool", mgr._max_resident_sequences()))
+            pools.append((f"{name} recurrent state pool", mgr.recurrent_sequence_capacity))
     for name, size in pools:
         if isinstance(size, int) and size < need:
             return f"the {name} holds {size} requests, fewer than active + paused cap = {need}"

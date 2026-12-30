@@ -45,6 +45,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.ssm.kda_prefill_conv 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.ssm.kda_reset_state_rows import (
     kda_reset_state_rows,
 )
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.utils import get_model_extra_attrs
 from tensorrt_llm.functional import AllReduceStrategy
@@ -64,14 +65,22 @@ _BREAK_LAYERS: "weakref.WeakValueDictionary[str, K3DecodeKDA]" = weakref.WeakVal
 def _core_inplace(hidden_states: torch.Tensor, layer_key: str, output: torch.Tensor) -> None:
     """The eager break of a breakable CUDA graph: the layer's core on the step's live attention metadata, into the
     graph-owned ``output``. Replays re-run it with the capture-time tensors and key, so the metadata, which changes
-    every step, is read from the engine's model attributes, never passed."""
+    every step, is read from the engine's model attributes, never passed.
+
+    Clear the unused tail of the post-normalization KDA core before projecting
+    the full graph buffer, whose reused padding may be non-finite. This does
+    not define padding from other graph breaks.
+    """
     attrs = get_model_extra_attrs()
     assert attrs is not None and attrs.get("attention_metadata") is not None, (
         "a breakable CUDA graph's KDA break needs the engine's attention metadata in the model attributes"
     )
     layer = _BREAK_LAYERS.get(layer_key)
     assert layer is not None, f"no live Kimi K3 KDA layer {layer_key}"
-    layer._core(hidden_states, attrs["attention_metadata"](), output=output)
+    metadata = attrs["attention_metadata"]()
+    layer._core(hidden_states, metadata, output=output)
+    if metadata.num_tokens < output.shape[0]:
+        output[metadata.num_tokens :].zero_()
 
 
 class _ConvTaps(nn.Module):
@@ -381,7 +390,9 @@ class K3DecodeKDA(nn.Module):
                 f"{rows} tokens for {num_decodes} generation requests: a verify step, and this target serves no "
                 "speculative decoding"
             )
-            core = self._decode(x, generation_slots, layer_cache, out)
+            core = self._decode(
+                x, generation_slots, layer_cache, out, mamba_metadata=mamba_metadata
+            )
             cores.append(core)
         if output is not None:
             return output
@@ -479,6 +490,7 @@ class K3DecodeKDA(nn.Module):
         slots: torch.Tensor,
         layer_cache,
         output: Optional[torch.Tensor],
+        mamba_metadata=None,
     ) -> torch.Tensor:
         """``ssm/kda_decode`` of one token of each of the step's generation requests after the fused projection
         (the ``[f_a | b] -> f_b`` chain on the auxiliary stream); each slot's conv window and state advance in place."""
@@ -488,24 +500,39 @@ class K3DecodeKDA(nn.Module):
         if output is not None:
             kda_out = output.view(rows, 1, heads, hd)
         else:
-            if self._o_dense is None and not torch.cuda.is_current_stream_capturing():
-                self._o_dense = torch.empty(
-                    max(conv_pool.shape[0], rows),
-                    1,
-                    heads,
-                    hd,
-                    dtype=torch.bfloat16,
-                    device=x2d.device,
-                )
-            if self._o_dense is None:
-                # A capture before any eager decode of this layer: a buffer of the graph's own.
-                kda_out = x2d.new_empty((rows, 1, heads, hd))
+            get_shared = getattr(mamba_metadata, "get_shared_decode_output_buffer", None)
+            if callable(get_shared):
+                shared = get_shared(rows, heads, hd, dtype=torch.bfloat16, device=x2d.device)
+                if shared is None:
+                    kda_out = x2d.new_empty((rows, 1, heads, hd))
+                else:
+                    self._o_dense = shared
+                    kda_out = shared[:rows]
             else:
-                assert self._o_dense.shape[0] >= rows, (
-                    f"KDA decode output buffer holds {self._o_dense.shape[0]} rows but the decode batch is {rows}; "
-                    "reallocating would corrupt previously captured CUDA graphs"
-                )
-                kda_out = self._o_dense[:rows]
+                if self._o_dense is None and not torch.cuda.is_current_stream_capturing():
+                    meta_rows = getattr(mamba_metadata, "max_batch_size", None)
+                    buf_rows = (
+                        max(meta_rows, rows)
+                        if isinstance(meta_rows, int) and meta_rows > 0
+                        else max(conv_pool.shape[0], rows)
+                    )
+                    self._o_dense = torch.empty(
+                        buf_rows,
+                        1,
+                        heads,
+                        hd,
+                        dtype=torch.bfloat16,
+                        device=x2d.device,
+                    )
+                if self._o_dense is None:
+                    # A capture before any eager decode of this layer: a buffer of the graph's own.
+                    kda_out = x2d.new_empty((rows, 1, heads, hd))
+                else:
+                    assert self._o_dense.shape[0] >= rows, (
+                        f"KDA decode output buffer holds {self._o_dense.shape[0]} rows but the decode batch is {rows}; "
+                        "reallocating would corrupt previously captured CUDA graphs"
+                    )
+                    kda_out = self._o_dense[:rows]
         aux_stream = self._projection_aux_stream if rows <= _MULTISTREAM_MAX_ROWS else None
         qkvg, (beta, g) = run_in_parallel(
             lambda: F.linear(x2d, self._qkvg_proj_weight),
@@ -618,5 +645,5 @@ class K3DecodeKDA(nn.Module):
     def _commit_conv_window(layer_cache, slots: torch.Tensor, conv_pool: torch.Tensor) -> None:
         """Keep the replay caches' committed conv window (speculative decoding) equal to the live pool's after a
         prefill or plain decode advanced it; without it the next verify convolves a stale history, silently."""
-        if bool(getattr(layer_cache, "has_kda_replay_caches", False)):
+        if layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             layer_cache.commit_conv_window(slots, conv_pool)

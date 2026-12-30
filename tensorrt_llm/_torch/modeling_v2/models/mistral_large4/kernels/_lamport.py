@@ -1,35 +1,40 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The workspace the TP4 Lamport all-reduce entry is handed.
+# FORKED_FROM: tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/ops/comm/_lamport.py@9d50cf3c65  # noqa: E501
+"""The workspace the TP Lamport all-reduce entries are handed.
 
 The kernel module is `_tp4_allreduce_fused_rms_kernel`, beside this one and
-private to the family. `cute_dsl_allreduce_add_rmsnorm` is the entry that
-launches from the workspace.
+private to the family. `cute_dsl_allreduce_add_rmsnorm`,
+`allreduce_add_rmsnorm_nvfp4` and `allreduce_add2_rmsnorm` launch from this
+workspace.
 
 `build_workspace` compiles four kernels: the pure all-reduce, the all-reduce
 fused with the residual add and RMSNorm (one-shot and two-shot), and the
-one-shot fused form that also emits an NVFP4-quantized norm output. They read
-and write the same symmetric-memory peer buffers and rotate the same device
+one-shot fused form that also emits an NVFP4-quantized norm output; on request
+a fifth, the one-shot fused form whose partial is the sum of two inputs. They
+read and write the same symmetric-memory peer buffers and rotate the same device
 slot counter, so every collective of a forward goes through one
 `LamportWorkspace`, built once at load by `build_workspace`.
-`cute_dsl_allreduce_add_rmsnorm` launches the fused one-shot and two-shot
-kernels; no entry launches the pure or the NVFP4-output one.
 
 The kernel reads its slot from the counter in device memory and advances it
 itself, which is what lets one CUDA graph capture every collective of a
 forward and still rotate slots on replay. The peer buffers are three slots x
 world x the token budget, so every row count up to the budget fits.
 
-Not an entry: it holds what the entry is handed, and no entry owns it.
+`ensure_process_group` is also how a target's own symmetric-memory workspaces
+bring their group up.
+
+Not an entry: it holds what the entries are handed, and no entry owns it.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 
 import cutlass
 import torch
+
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
 from . import _tp4_allreduce_fused_rms_kernel as _ar
 from ._lamport_topology import check_lamport_topology
@@ -67,50 +72,12 @@ def ensure_process_group(rank: int, world: int) -> None:
 
     `symm_mem.rendezvous` needs a process group. The engine's ranks are
     MPI-spawned and TRT-LLM's collectives use their own transport, so there may
-    be none. Three cases, in order:
-
-    * A group is already up (the engine brought one up, or a test launcher
-      did): it has to be this rank in a group of `world`, and is used as is.
-    * The rendezvous address is in the environment (`MASTER_ADDR`,
-      `MASTER_PORT`, `RANK`, `WORLD_SIZE`): the group comes up from it.
-      MPI is not touched.
-    * Otherwise (the engine under MPI): rank 0 draws a free port and the
-      address is broadcast over `MPI.COMM_WORLD`, as TRT-LLM's MegaMoE path
-      does. Only this case needs MPI, so only it checks that `COMM_WORLD` is
-      the TP group.
+    be none. Delegates to `ensure_lamport_torch_distributed`.
     """
-    import torch.distributed as dist
+    from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
+    from tensorrt_llm._torch.distributed.initialization import ensure_lamport_torch_distributed
 
-    if dist.is_initialized():
-        assert dist.get_world_size() == world and dist.get_rank() == rank, (
-            f"the process group is rank {dist.get_rank()} of {dist.get_world_size()}; "
-            f"the collective was built for rank {rank} of {world}"
-        )
-        return
-    if not all(os.environ.get(k) for k in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE")):
-        from mpi4py import MPI
-
-        comm = MPI.COMM_WORLD
-        assert comm.Get_size() == world and comm.Get_rank() == rank, (comm.Get_size(), world)
-        addr = None
-        if rank == 0:
-            import socket
-
-            from tensorrt_llm._torch.disaggregation.native.utils import get_local_ip
-
-            with socket.socket() as sock:
-                sock.bind(("", 0))
-                port = sock.getsockname()[1]
-            addr = (get_local_ip(), port)
-        host, port = comm.bcast(addr, root=0)
-        os.environ["MASTER_ADDR"] = host
-        os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(
-        backend="nccl",
-        rank=rank,
-        world_size=world,
-        device_id=torch.device("cuda", torch.cuda.current_device()),
-    )
+    ensure_lamport_torch_distributed(rank, world, resolve_host=get_local_ip)
 
 
 @dataclass(frozen=True)
@@ -144,10 +111,17 @@ class LamportWorkspace:
     fused: object
     fused_quant: object
     fused_twoshot: object
+    #: The one-shot fused kernel over `input + input2`, or None when not built.
+    fused_add2: object = None
 
 
 def build_workspace(
-    hidden: int, eps: float, max_rows: int, rank: int, world: int
+    hidden: int,
+    eps: float,
+    max_rows: int,
+    rank: int,
+    world: int,
+    add_second_input: bool = False,
 ) -> LamportWorkspace:
     """Bring up the group, pin the peer buffers, agree multicast, compile the kernels.
 
@@ -155,7 +129,8 @@ def build_workspace(
     `max_rows`. Allocates `3 * world * max_rows * hidden` bf16 plus
     `3 * 2 * ceil(max_rows / 4)` int32 two-shot ready flags of symmetric memory per
     rank, and compiles four CuTe DSL kernels (pure, fused, fused+quant, fused two-shot)
-    for this rank on the current device.
+    for this rank on the current device, and with `add_second_input` a fifth, the
+    one-shot fused kernel over two inputs.
     Checks that cross-host ranks can exchange peer memory before their first rendezvous.
 
     The multicast decision is agreed across the group: a rank compiling the multicast
@@ -192,7 +167,13 @@ def build_workspace(
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
     use_mc = bool(agreed.item())
 
-    common = dict(use_ready_flags=False, use_pdl=True)
+    use_pdl = get_env_enable_pdl()
+    common = dict(use_ready_flags=False, use_pdl=use_pdl)
+    # Parallel-wave peer polling + 8-CTA geometry is validated on SM107; keep SM103 on its
+    # baseline fused all-reduce kernel unless SM107 is detected on this device.
+    parallel_poll_kw = (
+        {} if torch.cuda.get_device_capability(dev) == (10, 7) else {"parallel_poll_peers": False}
+    )
     pure = _ar.compile_pure_for_rank(
         rank, world, dev.index, hidden, pdl_release_policy=_PDL_POLICY, **common
     )
@@ -205,6 +186,7 @@ def build_workspace(
         pdl_release_policy=_FUSED_PDL_POLICY,
         prefetch_fused_inputs=True,
         multicast_publish=use_mc,
+        **parallel_poll_kw,
         **_FUSED_OPTIONS,
         **common,
     )
@@ -219,16 +201,35 @@ def build_workspace(
         pdl_release_policy=_FUSED_QUANT_PDL_POLICY,
         prefetch_fused_inputs=True,
         multicast_publish=use_mc,
+        **parallel_poll_kw,
         **_FUSED_OPTIONS,
         **common,
     )
+    # The fused kernel's options and transport over `input + input2`; it interleaves with
+    # the others on the same slots and signal state.
+    fused_add2 = None
+    if add_second_input:
+        fused_add2 = _ar.compile_fused_for_rank(
+            rank,
+            world,
+            dev.index,
+            hidden,
+            eps=eps,
+            pdl_release_policy=_FUSED_PDL_POLICY,
+            prefetch_fused_inputs=True,
+            multicast_publish=use_mc,
+            add_second_input=True,
+            **parallel_poll_kw,
+            **_FUSED_OPTIONS,
+            **common,
+        )
     fused_twoshot = _ar.compile_fused_twoshot_for_rank(
         rank,
         world,
         dev.index,
         hidden,
         eps=eps,
-        use_pdl=True,
+        use_pdl=use_pdl,
         pdl_release_policy=_PDL_POLICY,
     )
     return LamportWorkspace(
@@ -247,6 +248,7 @@ def build_workspace(
         fused=fused,
         fused_quant=fused_quant,
         fused_twoshot=fused_twoshot,
+        fused_add2=fused_add2,
     )
 
 

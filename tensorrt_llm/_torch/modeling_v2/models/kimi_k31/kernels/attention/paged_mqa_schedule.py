@@ -9,10 +9,8 @@ min(s, total % num_sms)``: ``out[s] = (r * n, (w - first unit of r) // n)`` for 
 holding unit ``w``, and ``(R * n, 0)`` past the last unit. This is DeepGEMM's paged MQA logits
 metadata, integer for integer.
 
-One CTA of 1024 threads: each thread sums the units of a contiguous chunk of rows, one block
-scan gives every row its inclusive prefix in shared memory, and threads ``0 .. num_sms`` binary
-search their start unit. Launched with programmatic dependent launch (the lengths come from the
-previous kernel).
+The general schedule scans row chunks in shared memory. On SM103, up to 32 single-column
+lengths fit in warp registers. Both kernels wait for the preceding length update using PDL.
 """
 
 import functools
@@ -22,6 +20,8 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 import torch
+import triton
+import triton.language as tl
 from cutlass import Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -32,6 +32,60 @@ SPLIT_KV = 256
 MAX_ROWS = 16384
 _THREADS = 1024
 _SEARCH_STEPS = (MAX_ROWS + 1).bit_length()
+
+
+@triton.jit
+def _warp_paged_mqa_schedule(
+    lengths, out, row_stride, rows, NUM_SMS: tl.constexpr, CAP_LONG_VERIFY: tl.constexpr
+):
+    lane = tl.arange(0, 32)
+    sm = tl.program_id(0) * 32 + lane
+    tl.extra.cuda.gdc_wait()
+    length = tl.load(lengths + lane.to(tl.int64) * row_stride, lane < rows, 0)
+    tl.extra.cuda.gdc_launch_dependents()
+    # ceil(length / 256), including zero and the largest signed int32 length.
+    prefix = tl.cumsum(((length - 1) >> 8) + 1)
+    total = tl.max(prefix, axis=0)
+    if CAP_LONG_VERIFY:
+        # Work past the active prefix starts at the end sentinel. The score grid retains all CTAs.
+        workers = tl.where(tl.max(length, axis=0) >= 524288, 120, NUM_SMS)
+        slot = tl.minimum(sm, workers)
+    else:
+        workers = NUM_SMS
+        slot = sm
+    quota = total // workers
+    work = slot * quota + tl.minimum(slot, total - quota * workers)
+
+    # Each lane finds its own interval in the same 32 inclusive prefixes.
+    row = tl.full((32,), 0, tl.int32)
+    for shift in tl.static_range(4, -1, -1):
+        step = 1 << shift
+        upper = tl.gather(prefix, row + step - 1, axis=0)
+        row += tl.where(upper <= work, step, 0)
+    first = tl.gather(prefix, (row - 1) & 31, axis=0)
+    split = work - tl.where(row == 0, 0, first)
+    done = work >= total
+    addr = out + sm.to(tl.int64) * 2
+    tl.store(addr, tl.where(done, rows, row), sm <= NUM_SMS)
+    tl.store(addr + 1, tl.where(done, 0, split), sm <= NUM_SMS)
+
+
+def warp_paged_mqa_schedule_into(
+    context_lens: torch.Tensor, num_sms: int, out: torch.Tensor, *, cap_long_verify: bool = False
+) -> torch.Tensor:
+    """Schedule up to one warp of single-column request lengths on SM103."""
+    with torch.cuda.device(context_lens.device):
+        _warp_paged_mqa_schedule[(triton.cdiv(num_sms + 1, 32),)](
+            context_lens,
+            out,
+            context_lens.stride(0),
+            context_lens.shape[0],
+            num_sms,
+            cap_long_verify,
+            num_warps=1,
+            launch_pdl=True,
+        )
+    return out
 
 
 def _asm(res, operands, text, constraints, *, loc=None, ip=None):
@@ -269,4 +323,10 @@ def paged_mqa_schedule_into(
     return out
 
 
-__all__ = ["MAX_ROWS", "SPLIT_KV", "PagedMqaScheduleKernel", "paged_mqa_schedule_into"]
+__all__ = [
+    "MAX_ROWS",
+    "SPLIT_KV",
+    "PagedMqaScheduleKernel",
+    "paged_mqa_schedule_into",
+    "warp_paged_mqa_schedule_into",
+]

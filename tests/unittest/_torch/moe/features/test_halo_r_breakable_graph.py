@@ -48,7 +48,6 @@ import pytest
 import torch
 import torch.distributed as dist
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
@@ -290,6 +289,9 @@ def _run_steps(rank: int) -> list[str]:
         MoeLoadBalancerIterContext,
         maybe_create_moe_load_balancer,
     )
+    from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb.manager import (
+        PerLayerDynamicMoeLoadBalancer,
+    )
     from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
     from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import (
         BreakableCUDAGraphRunner,
@@ -379,6 +381,7 @@ def _run_steps(rank: int) -> list[str]:
             moes.append(moe)
             refs.append(ref)
         layers = [moe.layer_load_balancer for moe in moes]
+        assert isinstance(balancer, PerLayerDynamicMoeLoadBalancer)
         if (balancer.planner, balancer.auxiliary_sms) != ("halo_r", 16):
             errors.append(f"rank {rank}: planner {balancer.planner}, {balancer.auxiliary_sms} SMs")
         records = [_record_routes(layer) for layer in layers]
@@ -699,8 +702,10 @@ def test_halo_r_breakable_cuda_graph(tmp_path: Path) -> None:
     # pytest drops captured output on an exit.
     parent_log = open(tmp_path / "pytest_process.log", "a", buffering=1)
     faulthandler.dump_traceback_later(_WORKER_TIMEOUT_S + 240, exit=True, file=parent_log)
+    from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
+
     # Per-layer dynamic EPLB needs the larger launch queues from CUDA initialization on.
-    executor = MPIPoolExecutor(_EP_SIZE, env={"CUDA_SCALE_LAUNCH_QUEUES": "4x"})
+    executor = create_mpi_pool_executor(_EP_SIZE, env={"CUDA_SCALE_LAUNCH_QUEUES": "4x"})
     finished = False
     futures = []
     try:

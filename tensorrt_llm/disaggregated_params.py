@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -31,6 +32,9 @@ if TYPE_CHECKING:
 class DisaggScheduleStyle(IntEnum):
     CONTEXT_FIRST = 0
     GENERATION_FIRST = 1
+
+
+SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"
 
 
 @dataclass(slots=True, kw_only=True)
@@ -73,10 +77,13 @@ class DisaggregatedParams:
     first_gen_log_probs: Optional[List] = None
     first_gen_logits: Optional[List] = None
     ctx_request_id: Optional[int] = None
-    opaque_state: Optional[bytes] = None
+    opaque_state: Optional[bytes] = field(default=None, repr=False)
     draft_tokens: Optional[List[int]] = None
     # If disagg_request_id is set, both context and generation requests will use it as underlying request id.
     disagg_request_id: Optional[int] = None
+    # Internal one-shot native HTTP admission/cancellation identity. This is
+    # not a transfer-completion receipt or a replacement for the pairing ID.
+    context_cancellation_token: Optional[str] = field(default=None, repr=False)
     ctx_dp_rank: Optional[int] = None
     ctx_info_endpoint: Optional[str] = None
     schedule_style: Optional[DisaggScheduleStyle] = None
@@ -99,6 +106,15 @@ class DisaggregatedParams:
     prompt_embeds: Optional["PromptEmbeds"] = None
 
     def get_context_phase_params(self) -> tllme.ContextPhaseParams:
+        if (
+            isinstance(self.opaque_state, (bytes, bytearray, memoryview))
+            and memoryview(self.opaque_state)[: len(SIGNED_HANDOFF_OPAQUE_MAGIC)].tobytes()
+            == SIGNED_HANDOFF_OPAQUE_MAGIC
+        ):
+            raise ValueError(
+                "SignedHandoff-wrapped opaque_state is only valid for remote gRPC "
+                "disaggregated serving and cannot be passed to native ContextPhaseParams."
+            )
         # Prefer disagg_request_id over ctx_request_id
         request_id = (
             self.disagg_request_id if self.disagg_request_id is not None else self.ctx_request_id
@@ -172,13 +188,11 @@ class DisaggregatedParams:
                     assert len(mm_hash) == 8, "mm_hash must be a list of 8 integers"
                     assert all(isinstance(x, int) for x in mm_hash), "mm_hash must contain integers"
             else:
-                # if user did not provide mm embedding handles, kvcache reuse will be disabled
                 assert len(self.multimodal_embedding_handles) > 0, (
                     "multimodal_embedding_handles must be provided"
                 )
-                vals = np.random.randint(
-                    np.iinfo(np.int32).min, np.iinfo(np.int32).max, size=8, dtype=np.int32
-                ).tolist()
+                # A seeded NumPy generator can repeat a digest for unrelated encoder outputs.
+                vals = np.frombuffer(os.urandom(32), dtype=np.int32).tolist()
                 self.multimodal_hashes = [vals] * len(self.multimodal_embedding_handles)
 
 
@@ -200,10 +214,11 @@ MIN_GLOBAL_ID = 1 << 40
 # Consider GIL being removed in the future, use a lock to protect the counter
 _global_disagg_request_id_lock = threading.Lock()
 _global_disagg_request_id_counter = 0
+_global_disagg_request_id_timestamp_ms = -1
 
 
 def get_global_disagg_request_id(node_id: int, process_id: int = 0) -> int:
-    """A snowflake global disagg request id (does not guarantee monotonicity).
+    """Generate a snowflake identity without repeating it within this process.
 
     Layout: 0(1) | timestamp_ms(39) | node_id(8) | process_id(6) | counter(10).
     node_id identifies the node, process_id the fleet worker process on it -- the
@@ -211,6 +226,7 @@ def get_global_disagg_request_id(node_id: int, process_id: int = 0) -> int:
     """
     global _global_disagg_request_id_lock
     global _global_disagg_request_id_counter
+    global _global_disagg_request_id_timestamp_ms
 
     NODE_ID_SPACE = 1 << DISAGG_NODE_ID_BITS
     PROCESS_ID_SPACE = 1 << DISAGG_PROCESS_ID_BITS
@@ -223,9 +239,15 @@ def get_global_disagg_request_id(node_id: int, process_id: int = 0) -> int:
     if process_id not in range(0, PROCESS_ID_SPACE):
         raise ValueError(f"process_id must be in range [0, {PROCESS_ID_SPACE})")
 
-    timestamp_ms = int(time.monotonic() * 1000) & TIMESTAMP_MASK
     with _global_disagg_request_id_lock:
+        timestamp_ms = max(
+            int(time.monotonic() * 1000) & TIMESTAMP_MASK, _global_disagg_request_id_timestamp_ms
+        )
         counter = _global_disagg_request_id_counter & COUNTER_MASK
+        if counter == 0 and timestamp_ms == _global_disagg_request_id_timestamp_ms:
+            # Logical time advances when a physical millisecond runs out of IDs.
+            timestamp_ms += 1
+        _global_disagg_request_id_timestamp_ms = timestamp_ms
         _global_disagg_request_id_counter += 1
 
     global_id = (
@@ -234,9 +256,9 @@ def get_global_disagg_request_id(node_id: int, process_id: int = 0) -> int:
         | (process_id << DISAGG_COUNTER_BITS)
         | counter
     )
-    # Rotate into [MIN_GLOBAL_ID, MAX_INT64); [0, MIN_GLOBAL_ID) is local-id space.
-    global_id_int64 = global_id % (MAX_INT64 - MIN_GLOBAL_ID) + MIN_GLOBAL_ID
-    return global_id_int64
+    if global_id >= MAX_INT64 - MIN_GLOBAL_ID:
+        raise RuntimeError("Disaggregated request identity space is exhausted")
+    return global_id + MIN_GLOBAL_ID
 
 
 def get_local_request_id(last_id: int) -> int:

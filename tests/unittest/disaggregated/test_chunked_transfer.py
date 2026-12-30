@@ -202,7 +202,7 @@ def _make_projection_sender() -> Sender:
     )
 
     registrar = MagicMock()
-    registrar.self_rank_info = SimpleNamespace(cp_size=1, cp_rank=0)
+    registrar.self_rank_info = SimpleNamespace(cp_size=1, cp_rank=0, dkv_size=1)
     registrar.self_extractor = extractor
     registrar.get_peer_rank_info.return_value = peer_ri
     registrar.get_peer_overlap.return_value = SimpleNamespace(ranks=[0])
@@ -275,9 +275,9 @@ def test_build_kv_write_meta_pairs_holes_by_ordinal():
 def test_final_swa_slice_keeps_the_receivers_complete_active_window():
     """The final SWA transfer is not projected down to the final context chunk."""
     sender = _make_projection_sender()
-    sender._registrar.self_extractor.page_table.layer_groups[0].sliding_window_size = (
-        6 * _PROJECTION_TPB
-    )
+    group = sender._registrar.self_extractor.page_table.layer_groups[0]
+    assert isinstance(group, SimpleNamespace)
+    group.sliding_window_size = 6 * _PROJECTION_TPB
     task = KVSendTask(
         Chunk(
             block_ids_per_layer_groups=[
@@ -330,7 +330,7 @@ def _projection_task_for(start_block: int, end_block: int) -> KVSendTask:
 def test_context_parallelism_is_refused_only_for_a_piece_short_of_the_prompt():
     """The guard only fires for a piece short of the whole prompt; a sole whole-prompt piece passes."""
     sender = _make_projection_sender()
-    sender._registrar.self_rank_info = SimpleNamespace(cp_size=2, cp_rank=0)
+    sender._registrar.self_rank_info = SimpleNamespace(cp_size=2, cp_rank=0, dkv_size=1)
 
     sender._build_kv_write_meta(_projection_task_for(0, 8), _make_projection_req_info())
     with pytest.raises(ValueError, match="context parallelism"):
@@ -890,6 +890,7 @@ def test_pipelined_transfer_rejects_context_parallelism():
         KvCacheTransceiverV2._resolve_pipelined_transfer(transceiver, cache_transceiver_config)
 
 
+@pytest.mark.post_merge
 def test_python_transceiver_rejects_cpp_mamba_cache_manager():
     """Python transceiver requires separate Python-managed Mamba state."""
     from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import create_kv_cache_transceiver
@@ -931,7 +932,7 @@ def test_pipelined_transfer_requires_gen_first_flow() -> None:
     executor._validate_token_id_range = MagicMock()
     executor.sampler.validate_request = MagicMock()
 
-    request = MagicMock(kv_cache_retention_config=None)
+    request = MagicMock(kv_cache_retention_config=None, multimodal_hashes=None)
     request.sampling_config = None
     request.py_beam_width = 1
     request.llm_request_type = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
@@ -957,7 +958,7 @@ def test_pipelined_transfer_requires_chunked_prefill() -> None:
         attn_runtime_features=SimpleNamespace(chunked_prefill=False)
     )
 
-    request = MagicMock(kv_cache_retention_config=None)
+    request = MagicMock(kv_cache_retention_config=None, multimodal_hashes=None)
     request.llm_request_type = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
     request.py_disaggregated_params = SimpleNamespace(
         schedule_style=DisaggScheduleStyle.GENERATION_FIRST
@@ -980,7 +981,7 @@ def test_pipelined_transfer_rejects_pipeline_parallelism_for_context_request() -
     executor.model_engine.attn_runtime_features.chunked_prefill = True
     executor.dist.pp_size = 2
 
-    request = MagicMock(kv_cache_retention_config=None)
+    request = MagicMock(kv_cache_retention_config=None, multimodal_hashes=None)
     request.py_beam_width = 1
     request.llm_request_type = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
     request.py_disaggregated_params = SimpleNamespace(
@@ -1014,7 +1015,7 @@ def test_pipelined_transfer_requires_single_beam_for_context_request() -> None:
     executor.kv_cache_transceiver.pipeline_transfer_enabled = True
     executor.model_engine.attn_runtime_features.chunked_prefill = True
 
-    request = MagicMock(kv_cache_retention_config=None)
+    request = MagicMock(kv_cache_retention_config=None, multimodal_hashes=None)
     request.py_beam_width = 2
     request.llm_request_type = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
     request.is_context_only_request = True
@@ -1038,7 +1039,9 @@ def test_pipelined_transfer_allows_non_disaggregated_request() -> None:
     executor._validate_token_id_range = MagicMock()
     executor.sampler.validate_request = MagicMock()
 
-    request = MagicMock(kv_cache_retention_config=None)
+    request = MagicMock(
+        kv_cache_retention_config=None, py_multimodal_data=None, multimodal_hashes=None
+    )
     request.sampling_config = None
     request.py_beam_width = 1
     request.llm_request_type = LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
@@ -1064,7 +1067,9 @@ def test_pipelined_transfer_allows_generation_only_request() -> None:
     executor._validate_token_id_range = MagicMock()
     executor.sampler.validate_request = MagicMock()
 
-    request = MagicMock(kv_cache_retention_config=None)
+    request = MagicMock(
+        kv_cache_retention_config=None, py_multimodal_data=None, multimodal_hashes=None
+    )
     request.sampling_config = None
     request.py_beam_width = 2
     request.llm_request_type = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY

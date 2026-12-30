@@ -33,6 +33,15 @@ class TestModelingV2MistralLarge4Nvfp4Sm107Tp(_TpTarget):
     """mistral-large-4-nvfp4 / sm_107 / tp, the language model."""
 
     pytestmark = skip_not_sm107
+    LAYOUTS = {
+        **_TpTarget.LAYOUTS,
+        16: dict(
+            tensor_parallel_size=16,
+            moe_tensor_parallel_size=16,
+            moe_expert_parallel_size=1,
+            enable_attention_dp=False,
+        ),
+    }
 
     @pytest.mark.skip_less_device(4)
     def test_gsm8k(self, deployment):

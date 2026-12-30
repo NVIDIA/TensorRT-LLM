@@ -15,6 +15,7 @@
 
 import inspect
 from dataclasses import replace
+from weakref import WeakValueDictionary
 
 import torch
 from packaging.version import Version
@@ -64,10 +65,10 @@ _B12X_CAPABILITIES = MoEStaticCapability(
 )
 
 # Pinned rather than inherited, so a change in the CUTLASS parent cannot
-# retarget these leaves. ``B12xMoEWrapper`` keeps one workspace across calls
-# (FlashInfer caches it by shape even without CUDA graphs) and, with CUDA
-# graphs, returns a view of its output buffer, which ``_SHARED_MOE_OUTPUT_BUF``
-# also shares across layers.
+# retarget these leaves. With CUDA graphs, ``B12xMoEWrapper`` pre-allocates
+# workspace and output buffers per instance; ``_SHARED_B12X_STATIC_WORKSPACE``,
+# ``_SHARED_B12X_DYNAMIC_WORKSPACE``, and ``_SHARED_MOE_OUTPUT_BUF`` share them
+# across layers.
 _B12X_INPUT_REQUIREMENT = MoEInputRequirement(
     routing_scales_dtype=torch.float32, run_moe_reuses_buffers=True
 )
@@ -95,7 +96,26 @@ def _b12x_descriptor(quant: str, doc: str) -> MoEImplDescriptor:
 # scheduler runs the chunks of a multi-chunk forward on one stream and copies
 # every chunk but the last out of it -- the trailing ``torch.cat`` copies that
 # one -- because the leaves declare ``run_moe_reuses_buffers``.
-_SHARED_MOE_OUTPUT_BUF: dict = {}
+# Weak values let live wrappers and any retained output views keep each shared
+# tensor alive, so the pool drops an entry automatically once all strong
+# references are gone.
+_SHARED_MOE_OUTPUT_BUF: WeakValueDictionary[tuple[int, int, torch.dtype, str], torch.Tensor] = (
+    WeakValueDictionary()
+)
+
+# Shared B12x CUDA-graph workspace pools, keyed by
+# (num_local_experts, num_experts, top_k, hidden_size, intermediate_size,
+# max_num_tokens, quant_mode, activation, device). MoE layers execute
+# sequentially on one CUDA stream, so matching layers reuse one static
+# workspace and one dynamic workspace. Weak values release each entry when
+# every owning wrapper is collected.
+_B12xWorkspaceKey = tuple[int, int, int, int, int, int, str, str, str]
+_SHARED_B12X_STATIC_WORKSPACE: WeakValueDictionary[_B12xWorkspaceKey, object] = (
+    WeakValueDictionary()
+)
+_SHARED_B12X_DYNAMIC_WORKSPACE: WeakValueDictionary[_B12xWorkspaceKey, object] = (
+    WeakValueDictionary()
+)
 
 # ActivationType -> b12x activation string. b12x currently exposes "relu2"
 # (Nemotron-style x * relu(x)) and "silu" (SwiGLU-style x * silu(gate)).
@@ -222,6 +242,9 @@ class CuteDslB12xFusedMoEBase:
     ``CuteDslB12xFusedMoE`` names this class, so ``isinstance`` /
     ``issubclass`` against it matches both leaves.
     """
+
+    layer_idx: int | None
+    moe_max_num_tokens: int
 
     #: ``None`` on this family class, which no layer runs on. Each leaf
     #: declares its own; one that did not would get this ``None`` rather than
@@ -352,6 +375,11 @@ class CuteDslB12xFusedMoEBase:
 
         self._b12x_weights: dict | None = None
         self.b12x_wrapper = None
+
+    @property
+    def _b12x_max_num_tokens(self) -> int:
+        """Return the maximum token count that the b12x wrapper must support."""
+        return self.moe_max_num_tokens
 
     def _get_quant_method(self) -> object:
         """The b12x-aware NVFP4 quant method; its ``transform_weights`` attaches
@@ -499,6 +527,11 @@ class FlashinferCutedslNvfp4Impl(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl
     # that might shrink prefill chunk size.
     _PREFILL_VIA_CUTLASS_THRESHOLD = 64
 
+    @property
+    def _b12x_max_num_tokens(self) -> int:
+        """Cap the b12x wrapper capacity below the CUTLASS prefill threshold."""
+        return max(1, min(self.moe_max_num_tokens, self._PREFILL_VIA_CUTLASS_THRESHOLD - 1))
+
     def _route_to_cutlass(self, x) -> bool:
         """Return ``True`` iff this call should take the inherited CUTLASS path.
 
@@ -544,18 +577,15 @@ class FlashinferCutedslNvfp4Impl(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl
             # rejected at the kernel epilogue with "Invalid output type Byte").
             # ``ConfigurableMoE.forward`` always fills ``output_dtype``, so this
             # only narrows the type for anything driving ``run_moe`` without it.
-            _HIGH_PRECISION = {torch.float16, torch.bfloat16, torch.float32}
-            cutlass_output_dtype = ctx.output_dtype
-            if cutlass_output_dtype is None:
+            if ctx.output_dtype is None:
                 cutlass_output_dtype = (
                     ctx.x.dtype
-                    if isinstance(ctx.x, torch.Tensor) and ctx.x.dtype in _HIGH_PRECISION
+                    if isinstance(ctx.x, torch.Tensor)
+                    and ctx.x.dtype in (torch.float16, torch.bfloat16, torch.float32)
                     else torch.bfloat16
                 )
-            return super().run_moe(
-                replace(ctx, output_dtype=cutlass_output_dtype),
-                workspace=workspace,
-            )
+                ctx = replace(ctx, output_dtype=cutlass_output_dtype)
+            return super().run_moe(ctx, workspace=workspace)
         del workspace  # The b12x wrapper allocates its own intermediates.
         return self._run_b12x_decode(ctx)
 

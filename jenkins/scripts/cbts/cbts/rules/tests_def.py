@@ -106,6 +106,11 @@ MODELING_V2_TEST_GROUPS: dict[str, tuple[str, ...]] = {
     "tests/unittest/_torch/modeling_v2/moe/_fp4_moe_test_utils.py": (
         "unittest/_torch/modeling_v2",
     ),
+    "tests/unittest/_torch/visual_gen/multi_gpu/_worker_pool.py": (
+        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/"
+        "test_distributed_transformer_and_vae.py",
+        "unittest/_torch/visual_gen/test_wino_vae_kernels.py",
+    ),
     f"tests/{_K3_TP16_EP1_UNIT_DIR}/ops/moe/_k3_moe_engines.py": (_K3_TP16_EP1_UNIT_DIR,),
     # This GPU-only anchor selects spec without its separately registered CPU siblings.
     f"tests/{_GLM_SM107_UNIT_DIR}/test_modeling_v2_mtp_draft_moe.py": (
@@ -740,7 +745,7 @@ class TestsDefRule(Rule):
                     continue
                 # conftest / __init__ / helper / data can carry shared pytest
                 # state. Leave them unclaimed for coverage's AST dependency
-                # checks; shared fixture/hook/state changes still fall back.
+                # checks and package sanity for shared fixtures, hooks and state.
                 out_of_namespace.add(git_path)
                 continue
             handled.add(git_path)
@@ -766,18 +771,18 @@ class TestsDefRule(Rule):
                     if yaml_path is not None
                     else []
                 )
-                whole_file = anchors == [yaml_path]
+                include_group = anchors == [yaml_path]
                 # Package-file anchors keep directory scopes at their own level.
                 group_anchors = [
                     path if path.endswith(".py") else f"{path}/__init__.py"
                     for path in MODELING_V2_TEST_GROUPS.get(git_path, ())
                 ]
-                if whole_file:
+                if include_group:
                     anchors = list(dict.fromkeys([*anchors, *group_anchors]))
                 file_bf, _ = lookup_paths_into_block_filters(
                     self.yaml_index, [*anchors, *importer_anchors]
                 )
-                if group_anchors and not whole_file:
+                if group_anchors and not include_group:
                     group_bf, _ = lookup_paths_into_block_filters(self.yaml_index, group_anchors)
                     for key, prefixes in group_bf.items():
                         # A scoped anchor still runs a whole registered directory. Keep

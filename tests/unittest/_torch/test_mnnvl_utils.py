@@ -228,6 +228,7 @@ def test_topology_probe_initializes_nvml() -> None:
         ),
         patch(
             "tensorrt_llm._torch.distributed.mnnvl_memory.pynvml.nvmlDeviceGetCount",
+            # pyrefly: ignore [missing-attribute]
             side_effect=[pynvml.NVMLError_Uninitialized(), 1],
         ),
         patch("tensorrt_llm._torch.distributed.mnnvl_memory.pynvml.nvmlInit") as mock_nvml_init,
@@ -286,6 +287,7 @@ def test_support_nvlink_ignores_indices_past_the_gpu_link_count(
 
     def link_state(handle, link_idx):
         if link_idx >= physical_links:
+            # pyrefly: ignore [missing-attribute]
             raise pynvml.NVMLError_NotSupported()
         return True
 
@@ -314,6 +316,7 @@ def test_support_nvlink_rejects_a_down_link_inside_the_gpu_range(
 
     def link_state(handle, link_idx):
         if link_idx >= physical_links:
+            # pyrefly: ignore [missing-attribute]
             raise pynvml.NVMLError_NotSupported()
         return link_idx != 3
 
@@ -344,6 +347,7 @@ def test_support_nvlink_keeps_probing_after_a_rejected_index(
 
     def link_state(handle, link_idx):
         if link_idx == rejected_link or link_idx >= physical_links:
+            # pyrefly: ignore [missing-attribute]
             raise pynvml.NVMLError_NotSupported()
         return link_idx != down_link
 

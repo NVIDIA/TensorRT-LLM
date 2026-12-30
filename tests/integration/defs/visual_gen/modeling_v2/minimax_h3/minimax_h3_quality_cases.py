@@ -15,9 +15,9 @@
 
 """Real-checkpoint release, quality and parallelism cases for MiniMax-H3 V2."""
 
-import os
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import diffusers
 import lpips as lpips_package
@@ -25,8 +25,7 @@ import pytest
 import torch
 from diffusers import ModularPipeline
 from PIL import Image
-from test_common.llm_data import get_checkpoint
-from test_common.visual_gen.h3_loading import load_default_h3_visual_gen
+from test_common.visual_gen.h3_loading import load_default_h3_visual_gen, minimax_h3_checkpoint_path
 
 from defs.examples.visual_gen.visual_gen_test_utils import (
     _cleanup_cuda,
@@ -37,6 +36,7 @@ from tensorrt_llm import VisualGenParams
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import _peer_atomics_error
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -115,13 +115,6 @@ def _full_cuda_memory_budget() -> Iterator[None]:
         torch.cuda.set_per_process_memory_fraction(previous_fraction, device)
 
 
-def _minimax_h3_checkpoint_path() -> str:
-    override = os.environ.get("MINIMAX_H3_CHECKPOINT")
-    if override and not Path(override).is_dir():
-        raise FileNotFoundError(override)
-    return override or get_checkpoint("MiniMax-H3")
-
-
 def _generate_diffusers_reference(
     checkpoint_path: str,
     keyframes: list[Image.Image],
@@ -134,7 +127,11 @@ def _generate_diffusers_reference(
         local_files_only=True,
     )
     pipeline.load_components(
-        dtype={"default": torch.bfloat16, "vae": torch.float32, "audio_vae": torch.float32}
+        dtype={
+            "default": torch.bfloat16,
+            "vae": torch.float32,
+            "audio_vae": torch.float32,
+        }
         if references
         else torch.bfloat16,
         pretrained_model_name_or_path=checkpoint_path,
@@ -201,7 +198,7 @@ def _mean_lpips_distance(
 
 def check_released_transformer_loads_and_runs() -> None:
     """Load every released transformer tensor and compile all model layers."""
-    checkpoint_path = _minimax_h3_checkpoint_path()
+    checkpoint_path = minimax_h3_checkpoint_path()
     _disable_inductor_compile_worker_quiesce()
     pipeline = PipelineLoader(
         VisualGenArgs(
@@ -273,7 +270,7 @@ def check_released_transformer_loads_and_runs() -> None:
 
 def check_released_transformer_dynamic_quant_compile_smoke(quant_algo: str) -> None:
     """Dynamically quantize the released BF16 weights and run compiled H3."""
-    checkpoint_path = _minimax_h3_checkpoint_path()
+    checkpoint_path = minimax_h3_checkpoint_path()
     _disable_inductor_compile_worker_quiesce()
     pipeline = PipelineLoader(
         VisualGenArgs(
@@ -354,7 +351,7 @@ def check_released_transformer_dynamic_quant_compile_smoke(quant_algo: str) -> N
 
 def check_released_pipeline_smoke() -> None:
     """Load all components and execute both T2VA and first/last-frame FL2VA."""
-    checkpoint_path = _minimax_h3_checkpoint_path()
+    checkpoint_path = minimax_h3_checkpoint_path()
     _disable_inductor_compile_worker_quiesce()
     pipeline = PipelineLoader(
         VisualGenArgs(
@@ -419,7 +416,7 @@ def check_released_pipeline_smoke() -> None:
 
 def check_public_visual_gen_api_smoke() -> None:
     """Generate joint video/audio through the public VisualGen executor API."""
-    checkpoint_path = _minimax_h3_checkpoint_path()
+    checkpoint_path = minimax_h3_checkpoint_path()
     _disable_inductor_compile_worker_quiesce()
     visual_gen = load_default_h3_visual_gen(
         VisualGenArgs(
@@ -453,6 +450,32 @@ def check_public_visual_gen_api_smoke() -> None:
         assert torch.isfinite(output.audio).all()
         assert output.frame_rate == 24.0
         assert output.audio_sample_rate == 32000
+
+        from tensorrt_llm.evaluate.visual_gen.rmse import save_latents, score_latent_files
+
+        latent_params = VisualGenParams(
+            seed=MINIMAX_H3_SEED,
+            height=128,
+            width=128,
+            num_frames=MINIMAX_H3_SMOKE_NUM_FRAMES,
+            frame_rate=24.0,
+            num_inference_steps=2,
+            extra_params={"output_type": "latent"},
+        )
+        latent = visual_gen.generate(
+            inputs=["A red fox walking through snow"], params=latent_params
+        )[0]
+        assert latent.error is None
+        assert latent.video.ndim == 2 and latent.video.is_floating_point()
+        assert isinstance(latent.audio, torch.Tensor)
+        assert latent.frame_rate is None
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "latent.safetensors"
+            save_latents(latent, path, latent_params)
+            assert score_latent_files(path, path) == {
+                "video_latent_rmse": 0.0,
+                "audio_latent_rmse": 0.0,
+            }
     finally:
         visual_gen.shutdown()
         del visual_gen
@@ -466,7 +489,7 @@ def check_diffusers_lpips_and_audio_reference(
     _full_cuda_memory_budget: None,
 ) -> None:
     """Gate both supported tasks against a fresh Diffusers reference."""
-    checkpoint_path = _minimax_h3_checkpoint_path()
+    checkpoint_path = minimax_h3_checkpoint_path()
     _disable_inductor_compile_worker_quiesce()
     keyframes = (
         [Image.new("RGB", (128, 128), "navy"), Image.new("RGB", (128, 128), "orange")]
@@ -550,6 +573,7 @@ def check_diffusers_lpips_and_audio_reference(
 
 
 MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD = 0.30
+MINIMAX_H3_CE_NATIVE_LPIPS_THRESHOLD = 0.05
 
 
 def check_text_encoder_tp_lpips(tmp_path, monkeypatch, world_size):
@@ -557,12 +581,15 @@ def check_text_encoder_tp_lpips(tmp_path, monkeypatch, world_size):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"Requires {world_size} CUDA GPUs")
     monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
-    checkpoint = _minimax_h3_checkpoint_path()
+    checkpoint = minimax_h3_checkpoint_path()
     videos, audios = [], []
     for encoder_tp in (1, 2):
         args = VisualGenArgs(
             model=checkpoint,
-            parallel_config={"ulysses_size": world_size, "text_encoder_tp_size": encoder_tp},
+            parallel_config={
+                "ulysses_size": world_size,
+                "text_encoder_tp_size": encoder_tp,
+            },
             attention_config={"backend": "VANILLA"},
             torch_compile_config={"enable": False},
             cuda_graph_config={"enable": False},
@@ -574,7 +601,11 @@ def check_text_encoder_tp_lpips(tmp_path, monkeypatch, world_size):
             output = engine.generate(
                 inputs="A woman smiles and waves in a sunlit park, with birds chirping.",
                 params=VisualGenParams(
-                    height=128, width=128, num_frames=124, num_inference_steps=4, seed=42
+                    height=128,
+                    width=128,
+                    num_frames=124,
+                    num_inference_steps=4,
+                    seed=42,
                 ),
             )
             video = torch.as_tensor(output.video).cpu()
@@ -600,22 +631,59 @@ def check_text_encoder_tp_lpips(tmp_path, monkeypatch, world_size):
     assert audio_score < MINIMAX_H3_AUDIO_LOG_STFT_THRESHOLD
 
 
+def _can_run_ulysses_ce(world_size: int) -> bool:
+    devices = [torch.cuda.get_device_properties(rank) for rank in range(world_size)]
+    gpu_specs = {(device.major, device.minor, device.multi_processor_count) for device in devices}
+    if len(gpu_specs) != 1 or (devices[0].major, devices[0].minor) not in ((10, 0), (10, 3)):
+        return False
+    if any(
+        not torch.cuda.can_device_access_peer(src, dst)
+        for src in range(world_size)
+        for dst in range(world_size)
+        if src != dst
+    ):
+        return False
+    member_ids = [str(device.uuid) for device in devices]
+    for rank in range(world_size):
+        with torch.cuda.device(rank):
+            reason = _peer_atomics_error(member_ids)
+            if reason.startswith("native peer atomics unavailable"):
+                return False
+            if reason:
+                pytest.fail(f"Cannot check Ulysses CE peer atomics: {reason}")
+    return True
+
+
 def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
-    """Compare real Ulysses + tiled VAE collectives with a fresh one-GPU baseline."""
+    """Compare native and eligible head-group CE Ulysses with a one-GPU baseline."""
     if torch.cuda.device_count() < ulysses_size:
         pytest.skip(f"Requires {ulysses_size} CUDA GPUs")
     prompt = "A woman smiles and waves in a sunlit park, with birds chirping."
+    configurations = [
+        (1, 1, None),
+        (ulysses_size, 1, None),
+        (ulysses_size, vae_size, None),
+    ]
+    if (ulysses_size, vae_size, backend) == (2, 2, "VANILLA") and _can_run_ulysses_ce(2):
+        configurations.append((ulysses_size, vae_size, "14,14"))
     videos, audios = [], []
-    for size, decode_size in ((1, 1), (ulysses_size, 1), (ulysses_size, vae_size)):
+    for size, decode_size, head_plan in configurations:
+        parallel_config: dict[str, int | str] = {
+            "ulysses_size": size,
+            "parallel_vae_size": decode_size,
+        }
+        if head_plan is not None:
+            parallel_config["ulysses_head_plan"] = head_plan
         args = VisualGenArgs(
-            model=_minimax_h3_checkpoint_path(),
-            parallel_config={"ulysses_size": size, "parallel_vae_size": decode_size},
+            model=minimax_h3_checkpoint_path(),
+            parallel_config=parallel_config,
             attention_config={"backend": backend},
             torch_compile_config={"enable": True},
             cuda_graph_config={"enable": False},
             compilation_config={"skip_warmup": True},
         )
-        engine = load_default_h3_visual_gen(args)
+        ce_marker_dir = tmp_path / "h3_ce_worker_markers" if head_plan is not None else None
+        engine = load_default_h3_visual_gen(args, ce_marker_dir=ce_marker_dir)
         try:
             assert engine.default_params.num_inference_steps == 50
             output = engine.generate(
@@ -628,6 +696,12 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
                     seed=42,
                 ),
             )
+            if ce_marker_dir is not None:
+                observed_ranks = {int(path.name) for path in ce_marker_dir.iterdir()}
+                assert observed_ranks == set(range(args.parallel_config.n_workers)), (
+                    "The H3 generation did not complete a Ulysses CE exchange on every rank: "
+                    f"observed {observed_ranks}"
+                )
             video = torch.as_tensor(output.video).cpu()
             if video.ndim == 4:
                 video = video.unsqueeze(0)
@@ -636,7 +710,7 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
             assert torch.isfinite(torch.as_tensor(output.audio)).all()
             torch.save(
                 {"video": video, "audio": output.audio},
-                tmp_path / f"h3_ulysses{size}_vae{decode_size}.pt",
+                tmp_path / f"h3_ulysses{size}_vae{decode_size}{'_ce' if head_plan else ''}.pt",
             )
             videos.append(video)
             audios.append(torch.as_tensor(output.audio).cpu())
@@ -647,10 +721,11 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
     # level. Audio takes no tile batching and stays exact.
     torch.testing.assert_close(videos[2], videos[1], atol=1, rtol=0)
     torch.testing.assert_close(audios[2], audios[1])
-    for decode_size, audio in zip((1, vae_size), audios[1:]):
+    for (_, decode_size, head_plan), audio in zip(configurations[1:], audios[1:]):
         audio_score = _multi_resolution_log_stft_distance(audio, audios[0])
         print(
-            f"H3 Ulysses={ulysses_size} + parallel_vae_size={decode_size} vs single GPU: "
+            f"H3 Ulysses={ulysses_size} + parallel_vae_size={decode_size} "
+            f"+ head_plan={head_plan} vs single GPU: "
             f"audio log-STFT={audio_score:.6f}"
         )
         assert audio_score < MINIMAX_H3_AUDIO_LOG_STFT_THRESHOLD, (
@@ -658,14 +733,24 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
             f">= {MINIMAX_H3_AUDIO_LOG_STFT_THRESHOLD}"
         )
     reference = videos[0].permute(0, 1, 4, 2, 3).float().div(255)
-    score = _mean_lpips_distance(videos[2], reference)
-    print(
-        f"H3 Ulysses={ulysses_size} + parallel_vae_size={vae_size} vs single GPU: mean LPIPS={score:.6f}"
-    )
-    assert score < MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD, (
-        f"H3 parallelism changed output: mean LPIPS={score:.6f} "
-        f">= {MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD}"
-    )
+    for (_, _, head_plan), video in zip(configurations[2:], videos[2:]):
+        score = _mean_lpips_distance(video, reference)
+        print(
+            f"H3 Ulysses={ulysses_size} + parallel_vae_size={vae_size} "
+            f"+ head_plan={head_plan} vs single GPU: mean LPIPS={score:.6f}"
+        )
+        assert score < MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD, (
+            f"H3 parallelism changed output: mean LPIPS={score:.6f} "
+            f">= {MINIMAX_H3_MULTI_GPU_LPIPS_THRESHOLD}"
+        )
+    if configurations[-1][2] is not None:
+        native = videos[2].permute(0, 1, 4, 2, 3).float().div(255)
+        ce_native_score = _mean_lpips_distance(videos[3], native)
+        print(f"H3 head-group CE vs native Ulysses: mean LPIPS={ce_native_score:.6f}")
+        assert ce_native_score < MINIMAX_H3_CE_NATIVE_LPIPS_THRESHOLD, (
+            f"H3 CE changed native Ulysses output: mean LPIPS={ce_native_score:.6f} "
+            f">= {MINIMAX_H3_CE_NATIVE_LPIPS_THRESHOLD}"
+        )
 
 
 def check_tp2_example_lpips(tmp_path):
@@ -675,7 +760,7 @@ def check_tp2_example_lpips(tmp_path):
     config_path = (
         Path(__file__).resolve().parents[6] / "examples/visual_gen/configs/minimax-h3-bf16-tp2.yaml"
     )
-    model = _minimax_h3_checkpoint_path()
+    model = minimax_h3_checkpoint_path()
     prompt = "A woman smiles and waves in a sunlit park, with birds chirping."
     videos, audios = [], []
     for tp_size in (1, 2):

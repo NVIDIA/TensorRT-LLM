@@ -31,6 +31,8 @@ __extra_import_path__ = ["~/tests/scripts/perf-sanity/cache_transceiver_precheck
 import precheck_config as pcfg
 import run_precheck as rp
 
+pytestmark = pytest.mark.cpu_only
+
 _PRECHECK_DIR = os.path.dirname(os.path.abspath(pcfg.__file__))
 
 
@@ -980,7 +982,11 @@ class TestMultiPeerOrchestration:
 
         args = types.SimpleNamespace(server_idx=server_idx, work_dir=work_dir)
         side = pcfg.side_plan(plan, role)
-        runner = rp.PrecheckRunner(args, plan, side, self._FakeComm())
+
+        class RecordingRunner(rp.PrecheckRunner):
+            _calls: dict[str, int]
+
+        runner = RecordingRunner(args, plan, side, self._FakeComm())
 
         calls = {"waves": 0}
 

@@ -28,13 +28,39 @@ if TYPE_CHECKING:
 def _get_indexer_k_cache_bytes_per_token(
     index_head_dim: int, quant_block_size: int, indexer_k_dtype: str
 ) -> int:
-    """Return the raw indexer K-cache footprint for one token: the FP8 keys (one byte per element) and
-    their 4-byte scale word(s) (one FP32 per 128 values)."""
-    if indexer_k_dtype != "fp8":
-        raise ValueError(f"the Kimi K3.1 DSA indexer takes FP8 index keys, got {indexer_k_dtype!r}")
-    data_bytes = index_head_dim
+    """Return the raw indexer K-cache footprint for one token: the FP8/FP4 keys and
+    their 4-byte scale word(s) (one FP32 per 128 values for FP8, four packed UE8M0 bytes for FP4)."""
+    if indexer_k_dtype not in ("fp8", "fp4"):
+        raise ValueError(
+            f"the Kimi K3.1 DSA indexer takes FP8 or FP4 index keys, got {indexer_k_dtype!r}"
+        )
+    data_bytes = index_head_dim // 2 if indexer_k_dtype == "fp4" else index_head_dim
     scale_bytes = index_head_dim // quant_block_size * 4
     return data_bytes + scale_bytes
+
+
+def _count_local_indexer_layers(
+    model_config: ModelConfig,
+    mapping: Mapping,
+    num_layers: Optional[int] = None,
+) -> int:
+    """Count local MLA/indexer layers on this PP rank, honoring hybrid pp_partition over all layers."""
+    if num_layers is not None:
+        return max(num_layers, 1)
+    pretrained = getattr(model_config, "pretrained_config", None)
+    text = getattr(pretrained, "text_config", None) or pretrained
+    num_hidden = getattr(text, "num_hidden_layers", None)
+    linear_cfg = getattr(text, "linear_attn_config", None)
+    if (
+        isinstance(num_hidden, int)
+        and num_hidden > 0
+        and isinstance(linear_cfg, dict)
+        and linear_cfg.get("full_attn_layers") is not None
+    ):
+        mla_0based = {int(layer) - 1 for layer in linear_cfg["full_attn_layers"]}
+        pp_layers = mapping.pp_layers(num_hidden)
+        return sum(1 for layer_idx in pp_layers if layer_idx in mla_0based)
+    return KVCacheManager._resolve_num_attention_layers(model_config, mapping, num_layers)
 
 
 def _get_indexer_k_cache_size_per_token(
@@ -52,9 +78,7 @@ def _get_indexer_k_cache_size_per_token(
     if not isinstance(sparse_params, K31DSAParams):
         raise ValueError("DSA cache requires DSA sparse parameters")
 
-    num_attention_layers = KVCacheManager._resolve_num_attention_layers(
-        model_config, mapping, num_layers
-    )
+    num_attention_layers = _count_local_indexer_layers(model_config, mapping, num_layers)
     bytes_per_layer = _get_indexer_k_cache_bytes_per_token(
         sparse_params.index_head_dim, 128, sparse_params.indexer_k_dtype
     )

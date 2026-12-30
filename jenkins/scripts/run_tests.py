@@ -26,6 +26,7 @@ import shlex
 import sys
 import time
 import traceback
+from pathlib import Path
 
 # ci_test_runner and test_rerun live next to this script; import them from here
 # even when Python does not put the script's directory on sys.path (-P).
@@ -34,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ci_test_runner import SetupError  # noqa: E402
 from ci_test_runner.commands import append_target_files  # noqa: E402
 from ci_test_runner.console import format_duration, print_banner  # noqa: E402
+from ci_test_runner.durations import stage_family, write_stage_durations  # noqa: E402
 from ci_test_runner.execution import (  # noqa: E402
     RunOutcome,
     run_isolated_tests,
@@ -42,9 +44,11 @@ from ci_test_runner.execution import (  # noqa: E402
 )
 from ci_test_runner.render import render_test_list  # noqa: E402
 from ci_test_runner.results import (  # noqa: E402
+    count_xml_results,
     create_cbts_empty_results_xml,
     create_empty_results_xml,
     merge_results,
+    print_xml_failure_summary,
 )
 from test_rerun import load_rerun_policy  # noqa: E402
 
@@ -57,6 +61,24 @@ EXIT_INTERNAL_ERROR = 3
 # Failures that were never rerun: unfinished (crashed/timed out) tests, or tests
 # the stage's rerun policy (jenkins/config/rerun_policy.yml) does not rerun.
 EXIT_TESTS_NOT_RERUN = 4
+
+
+def _find_xml_failures(output_dir: str) -> list[tuple[str, int]]:
+    """Return sorted ``(xml_path, failed_count)`` pairs for failing stage JUnit XMLs."""
+    result_dir = Path(output_dir)
+    if not result_dir.is_dir():
+        return []
+    paths = sorted(
+        set(result_dir.glob("results*.xml"))
+        | set(result_dir.glob("moe-results-sub-unittests-*.xml"))
+    )
+    failing = []
+    for path in paths:
+        if path.is_file():
+            _, failed = count_xml_results(str(path))
+            if failed > 0:
+                failing.append((str(path), failed))
+    return failing
 
 
 def parse_args(argv=None):
@@ -85,7 +107,8 @@ def parse_args(argv=None):
         "--durations-path",
         default=None,
         help="Path to per-cluster .test_durations file for least_duration splitting. "
-        "Overrides the default .test_durations when set.",
+        "Overrides the default .test_durations when set; the durations .test_durations_by_stage "
+        "records for the stage's family take precedence over both.",
     )
     return parser.parse_args(argv)
 
@@ -106,14 +129,32 @@ def run(args):
     if not collection_targets and "-CPP-" in stage_name:
         collection_targets = [os.path.join(working_dir, "cpp")]
 
+    durations_path = args.durations_path
+    follower_factor = None
+    stage_durations, recorded, listed = write_stage_durations(
+        working_dir, stage_name, args.durations_path, output_dir, args.test_db_list
+    )
+    if stage_durations:
+        print(
+            f"Balancing shards by the durations stage family {stage_family(stage_name)} "
+            f"recorded for {recorded} of its {listed} tests"
+        )
+        durations_path = stage_durations
+        # These durations come from the family's own runs, in which a test that follows a test of
+        # its model in its shard already ran after it, so the split counts it at its recorded time.
+        follower_factor = 1.0
+
     regular_list, isolate_list, regular_count, isolate_count, cbts_empty = render_test_list(
         args.test_db_list,
         working_dir,
         args.splits,
         args.group,
-        args.durations_path,
+        durations_path,
         collection_targets,
         output_dir=output_dir,
+        # Every single-node stage keeps the tests of one model in one shard, back to back.
+        split_by_model=True,
+        follower_factor=follower_factor,
     )
     if regular_count == 0 and isolate_count == 0:
         if cbts_empty:
@@ -191,6 +232,14 @@ def run(args):
             "policy (the rerun list log says why), please check the test report."
         )
         return EXIT_TESTS_NOT_RERUN
+    failing_xmls = _find_xml_failures(output_dir)
+    if failing_xmls:
+        print("  Result          : FAILED")
+        print("\nFinal JUnit XML report(s) contain failing tests despite zero pytest exit status:")
+        for xml_path, failed_count in failing_xmls:
+            print(f"  - {os.path.basename(xml_path)} ({failed_count} failed)")
+            print_xml_failure_summary(xml_path)
+        return EXIT_TESTS_FAILED
     print("  Result          : PASSED")
     print("\nAll tests passed.")
     return 0
