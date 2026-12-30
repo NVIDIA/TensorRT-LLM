@@ -91,6 +91,7 @@ GpuCacheTierConfig = _cpp.GpuCacheTierConfig
 ExpandedBuffer = _cpp.ExpandedBuffer
 HalfOpenRange = _cpp.HalfOpenRange
 HostCacheTierConfig = _cpp.HostCacheTierConfig
+HostHeadroomSnapshot = _cpp.HostHeadroomSnapshot
 HostMemBackingConfig = _cpp.HostMemBackingConfig
 live_slab_bytes = _cpp.live_slab_bytes
 HostOOMError = _cpp.HostOOMError
@@ -260,6 +261,7 @@ __all__ = [
     "GpuCacheTierConfig",
     "HalfOpenRange",
     "HostCacheTierConfig",
+    "HostHeadroomSnapshot",
     "HostMemBackingConfig",
     "live_slab_bytes",
     "IKvCacheColdPageCodec",

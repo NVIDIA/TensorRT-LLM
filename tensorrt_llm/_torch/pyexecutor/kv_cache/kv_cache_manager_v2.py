@@ -183,6 +183,13 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
+from .disk_reserve_calibration import (
+    InitialDiskReserveParams,
+    check_host_headroom_gate,
+    compute_initial_disk_reserve_params,
+    has_static_disk_onboard_override,
+    is_disk_auto_calibrate_enabled,
+)
 from .dkv import Dkv, PeerRegion, make_dkv, map_peer_regions
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
@@ -3249,6 +3256,12 @@ class KVCacheManagerV2(BaseResourceManager):
     # at run time when a transfer or their donor fails (see can_evict).
     _can_evict: bool = False
     _only_remote_below_gpu: bool = False
+    # Disk-reserve auto-calibration parameters; populated in __init__ when opt-in calibration runs.
+    _disk_auto_calibrate_params: Optional[InitialDiskReserveParams] = None
+    _disk_evict_floor_bytes: int = 0
+    _disk_evict_floor_fraction: float = 0.0
+    _disk_onboard_share: Optional[float] = None
+    _disk_max_pending_write_bytes: Optional[int] = None
     # Host history pages the smallest rank's pool has for requests once dummy
     # requests are set aside, the most one request can be given; None when no
     # rank offloads sparse history.
@@ -4272,27 +4285,75 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
         self._donation_prefers_gpu_node = host_tier_numa_node is None
+        self._disk_auto_calibrate_params = None
+        self._disk_evict_floor_bytes = 0
+        self._disk_evict_floor_fraction = 0.0
+        self._disk_onboard_share = None
+        self._disk_max_pending_write_bytes = None
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
             disk_cache_path = kv_cache_config.disk_cache_path
             assert disk_cache_path is not None
             _check_disk_tier_space(disk_cache_path, int(disk_cache_size), mapping)
-            cache_tiers.append(
-                DiskCacheTierConfig(
-                    quota=int(disk_cache_size),
-                    path=disk_cache_path,
-                    num_io_threads=kv_cache_config.disk_io_threads,
-                    keep_copy_after_restore=kv_cache_config.disk_keep_copy_after_restore,
-                    write_through=kv_cache_config.disk_write_through,
-                    protected_copy_fraction=kv_cache_config.disk_protected_copy_fraction,
+            write_through = bool(kv_cache_config.disk_write_through)
+            lock_step_disk_io = bool(getattr(self, "_lock_step_disk_io", False))
+            explicit_reserve = float(getattr(kv_cache_config, "disk_host_reserve_fraction", 0.0))
+            calib_params: Optional[InitialDiskReserveParams] = None
+            if (
+                is_disk_auto_calibrate_enabled()
+                and not lock_step_disk_io
+                and host_quota > 0
+                and kv_cache_config.disk_io_threads > 0
+                and explicit_reserve <= 0.0
+                and not has_static_disk_onboard_override()
+            ):
+                bytes_per_token = 0.0
+                try:
+                    bytes_per_token = float(self.get_cache_bytes_per_token())
+                except Exception:
+                    bytes_per_token = 0.0
+                max_tokens = int(self.max_num_tokens) if self.max_num_tokens is not None else 0
+                calib_params = compute_initial_disk_reserve_params(
+                    host_quota_bytes=int(host_quota),
+                    max_num_tokens=max_tokens,
+                    bytes_per_token=bytes_per_token,
+                    disk_prefetch_num_reqs=int(kv_cache_config.disk_prefetch_num_reqs),
+                    write_through=write_through,
                 )
+                self._disk_auto_calibrate_params = calib_params
+                self._disk_evict_floor_bytes = calib_params.evict_floor_bytes
+                self._disk_evict_floor_fraction = calib_params.evict_floor_fraction
+                self._disk_onboard_share = calib_params.onboard_share
+                self._disk_max_pending_write_bytes = calib_params.max_pending_write_bytes
+                self._host_reserve_fraction = calib_params.reserve_fraction
+            disk_tier_kwargs: dict[str, Any] = {
+                "quota": int(disk_cache_size),
+                "path": disk_cache_path,
+                "num_io_threads": kv_cache_config.disk_io_threads,
+                "keep_copy_after_restore": kv_cache_config.disk_keep_copy_after_restore,
+                "write_through": write_through,
+                "protected_copy_fraction": kv_cache_config.disk_protected_copy_fraction,
+            }
+            if calib_params is not None:
+                disk_tier_kwargs["host_reserve_fraction"] = calib_params.reserve_fraction
+                disk_tier_kwargs["max_pending_write_bytes"] = calib_params.max_pending_write_bytes
+            cache_tiers.append(DiskCacheTierConfig(**disk_tier_kwargs))
+            calib_log = (
+                f", auto_calibrate=(reserve={calib_params.reserve_fraction:.3f}, "
+                f"onboard_share={calib_params.onboard_share:.3f}, "
+                f"evict_floor={calib_params.evict_floor_bytes / (1 << 30):.2f}GiB/"
+                f"{calib_params.evict_floor_fraction:.3f}, "
+                f"max_pending_write={calib_params.max_pending_write_bytes / (1 << 30):.2f}GiB)"
+                if calib_params is not None
+                else ""
             )
             logger.info(
                 f"KV cache manager v2 disk cache quota set to {disk_cache_size / (1 << 30):.2f}GiB "
                 f"at {disk_cache_path} (io_threads={kv_cache_config.disk_io_threads}, "
                 f"keep_copy_after_restore={kv_cache_config.disk_keep_copy_after_restore}, "
-                f"write_through={kv_cache_config.disk_write_through}, "
-                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction})"
+                f"write_through={write_through}, "
+                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction}"
+                f"{calib_log})"
             )
         if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
             try:
@@ -16044,6 +16105,79 @@ class KVCacheManagerV2(BaseResourceManager):
             return scope.finish()
         finally:
             self._fhr_keep_cache_scope = None
+
+    def _resolve_disk_onboard_share(self) -> float:
+        """Return the active reserve share allocated to context onboarding."""
+        env_share = os.environ.get("TLLM_KV_ONBOARD_RESERVE_SHARE")
+        if env_share is not None and env_share.strip() != "":
+            try:
+                val = float(env_share)
+            except ValueError:
+                pass
+            else:
+                if 0.0 < val <= 1.0:
+                    return val
+        calibrated = getattr(self, "_disk_onboard_share", None)
+        if (
+            isinstance(calibrated, (int, float))
+            and not isinstance(calibrated, bool)
+            and 0.0 < float(calibrated) <= 1.0
+        ):
+            return float(calibrated)
+        return 1.0
+
+    def _use_host_headroom_gate(self) -> bool:
+        """Return whether real host headroom gating applies to context disk onboarding."""
+        if not is_disk_auto_calibrate_enabled():
+            return False
+        if bool(getattr(self, "_lock_step_disk_io", False)):
+            return False
+        if getattr(self, "_context_onboard_byte_budget", None) is not None:
+            return False
+        if has_static_disk_onboard_override():
+            return False
+        return True
+
+    def can_fit_context_onboard_bytes(self, req: LlmRequest) -> bool:
+        """Return whether admitting ``req`` fits host headroom and the onboard byte budget.
+
+        Allows a single request through deadlock-free whenever no inflight or ready
+        onboard is held (``inflight == 0 and ready == 0``).
+        """
+        inflight_count = len(getattr(self, "_context_onboards", None) or ())
+        ready_count = len(getattr(self, "_ready_context_onboards", None) or ())
+        if inflight_count == 0 and ready_count == 0:
+            return True
+        est_bytes: Optional[int] = None
+        if self._use_host_headroom_gate():
+            snapshot_fn = getattr(getattr(self, "impl", None), "host_headroom_snapshot", None)
+            if callable(snapshot_fn):
+                snap = snapshot_fn()
+                if int(snap.total_bytes) > 0:
+                    est_bytes = self._estimate_onboard_bytes(req)
+                    if not check_host_headroom_gate(
+                        immediate_free_bytes=int(snap.immediate_free_bytes),
+                        clean_retained_bytes=int(snap.clean_retained_bytes),
+                        min_group_free_fraction=float(snap.min_group_free_fraction),
+                        est_onboard_bytes=est_bytes,
+                        evict_floor_bytes=int(getattr(self, "_disk_evict_floor_bytes", 0)),
+                        evict_floor_fraction=float(
+                            getattr(self, "_disk_evict_floor_fraction", 0.0)
+                        ),
+                        write_through=self._is_disk_write_through_enabled(),
+                        inflight_count=inflight_count,
+                        ready_count=ready_count,
+                    ):
+                        return False
+        byte_budget = self.context_onboard_byte_budget
+        if byte_budget <= 0:
+            return True
+        held_bytes = self.inflight_and_ready_onboard_bytes
+        if held_bytes >= byte_budget:
+            return False
+        if est_bytes is None:
+            est_bytes = self._estimate_onboard_bytes(req)
+        return held_bytes + est_bytes <= byte_budget
 
     def reset_reuse_state(
         self,

@@ -423,6 +423,8 @@ public:
 
     // Independent per-pool values sampled together under the shared API lock.
     TypedVec<PoolGroupIndex, StorageStatistics> getStorageStatistics(CacheLevel cacheLevel = kHotLevel) const;
+    //! Return a read-only snapshot of host-tier capacity and immediate free headroom under the shared API lock.
+    [[nodiscard]] HostHeadroomSnapshot hostHeadroomSnapshot() const;
     // Pool-group numbering is level-specific; cold grouping can differ from the hot layout.
     TypedVec<LifeCycleId, PoolGroupIndex> getLifeCyclePoolGroupIndices(CacheLevel cacheLevel = kHotLevel) const;
 

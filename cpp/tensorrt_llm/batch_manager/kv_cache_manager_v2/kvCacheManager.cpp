@@ -1596,6 +1596,12 @@ TypedVec<PoolGroupIndex, StorageStatistics> KvCacheManager::getStorageStatistics
     return result;
 }
 
+HostHeadroomSnapshot KvCacheManager::hostHeadroomSnapshot() const
+{
+    auto const apiLock = lockShared();
+    return mStorage->hostHeadroomSnapshot();
+}
+
 TypedVec<LifeCycleId, PoolGroupIndex> KvCacheManager::getLifeCyclePoolGroupIndices(CacheLevel cacheLevel) const
 {
     TypedVec<LifeCycleId, PoolGroupIndex> result;
