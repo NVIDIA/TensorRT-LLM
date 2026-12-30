@@ -255,6 +255,7 @@ def test_explicit_window_is_left_unchanged(monkeypatch):
     assert captured["kv_cache_config"].max_attention_window == explicit
 
 
+@pytest.mark.post_merge
 def test_v1_manager_skips_derivation(monkeypatch):
     """(c) V1 manager -> no derivation, window stays unset."""
     manager_cls, captured = _make_recording_manager(KVCacheManager)
@@ -347,6 +348,26 @@ def test_step5_selects_its_v2_manager():
     assert (
         util.get_kv_cache_manager_cls(_step5_model_config(), KvCacheConfig()) is Step5CacheManager
     )
+
+
+def test_step5_swa_protects_bounded_decode_without_raising_rewind_priority():
+    from tensorrt_llm._torch.attention.backends.sparse.step5 import Step5CacheManager
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import _swa_endpoint_priority
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle
+
+    window = AttnLifeCycle(STEP5_WINDOW, 0)
+    priority = _swa_endpoint_priority(
+        2048,
+        32,
+        1024,
+        rewind_priority=50,
+        decode_tokens=Step5CacheManager._swa_protected_decode_tokens,
+    )
+    assert priority(16, window) == 50  # First rewind block.
+    assert priority(48, window) == 70  # First block in the committed window.
+    assert priority(64, window) == 70  # First decode block.
+    assert priority(191, window) == 70
+    assert priority(192, window) == 0  # Beyond 4096 generated tokens.
 
 
 def test_step5_refuses_the_v1_manager():

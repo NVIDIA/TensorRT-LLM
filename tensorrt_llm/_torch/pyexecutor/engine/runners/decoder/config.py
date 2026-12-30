@@ -31,7 +31,7 @@ class DecoderRunnerConfig(RunnerConfig):
     original_max_draft_len: int
     original_max_total_draft_tokens: int
     spec_dec_max_total_draft_tokens: int
-    num_seq_slots: int | None
+    num_seq_slots: int
     cuda_graph_config: CudaGraphConfig | None
     cuda_graph_batch_sizes: list[int]
     cuda_graph_padding_enabled: bool
@@ -50,6 +50,11 @@ class DecoderRunnerConfig(RunnerConfig):
     cuda_graph_specialize_lora: bool
     # The one-engine worker samples greedy and temperature-only target rows from vocabulary shards.
     samples_from_vocab_shards: bool
+    # The one-engine worker samples greedy target or draft rows from vocabulary shards without
+    # capturing a sharded temperature-only graph variant.
+    samples_greedy_from_vocab_shards: bool = field(default=False, kw_only=True)
+    # Require attention-DP ranks to agree on exact CUDA graph capture keys before replay.
+    agree_adp_capture_keys: bool = field(default=False, kw_only=True)
     # The model takes the one-engine speculative fast paths
     # (SpecDecOneEngineForCausalLM.spec_decode_fast_paths); False for a config
     # built without it. Keyword-only, so subclasses may still add required fields.

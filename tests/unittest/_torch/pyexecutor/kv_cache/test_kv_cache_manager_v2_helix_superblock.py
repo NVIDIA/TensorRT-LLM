@@ -478,7 +478,7 @@ def test_helix_dummy_min_tokens_applies_to_generation_only() -> None:
     "cp_type, backend, use_v2, estimates, skip_est",
     [
         ("HELIX", "TRTLLM", True, False, True),
-        ("HELIX", "TRTLLM", False, False, False),
+        pytest.param("HELIX", "TRTLLM", False, False, False, marks=pytest.mark.post_merge),
         ("RING", "TRTLLM", True, False, False),
         ("ULYSSES", "TRTLLM", True, True, False),
         ("ULYSSES", "VANILLA", True, False, True),
@@ -561,6 +561,7 @@ def _failing_gen_scheduler(
         _guarantees_completion=False,
         kv_cache_manager=SimpleNamespace(
             try_allocate_generation=lambda req: False,
+            _last_gen_alloc_was_active=True,
             is_request_active=lambda request_id: True,
             has_cache_tier_below_gpu=has_cache_tier_below_gpu,
             flush_deferred_closes=lambda: False,

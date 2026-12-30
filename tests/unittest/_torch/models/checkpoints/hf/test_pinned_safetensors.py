@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 from safetensors import safe_open
+from utils.fd_utils import open_fd_inodes
 
 from tensorrt_llm._torch.models.checkpoints.hf import pinned_safetensors
 from tensorrt_llm._torch.models.checkpoints.hf.pinned_safetensors import PinnedSafetensorsFile
@@ -138,10 +139,10 @@ def test_unsupported_dtype_fails_only_its_own_tensor(tmp_path):
 def test_failed_open_does_not_leak_the_file_descriptor(tmp_path, header):
     path = tmp_path / "bad.safetensors"
     path.write_bytes(struct.pack("<Q", len(header)) + header + b"x")
-    before = len(os.listdir("/proc/self/fd"))
+    st = os.stat(path)
     with pytest.raises((KeyError, ValueError, OSError)):
         PinnedSafetensorsFile(str(path)).__enter__()
-    assert len(os.listdir("/proc/self/fd")) == before
+    assert (st.st_dev, st.st_ino) not in open_fd_inodes()
 
 
 @pytest.mark.cpu_only

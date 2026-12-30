@@ -50,6 +50,8 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.mla import MLA
 
+pytestmark = pytest.mark.cpu_only
+
 
 class _StubSparseParams(SparseParams):
     """Minimal sparse parameters for framework-level tests."""
@@ -95,6 +97,35 @@ def test_prepare_sparse_runtime_params_from_predictions() -> None:
     assert runtime_params.sparse_attn_offsets is None
     assert runtime_params.sparse_attn_indices_block_size == 1
     assert runtime_params is forward_args.sparse_runtime_params
+
+
+@pytest.mark.cpu_only
+def test_metadata_v2_copied_methods_do_not_capture_the_v1_class() -> None:
+    """Zero-argument super() requires an instance of the class that defined the method."""
+    import inspect
+
+    from tensorrt_llm._torch.attention.metadata import csa2, minimax_m3
+
+    for source, target in (
+        (csa2.CSA2TrtllmMetadata, csa2.CSA2Metadata),
+        (minimax_m3.MiniMaxM3AttentionMetadata, minimax_m3.MiniMaxM3TritonMetadata),
+        (minimax_m3.MiniMaxM3MsaSparseAttentionMetadata, minimax_m3.MiniMaxM3MsaMetadata),
+    ):
+        for name, member in vars(target).items():
+            if vars(source).get(name) is not member:
+                continue
+            if isinstance(member, property):
+                functions = (member.fget, member.fset, member.fdel)
+            elif isinstance(member, (classmethod, staticmethod)):
+                functions = (member.__func__,)
+            else:
+                functions = (member,)
+            for function in functions:
+                if not callable(function):
+                    continue
+                original = inspect.unwrap(function)
+                if inspect.isfunction(original):
+                    assert "__class__" not in original.__code__.co_freevars, original.__qualname__
 
 
 def test_sparse_attn_hook_registration() -> None:
@@ -432,7 +463,9 @@ def test_sparse_attention_backend_fallback_does_not_redispatch(
     trtllm_sparse_resolver.assert_not_called()
 
 
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [True, False])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)]
+)
 def test_skip_softmax_uses_the_dense_kv_cache_manager(use_kv_cache_manager_v2: bool) -> None:
     from tensorrt_llm._torch.attention.backends.sparse import get_sparse_attn_kv_cache_manager
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -461,8 +494,15 @@ def test_only_skip_softmax_keeps_the_dense_kv_cache() -> None:
     assert "uses_dense_kv_cache" not in SkipSoftmaxAttentionConfig.model_fields
 
 
-@pytest.mark.parametrize("variable_geometry", [False, True])
-@pytest.mark.parametrize("use_kv_cache_manager_v2", [True, False])
+@pytest.mark.parametrize(
+    "use_kv_cache_manager_v2,variable_geometry",
+    [
+        (True, False),
+        (True, True),
+        pytest.param(False, False, marks=pytest.mark.post_merge),
+        (False, True),
+    ],
+)
 def test_skip_softmax_model_selects_its_dense_kv_cache_manager(
     use_kv_cache_manager_v2: bool, variable_geometry: bool
 ) -> None:
@@ -501,7 +541,14 @@ def test_skip_softmax_model_selects_its_dense_kv_cache_manager(
     ("config_cls", "use_v2", "hybrid_manager_name", "model_declares_manager", "expected_name"),
     [
         ("SkipSoftmaxAttentionConfig", True, None, False, "KVCacheManagerV2"),
-        ("SkipSoftmaxAttentionConfig", False, None, False, "KVCacheManager"),
+        pytest.param(
+            "SkipSoftmaxAttentionConfig",
+            False,
+            None,
+            False,
+            "KVCacheManager",
+            marks=pytest.mark.post_merge,
+        ),
         (
             "SkipSoftmaxAttentionConfig",
             True,
@@ -524,7 +571,14 @@ def test_skip_softmax_model_selects_its_dense_kv_cache_manager(
             "Qwen4ExpHybridCacheManager",
         ),
         ("DeepSeekSparseAttentionConfig", True, None, False, "DSACacheManagerV2"),
-        ("DeepSeekSparseAttentionConfig", False, None, False, "DSACacheManager"),
+        pytest.param(
+            "DeepSeekSparseAttentionConfig",
+            False,
+            None,
+            False,
+            "DSACacheManager",
+            marks=pytest.mark.post_merge,
+        ),
         (
             "DeepSeekSparseAttentionConfig",
             True,

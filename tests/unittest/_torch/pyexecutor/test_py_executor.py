@@ -17,10 +17,11 @@ import math
 import threading
 import time
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pkgutil import resolve_name
+from typing import Literal
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -82,6 +83,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     ResourceManagerType,
 )
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import NONFINITE_LOGITS_ERROR, SampleState
+from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import SamplerEvent
 from tensorrt_llm._torch.pyexecutor.scheduler import (
     FCFSWaitingQueue,
     KVCacheV2Scheduler,
@@ -96,6 +98,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
 )
 from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
@@ -167,6 +170,7 @@ def test_intermediate_pp_records_blocking_sampler_event_before_host_wait(
 
     operations = []
     event = Mock()
+    event.query.return_value = False
     event.record.side_effect = lambda: operations.append("record")
     event.synchronize.side_effect = lambda: operations.append("host-wait")
     factory = Mock(side_effect=lambda **kwargs: operations.append(("event", kwargs)) or event)
@@ -1309,6 +1313,142 @@ def test_embedding_bias_values_are_checked_without_a_vocabulary_size(bad_value: 
     )
 
 
+def test_admission_checks_media_identity_of_each_request() -> None:
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+
+    def request(request_id, **options):
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=1,
+            input_tokens=[5, 7, 5, 7, 5],
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            **options,
+        )
+
+    record = dict(
+        multimodal_hashes=[[1] * 8],
+        multimodal_positions=[1],
+        multimodal_lengths=[2],
+        multimodal_item_run_cu_offsets=[0, 2],
+        multimodal_run_positions=[1, 3],
+        multimodal_run_lengths=[1, 1],
+    )
+    mask = torch.tensor([0, 1, 1, 2, 2])
+    sparse = request(1, py_multimodal_data={"multimodal_embed_mask_cumsum": mask}, **record)
+    missing = request(2, py_multimodal_data={"multimodal_embedding": [{"tensor_size": (2, 4)}]})
+    wrong_runs = request(
+        4,
+        py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
+        **{**record, "multimodal_run_positions": [1, 2]},
+    )
+    prepared = request(6, py_multimodal_data={"image": {"pixel_values": torch.zeros(1)}}, **record)
+    keyed_conflict = request(13, **record)
+    keyed_conflict.py_disaggregated_params = DisaggregatedParams(
+        request_type="context_only", multimodal_hashes=[[2] * 8]
+    )
+    # Generation uses only the identity on the request.
+    generation = request(
+        14, llm_request_type=LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, **record
+    )
+    generation.py_disaggregated_params = DisaggregatedParams(
+        request_type="generation_only", multimodal_hashes=[[2] * 8]
+    )
+    framing = {
+        "special_token_offsets": [0],
+        "multimodal_embed_mask_cumsum": torch.tensor([0, 0, 0, 1, 1]),
+    }
+    framed = request(8, py_multimodal_data=framing, **record)
+    missing_runs = request(10, **{**record, "multimodal_run_lengths": None})
+    # One item that ends past the 5-token prompt, with and without runs.
+    one_run = {"multimodal_item_run_cu_offsets": [0, 1], "multimodal_run_lengths": [2]}
+    past_prompt = request(
+        20, **{**record, **one_run, "multimodal_positions": [4], "multimodal_run_positions": [4]}
+    )
+    in_prompt = request(
+        21, **{**record, **one_run, "multimodal_positions": [3], "multimodal_run_positions": [3]}
+    )
+    legacy = request(
+        22, multimodal_hashes=[[1] * 8], multimodal_positions=[4], multimodal_lengths=[2]
+    )
+    # An item without runs must match the embedding mask as one span.
+    span = {"multimodal_hashes": [[1] * 8], "multimodal_positions": [1], "multimodal_lengths": [2]}
+    span_gap = request(23, py_multimodal_data={"multimodal_embed_mask_cumsum": mask}, **span)
+    span_mask = {"multimodal_embed_mask_cumsum": torch.tensor([0, 1, 2, 2, 2])}
+    span_ok = request(24, py_multimodal_data=span_mask, **span)
+
+    # The KV key reads such an item as one span, so a handoff layout must agree with it.
+    def with_layout(request_id, data, offsets, starts, sizes, bound=span):
+        bound = request(request_id, py_multimodal_data=data, **bound)
+        bound.py_disaggregated_params = DisaggregatedParams(
+            request_type="context_only",
+            multimodal_input_layout=MultimodalInputLayout(
+                prompt_token_ids=[5, 7, 5, 7, 5],
+                multimodal_lengths=[2],
+                multimodal_positions=[1],
+                multimodal_embedding_lengths=[2],
+                multimodal_item_run_cu_offsets=offsets,
+                multimodal_run_positions=starts,
+                multimodal_run_lengths=sizes,
+            ),
+        )
+        return bound
+
+    span_sparse_layout = with_layout(
+        25, {"multimodal_embed_mask_cumsum": mask}, [0, 2], [1, 3], [1, 1]
+    )
+    span_same_layout = with_layout(26, span_mask, [0, 1], [1], [2])
+    # A layout without runs is one span too, so it differs from a split item.
+    sparse_span_layout = with_layout(
+        27, {"multimodal_embed_mask_cumsum": mask}, None, None, None, bound=record
+    )
+    requests = [
+        sparse,
+        missing,
+        wrong_runs,
+        prepared,
+        keyed_conflict,
+        generation,
+        framed,
+        missing_runs,
+        past_prompt,
+        in_prompt,
+        legacy,
+        span_gap,
+        span_ok,
+        span_sparse_layout,
+        span_same_layout,
+        sparse_span_layout,
+    ]
+    executor = _make_admission_executor(None, requests)
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+    calls = executor._handle_errors.call_args_list
+    errors = {call.kwargs["requests"][0].request_id: call.args[0] for call in calls}
+    rejected = [
+        wrong_runs,
+        keyed_conflict,
+        missing_runs,
+        past_prompt,
+        legacy,
+        span_gap,
+        span_sparse_layout,
+        sparse_span_layout,
+    ]
+    assert admitted == [req for req in requests if req not in rejected], errors
+    assert [call.kwargs for call in calls] == [
+        {"requests": [req], "charge_budget": False} for req in rejected
+    ]
+    assert all("embedding slots" in errors[req.request_id] for req in (wrong_runs, span_gap))
+    assert "multimodal_hashes" in errors[keyed_conflict.request_id]
+    assert all(
+        "multimodal_item_run_cu_offsets" in errors[req.request_id]
+        for req in (span_sparse_layout, sparse_span_layout)
+    )
+    assert "provided together" in errors[missing_runs.request_id]
+    assert all("within the prompt" in errors[req.request_id] for req in (past_prompt, legacy))
+
+
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
     requests = [_make_admission_request(i) for i in range(3)]
 
@@ -2336,7 +2476,12 @@ def test_remote_tail_source_with_empty_prefix_remains_schedulable(
 
 @pytest.mark.parametrize(
     ("manager_cls", "enable_spec_decode"),
-    [(None, False), (None, True), (KVCacheManager, True), (KVCacheManagerV2, True)],
+    [
+        (None, False),
+        (None, True),
+        pytest.param(KVCacheManager, True, marks=pytest.mark.post_merge),
+        (KVCacheManagerV2, True),
+    ],
 )
 @pytest.mark.parametrize("accepted", [False, True])
 def test_disagg_generation_model_state_is_prepared_after_first_token(
@@ -2485,7 +2630,7 @@ def test_free_request_resources_releases_target_and_draft_model_state() -> None:
     assert not executor._prefetched_request_ids
 
 
-@pytest.mark.parametrize("is_v2", [False, True])
+@pytest.mark.parametrize("is_v2", [pytest.param(False, marks=pytest.mark.post_merge), True])
 @pytest.mark.parametrize("forward_fails", [False, True])
 def test_forward_step_updates_kv_after_model_stream_join(is_v2: bool, forward_fails: bool) -> None:
     batch = ScheduledRequests()
@@ -3101,15 +3246,20 @@ def _cancel_requests(executor, requests):
     executor._handle_canceled_requests()
 
 
-def _cross_kv_reservation(request):
-    """Return what V2 admission and the V1 cross manager reserve for a context step."""
-    v1_manager = object.__new__(KVCacheManager)
-    v1_manager._preprepared_dummy_request_ids = set()
-    v1_manager.kv_connector_manager = None
-    return (
-        KVCacheV2Scheduler._needs_cross_context_allocation(request),
-        v1_manager._context_seq_len(request, is_cross=True),
-    )
+def _assert_cross_kv_reservation(
+    request: LlmRequest, use_v2: bool, *, expected_length: int | None
+) -> None:
+    if use_v2:
+        assert KVCacheV2Scheduler._needs_cross_context_allocation(request) is (
+            expected_length is not None
+        )
+        if expected_length is not None:
+            assert KVCacheV2Scheduler._get_optional_encoder_output_len(request) == expected_length
+    else:
+        manager = object.__new__(KVCacheManager)
+        manager._preprepared_dummy_request_ids = set()
+        manager.kv_connector_manager = None
+        assert manager._context_seq_len(request, is_cross=True) == expected_length
 
 
 def _forward_context_step(executor, requests):
@@ -3119,11 +3269,11 @@ def _forward_context_step(executor, requests):
 
 
 @pytest.fixture
-def recorded_streams():
+def recorded_streams() -> Iterator[list[tuple[int, Mock]]]:
     """Record ``Tensor.record_stream`` calls, which CPU tensors do not support."""
     calls = []
 
-    def record_stream(tensor, stream):
+    def record_stream(tensor: torch.Tensor, stream: Mock) -> None:
         calls.append((tensor.data_ptr(), stream))
 
     with patch.object(torch.Tensor, "record_stream", record_stream):
@@ -3134,7 +3284,12 @@ def recorded_streams():
 @pytest.mark.parametrize(
     "tp_size, sync", [(1, False), (2, False), (1, True)], ids=["tp1_async", "tp2_inline", "sync"]
 )
-def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorded_streams):
+def test_published_output_is_consumed_once(
+    encoder_input: Literal["token", "feature"],
+    tp_size: int,
+    sync: bool,
+    recorded_streams: list[tuple[int, Mock]],
+) -> None:
     request = _make_encoder_decoder_request(1, encoder_input, 5)
     executor = _make_encoder_step_executor(tp_size)
 
@@ -3144,7 +3299,7 @@ def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorde
     assert torch.equal(request.py_encoder_output, result.hidden_states)
     assert set(executor.inflight_req_ids) == set()
     assert executor.pending_encoder_steps == []
-    assert _cross_kv_reservation(request) == (True, 5)
+    _assert_cross_kv_reservation(request, use_v2=True, expected_length=5)
 
     output_ptr = request.py_encoder_output.data_ptr()
     _forward_context_step(executor, [request])
@@ -3152,12 +3307,12 @@ def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorde
     assert recorded_streams == [(output_ptr, executor.execution_stream)]
     assert request.py_encoder_output is None
     assert request.py_encoder_output_ready_event is None
-    assert _cross_kv_reservation(request) == (False, None)
+    _assert_cross_kv_reservation(request, use_v2=True, expected_length=None)
 
     # Later chunks and decode steps neither project nor reserve cross-KV again.
     _forward_context_step(executor, [request])
     assert len(recorded_streams) == 1
-    assert _cross_kv_reservation(request) == (False, None)
+    _assert_cross_kv_reservation(request, use_v2=True, expected_length=None)
 
 
 def test_cancel_before_submission_leaves_the_encoder_window():
@@ -3238,19 +3393,26 @@ def test_encoder_failure_fails_only_unfinished_requests(tp_size, sync, failure):
 
 
 @pytest.mark.parametrize("encoder_input", ["token", "feature"])
-@pytest.mark.parametrize("pause", ["v1_pause", "v2_recompute"])
-def test_recompute_projects_cross_kv_once_per_cycle(encoder_input, pause, recorded_streams):
+@pytest.mark.parametrize(
+    "pause", [pytest.param("v1_pause", marks=pytest.mark.post_merge), "v2_recompute"]
+)
+def test_recompute_projects_cross_kv_once_per_cycle(
+    encoder_input: Literal["token", "feature"],
+    pause: Literal["v1_pause", "v2_recompute"],
+    recorded_streams: list[tuple[int, Mock]],
+) -> None:
+    use_v2 = pause == "v2_recompute"
     request = _make_encoder_decoder_request(1, encoder_input, 5)
     executor = _make_encoder_step_executor()
 
     for cycle in range(2):
         _run_encoder_step_and_poll(executor, [request])
         assert request.state == LlmRequestState.CONTEXT_INIT
-        assert _cross_kv_reservation(request) == (True, 5)
+        _assert_cross_kv_reservation(request, use_v2, expected_length=5)
 
         _forward_context_step(executor, [request])
         assert len(recorded_streams) == cycle + 1
-        assert _cross_kv_reservation(request) == (False, None)
+        _assert_cross_kv_reservation(request, use_v2, expected_length=None)
 
         request.context_chunk_size = request.context_remaining_length
         request.move_to_next_context_chunk()
@@ -3684,12 +3846,14 @@ class TestDisaggTerminationGuard:
         req = _make_request(complete_state=False, transmission_state=False)
         assert _classify_termination(req, False, False, False) == "terminate"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_terminates_non_complete(self):
         """With partial reuse, non-CONTEXT_COMPLETE requests are terminated."""
         for complete, transmission in [(False, True), (False, False)]:
             req = _make_request(complete, transmission)
             assert _classify_termination(req, True, False, False) == "terminate"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_early_terminate_is_pp1_only(self):
         """Early termination of an in-transmission ctx request is a PP=1-only
         optimization. Under PP>1 it is skipped here and terminated later via
@@ -3699,11 +3863,13 @@ class TestDisaggTerminationGuard:
         req = _make_request(complete_state=False, transmission_state=True)
         assert _classify_termination(req, True, False, False, pp_size=4) == "skip"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_skips_context_complete(self):
         """With partial reuse, CONTEXT_COMPLETE still goes to stats only."""
         req = _make_request(complete_state=True, transmission_state=False)
         assert _classify_termination(req, True, False, False) == "stats_only"
 
+    @pytest.mark.post_merge
     def test_partial_reuse_disabled_by_vswa(self):
         """VSWA disables partial reuse path, falling back to normal logic."""
         req = _make_request(complete_state=False, transmission_state=True)
@@ -4106,7 +4272,9 @@ def _expected_schedule_calls(executor: PyExecutor, manager_kind: str) -> list[tu
     return prepare + [("schedule", executor.active_requests, executor.inflight_req_ids)]
 
 
-@pytest.mark.parametrize("manager_kind", ["hook", "none", "v1", "v2"])
+@pytest.mark.parametrize(
+    "manager_kind", ["hook", "none", pytest.param("v1", marks=pytest.mark.post_merge), "v2"]
+)
 def test_nonzero_pp_rank_prepares_snapshot_points_before_local_schedule(
     monkeypatch: pytest.MonkeyPatch,
     manager_kind: str,
@@ -4302,7 +4470,9 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor._revert_ctx_alloc.assert_called_once_with([local_only])
 
 
-@pytest.mark.parametrize("manager_kind", ["hook", "none", "v1", "v2"])
+@pytest.mark.parametrize(
+    "manager_kind", ["hook", "none", pytest.param("v1", marks=pytest.mark.post_merge), "v2"]
+)
 def test_schedule_prepares_snapshot_points_before_scheduling(manager_kind: str) -> None:
     class StopSchedule(RuntimeError):
         pass
@@ -7856,7 +8026,7 @@ def test_pp_relay_outcome_agrees_before_the_next_shared_schedule(
                 ] == expected_ids
 
 
-@pytest.mark.parametrize("kv_manager_v2", [False, True])
+@pytest.mark.parametrize("kv_manager_v2", [pytest.param(False, marks=pytest.mark.post_merge), True])
 def test_pp_relay_error_preserves_nonfinal_prefill_progress(kv_manager_v2: bool) -> None:
     executor = _make_pp_relay_executor(pp_size=2, is_last_pp_rank=False)
     executor._is_kv_manager_v2 = kv_manager_v2
@@ -8316,11 +8486,7 @@ def test_dynamo_recompile_limit_is_reapplied_on_the_worker_thread():
     assert seen["applied"] == DYNAMO_RECOMPILE_LIMIT
 
 
-@pytest.mark.parametrize("stage", [False, True])
-def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(stage: bool) -> None:
-    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
-    from tensorrt_llm.bindings import executor as native
-
+def _streaming_response_executor() -> PyExecutor:
     executor = _first_token_executor(overlap=True)
     executor.perf_manager = Mock()
     executor.iter_counter = 1
@@ -8328,6 +8494,15 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(st
     executor.kv_cache_transceiver = None
     executor.force_terminate_ctx_for_partial_reuse = False
     executor._terminate_request = Mock()
+    return executor
+
+
+@pytest.mark.parametrize("stage", [False, True])
+def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(stage: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import executor as native
+
+    executor = _streaming_response_executor()
     request = LlmRequest(
         request_id=42,
         input_tokens=[1, 2, 3],
@@ -8365,14 +8540,85 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass(st
     assert executor._terminate_request.call_count == 1
 
 
+@pytest.mark.parametrize("gen_only", [False, True], ids=["aggregated-overlap", "gen-only"])
+def test_early_and_final_tokens_stay_in_order_across_return_sequences(gen_only: bool) -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import _import_first_gen_tokens
+    from tensorrt_llm.bindings import executor as native
+
+    executor = _streaming_response_executor()
+    executor.disable_overlap_scheduler = False
+    executor._can_release_request = Mock(return_value=True)
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor._terminate_request.side_effect = executor._do_terminate_request
+    channel = executor._response_channel
+    result_queue = Mock()
+    channel.register([42], result_queue)
+    parent = LlmRequest(
+        request_id=42,
+        client_id=7,
+        llm_request_type=(
+            LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+            if gen_only
+            else LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION
+        ),
+        input_tokens=[1, 2, 3],
+        max_new_tokens=2,
+        sampling_config=native.SamplingConfig(beam_width=1, num_return_sequences=2),
+        is_streaming=True,
+        exclude_input_from_output=True,
+    )
+    parent.create_child_request(43)
+    (child,) = parent.child_requests
+    executor.active_requests = [parent, child]
+    for request, token in ((parent, 10), (child, 20)):
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        if gen_only:
+            request.context_phase_params = native.ContextPhaseParams(
+                [token], request.py_request_id, None, None, None, None
+            )
+            _import_first_gen_tokens(request, beam_width=1)
+        else:
+            request.add_new_tokens([token])
+        request.py_decoding_iter = 1
+    batch = ScheduledRequests()
+    batch.generation_requests = [parent, child]
+    if gen_only:
+        executor._handle_first_token_response(batch)
+    else:
+        executor._emit_first_token_responses(batch)
+
+    # Finish the parent one step earlier. The child still needs the parent's queue.
+    for request, token in ((parent, 11), (child, 21)):
+        request.add_new_tokens([token])
+        request.py_decoding_iter = 2
+        request.finish_by_reason(native.FinishReason.LENGTH)
+        executor._handle_responses(emit_first_iter=False)
+
+    responses = channel.await_single(42, 0, **_NO_EXECUTOR_ERROR)
+    assert len(responses) == 4
+    assert channel.await_single(43, 0, **_NO_EXECUTOR_ERROR) == []
+    assert [call.args for call in result_queue.put_response.remote.call_args_list] == [
+        (7, response) for response in responses
+    ]
+    assert 42 not in channel.result_wait_queues
+    results = [response.result.get_result() for response in responses]
+    assert [result.is_final for result in results] == [False, False, False, True]
+    for index, tokens in enumerate(([10, 11], [20, 21])):
+        assert [r.output_token_ids for r in results if r.sequence_index == index] == [
+            [[token]] for token in tokens
+        ]
+    assert [args[0] for args, _ in executor._terminate_request.call_args_list] == [parent, child]
+
+
 @pytest.mark.parametrize(
     ("kv_is_v2", "draft_kind", "cross_kind", "transceiver_reads", "expected"),
     [
         (True, None, None, None, False),
         (True, "v2", "v2", False, False),
-        (False, None, None, None, True),
-        (True, "v1", None, False, True),
-        (True, None, "v1", False, True),
+        pytest.param(False, None, None, None, True, marks=pytest.mark.post_merge),
+        pytest.param(True, "v1", None, False, True, marks=pytest.mark.post_merge),
+        pytest.param(True, None, "v1", False, True, marks=pytest.mark.post_merge),
         (True, None, None, True, True),
     ],
 )
@@ -8471,3 +8717,617 @@ def test_gpu_mem_usage_sampler_throttles_within_interval_and_refreshes(
     now[0] = 100.0 + 3.0 * interval
     assert sampler.get() == 900
     assert calls == 3
+
+
+class _StubCudaEvent:
+    def __init__(self, ready: bool) -> None:
+        self._ready = ready
+
+    def query(self) -> bool:
+        return self._ready
+
+    def synchronize(self) -> None:
+        self._ready = True
+
+
+def test_sampler_event_is_ready_checks_all_completion_handles() -> None:
+    """SamplerEvent.is_ready requires cuda_event, side_stream_event, and worker futures."""
+    from concurrent import futures as cf
+
+    done_future: cf.Future[None] = cf.Future()
+    done_future.set_result(None)
+    pending_future: cf.Future[None] = cf.Future()
+
+    assert SamplerEvent(cuda_event=_StubCudaEvent(True)).is_ready() is True
+    assert SamplerEvent(cuda_event=_StubCudaEvent(False)).is_ready() is False
+    assert (
+        SamplerEvent(
+            cuda_event=_StubCudaEvent(True),
+            side_stream_event=_StubCudaEvent(False),
+        ).is_ready()
+        is False
+    )
+    assert (
+        SamplerEvent(
+            cuda_event=_StubCudaEvent(True),
+            side_stream_event=_StubCudaEvent(True),
+            worker_futures=[done_future],
+        ).is_ready()
+        is True
+    )
+    assert (
+        SamplerEvent(
+            cuda_event=_StubCudaEvent(True),
+            worker_futures=[done_future, pending_future],
+        ).is_ready()
+        is False
+    )
+
+
+def _one_hot_logits(token_id: int, vocab_size: int = 32) -> torch.Tensor:
+    logits = torch.zeros((1, 1, vocab_size), dtype=torch.float32)
+    logits[0, 0, token_id] = 10.0
+    return logits
+
+
+def _make_logits_request(
+    request_id: int,
+    *,
+    max_new_tokens: int,
+    streaming: bool,
+    end_id: int = 31,
+    num_return_sequences: int = 1,
+) -> LlmRequest:
+    sampling_config = SamplingConfig(1)
+    sampling_config.num_return_sequences = num_return_sequences
+    return LlmRequest(
+        request_id=request_id,
+        max_new_tokens=max_new_tokens,
+        input_tokens=[1, 2, 3, 4],
+        sampling_config=sampling_config,
+        is_streaming=streaming,
+        end_id=end_id,
+        return_generation_logits=True,
+        return_logits_device_memory=False,
+        exclude_last_generation_logits=True,
+        use_chunked_generation_logits=False,
+    )
+
+
+def _make_overlap_logits_executor(
+    *,
+    world_size: int = 1,
+    enable_batch_waiting: bool = False,
+    stage_responses: bool = False,
+) -> PyExecutor:
+    """Build a minimal overlap PyExecutor on top of make_partial_executor,
+    keeping retirement, error/group teardown, response/logits building,
+    cancellation, termination, and launch gating real."""
+    profiler = MagicMock()
+    profiler.__enter__.return_value = Mock()
+    perf_manager = MagicMock(enabled=False)
+    perf_manager.create_timing_events.return_value = (None, None, None)
+    perf_manager.record_perf_events.return_value = nullcontext()
+    ex = make_partial_executor(
+        dist=types.SimpleNamespace(
+            rank=0,
+            world_size=world_size,
+            pp_size=1,
+            cp_size=1,
+            tp_size=world_size,
+            cp_config={},
+            mapping=types.SimpleNamespace(tp_group=[0]),
+        ),
+        model_engine=MagicMock(
+            is_spec_decode=False,
+            attn_metadata=None,
+            kv_cache_dtype_byte_size=2,
+            route_capture=None,
+            cuda_graph_runner=None,
+        ),
+        kv_cache_manager=MagicMock(),
+        perf_manager=perf_manager,
+        hang_detector=MagicMock(),
+        _profiler=Mock(return_value=profiler),
+        _error_budget=Mock(),
+        _fatal_error=None,
+        _transfer_owns_request_blocks=Mock(return_value=False),
+        disable_overlap_scheduler=False,
+        should_exclude_last_generation_logits=True,
+        enable_early_first_token_response=False,
+        enable_iter_perf_stats=False,
+        enable_kv_cache_events=False,
+        enable_batch_waiting=enable_batch_waiting,
+        **{
+            name: None
+            for name in (
+                "dense_dwdp_manager",
+                "drafter",
+                "speculation_gate",
+                "guided_decoder",
+                "capturable_guided_decoder",
+                "_executor_events",
+                "_multistep",
+                "_r0_io_gate",
+                "_merged_transfer_flush",
+            )
+        },
+        **{
+            name: False
+            for name in (
+                "_defer_generation_only_release",
+                "_resource_governor_enabled",
+                "_packed_sync_enabled",
+                "_stage_timing",
+                "client_io_during_gpu_wait",
+                "_fetch_may_block",
+                "_event_loop_completed",
+                "is_shutdown",
+                "_stagger_stream_interval",
+                "force_terminate_ctx_for_partial_reuse",
+                "has_previous_draft_tokens",
+            )
+        },
+        _stage_responses_enabled=stage_responses,
+        _staged_responses=[],
+        _staged_retirements=[],
+        _loop_iteration=0,
+        _staged_at=0,
+        _intake_window=threading.Event(),
+        _intake_window_started=0.0,
+        iter_counter=0,
+        num_scheduled_requests=0,
+        num_dummy_requests=0,
+        num_unscheduled_requests=0,
+        stream_interval=1,
+        first_content_emit_iters=1,
+        control_requests=[],
+    )
+    ex._init_batch_wait_stats()
+    for name in (
+        "_overlap_loop_stream_scope",
+        "_postlaunch_admission_scope",
+        "_step_scope",
+    ):
+        assert hasattr(PyExecutor, name)
+        setattr(ex, name, lambda *a, **k: nullcontext())
+    for name in (
+        "_wait_for_model_engine_input_copy",
+        "_run_postlaunch_admission",
+        "_commit_kv_cache_stats",
+        "_report_unprocessed_context",
+        "_send_kv_async",
+        "_flush_iter_stats_synced",
+        "_adp_clear_packed_sync_state",
+        "_maybe_prefetch_next_iter_mm_encoders",
+        "_handle_dynamic_draft_len",
+        "_pause_requests",
+        "_finalize_adp_dummy_allocation",
+        "_revert_unexecuted_alloc",
+        "_release_unused_connector_reservations",
+    ):
+        assert hasattr(PyExecutor, name)
+        setattr(ex, name, lambda *a, **k: None)
+    ex._check_benchmark_disagg_gate = lambda batch, cf: (cf, False)
+    ex._take_capturable_guided_failures = lambda batch: []
+    return ex
+
+
+def _make_prev_context_batch(
+    req: LlmRequest,
+    *,
+    ready: bool = True,
+    finish_prefill: bool = True,
+    nonfinite: bool = False,
+    gen_req: LlmRequest | None = None,
+) -> BatchState:
+    prev_sched = ScheduledRequests()
+    if finish_prefill:
+        prev_sched.append_context_request(req)
+        req.move_to_next_context_chunk()
+        req.state = LlmRequestState.GENERATION_IN_PROGRESS
+        req.py_result.append_generation_logits(_one_hot_logits(11))
+    else:
+        # Genuine partial prompt chunk: stays in CONTEXT_INIT with no sampled logits.
+        req.context_chunk_size = 2
+        assert not req.is_last_context_chunk
+        prev_sched.append_context_request(req)
+        assert prev_sched.context_requests_chunking == [req]
+        assert prev_sched.context_requests_last_chunk == []
+        req.move_to_next_context_chunk()
+        assert req.is_context_init_state
+    if gen_req is not None:
+        prev_sched.append_generation_request(gen_req)
+    return BatchState(
+        scheduled_requests=prev_sched,
+        sample_state=SampleState(
+            requests=[req] + ([gen_req] if gen_req is not None else []),
+            device=None,
+            sampler_event=SamplerEvent(cuda_event=_StubCudaEvent(ready)),
+            nonfinite_requests=[req] if nonfinite else [],
+        ),
+    )
+
+
+def _run_single_overlap_step(
+    ex: PyExecutor,
+    next_batch: ScheduledRequests,
+    *,
+    on_prepare: Callable[[ScheduledRequests], None] | None = None,
+    on_forward: Callable[[ScheduledRequests], None] | None = None,
+    on_update: Callable[[SampleState], None] | None = None,
+) -> None:
+    step_calls = 0
+
+    def fake_prepare(*, defer_gen_receives: bool = False) -> tuple[ScheduledRequests | None, None]:
+        nonlocal step_calls
+        step_calls += 1
+        if step_calls == 1:
+            ex.num_scheduled_requests = next_batch.batch_size
+            ex.num_dummy_requests = 0
+            ex.num_unscheduled_requests = len(ex.active_requests) - next_batch.batch_size
+            return next_batch, None
+        return None, None
+
+    if on_prepare is not None:
+        ex.resource_manager.prepare_resources.side_effect = on_prepare
+    ex._prepare_and_schedule_batch = fake_prepare
+    ex._forward_step = (
+        (lambda batch, prev: (on_forward(batch), {"batch": batch})[1])
+        if on_forward is not None
+        else (lambda batch, prev: {"batch": batch})
+    )
+    ex._sample_async = lambda batch, outputs: SampleState(
+        requests=batch.all_requests(),
+        device=None,
+        sampler_event=SamplerEvent(cuda_event=_StubCudaEvent(True)),
+    )
+    ex._update_requests = on_update or (lambda state: None)
+    ex._update_request_states = lambda batch: None
+    PyExecutor._executor_loop_overlap(ex)
+
+
+@pytest.mark.parametrize(
+    ("streaming", "req1_max_tokens", "req1_end_id", "expected_req1_tokens"),
+    [
+        (True, 3, 31, [11, 12, 13]),
+        (True, 3, 11, [11]),
+        (False, 1, 31, [11]),
+    ],
+    ids=["multi_token", "unexpected_end_id_stop", "non_streaming_final_snapshot"],
+)
+def test_overlap_early_context_retirement_preserves_streamed_generation_logits(
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+    req1_max_tokens: int,
+    req1_end_id: int,
+    expected_req1_tokens: list[int],
+) -> None:
+    """Early retirement flushes staged first tokens before the second prefill.
+
+    It drops finished requests from decode and keeps generation logits aligned
+    for streaming and non-streaming responses.
+    """
+    TestPendingTransferResponseFlush._patch_executor_loop_cuda(monkeypatch)
+    ex = _make_overlap_logits_executor(stage_responses=True)
+    req1 = _make_logits_request(
+        1, max_new_tokens=req1_max_tokens, streaming=streaming, end_id=req1_end_id
+    )
+    # In the non-streaming case, stop req2 early via end_id=22 (max_new_tokens=5) so
+    # exclude_last_generation_logits stays True until _process_previous_batch(current_batch=None).
+    req2 = _make_logits_request(
+        2,
+        max_new_tokens=3 if streaming else 5,
+        streaming=streaming,
+        end_id=31 if streaming else 22,
+    )
+    token_plan = {1: expected_req1_tokens, 2: [21, 22, 23] if streaming else [21, 22]}
+    next_idx = {1: 0, 2: 0}
+    step_no = 0
+    forward_calls = 0
+    req1_delivered_before_step2_fwd = False
+    req1_terminated_before_step2_fwd = False
+    step2_gen_ids_at_fwd: list[int] = []
+
+    def fake_prepare(*, defer_gen_receives: bool = False) -> tuple[ScheduledRequests | None, None]:
+        nonlocal step_no
+        step_no += 1
+        batch = ScheduledRequests()
+        if step_no == 1:
+            ex.active_requests = [req1]
+            batch.append_context_request(req1)
+        elif step_no == 2:
+            # Only requests still in GENERATION_IN_PROGRESS are scheduled for decode;
+            # a length-limited max_new_tokens=1 request is already GENERATION_TO_COMPLETE.
+            ex.active_requests.append(req2)
+            batch.append_context_request(req2)
+            if req1.state == LlmRequestState.GENERATION_IN_PROGRESS:
+                batch.append_generation_request(req1)
+        elif step_no == 3:
+            if not req1.is_finished:
+                batch.append_generation_request(req1)
+            batch.append_generation_request(req2)
+        elif step_no == 4:
+            if streaming:
+                batch.append_generation_request(req2)
+        elif step_no == 5:
+            return batch, None
+        else:
+            return None, None
+        return batch, None
+
+    def fake_forward(
+        scheduled_batch: ScheduledRequests, prev_tensors_device: object
+    ) -> dict[str, ScheduledRequests]:
+        nonlocal forward_calls, req1_delivered_before_step2_fwd, req1_terminated_before_step2_fwd
+        forward_calls += 1
+        if forward_calls == 2:
+            req1_delivered_before_step2_fwd = len(ex._response_channel.responses.get(1, [])) == 1
+            req1_terminated_before_step2_fwd = req1.py_request_terminated
+            step2_gen_ids_at_fwd.extend(
+                r.py_request_id for r in scheduled_batch.generation_requests
+            )
+        return {"batch": scheduled_batch}
+
+    def fake_sample(
+        scheduled_batch: ScheduledRequests, batch_outputs: dict[str, ScheduledRequests]
+    ) -> types.SimpleNamespace:
+        sampled: list[tuple[LlmRequest, int]] = []
+        for req in scheduled_batch.all_requests():
+            if req.state == LlmRequestState.GENERATION_COMPLETE:
+                req.set_exclude_last_generation_logits(False)
+                continue
+            rid = req.py_request_id
+            tok = token_plan[rid][next_idx[rid]]
+            next_idx[rid] += 1
+            req.py_result.append_generation_logits(_one_hot_logits(tok))
+            sampled.append((req, tok))
+        return types.SimpleNamespace(
+            requests=[req for req, _ in sampled],
+            nonfinite_requests=[],
+            sampler_event=SamplerEvent(cuda_event=_StubCudaEvent(True)),
+            device=None,
+            sampled=sampled,
+        )
+
+    def fake_update(sample_state: types.SimpleNamespace) -> None:
+        for req, tok in sample_state.sampled:
+            req.add_new_token(tok, 0)
+            req.py_decoding_iter += 1
+            if (
+                tok == req.py_end_id
+                or req.get_num_tokens(0) - req.orig_prompt_len >= req.max_new_tokens
+            ):
+                req.state = LlmRequestState.GENERATION_COMPLETE
+
+    ex._prepare_and_schedule_batch = fake_prepare
+    ex._forward_step = fake_forward
+    ex._sample_async = fake_sample
+    ex._update_requests = fake_update
+
+    PyExecutor._executor_loop_overlap(ex)
+
+    stopped_on_first = req1_end_id == 11 or req1_max_tokens == 1
+    assert req1_delivered_before_step2_fwd is True
+    assert req1_terminated_before_step2_fwd is stopped_on_first
+    assert step2_gen_ids_at_fwd == ([] if stopped_on_first else [1])
+    for rid, expected_tokens in token_plan.items():
+        responses = ex._response_channel.responses[rid]
+        if streaming:
+            assert len(responses) == len(expected_tokens)
+            emitted: list[int] = []
+            for i, resp in enumerate(responses):
+                chunk_tokens = list(resp.result.get_result().output_token_ids[0])
+                logits = resp.result.generation_logits
+                assert logits is not None and logits.shape == (1, 1, 32)
+                assert torch.argmax(logits[0], dim=-1).tolist() == chunk_tokens
+                emitted.extend(chunk_tokens)
+                assert resp.result.is_final is (i == len(expected_tokens) - 1)
+            assert emitted == expected_tokens
+        else:
+            assert len(responses) == 1
+            resp = responses[0]
+            assert resp.result.is_final is True
+            out_tokens = list(resp.result.get_result().output_token_ids[0])
+            assert out_tokens == [1, 2, 3, 4] + expected_tokens
+            logits = resp.result.generation_logits
+            assert logits is not None and logits.shape == (1, len(expected_tokens), 32)
+            assert torch.argmax(logits[0], dim=-1).tolist() == expected_tokens
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "two_sequence_nonfinite_sibling",
+        "all_scheduled_invalidated",
+        "pending_cancel_in_scheduled_context",
+    ],
+)
+def test_overlap_early_retirement_revalidates_invalidated_scheduled_requests(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Early retirement removes requests terminated by group errors or cancellation
+    from the scheduled batch, updates scheduled counts, and skips launch if empty."""
+    TestPendingTransferResponseFlush._patch_executor_loop_cuda(monkeypatch)
+    ex = _make_overlap_logits_executor()
+    seq1 = _make_logits_request(
+        1,
+        max_new_tokens=3,
+        streaming=True,
+        num_return_sequences=1 if case == "pending_cancel_in_scheduled_context" else 2,
+    )
+    if case == "pending_cancel_in_scheduled_context":
+        seq2 = _make_logits_request(2, max_new_tokens=3, streaming=True)
+        ex.canceled_req_ids = [2]
+    else:
+        seq1.create_child_request(2)
+        seq2 = seq1.child_requests[0]
+    req3 = (
+        _make_logits_request(3, max_new_tokens=3, streaming=True)
+        if case == "two_sequence_nonfinite_sibling"
+        else None
+    )
+    prev_batch = _make_prev_context_batch(
+        seq1, nonfinite=(case != "pending_cancel_in_scheduled_context")
+    )
+    ex.previous_batch = prev_batch
+    ex.active_requests = [seq1, seq2] + ([req3] if req3 is not None else [])
+
+    next_batch = ScheduledRequests()
+    next_batch.append_context_request(seq2)
+    if req3 is not None:
+        next_batch.append_context_request(req3)
+    next_batch.append_generation_request(seq1)
+
+    prepared_ids: list[set[int]] = []
+    forwarded_ids: list[set[int]] = []
+    req1_delivered_before_prepare = False
+
+    def record_prepare(batch: ScheduledRequests) -> None:
+        nonlocal req1_delivered_before_prepare
+        req1_delivered_before_prepare = len(ex._response_channel.responses.get(1, [])) == 1
+        for req in batch.context_requests:
+            assert not req.is_finished
+            assert req.context_chunk_size > 0
+        for req in batch.generation_requests:
+            assert not req.is_finished
+        prepared_ids.append({r.py_request_id for r in batch.all_requests()})
+
+    def fake_update(sample_state: SampleState) -> None:
+        if (
+            sample_state is prev_batch.sample_state
+            and case == "pending_cancel_in_scheduled_context"
+        ):
+            seq1.add_new_token(11, 0)
+            seq1.py_decoding_iter += 1
+
+    _run_single_overlap_step(
+        ex,
+        next_batch,
+        on_prepare=record_prepare,
+        on_forward=lambda b: forwarded_ids.append({r.py_request_id for r in b.all_requests()}),
+        on_update=fake_update,
+    )
+
+    assert seq2.is_finished and seq2.py_request_terminated
+    if case == "two_sequence_nonfinite_sibling":
+        assert seq1.is_finished and seq1.py_request_terminated
+        assert prepared_ids == [{3}] and forwarded_ids == [{3}]
+        assert ex.num_scheduled_requests == 1
+        resps = ex._response_channel.responses[1]
+        assert len(resps) == 1 and resps[0].error_msg == NONFINITE_LOGITS_ERROR
+    elif case == "all_scheduled_invalidated":
+        assert seq1.is_finished and seq1.py_request_terminated
+        assert prepared_ids == [] and forwarded_ids == []
+        assert ex.num_scheduled_requests == 0
+        resps = ex._response_channel.responses[1]
+        assert len(resps) == 1 and resps[0].error_msg == NONFINITE_LOGITS_ERROR
+    else:
+        assert not seq1.is_finished
+        assert req1_delivered_before_prepare is True
+        assert prepared_ids == [{1}] and forwarded_ids == [{1}]
+        assert ex.num_scheduled_requests == 1
+        assert len(ex._response_channel.responses[1]) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "next_batch_without_context",
+        "prev_has_generation",
+        "unfinished_non_streaming",
+        "gpu_busy",
+        "intermediate_chunk",
+        "multi_rank",
+        "transceiver",
+        "kv_connector",
+        "attention_dp",
+        "paused_requests",
+    ],
+)
+def test_overlap_keeps_inflight_context_batch_when_not_eligible(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """Skip early retirement whenever any gate condition rejects the step."""
+    TestPendingTransferResponseFlush._patch_executor_loop_cuda(monkeypatch)
+    ex = _make_overlap_logits_executor(
+        world_size=2 if case == "multi_rank" else 1,
+    )
+    if case == "transceiver":
+        ex.kv_cache_transceiver = Mock()
+        ex.async_transfer_manager = Mock(has_any_inflight_requests=Mock(return_value=False))
+        ex._prepare_disagg_gen_transmission_complete = lambda *a, **k: None
+    elif case == "kv_connector":
+        ex.kv_connector_manager = Mock(capacity_only=True)
+    elif case == "attention_dp":
+        ex.enable_attention_dp = True
+        ex.dist.tp_rank = 0
+        ex.dist.tp_cp_allgather_int64 = lambda row, **_: torch.tensor([row], dtype=torch.int64)
+        ex.dist.tp_allgather = lambda x: [x]
+        ex.dist.tp_gather = lambda x: [x]
+    req1 = _make_logits_request(1, max_new_tokens=3, streaming=(case != "unfinished_non_streaming"))
+    req2 = _make_logits_request(2, max_new_tokens=3, streaming=True)
+    gen_req = (
+        _make_logits_request(3, max_new_tokens=3, streaming=True)
+        if case == "prev_has_generation"
+        else None
+    )
+    if gen_req is not None:
+        gen_req.move_to_next_context_chunk()
+        gen_req.state = LlmRequestState.GENERATION_IN_PROGRESS
+    paused_victim = (
+        _make_logits_request(4, max_new_tokens=3, streaming=True)
+        if case == "paused_requests"
+        else None
+    )
+    if paused_victim is not None:
+        paused_victim.move_to_next_context_chunk()
+        paused_victim.state = LlmRequestState.GENERATION_IN_PROGRESS
+    prev_batch = _make_prev_context_batch(
+        req1,
+        ready=(case != "gpu_busy"),
+        finish_prefill=(case != "intermediate_chunk"),
+        gen_req=gen_req,
+    )
+    ex.previous_batch = prev_batch
+    ex.active_requests = (
+        [req1, req2]
+        + ([gen_req] if gen_req is not None else [])
+        + ([paused_victim] if paused_victim is not None else [])
+    )
+
+    next_batch = ScheduledRequests()
+    if case == "next_batch_without_context":
+        next_batch.append_generation_request(req1)
+    else:
+        next_batch.append_context_request(req2)
+        if case != "intermediate_chunk":
+            next_batch.append_generation_request(req1)
+        if paused_victim is not None:
+            next_batch.paused_requests = [paused_victim]
+
+    observed_at_forward: list[tuple[bool, bool, bool, int]] = []
+
+    def record_forward(batch: ScheduledRequests) -> None:
+        # Accessing req2.context_chunk_size verifies req2 is still in CONTEXT_INIT (not terminated).
+        if batch.context_requests:
+            assert batch.context_requests[0].context_chunk_size > 0
+        observed_at_forward.append(
+            (
+                ex.previous_batch is prev_batch,
+                req2.is_finished,
+                req2.py_request_terminated,
+                len(ex._response_channel.responses.get(1, [])),
+            )
+        )
+
+    def fake_update(sample_state: SampleState) -> None:
+        if sample_state is prev_batch.sample_state and case != "intermediate_chunk":
+            req1.add_new_token(11, 0)
+            req1.py_decoding_iter += 1
+
+    _run_single_overlap_step(ex, next_batch, on_forward=record_forward, on_update=fake_update)
+
+    assert observed_at_forward == [(True, False, False, 0)]

@@ -145,6 +145,8 @@ class Step5PoolSplit:
 class Step5CacheManager(KVCacheManagerV2):
     """V2 manager whose full-attention layers also hold the sparse indexer state."""
 
+    # Keep a bounded part of the assistant response reusable in the next turn.
+    _swa_protected_decode_tokens = 4096
     _default_compact_kz: bool = False
 
     def __init__(

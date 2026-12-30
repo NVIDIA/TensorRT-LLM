@@ -62,9 +62,11 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__dep -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/ops -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kernels -m "gpu2 or gpu4"
-  # Nemotron Shortcut multi-rank DEP Lamport tests (gpu2 / gpu4, an MPI pool each);
-  # single-GPU tests of this directory run pre-merge on l0_gb300.
-  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/comm/test_dep_lamport.py -m "gpu2 or gpu4"
+  # Nemotron Shortcut multi-rank Lamport collective tests (gpu2 / gpu4, an MPI pool each)
+  # and consolidated post-merge NVFP4 DEP4 + MTP2 + breakable prefill + GSM8K + AL + long-context gate;
+  # single-GPU unit tests run pre-merge on l0_gb300, and remaining ModelCores/features run in QA.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops -m "gpu2 or gpu4"
+  - accuracy/modeling_v2/nemotron_shortcut/nvfp4__sm_10x__default/test_accuracy.py::TestShortcutNvfp4::test_gsm8k_dep4_mtp2_long_context TIMEOUT (60)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/comm
   # DeepSeek-V4.1-Flash's engine collectives (ops/comm: 4 ranks, skipped below 4 GPUs).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/comm TIMEOUT (30)
@@ -157,6 +159,9 @@ l0_gb300_multi_gpus:
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Dep::test_accuracy[dep4-quick]
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tp::test_accuracy[tp4-quick]
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tp::test_llguidance
+  # The default target covers TP4 and the DEP4 fallback without a second DEP4 model load.
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_10x__default/test_e2e.py::TestModelingV2MistralLarge4Nvfp4Sm10xDefault::test_e2e[core-e2e-tp4]
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_10x__default/test_e2e.py::TestModelingV2MistralLarge4Nvfp4Sm10xDefault::test_e2e[core-fallback_dep4_lm_head_tp-dep4]
   # DeepSeek-V4.1-Flash MegaMoE entries: the 4-rank EP4 matrix (cute_dsl_megamoe_nvfp4, megamoe_workspace and the
   # megamoe_* entries as the composition a target runs). It launches its own mpirun, so it runs alone.
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_cute_dsl_megamoe_nvfp4.py TIMEOUT (60)
@@ -197,7 +202,7 @@ l0_gb300_multi_gpus:
   - unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py TIMEOUT (150)
   - unittest/_torch/moe/kernels/parallel
   - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py
-  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py --ignore=unittest/_torch/moe/kernels/serial/decode
   - unittest/_torch/kernels/serial
   - unittest/_torch/pyexecutor
   - unittest/_torch/disaggregation
@@ -300,6 +305,8 @@ l0_gb300_multi_gpus:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4ProDSpark::test_gsm8k_megamoe_deepgemm[dp4] TIMEOUT (240)
   # DeepSeek-V4.1 on SM103: dynamic expert parallelism at attention TP against the static expert split.
   - unittest/_torch/moe/features/test_moe_ep_dynamic.py
+  # DeepGEMM zero-skip specialization and EP2 graph replay.
+  - unittest/_torch/moe/impls/test_deepgemm_cuda_mega_moe.py TIMEOUT (15)
   # DeepSeek-V4.1 on SM103: MegaMoE serving path, online expert placement, attention-DP
   # graph passes and breakable prefill graphs against eager prefill.
   - unittest/_torch/moe/models/deepseek_v41/test_megamoe_layer.py
@@ -310,3 +317,19 @@ l0_gb300_multi_gpus:
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_attention_dp_encoder_pass_graph[world2]
   - unittest/_torch/multi_gpu/test_deepseek_v41_attention_dp.py::test_engram_posted_flags[world2-mnnvl]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_breakable_prefill_cuda_graph TIMEOUT (60)
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 4
+        lte: 4
+    wildcards:
+      gpu:
+      - '*gb110*'
+      - '*gb300*'
+      linux_distribution_name: ubuntu*
+      cpu: aarch64
+    terms:
+      stage: post_merge
+      backend: cpp
+  tests:
+  - cpp/test_unit_tests.py::test_unit_tests[kvcm_v1_fabric-103]
