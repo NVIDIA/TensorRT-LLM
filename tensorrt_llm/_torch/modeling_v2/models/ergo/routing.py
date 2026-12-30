@@ -141,11 +141,24 @@ def _ergo_drafter_refusal(spec: DecodingBaseConfig) -> str | None:
     )
 
 
+def _device_sms() -> int:
+    """SMs of the device this deployment will run on."""
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+
+
 def _dep32_unmet(config: ModelConfig, args: TorchLlmArgs) -> list[str]:
     """What the DEP32 generation worker's paired expert launch with replica slots needs and this
     deployment lacks: each would leave it on the standard expert exchange or the plain launch."""
+    from .ops.moe.context_experts import DecodeExperts
+
     cfg, moe = config.pretrained_config, args.moe_config
     protocol = _worker_env(args, "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL")
+    # Set but empty forces a method, as prepare_expert_exchange and the MoE communication factory read it.
+    forced = _worker_env(args, "TRTLLM_FORCE_COMM_METHOD")
+    alloc_confs = [
+        (_worker_env(args, name) or "").replace(" ", "").lower()
+        for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    ]
     widths = (cfg.shared_intermediate_size, cfg.moe_intermediate_size)
     requirements = [
         (
@@ -163,7 +176,10 @@ def _dep32_unmet(config: ModelConfig, args: TorchLlmArgs) -> list[str]:
             _worker_env(args, "FORCE_DETERMINISTIC") != "1"
             and not torch.are_deterministic_algorithms_enabled(),
         ),
-        ("TRTLLM_FORCE_COMM_METHOD unset", not _worker_env(args, "TRTLLM_FORCE_COMM_METHOD")),
+        (
+            "TRTLLM_FORCE_COMM_METHOD unset or NVLINK_ONE_SIDED",
+            forced is None or forced.upper() == "NVLINK_ONE_SIDED",
+        ),
         ("no fault-tolerance mode", _worker_env(args, "TLLM_FAULT_TOLERANCE_MODE") != "1"),
         (
             "the sentinel protocol of the NVLink one-sided exchange "
@@ -180,13 +196,36 @@ def _dep32_unmet(config: ModelConfig, args: TorchLlmArgs) -> list[str]:
         ),
         ("shared_intermediate_size 8192 and moe_intermediate_size 4096", widths == (8192, 4096)),
         ("aarch64 hosts", platform.machine().lower() == "aarch64"),
+        (
+            "the native CUDA allocator (no backend:cudaMallocAsync in PYTORCH_CUDA_ALLOC_CONF "
+            "or PYTORCH_ALLOC_CONF)",
+            not any("backend:cudamallocasync" in conf for conf in alloc_confs),
+        ),
+        (f"GPUs with {DecodeExperts.num_sms} SMs (GB300)", _device_sms() == DecodeExperts.num_sms),
     ]
     # The loader sets the captured batch sizes with the serving limits.
     if config.max_batch_size is not None:
+        from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import (
+            SENTINEL_MAX_TOKENS_ENV,
+        )
+
+        from .dp_generation import GenerationDecodeTarget
         from .kernels.paged_verify_launch import QUERY_ROWS
-        from .ops.moe.context_experts import DecodeExperts
+        from .ops.moe.ergo_mxfp4_experts import DEP16_MAX_VERIFY_BATCH
 
         rows = DecodeExperts.verify_rows
+        # The exchange carries the largest verification step: paired ranks size it to the batch.
+        step = QUERY_ROWS * min(
+            max(GenerationDecodeTarget._verify_batch_limit, config.max_batch_size),
+            DEP16_MAX_VERIFY_BATCH,
+        )
+        limit = (_worker_env(args, SENTINEL_MAX_TOKENS_ENV) or "").strip()
+        requirements.append(
+            (
+                f"{SENTINEL_MAX_TOKENS_ENV} unset or at least {step}",
+                not limit or (limit.isdigit() and int(limit) >= step),
+            )
+        )
         requirements.append(
             (
                 f"a decode CUDA graph of {rows[0] // QUERY_ROWS} to {rows[-1] // QUERY_ROWS} "
