@@ -858,7 +858,7 @@ class TraySampling:
             raise ValueError("A GPU cannot hold one tray batch's draw or statistics launch at once")
         if limit < self.max_rows:
             logger.warning(
-                f"Ergo DEP16 tray: batches over {limit} requests per rank keep the owner chain "
+                f"Ergo tray: batches over {limit} requests per rank keep the owner chain "
                 f"({draws} draw rows and {per_sm * sms} statistics programs fit on a GPU at once)"
             )
             self.max_rows = limit

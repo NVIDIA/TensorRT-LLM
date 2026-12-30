@@ -297,7 +297,7 @@ class DecodeExperts(ContextExperts):
 
     def inputs(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         if rows not in self.verify_rows:
-            raise ValueError("Unsupported DEP16 verification row count")
+            raise ValueError(f"Unsupported DEP{self.ep_size} verification row count")
         return super().inputs(rows)
 
     def experts(self, layer: LayerWeights) -> ExpertShard | None:
