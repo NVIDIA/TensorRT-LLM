@@ -65,6 +65,7 @@ class MarkerCases:
 
     MODULE = "test_marker_cases.py"
     UNMARKED = f"{MODULE}::test_unmarked"
+    DISTRIBUTED = f"{MODULE}::test_distributed"
     CLOSEST_GPUS = f"{MODULE}::TestClosestGpus::test_method_bound"
     EVERY_LEVEL_MEMORY = f"{MODULE}::TestEveryLevelMemory::test_method_bound"
     CURATED_SKIP = f"{MODULE}::test_curated_skip"

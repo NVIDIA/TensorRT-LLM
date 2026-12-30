@@ -148,9 +148,7 @@ def donate_segment(
             )
         )
     # A bare address declares nothing; another source for the same master can.
-    for protocol, where in pool_declarations(
-        None, os.environ, manifest.master_server_address, timeout
-    ):
+    for protocol, where in pool_declarations(None, os.environ, manifest.master_server_address):
         if protocol != "rdma":
             raise ValueError(
                 f"mooncake-store: a donation needs an rdma pool, but {where} declares "

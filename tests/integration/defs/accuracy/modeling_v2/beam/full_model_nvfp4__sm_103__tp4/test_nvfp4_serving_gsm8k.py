@@ -23,7 +23,7 @@ if str(EXAMPLES_DIR) not in sys.path:
     sys.path.insert(0, str(EXAMPLES_DIR))
 from gsm8k_eval import protocol, records, runner  # noqa: E402
 
-RECIPE = "beam-nvfp4-dflash2-fp8kv-aggregated.yaml"
+RECIPE = "beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml"
 STAGING = "beam/nvfp4-dflash2-fp8kv"
 MANIFEST_SHA256 = "3d4d297f47dc9538a45042135a59215c956fd85d390d13cd382b95694b1b899e"
 MIN_CORRECT = 95

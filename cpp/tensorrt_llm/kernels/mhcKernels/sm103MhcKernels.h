@@ -32,6 +32,8 @@ namespace kernels::mhc::sm103
 //! Returns true only when compiled with sm_103a kernels and executing on an SM103 GPU.
 bool isSupported();
 
+void launchRouterSm103(__nv_bfloat16 const* x, __nv_bfloat16 const* weight, float* out, int rows, cudaStream_t stream);
+
 //! Hardware-Cluster DSMEM MMA + Sinkhorn mHC coefficient kernel (M in [1, 128]).
 //! Reads FP32 weight [24, 4*H] directly and splits each value into 3 exact BF16 parts in registers.
 void launchMhcCoefSm103(__nv_bfloat16 const* residual, float const* weight, float const* scale, float const* base,

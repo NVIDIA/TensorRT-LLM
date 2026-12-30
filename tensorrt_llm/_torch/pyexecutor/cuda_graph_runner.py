@@ -20,6 +20,7 @@ from tensorrt_llm.llmapi.llm_args import (BaseSparseAttentionConfig,
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+from ..attention.backends.fmha.phased import bound_capture_by_max_seq_len
 from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..attention.metadata.core import TrtllmCoreMetadata
@@ -48,6 +49,7 @@ from .resource_manager import (BaseResourceManager, NoFreeSlotsError,
 from .sampler import SampleStateTensors
 from .sampler.sampler_common import SampleType
 from .scheduler import ScheduledRequests
+from .steady_graph import SteadyGraphs, SteadyStage
 
 if TYPE_CHECKING:
     from ..attention.backends.sparse.qsa.prims_ts_core import \
@@ -281,27 +283,49 @@ def _decoder_replay_workflow_metadata(
                                             "replay")
 
 
+def _draft_loop_advances_host_lens(
+        spec_config: Optional[DecodingBaseConfig]) -> bool:
+    """Whether the drafter of `spec_config` advances the host KV lengths in its draft loop."""
+    mode = getattr(spec_config, "spec_dec_mode", None)
+    return mode is not None and (mode.is_eagle3_one_model()
+                                 or mode.is_draft_target_one_model())
+
+
 def _save_spec_decode_capture_state(
-        attn_metadata: Any, enable_spec_decode: bool) -> Optional[torch.Tensor]:
+    attn_metadata: Any,
+    enable_spec_decode: bool,
+    save_host_lens: bool = False,
+) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """The device KV lengths, and the host ones if `save_host_lens`, that a capture restores."""
     if not enable_spec_decode or not hasattr(attn_metadata, 'kv_lens_cuda'):
         return None
     if isinstance(attn_metadata, TrtllmCoreMetadata):
         # Every forward derives kv_lens_cuda from the staged lengths; nothing accumulates.
         return None
-    return attn_metadata.kv_lens_cuda[:attn_metadata.num_seqs].clone()
+    runtime = getattr(attn_metadata, 'kv_lens_runtime', None)
+    if not save_host_lens or not isinstance(runtime, torch.Tensor):
+        runtime = None
+    return (attn_metadata.kv_lens_cuda[:attn_metadata.num_seqs].clone(),
+            runtime.clone() if runtime is not None else None)
 
 
 def _restore_spec_decode_capture_state(
-        attn_metadata: Any, saved_kv_lens_cuda: Optional[torch.Tensor]) -> None:
-    if saved_kv_lens_cuda is None:
+        attn_metadata: Any,
+        saved: Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]) -> None:
+    if saved is None:
         return
+    saved_kv_lens_cuda, saved_kv_lens_runtime = saved
     # Speculative decoding updates kv_lens_cuda in-place during every forward.
     # CUDA graph warmup reuses one dummy request for multiple eager forwards, so
     # letting those updates accumulate would make later warmups/capture advertise
     # more KV tokens than the dummy request actually allocated. Restore the
     # single-step input state outside the graph after each forward instead.
+    # The draft loop also advances the host lengths (kv_lens_runtime), which
+    # bound the device lengths, so they are restored with them.
     batch_size = saved_kv_lens_cuda.shape[0]
     attn_metadata.kv_lens_cuda[:batch_size].copy_(saved_kv_lens_cuda)
+    if saved_kv_lens_runtime is not None:
+        attn_metadata.kv_lens_runtime.copy_(saved_kv_lens_runtime)
     attn_metadata.on_update_kv_lens()
 
 
@@ -409,6 +433,8 @@ class CUDAGraphRunner:
     # pass: capture() then starts without an eager forward.
     skip_capture_warmup: bool = False
     multistep_enabled = False
+    steady_program = False
+    keep_steady_graphs = False
     last_multistep_replay_key: KeyType | None = None
     _multistep_chain: "MultistepDecodeGraph | None" = None
     _multistep_chain_key: KeyType | None = None
@@ -452,6 +478,7 @@ class CUDAGraphRunner:
         # already hold the dummy slot.
         self._mrope_dummy_rows: Optional[Tuple[int, int, int]] = None
 
+        self.steady_graphs = SteadyGraphs()
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
         # Graphs captured with a step-input pack's prologue, and that pack (step_inputs.capture_prologue).
         self._step_input_prologue_keys: Dict[KeyType, Any] = {}
@@ -1391,6 +1418,7 @@ class CUDAGraphRunner:
         capture_scope: Callable[
             [], contextlib.AbstractContextManager] = contextlib.nullcontext,
         record_tensor_ptrs: bool = False,
+        allow_steady: bool = False,
     ) -> Any:
         """Warm up and/or capture the forward pass for a graph key.
 
@@ -1447,8 +1475,10 @@ class CUDAGraphRunner:
             capture_inputs[
                 "encoder_hidden_states"] = static_encoder_hidden_states
         attn_metadata = capture_inputs["attn_metadata"]
-        saved_kv_lens_cuda = _save_spec_decode_capture_state(
-            attn_metadata, enable_spec_decode)
+        draft_loop = (enable_spec_decode
+                      and _draft_loop_advances_host_lens(self.spec_config))
+        saved_kv_lens = _save_spec_decode_capture_state(
+            attn_metadata, enable_spec_decode, save_host_lens=draft_loop)
 
         self.graph_metadata[key] = {
             "attn_metadata": attn_metadata,
@@ -1456,7 +1486,9 @@ class CUDAGraphRunner:
         }
 
         output = None
-        with with_multi_stream(True), piecewise_cuda_graph(False):
+        with with_multi_stream(True), piecewise_cuda_graph(False), (
+                bound_capture_by_max_seq_len()
+                if draft_loop else contextlib.nullcontext()):
             # We have to do a warmup run to initialize PyTorch's internal
             # states according to the docs:
             # https://pytorch.org/docs/stable/notes/cuda.html#cuda-graph-semantics
@@ -1469,8 +1501,7 @@ class CUDAGraphRunner:
                 result = forward_fn(capture_inputs)
                 if postprocess_fn is not None:
                     postprocess_fn(capture_inputs)
-                _restore_spec_decode_capture_state(attn_metadata,
-                                                   saved_kv_lens_cuda)
+                _restore_spec_decode_capture_state(attn_metadata, saved_kv_lens)
                 return result
 
             caller_stream = torch.cuda.current_stream()
@@ -1500,7 +1531,13 @@ class CUDAGraphRunner:
             if self.is_warmup_only:
                 return output
 
-            keep_graph = self._multistep_key_eligible(key)
+            keep_steady = (allow_steady and self.keep_steady_graphs
+                           and key.draft_len > 0 and not key.num_contexts
+                           and key.ragged_verify_bucket is None
+                           and self.fusible_engram_hook is not None and hasattr(
+                               attn_metadata, "_csa2_defer_decode_outputs")
+                           and hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph"))
+            keep_graph = keep_steady or self._multistep_key_eligible(key)
             graph = torch.cuda.CUDAGraph(
                 keep_graph=True) if keep_graph else torch.cuda.CUDAGraph()
             # Do not keep the eager result live from this runner across graph
@@ -1541,8 +1578,7 @@ class CUDAGraphRunner:
                     self._hostfunc_graph_keys.add(key)
                 if record_tensor_ptrs or _STRICT_BUFFER_CHECK:
                     self._record_graph_tensor_ptrs(key)
-                _restore_spec_decode_capture_state(attn_metadata,
-                                                   saved_kv_lens_cuda)
+                _restore_spec_decode_capture_state(attn_metadata, saved_kv_lens)
                 graph_output = make_weak_ref(output)
                 adopted_pool = graph.pool()
             except BaseException:
@@ -1555,6 +1591,8 @@ class CUDAGraphRunner:
                 raise
 
         self.graphs[key] = graph
+        if keep_steady and key not in self._hostfunc_graph_keys:
+            self.steady_graphs.captures[id(attn_metadata)] = graph
         if qsa_resources:
             self.graph_metadata[key]["qsa_prims_ts_resources"] = qsa_resources
         self.graph_outputs[key] = graph_output
@@ -1605,7 +1643,7 @@ class CUDAGraphRunner:
         *,
         position_id_offsets: Optional[torch.Tensor] = None,
         static_inputs_staged: int = 0,
-        pre_replay_staged: bool = False,
+        pre_replay_staged: bool | SteadyStage = False,
     ) -> Optional[torch.Tensor]:
         """Replay a graph, applying optional per-generation-token offsets to hooks.
 
@@ -1646,6 +1684,13 @@ class CUDAGraphRunner:
                       and position_id_offsets is not None
                       and self.fusible_engram_hook is not None)
 
+        stage = pre_replay_staged if isinstance(pre_replay_staged,
+                                                SteadyStage) else None
+        if stage is not None and (
+                not hooks_done or self.steady_graphs.captures.get(
+                    id(stored_meta["attn_metadata"])) is not self.graphs[key]):
+            stage.eager()
+            stage = None
         position_ids = current_inputs["position_ids"]
         # Hooks get their own corrected positions: the captured preprocessing
         # corrects the static ones itself.
@@ -1776,7 +1821,10 @@ class CUDAGraphRunner:
                 hook(key, seqlen, hook_tensors, current_inputs)
 
         try:
-            self.graphs[key].replay()
+            if stage is None:
+                self.graphs[key].replay()
+            else:
+                self.steady_graphs.replay(self.graphs[key], stage)
         finally:
             if prologue_pack is not None:
                 prologue_pack.on_graph_replay()
@@ -2491,6 +2539,8 @@ class CUDAGraphRunner:
         for key in tuple(self.graphs):
             if not matches(key):
                 continue
+            if (steady := getattr(self, "steady_graphs", None)) is not None:
+                steady.clear(self.graphs[key])
             self.graphs[key].reset()
             del self.graphs[key]
             self.graph_outputs.pop(key, None)
@@ -2543,6 +2593,8 @@ class CUDAGraphRunner:
         }
         for device in devices:
             torch.cuda.synchronize(device)
+        if (steady := getattr(self, "steady_graphs", None)) is not None:
+            steady.clear()
         self._drop_retired_block_offset_copies(self.graph_metadata)
         for graph in self.graphs.values():
             graph.reset()

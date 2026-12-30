@@ -20,6 +20,7 @@ dictionary setup charges a simulated job cgroup, as EGM does.
 
 import dataclasses
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -740,22 +741,35 @@ def test_an_egm_donor_reads_the_client_config_behind_a_master_address(logs, tmp_
     path = tmp_path / "mooncake.json"
     path.write_text(json.dumps({"master_server_address": MASTER, "protocol": "rdma"}))
     environ = {shd.CONFIG_PATH_ENV: str(path)}
-    assert shd.pool_declarations(MASTER, environ, MASTER, 1.0) == [("rdma", str(path))]
-    assert shd.pool_declarations(MASTER, environ, "other:1", 1.0) == []
+    assert shd.pool_declarations(MASTER, environ, MASTER) == [("rdma", str(path))]
+    assert shd.pool_declarations(MASTER, environ, "other:1") == []
     # A file:// reference is resolved before the pools are compared, and the
     # manifest is named as the one that declares.
     manifest = tmp_path / "pool.json"
     manifest.write_text(json.dumps({"master_server_address": MASTER, "protocol": "rdma"}))
     path.write_text(json.dumps({"master_server_address": f"file://{manifest}"}))
-    assert shd.pool_declarations(MASTER, environ, MASTER, 1.0) == [("rdma", f"file://{manifest}")]
+    assert shd.pool_declarations(MASTER, environ, MASTER) == [("rdma", f"file://{manifest}")]
     # So is a manifest in MOONCAKE_MASTER behind a configured address.
     bare = {shd.MASTER_ENV: f"file://{manifest}"}
-    assert shd.pool_declarations(MASTER, bare, MASTER, 1.0) == [("rdma", f"file://{manifest}")]
+    assert shd.pool_declarations(MASTER, bare, MASTER) == [("rdma", f"file://{manifest}")]
     # An invalid marker raises even behind an address.
     marked = tmp_path / "marked.json"
     marked.write_text(json.dumps({"master_server_address": MASTER, "protocol_declared": "false"}))
     with pytest.raises(ValueError, match="protocol_declared"):
-        shd.pool_declarations(MASTER, {shd.CONFIG_PATH_ENV: str(marked)}, MASTER, 1.0)
+        shd.pool_declarations(MASTER, {shd.CONFIG_PATH_ENV: str(marked)}, MASTER)
+    # Another pool's config, even an invalid one, is never checked.
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text(
+        json.dumps(
+            {"master_server_address": "10.9.9.9:1", "protocol": "rdma", "protocol_declared": "x"}
+        )
+    )
+    assert shd.pool_declarations(MASTER, {shd.CONFIG_PATH_ENV: str(elsewhere)}, MASTER) == []
+    # A manifest that is not there yet is skipped at once, without waiting.
+    started = time.monotonic()
+    missing = {shd.MASTER_ENV: f"file://{tmp_path / 'not-yet.json'}"}
+    assert shd.pool_declarations(MASTER, missing, MASTER) == []
+    assert time.monotonic() - started < 1.0
     node = Node()
     driver = Driver(node, {0: 10**15, 1: 10**15})
     config = SimpleNamespace(
