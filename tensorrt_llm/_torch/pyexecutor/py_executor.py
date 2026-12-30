@@ -8094,6 +8094,13 @@ class PyExecutor:
         if self.should_stop_processing:
             self._kv_connector_drain_shutdown()
             return None, None
+        if self._can_redrain_arrived_requests(
+                has_context_work=bool(new_requests)):
+            new_requests.extend(
+                self._fetch_and_activate_new_requests(wait_for_batch=False))
+            if self.should_stop_processing:
+                self._kv_connector_drain_shutdown()
+                return None, None
 
         self._handle_control_request()
 
@@ -8196,6 +8203,18 @@ class PyExecutor:
         if getattr(self, "_check_helix_schedule", False):
             self._check_helix_schedule_consistency(scheduled_batch)
         self._fail_scheduler_requests(scheduled_batch)
+        if (scheduled_batch.context_requests
+                and not scheduled_batch.paused_requests
+                and not scheduled_batch.recompute_paused_requests
+                and not scheduled_batch.encoder_requests
+                and self._can_redrain_arrived_requests(has_context_work=True)):
+            scheduled_batch, scheduler_fitting_disagg_gen_init_requests, stop = (
+                self._redrain_and_reschedule_context_batch(
+                    scheduled_batch, scheduler_fitting_disagg_gen_init_requests,
+                    iter_stats))
+            if stop:
+                self._kv_connector_drain_shutdown()
+                return None, None
 
         # Must run after _schedule(): the empty scheduled batch it repairs does
         # not exist until the capacity scheduler has returned its verdict.
@@ -8282,6 +8301,66 @@ class PyExecutor:
                                       if r.is_attention_dp_dummy)
         self.num_unscheduled_requests = (len(self.active_requests) -
                                          scheduled_batch.batch_size)
+
+    def _can_redrain_arrived_requests(self, *, has_context_work: bool) -> bool:
+        """Return whether single-rank scheduling can fold queued arrivals without waiting."""
+        if (not has_context_work or self.should_stop_processing
+                or self.is_shutdown or getattr(self, "control_requests", None)):
+            return False
+        dist = getattr(self, "dist", None)
+        llm_args = getattr(self, "llm_args", None)
+        if (dist is None or self._dist_size(dist, "world_size") > 1
+                or self.enable_attention_dp
+                or self.kv_cache_transceiver is not None
+                or self.kv_connector_manager is not None
+                or getattr(self, "is_benchmark_disagg", False)
+                or self.drafter is not None
+                or getattr(self, "ctx_decoder_batcher", None) is not None
+                or getattr(self, "_gen_preemption", None) is not None
+                or (llm_args is not None
+                    and getattr(llm_args, "batch_wait_timeout_iters", 0) > 0)):
+            return False
+        max_active = getattr(self, "max_num_active_requests", None)
+        if not isinstance(max_active, int) or len(
+                self.active_requests) >= max_active:
+            return False
+        request_queue = getattr(self, "executor_request_queue", None)
+        has_pending = getattr(request_queue, "has_pending_normal_requests",
+                              None)
+        return callable(has_pending) and has_pending() is True
+
+    def _redrain_and_reschedule_context_batch(
+        self,
+        scheduled_batch: ScheduledRequests,
+        scheduler_fitting_disagg_gen_init_requests: List[LlmRequest],
+        iter_stats: Optional[IterationStats],
+    ) -> tuple[Optional[ScheduledRequests], List[LlmRequest], bool]:
+        """Fold requests that arrived during scheduling into the pending context batch."""
+        prev_skipped = self._num_skipped_forward_ctx_chunks
+        prev_reverted = self._num_reverted_ctx_tokens
+        self._revert_unexecuted_alloc(scheduled_batch)
+        self._num_skipped_forward_ctx_chunks = prev_skipped
+        self._num_reverted_ctx_tokens = prev_reverted
+        extra_requests = self._fetch_and_activate_new_requests(
+            wait_for_batch=False)
+        if self.should_stop_processing:
+            return None, [], True
+        self._handle_control_request()
+        extra_requests = self._progress_context_cancellations(extra_requests)
+        if self.enable_iter_perf_stats:
+            if extra_requests:
+                self._pending_num_new_active_requests += len(extra_requests)
+            if iter_stats is not None:
+                iter_stats.num_active_requests = len(self.active_requests)
+                iter_stats.new_active_requests_queue_latency_ms = (
+                    self._get_new_active_requests_queue_latency())
+        self._prefetch_for_context_requests()
+        scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = (
+            self._schedule())
+        if getattr(self, "_check_helix_schedule", False):
+            self._check_helix_schedule_consistency(scheduled_batch)
+        self._fail_scheduler_requests(scheduled_batch)
+        return scheduled_batch, scheduler_fitting_disagg_gen_init_requests, False
 
     @staticmethod
     def _filter_scheduled_batch(scheduled_batch: ScheduledRequests,
@@ -11962,11 +12041,11 @@ class PyExecutor:
                        request.is_context_init_state
                        for request in self.active_requests)
 
-    def _fetch_and_enqueue_requests(
-            self,
-            waiting_queue: WaitingQueue,
-            total_num_live_requests: int,
-            new_requests_hint: Optional[int] = None) -> None:
+    def _fetch_and_enqueue_requests(self,
+                                    waiting_queue: WaitingQueue,
+                                    total_num_live_requests: int,
+                                    new_requests_hint: Optional[int] = None,
+                                    wait_for_batch: bool = True) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue.
 
         Args:
@@ -12083,6 +12162,7 @@ class PyExecutor:
                 timeout = datetime.timedelta(0)
             fetch_kwargs = {
                 "wait_for_batch":
+                wait_for_batch and
                 not (pending_retirement or self.is_shutdown or
                      (self._benchmark_sweep and self._benchmark_stage_draining))
             }
@@ -12762,9 +12842,10 @@ class PyExecutor:
                 return
 
     @nvtx_range("_fetch_new_requests")
-    def _fetch_new_requests(
-            self, waiting_queue: WaitingQueue,
-            active_requests: List[LlmRequest]) -> List[LlmRequest]:
+    def _fetch_new_requests(self,
+                            waiting_queue: WaitingQueue,
+                            active_requests: List[LlmRequest],
+                            wait_for_batch: bool = True) -> List[LlmRequest]:
         """Fetch new requests and return LlmRequests ready for execution."""
         # 1. Gather rank states and calculate total_num_active_requests
         load_sample = self._kv_load_tracker.begin_step(active_requests,
@@ -12902,9 +12983,17 @@ class PyExecutor:
             self._maybe_advance_benchmark_stage(total_num_live_requests)
 
         # 2. Fetch and enqueue to waiting queue
-        self._fetch_and_enqueue_requests(waiting_queue,
-                                         total_num_live_requests,
-                                         new_requests_hint=new_requests_hint)
+        if wait_for_batch:
+            self._fetch_and_enqueue_requests(
+                waiting_queue,
+                total_num_live_requests,
+                new_requests_hint=new_requests_hint)
+        else:
+            self._fetch_and_enqueue_requests(
+                waiting_queue,
+                total_num_live_requests,
+                new_requests_hint=new_requests_hint,
+                wait_for_batch=False)
         self._cancel_queued_requests(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
@@ -13227,11 +13316,18 @@ class PyExecutor:
                                 charge_budget=False)
             return True
 
-    def _fetch_and_activate_new_requests(self) -> List[LlmRequest]:
+    def _fetch_and_activate_new_requests(self,
+                                         *,
+                                         wait_for_batch: bool = True
+                                         ) -> List[LlmRequest]:
         # Children of failed parents, by identity; they follow their parent.
         failed_children = set()
-        new_requests_cur_rank = self._fetch_new_requests(
-            self.waiting_queue, self.active_requests)
+        if wait_for_batch:
+            new_requests_cur_rank = self._fetch_new_requests(
+                self.waiting_queue, self.active_requests)
+        else:
+            new_requests_cur_rank = self._fetch_new_requests(
+                self.waiting_queue, self.active_requests, wait_for_batch=False)
 
         validated_requests = [
             request for request in new_requests_cur_rank

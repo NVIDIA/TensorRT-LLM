@@ -511,6 +511,16 @@ class ExecutorRequestQueue:
             return any(not item.is_canceled_request
                        for item in self.request_queue.queue)
 
+    def has_pending_normal_requests(self) -> bool:
+        """Check whether a normal request sits ahead of any control or shutdown item."""
+        with self.request_queue.mutex:
+            for item in self.request_queue.queue:
+                if item.is_control_request or item.is_shutdown_request:
+                    return False
+                if item.is_normal_request:
+                    return True
+            return False
+
     def enqueue_context_token_cancel(self, token: str) -> bool:
         """Queue cancellation of one authenticated context request instance.
 
