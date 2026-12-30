@@ -28,8 +28,8 @@ from cbts.blocks import (
     TARGET_SHARD_SECONDS,
     Stage,
     YAMLIndex,
+    _avg_duration,
     _estimate_entries_seconds,
-    average_entry_duration,
     block_matches_stage,
     durations_for_family,
     family_of_stage,
@@ -426,9 +426,7 @@ def compute_coverage_stage_counts(
     stage_durations: dict[str, dict[str, float]] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Return per-stage (kept-entry count, resized split count) for narrowed stages only."""
-    avg = average_entry_duration(
-        (entry for block in yaml_index.blocks for entry in block.tests), durations
-    )
+    avg = _avg_duration(durations)
     test_counts: dict[str, int] = {}
     split_counts: dict[str, int] = {}
     for name in affected_stages:

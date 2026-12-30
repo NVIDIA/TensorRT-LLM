@@ -501,26 +501,14 @@ def main():
         f"Querying OpenSearch for last {args.days} day(s)..."
         + (f" (cluster: {args.cluster})" if args.cluster else "")
     )
-    qa_durations = {}
     query_specs = specs
-    if not args.cluster:
+    if specs is not None and not args.cluster:
         test_lists_dir = os.path.dirname(os.path.abspath(args.test_list_dir))
         qa_specs, _ = load_test_list_specs(os.path.join(test_lists_dir, "qa", "functional"))
-        shared_path = os.path.join(test_lists_dir, "..", "defs", ".test_durations")
-        if os.path.isfile(shared_path):
-            with open(shared_path) as file:
-                previous = json.load(file)
-            # Keep registered QA estimates when no recent measurement is available.
-            qa_durations = {
-                name: duration for name, duration in previous.items() if name in qa_specs
-            }
-        if query_specs is not None:
-            query_specs = query_specs | qa_specs
-
-    test_durations = {
-        **qa_durations,
-        **query_opensearch_durations(args.days, cluster=args.cluster, test_names=query_specs),
-    }
+        query_specs = specs | qa_specs
+    test_durations = query_opensearch_durations(
+        args.days, cluster=args.cluster, test_names=query_specs
+    )
 
     # Callers treat an existing file as a live cluster, so a cluster with (almost)
     # nothing to schedule from gets no file instead of a near-empty one.
@@ -532,7 +520,7 @@ def main():
         )
         return
 
-    test_durations = with_pytest_split_keys(test_durations)
+    test_durations = dict(sorted(with_pytest_split_keys(test_durations).items()))
 
     with open(NEW_TEST_DURATION, "w") as file:
         json.dump(test_durations, file, indent=3)

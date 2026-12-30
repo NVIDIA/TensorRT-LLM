@@ -753,8 +753,8 @@ def _avg_duration(durations: dict[str, float]) -> float:
 def _match_entry_node_ids(entry: str, durations: dict[str, float]) -> list[str]:
     """Node ids in `durations` that `entry` runs: its exact key, else its subtree; [] if unknown.
 
-    Match exact node ids with, then without, pytest options. Parameterized entries require an exact match.
-    Other entries include their subtree, excluding paths selected by `--ignore` options.
+    Exact node-id (with, then without, -k/-m options), else every node id under the entry's
+    target that the entry's `--ignore` options keep.
     """
     normalized = normalize_test_id(entry)
     # .test_durations can key an entry with its -k/-m options intact.
@@ -764,8 +764,6 @@ def _match_entry_node_ids(entry: str, durations: dict[str, float]) -> list[str]:
     if bare in durations:
         return [bare]
     target = _strip_params(bare)
-    if target != bare:
-        return []
     return [
         nid
         for nid in durations
@@ -794,12 +792,6 @@ def estimate_entries_duration(
         else:
             unknown += 1
     return sum(durations[nid] for nid in matched) + unknown * avg, unknown
-
-
-def average_entry_duration(entries: Iterable[str], durations: dict[str, float]) -> float:
-    """Average registered durations, or use 1.0 seconds when none match."""
-    matched = {nid for entry in entries for nid in _match_entry_node_ids(entry, durations)}
-    return sum(durations[nid] for nid in matched) / len(matched) if matched else 1.0
 
 
 def count_runnable_tests(entries: list[str], durations: dict[str, float]) -> int | None:
@@ -839,9 +831,7 @@ def compute_stage_split_counts(
     block_by_key: dict[tuple[str, int], Block] = {
         (b.yaml_stem, b.block_index): b for b in yaml_index.blocks
     }
-    avg = average_entry_duration(
-        (entry for block in yaml_index.blocks for entry in block.tests), durations
-    )
+    avg = _avg_duration(durations)
     splits: dict[str, int] = {}
     for stage_name in affected_stages:
         stage = stages.get(stage_name)

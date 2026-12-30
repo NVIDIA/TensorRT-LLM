@@ -22,11 +22,9 @@ from cbts.blocks import (
     Block,
     Stage,
     YAMLIndex,
-    average_entry_duration,
     compute_stage_split_counts,
     count_runnable_tests,
     durations_for_family,
-    estimate_entries_duration,
     family_of_stage,
     load_stage_durations,
 )
@@ -107,6 +105,3 @@ def test_count_runnable_tests():
     assert count_runnable_tests(["t.py::b", "t.py::b[1]"], durations) == 2
     # An entry absent from the durations may stand for any number of tests.
     assert count_runnable_tests(["t.py::a", "new/"], durations) is None
-    assert count_runnable_tests(["t.py::b[missing]"], durations) is None
-    assert average_entry_duration(["t.py::b[missing]"], durations) == 1.0
-    assert estimate_entries_duration(["t.py::b[missing]"], durations, avg=5.0) == (5.0, 1)
