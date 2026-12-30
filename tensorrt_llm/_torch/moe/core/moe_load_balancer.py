@@ -15,12 +15,13 @@
 
 """Resolve the EPLB mode for a deployment."""
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 from tensorrt_llm.mapping import Mapping
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 
 __all__ = [
     "MOE_LOAD_BALANCER_MODES",
@@ -136,9 +137,10 @@ def moe_load_balancer_mode(model_config: "ModelConfig", mapping: Mapping | None)
     if mode == "per_layer_dynamic" and mapping.moe_tp_size != 1:
         return None
     if mode == "standard":
-        if config.layer_updates_per_iter < 0:
+        updates = cast("MoeLoadBalancerConfig", config).layer_updates_per_iter
+        if updates < 0:
             raise ValueError("layer_updates_per_iter must be non-negative")
-        if config.layer_updates_per_iter == 0:
+        if updates == 0:
             return "static"
         return None if architectures[0] in target_online_moe_model_arch_list else "online"
     return mode
