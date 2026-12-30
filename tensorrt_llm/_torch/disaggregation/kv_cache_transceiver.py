@@ -339,12 +339,11 @@ class KvCacheTransceiver(ABC):
     ``KvCacheTransceiverV2`` (Python/NIXL runtime). The executor must not
     depend on which one it holds beyond this interface.
 
-    Rank symmetry: ``check_context_transfer_status``,
-    ``check_gen_transfer_status`` and ``align_sync_receive_verdicts``
-    participate in intra-instance consensus collectives so that all ranks
-    agree on per-request outcomes. Every rank of an instance must call them
-    the same number of times with the same arguments per iteration;
-    divergence can deadlock the instance.
+    Rank symmetry: ``check_context_transfer_status`` and
+    ``check_gen_transfer_status`` participate in intra-instance consensus
+    collectives so that all ranks agree on per-request outcomes. Every rank
+    of an instance must call them the same number of times with the same
+    arguments per iteration; divergence can deadlock the instance.
 
     Request ids in results are the ids the transceiver tracks: the request's
     disaggregated unique id when its disaggregated params carry one,
@@ -414,14 +413,6 @@ class KvCacheTransceiver(ABC):
     def reap_sync_receives(self) -> bool:
         """Retire deferred synchronous receives locally and report any progress."""
         return False
-
-    def align_sync_receive_verdicts(self, admitted: List[LlmRequest]) -> None:
-        """Make the write verdicts of blocking receives the same on every rank.
-
-        Call it once after the ``request_and_receive_sync`` calls for
-        ``admitted``, before a reuse commit reads the verdicts. Only reuse commits
-        read them, so this matters only with block reuse on. No-op by default.
-        """
 
     @abstractmethod
     def request_and_receive_async(self, req: LlmRequest) -> None:

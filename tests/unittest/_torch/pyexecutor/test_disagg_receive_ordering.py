@@ -45,7 +45,6 @@ def _coordinator(manager: Mock, receive: Mock) -> DisaggTransferCoordinator:
     coordinator._transceiver = SimpleNamespace(
         request_and_receive_async=receive,
         request_and_receive_sync=receive,
-        align_sync_receive_verdicts=Mock(),
         kv_transfer_timeout_ms=None,
     )
     coordinator._dist = SimpleNamespace(cp_size=1)

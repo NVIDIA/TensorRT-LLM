@@ -906,9 +906,6 @@ class DisaggTransferCoordinator:
             # prepared request is left in DISAGG_GENERATION_INIT.
             for req in admitted:
                 self._transceiver.request_and_receive_sync(req)
-            # Each rank stamps its own write verdict. Agree on it before
-            # try_finish_gen_receive commits, so per-rank reuse trees match.
-            self._transceiver.align_sync_receive_verdicts(admitted)
             self._align_sync_receive_failures(admitted)
             for req in admitted:
                 if req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE:
