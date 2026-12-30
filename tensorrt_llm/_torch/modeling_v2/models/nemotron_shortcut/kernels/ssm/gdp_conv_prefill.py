@@ -311,6 +311,27 @@ def fast_causal_conv1d_fwd(
     n_chunks = max(1, triton.cdiv(longest_val, t_chunk))
     if n * n_chunks > _MAX_CUDA_GRID_Y:
         return False
+    if (
+        raw.is_cuda
+        and torch.cuda.get_device_capability(raw.device) == (10, 7)
+        and torch.cuda.get_device_capability(0) == (10, 7)
+    ):
+        from .rubin_gdp_conv_prefill import rubin_gdp_conv1d_prefill
+
+        with torch.cuda.device(raw.device):
+            handled = rubin_gdp_conv1d_prefill(
+                raw,
+                weight,
+                conv_state,
+                offsets,
+                slots,
+                resumed,
+                out,
+                longest_val,
+                conv_ring=conv_ring,
+            )
+        if handled:
+            return True
     block_c = 512
     grid_c = triton.cdiv(c, block_c)
     _causal_conv1d_w4_silu_kernel[(grid_c, n * n_chunks)](

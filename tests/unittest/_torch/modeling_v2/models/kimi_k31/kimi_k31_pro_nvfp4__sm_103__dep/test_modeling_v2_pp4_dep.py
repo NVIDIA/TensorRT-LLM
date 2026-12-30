@@ -1033,6 +1033,7 @@ def test_pp_first_chunk_persistent_refusal_recovers_and_nominates_terminal_failu
         has_cp_helix = False
         enable_recompute_pause = False
         _lost_kv_requests = ()
+        _gen_paused_ids = frozenset()
         _async_transfer_manager = None
         _retiring_gen_receives_probe = staticmethod(lambda: False)
         _disagg_gen_init_state_value = LlmRequestState.DISAGG_GENERATION_INIT.value

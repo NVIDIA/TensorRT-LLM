@@ -2456,6 +2456,8 @@ def serve(
                         served_model_name=served_model_name,
                         report_failure=_report_observed_child_failure,
                         enable_load_metrics=openengine_enable_load_metrics,
+                        media_io_kwargs=multimodal_server_config.
+                        media_io_kwargs,
                         metrics_host=openengine_metrics_host,
                         metrics_port=8001 if openengine_metrics_port is None
                         else openengine_metrics_port,
@@ -3378,7 +3380,9 @@ def _serve_coordinator_and_fleet(disagg_cfg, config_file,
             _client_factory,
             metadata_config=metadata_server_cfg,
             server_start_timeout_secs=server_start_timeout,
-            request_timeout_secs=request_timeout)
+            request_timeout_secs=request_timeout,
+            allow_local_generation=bool(coord_uds)
+            and envs.TRTLLM_DISAGG_LOCAL_GENERATION)
         logger.info(f"Coordinator serving on {public_host}:{coord_port} "
                     f"(uds={coord_uds}) (fleet on public port {public_port})")
         set_lifecycle_phase("serving")
@@ -3488,6 +3492,12 @@ def _build_disagg_server_from_env() -> "OpenAIDisaggServer":
                                 server_start_timeout_secs=server_start_timeout,
                                 metadata_server_cfg=metadata_server_cfg,
                                 coordinator_url=coordinator_url)
+    if (envs.TRTLLM_DISAGG_LOCAL_GENERATION
+            and not disagg_cfg.disagg_coordinator_url
+            and coordinator_url.startswith("unix:")):
+        from tensorrt_llm.serve.disagg_coordinator import CoordinatorClient
+        if isinstance(server._coordinator, CoordinatorClient):
+            server._coordinator.enable_local_generation()
     logger.info(f"Disagg server built, coordinator={coordinator_url}")
     return server
 

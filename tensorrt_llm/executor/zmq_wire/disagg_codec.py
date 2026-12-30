@@ -168,6 +168,8 @@ def unsupported_request_reason(req: object) -> Optional[str]:
         return None
     if req_type_lower is not None and req_type_lower not in REQUEST_TYPE_TO_PHASE:
         return f"its disaggregated request_type {request_type!r} is unknown"
+    if getattr(dp, "context_cancellation_token", None) is not None:
+        return "its disaggregated_params.context_cancellation_token has no serve_engine.v1 field"
     dp_pe = getattr(dp, "prompt_embeds", None)
     if dp_pe is not None and req_type_lower != "generation_only":
         return (

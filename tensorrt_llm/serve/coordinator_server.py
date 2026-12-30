@@ -40,7 +40,7 @@ the ZMQ ingest bind for centralized mode.
 import asyncio
 import socket
 from contextlib import asynccontextmanager
-from typing import Any, Awaitable, Optional, TypeVar
+from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 import msgpack
 import uvicorn
@@ -53,7 +53,7 @@ from tensorrt_llm.serve.cluster_storage import HttpClusterStorageServer
 from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthMiddleware
 from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
 from tensorrt_llm.serve.output_length_predictor import MAX_TOKENS, RECORD_BATCH_MAX, is_token_count
-from tensorrt_llm.serve.router import ReservationNotFoundError
+from tensorrt_llm.serve.router import ReservationNotFoundError, ServerPreparationPending
 from tensorrt_llm.serve.seat_pool import NoGenerationSeatError
 from tensorrt_llm.version import __version__ as VERSION
 
@@ -206,6 +206,10 @@ class CoordinatorServer:
         except NoGenerationSeatError as e:
             # Overload, not a fault: the frontend answers its client 503 too.
             return self._response({"error": str(e), "no_generation_seat": True}, status_code=503)
+        except ServerPreparationPending as e:
+            return self._response(
+                {"error": str(e), "context_preparation_pending": True}, status_code=503
+            )
         except ValueError as e:
             return self._response({"error": str(e)}, status_code=503)
         except Exception as e:  # noqa: BLE001
@@ -240,6 +244,10 @@ class CoordinatorServer:
         if role not in ("context", "ctx", "generation", "gen"):
             return self._response({"error": f"invalid role: {role}"}, status_code=400)
         if "items" in body:
+            if "context_admission" in body:
+                return self._response(
+                    {"error": "context_admission requires a single CTX finish"}, status_code=400
+                )
             if self._pooled(role):
                 return self._response(
                     {"error": "batched finish is not supported for pooled routers"},
@@ -284,7 +292,18 @@ class CoordinatorServer:
         turn_completed = body.get("turn_completed")
         if turn_completed is not None and not isinstance(turn_completed, bool):
             return self._response({"error": "turn_completed must be a boolean"}, status_code=400)
-        await self._coordinator.finish(role, req_id, success, turn_completed)
+        if "context_admission" in body:
+            admission = body["context_admission"]
+            if (
+                role not in ("ctx", "context")
+                or success
+                or not isinstance(admission, str)
+                or not admission
+            ):
+                return self._response({"error": "Invalid rejected CTX admission"}, status_code=400)
+            await self._coordinator.finish(role, req_id, False, context_admission=admission)
+        else:
+            await self._coordinator.finish(role, req_id, success, turn_completed)
         return self._response({})
 
     @staticmethod
@@ -375,8 +394,17 @@ class CoordinatorServer:
             return self._response({"error": str(e)}, status_code=500)
         return self._response({})
 
-    async def cluster_info(self) -> Response:
-        return self._response(await self._coordinator.cluster_info())
+    async def _uds_app(self, scope: dict[str, Any], receive: Callable, send: Callable) -> None:
+        # Only the private listener sets this ASGI scope key. Both transports
+        # still pass through the same request authentication middleware.
+        scope["trtllm.coordinator_uds"] = True
+        await self.app(scope, receive, send)
+
+    async def cluster_info(self, raw_req: Request, local_generation: bool = False) -> Response:
+        info = await self._coordinator.cluster_info()
+        if not (local_generation and raw_req.scope.get("trtllm.coordinator_uds")):
+            info.pop("local_generation_owner_pid", None)
+        return self._response(info)
 
     async def health(self) -> Response:
         return Response(status_code=200 if await self._coordinator.is_ready() else 503)
@@ -427,7 +455,8 @@ class CoordinatorServer:
                 )
             try:
                 uds_cfg = uvicorn.Config(
-                    self.app,
+                    self._uds_app,
+                    interface="asgi3",  # Uvicorn can infer ASGI 2 for a bound method.
                     uds=uds,
                     lifespan="off",
                     backlog=COORDINATOR_UDS_BACKLOG,

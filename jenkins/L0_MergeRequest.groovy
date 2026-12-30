@@ -688,8 +688,7 @@ def mergeWaiveList(pipeline, globalVars)
     sh "cp ${LLM_ROOT}/tests/integration/test_lists/waives.txt ./waives_CUR_${env.gitlabCommit}.txt"
     sh "cp ${LLM_ROOT}/jenkins/scripts/mergeWaiveList.py ./"
 
-    // Get TOT waive list
-    def LLM_TOT_ROOT = "llm-tot"
+    // Maintenance uses the target snapshot even when the release pins its waives.
     // Post-merge runs set only gitlabBranch; GitHub PR runs leave it unset and use the bot's target_branch.
     def targetBranch = env.gitlabTargetBranch ?: (env.gitlabBranch ?: globalVars[TARGET_BRANCH])
     echo "Target branch: ${targetBranch}"
@@ -710,6 +709,15 @@ def mergeWaiveList(pipeline, globalVars)
         throw e
     } catch (Exception e) {
         echo "Failed to resolve the target branch TOT commit from public GitHub. Error: ${e.toString()}"
+    }
+
+    if (runMode == "nightly_release") {
+        echo "Using test waives from release commit ${env.gitlabCommit}."
+        sh "cp waives_CUR_${env.gitlabCommit}.txt waives.txt"
+        catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE', catchInterruptions: false) {
+            trtllm_utils.uploadArtifacts("waives.txt", testResultsDirTarget("waive_list"), "aws")
+        }
+        return [targetBranch: targetBranch, targetCommit: targetBranchTOTCommit]
     }
 
     def waiveTot = checkoutTargetBranchFile(
@@ -1940,9 +1948,15 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "cpp/tensorrt_llm/thop/reducescatterOp.cpp",
         "cpp/tests/unit_tests/multi_gpu/",
         "jenkins/L0_Test.groovy",
+        "jenkins/scripts/slurm_env_setup.sh",
+        "jenkins/scripts/slurm_install.sh",
+        "jenkins/scripts/slurm_run.sh",
         "jenkins/scripts/test_stage_configs.json",
+        "pyproject.toml",
         "requirements.txt",
+        "scripts/build_wheel.py",
         "security_scanning/pyproject.toml",
+        "setup.py",
         "tensorrt_llm/_ipc_utils.py",
         "tensorrt_llm/_torch/compilation/patterns/ar_residual_norm.py",
         "tensorrt_llm/_torch/compilation/patterns/ub_allreduce.py",
@@ -2040,6 +2054,8 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/integration/test_lists/test-db/l0_gb300_multi_nodes_node4_gpu16.yml",
         "tests/integration/test_lists/test-db/l0_model_express.yml",
         "tests/integration/test_lists/test-db/l0_rtx_pro_6000.yml",
+        "tests/integration/test_lists/test-db/l0_sanity_check.yml",
+        "tests/unittest/check_pip_install.py",
         "tests/unittest/_torch/attention/multi_gpu/",
         "tests/unittest/_torch/distributed/test_nccl_profiler.py",
         "tests/unittest/_torch/multi_gpu/",
@@ -2051,7 +2067,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py",
         "tests/unittest/_torch/moe/features/test_megamoe_online_eplb.py",
         "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py",
-        "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
+        "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_megamoe_live_rows_helpers.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/conftest.py",
