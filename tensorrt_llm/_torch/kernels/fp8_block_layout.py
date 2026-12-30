@@ -16,6 +16,19 @@
 """E4M3 activations and packed UE8M0 scales for block-scale GEMM."""
 
 import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def quantize_packed_fp8(y) -> tuple[tl.tensor, tl.tensor]:
+    """Scale [groups, 4, 128] by powers of two and pack four biased exponents per word."""
+    amax = tl.max(tl.abs(y), 2)
+    raw = tl.maximum(amax, 1e-10) * (1.0 / 448.0)
+    exponent = ((raw.to(tl.int32, bitcast=True) + 0x7FFFFF) >> 23).to(tl.uint32)
+    inverse_scale = tl.exp2(127.0 - exponent.to(tl.float32))
+    packed = tl.sum(exponent << (tl.arange(0, 4)[None, :] * 8), 1)
+    return y * inverse_scale[:, :, None], packed
 
 
 def allocate_packed_fp8(x: torch.Tensor, width: int) -> tuple[torch.Tensor, torch.Tensor]:

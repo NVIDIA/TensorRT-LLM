@@ -80,7 +80,7 @@ def _projection(out_features: int, in_features: int) -> Linear:
     return projection
 
 
-@pytest.mark.parametrize("rows", [0, 7, 1025])
+@pytest.mark.parametrize("rows", [0, 1, 7, 1025])
 @torch.inference_mode()
 def test_gate_block_quant_matches_separate_gate_and_legacy_quant(rows: int) -> None:
     torch.manual_seed(42)
@@ -91,9 +91,11 @@ def test_gate_block_quant_matches_separate_gate_and_legacy_quant(rows: int) -> N
     gate = torch.randn(rows, 24, 512 if strided else 256, device="cuda", dtype=torch.bfloat16)[
         :, :, :256
     ]
+    if rows == 1:
+        gate = gate.flatten(1)
     if rows:
         x[0].zero_()
-    before = x.clone()
+    before, gate_before = x.clone(), gate.clone()
     quant, scales = sigmoid_mul_fp8_block_quant(x, gate)
     assert scales.shape == (rows, 12)
     assert scales.stride() == (1, (rows + 3) // 4 * 4)
@@ -106,6 +108,9 @@ def test_gate_block_quant_matches_separate_gate_and_legacy_quant(rows: int) -> N
     else:
         assert quant.shape == (0, 6144) and quant.dtype == torch.float8_e4m3fn
     assert torch.equal(x, before)
+    assert torch.equal(gate, gate_before)
+    ld = scales.stride(1)
+    assert torch.count_nonzero(scales.as_strided((ld, 12), (1, ld))[rows:]) == 0
 
 
 def _attention(x: torch.Tensor) -> Qwen3NextAttention:
@@ -333,7 +338,7 @@ def test_gdn_postprocess_boundary_and_native_fallback(monkeypatch: pytest.Monkey
     torch.testing.assert_close(captured, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("rows", [0, 1025])
+@pytest.mark.parametrize("rows", [0, 1, 1024, 1025])
 @torch.inference_mode()
 def test_residual_norm_rounding_and_packed_quant(rows: int) -> None:
     torch.manual_seed(42)
@@ -354,6 +359,8 @@ def test_residual_norm_rounding_and_packed_quant(rows: int) -> None:
     assert torch.equal(x, before)
     assert quant.shape == x.shape and quant.dtype == torch.float8_e4m3fn
     assert scales.shape == (rows, 10) and scales.stride() == (1, (rows + 3) // 4 * 4)
+    ld = scales.stride(1)
+    assert torch.count_nonzero(scales.as_strided((ld, 10), (1, ld))[rows:]) == 0
     if rows:
         torch.testing.assert_close(residual, residual_ref, rtol=0, atol=0)
         expected, expected_sf = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x_ref, False)

@@ -23,18 +23,10 @@ import torch
 import triton
 import triton.language as tl
 
-from ...attention.kernels.fused_qk_norm_rope_gate import _sigmoid_mul_pdl
-from ...modules.fla.op import gdc_wait_with_memory_clobber
+from ...attention.kernels.fused_qk_norm_rope_gate import _fused_sigmoid_mul_kernel, _sigmoid_mul_pdl
 from ...modules.mamba.layernorm_gated import _row_sum_sq
-from ..fp8_block_layout import allocate_packed_fp8
-
-
-@triton.jit
-def _block_scale(amax) -> tuple[tl.tensor, tl.tensor]:
-    # Round the E4M3 scale up to a power of two and store its biased exponent.
-    raw = tl.maximum(amax, 1e-10) * (1.0 / 448.0)
-    exponent = ((raw.to(tl.int32, bitcast=True) + 0x7FFFFF) >> 23).to(tl.uint32)
-    return exponent, tl.exp2(127.0 - exponent.to(tl.float32))
+from ..fp8_block_layout import allocate_packed_fp8, quantize_packed_fp8
+from .add_rmsnorm_fp8_quant import _add_rmsnorm_fp8_quant_kernel
 
 
 @triton.jit(do_not_specialize=["M", "LD"])
@@ -52,30 +44,11 @@ def _gate_quant_kernel(
     GH: tl.constexpr,
     PDL: tl.constexpr,
 ) -> None:
-    if PDL:
-        tl.extra.cuda.gdc_launch_dependents()
-    row = tl.program_id(0) * 4 + tl.arange(0, 4)
-    group = tl.program_id(1)
-    blocks = group * 4 + tl.arange(0, 4)
-    cols = blocks[:, None] * 128 + tl.arange(0, 128)[None, :]
-    if PDL:
-        gdc_wait_with_memory_clobber()
-    x = tl.load(
-        X + row[:, None, None].to(tl.int64) * XS + cols[None, :, :], row[:, None, None] < M, 0
-    ).to(tl.float32)
-    gate_cols = (cols // HD) * GH + cols % HD
-    gate = tl.load(
-        G + row[:, None, None].to(tl.int64) * GS + gate_cols[None, :, :], row[:, None, None] < M, 0
-    ).to(tl.float32)
-    y = (x * tl.sigmoid(gate)).to(tl.bfloat16).to(tl.float32)
-    exponent, inverse_scale = _block_scale(tl.max(tl.abs(y), 2))
-    tl.store(
-        Q + row[:, None, None].to(tl.int64) * K + cols[None, :, :],
-        y * inverse_scale[:, :, None],
-        row[:, None, None] < M,
+    # Specialize projection strides for packed output without recompiling the
+    # in-place or static-scale callers for each layout.
+    _fused_sigmoid_mul_kernel(
+        Q, X, G, SF, K, XS, GS, GH, K, HD, 512, LAUNCH_WITH_PDL=PDL, packed_layout=(M, LD)
     )
-    packed = tl.sum(exponent << (tl.arange(0, 4)[None, :] * 8), 1)
-    tl.store(SF + group * LD + row, tl.where(row < M, packed, 0))
 
 
 @torch.library.custom_op("trtllm::sigmoid_mul_fp8_block_quant", mutates_args=())
@@ -150,13 +123,12 @@ def _gdn_norm_quant_kernel(X, Z, W, Q, SF, M, LD, ZS, EPS: tl.constexpr, R: tl.c
     gate *= z
     y *= gate
     y = y.to(tl.bfloat16).to(tl.float32)
-    exponent, inverse_scale = _block_scale(tl.max(tl.abs(y), 2))
+    quant, packed = quantize_packed_fp8(y)
     tl.store(
         Q + row[:, None, None] * 6144 + off[None, :, :],
-        y * inverse_scale[:, :, None],
+        quant,
         mask=row[:, None, None] < M,
     )
-    packed = tl.sum(exponent << (tl.arange(0, 4)[None, :] * 8), 1)
     tl.store(SF + group * LD + row, tl.where(row < M, packed, 0))
 
 
@@ -205,41 +177,6 @@ def _fake_gdn(
     return allocate_packed_fp8(z, 6144)
 
 
-@triton.jit(do_not_specialize=["M", "LD"])
-def _gemma_norm_quant_kernel(
-    X,
-    R,
-    W,
-    Y,
-    SF,
-    M,
-    LD,
-    K: tl.constexpr,
-    EPS: tl.constexpr,
-    B: tl.constexpr,
-) -> None:
-    row = tl.program_id(0).to(tl.int64)
-    col = tl.arange(0, B)
-    v = tl.load(X + row * K + col, (row < M) & (col < K), 0).to(tl.float32)
-    r = tl.load(R + row * K + col, (row < M) & (col < K), 0).to(tl.float32)
-    v = v + r
-    tl.store(R + row * K + col, v, (row < M) & (col < K))
-    inv = tl.rsqrt(tl.sum(v * v, 0) / K + EPS)
-    w = tl.load(W + col, col < K, 0).to(tl.float32) + 1.0
-    n = (v * inv * w).to(tl.bfloat16).to(tl.float32)
-    n = tl.where(col < K, n, 0.0)
-    blocks = tl.reshape(n, (B // 128, 128))
-    exponent, inverse_scale = _block_scale(tl.max(tl.abs(blocks), 1))
-    quant = tl.reshape(blocks * inverse_scale[:, None], (B,))
-    tl.store(Y + row * K + col, quant, (row < M) & (col < K))
-    exp4 = tl.reshape(exponent, (B // 512, 4))
-    packed = tl.sum(exp4 << (tl.arange(0, 4)[None, :] * 8), 1)
-    group = tl.arange(0, B // 512)
-    tl.store(
-        SF + group * LD + row, tl.where(row < M, packed, 0), (row < LD) & (group < tl.cdiv(K, 512))
-    )
-
-
 @torch.library.custom_op("trtllm::gemma_residual_norm_fp8_block_quant", mutates_args=("residual",))
 def gemma_residual_norm_fp8_block_quant(
     x: torch.Tensor,
@@ -261,17 +198,9 @@ def gemma_residual_norm_fp8_block_quant(
     m, k = x.shape
     if m:
         ld = triton.cdiv(m, 4) * 4
-        _gemma_norm_quant_kernel[(ld,)](
-            x,
-            residual,
-            weight,
-            quant,
-            scales,
-            m,
-            ld,
-            k,
-            eps,
-            triton.next_power_of_2(k),
+        # Gemma adds one to the weight. Keep the four-warp block reduction.
+        _add_rmsnorm_fp8_quant_kernel[(ld,)](
+            x, residual, weight, scales, quant, eps, k, triton.next_power_of_2(k), 1.0, m
         )
     return quant, scales
 
