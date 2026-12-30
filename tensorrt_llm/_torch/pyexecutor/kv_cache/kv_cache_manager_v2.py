@@ -981,6 +981,25 @@ def _prefix_digests(words: bytes, prefix_lengths: Iterable[int]) -> Dict[int, by
     return digests
 
 
+def _has_droppable_lifecycles(init_config: KVCacheManagerConfigPy) -> bool:
+    """Return True if native planCommittedBlockDrop can plan a page drop.
+
+    Mirrors native ``KvCache::planCommittedBlockDrop``, which skips private
+    and full-attention lifecycles. Request regions are always ``PRIVATE``.
+    """
+    for layer in init_config.layers:
+        is_full_attn = isinstance(layer, AttentionLayerConfig) and layer.sliding_window_size is None
+        for buf in layer.buffers:
+            effective_policy = (
+                buf.reuse_policy if buf.reuse_policy is not None else layer.reuse_policy
+            )
+            if effective_policy == ReusePolicy.PRIVATE:
+                continue
+            if not is_full_attn:
+                return True
+    return False
+
+
 @dataclass(slots=True)
 class _RetainedTurn:
     """A completed conversation turn whose committed state is still retained."""
@@ -1437,47 +1456,65 @@ def _count_unstarted_local_donors(
     )
 
 
-def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
-    """The GPU's host NUMA node, once every rank knows it can hold all host tiers bound to it.
+def _host_tier_numa_node(quota: int, mapping: Mapping) -> Optional[int]:
+    """The GPU's host NUMA node, once every rank knows it can hold all host KV pools bound to it.
 
     Readings precede the collective and allocations follow it, so no reading
-    includes a peer's tier.
+    includes a peer's allocation. Gathers per-rank quotas so co-located ranks
+    with heterogeneous budgets are summed accurately, and returns ``None`` on a
+    rank whose ``quota <= 0`` after participating in all collectives.
     """
     import socket
 
     from cuda.bindings import driver as cuda
 
-    attribute = cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID
-    result, node = cuda.cuDeviceGetAttribute(attribute, torch.cuda.current_device())
+    node = -1
     problem = None
     available = 0
-    if result != cuda.CUresult.CUDA_SUCCESS or node < 0:
-        problem = (
-            "kv_cache_config.host_cache_bind_to_gpu_numa_node: the GPU reports no host NUMA "
-            "node; turn the field off."
-        )
-    else:
-        try:
-            available = _numa_node_available_bytes(node)
-        except (OSError, KeyError, ValueError, IndexError) as error:
+    if quota > 0:
+        attribute = cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID
+        result, node = cuda.cuDeviceGetAttribute(attribute, torch.cuda.current_device())
+        if result != cuda.CUresult.CUDA_SUCCESS or node < 0:
             problem = (
-                "kv_cache_config.host_cache_bind_to_gpu_numa_node: cannot read the memory of "
-                f"NUMA node {node}: {error!r}; turn the field off."
+                "kv_cache_config.host_cache_bind_to_gpu_numa_node: the GPU reports no host NUMA "
+                "node; turn the field off."
             )
-    placement = (socket.gethostname(), int(node) if problem is None else -1)
+        else:
+            try:
+                available = _numa_node_available_bytes(node)
+            except (OSError, KeyError, ValueError, IndexError) as error:
+                problem = (
+                    "kv_cache_config.host_cache_bind_to_gpu_numa_node: cannot read the memory of "
+                    f"NUMA node {node}: {error!r}; turn the field off."
+                )
+    host_id = _local_host_identity()
+    placement = (
+        host_id,
+        int(node) if (quota > 0 and problem is None) else -1,
+        max(0, int(quota)),
+    )
     placements = (
         Distributed.get(mapping).allgather(placement) if mapping.world_size > 1 else [placement]
     )
-    if problem is None:
-        ranks_on_node = placements.count(placement)
-        if available < quota * ranks_on_node:
+    if quota > 0 and problem is None:
+        node_key = (placement[0], placement[1])
+        same_node_quotas = [
+            peer_quota
+            for peer_host, peer_node, peer_quota in placements
+            if (peer_host, peer_node) == node_key and peer_quota > 0
+        ]
+        ranks_on_node = len(same_node_quotas)
+        needed = sum(same_node_quotas)
+        if available < needed:
             problem = (
                 f"kv_cache_config.host_cache_bind_to_gpu_numa_node: NUMA node {node} of "
-                f"{placement[0]} has {available} bytes available (after any memory already taken "
-                f"on the node, such as a remote cache donation via remote_cache_config.donor.size), "
-                f"but {ranks_on_node} rank(s) bind {quota}-byte host cache tiers to it "
-                f"({quota * ranks_on_node} bytes). "
-                "Lower kv_cache_config.host_cache_size or turn the field off."
+                f"{socket.gethostname()} has {available} bytes available (after any memory already "
+                "taken on the node, such as a remote cache donation via "
+                f"remote_cache_config.donor.size), but {ranks_on_node} rank(s) bind {needed} "
+                f"bytes of host cache tiers and sparse KV offload history to it ({quota} on this "
+                "rank). Lower kv_cache_config.host_cache_size or "
+                "sparse_attention_config.kv_cache_offload_config.host_history_size, or turn the "
+                "field off."
             )
     failed = int(problem is not None)
     if mapping.world_size > 1:
@@ -1487,9 +1524,9 @@ def _host_tier_numa_node(quota: int, mapping: Mapping) -> int:
     if failed:
         raise RuntimeError(
             "kv_cache_config.host_cache_bind_to_gpu_numa_node: another rank cannot bind its "
-            "host cache tier"
+            "host KV cache memory"
         )
-    return node
+    return int(node) if quota > 0 else None
 
 
 def _disk_tier_init_error(cache_tiers: Sequence[object], error: Exception) -> RuntimeError:
@@ -3218,6 +3255,8 @@ class KVCacheManagerV2(BaseResourceManager):
     _host_history_capacity_blocks: Optional[int] = None
     # Host bytes the host-backed sparse pools may take; 0 without offload.
     _host_history_budget: int = 0
+    # Whether any rank in mapping plans a non-zero sparse host history budget.
+    _any_rank_offloads_sparse_history: bool = False
     # Host bytes the history pools need for the manager's constraint batches, such
     # as one max_seq_len request; 0 without offload.
     _host_history_floor_bytes: int = 0
@@ -4070,8 +4109,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 synced_budget = Distributed.get(mapping).allreduce(
                     self._host_history_budget or sys.maxsize, op=ReduceOp.MIN
                 )
+                self._any_rank_offloads_sparse_history = synced_budget < sys.maxsize
                 if self._host_history_budget and synced_budget < sys.maxsize:
                     self._host_history_budget = int(synced_budget)
+            else:
+                self._any_rank_offloads_sparse_history = self._host_history_budget > 0
         elif offload_error is not None:
             raise offload_error
 
@@ -4221,13 +4263,13 @@ class KVCacheManagerV2(BaseResourceManager):
                     "sparse_attention_config.kv_cache_offload_config.host_history_size, or set "
                     "kv_cache_config.host_cache_size (0 runs without a host tier)."
                 )
-        host_tier_numa_node = None
+        host_tier_numa_node = self._resolve_host_tier_numa_node(
+            kv_cache_config, host_quota=host_quota, mapping=mapping
+        )
         if host_quota > 0:
             logger.info(
                 f"KV cache manager v2 host cache quota set to {host_quota / (1 << 30):.2f}GiB"
             )
-            if kv_cache_config.host_cache_bind_to_gpu_numa_node:
-                host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
         self._donation_prefers_gpu_node = host_tier_numa_node is None
         disk_cache_size = kv_cache_config.disk_cache_size
@@ -4268,13 +4310,7 @@ class KVCacheManagerV2(BaseResourceManager):
             tokens_per_block=tokens_per_block,
             cache_tiers=cache_tiers,
         )
-        if host_tier_numa_node is not None:
-            config = replace(
-                config,
-                host_mem_backing=HostMemBackingConfig(
-                    numa_node=host_tier_numa_node, allow_remote_numa_fallback=False
-                ),
-            )
+        config = self._apply_host_mem_backing(config, host_tier_numa_node)
         config = self._add_mixed_precision_layers(config)
         config = self._lay_out_regions(config)
         # A model can append draft layers after virtual target layers during region registration.
@@ -4334,6 +4370,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # may have independent draft layers to validate.
         sync_init_status = (
             has_host_cache_tier
+            or self._any_rank_offloads_sparse_history
             or kv_cache_config.remote_cache_config is not None
             or self.dkv is not None
             or self._has_cp_helix
@@ -4396,7 +4433,15 @@ class KVCacheManagerV2(BaseResourceManager):
 
         assert candidate is not None
         if host_tier_numa_node is not None:
-            logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
+            if has_host_cache_tier and self._host_history_budget > 0:
+                bound_desc = "host tier and sparse KV offload history"
+            elif has_host_cache_tier:
+                bound_desc = "host tier"
+            else:
+                bound_desc = "sparse KV offload history"
+            logger.info(
+                f"KV cache manager v2 {bound_desc} bound to NUMA node {host_tier_numa_node}"
+            )
         if self._get_external_cache_bytes(candidate):
             config = replace(
                 config,
@@ -4626,17 +4671,30 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"is disabled: {blocker}"
                 )
 
-        enable_conversation_manager = (
+        per_conversation_requested = (
             self.enable_block_reuse
             and self.block_reuse_policy == BlockReusePolicy.PER_CONVERSATION
             and self._can_publish_block_reuse
         )
+        has_droppable_lifecycles = per_conversation_requested and _has_droppable_lifecycles(
+            self.kv_cache_manager_py_config
+        )
+        if (
+            per_conversation_requested
+            and not has_droppable_lifecycles
+            and not self.is_draft
+            and not self.is_estimating_kv_cache
+        ):
+            logger.info(
+                "block_reuse_config.policy=per_conversation has no effect without "
+                "sliding-window or recurrent lifecycles; skipping ConversationManager."
+            )
         self.conversation_manager = (
             ConversationManager(
                 block_reuse_config.max_num_turns,
                 drop_extended_turns=block_reuse_config.drop_extended_turns,
             )
-            if enable_conversation_manager
+            if has_droppable_lifecycles
             else None
         )
         # Commit the SWA window where a prompt leaves the radix tree; see
@@ -6929,6 +6987,42 @@ class KVCacheManagerV2(BaseResourceManager):
             config = replace(config, host_sparse_pool_quota=self._host_history_budget)
         return config
 
+    def _resolve_host_tier_numa_node(
+        self,
+        kv_cache_config: KvCacheConfig,
+        *,
+        host_quota: int,
+        mapping: Mapping,
+    ) -> Optional[int]:
+        """Resolve the local GPU NUMA node for strict ``MPOL_BIND`` host backing.
+
+        When ``kv_cache_config.host_cache_bind_to_gpu_numa_node`` is ``True`` and
+        either a cold host cache tier or sparse KV offload history is active,
+        validates ``int(host_quota) + self._host_history_budget`` across ranks
+        and raises on failure.
+        """
+        total_host_bytes = int(host_quota) + self._host_history_budget
+        if kv_cache_config.host_cache_bind_to_gpu_numa_node and (
+            int(host_quota) > 0 or self._any_rank_offloads_sparse_history
+        ):
+            return _host_tier_numa_node(total_host_bytes, mapping)
+        return None
+
+    def _apply_host_mem_backing(
+        self,
+        config: KVCacheManagerConfigPy,
+        host_tier_numa_node: Optional[int],
+    ) -> KVCacheManagerConfigPy:
+        """Apply strict local-NUMA ``HostMemBackingConfig`` when a NUMA node is resolved."""
+        if host_tier_numa_node is None:
+            return config
+        return replace(
+            config,
+            host_mem_backing=HostMemBackingConfig(
+                numa_node=host_tier_numa_node, allow_remote_numa_fallback=False
+            ),
+        )
+
     def _get_offload_sizing_config(
         self, kv_cache_config: KvCacheConfig, *, tokens_per_block: int
     ) -> KVCacheManagerConfigPy:
@@ -8384,6 +8478,44 @@ class KVCacheManagerV2(BaseResourceManager):
             counts[int(pool_id)] += 1
         return dict(counts)
 
+    def prefetch_growth_fits(self, requests: Iterable[LlmRequest], free_blocks: int) -> bool:
+        """Protect outstanding decode growth when suspended pages cannot leave the GPU."""
+        if self.has_cache_tier_below_gpu or self._reserves_completion:
+            return True
+        # Charge each future logical block against every life cycle in its pool.
+        # This also bounds windowed layers, which can recycle stale pages sooner.
+        for req in requests:
+            cache = self.kv_cache_map.get(req.py_request_id)
+            if cache is None:
+                continue
+            end = self._completion_end(req) + self._completion_lead(req)
+            needed = ceil_div(end, self.tokens_per_block)
+            free_blocks -= max(0, needed - cache.num_blocks)
+            if free_blocks < 0:
+                return False
+        return True
+
+    @cached_property
+    def _gpu_pool_slot_counts(self) -> dict[int, int]:
+        """The manager fixes the GPU pool layout at construction."""
+        return self._gpu_slots_per_block()
+
+    def num_free_gpu_blocks(self) -> int:
+        """Return the number of one-block sequences that fit across all GPU pools."""
+        # Each lifecycle needs one slot per block. Coalesced layers share a
+        # lifecycle, while separate lifecycles can compete for the same pool.
+        slots_per_block = self._gpu_pool_slot_counts
+
+        # Available slots already exclude the guard's permanent reservation.
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        return min(
+            (
+                int(stats[pool_id].available) // slot_count
+                for pool_id, slot_count in slots_per_block.items()
+            ),
+            default=0,
+        )
+
     def get_num_free_blocks(self) -> int:
         """Estimate warmup block capacity under the active hot-reload keep-cache budget."""
         blocks = self._get_num_free_blocks_unclamped()
@@ -8403,19 +8535,7 @@ class KVCacheManagerV2(BaseResourceManager):
             "get_num_free_blocks is only used when the kv cache manager is empty"
         )
         if self.layer_specs is not None:
-            # Each lifecycle needs one slot per block. Coalesced layers share a
-            # lifecycle, while separate lifecycles can compete for the same pool.
-            slots_per_block = self._gpu_slots_per_block()
-
-            # Available slots already exclude the guard's permanent reservation.
-            stats = self._get_storage_statistics(GPU_LEVEL)
-            return min(
-                (
-                    int(stats[pool_id].available) // slot_count
-                    for pool_id, slot_count in slots_per_block.items()
-                ),
-                default=0,
-            )
+            return self.num_free_gpu_blocks()
 
         # Legacy managers estimate primary-pool capacity from page indices.
         max_num_pages = max(
@@ -8938,6 +9058,23 @@ class KVCacheManagerV2(BaseResourceManager):
             exclude_request_id=request_id,
         )
 
+    def can_resume_fresh_cache(self) -> bool:
+        """Return whether a fresh cache passes the GPU utilization check in native ``KvCache::resume``.
+
+        Mirrors the float32 ``unavailable / total > max_util_for_resume`` rule in
+        ``KvCache::resume``. Returns ``True`` when reclaimable disaggregated
+        preallocation blocks exist so ``_resume_with_prealloc_reclaim`` can free
+        GPU room on demand.
+        """
+        if KVCacheManagerV2._has_reclaimable_disagg_prealloc(self):
+            return True
+        max_util = np.float32(self.kv_cache_manager_py_config.max_util_for_resume)
+        for stat in self._get_storage_statistics(GPU_LEVEL):
+            total = stat.total
+            if total > 0 and (np.float32(stat.unavailable) / np.float32(total)) > max_util:
+                return False
+        return True
+
     def _resize_lazy_cap(self, request_id: int, kv_cache: _KVCache, target_cpp: int) -> bool:
         """Resize a lazy-tracked cache to ``target_cpp``, fusing any pending deferred history."""
         cur_cpp = self._cpp_cap[request_id]
@@ -9013,16 +9150,26 @@ class KVCacheManagerV2(BaseResourceManager):
         self._allocated_draft_lens[request_id] = draft_slots
         self._inflight_draft_lens.setdefault(request_id, []).append(draft_slots)
 
+    # Active state of the cache before the last refused try_allocate_generation.
+    # Refusal paths update this flag so admitted steps add no overhead.
+    _last_gen_alloc_was_active: bool = True
+
     def try_allocate_generation(self, req: LlmRequest) -> bool:
         """Try to allocate KV cache capacity for a generation step (1 + draft tokens).
 
         Resumes from suspended state if needed, then grows capacity (consuming
         disaggregated preallocation credit or rounding to block boundaries when
         SWA lazy sync is active). Returns True on success, False if allocation failed.
+
+        On a post-resume failure, this method leaves the cache active for the
+        scheduler retry ladder and records the prior active state in
+        ``_last_gen_alloc_was_active``. The scheduler suspends the cache once it
+        gives up on the request.
         """
         request_id = req.py_request_id
         kv_cache = self.kv_cache_map.get(request_id)
         if kv_cache is None:
+            self._last_gen_alloc_was_active = False
             return False
 
         if self._can_defer_decode_resize():
@@ -9034,17 +9181,21 @@ class KVCacheManagerV2(BaseResourceManager):
                 if new_logical > pre_cpp:
                     target_cpp = self._round_up_lazy_cap(new_logical)
                     if not self._resize_lazy_cap(request_id, kv_cache, target_cpp):
+                        self._last_gen_alloc_was_active = True
                         return False
                     self._log_window_crossing(req, kv_cache, pre_cpp, target_cpp, "generation")
                 self._logical_cap[request_id] = new_logical
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
             if kv_cache.batch_row is None:
+                resumed = False
                 if not kv_cache.is_active:
                     if not KVCacheManagerV2._resume_with_prealloc_reclaim(
                         self, request_id, kv_cache, self._stream.cuda_stream
                     ):
+                        self._last_gen_alloc_was_active = False
                         return False
+                    resumed = True
                     self._restore_page_index_bufs(request_id, kv_cache)
                 pre_capacity = kv_cache.capacity
                 credit = self._disagg_prealloc_credit.pop(request_id, 0)
@@ -9056,6 +9207,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     ):
                         if credit > 0:
                             self._disagg_prealloc_credit[request_id] = credit
+                        self._last_gen_alloc_was_active = not resumed
                         return False
                     self._log_window_crossing(req, kv_cache, pre_capacity, target_cpp, "generation")
                 if credit > 0:
@@ -9068,14 +9220,18 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
 
+        resumed = False
         if not kv_cache.is_active:
             if not KVCacheManagerV2._resume_with_prealloc_reclaim(
                 self, request_id, kv_cache, self._stream.cuda_stream
             ):
+                self._last_gen_alloc_was_active = False
                 return False
+            resumed = True
             self._restore_page_index_bufs(request_id, kv_cache)
 
         if not self._ensure_generation_beam_width(req, kv_cache):
+            self._last_gen_alloc_was_active = not resumed
             return False
 
         retained = self._retained_generation_allocations.pop(request_id, None)
@@ -9089,6 +9245,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     self, request_id, kv_cache, kv_cache.capacity + extra_slots
                 ):
                     self._retained_generation_allocations[request_id] = retained
+                    self._last_gen_alloc_was_active = not resumed
                     return False
                 self._fill_fresh_kv_pages(request_id)
             self._record_gen_draft_slots(request_id, draft_slots)
@@ -9121,6 +9278,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if delta > 0 and not KVCacheManagerV2._resize_with_prealloc_reclaim(
             self, request_id, kv_cache, new_capacity
         ):
+            self._last_gen_alloc_was_active = not resumed
             return False
         if used > 0 or self._disagg_prealloc_inflight_used:
             self._commit_disagg_credit_usage(request_id, used, append_step=True)

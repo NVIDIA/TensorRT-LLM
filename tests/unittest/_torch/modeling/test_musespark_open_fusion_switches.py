@@ -122,3 +122,51 @@ def test_other_dtypes_and_devices_are_not(device):
     assert not modeling._finalize_allreduce_supported(_mapping(), BF16, _layers())
     device.available = False
     assert not modeling._finalize_allreduce_supported(_mapping(), BF16, _layers())
+
+
+def test_kimi_k3_identity_rope_clear_releases_superseded_and_active(monkeypatch):
+    import ast
+    from pathlib import Path
+    from typing import Any
+
+    mla_path = (
+        Path(modeling.__file__).resolve().parents[1]
+        / "modeling_v2"
+        / "models"
+        / "kimi_k3_vl"
+        / "mla.py"
+    )
+    tree = ast.parse(mla_path.read_text())
+    ns: dict[str, Any] = {
+        "Dict": dict,
+        "List": list,
+        "torch": torch,
+        "_ROPE_THETA": 10000.0,
+    }
+    for node in tree.body:
+        if (isinstance(node, ast.ClassDef) and node.name == "_IdentityRope") or (
+            isinstance(node, ast.FunctionDef) and node.name == "release_identity_rope_tables"
+        ):
+            exec(compile(ast.Module([node], []), str(mla_path), "exec"), ns)
+
+    _IdentityRope = ns["_IdentityRope"]
+    release_identity_rope_tables = ns["release_identity_rope_tables"]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    _IdentityRope.clear(include_active=True)
+    try:
+        dev = torch.device("cpu")
+        t1 = _IdentityRope.get(dev, 8, 16)
+        t2 = _IdentityRope.get(dev, 16, 16)
+        assert t2 is not t1
+        assert _IdentityRope._superseded == [t1]
+        assert _IdentityRope._tables[dev] is t2
+
+        release_identity_rope_tables(include_active=False)
+        assert _IdentityRope._superseded == []
+        assert _IdentityRope._tables[dev] is t2
+
+        release_identity_rope_tables(include_active=True)
+        assert _IdentityRope._tables == {}
+    finally:
+        _IdentityRope.clear(include_active=True)

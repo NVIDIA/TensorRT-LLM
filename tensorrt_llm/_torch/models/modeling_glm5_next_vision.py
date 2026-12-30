@@ -27,6 +27,7 @@ version is documented in the deployment guide.
 import copy
 import re
 from bisect import bisect_left
+from collections import OrderedDict
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
@@ -458,13 +459,15 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
             10000.0 ** (torch.arange(0, freq_dim, 2, dtype=torch.float32, device="cpu") / freq_dim)
         )
         self._rope_inv_freq_by_device: Dict[torch.device, torch.Tensor] = {}
-        # Per-grid (cos, sin) tables on the model device; image grids repeat
-        # heavily in practice and the numpy position build + H2D copy per call
-        # is pure host latency otherwise.
-        self._rope_cache: Dict[
-            Tuple[Tuple[int, int, int], ...], Tuple[torch.Tensor, torch.Tensor]
-        ] = {}
-        self._rope_cache_limit = 64
+        # Per-tile (t, h, w, stream) (cos, sin) tables on the model device,
+        # bounded by both entry count and total GPU bytes so multi-image
+        # batches share individual tiles without cross-stream hazards.
+        self._rope_cache: OrderedDict[
+            Tuple[int, int, int, Optional[int]], Tuple[torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
+        self._rope_cache_max_tiles = 64
+        self._rope_cache_max_bytes = 64 << 20
+        self._rope_cache_bytes = 0
 
         # The vision backend is fixed to plain TRTLLM.
         self.metadata_cls = TrtllmAttention.Metadata
@@ -589,14 +592,19 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
             pos = pos.repeat(t, 1)
         return pos
 
-    def rot_pos_emb(self, grid_rows: List[List[int]]) -> Tuple[torch.Tensor, torch.Tensor]:
-        key = tuple(tuple(int(v) for v in row) for row in grid_rows)
+    def _rot_pos_emb_tile(self, t: int, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        target_device = self.device
+        stream = (
+            torch.cuda.current_stream(target_device).cuda_stream
+            if target_device.type == "cuda"
+            else None
+        )
+        key = (int(t), int(h), int(w), stream)
         cached = self._rope_cache.get(key)
-        if cached is not None and cached[0].device == self.device:
+        if cached is not None:
+            self._rope_cache.move_to_end(key)
             return cached
-        pos = torch.cat(
-            [self.rot_pos_ids(t, h, w, self.spatial_merge_size) for t, h, w in grid_rows], dim=0
-        ).to(self.device)
+        pos = self.rot_pos_ids(key[0], key[1], key[2], self.spatial_merge_size).to(target_device)
         inv_freq = self._rope_inv_freq_by_device.get(pos.device)
         if inv_freq is None:
             inv_freq = self._rope_inv_freq_cpu.to(pos.device)
@@ -604,10 +612,43 @@ class Glm5NextVisionModel(nn.Module, MultimodalEncoderMixin):
         freqs = (pos.unsqueeze(-1).float() * inv_freq).flatten(1)
         emb = torch.cat((freqs, freqs), dim=-1)
         result = (emb.cos(), emb.sin())
-        if len(self._rope_cache) >= self._rope_cache_limit:
-            self._rope_cache.pop(next(iter(self._rope_cache)))
-        self._rope_cache[key] = result
+        entry_bytes = (
+            result[0].numel() * result[0].element_size()
+            + result[1].numel() * result[1].element_size()
+        )
+        if entry_bytes <= self._rope_cache_max_bytes:
+            while self._rope_cache and (
+                len(self._rope_cache) >= self._rope_cache_max_tiles
+                or self._rope_cache_bytes + entry_bytes > self._rope_cache_max_bytes
+            ):
+                _, evicted = self._rope_cache.popitem(last=False)
+                self._rope_cache_bytes -= (
+                    evicted[0].numel() * evicted[0].element_size()
+                    + evicted[1].numel() * evicted[1].element_size()
+                )
+            self._rope_cache[key] = result
+            self._rope_cache_bytes += entry_bytes
         return result
+
+    def clear_rope_cache(self) -> None:
+        """Release cached device rotary tables."""
+        self._rope_cache.clear()
+        self._rope_cache_bytes = 0
+        self._rope_inv_freq_by_device.clear()
+
+    def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
+        super().clear_blocks_cuda_graph(release_nccl_window_owners=release_nccl_window_owners)
+        self.clear_rope_cache()
+
+    def rot_pos_emb(self, grid_rows: List[List[int]]) -> Tuple[torch.Tensor, torch.Tensor]:
+        if len(grid_rows) == 1:
+            t, h, w = grid_rows[0]
+            return self._rot_pos_emb_tile(t, h, w)
+        pieces = [self._rot_pos_emb_tile(t, h, w) for t, h, w in grid_rows]
+        return (
+            torch.cat([cos for cos, _ in pieces], dim=0),
+            torch.cat([sin for _, sin in pieces], dim=0),
+        )
 
     # -- forward -------------------------------------------------------------
     @torch.inference_mode()
@@ -1004,49 +1045,8 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         return int(unwrap_glm5_next_text_config(self._config).vocab_size)
 
     def get_mm_token_ids(self) -> torch.Tensor:
-        """In-vocab ``<|image|>`` / ``<|video|>`` ids: the frontend's
-        out-of-vocabulary fallback (``ids >= vocab_size``) would find no
-        multimodal positions and the engine would skip fusion (Qwen2-VL
-        precedent). The begin/end delimiters stay ordinary text."""
-        ids = [
-            int(tid)
-            for tid in (
-                getattr(self._config, "image_token_id", None),
-                getattr(self._config, "video_token_id", None),
-            )
-            if tid is not None
-        ]
-        return torch.tensor(ids, dtype=torch.int32)
-
-    @property
-    def spatial_merge_unit(self) -> int:
-        return self._merge_size**2
-
-    def get_num_tokens_per_video(
-        self,
-        *,
-        video: List[Any],
-        video_metadata: Optional[dict] = None,
-        video_grid_thw: Optional[torch.Tensor] = None,
-        **kwargs,
-    ) -> int:
-        """Embedding rows one video contributes: ``video_grid_thw.prod() /
-        merge_size**2`` after the HF video processor's temporal pairing.
-
-        The framework passes the processor-produced ``video_grid_thw`` when it
-        has it (Qwen3-VL precedent); otherwise the frames are run through the
-        HF video processor. (The processor's own
-        ``_get_num_multimodal_tokens(video_sizes=...)`` counts frames before
-        pairing and would overstate the video by ``temporal_patch_size``.)
-        """
-        if video_grid_thw is None:
-            meta = dict(video_metadata or {})
-            meta.setdefault("total_num_frames", len(video))
-            video_grid_thw = self.processor.video_processor(
-                videos=[video], video_metadata=[meta], do_sample_frames=False, return_tensors="pt"
-            )["video_grid_thw"]
-        grid = torch.as_tensor(video_grid_thw)
-        return int(grid.prod(dim=-1).sum().item()) // self.spatial_merge_unit
+        """Images and individual video frames expand to the same image token."""
+        return torch.tensor([self.config.image_token_id], dtype=torch.int32)
 
     def get_mm_item_metadata(
         self,
@@ -1062,11 +1062,19 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
             bucket = multimodal_data.get(modality)
             if bucket and (grid := bucket.get(f"{modality}_grid_thw")) is not None:
                 costs[modality] = grid.prod(dim=-1).tolist()
-        if all(0 <= i < len(costs.get(m, ())) for m, i in metadata.item_refs):
-            return replace(
-                metadata, encoder_token_lengths=[costs[m][i] for m, i in metadata.item_refs]
-            )
-        return metadata
+        if not all(0 <= i < len(costs.get(m, ())) for m, i in metadata.item_refs):
+            return metadata
+        encoder_lengths = [costs[m][i] for m, i in metadata.item_refs]
+        return replace(
+            metadata,
+            encoder_token_lengths=encoder_lengths,
+            output_embedding_lengths=metadata.output_embedding_lengths
+            or [length // self.spatial_merge_unit for length in encoder_lengths],
+        )
+
+    @property
+    def spatial_merge_unit(self) -> int:
+        return self._merge_size**2
 
     # -- profiling dummies ----------------------------------------------------
     def _max_grid_side(self, max_patches: int) -> int:
@@ -1195,6 +1203,19 @@ class Glm5NextInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
                 "pixel_values_videos": processed["pixel_values_videos"].to(self._dtype),
                 "video_grid_thw": processed["video_grid_thw"],
             }
+        if images and video_datas:
+            # Images and video frames expand to one token; the text markers
+            # give the prompt order.
+            processor: Any = self.processor  # The class comes from the checkpoint.
+            image_token, video_token = processor.image_token, processor.video_token
+            seen = {"image": 0, "video": 0}
+            refs = []
+            pattern = f"{re.escape(image_token)}|{re.escape(video_token)}"
+            for marker in re.findall(pattern, text_prompt):
+                modality = "image" if marker == image_token else "video"
+                refs.append((modality, seen[modality]))
+                seen[modality] += 1
+            multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(refs)
         fused_input_ids = processed["input_ids"][0]
         return fused_input_ids.to(torch.int32).tolist(), {"multimodal_data": multimodal_data}
 
@@ -1251,10 +1272,10 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
             logger.info("Glm5NextVLM: multimodal encoder disabled; serving text-only requests.")
 
         # device='cpu' keeps the constant real under meta-device construction.
+        # The HF processor rewrites each `<|video|>` into per-frame image
+        # tokens, so the expanded prompt holds no video token to fuse.
         self._mm_token_ids = torch.tensor(
-            [int(config.image_token_id), int(config.video_token_id)],
-            dtype=torch.int32,
-            device="cpu",
+            [int(config.image_token_id)], dtype=torch.int32, device="cpu"
         )
         self.post_config()
 
