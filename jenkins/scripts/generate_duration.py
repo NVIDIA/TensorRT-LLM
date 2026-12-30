@@ -460,6 +460,12 @@ def main():
         "repo root) when --cluster is set, otherwise new_test_duration.json.",
     )
     parser.add_argument(
+        "--fresh-duration-file",
+        type=str,
+        default=None,
+        help="Also write measured durations without retained historical values to this path.",
+    )
+    parser.add_argument(
         "--cluster",
         type=str,
         default=None,
@@ -476,8 +482,8 @@ def main():
         "--test-list-dir",
         type=str,
         default=DEFAULT_TEST_LIST_DIR,
-        help="Directory of turtle test-db YAML lists used to filter OpenSearch "
-        "results. Only turtle names present in these lists are written "
+        help="Directory of test-db YAML lists used to filter new measurements. "
+        "Lists in the sibling qa/functional directory select retained historical values "
         f"(default: {DEFAULT_TEST_LIST_DIR}).",
     )
     parser.add_argument(
@@ -518,7 +524,25 @@ def main():
     else:
         NEW_TEST_DURATION = "new_test_duration.json"
 
-    # Stage and cluster queries use test-db specs. Shared queries also include QA specs below.
+    if args.fresh_duration_file:
+        defs_dir = os.path.join(os.path.dirname(os.path.abspath(args.test_list_dir)), "..", "defs")
+        protected_paths = (
+            NEW_TEST_DURATION,
+            args.stage_durations_file,
+            os.path.join(defs_dir, ".test_durations"),
+            os.path.join(defs_dir, "test_durations", ".general"),
+        )
+        if any(
+            path and os.path.realpath(args.fresh_duration_file) == os.path.realpath(path)
+            for path in protected_paths
+        ):
+            parser.error("Fresh duration output must differ from other duration paths")
+        try:
+            os.remove(args.fresh_duration_file)
+        except FileNotFoundError:
+            pass
+
+    # Queries use test-db specs. Shared output also retains registered QA records.
     specs = None
     if args.no_filter:
         print("Filtering disabled (--no-filter); writing all turtle names.")
@@ -535,17 +559,13 @@ def main():
         f"Querying OpenSearch for last {args.days} day(s)..."
         + (f" (cluster: {args.cluster})" if args.cluster else "")
     )
-    query_specs = specs
     previous_durations = {}
     if specs is not None and not args.cluster:
         test_lists_dir = os.path.dirname(os.path.abspath(args.test_list_dir))
         qa_specs, _ = load_test_list_specs(os.path.join(test_lists_dir, "qa", "functional"))
-        query_specs = specs | qa_specs
         previous_durations = load_registered_durations(test_lists_dir, qa_specs)
-    test_durations = {
-        **previous_durations,
-        **query_opensearch_durations(args.days, cluster=args.cluster, test_names=query_specs),
-    }
+    fresh_durations = query_opensearch_durations(args.days, cluster=args.cluster, test_names=specs)
+    test_durations = {**previous_durations, **fresh_durations}
 
     # Callers treat an existing file as a live cluster, so a cluster with (almost)
     # nothing to schedule from gets no file instead of a near-empty one.
@@ -558,6 +578,12 @@ def main():
         return
 
     test_durations = dict(sorted(with_pytest_split_keys(test_durations).items()))
+    fresh_durations = dict(sorted(with_pytest_split_keys(fresh_durations).items()))
+
+    if args.fresh_duration_file:
+        with open(args.fresh_duration_file, "w") as file:
+            json.dump(fresh_durations, file, indent=3)
+            file.write("\n")
 
     with open(NEW_TEST_DURATION, "w") as file:
         json.dump(test_durations, file, indent=3)
@@ -566,8 +592,12 @@ def main():
     print("\nSummary:")
     print(f"  OpenSearch index       : {OPENSEARCH_INDEX}")
     print(f"  Days looked back       : {args.days}")
+    print(f"  Fresh duration entries : {len(fresh_durations)}")
+    print(f"  Retained QA entries    : {len(test_durations.keys() - fresh_durations.keys())}")
     print(f"  Unique tests in output : {len(test_durations)}")
     print(f"  Output written to      : {NEW_TEST_DURATION}")
+    if args.fresh_duration_file:
+        print(f"  Fresh output written to: {args.fresh_duration_file}")
 
     if args.stage_durations_file:
         if not specs:
