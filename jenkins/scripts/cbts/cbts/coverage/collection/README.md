@@ -299,12 +299,19 @@ Pass the checkout **at the collected revision** as `--source-root`. The report r
 from the same template as the collector, so its denominator covers the same library, examples,
 scripts, test_common and conftest scope.
 
-CuTe can recompile a method with a bare `co_qualname`. During the final merge, the reporter uses
-that checkout to restore `Class.method` for unambiguous `@cute.jit` and `@cute.kernel` methods of
-top-level classes. It unions tests recorded under either spelling before writing the selector DB
-and computing the coverage rate. Ambiguous names and merges without source retain the recorded
-names and the usual missing-function fallback. A recorded entry shows that Python entered the
-method. Reuse of a compiled kernel may produce no further Python entry.
+CuTe can recompile a method with a bare `co_qualname`. During the final merge, the reporter
+uses the checkout to restore `Class.method` for unambiguous `@cute.jit` and `@cute.kernel`
+methods of top-level classes. It combines the tests for both names before it writes the
+selector DB and calculates coverage.
+
+The reporter keeps the original names if the source is unavailable or a name is ambiguous.
+It also skips methods that reference `super` or `__class__`, and classes or methods that declare
+type parameters. CuTe can give a preprocessing wrapper the bare name and trace the method
+under a nested name such as `run.<locals>.run`. The wrapper alone cannot identify every test
+that enters the method.
+
+The collector records Python calls. A test that reuses a compiled kernel can bypass the
+Python method. See [how this affects test selection](../selection/SELECTION.md#2-the-qualname-concepts).
 
 Every database uses schema version 5. `case_stage` stores a bare test ID beside its stage ID, and
 logical views reconstruct the selector's `<stage>/<test>` key. Integer IDs are local to a database,

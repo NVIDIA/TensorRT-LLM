@@ -97,10 +97,21 @@ def _cute_method_names(tree: ast.Module) -> Iterator[tuple[str, str]]:
     if names["cute"]:
         return
     for cls in tree.body:
-        if not isinstance(cls, ast.ClassDef) or names[cls.name] != 1:
+        if (
+            not isinstance(cls, ast.ClassDef)
+            or names[cls.name] != 1
+            or getattr(cls, "type_params", ())
+        ):
             continue
         for method in cls.body:
             if not isinstance(method, ast.FunctionDef) or names[method.name] != 1:
+                continue
+            # CuTe can wrap methods that capture the class or a type parameter.
+            # Only the first test enters the wrapper. Later traces enter a nested function.
+            if getattr(method, "type_params", ()) or any(
+                isinstance(node, ast.Name) and node.id in {"super", "__class__"}
+                for node in ast.walk(method)
+            ):
                 continue
             for decorator in method.decorator_list:
                 target = decorator.func if isinstance(decorator, ast.Call) else decorator
@@ -141,7 +152,16 @@ def _qualify_cute_methods(con: sqlite3.Connection, methods: dict[tuple[str, str]
 def enumerate_defs(
     source_root: str, *, cute_methods: dict[tuple[str, str], str] | None = None
 ) -> tuple[set[str], set[tuple[str, str]]]:
-    """Return (coverable_files, funcs) for the coverage-rate denominator, matching what the tracker records."""
+    """Find the files and functions that count toward coverage.
+
+    Args:
+        source_root: Path to the checkout at the collected revision.
+        cute_methods: Optional dictionary to update in place. Each entry maps
+            a (relative path, bare name) pair to an unambiguous CuTe ``Class.method``.
+
+    Returns:
+        The set of coverable files and the set of (relative path, qualified name) pairs.
+    """
     funcs: set[tuple[str, str]] = set()
     patterns = read_source_config().get("run", "include", fallback="").split()
     source_root = os.path.realpath(source_root)

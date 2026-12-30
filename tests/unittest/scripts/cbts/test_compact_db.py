@@ -14,6 +14,7 @@
 
 import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,6 +35,10 @@ from cbts.coverage.selection.selector import CoverageSelector
 from cbts.coverage.selection.touch_db import TouchDB
 
 pytestmark = pytest.mark.cpu_only
+
+_REQUIRES_PEP_695 = pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="PEP 695 requires Python 3.12"
+)
 
 
 def _report_kernel(
@@ -98,6 +103,42 @@ class Kernel:
         assert decision.ok, decision.reason
         assert decision.impacted == {"H100": {"compiled"}}
         assert not decision.no_data_funcs
+
+
+@pytest.mark.parametrize(
+    ("owner", "method", "expression"),
+    [
+        ("Kernel", "run", "super().run()"),
+        ("Kernel", "run", "__class__"),
+        pytest.param("Kernel[T]", "run", "T", marks=_REQUIRES_PEP_695),
+        pytest.param("Kernel", "run[T]", "T", marks=_REQUIRES_PEP_695),
+    ],
+)
+def test_cute_wrapper_keeps_later_traces_on_file_fallback(
+    tmp_path: Path, owner: str, method: str, expression: str
+) -> None:
+    path = "tensorrt_llm/kernel.py"
+    source = f"""import cutlass.cute as cute
+class {owner}:
+    @cute.jit
+    def {method}(self):
+        return {expression}
+"""
+    touches = {
+        "first": {(path, "run"), (path, "run.<locals>.run")},
+        "later": {(path, "run.<locals>.run")},
+        "import_only": {(path, "<module>")},
+    }
+    merged, _ = _report_kernel(tmp_path, source, touches)
+    with TouchDB.open(merged) as db:
+        assert db.tests_touching_func(path, "run") == {"H100-1/first"}
+        assert db.tests_touching_func(path, "run.<locals>.run") == {"H100-1/first", "H100-1/later"}
+        selector = CoverageSelector(db, tmp_path, min_funcs=1)
+        diff = f"@@ -5 +5 @@\n-        return 1\n+        return {expression}\n"
+        decision = selector.decide([path], {path: diff})
+        assert decision.ok, decision.reason
+        assert decision.impacted == {"H100": set(touches)}
+        assert decision.no_data_funcs == [f"{path}::Kernel.run"]
 
 
 @pytest.mark.parametrize(
