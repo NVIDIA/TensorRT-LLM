@@ -159,23 +159,39 @@ def test_sm103_bf16_lm_head_verify_graph(monkeypatch: pytest.MonkeyPatch) -> Non
         assert worker._fused_target_keys is not None
         assert not worker._fused_target_keys[:6].any()
 
-    # Interrupt eager verification after the head writes a large maximum for token 7.
-    # Replay bypasses Python cleanup. The all-zero input must select token 0 on every row.
-    spec.is_cuda_graph = False
-    x.copy_(head.weight[7])
-    with patch.object(
-        worker, "_reshape_draft_tokens_for_accept", side_effect=torch.cuda.OutOfMemoryError
-    ):
-        with pytest.raises(torch.cuda.OutOfMemoryError):
-            verify()
-    assert len(calls) == 3
-    x.zero_()
-    graph.replay()
-    assert torch.equal(tokens, torch.zeros_like(tokens))
-    assert torch.equal(verify(), tokens)
+    def interrupt_eager_verify() -> None:
+        # Stop after the head writes a large maximum for token 7.
+        spec.is_cuda_graph = False
+        x.copy_(head.weight[7])
+        with patch.object(
+            worker, "_reshape_draft_tokens_for_accept", side_effect=torch.cuda.OutOfMemoryError
+        ):
+            with pytest.raises(torch.cuda.OutOfMemoryError):
+                verify()
+        assert worker._pending_argmax_keys is not None
+        x.zero_()
 
+    # Replay bypasses Python cleanup. The all-zero input must select token 0 on every row.
+    interrupt_eager_verify()
+    graph.replay()
+    expected = torch.zeros_like(tokens)
+    assert torch.equal(tokens, expected)
+    assert torch.equal(verify(), expected)
+
+    # A clear recorded during capture would run too late for this eager retry.
+    interrupt_eager_verify()
+    spec.is_cuda_graph = True
+    retry_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(retry_graph):
+        retry_tokens = verify()
+    spec.is_cuda_graph = False
+    assert torch.equal(verify(), expected)
+    retry_graph.replay()
+    assert torch.equal(retry_tokens, expected)
+
+    calls.clear()
     spec.is_cuda_graph = True
     spec.is_all_greedy_sample = False
     spec.is_all_temperature_only = True
     verify()
-    assert len(calls) == 4
+    assert not calls
