@@ -320,6 +320,16 @@ def _make_paged_meta(
     return meta
 
 
+def _assert_attention_close(
+    got: torch.Tensor, ref: torch.Tensor, *, min_cos: float, label: str
+) -> None:
+    assert torch.isfinite(got).all()
+    cos = F.cosine_similarity(got.reshape(-1), ref.reshape(-1), dim=0).item()
+    assert cos > min_cos, f"{label} cosine too low: {cos:.5f}"
+    ratio = (got.abs().mean() / ref.abs().mean()).item()
+    assert 0.9 <= ratio <= 1.1, f"{label} scale mismatch: {ratio:.4f}"
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not 100 <= get_sm_version() < 110,
     reason="trtllm-gen NVFP4-output kernels need an SM100-family GPU",
@@ -384,9 +394,7 @@ def test_paged_context_nvfp4_output_with_unquantized_kv_cache(dtype: torch.dtype
                 v_ctx[: start + length],
                 is_causal=True,
             )
-            assert torch.isfinite(got).all()
-            cos = F.cosine_similarity(got.reshape(-1), ref.reshape(-1), dim=0).item()
-            assert cos > 0.98, f"paged context NVFP4 output cosine too low: {cos:.5f}"
+            _assert_attention_close(got, ref, min_cos=0.98, label="paged context NVFP4 output")
 
         q_gen = torch.randn(1, num_heads, head_dim, dtype=dtype, device="cuda") * 0.5
         k_gen = torch.randn(1, num_kv_heads, head_dim, dtype=dtype, device="cuda") * 0.5
@@ -419,9 +427,7 @@ def test_paged_context_nvfp4_output_with_unquantized_kv_cache(dtype: torch.dtype
             torch.cat([v_ctx, v_gen], dim=0),
             is_causal=False,
         )
-        assert torch.isfinite(got_gen).all()
-        cos_gen = F.cosine_similarity(got_gen.reshape(-1), ref_gen.reshape(-1), dim=0).item()
-        assert cos_gen > 0.98, f"generation NVFP4 output cosine too low: {cos_gen:.5f}"
+        _assert_attention_close(got_gen, ref_gen, min_cos=0.98, label="generation NVFP4 output")
 
 
 @pytest.mark.skipif(
@@ -460,11 +466,7 @@ def test_paged_context_fp8_output_with_unquantized_kv_cache() -> None:
         )
         got_ctx = out_ctx.float() / out_scale_val
         ref_ctx = _sdpa_reference(q_ctx, k_ctx, v_ctx, is_causal=True)
-        assert torch.isfinite(got_ctx).all()
-        cos_ctx = F.cosine_similarity(got_ctx.reshape(-1), ref_ctx.reshape(-1), dim=0).item()
-        assert cos_ctx > 0.99, f"paged context FP8 output cosine too low: {cos_ctx:.5f}"
-        ratio_ctx = (got_ctx.abs().mean() / ref_ctx.abs().mean()).item()
-        assert 0.9 <= ratio_ctx <= 1.1, f"paged context FP8 output scale mismatch: {ratio_ctx:.4f}"
+        _assert_attention_close(got_ctx, ref_ctx, min_cos=0.99, label="paged context FP8 output")
 
         q_gen = torch.randn(1, num_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
         k_gen = torch.randn(1, num_kv_heads, head_dim, dtype=torch.bfloat16, device="cuda") * 0.5
@@ -488,11 +490,7 @@ def test_paged_context_fp8_output_with_unquantized_kv_cache() -> None:
             torch.cat([v_ctx, v_gen], dim=0),
             is_causal=False,
         )
-        assert torch.isfinite(got_gen).all()
-        cos_gen = F.cosine_similarity(got_gen.reshape(-1), ref_gen.reshape(-1), dim=0).item()
-        assert cos_gen > 0.99, f"generation FP8 output cosine too low: {cos_gen:.5f}"
-        ratio_gen = (got_gen.abs().mean() / ref_gen.abs().mean()).item()
-        assert 0.9 <= ratio_gen <= 1.1, f"generation FP8 output scale mismatch: {ratio_gen:.4f}"
+        _assert_attention_close(got_gen, ref_gen, min_cos=0.99, label="generation FP8 output")
 
 
 @_NEEDS_GPU
@@ -552,11 +550,7 @@ def test_mmha_generation_fp8_output_with_unquantized_paged_kv_cache(
             torch.cat([v_ctx, v_gen], dim=0),
             is_causal=False,
         )
-        assert torch.isfinite(got_gen).all()
-        cos_gen = F.cosine_similarity(got_gen.reshape(-1), ref_gen.reshape(-1), dim=0).item()
-        assert cos_gen > 0.99, f"MMHA FP8 output cosine too low: {cos_gen:.5f}"
-        ratio_gen = (got_gen.abs().mean() / ref_gen.abs().mean()).item()
-        assert 0.9 <= ratio_gen <= 1.1, f"MMHA FP8 output scale mismatch: {ratio_gen:.4f}"
+        _assert_attention_close(got_gen, ref_gen, min_cos=0.99, label="MMHA FP8 output")
 
 
 @pytest.mark.skipif(
