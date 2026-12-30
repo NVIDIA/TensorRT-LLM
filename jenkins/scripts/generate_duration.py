@@ -16,6 +16,7 @@
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import sys
@@ -121,6 +122,39 @@ def load_test_list_specs(test_list_dir):
                     if isinstance(test, str):
                         specs.add(normalize_test_spec(test))
     return specs, list_files
+
+
+def load_registered_durations(test_lists_dir, registered_specs):
+    """Load listed test durations, preferring general records over legacy records."""
+    if not registered_specs:
+        return {}
+    defs_dir = os.path.join(test_lists_dir, "..", "defs")
+    previous = {}
+    for path in (
+        os.path.join(defs_dir, ".test_durations"),
+        os.path.join(defs_dir, "test_durations", ".general"),
+    ):
+        try:
+            with open(path) as file:
+                data = json.load(file)
+        except FileNotFoundError:
+            continue
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Cannot read existing duration data: {path}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected a duration mapping: {path}")
+        for name, duration in data.items():
+            if name not in registered_specs:
+                continue
+            if (
+                isinstance(duration, bool)
+                or not isinstance(duration, (int, float))
+                or not math.isfinite(duration)
+                or duration <= 0
+            ):
+                raise ValueError(f"Invalid duration for {name!r} in {path}")
+            previous[name] = duration
+    return previous
 
 
 def _partial_result_reason(data, agg_name=None):
@@ -502,13 +536,16 @@ def main():
         + (f" (cluster: {args.cluster})" if args.cluster else "")
     )
     query_specs = specs
+    previous_durations = {}
     if specs is not None and not args.cluster:
         test_lists_dir = os.path.dirname(os.path.abspath(args.test_list_dir))
         qa_specs, _ = load_test_list_specs(os.path.join(test_lists_dir, "qa", "functional"))
         query_specs = specs | qa_specs
-    test_durations = query_opensearch_durations(
-        args.days, cluster=args.cluster, test_names=query_specs
-    )
+        previous_durations = load_registered_durations(test_lists_dir, query_specs)
+    test_durations = {
+        **previous_durations,
+        **query_opensearch_durations(args.days, cluster=args.cluster, test_names=query_specs),
+    }
 
     # Callers treat an existing file as a live cluster, so a cluster with (almost)
     # nothing to schedule from gets no file instead of a near-empty one.
