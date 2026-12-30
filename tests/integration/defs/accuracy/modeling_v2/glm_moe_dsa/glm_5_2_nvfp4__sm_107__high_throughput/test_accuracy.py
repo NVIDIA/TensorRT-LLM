@@ -209,6 +209,7 @@ def _drain_adp_stats(llm: LLM) -> list[dict]:
     return stats
 
 
+@pytest.mark.usefixtures("require_multicast")
 class TestModelingV2Glm52Nvfp4Sm107HighThroughput(LlmapiAccuracyTestHarness):
     @skip_no_rubin
     @pytest.mark.skip_less_mpi_world_size(_TP_SIZE)

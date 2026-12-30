@@ -248,6 +248,14 @@ The same flag can select the existing no-retry FP4 MLA generation-first bridge w
 
 The sender and receiver retain resources until access is proven safe. An unresolved failure, cancellation or timeout starts the existing non-resettable quiescence grace (also `kv_transfer_timeout_ms`); expiry retains those resources and fail-stops the executor, potentially the entire shared MPI launcher job. This does not provide automatic replacement or generalized in-flight cancellation delivery.
 
+For the protected native context-first HTTP path, configure the same `internal_request_auth_key` on the coordinator, serving frontends, and CTX workers, and keep their UTC clocks synchronized. Before it accepts a CTX endpoint, each signing process sends an authenticated, read-only probe; this does not reserve a request ID, allocate KV, or dispatch GEN. Each actual reservation is still authenticated and checked against the worker's clock. A frontend signs an expiry 60 seconds ahead; when the worker receives it, that expiry must be in the future and no more than 120 seconds away. This UTC window protects **admission**; it is not the transfer timeout or the physical-quiescence grace period. A cancellation receipt means admission was closed or cancellation was queued, not that the worker has already released KV.
+
+If a metadata poll fails or the etcd autoscaling watch reports a disconnect, the coordinator stops placing new protected CTX requests. For an etcd watch, reconnecting is not enough: the coordinator must read the current registrations and verify each worker again before routing to it, even if its address and registration did not change. Fleet frontends that use local round-robin routing can still select a cached CTX address until their next coordinator refresh. The receiving worker still checks each reservation. Requests already accepted keep their original owners for cancellation and retirement.
+
+On the classic executor IPC path, `TLLM_ENGINE_PROTO_MODE=auto` sends a CTX request that carries a cancellation token through the existing pickle transport. The protobuf frame cannot carry the token. A `strict` proxy therefore does not advertise protected CTX cancellation and rejects a token-bearing request before sending it. Requests without a token keep their existing transport selection.
+
+Configure the final worker URL when sending internally signed HTTP requests. The frontend does not follow redirects for these requests, including signed GEN handoffs when lifecycle enforcement is off. An unexpected redirect returns `502` to the client. Unsigned worker requests retain their existing redirect behavior.
+
 #### Basic serving example
 
 The following example illustrates general serving setup, not the ownership-enabled profile above. You could launch two context servers and one generation server as follows:
@@ -353,7 +361,7 @@ A single disaggregated server process is itself a single-threaded orchestrator a
 The two roles split as follows:
 
 - **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)) on `hostname:port - 1` (plus an owner-only Unix socket for a co-located fleet). Set `internal_request_auth_key` to require signed requests on both listeners (see [Example: external coordinator](#example-external-coordinator)); without it, the API has no authentication, so keep the coordinator port reachable only from fleet workers (any caller reaching `/select` or `/output_length` can reserve/release servers or skew output-length predictions). A fleet's public `/cluster_info` exposes only `is_ready`. The coordinator writes per-request access log lines (for `/select`, `/finish`, `/renew`, `/health`, and its other routes on both its Unix-socket and TCP listeners) only when debug logging is enabled for the `serve` module in the process running the coordinator: set `TLLM_LOG_LEVEL_BY_MODULE=debug:serve` there, or start that process with `--log_level debug` (`TLLM_LOG_LEVEL`, when set, takes precedence over `--log_level`, and a `TLLM_LOG_LEVEL_BY_MODULE` entry for `serve` takes precedence over both; when `disagg_coordinator_url` is set, apply this to the external coordinator process).
-- **Fleet workers** — `num_workers` stateless disaggregated servers that share the public port via `SO_REUSEPORT` (each worker is its own process binding the same port, so the kernel load-balances incoming connections across them by 4-tuple hash). Each holds a lightweight delegating client: it computes the routing key locally (e.g. block hashes) and delegates the placement decision to the coordinator over HTTP. Workers own no routing state, so routing stays globally consistent no matter which worker terminates a connection. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
+- **Fleet workers** — Each worker runs a disaggregated server and shares the public port through `SO_REUSEPORT`. The kernel distributes connections across workers. Each worker computes routing keys locally and delegates shared placement decisions to the coordinator over HTTP. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
 
 This is controlled by two fields in the disaggregated config:
 
@@ -369,7 +377,16 @@ The three resulting topologies:
 | any | set | **No** coordinator starts here; a fleet of `num_workers` delegating servers points at the external `disagg_coordinator_url`. |
 
 ```{note}
-The fleet delegates `load_balancing`, `kv_cache_aware`, and `conversation` routing to the coordinator, so their placement and in-flight load state are globally consistent across workers. `round_robin` remains local to each worker and does not make a coordinator round-trip.
+The coordinator handles `load_balancing`, `kv_cache_aware`, and `conversation` placement across workers. Each worker handles `round_robin` locally.
+
+By default, every `load_balancing` placement goes through the coordinator.
+To skip generation reservations for context-first requests, set `TRTLLM_DISAGG_LOCAL_GENERATION=1` on the implicit fleet launcher.
+This requires the launcher's private Unix socket and one static, unweighted generation server.
+Discovery, seat limits, output length prediction, and requests that exclude the server keep delegated placement.
+TCP fleets, external coordinators, direct router calls, and generation-first requests also keep delegated placement.
+
+Local dispatch skips `/select`, `/renew`, and `/finish`, so these requests do not appear in coordinator reservation counts.
+A missing grant on refresh stops new local dispatches. Drain the old workers before retiring a generation server so that in-flight requests can finish.
 ```
 
 #### Generation admission by predicted output length
@@ -683,10 +700,15 @@ then reuse KV from the other decode. The handoff does not compare how the two
 servers decoded a video. Leave `enable_fast_seek` off in a `generation_first`
 deployment that cannot accept this.
 
-Servers started with `--grpc` and the servers that
-`trtllm-serve disaggregated_mpi_worker` launches do not apply
-`--media_io_kwargs` and always decode in order. Keep `enable_fast_seek` off on
-every server of a deployment that includes them.
+OpenEngine servers apply `--media_io_kwargs`.
+For every schedule style, set the same video options, including
+`enable_fast_seek`, on the context and generation servers.
+Upgrade both roles together because earlier releases ignore
+`--media_io_kwargs` on the OpenEngine route.
+
+Servers that use `--grpc-protocol smg` and servers that
+`trtllm-serve disaggregated_mpi_worker` launches ignore `--media_io_kwargs`.
+Keep `enable_fast_seek` off on every server of a deployment that includes them.
 
 ### Generation slot preemption (prototype)
 

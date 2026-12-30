@@ -610,15 +610,6 @@
       "maxSplits": 16
     },
     {
-      "name": "GH200-PyTorch-Post-Merge",
-      "arch": "SBSA",
-      "slurm": false,
-      "platform": "gh200",
-      "testDB": "l0_gh200",
-      "splits": 1,
-      "maxSplits": 1
-    },
-    {
       "name": "GB10-PyTorch",
       "arch": "SBSA",
       "slurm": false,
@@ -876,6 +867,18 @@
       "nodeCount": 4
     },
     {
+      "name": "GB300-8_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-CTX1-NODE1-GPU1-GEN1-NODE1-GPU1-AgentX-Qwen4-Post-Merge-4_of_4",
+      "arch": "SBSA",
+      "slurm": true,
+      "target": "multiNodesSBSA",
+      "platform": "auto:gb300-flex",
+      "testDB": "l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu1_gen1_node1_gpu1_qwen4_agentx",
+      "splits": 1,
+      "maxSplits": 1,
+      "gpuCount": 8,
+      "nodeCount": 2
+    },
+    {
       "name": "GB300-8_GPUs-2_Nodes-PyTorch-PerfSanity-Node2-GPU8-Post-Merge-{split}_of_4",
       "arch": "SBSA",
       "slurm": true,
@@ -960,7 +963,7 @@
       "nodeCount": 9
     },
     {
-      "name": "GB300-60_GPUs-15_Nodes-PyTorch-Disagg-PerfSanity-CTX7-NODE1-GPU2-GEN1-NODE8-GPU32-AgentX-DSV41Flash-Post-Merge-2_of_4",
+      "name": "GB300-48_GPUs-12_Nodes-PyTorch-Disagg-PerfSanity-CTX7-NODE1-GPU2-GEN1-NODE8-GPU32-AgentX-DSV41Flash-Post-Merge-2_of_4",
       "arch": "SBSA",
       "slurm": true,
       "target": "multiNodesSBSA",
@@ -968,11 +971,11 @@
       "testDB": "l0_gb300_multi_nodes_perf_sanity_ctx7_node1_gpu2_gen1_node8_gpu32_deepseek_v41_flash_agentx",
       "splits": 1,
       "maxSplits": 1,
-      "gpuCount": 60,
-      "nodeCount": 15
+      "gpuCount": 48,
+      "nodeCount": 12
     },
     {
-      "name": "GB300-28_GPUs-7_Nodes-PyTorch-Disagg-PerfSanity-CTX5-NODE1-GPU2-GEN1-NODE2-GPU8-AgentX-DSV41Flash-Post-Merge-4_of_4",
+      "name": "GB300-20_GPUs-5_Nodes-PyTorch-Disagg-PerfSanity-CTX5-NODE1-GPU2-GEN1-NODE2-GPU8-AgentX-DSV41Flash-Post-Merge-4_of_4",
       "arch": "SBSA",
       "slurm": true,
       "target": "multiNodesSBSA",
@@ -980,8 +983,8 @@
       "testDB": "l0_gb300_multi_nodes_perf_sanity_ctx5_node1_gpu2_gen1_node2_gpu8_deepseek_v41_flash_agentx",
       "splits": 1,
       "maxSplits": 1,
-      "gpuCount": 28,
-      "nodeCount": 7
+      "gpuCount": 20,
+      "nodeCount": 5
     },
     {
       "name": "GB300-32_GPUs-8_Nodes-PyTorch-PerfSanity-GEN1-NODE8-GPU32-Post-Merge-3_of_4",
@@ -1027,6 +1030,18 @@
       "testDB": "l0_gb300_multi_gpus_perf_sanity_glm53_agentx",
       "splits": 3,
       "maxSplits": 3,
+      "gpuCount": 4,
+      "nodeCount": 1,
+      "runWithSbatch": true
+    },
+    {
+      "name": "GB300-4_GPUs-PyTorch-PerfSanity-AgentX-Qwen4-Post-Merge-{split}_of_4",
+      "arch": "SBSA",
+      "slurm": true,
+      "platform": "auto:gb300-x4",
+      "testDB": "l0_gb300_multi_gpus_perf_sanity_qwen4_agentx",
+      "splits": 2,
+      "maxSplits": 2,
       "gpuCount": 4,
       "nodeCount": 1,
       "runWithSbatch": true
