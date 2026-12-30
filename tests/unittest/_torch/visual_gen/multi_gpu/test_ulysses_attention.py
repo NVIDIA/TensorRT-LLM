@@ -795,7 +795,10 @@ def _logic_whole_group_dynamic_fp8(rank: int, world_size: int) -> None:
 @torch.inference_mode()
 def _logic_trtllm_bf16_head_groups(rank: int, world_size: int) -> None:
     """TRTLLM BF16 head groups agree with native Ulysses and replay a warmed graph."""
-    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        ce_graph_runner_scope,
+        resolved_extra_keys_scope,
+    )
 
     inner = TrtllmAttention(
         num_heads=2,
@@ -829,8 +832,17 @@ def _logic_trtllm_bf16_head_groups(rank: int, world_size: int) -> None:
 
         prepared = dict(inner._head_group_backends)
         graph = torch.cuda.CUDAGraph()
-        with resolved_extra_keys_scope({}), torch.cuda.graph(graph):
+        with (
+            patch.object(
+                attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
+            ) as acquire,
+            resolved_extra_keys_scope({}),
+            ce_graph_runner_scope(True),
+            torch.cuda.graph(graph),
+        ):
             captured = attention(q, k, v)
+        acquire.assert_called_once()
+        context.before_graph_replay()
         graph.replay()
         assert inner._head_group_backends == prepared
         torch.testing.assert_close(captured, reference, rtol=0.02, atol=0.02)
@@ -842,7 +854,10 @@ def _logic_trtllm_bf16_head_groups(rank: int, world_size: int) -> None:
 @torch.inference_mode()
 def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
     """PrimTS FP8 quantizes the full received Q/K/V after a whole-group CE exchange."""
-    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        ce_graph_runner_scope,
+        resolved_extra_keys_scope,
+    )
 
     with pytest.MonkeyPatch.context() as env:
         env.setenv("TLLM_FMHA_LIBS", "+prims_ts")
@@ -880,8 +895,17 @@ def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
         graph = torch.cuda.CUDAGraph()
-        with resolved_extra_keys_scope({}), torch.cuda.graph(graph):
+        with (
+            patch.object(
+                attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
+            ) as acquire,
+            resolved_extra_keys_scope({}),
+            ce_graph_runner_scope(True),
+            torch.cuda.graph(graph),
+        ):
             captured = attention(q, k, v)
+        acquire.assert_called_once()
+        context.before_graph_replay()
         graph.replay()
         torch.testing.assert_close(captured, reference, rtol=0, atol=0)
     finally:
@@ -904,7 +928,10 @@ def _logic_trtllm_fp8_whole_ce(rank: int, world_size: int) -> None:
 @torch.inference_mode()
 def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
     """Dynamic FP8 uses one full-width CE group and rejects ignored scales or splits."""
-    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import resolved_extra_keys_scope
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        ce_graph_runner_scope,
+        resolved_extra_keys_scope,
+    )
 
     inner = CuDNNAttention(
         num_heads=2,
@@ -937,8 +964,17 @@ def _logic_cudnn_fp8_whole_ce(rank: int, world_size: int) -> None:
         assert fmha.call_args.kwargs["q"].shape[2] == 2
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
         graph = torch.cuda.CUDAGraph()
-        with resolved_extra_keys_scope({}), torch.cuda.graph(graph):
+        with (
+            patch.object(
+                attention._ce_exchange, "acquire", wraps=attention._ce_exchange.acquire
+            ) as acquire,
+            resolved_extra_keys_scope({}),
+            ce_graph_runner_scope(True),
+            torch.cuda.graph(graph),
+        ):
             captured = attention(q, k, v)
+        acquire.assert_called_once()
+        context.before_graph_replay()
         graph.replay()
         torch.testing.assert_close(captured, reference, rtol=0, atol=0)
     finally:
