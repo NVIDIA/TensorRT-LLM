@@ -18,6 +18,7 @@ import pytest
 import torch
 
 import tensorrt_llm._torch.models.multimodal_encoder_graph as encoder_graph_module
+from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.multimodal_encoder_graph import (
     EncoderGraphIOAdapter,
     EncoderGraphKey,
@@ -384,6 +385,22 @@ def test_empty_buckets_rejected():
             output_specs={"y": 0},
             config=config,
         )
+
+
+@pytest.mark.cpu_only
+def test_packed_blocks_run_in_order_on_graph_miss() -> None:
+    class Tower(MultimodalEncoderMixin):
+        blocks = [lambda x, **kwargs: x + 2, lambda x, **kwargs: x * 3]
+
+    tower = Tower()
+    tower._blocks_graph_runner = tower._packed_blocks_graph_runner(
+        MultimodalEncoderCudaGraphConfig(buckets=[(1, 1)]),
+        mock.Mock(),
+        {"x": EncoderGraphTensorSpec((1,), torch.float32)},
+    )
+    metadata = mock.Mock(seq_lens=torch.tensor([2]))
+    x = torch.ones(2, 1)
+    torch.testing.assert_close(tower._run_blocks(x, metadata), (x + 2) * 3)
 
 
 @pytest.mark.cpu_only

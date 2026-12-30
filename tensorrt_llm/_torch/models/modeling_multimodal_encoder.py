@@ -16,7 +16,7 @@
 # This file is based on official VILA: https://github.com/NVlabs/VILA/blob/main/llava/model/multimodal_encoder/
 
 import os
-from typing import TYPE_CHECKING, Optional, Type, cast
+from typing import TYPE_CHECKING, Mapping, Optional, Type, cast
 
 import torch
 import torch.nn as nn
@@ -24,13 +24,16 @@ from transformers import AutoConfig, AutoModel
 
 from ..._utils import prefer_pinned
 from ..attention.backends.interface import AttentionMetadata
+from ..utils import torch_compiling
 from .modeling_multimodal_mixin import MultimodalEncoderContractError
 from .modeling_multimodal_utils import multiscale_forward
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import (MultimodalConfig,
                                     MultimodalEncoderCudaGraphConfig)
-    from .multimodal_encoder_graph import MultimodalEncoderGraphRunner
+    from .multimodal_encoder_graph import (EncoderGraphTensorSpec,
+                                           EncoderMetadataProvider,
+                                           MultimodalEncoderGraphRunner)
 
 # Legacy fallback for encoders that do not yet opt into atomic-item scheduling
 # or provide a model-specific item/token-to-segment mapping. Their encoder
@@ -150,6 +153,9 @@ class MultimodalEncoderMixin:
     use the default ``setup_attn_metadata`` below or override it for custom
     Metadata kwargs (e.g. FlashInfer ``kv_layout``, multi-metadata encoders).
     """
+    if TYPE_CHECKING:
+        blocks: nn.ModuleList
+
     metadata_cls: Type[AttentionMetadata]
     attn_metadata: Optional[AttentionMetadata] = None
     encoder_cuda_graph_modality: str | None = None
@@ -195,6 +201,54 @@ class MultimodalEncoderMixin:
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not support encoder CUDA graphs")
+
+    def _packed_blocks_graph_runner(
+        self, config: "MultimodalEncoderCudaGraphConfig",
+        metadata_provider: "EncoderMetadataProvider",
+        input_specs: Mapping[str, "EncoderGraphTensorSpec"]
+    ) -> "MultimodalEncoderGraphRunner":
+        """Capture a stack that preserves the packed token axis of x."""
+        from .multimodal_encoder_graph import MultimodalEncoderGraphRunner
+
+        def run(inputs, metadata):
+            return {
+                "x": self._run_blocks_eager(attn_metadata=metadata, **inputs)
+            }
+
+        return MultimodalEncoderGraphRunner(config=config,
+                                            encoder_fn=run,
+                                            metadata_provider=metadata_provider,
+                                            input_specs=input_specs,
+                                            output_specs={"x": 0})
+
+    def _run_blocks(self, x: torch.Tensor,
+                    attn_metadata: AttentionMetadata | list[int],
+                    **inputs: torch.Tensor) -> torch.Tensor:
+        """Replay packed blocks or run the same computation eagerly.
+
+        Towers that build metadata on a miss can pass host lengths directly.
+        Consume the borrowed replay result before the next tower call.
+        """
+        # Use explicit encoder metadata outside the compiled decoder.
+        with torch_compiling(False):
+            if self._blocks_graph_runner is not None:
+                lengths = (attn_metadata if isinstance(attn_metadata, list) else
+                           attn_metadata.seq_lens.tolist())
+                output = self._blocks_graph_runner.maybe_run(
+                    seq_lengths=lengths, inputs={
+                        "x": x,
+                        **inputs
+                    })
+                if output is not None:
+                    return output["x"]
+            return self._run_blocks_eager(x, attn_metadata, **inputs)
+
+    def _run_blocks_eager(self, x: torch.Tensor,
+                          attn_metadata: AttentionMetadata,
+                          **inputs: torch.Tensor) -> torch.Tensor:
+        for block in self.blocks:
+            x = block(x, attn_metadata=attn_metadata, **inputs)
+        return x
 
     def enable_blocks_cuda_graph(
         self,

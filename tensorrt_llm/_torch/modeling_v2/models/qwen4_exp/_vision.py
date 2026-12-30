@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from torch import nn
@@ -18,6 +18,8 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     VisionNormalization,
     _qwen3vl_build_batched_input,
 )
+from tensorrt_llm._torch.models.multimodal_encoder_graph import EncoderGraphKey
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
@@ -92,12 +94,20 @@ def frame_attention_args(
 ) -> dict[str, torch.Tensor | int]:
     """Each frame is one bidirectional context sequence in the packed attention call."""
     frame_lengths = [h * w for t, h, w in grid for _ in range(t)]
+    return _frame_args(frame_lengths, device)
+
+
+def _frame_args(frame_lengths: list[int], device: torch.device) -> dict[str, torch.Tensor | int]:
     host_lengths = torch.tensor(
         frame_lengths, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned()
     )
     device_lengths = host_lengths.to(device, non_blocking=True)
-    max_length = max(frame_lengths)
-    num_patches = sum(frame_lengths)
+    return _attention_args(host_lengths, device_lengths, max(frame_lengths), sum(frame_lengths))
+
+
+def _attention_args(
+    host_lengths: torch.Tensor, device_lengths: torch.Tensor, max_length: int, num_patches: int
+) -> dict[str, torch.Tensor | int]:
     return dict(
         sequence_length=device_lengths,
         context_lengths=device_lengths,
@@ -105,13 +115,49 @@ def frame_attention_args(
         host_context_lengths=host_lengths,
         host_request_types=torch.zeros_like(host_lengths),
         host_total_kv_lens=torch.tensor([num_patches, 0], dtype=torch.int32, device="cpu"),
-        max_num_requests=len(frame_lengths),
+        max_num_requests=len(host_lengths),
         max_context_length=max_length,
         max_seq_len=max_length,
         attention_window_size=max_length,
-        num_contexts=len(frame_lengths),
+        num_contexts=len(host_lengths),
         num_ctx_tokens=num_patches,
     )
+
+
+class _CopySite(device_copy.CopySiteEnum):
+    FRAME_LENGTHS = ("qwen4_exp.vision.frame_lengths", device_copy.Direction.H2D)
+
+
+class _FrameMetadata(NamedTuple):
+    args: dict[str, torch.Tensor | int]
+    host_lengths: torch.Tensor
+    lengths: torch.Tensor
+    workspace: torch.Tensor
+
+
+class _FrameMetadataProvider:
+    graph_critical_attrs = ("lengths", "workspace")
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+
+    def build(self, key: EncoderGraphKey) -> _FrameMetadata:
+        host = torch.empty(key.num_contexts, dtype=torch.int32, device="cpu")
+        lengths = torch.empty_like(host, device=self.device)
+        # Every other context needs at least one patch.
+        args = _attention_args(
+            host, lengths, key.total_tokens - key.num_contexts + 1, key.total_tokens
+        )
+        workspace = torch.empty(0, dtype=torch.int8, device=self.device)
+        return _FrameMetadata(args, host, lengths, workspace)
+
+    def refresh_in_place(self, metadata: _FrameMetadata, padded_seq_lengths: Sequence[int]) -> None:
+        # A private upload source lets the next replay update the host arguments immediately.
+        lengths = torch.tensor(
+            padded_seq_lengths, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned()
+        )
+        metadata.host_lengths.copy_(lengths)
+        device_copy.copy(_CopySite.FRAME_LENGTHS, metadata.lengths, lengths)
 
 
 class VisionInputs(MultimodalEncoderMixin):

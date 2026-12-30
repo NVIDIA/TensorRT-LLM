@@ -1402,6 +1402,39 @@ def test_qwen3_vision_run_blocks_preserves_eager_merger_order() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_flash_next_fp8_vision_cuda_graph_replay_matches_eager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if get_sm_version() not in (100, 103, 107):
+        pytest.skip("Flash-Next vision requires Blackwell")
+    from _torch.modeling_v2.models.qwen4_exp._multimodal import one_block_tower
+
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default import (  # noqa: E501
+        vision,
+    )
+
+    tower = one_block_tower(vision)
+    grids = [torch.tensor([[1, 4, 4], [1, 4, 8]]), torch.tensor([[1, 4, 8], [1, 4, 4]])]
+    pixels = torch.randn(48, tower.pixel_width, dtype=tower.dtype, device="cuda")
+    expected = [tower(pixels, grid) for grid in grids]
+    monkeypatch.setattr(vision, "VISION_CALL_MAX_PATCHES", 65)
+    with pytest.raises(ValueError, match="at most 64 real patches"):
+        tower.enable_blocks_cuda_graph(MultimodalEncoderCudaGraphConfig(buckets=[(65, 2)]))
+    tower.enable_blocks_cuda_graph(
+        MultimodalEncoderCudaGraphConfig(max_batch_size=2), max_num_tokens=128
+    )
+    try:
+        monkeypatch.setattr(tower, "_run_blocks_eager", lambda *a, **kw: pytest.fail("graph miss"))
+        actual = [tower(pixels, grid) for grid in grids]
+        torch.testing.assert_close(actual, expected, rtol=5e-2, atol=5e-2)
+        captured = tower._blocks_graph_runner._captured[(65, 3)]
+        assert captured.metadata.lengths.tolist() == [32, 16, 17]
+    finally:
+        tower.clear_blocks_cuda_graph()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("attn_backend", ["TRTLLM", "FLASHINFER"])
 @pytest.mark.parametrize("deepstack_visual_indexes", [[0], [1, 0]])
 @pytest.mark.parametrize("automatic", [False, True], ids=["explicit", "automatic"])

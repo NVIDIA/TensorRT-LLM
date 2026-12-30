@@ -14,8 +14,14 @@ import pytest
 import torch
 from _torch.modeling_v2.test_modeling_v2_multimodal import IMAGE_TOKEN, _model, _TinyLlm, _TinyModel
 from torch import nn
+from transformers import PretrainedConfig
 
-from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, registered_routes
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._router_index import (
+    NoTarget,
+    _check_encoder_features,
+    registered_routes,
+)
 from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalModelForCausalLM
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     MultimodalModelMixin,
@@ -28,6 +34,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
 )
+from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts/cbts/rules"]
 from modeling_v2_source import route_returns  # noqa: E402
@@ -186,6 +193,24 @@ def _check_media(model, request, expected, begin=0, end=len(_PROMPT)):
 
 
 class TestV2RuntimeFeatures(TestCase):
+    def test_vision_graph_support(self):
+        config = ModelConfig(
+            pretrained_config=PretrainedConfig(vision_config=PretrainedConfig()),
+            multimodal_config=MultimodalConfig(
+                encoder_cuda_graph={"vision": MultimodalEncoderCudaGraphConfig(max_batch_size=1)}
+            ),
+        )
+        for target in _v2_composites():
+            with self.subTest(target=target.__name__):
+                if target.__name__ == "Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2":
+                    _check_encoder_features(config, target)
+                else:
+                    with pytest.raises(NoTarget) as error:
+                        _check_encoder_features(config, target)
+                    assert str(error.value) == (
+                        f"{target.__name__} does not support encoder_cuda_graph for ['vision']"
+                    )
+
     def test_v2_runtime_features(self):
         for target in _v2_composites():
             for name, spec in target.mm_encoder_specs.items():

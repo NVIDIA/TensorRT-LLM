@@ -29,7 +29,6 @@ from tensorrt_llm._torch.models.multimodal_encoder_graph import (
     EncoderGraphKey, EncoderGraphTensorSpec, EncoderMetadataProvider,
     MultimodalEncoderGraphRunner)
 from tensorrt_llm._torch.modules import mlp as trtllm_mlp
-from tensorrt_llm._torch.utils import torch_compiling
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -910,44 +909,8 @@ class VisionTransformer(nn.Module, MultimodalEncoderMixin):
                                    dtype=self.model_config.torch_dtype,
                                    token_dim=0),
         }
-        output_specs = {"x": 0}
-        return MultimodalEncoderGraphRunner(
-            encoder_fn=self._encoder_graph_fn,
-            metadata_provider=_VisionEncoderMetadataProvider(self),
-            input_specs=input_specs,
-            output_specs=output_specs,
-            config=config,
-        )
-
-    # This is what gets passed to the `MultimodalEncoderGraphRunner`.
-    def _encoder_graph_fn(
-        self,
-        inputs: Mapping[str, torch.Tensor],
-        md: AttentionMetadata,
-    ) -> Dict[str, torch.Tensor]:
-        return {"x": self._run_blocks_eager(inputs["x"], md)}
-
-    def _run_blocks(self, x: torch.Tensor,
-                    attn_metadata: AttentionMetadata) -> torch.Tensor:
-        # RADIO runs outside the compiled LM region and receives its vision
-        # metadata explicitly. Keep both graph replay and eager fallback off
-        # the custom-op path, which resolves the LM metadata from extra_attrs.
-        with torch_compiling(False):
-            if self._blocks_graph_runner is not None:
-                seq_lengths = attn_metadata.seq_lens.tolist()
-                output = self._blocks_graph_runner.maybe_run(
-                    seq_lengths=seq_lengths,
-                    inputs={"x": x},
-                )
-                if output is not None:
-                    return output["x"]
-            return self._run_blocks_eager(x, attn_metadata)
-
-    def _run_blocks_eager(self, x: torch.Tensor,
-                          attn_metadata: AttentionMetadata) -> torch.Tensor:
-        for block in self.blocks:
-            x = block(x, attn_metadata=attn_metadata)
-        return x
+        return self._packed_blocks_graph_runner(
+            config, _VisionEncoderMetadataProvider(self), input_specs)
 
 
 class _VisionEncoderMetadataProvider(EncoderMetadataProvider[AttentionMetadata]
