@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """
 Time Breakdown Analysis Tool
@@ -181,14 +182,13 @@ class TimingMetricsConfig:
 
 
 class RequestDataParser:
-    """Parser for disaggregated format with ctx_perf_metrics and gen_perf_metrics."""
+    """Parse worker records and disaggregated records with either or both phases."""
 
     def parse_request(self, request_data: PerfMetricsRecord,
                       request_index: int) -> Dict[str, Any]:
-        # Check if both ctx_perf_metrics and gen_perf_metrics exist and are not None
         ctx_perf = request_data.get('ctx_perf_metrics')
         gen_perf = request_data.get('gen_perf_metrics')
-        is_disaggregated = ctx_perf is not None and gen_perf is not None
+        is_disaggregated = ctx_perf is not None or gen_perf is not None
 
         ctx_metrics = {}
         gen_metrics = {}
@@ -204,12 +204,16 @@ class RequestDataParser:
             ctx_metrics = perf_metrics.get('timing_metrics') or {}
 
         # Context timing
-        ctx_arrival_time = ctx_metrics.get('arrival_time', float('nan'))
+        ctx_arrival_time = ctx_metrics.get('arrival_time')
+        if ctx_arrival_time is None:
+            ctx_arrival_time = float('nan')
         ctx_first_scheduled_time = ctx_metrics.get('first_scheduled_time',
                                                    float('nan'))
         ctx_first_token_time = ctx_metrics.get('first_token_time', float('nan'))
         ctx_server_arrival_time = ctx_metrics.get('server_arrival_time',
                                                   ctx_arrival_time)
+        if ctx_server_arrival_time is None:
+            ctx_server_arrival_time = float('nan')
         ctx_server_first_token_time = ctx_metrics.get(
             'server_first_token_time',
             ctx_metrics.get('last_token_time', float('nan')))
@@ -239,11 +243,8 @@ class RequestDataParser:
             disagg_server_first_token_time = request_data.get(
                 'disagg_server_first_token_time', float('nan'))
 
-        # Request ID
-        if is_disaggregated:
-            request_id = (ctx_perf or {}).get('request_id', request_index)
-        else:
-            request_id = request_data.get('request_id', request_index)
+        worker = ctx_perf or gen_perf or request_data
+        request_id = worker.get('request_id', request_index)
 
         # Time breakdown metrics
         step_metrics = None
@@ -305,6 +306,7 @@ class RequestDataParser:
 
         return {
             'request_index': request_id,
+            'is_disaggregated': is_disaggregated,
             'ctx_server_arrival_time': ctx_server_arrival_time,
             'ctx_arrival_time': ctx_arrival_time,
             'ctx_first_scheduled_time': ctx_first_scheduled_time,
@@ -395,10 +397,8 @@ class RequestTimeBreakdown:
             timing_data.append(parsed_data)
 
         if timing_data:
-            has_gen_metrics = any(not math.isnan(
-                entry.get('gen_server_arrival_time', float('nan')))
-                                  for entry in timing_data)
-            format_type = "disaggregated" if has_gen_metrics else "aggregated"
+            is_disagg = any(entry['is_disaggregated'] for entry in timing_data)
+            format_type = "disaggregated" if is_disagg else "aggregated"
             print(f"Parsed {len(timing_data)} requests ({format_type} format)")
 
         return timing_data
@@ -689,9 +689,12 @@ class RequestTimeBreakdown:
                 ctx_chunk_metrics_cpu
             ) >= 1  # Has ctx chunk data (single or multiple)
 
-            # Check if this is disagg mode (has gen_server_arrival_time)
-            is_disagg = not math.isnan(
-                data.get('gen_server_arrival_time', float('nan')))
+            is_disagg = data.get('is_disaggregated')
+            if is_disagg is None:
+                # Use the arrival time for rows without a format flag.
+                gen_arrival = data.get('gen_server_arrival_time')
+                is_disagg = gen_arrival is not None and not math.isnan(
+                    gen_arrival)
 
             # Determine if first step_metric serves as context (non-chunked, non-disagg, no explicit ctx GPU)
             ctx_gpu_fwd_val = data.get('ctx_gpu_forward_time', 0) or 0
