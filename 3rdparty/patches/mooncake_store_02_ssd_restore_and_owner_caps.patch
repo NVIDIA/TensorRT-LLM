@@ -1536,7 +1536,7 @@ index a87ea646..b59f75d7 100644
          &WrappedMasterService::CreateCopyTask,
          &WrappedMasterService::CreateMoveTask, &WrappedMasterService::QueryTask,
 diff --git a/mooncake-store/src/storage_backend.cpp b/mooncake-store/src/storage_backend.cpp
-index 8234cc00..4624e49d 100644
+index 8234cc00..01f08a05 100644
 --- a/mooncake-store/src/storage_backend.cpp
 +++ b/mooncake-store/src/storage_backend.cpp
 @@ -1,5 +1,9 @@
@@ -2628,7 +2628,7 @@ index 8234cc00..4624e49d 100644
      for (const auto& plan : read_plans) {
          // Read header first.  The CRC is NOT verified here: records are
          // CRC-validated once during recovery, and during normal operation
-@@ -5663,6 +6176,34 @@ CreateStorageBackend(const FileStorageConfig& config) {
+@@ -5663,6 +6176,37 @@ CreateStorageBackend(const FileStorageConfig& config) {
                  throw std::invalid_argument(
                      "Invalid StorageBackend configuration");
              }
@@ -2636,19 +2636,22 @@ index 8234cc00..4624e49d 100644
 +            const int64_t env_target = bucket_backend_config.bucket_size_limit;
 +            const int64_t owner = config.owner_reservation_bytes;
 +            ClampBucketCapsToOwner(bucket_backend_config, owner);
-+            // A target above 3/4 of the smallest cap (owner, physical,
-+            // logical with eviction) becomes half of it, so buckets fit.
++            // Target vs the smallest cap (owner, physical, logical): NONE
++            // keeps 1 MiB for keys and metadata, so a page up to cap - 1 MiB
++            // fits; with eviction, over 3/4 of the cap becomes half.
 +            auto& c = bucket_backend_config;
 +            int64_t cap = owner > 0 ? owner : INT64_MAX;
 +            if (c.max_physical_bytes > 0)
 +                cap = std::min(cap, c.max_physical_bytes);
-+            if (c.eviction_policy != BucketEvictionPolicy::NONE &&
-+                c.max_total_size > 0)
++            const bool keep = c.eviction_policy == BucketEvictionPolicy::NONE;
++            if (!keep && c.max_total_size > 0)
 +                cap = std::min(cap, c.max_total_size);
-+            if (env_target > cap / 4 * 3) c.bucket_size_limit = cap / 2;
-+            // Smaller buckets may not fit their keys and metadata.
-+            constexpr int64_t kMinBucketBytes = 1 << 20;
-+            if (c.bucket_size_limit < std::min(env_target, kMinBucketBytes)) {
++            constexpr int64_t kMinBucket = 1 << 20;
++            if (keep)
++                c.bucket_size_limit = std::min(env_target, cap - kMinBucket);
++            else if (env_target > cap / 4 * 3)
++                c.bucket_size_limit = cap / 2;
++            if (c.bucket_size_limit < std::min(env_target, kMinBucket)) {
 +                LOG(ERROR) << "[Bucket] owner " << owner << " or physical cap "
 +                           << c.max_physical_bytes << " too small for a bucket";
 +                throw std::invalid_argument(
@@ -2821,28 +2824,26 @@ index ebc5f7cb..543aff18 100644
      EXPECT_TRUE(cache.Take("new", t0 + std::chrono::seconds(11)).has_value());
  }
 diff --git a/mooncake-store/tests/storage_backend_test.cpp b/mooncake-store/tests/storage_backend_test.cpp
-index 177ce676..80e00f2c 100644
+index 177ce676..74a37c7f 100644
 --- a/mooncake-store/tests/storage_backend_test.cpp
 +++ b/mooncake-store/tests/storage_backend_test.cpp
-@@ -1334,6 +1334,106 @@ TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_Overwrite) {
+@@ -1334,6 +1334,103 @@ TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_Overwrite) {
  
  //-----------------------------------------------------------------------------
  
 +TEST_F(StorageBackendTest, OwnerReservationBoundsTheBucketTarget) {
 +    // NONE, 1 GiB owner, 128 MiB physical cap: the 256 MiB default target
-+    // shrinks, so a first bucket (48 MiB pages) fits; offload stays on.
++    // shrinks to fit, so a 96 MiB page is written on an empty disk.
 +    unsetenv("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT"), unsetenv("MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES");
-+    setenv("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY", "none", 1);
-+    setenv("MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES", "134217728", 1);
++    setenv("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY", "none", 1), setenv("MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES", "134217728", 1);
 +    FileStorageConfig config;
 +    config.storage_filepath = data_path;
 +    config.owner_reservation_bytes = 1LL << 30;
 +    auto backend = std::dynamic_pointer_cast<BucketStorageBackend>(CreateStorageBackend(config).value());
 +    unsetenv("MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY"), unsetenv("MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES");
 +    ASSERT_TRUE(backend && backend->Init());
-+    std::string page(48 << 20, 'p');
-+    std::unordered_map<std::string, int64_t> sizes;
-+    for (int i = 0; i < 3; ++i) sizes.emplace("k" + std::to_string(i), page.size());
++    std::string page(96 << 20, 'p');
++    std::unordered_map<std::string, int64_t> sizes{{"k0", 96 << 20}, {"k1", 96 << 20}};
 +    std::vector<std::vector<std::string>> buckets;
 +    ASSERT_TRUE(backend->AllocateOffloadingBuckets(sizes, buckets, nullptr) && !buckets.empty());
 +    std::unordered_map<std::string, std::vector<Slice>> batch;
@@ -2886,8 +2887,7 @@ index 177ce676..80e00f2c 100644
 +            EXPECT_LE(used, 256 << 10) << static_cast<int>(policy) << " " << i;
 +        }
 +        EXPECT_EQ(stored, policy == BucketEvictionPolicy::NONE ? 3 : 8);
-+        if (policy == BucketEvictionPolicy::NONE)  // confirmed full: stop
-+            EXPECT_EQ(offload("k8").error(), ErrorCode::KEYS_ULTRA_LIMIT);
++        if (policy == BucketEvictionPolicy::NONE) EXPECT_EQ(offload("k8").error(), ErrorCode::KEYS_ULTRA_LIMIT);
 +    }
 +}
 +
@@ -2931,7 +2931,7 @@ index 177ce676..80e00f2c 100644
  TEST_F(StorageBackendTest, OffsetAllocatorStorageBackend_SizeMismatch) {
      FileStorageConfig config;
      config.storage_filepath = data_path;
-@@ -4878,6 +4978,31 @@ TEST_F(StorageBackendTest,
+@@ -4878,6 +4975,31 @@ TEST_F(StorageBackendTest,
                std::make_optional(value_b));
  }
  
