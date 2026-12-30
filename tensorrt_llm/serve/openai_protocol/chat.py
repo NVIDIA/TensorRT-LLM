@@ -142,7 +142,8 @@ class ChatCompletionResponseChoice(_OmitsAbsentSpecDecodeStats):
     stop_reason: Optional[Union[int, str]] = None
     # TODO: progressivly add more info like input_ids, specific_token_ids, mrope, mm_hashes, etc
     # TODO: and use a JSON-safe handle to refer to the server-side output
-    mm_embedding_handle: Optional[Dict[str, Any]] = None
+    mm_embedding_handle: Optional[Union[Dict[str, Any], List[Dict[str,
+                                                                  Any]]]] = None
 
     # Ids of the generated tokens. RL rollouts need exactly what the engine
     # sampled -- re-tokenizing the decoded text is lossy -- and these models are

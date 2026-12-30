@@ -20,7 +20,7 @@ import traceback
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from contextvars import copy_context
 from datetime import datetime
 from http import HTTPStatus
@@ -35,10 +35,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from starlette.routing import Mount
+from starlette.types import Receive, Scope, Send
 from transformers import AutoProcessor
 
 from tensorrt_llm._startup import _StartupTimer
-from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import EnergyMonitor
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 # yapf: disable
@@ -66,7 +66,8 @@ from tensorrt_llm.llmapi import MultimodalEncoder, SchedulingParams, tracing
 from tensorrt_llm.llmapi.async_llm import AsyncLLM
 from tensorrt_llm.llmapi.disagg_utils import (DisaggClusterConfig,
                                               MetadataServerConfig, ServerRole)
-from tensorrt_llm.llmapi.llm import LLM, PreprocessedInputs, RequestOutput
+from tensorrt_llm.llmapi.llm import (LLM, PreprocessedInputs, RequestOutput,
+                                     _release_unused_exports)
 from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 from tensorrt_llm.llmapi.thinking_bad_words import add_thinking_bad_words
 from tensorrt_llm.llmapi.thinking_budget import \
@@ -814,6 +815,25 @@ def resolve_spec_decode_num_spec_tokens(args: Any) -> Optional[int]:
 
 
 _InputProcessingResult = TypeVar("_InputProcessingResult")
+
+
+class _EncoderResponse(JSONResponse):
+    """Keep the embedding exports until the server sends the response body."""
+
+    def __init__(self, content: dict, request: Request, exports: ExitStack):
+        super().__init__(content)
+        self._request = request
+        self._exports = exports.pop_all()
+
+    async def __call__(self, scope: Scope, receive: Receive,
+                       send: Send) -> None:
+        with self._exports:
+            if (self._request is not None and not getattr(
+                    self._request.state, "no_client_connection", False)
+                    and await self._request.is_disconnected()):
+                return
+            await super().__call__(scope, receive, send)
+            self._exports.pop_all()
 
 
 class _AggregatedChatBackend:
@@ -3415,19 +3435,28 @@ class OpenAIServer:
     async def openai_mm_encoder(self, request: ChatCompletionRequest,
                                 raw_request: Request) -> Response:
 
-        async def create_mm_embedding_response(promise: RequestOutput):
-            await promise.aresult()
-            # TODO: Replace mm_embedding_handles with a dedicated OpenAIBaseModel(JSON-safe), when enable multimodal disagg E2E
-            params = promise.disaggregated_params
-            mm_embedding_handles = (params.multimodal_embedding_handles
-                                    if params else None)
-            # The response returns only the embedding handles; release the
-            # exports no caller can open.
-            if params is not None:
-                for handle in (params.mrope_position_ids_handle,
-                               params.mrope_position_deltas_handle):
-                    if handle is not None:
-                        SharedTensorContainer.release_dict(handle)
+        async def create_mm_embedding_response(promise: RequestOutput,
+                                               exports: ExitStack):
+            completion = asyncio.create_task(promise.aresult())
+            try:
+                await asyncio.shield(completion)
+            except asyncio.CancelledError:
+                # The encoder can publish its exports before it receives the abort.
+                promise.abort()
+                await completion
+                raise
+            finally:
+                params = promise.disaggregated_params
+                mm_embedding_handles = (params.multimodal_embedding_handles
+                                        if params else None)
+                if mm_embedding_handles:
+                    exports.callback(_release_unused_exports,
+                                     mm_embedding_handles, [])
+                if params is not None:
+                    mrope = (params.mrope_position_ids_handle,
+                             params.mrope_position_deltas_handle)
+                    _release_unused_exports([h for h in mrope if h is not None],
+                                            [])
             if not mm_embedding_handles:
                 return self.create_error_response(
                     message="Multimodal embedding handle missing in response",
@@ -3542,9 +3571,11 @@ class OpenAIServer:
 
             asyncio.create_task(self.await_disconnected(raw_request, promise))
 
-            response = await create_mm_embedding_response(promise)
-            await self._extract_metrics(promise, raw_request)
-            return JSONResponse(content=response.model_dump())
+            with ExitStack() as exports:
+                response = await create_mm_embedding_response(promise, exports)
+                await self._extract_metrics(promise, raw_request)
+                return _EncoderResponse(response.model_dump(), raw_request,
+                                        exports)
 
         except CppExecutorError:
             logger.error(traceback.format_exc())

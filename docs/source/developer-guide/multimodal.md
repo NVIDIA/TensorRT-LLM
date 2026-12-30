@@ -475,6 +475,11 @@ written as `.cpu().tolist()`.
 
 ## Encoder/Prefill Handoff
 
+On a `trtllm-serve mm_embedding_serve` server, `POST /v1/chat/completions`
+returns `choices[0].mm_embedding_handle`. For one media item, the value is a
+single handle object. For multiple items, it is a list of handle objects,
+one per item in prompt order. Open or release each handle exactly once.
+
 For encoder/prefill disaggregation (E/P), model processor hooks return
 `(prompt_token_ids, MultimodalParams)`. Use `MultimodalParams.from_embeddings`
 to attach embeddings or shared-tensor handles. See

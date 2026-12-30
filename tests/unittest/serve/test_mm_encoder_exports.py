@@ -8,7 +8,6 @@ embedding handles alone. The exports here are CPU tensors: each lives in a ``/de
 file until its handles are consumed.
 """
 
-import asyncio
 import base64
 import gc
 import json
@@ -36,11 +35,12 @@ def _export(tensor: torch.Tensor) -> tuple[dict, Path]:
 
 
 @pytest.mark.asyncio
-async def test_the_route_delivers_the_embedding_exports_and_releases_the_mrope_exports(serve_env):
+@pytest.mark.parametrize("count, disconnect", [(1, False), (2, False), (2, True)])
+async def test_encoder_export_delivery(serve_env, count, disconnect):
     server = serve_env.build_openai_server(AggConfig(role=ServerRole.MM_ENCODER))
     server.model = "test-model"
     server.allow_request_chat_template = False
-    server.model_config = None
+    server.model_config = SimpleNamespace(model_type="qwen3_vl")
     server.multimodal_server_config = None
     server.enable_store = False
     server.conversation_store = None
@@ -53,31 +53,33 @@ async def test_the_route_delivers_the_embedding_exports_and_releases_the_mrope_e
     server.await_disconnected = AsyncMock()
     server._extract_metrics = AsyncMock()
 
-    embedding, embedding_file = _export(torch.ones(2, 1024))
+    tensors = (torch.full((2, 1024), float(i)) for i in range(count))
+    embeddings, files = zip(*map(_export, tensors), strict=True)
     position_ids, position_ids_file = _export(torch.zeros(3, 1024))
     position_deltas, position_deltas_file = _export(torch.zeros(1024))
     promise = SimpleNamespace(
         request_id="1",
         aresult=AsyncMock(),
         disaggregated_params=DisaggregatedParams(
-            multimodal_embedding_handles=[embedding],
+            multimodal_embedding_handles=list(embeddings),
             mrope_position_ids_handle=position_ids,
             mrope_position_deltas_handle=position_deltas,
         ),
     )
     server.generator = SimpleNamespace(generate_async=lambda **kwargs: promise)
+    images = [
+        {"type": "image_url", "image_url": {"url": f"https://example.com/{i}.png"}}
+        for i in range(count)
+    ]
     request = ChatCompletionRequest(
         model=server.model,
-        messages=[{"role": "user", "content": "hi"}],
+        messages=[{"role": "user", "content": images}],
         prompt_token_ids=[7, 8],
     )
     gc.collect()
-    assert all(path.exists() for path in (embedding_file, position_ids_file, position_deltas_file))
+    assert all(path.exists() for path in (*files, position_ids_file, position_deltas_file))
 
-    with patch(
-        "tensorrt_llm.serve.openai_server.parse_chat_messages_coroutines",
-        side_effect=lambda *args, **kwargs: ([], asyncio.sleep(0, result=(None, None)), {}, []),
-    ):
+    with patch("tensorrt_llm.serve.chat_utils._load_request_media", return_value=object()):
         response = await server.openai_mm_encoder(
             request,
             Request(
@@ -93,10 +95,21 @@ async def test_the_route_delivers_the_embedding_exports_and_releases_the_mrope_e
     assert response.status_code == 200
     assert not position_ids_file.exists()
     assert not position_deltas_file.exists()
+    if disconnect:
+        send = AsyncMock(side_effect=[None, ConnectionError()])
+        with pytest.raises(ConnectionError):
+            await response({"type": "http"}, AsyncMock(), send)
+        assert not any(path.exists() for path in files)
+        return
+
+    await response({"type": "http"}, AsyncMock(), AsyncMock())
     delivered = json.loads(response.body)["choices"][0]["mm_embedding_handle"]
-    assert torch.equal(
-        SharedTensorContainer.from_dict(delivered).get_local_view(), torch.ones(2, 1024)
-    )
+    assert delivered == (embeddings[0] if count == 1 else list(embeddings))
+    handles = [delivered] if count == 1 else delivered
+    for i, handle in enumerate(handles):
+        expected = torch.full((2, 1024), float(i))
+        assert torch.equal(SharedTensorContainer.from_dict(handle).get_local_view(), expected)
+    assert not any(path.exists() for path in files)
 
 
 @pytest.mark.asyncio
