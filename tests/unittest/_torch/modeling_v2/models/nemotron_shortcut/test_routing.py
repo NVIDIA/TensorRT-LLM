@@ -86,6 +86,7 @@ def _route(
     mutate=None,
     load_format=None,
     checkpoint_format=None,
+    max_batch_size: int | None = None,
     **recipe,
 ):
     text_settings = dict(
@@ -164,13 +165,15 @@ def _route(
             max_attention_window=max_attention_window,
         ),
     )
-    if load_format is not None or checkpoint_format is not None:
-        args = args.model_copy(
-            update={
-                "load_format": load_format or args.load_format,
-                "checkpoint_format": checkpoint_format,
-            }
-        )
+    if load_format is not None or checkpoint_format is not None or max_batch_size is not None:
+        update = {}
+        if load_format is not None:
+            update["load_format"] = load_format
+        if checkpoint_format is not None:
+            update["checkpoint_format"] = checkpoint_format
+        if max_batch_size is not None:
+            update["max_batch_size"] = max_batch_size
+        args = args.model_copy(update=update)
     return route(model, args, capability)
 
 
@@ -350,7 +353,7 @@ def test_rejects_8gpu_bf16_unsupported_options(cap, gpn, kw, match):
         (8, 8, (10, 3), 8, {"moe_load_balancer": _lb()}),
         (4, 2, (10, 3), 8, {"spec": _mtp(2, {2: 2, 3: 1})}),
         (4, 2, (10, 3), 8, {"spec": _mtp(1, c=1)}),
-        (4, 2, (10, 3), 8, {"attn_dp": True, "spec": _mtp(1, {1: 1})}),
+        (4, 2, (10, 3), 8, {"attn_dp": True, "spec": _mtp(1, {1: 1}), "max_batch_size": 1}),
         (4, 2, (10, 3), 8, {"spec": _RELAXED, "enable_return_routed_experts": True}),
     ],
 )
@@ -1087,16 +1090,19 @@ def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
         settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
         disable_mm_encoder=True,
     )
-    config = ModelConfig(
-        pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
-        multimodal_config=MultimodalConfig(vision_gpu_normalize=True),
-    )
-    _check_encoder_features(config, target)
+    assert target.supports_encoder_cache is True
+
+    for multimodal_config in (
+        MultimodalConfig(vision_gpu_normalize=True),
+        MultimodalConfig(encoder_data_parallel_size=1),
+    ):
+        config = ModelConfig(
+            pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
+            multimodal_config=multimodal_config,
+        )
+        _check_encoder_features(config, target)
+
     cases = [
-        (
-            MultimodalConfig(encoder_data_parallel_size=2),
-            "does not support encoder_data_parallel_size",
-        ),
         (
             MultimodalConfig(encoder_attention_backend={"vision": "TRTLLM"}),
             "attention backend cannot be changed",
@@ -1113,6 +1119,62 @@ def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
         )
         with pytest.raises(NoTarget, match=match):
             _check_encoder_features(config, target)
+
+
+def test_encoder_data_parallel_routing_requires_replicated_tower_mapping() -> None:
+    vision = {
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "head_dim": 4,
+        "patch_size": 2,
+        "image_size": 8,
+        "num_channels": 3,
+        "hidden_act": "silu",
+        "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+    }
+    settings = {
+        "media_config": {
+            "vision_config": vision,
+            "vision_feature_layer": -1,
+            "multimodal_projector_bias": False,
+            "projector_hidden_act": "gelu",
+            "image_token_id": 1,
+        }
+    }
+
+    def encoder_dp(size):
+        def mutate(model):
+            model.multimodal_config = MultimodalConfig(encoder_data_parallel_size=size)
+
+        return mutate
+
+    cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        settings=settings,
+        mutate=encoder_dp(4),
+    )
+    assert cls.__name__ == "ShortcutNvfp4ForConditionalGenerationV2"
+    with pytest.raises(NoTarget, match="encoder_data_parallel_size == tensor_parallel_size"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            settings=settings,
+            mutate=encoder_dp(2),
+        )
+    cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        settings=settings,
+        disable_mm_encoder=True,
+        mutate=encoder_dp(1),
+    )
+    assert cls.__name__ == "ShortcutNvfp4ForConditionalGenerationV2"
 
 
 @pytest.mark.parametrize(
@@ -1428,11 +1490,20 @@ def test_sm90_get_model_defaults_disables_cuda_graphs_for_tight_layouts(
         )
         assert vlm.__name__.endswith("Sm90ForConditionalGenerationV2")
         assert resolve_num_mtp_layers(text, model_cls=vlm) == 1
-        with pytest.raises(NoTarget, match="does not support encoder_data_parallel_size"):
+        _check_encoder_features(
+            ModelConfig(
+                pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
+                multimodal_config=MultimodalConfig(encoder_data_parallel_size=2),
+            ),
+            vlm,
+        )
+        with pytest.raises(NoTarget, match="attention backend cannot be changed"):
             _check_encoder_features(
                 ModelConfig(
                     pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
-                    multimodal_config=MultimodalConfig(encoder_data_parallel_size=2),
+                    multimodal_config=MultimodalConfig(
+                        encoder_attention_backend={"vision": "TRTLLM"}
+                    ),
                 ),
                 vlm,
             )
@@ -1651,34 +1722,217 @@ def test_rejects_non_covering_static_expert_placement():
         _route(None, 4, 2, moe_load_balancer=MoeLoadBalancerConfig(layer_updates_per_iter=0))
 
 
-def test_rejects_incompatible_vision_before_encoder_construction():
-    media = {
-        "vision_config": {"hidden_act": "gelu"},
-        "vision_feature_layer": -1,
-        "multimodal_projector_bias": False,
-        "projector_hidden_act": "gelu",
-    }
-    with pytest.raises(NoTarget, match="Pixtral axial image tower"):
-        _route(None, 4, 2, settings={"media_config": media})
+_VALID_SMALL_VISION = {
+    "vision_config": {
+        "model_type": "pixtral",
+        "hidden_size": 8,
+        "num_attention_heads": 2,
+        "head_dim": 4,
+        "num_channels": 3,
+        "hidden_act": "silu",
+        "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+        "image_size": 8,
+        "patch_size": 2,
+    },
+    "vision_feature_layer": -1,
+    "multimodal_projector_bias": False,
+    "projector_hidden_act": "gelu",
+}
 
-    oversized_frame = {
-        "vision_config": {
-            "model_type": "pixtral",
-            "hidden_size": 8,
-            "num_attention_heads": 2,
-            "head_dim": 4,
-            "num_channels": 3,
-            "hidden_act": "silu",
-            "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
-            "image_size": 364,
-            "patch_size": 2,
-        },
-        "vision_feature_layer": -1,
-        "multimodal_projector_bias": False,
-        "projector_hidden_act": "gelu",
+
+@pytest.mark.parametrize(
+    ("media_config", "expected_error"),
+    [
+        pytest.param(
+            {
+                "vision_config": {"hidden_act": "gelu"},
+                "vision_feature_layer": -1,
+                "multimodal_projector_bias": False,
+                "projector_hidden_act": "gelu",
+            },
+            "Pixtral axial image tower",
+            id="non_silu_activation",
+        ),
+        pytest.param(
+            {
+                **_VALID_SMALL_VISION,
+                "vision_config": {**_VALID_SMALL_VISION["vision_config"], "image_size": 364},
+            },
+            "max_call_tokens",
+            id="oversized_frame",
+        ),
+        pytest.param(
+            {
+                **_VALID_SMALL_VISION,
+                "video_temporal_patch_size": 2,
+                "separate_video_embedder": False,
+            },
+            "separate_video_embedder=True",
+            id="temporal_without_separate_embedder",
+        ),
+        pytest.param(
+            {**_VALID_SMALL_VISION, "video_temporal_patch_size": 0},
+            "positive integer",
+            id="non_positive_temporal_patch_size",
+        ),
+    ],
+)
+def test_rejects_incompatible_vision_before_encoder_construction(
+    media_config: dict, expected_error: str
+) -> None:
+    with pytest.raises(NoTarget, match=expected_error):
+        _route(None, 4, 2, settings={"media_config": media_config})
+
+
+def test_routes_temporal_video_config() -> None:
+    media = {
+        **_VALID_SMALL_VISION,
+        "video_temporal_patch_size": 2,
+        "separate_video_embedder": True,
     }
-    with pytest.raises(NoTarget, match="max_call_tokens"):
-        _route(None, 4, 2, settings={"media_config": oversized_frame})
+    vlm_cls = _route(None, 4, 2, settings={"media_config": media})
+    assert vlm_cls.__name__.endswith("ForConditionalGenerationV2")
+
+
+def test_fp16_gdp_state_requires_linear_mtp_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", raising=False)
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16")
+    spec = MTPDecodingConfig(max_draft_len=2)
+    target = _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec)
+    assert target.__name__ == "ShortcutNvfp4ForCausalLM"
+    for cap in (archs.SM_90, archs.SM_107):
+        with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
+            _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec, capability=cap)
+    # Unmet static GDP replay geometry must be rejected at routing with the field named.
+    for overrides, field_name in (
+        ({"gdp_conv_kernel": 3}, "gdp_conv_kernel=3"),
+        ({"gdp_num_householder": 2}, "gdp_num_householder=2"),
+        ({"gdp_head_dim": 32}, "gdp_head_dim=32"),
+    ):
+        with pytest.raises(NoTarget, match=field_name):
+            _route(
+                QuantAlgo.MIXED_PRECISION,
+                4,
+                2,
+                state="float16",
+                spec=spec,
+                settings=overrides,
+            )
+    # Plain TP acceptance-rate cutoffs (both threshold=0.0 and >0) stay replay-eligible via T=1.
+    for threshold in (0.0, 0.5):
+        cutoff_spec = MTPDecodingConfig(
+            max_draft_len=2, acceptance_rate_window_size=16, acceptance_rate_threshold=threshold
+        )
+        assert (
+            _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=cutoff_spec).__name__
+            == "ShortcutNvfp4ForCausalLM"
+        )
+    # Attention-DP with threshold=0.0 stays replay-eligible while threshold>0 remains rejected.
+    dp_zero_cutoff = MTPDecodingConfig(
+        max_draft_len=2, acceptance_rate_window_size=4, acceptance_rate_threshold=0.0
+    )
+    assert (
+        _route(
+            QuantAlgo.MIXED_PRECISION, 4, 1, attn_dp=True, state="float16", spec=dp_zero_cutoff
+        ).__name__
+        == "ShortcutNvfp4ForCausalLM"
+    )
+    sched_spec = MTPDecodingConfig(max_draft_len=2, draft_len_schedule={4: 2, 8: 1})
+    with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=sched_spec)
+    monkeypatch.setenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", "0")
+    with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec)
+
+
+def test_sm103_attention_dp_mtp_requires_equal_reachable_draft_widths() -> None:
+    # Threshold 0.0 never triggers SpeculationGate, so window=1 with threshold=0.0 stays admitted.
+    ok_zero_thresh = _mtp(2, acceptance_rate_window_size=1, acceptance_rate_threshold=0.0)
+    cls = _route(
+        QuantAlgo.MIXED_PRECISION, 4, 1, attn_dp=True, capability=(10, 3), spec=ok_zero_thresh
+    )
+    assert cls.__name__ == "ShortcutNvfp4ForCausalLM"
+
+    # Active threshold > 0 can disable drafting on one rank alone and deadlock the DP gather.
+    bad_cutoff = _mtp(2, acceptance_rate_window_size=1, acceptance_rate_threshold=0.5)
+    with pytest.raises(NoTarget, match="acceptance-rate"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 1, attn_dp=True, capability=(10, 3), spec=bad_cutoff)
+
+    # Plain TP retains active cutoffs and variable schedules because all ranks share the batch.
+    assert (
+        _route(
+            QuantAlgo.MIXED_PRECISION, 4, 2, attn_dp=False, capability=(10, 3), spec=bad_cutoff
+        ).__name__
+        == "ShortcutNvfp4ForCausalLM"
+    )
+
+    # Schedules constant over 1..max_batch_size are admitted; diverging schedules are rejected.
+    const_sched = _mtp(2, {16: 2})
+    assert (
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            1,
+            attn_dp=True,
+            capability=(10, 3),
+            spec=const_sched,
+            max_batch_size=16,
+        ).__name__
+        == "ShortcutNvfp4ForCausalLM"
+    )
+    with pytest.raises(NoTarget, match="constant reachable draft length"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            1,
+            attn_dp=True,
+            capability=(10, 3),
+            spec=_mtp(2, {8: 2}),
+            max_batch_size=16,
+        )
+    with pytest.raises(NoTarget, match="constant reachable draft length"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            1,
+            attn_dp=True,
+            capability=(10, 3),
+            spec=_mtp(2, {4: 2, 16: 1}),
+            max_batch_size=16,
+        )
+
+
+def test_draft_moe_dtype_nvfp4_routing_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec_nvfp4 = MTPDecodingConfig(max_draft_len=2, draft_moe_dtype="nvfp4")
+    cls = _route(QuantAlgo.MIXED_PRECISION, 4, 2, capability=(10, 3), spec=spec_nvfp4)
+    assert cls.__name__ == "ShortcutNvfp4ForCausalLM"
+    for quant, cap in (
+        (None, (10, 3)),
+        (QuantAlgo.MXFP8, (10, 3)),
+        (QuantAlgo.MIXED_PRECISION, (9, 0)),
+    ):
+        with pytest.raises(NoTarget, match="draft_moe_dtype='nvfp4'"):
+            _route(quant, 4, 2, capability=cap, spec=spec_nvfp4.model_copy(deep=True))
+    with pytest.raises(NoTarget, match="draft_moe_dtype='nvfp4'"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            1,
+            capability=(10, 3),
+            spec=spec_nvfp4.model_copy(deep=True),
+            moe_load_balancer=MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1),
+        )
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    with pytest.raises(NoTarget, match="draft_moe_dtype='nvfp4'"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            capability=(10, 3),
+            spec=spec_nvfp4.model_copy(deep=True),
+        )
 
 
 def test_served_archs_sets_agree(monkeypatch: pytest.MonkeyPatch) -> None:

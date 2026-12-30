@@ -23,6 +23,10 @@ import torch
 from PIL import Image
 
 from tensorrt_llm.inputs import ExtraProcessedInputs, TextPrompt
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+)
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
 
@@ -38,6 +42,24 @@ def as_pil_image(image: Union[Image.Image, torch.Tensor, np.ndarray]) -> Image.I
     if isinstance(image, np.ndarray):
         return Image.fromarray(image)
     return image
+
+
+def _checked_media_ids(ids: torch.Tensor | list[int]) -> list[int]:
+    """Return the processor IDs as a list if they fit the executor's int32 range.
+
+    Args:
+        ids: One row of token IDs before media placeholder expansion.
+    """
+    values = ids.tolist() if isinstance(ids, torch.Tensor) else ids
+    if not values:
+        return values
+    if isinstance(ids, torch.Tensor) and ids.device.type == "cpu":
+        low, high = torch.aminmax(ids)
+    else:
+        low, high = min(values), max(values)
+    if int(low) < -(2**31) or int(high) >= 2**31:
+        raise RuntimeError("value cannot be converted to type int32 without overflow")
+    return values
 
 
 def _unwrap_tokenizer(tokenizer: Any) -> Any:
@@ -247,7 +269,13 @@ class KimiK3TokenIdExpansionMixin:
         new_ids = _expand_and_splice(
             prompt_token_ids, pad_positions, blocks, tokens_per_media, pad_id
         )
-        multimodal_data: Dict[str, Any] = {}
+        # Like the text path, report each image's output length so its run can be located.
+        multimodal_data: Dict[str, Any] = {
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                [("image", index) for index in range(len(images))],
+                output_embedding_lengths=tokens_per_media,
+            )
+        }
         if (pixel_values := processed.get("pixel_values")) is not None:
             multimodal_data["image"] = {"pixel_values": pixel_values, "image_grid_thw": grid_thws}
         return new_ids, {"multimodal_data": multimodal_data}

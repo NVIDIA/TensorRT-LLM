@@ -28,7 +28,7 @@
   on the tiles another counter hands out, joined by the eigensolver CTAs as basis_cta describes; the V pass is a
   launch of its own otherwise.
 * The scan and the pass are those of the kernel package (<kernel package>/v_pass.py), whose basis kernel is basis_cta
-  with them; the helpers both V passes share are here (bf16_f32, group16, stage_rows).
+  with them; the helpers both V passes share are here (fold_deviation, group16, stage_rows).
 """
 
 from typing import NamedTuple
@@ -40,10 +40,14 @@ from cutlass.utils import SmemAllocator
 
 from ...common.dsl import MMALayout, ldmatrix, nanosleep
 from ...common.expmath import (
+    RN,
+    bf16_f32,
+    bf16x2,
     centered_k_gram_scale,
     f2u,
     hash01,
     ht512_token,
+    quad_sum,
     safe_k_center,
     smooth_pass1_row,
     smooth_pass2_row,
@@ -53,7 +57,15 @@ from ...common.expmath import (
     warp_sum,
 )
 from ...common.hot_tile import perm_pitch
-from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
+from ...common.mem import (
+    cp_async16,
+    gptr,
+    load_invariant,
+    load_vector,
+    sptr,
+    store_vector,
+    tok_addr,
+)
 from ...common.state import State
 from ...constants import (
     INV_SQRT_HEAD_DIM,
@@ -63,6 +75,7 @@ from ...constants import (
     TRANSFORM_CENTER,
     TRANSFORM_D,
     TRANSFORM_INV_D,
+    V_MEAN_HEADROOM,
 )
 from ..ptx.shared import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
 from ..valid_len import valid_len
@@ -356,10 +369,12 @@ def publish_diag_and_sum(st, acc, k_sum, has_rows: cutlass.Constexpr):
 
 
 @cute.jit
-def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
+def smooth_ht512(
+    st, SQ: Int32, SK: Int32, record: Int64, write: Int32, k_center_p: Int64, bh: Int32
+):
     """Compute safe K-centering and token-normalized peak equalization factors over deterministic stratified 512-row
     draws of Q and K, publish (d_q, d_k, m_safe, m_safe * d_k) into FACT_*, and write (d, 1/d) BF16 bits to `record`
-    when `write != 0`. Must be called uniformly by all EIG_THREADS threads."""
+    and `m_safe` to `k_center_p` when `write != 0`. Must be called uniformly by all EIG_THREADS threads."""
     nv_q = SQ
     nv_k = SK
     if cutlass.const_expr(st.lens is not None and st.lens.seq is None):
@@ -471,6 +486,7 @@ def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
         if write != 0:
             cute.arch.store(gptr(Uint16, record + Int64(TRANSFORM_D + 2 * st.tid)), d_bits)
             cute.arch.store(gptr(Uint16, record + Int64(TRANSFORM_INV_D + 2 * st.tid)), inv_bits)
+            cute.arch.store(gptr(Float32, k_center_p + Int64(bh * 128 + st.tid) * Int64(4)), m_f)
 
 
 @cute.jit
@@ -639,13 +655,7 @@ def row_sums(st, A, k, ko: cutlass.Constexpr):
                 sg = sg + xv * xv
             if m <= ko + 1:
                 x0c = x0c + Float32(cutlass.select_(j == k + 1, xv, Float32(0.0)))
-    sg = sg + cute.arch.shuffle_sync_bfly(sg, offset=1)
-    x0c = x0c + cute.arch.shuffle_sync_bfly(x0c, offset=1)
-    dc = dc + cute.arch.shuffle_sync_bfly(dc, offset=1)
-    sg = sg + cute.arch.shuffle_sync_bfly(sg, offset=2)
-    x0c = x0c + cute.arch.shuffle_sync_bfly(x0c, offset=2)
-    dc = dc + cute.arch.shuffle_sync_bfly(dc, offset=2)
-    return sg, x0c, dc
+    return quad_sum(sg, x0c, dc)
 
 
 @cute.jit
@@ -726,8 +736,7 @@ def reflector_products(st, A, uu, k, ko: cutlass.Constexpr):
             s0a = s0a + A[4 * m] * u4[0] + A[4 * m + 2] * u4[2]
             s1a = s1a + A[4 * m + 1] * u4[1] + A[4 * m + 3] * u4[3]
         sp = s0a + s1a
-        sp = sp + cute.arch.shuffle_sync_bfly(sp, offset=1)
-        sp = sp + cute.arch.shuffle_sync_bfly(sp, offset=2)
+        sp = quad_sum(sp)
         p = Float32(cutlass.select_(st.rr > k, sp, Float32(0.0)))
         ur = st.sU[st.rr]
         part = Float32(cutlass.select_(st.qq == 0, ur * p, Float32(0.0)))
@@ -1091,8 +1100,9 @@ def _eig(
 
     * SQ, SK: the tokens of q and of k.
     * head_groups: the Q heads per head of k (chain.make_host): head h samples head h // head_groups of k.
-    * smoothing: None, or (tr_p, k_mean_p) for fused Q/K smoothing. When rank == (0, 0) with
-      smoothing, writes the per-head transform record and skips the eigensolve.
+    * smoothing: None, or (tr_p, k_mean_p, k_center_p) for fused Q/K smoothing: the transform records, the caller's
+      K means for supplied Grams, and the FP32 [B, H, 128] output of the subtracted K centers (m_safe). When
+      rank == (0, 0) with smoothing, writes the per-head transform record and center and skips the eigensolve.
     * lens: None, or the valid lengths (constants.Lens).
     """
     qk_smoothing = smoothing is not None
@@ -1132,7 +1142,7 @@ def _eig(
         else:
             st.nv = valid_len(lens.seq, b, SQ)  # the valid tokens of the batch element
     if cutlass.const_expr(qk_smoothing):
-        tr_p, k_mean_p = smoothing
+        tr_p, k_mean_p, k_center_p = smoothing
         alive = Int32(1)
         if cutlass.const_expr(lens is not None and lens.seq is None):
             alive = Int32(st.nv[0] > 0) & Int32(st.nv[1] > 0)
@@ -1203,7 +1213,7 @@ def _eig(
     if cutlass.const_expr(qk_smoothing):
         cute.arch.sync_threads()  # round buffers are free
         record = tr_p + Int64(bh) * TRANSFORM_BYTES
-        smooth_ht512(st, SQ, SK, record, first_problem)
+        smooth_ht512(st, SQ, SK, record, first_problem, k_center_p, bh)
         cute.arch.sync_threads()
         if first_problem != 0:
             rotated_center(st, had_p, record)
@@ -1446,6 +1456,24 @@ def next_tile(word, ctr, tid_h, half):
     return Int32(cute.arch.load(sptr(Uint32, word), Uint32))
 
 
+def fold_deviation(sums, vmx, vmn, fc, any_, mx):
+    """Return mx raised to max|v - vbar| over the 8 channels, vbar = BF16(sums / fc).
+
+    any_ is nonzero when the lane has keys. None means that every lane has keys.
+    """
+    for c in range(8):
+        mb = u2f(bf16x2(cute.math.div(sums[c], fc, rounding=RN), Float32(0.0)) << Uint32(16))
+        # the deviation, or |mean| times the headroom that keeps the scaled mean finite
+        d = cute.arch.fmax(
+            cute.arch.fmax(vmx[c] - mb, mb - vmn[c]),
+            cute.arch.fmax(mb, -mb) * Float32(V_MEAN_HEADROOM),
+        )
+        mx = cute.arch.fmax(
+            mx, d if any_ is None else Float32(cutlass.select_(any_ != 0, d, Float32(0.0)))
+        )
+    return mx
+
+
 def key_count(k0, n):
     """The keys of the 16-key group from key k0 that lie below n."""
     return cutlass.max(cutlass.min(n - k0, 16), 0)
@@ -1457,18 +1485,6 @@ def tile_live(tl, SK, H, T, lens_p):
         return True
     bh = tl // T
     return (tl - bh * T) * 128 < valid_len(lens_p, bh // H, SK)
-
-
-def tok_addr(p, bb, row, hh, S, pitch):
-    """Global address of the row of token `row` of (batch bb, head hh) of a raw [B, S, heads, 128] BF16 tensor at p
-    whose tokens are `pitch` bytes apart (256 heads for a contiguous tensor, the row of the fused projection for a
-    view)."""
-    return p + (Int64(bb) * Int64(S) + Int64(row)) * Int64(pitch) + Int64(hh) * 256
-
-
-def row_addr(p, bb, row, hh, S, H, pitch):
-    """Global address of row `row` of (batch bb, head hh) of a [B, S, H] tensor of `pitch` bytes per row at p."""
-    return p + ((Int64(bb) * Int64(S) + Int64(row)) * Int64(H) + Int64(hh)) * pitch
 
 
 class VTile(NamedTuple):
@@ -1536,11 +1552,6 @@ def _perm_row(t, key, row):
     return row
 
 
-def bf16_f32(w, j):
-    """BF16 half j (0: low, 1: high) of the word w as f32."""
-    return u2f(w << Uint32(16)) if j == 0 else u2f(w & Uint32(0xFFFF0000))
-
-
 def group16(base, rstride, cnt, addr=None):
     """A lane's 8-channel sums, maxima and minima of V over the cnt valid keys of its 16-key group (rows rstride bytes
     apart from base, or at addr(kk))."""
@@ -1585,12 +1596,13 @@ def stage_rows(vr, vin, tid_h, tl, lens_p=None):
     hv = hh // vr.head_groups
     nk = valid_len(lens_p, bb, SK)
     t = vr.tile(bb, hv, tt)
+    part = tid_h & 15
+    # the address of part `part` of row 0 of (bb, hv); a row adds row * VP
+    base = tok_addr(vr.v_p, bb, 0, hv, SK, vr.VP) + Int64(part * 16)
     for it in range(8):
-        c = it * 256 + tid_h
-        key = c >> 4
-        part = c & 15
+        key = it * 16 + (tid_h >> 4)
         kg = tt * 128 + key
-        src = vr.addr(t, vr.row(t, key, cutlass.min(kg, SK - 1)), part)
+        src = base + Int64(vr.row(t, key, cutlass.min(kg, SK - 1))) * Int64(vr.VP)
         cp_async16(
             vin + key * 256 + ((part ^ (key >> 4)) & 15) * 16,
             src,

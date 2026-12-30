@@ -11,11 +11,11 @@ import cloudpickle
 import pytest
 import torch
 from mpi4py import MPI
-from mpi4py.futures import MPIPoolExecutor
 
 import tensorrt_llm as tllm
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 from tensorrt_llm.mapping import Mapping
 
 # Match the neighboring MPI tests: workers must receive this module by value.
@@ -33,7 +33,7 @@ def workspace_mpi_pool():
     # Keep the parent deadline active through startup, results, and shutdown.
     faulthandler.dump_traceback_later(_WORKER_TIMEOUT_S + 60, exit=True)
     try:
-        with MPIPoolExecutor(_EP_SIZE) as executor:
+        with create_mpi_pool_executor(_EP_SIZE) as executor:
             yield executor
     finally:
         faulthandler.cancel_dump_traceback_later()

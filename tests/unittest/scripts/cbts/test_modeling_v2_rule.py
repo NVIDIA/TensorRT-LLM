@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import Block, Stage, YAMLIndex, block_matches_stage, parse_stages_from_groovy
+from cbts.blocks import Block, Stage, YAMLIndex, block_matches_stage, parse_stages
 from cbts.rules.base import PRInputs, RuleResult
 from cbts.rules.modeling_v2 import ModelingV2Rule, _is_mv2_claim, _kept_entries
 
@@ -308,7 +308,7 @@ def test_target_changes_select_target_tests_and_tree_guards(
 def repository_rule() -> tuple[ModelingV2Rule, YAMLIndex, dict[str, Stage]]:
     repo = Path(__file__).resolve().parents[4]
     index = YAMLIndex.load(repo / "tests/integration/test_lists/test-db")
-    stages = parse_stages_from_groovy(repo / "jenkins/L0_Test.groovy", include_post_merge=True)
+    stages = parse_stages(repo / "jenkins/scripts/test_stage_configs.json", include_post_merge=True)
     return ModelingV2Rule(index, stages, repo_root=repo), index, stages
 
 
@@ -547,6 +547,11 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
     # Tests whose GPU stage is the single-GPU GR100 stage (SM107) are not part of this check; their
     # cpu_only cases may also run in l0_cpu.
     expected = files("") - (gr100 - other_gpu)
+    # The pre-merge selector runs the capture guard. The post-merge selector runs the V1 cases.
+    vb_out = "ops/attention/test_modeling_v2_k3_mla_attn_vb_out.py"
+    vb_out_post_merge = f"{vb_out} -m post_merge"
+    assert vb_out in expected
+    expected.add(vb_out_post_merge)
     # The 4-GPU MNNVL tests, by path under the family's unit directory: they run on GB300. Every other GPU test runs on
     # B300, except the two sets below.
     post_merge_collectives = {
@@ -593,6 +598,8 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
         "kernels/k3_situ_and_mul/test_k3_situ_and_mul.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_ctx_kv/test_k3_ctx_kv.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_spec_accept/test_k3_spec_accept.py",
+        "ops/attention/test_modeling_v2_k3_mla_qkv.py",
+        vb_out_post_merge,
     }
     assert post_merge_tests <= expected, post_merge_tests - expected
     assert collective_tests <= expected, collective_tests - expected
@@ -613,7 +620,7 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
         "ops/comm/test_modeling_v2_k3_allreduce_fallback_op_matrix.py",
     }
     assert sm100_tests | non_mnnvl_tests <= expected, (sm100_tests | non_mnnvl_tests) - expected
-    stages = parse_stages_from_groovy(repo / "jenkins/L0_Test.groovy", include_post_merge=True)
+    stages = parse_stages(repo / "jenkins/scripts/test_stage_configs.json", include_post_merge=True)
     seen = set()
     for block in index.blocks:
         for entry in block.tests:
@@ -633,6 +640,9 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
             for name in sorted(files(target.removeprefix(prefix))):
                 if block.yaml_stem == "l0_cpu" and name in gr100:
                     continue
+                if name == vb_out:
+                    assert block.yaml_stem == "l0_b300"
+                    name = entry.removeprefix(prefix)
                 assert name not in seen, (block.yaml_stem, name)
                 seen.add(name)
                 if block.yaml_stem == "l0_cpu":

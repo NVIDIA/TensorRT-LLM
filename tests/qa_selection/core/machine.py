@@ -109,7 +109,7 @@ class MachineProfile:
     device_memory_mib: int
     max_gpu_per_node: int
     cpu_arch: str
-    # The default `--ladder`; None when the machine is held whole.
+    # An omitted ladder defaults to a single rung with all GPUs on the node.
     ladder: Optional[Tuple[int, ...]] = None
 
     @classmethod

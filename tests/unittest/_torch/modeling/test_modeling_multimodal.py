@@ -37,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     is_qwen3_hybrid,
 )
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
+from tensorrt_llm._torch.pyexecutor.engine import multimodal
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
     resolve_mamba_metadata_cls,
 )
@@ -298,6 +299,8 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         )
         model_class = self.get_trtllm_model_class()
         model = model_class(model_config, **kwargs).to("cuda")
+        slots = max(self.get_kv_cache_config(s)["batch_size"] for s in self.get_scenarios())
+        multimodal.maybe_bind_mrope_delta_cache(model, slots)
 
         if load_weights:
             weight_mapper_class = self.get_weight_mapper_class()
@@ -428,6 +431,12 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         input_processor = create_input_processor(model_path, tokenizer=tokenizer)
         return input_processor
 
+    def load_inputs(self, modality: str, prompts: List[str], **loader_kwargs):
+        """Build the requests of one scenario. The input loader needs media."""
+        if modality == "text":
+            return list(prompts)
+        return default_multimodal_input_loader(modality=modality, prompts=prompts, **loader_kwargs)
+
     def get_raw_trtllm_inputs(self, modality: str, prompt: List[str], media: List[str]):
         """Get inputs formatted for TensorRT-LLM model."""
         model_path = getattr(
@@ -438,7 +447,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             .get("_name_or_path", ""),
         )
         processor = self.get_input_processor(model_path)
-        inputs = default_multimodal_input_loader(
+        inputs = self.load_inputs(
             tokenizer=processor.tokenizer,
             model_dir=model_path,
             model_type=self.get_model_type(),
@@ -564,7 +573,7 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             .get("_name_or_path", ""),
         )
         hf_processor = AutoProcessor.from_pretrained(model_path, use_fast=True)
-        inputs = default_multimodal_input_loader(
+        inputs = self.load_inputs(
             tokenizer=hf_processor.tokenizer,
             model_dir=model_path,
             model_type=self.get_model_type(),

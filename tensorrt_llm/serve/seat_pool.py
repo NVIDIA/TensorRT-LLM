@@ -22,6 +22,13 @@ they joined this queue. With ``max_wait_s``, a request that has waited that long
 arrival goes ahead of every request that has not, earliest arrival first (``(arrival, seq)``,
 the order of the generation server's ``AgingPriorityWaitingQueue``).
 
+With order shortest_previous_turn, the pool ignores the request priority. A request's size is the
+seat time, from placement to finish, of its conversation's last completed request, read when it
+joins the queue. The conversation is the request's routing id; an id the server generated for one
+request names none. Waiters that are not aged go shortest first, ties in arrival order. A request
+without a size keeps its arrival position: no later arrival that may use the same freed server goes
+ahead of it.
+
 A request that comes from a finished context phase carries ``orig_elapsed_s``, its time since it
 reached the orchestrator: its wait counts from that arrival. With ``kv_transfer_timeout_s`` (the
 context servers' ``kv_transfer_timeout_ms``) every waiter fails once it has been in this queue
@@ -41,8 +48,9 @@ import heapq
 import itertools
 import math
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
 from tensorrt_llm.logger import logger
@@ -50,8 +58,24 @@ from tensorrt_llm.logger import logger
 STATS_LOG_PERIOD_S = 30.0
 # A waiter fails this fraction of the KV transfer timeout before it (see the module docstring).
 KV_DEADLINE_MARGIN = 0.05
+# With shortest_previous_turn, an aged waiter still waits for a seat to free: the router warns when
+# max_wait_s is more than this fraction of the KV transfer timeout.
+SHORTEST_TURN_CAP_FRACTION = 0.5
 # A heap is rebuilt from its live waiters once its removed entries outnumber them by this much.
 _COMPACT_SLACK = 64
+# Queue orders: by request priority, or by the seat time of the conversation's previous request.
+ORDER_PRIORITY = "priority"
+ORDER_SHORTEST_PREVIOUS_TURN = "shortest_previous_turn"
+QUEUE_ORDERS = (ORDER_PRIORITY, ORDER_SHORTEST_PREVIOUS_TURN)
+# The generation router options of pooled dispatch: max_requests_per_server turns it on, and the others
+# need it. The disaggregated config check, its schema and the Slurm launcher's generation-only keys use
+# these names.
+POOLED_DISPATCH_OPTIONS = ("max_requests_per_server", "max_queue_wait_s", "queue_order")
+# The most conversations shortest_previous_turn keeps a seat time for; the least recently updated
+# one is dropped first.
+MAX_SIZED_CONVERSATIONS = 100000
+# A longer conversation id is not sized: its requests keep their arrival position.
+MAX_CONVERSATION_ID_LENGTH = 256
 
 
 class NoGenerationSeatError(ValueError):
@@ -59,6 +83,16 @@ class NoGenerationSeatError(ValueError):
 
     The server is overloaded rather than faulty; the disaggregated server answers 503.
     """
+
+
+def is_positive_number(value: Any) -> bool:
+    """Whether `value` is a finite real number > 0 (not a bool)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
 
 
 def priority_or_default(priority: Any) -> float:
@@ -87,49 +121,79 @@ class Waiter:
     entered: float = 0.0
     # False once it left the queue; its heap entries are then skipped.
     queued: bool = True
+    # With shortest_previous_turn: its conversation (routing id) and the seat time of that
+    # conversation's last successful request when it joined, or None if unknown.
+    conversation_id: Optional[str] = None
+    size_s: Optional[float] = None
+
+
+# A ranked heap key: -priority, or (size_s, arrival) with shortest_previous_turn.
+_Rank = Union[float, Tuple[float, float]]
+_Entry = TypeVar("_Entry", Tuple[_Rank, int, Waiter], Tuple[float, int, Waiter])
 
 
 class _Bucket:
-    """The waiters that exclude one server: by (-priority, seq) and by (arrival, seq)."""
+    """The waiters that exclude one server: by (rank, seq), and all of them by (arrival, seq).
 
-    __slots__ = ("by_priority", "by_arrival", "live")
+    ranked holds the waiters with a rank (see SeatPool.rank); unsized holds the others, the waiters
+    without a size under shortest_previous_turn, by (arrival, seq).
+    """
+
+    __slots__ = ("ranked", "by_arrival", "unsized", "live")
 
     def __init__(self) -> None:
-        self.by_priority: List[Tuple[float, int, Waiter]] = []
+        self.ranked: List[Tuple[_Rank, int, Waiter]] = []
         self.by_arrival: List[Tuple[float, int, Waiter]] = []
+        self.unsized: List[Tuple[float, int, Waiter]] = []
         self.live = 0
 
-    def push(self, waiter: Waiter) -> None:
-        heapq.heappush(self.by_priority, (-waiter.priority, waiter.seq, waiter))
+    def push(self, waiter: Waiter, rank: Optional[_Rank]) -> None:
+        if rank is None:
+            heapq.heappush(self.unsized, (waiter.arrival, waiter.seq, waiter))
+        else:
+            heapq.heappush(self.ranked, (rank, waiter.seq, waiter))
         heapq.heappush(self.by_arrival, (waiter.arrival, waiter.seq, waiter))
         self.live += 1
 
     def discard(self) -> None:
         """One of its waiters left; drop the entries of departed waiters once they dominate.
 
-        Either heap can hold them: a granted waiter leaves ``by_priority`` at its head, while
-        ``by_arrival`` is popped only with a wait cap.
+        Any heap can hold them: a granted waiter leaves `ranked` or `unsized` at its head, while
+        `by_arrival` is popped only with a wait cap.
         """
         self.live -= 1
-        if max(len(self.by_priority), len(self.by_arrival)) > 2 * self.live + _COMPACT_SLACK:
-            self.by_priority = [e for e in self.by_priority if e[2].queued]
-            heapq.heapify(self.by_priority)
-            self.by_arrival = [e for e in self.by_arrival if e[2].queued]
-            heapq.heapify(self.by_arrival)
+        if (
+            max(len(self.ranked) + len(self.unsized), len(self.by_arrival))
+            > 2 * self.live + _COMPACT_SLACK
+        ):
+            self.ranked = self._live(self.ranked)
+            self.by_arrival = self._live(self.by_arrival)
+            self.unsized = self._live(self.unsized)
 
     @staticmethod
-    def _top(heap: List[Tuple[float, int, Waiter]]) -> Optional[Waiter]:
+    def _live(heap: List[_Entry]) -> List[_Entry]:
+        """The entries of the waiters still queued, as a heap."""
+        live = [e for e in heap if e[2].queued]
+        heapq.heapify(live)
+        return live
+
+    @staticmethod
+    def _top(heap: List[_Entry]) -> Optional[Waiter]:
         while heap and not heap[0][2].queued:
             heapq.heappop(heap)
         return heap[0][2] if heap else None
 
-    def first(self, now: float, max_wait_s: Optional[float]) -> Optional[Waiter]:
-        """Its first waiter: the earliest arrival if that one is aged, else the highest priority."""
+    def aged(self, now: float, max_wait_s: Optional[float]) -> Optional[Waiter]:
+        """Its earliest arrival, if that one is aged."""
         if max_wait_s is not None:
             oldest = self._top(self.by_arrival)
             if oldest is not None and now - oldest.arrival >= max_wait_s:
                 return oldest
-        return self._top(self.by_priority)
+        return None
+
+    def tops(self) -> Tuple[Optional[Waiter], Optional[Waiter]]:
+        """Its first ranked waiter and its earliest waiter without a rank."""
+        return self._top(self.ranked), self._top(self.unsized)
 
 
 def _pct(values: List[float], q: float) -> float:
@@ -145,12 +209,26 @@ class SeatPool:
         max_wait_s: Optional[float] = None,
         clock: Callable[[], float] = time.monotonic,
         kv_transfer_timeout_s: Optional[float] = None,
+        order: str = ORDER_PRIORITY,
     ) -> None:
         if isinstance(seats, bool) or not isinstance(seats, int) or seats < 1:
             raise ValueError(f"max_requests_per_server={seats!r} must be an integer >= 1")
-        if max_wait_s is not None and not (math.isfinite(max_wait_s) and max_wait_s > 0.0):
+        if max_wait_s is not None and not is_positive_number(max_wait_s):
             raise ValueError(f"max_queue_wait_s={max_wait_s!r} must be a positive number or None")
+        if order not in QUEUE_ORDERS:
+            raise ValueError(f"queue_order={order!r} must be one of {', '.join(QUEUE_ORDERS)}")
+        if order == ORDER_SHORTEST_PREVIOUS_TURN and max_wait_s is None:
+            raise ValueError(
+                f"queue_order={order} needs max_queue_wait_s, which bounds the wait of a "
+                "conversation whose previous turn was long"
+            )
         self.seats = seats
+        self.order = order
+        self._by_size = order == ORDER_SHORTEST_PREVIOUS_TURN
+        # shortest_previous_turn: conversation -> seconds its previous request held a seat, and
+        # request id -> (conversation, placement time) of the seated requests of a conversation.
+        self._sizes: "OrderedDict[str, float]" = OrderedDict()
+        self._seated: Dict[int, Tuple[str, float]] = {}
         self.max_wait_s = max_wait_s
         self.kv_transfer_timeout_s = kv_transfer_timeout_s
         self._clock = clock
@@ -193,10 +271,15 @@ class SeatPool:
             if self.kv_transfer_timeout_s is not None
             else "no KV transfer bound"
         )
+        order = (
+            "shortest previous request of the conversation first, a request without one at its "
+            "arrival position"
+            if self._by_size
+            else "highest request priority first, ties in arrival order"
+        )
         return (
             f"generation requests wait in one queue for a free seat ({self.seats} per server, "
-            f"{num_servers} servers), highest request priority first, ties in arrival order; "
-            f"{cap}; {bound}"
+            f"{num_servers} servers), {order}; {cap}; {bound}"
         )
 
     def __len__(self) -> int:
@@ -216,6 +299,7 @@ class SeatPool:
         exclude: Optional[str],
         future: Optional["asyncio.Future[str]"],
         orig_elapsed_s: Any = None,
+        conversation_id: Optional[str] = None,
     ) -> Waiter:
         """A new waiter: it arrived ``orig_elapsed_s`` ago (a context phase has run), else now."""
         if rid in self._waiters:
@@ -238,11 +322,18 @@ class SeatPool:
             deadline=deadline,
             entered=now,
         )
+        if (
+            self._by_size
+            and isinstance(conversation_id, str)
+            and len(conversation_id) <= MAX_CONVERSATION_ID_LENGTH
+        ):
+            waiter.conversation_id = conversation_id
+            waiter.size_s = self._sizes.get(conversation_id)
         self._waiters[rid] = waiter
         bucket = self._buckets.get(exclude)
         if bucket is None:
             bucket = self._buckets[exclude] = _Bucket()
-        bucket.push(waiter)
+        bucket.push(waiter, self.rank(waiter))
         if deadline is not None:
             heapq.heappush(self._deadlines, (deadline, waiter.seq, waiter))
         return waiter
@@ -300,11 +391,21 @@ class SeatPool:
     def _is_aged(self, waiter: Waiter, now: float) -> bool:
         return self.max_wait_s is not None and now - waiter.arrival >= self.max_wait_s
 
+    def rank(self, waiter: Waiter) -> Optional[_Rank]:
+        """A waiter's place among those not aged, smaller first.
+
+        It is -priority, or (size, arrival) with shortest_previous_turn. None for a waiter without a
+        size, which keeps its arrival position instead.
+        """
+        if not self._by_size:
+            return -waiter.priority
+        return None if waiter.size_s is None else (waiter.size_s, waiter.arrival)
+
     def sort_key(self, waiter: Waiter, now: float) -> Tuple:
-        """Smaller goes first: aged waiters by (arrival, seq), then the rest by (-priority, seq)."""
+        """Smaller goes first: aged waiters by (arrival, seq), then ranked waiters by (rank, seq)."""
         if self._is_aged(waiter, now):
             return (0, waiter.arrival, waiter.seq)
-        return (1, -waiter.priority, waiter.seq)
+        return (1, self.rank(waiter), waiter.seq)
 
     def pick(self, free_servers: Sequence[str]) -> Optional[Tuple[Waiter, List[str]]]:
         """The first waiter in order that may use one of ``free_servers``, with those servers."""
@@ -312,26 +413,54 @@ class SeatPool:
             return None
         now = self._pick_now = self._clock()
         best, best_key, best_servers = None, None, None
+        # The earliest waiter without a rank, which no later arrival may pass.
+        early, early_servers = None, None
         for exclude, bucket in self._buckets.items():
             servers = (
                 list(free_servers) if exclude is None else [s for s in free_servers if s != exclude]
             )
             if not servers:
                 continue
-            waiter = bucket.first(now, self.max_wait_s)
+            waiter = bucket.aged(now, self.max_wait_s)
+            if waiter is None:
+                waiter, unranked = bucket.tops()
+                if unranked is not None and (
+                    early is None or (unranked.arrival, unranked.seq) < (early.arrival, early.seq)
+                ):
+                    early, early_servers = unranked, servers
             if waiter is None:
                 continue
             key = self.sort_key(waiter, now)
             if best_key is None or key < best_key:
                 best, best_key, best_servers = waiter, key, servers
+        if early is not None and (
+            best is None or (best_key[0] == 1 and early.arrival <= best.arrival)
+        ):
+            return early, early_servers
         if best is None:
             return None
         return best, best_servers
+
+    def record_finish(self, rid: int, success: bool, turn_completed: Optional[bool] = None) -> None:
+        """A seated request finished; its seat time sizes its conversation if the turn completed.
+
+        `turn_completed` overrides `success` when given.
+        """
+        seated = self._seated.pop(rid, None)
+        if seated is None or not (success if turn_completed is None else turn_completed):
+            return
+        conversation_id, placed_at = seated
+        self._sizes[conversation_id] = max(0.0, self._clock() - placed_at)
+        self._sizes.move_to_end(conversation_id)
+        while len(self._sizes) > MAX_SIZED_CONVERSATIONS:
+            self._sizes.popitem(last=False)
 
     def record_grant(self, waiter: Waiter) -> None:
         """``waiter`` (from :meth:`pick`) took a seat; it leaves the queue."""
         now = self._pick_now if self._pick_now is not None else self._clock()
         self._pick_now = None
+        if self._by_size and waiter.conversation_id is not None:
+            self._seated[waiter.rid] = (waiter.conversation_id, now)
         first_seq = next(iter(self._waiters.values())).seq
         if waiter.queued:
             self._discard(waiter)

@@ -29,20 +29,17 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from ...common.expmath import RN, bf16x2, e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
-from ...common.mem import gptr, load_invariant, sptr, store_vector
-from ...constants import V_MEAN_HEADROOM
+from ...common.expmath import bf16_f32, bf16_means, bf16x2, e4m3x4, f2u, pow2_ceil_448, warp_max
+from ...common.mem import gptr, load_invariant, row_addr, sptr, store_vector, tok_addr
 from ..prep.basis import (
     EIG_THREADS,
     basis_cta,
-    bf16_f32,
+    fold_deviation,
     group16,
     key_count,
-    row_addr,
     scan_max,
     scan_max_word,
     store_slot,
-    tok_addr,
     v_rows,
     vpass_tiles,
     vscan_tiles,
@@ -67,31 +64,13 @@ def sum8(xs, n):
 def tile_mean(sums, cnt):
     """Return vbar of the thread's channels over its tile, BF16 values as f32: the tile sums over the key count."""
     sums, nf = sum8(sums, cnt)
-    fc = cute.arch.fmax(nf, Float32(1.0))
-    mbw = [
-        bf16x2(
-            cute.math.div(sums[2 * e], fc, rounding=RN),
-            cute.math.div(sums[2 * e + 1], fc, rounding=RN),
-        )
-        for e in range(len(sums) // 2)
-    ]
-    return [bf16_f32(w, j) for w in mbw for j in range(2)]
+    return bf16_means(sums, cute.arch.fmax(nf, Float32(1.0)))
 
 
 def _tile_fold(sums, vmx, vmn, cnt, mx):
     """Return mx updated with max|v - vbar| of the thread's 8 channels; only sums and counts cross the tile's lanes."""
     sums, nf = sum8(sums, cnt)
-    fc = cute.arch.fmax(nf, Float32(1.0))
-    any_ = Int32(cnt > 0)
-    for c in range(8):
-        mb = u2f(bf16x2(cute.math.div(sums[c], fc, rounding=RN), Float32(0.0)) << Uint32(16))
-        # the deviation, or |mean| times the headroom that keeps the scaled mean finite
-        d = cute.arch.fmax(
-            cute.arch.fmax(vmx[c] - mb, mb - vmn[c]),
-            cute.arch.fmax(mb, -mb) * Float32(V_MEAN_HEADROOM),
-        )
-        mx = cute.arch.fmax(mx, Float32(cutlass.select_(any_ != 0, d, Float32(0.0))))
-    return mx
+    return fold_deviation(sums, vmx, vmn, cute.arch.fmax(nf, Float32(1.0)), Int32(cnt > 0), mx)
 
 
 def _scan_item(it, H, TK):
@@ -306,6 +285,7 @@ def basis_kernel(
     qk_smoothing: cutlass.Constexpr = False,
     tr_p=None,
     k_mean_p=None,
+    k_center_p=None,
     hot=None,
     vtiles=None,
 ):
@@ -342,7 +322,7 @@ def basis_kernel(
         rank,
         separate,
         head_groups,
-        (tr_p, k_mean_p) if cutlass.const_expr(qk_smoothing) else None,
+        (tr_p, k_mean_p, k_center_p) if cutlass.const_expr(qk_smoothing) else None,
     )
 
 

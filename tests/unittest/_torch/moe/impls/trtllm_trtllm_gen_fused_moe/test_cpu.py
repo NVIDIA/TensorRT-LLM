@@ -12,15 +12,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TRTLLM-Gen BF16 EPLB host and slot layouts and NVFP4 kernel scales."""
+"""TRTLLM-Gen BF16 EPLB host and slot layouts, NVFP4 packing and kernel scales."""
 
 from unittest.mock import patch
 
 import pytest
 import torch
+from _torch.moe.impls.trtllm_trtllm_gen_fused_moe.test_nvfp4_helpers import (
+    NVFP4_BLOCK_SIZE,
+    PACKING_LAYOUTS,
+    ExpertOperands,
+    raw_operands,
+    reference_fc1_rows,
+    reference_pack,
+)
 from _torch.moe.moe_test_utils import make_nvfp4_alpha_module, nvfp4_expert_scales
 from torch import nn
 
+from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4, row_permutation
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
     BF16TRTLLMGenFusedMoEMethod,
     NVFP4TRTLLMGenFusedMoEBaseMethod,
@@ -306,3 +315,112 @@ def test_w4a8_nvfp4_fp8_moe_allocates_kernel_fixed_scale_blocks(group_size: int 
     assert module.w2_weight_scale.shape == (2, 128, 2)
     assert module.w3_w1_weight.shape == (2, 128, 64)
     assert module.w2_weight.shape == (2, 128, 32)
+
+
+def _transform_inplace(
+    fc1_weight: torch.Tensor,
+    fc1_scale: torch.Tensor,
+    fc2_weight: torch.Tensor,
+    fc2_scale: torch.Tensor,
+    *,
+    gated: bool,
+) -> None:
+    cache: dict[tuple, torch.Tensor] = {}
+    nvfp4.transform_trtllm_gen_nvfp4_fc1_weight_inplace(fc1_weight, is_gated=gated, cache=cache)
+    nvfp4.transform_trtllm_gen_nvfp4_fc1_scale_inplace(fc1_scale, is_gated=gated, cache=cache)
+    nvfp4.transform_trtllm_gen_nvfp4_fc2_weight_inplace(fc2_weight, cache=cache)
+    nvfp4.transform_trtllm_gen_nvfp4_fc2_scale_inplace(fc2_scale, cache=cache)
+
+
+@pytest.mark.parametrize(("hidden", "padded_hidden"), [(512, 512), (2880, 3072)])
+def test_streaming_pack_matches_independent_reference(hidden: int, padded_hidden: int) -> None:
+    raw = raw_operands(hidden=hidden, padded_hidden=padded_hidden, gated=True)
+    up, gate = raw.fc1_weight.chunk(2)
+    up_scale, gate_scale = raw.fc1_scale.chunk(2)
+    expected = reference_pack(raw, gated=True)
+    shared = ExpertOperands(
+        nvfp4.pack_trtllm_gen_nvfp4_fc1_weight(up, gate),
+        nvfp4.pack_trtllm_gen_nvfp4_fc1_scale(up_scale, gate_scale),
+        nvfp4.pack_trtllm_gen_nvfp4_fc2_weight(raw.fc2_weight),
+        nvfp4.pack_trtllm_gen_nvfp4_fc2_scale(raw.fc2_scale),
+    )
+    torch.testing.assert_close(shared, expected, rtol=0, atol=0)
+
+
+def test_reference_rejects_same_shape_fc1_weight_and_scale_mispacking() -> None:
+    raw = raw_operands(hidden=512, padded_hidden=512, gated=True)
+    correct = reference_pack(raw, gated=True)
+    up, gate = raw.fc1_weight.chunk(2)
+    swapped_halves = nvfp4.pack_trtllm_gen_nvfp4_fc1_weight(gate, up)
+    unswizzled_scales = reference_fc1_rows(raw.fc1_scale, gated=True)
+
+    assert swapped_halves.shape == correct.fc1_weight.shape
+    assert unswizzled_scales.shape == correct.fc1_scale.shape
+    with pytest.raises(AssertionError, match="Tensor-likes are not equal"):
+        torch.testing.assert_close(swapped_halves, correct.fc1_weight, rtol=0, atol=0)
+    with pytest.raises(AssertionError, match="Tensor-likes are not equal"):
+        torch.testing.assert_close(unswizzled_scales, correct.fc1_scale, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("hidden,padded_hidden,gated", PACKING_LAYOUTS)
+def test_inplace_pack_matches_independent_reference(
+    hidden: int, padded_hidden: int, gated: bool
+) -> None:
+    raw = raw_operands(hidden, padded_hidden, gated)
+    expected = reference_pack(raw, gated)
+    fc1_scale = raw.fc1_scale.view(torch.float8_e4m3fn)
+    fc2_scale = raw.fc2_scale.view(torch.float8_e4m3fn)
+    parameters = tuple(
+        torch.nn.Parameter(tensor, requires_grad=False)
+        for tensor in (raw.fc1_weight, fc1_scale, raw.fc2_weight, fc2_scale)
+    )
+    pointers = tuple(param.data_ptr() for param in parameters)
+
+    fc1_weight, fc1_scale, fc2_weight, fc2_scale = parameters
+    _transform_inplace(fc1_weight, fc1_scale, fc2_weight, fc2_scale, gated=gated)
+
+    assert tuple(param.data_ptr() for param in parameters) == pointers
+    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+
+def test_row_permutation_cache_separates_epilogue_tiles() -> None:
+    cache: dict[tuple, torch.Tensor] = {}
+    operand = torch.empty((128, 64), dtype=torch.uint8)
+    fc1_64 = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
+        operand, cache, epilogue_tile_m=64
+    )
+    fc1_128 = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
+        operand, cache, epilogue_tile_m=128
+    )
+    fc1_128_ungated = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
+        operand, cache, epilogue_tile_m=128, is_gated_act_gemm=False
+    )
+    fc1_sf_gated = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
+        operand,
+        cache,
+        epilogue_tile_m=128,
+        num_elts_per_sf=NVFP4_BLOCK_SIZE,
+        is_gated_act_gemm=True,
+    )
+    fc1_sf_ungated = row_permutation.trtllmgen_maybe_get_cached_w3_w1_permute_indices(
+        operand,
+        cache,
+        epilogue_tile_m=128,
+        num_elts_per_sf=NVFP4_BLOCK_SIZE,
+        is_gated_act_gemm=False,
+    )
+    fc2_64 = row_permutation.trtllmgen_maybe_get_cached_w2_permute_indices(
+        operand, cache, epilogue_tile_m=64
+    )
+    fc2_128 = row_permutation.trtllmgen_maybe_get_cached_w2_permute_indices(
+        operand, cache, epilogue_tile_m=128
+    )
+    row_ids = torch.arange(operand.shape[0], dtype=torch.long).unsqueeze(1)
+    assert not torch.equal(fc1_64, fc1_128)
+    assert not torch.equal(fc2_64, fc2_128)
+    assert not torch.equal(fc1_128, fc1_128_ungated)
+    assert not torch.equal(fc1_sf_gated, fc1_sf_ungated)
+    assert torch.equal(fc1_128, reference_fc1_rows(row_ids, gated=True).squeeze(1))
+    assert torch.equal(fc1_128_ungated, reference_fc1_rows(row_ids, gated=False).squeeze(1))
+    assert torch.equal(fc1_sf_gated, reference_fc1_rows(row_ids, gated=True).squeeze(1))
+    assert torch.equal(fc1_sf_ungated, reference_fc1_rows(row_ids, gated=False).squeeze(1))

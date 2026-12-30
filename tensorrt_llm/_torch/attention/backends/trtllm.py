@@ -26,6 +26,8 @@ from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
 import numpy as np
 import torch
 
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
@@ -3744,11 +3746,17 @@ def _resize_locality_domain_workspaces_from_domain0(metadata) -> None:
     if target_numel == 0:
         return
     runtime = metadata.locality_domain_runtime
+    from ...memory.oom_kv_borrow import resize_tensor_with_oom_kv_borrow
+
     for locality_domain_id, workspace in enumerate(workspaces[1:], start=1):
         if workspace.numel() >= target_numel:
             continue
         with runtime.partition_context(locality_domain_id):
-            workspace.resize_(target_numel)
+            resize_tensor_with_oom_kv_borrow(
+                workspace,
+                target_numel,
+                site="_resize_locality_domain_workspaces_from_domain0",
+            )
 
 
 _LOCALITY_DOMAIN_GEN_INDEXED_SPEC_FIELDS = (
@@ -4819,10 +4827,8 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
             raise ValueError(
                 "variable-window bounds are supported only for context attention"
             )
-        assert isinstance(
-            metadata,
-            TrtllmAttentionMetadata,
-        )
+        assert isinstance(metadata,
+                          (TrtllmAttentionMetadata, TrtllmCoreMetadata))
         token_major_view = (metadata.token_major_gen_view()
                             if forward_args.attention_input_type
                             == AttentionInputType.generation_only else None)

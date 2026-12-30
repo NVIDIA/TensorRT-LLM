@@ -162,6 +162,38 @@ def test_swa_endpoint_priority(
 
 
 @pytest.mark.cpu_only
+def test_prefix_window_retention() -> None:
+    windows = kv_cache_v2_module._PrefixWindowRetention(block_size=2, rewind_tokens=2)
+    windows._MAX_WINDOWS = 5
+    dropped = []
+
+    def retain(prompt: bytes, reused: int) -> None:
+        cache = Mock(num_committed_tokens=len(prompt))
+        cache.plan_committed_block_drop.return_value = Mock(drop=lambda: dropped.append(prompt))
+        cache._get_committed_prefix_keys.side_effect = lambda counts: [prompt[:n] for n in counts]
+        windows.retain(cache, reused)
+        assert cache._get_committed_prefix_keys.call_count == int(reused // 2 < len(prompt) // 2)
+
+    retain(b"aabb", 0)
+    retain(b"aabbcc", 4)
+    retain(b"aabbcc", 6)
+    retain(b"aabbccx", 6)
+    assert not dropped
+    retain(b"aabbccdd", 6)
+    assert dropped == [b"aabb"]
+
+    # Extend both children of a fork. Only the metadata limit can retire the shared window.
+    retain(b"aabbccee", 6)
+    retain(b"aabbcceeff", 8)
+    retain(b"aabbccddff", 8)
+    assert dropped == [b"aabb"]
+    retain(b"zzzz", 0)
+    assert dropped == [b"aabb", b"aabbcc"]
+    retain(b"aabbccddffgghh", 10)
+    assert dropped == [b"aabb", b"aabbcc", b"aabbccdd"]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "rewind,is_dummy,is_draft,prompt,enabled",
     [
@@ -6644,6 +6676,8 @@ def test_automatic_host_tier_gets_what_offload_leaves(monkeypatch) -> None:
     _, host_tier = config.cache_tiers
     assert isinstance(host_tier, HostCacheTierConfig)
     assert host_tier.quota == int((10 << 20) * 0.8)
+    assert config.host_mem_backing.numa_node is None
+    assert config.host_mem_backing.allow_remote_numa_fallback is True
     assert not any("cache tier" in c.args[0] for c in warning.call_args_list)
 
 
@@ -9367,6 +9401,48 @@ def test_try_commit_generation_blocks_commits_only_materialized_prefix(
     assert list(kv_cache.committed_tokens) == [10, 11, 12, 13]
     assert kv_cache.num_committed_tokens == 14
     assert not kv_cache.commit_is_end
+
+
+# KvCacheTransceiverV2.commit_blocks_for_reuse keeps a received prompt that is not verified
+# as written out of the reuse tree; the decode commit must not publish it either.
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("verified", [False, True])
+def test_try_commit_generation_blocks_publishes_received_prompt_only_if_verified(
+    verified: bool,
+) -> None:
+    request = SimpleNamespace(
+        py_request_id=1,
+        is_dummy_request=False,
+        is_context_only_request=False,
+        is_generation_only_request=True,
+        py_kv_transfer_verified=verified,
+        prompt_len=12,
+        max_beam_num_tokens=15,
+        state=LlmRequestState.GENERATION_IN_PROGRESS,
+        get_tokens_view=lambda beam_id: np.arange(15, dtype=np.int32),
+    )
+    kv_cache = _FakeKVCache(num_committed_tokens=0)
+    manager = _make_publishing_manager(BlockReusePolicy.ALL_REUSABLE)
+    manager.kv_cache_map = {request.py_request_id: kv_cache}
+    manager._augment_tokens_for_block_reuse = Mock(
+        side_effect=lambda tokens, request, start, end: tokens[start:end]
+    )
+
+    manager.try_commit_generation_blocks(request)
+
+    if verified:
+        assert list(kv_cache.committed_tokens) == list(range(14))
+        assert not kv_cache.stopped_committing
+    else:
+        assert kv_cache.committed_tokens is None
+        assert kv_cache.num_committed_tokens == 0
+        # Stopping frees the out-of-window pages that sliding-window layers hold for a commit.
+        assert kv_cache.stopped_committing
+        # The last step takes the same branch, so no commit follows the stop.
+        request.state = LlmRequestState.GENERATION_COMPLETE
+        manager.try_commit_generation_blocks(request)
+        assert kv_cache.committed_tokens is None
+        assert not kv_cache.commit_is_end
 
 
 def test_try_commit_generation_blocks_finalizes_without_new_tokens() -> None:
