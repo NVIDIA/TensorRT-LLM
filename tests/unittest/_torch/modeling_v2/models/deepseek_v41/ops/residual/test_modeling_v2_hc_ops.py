@@ -124,13 +124,13 @@ def test_hc_post_cells(cell, certifying):  # noqa: F811
 )
 def test_hc_post_mapping_cells(cell, certifying):  # noqa: F811
     """With an FFN's (routed, shared) pair, also the bits of `torch.add` followed by the C++ post mapping."""
-    certifying(hc_post_mapping)
     s = cell.spec
+    if s.get("pair") and torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the pair's one-launch post update is an sm_10x kernel")
+    certifying(hc_post_mapping)
     gen = gen_for(cell)
     args = _post_inputs(s["n"], s["hc"], s["d"], torch.bfloat16, gen)
     if s.get("pair"):
-        if torch.cuda.get_device_capability()[0] != 10:
-            pytest.skip("the pair's one-launch post update is an sm_10x kernel")
         routed = torch.randn(s["n"], s["d"], generator=gen, device=DEV).bfloat16()
         summed = hc_post_mapping(torch.add(routed, args[0]), *args[1:])
         args = (shared_add_pair(routed, args[0]), *args[1:])
