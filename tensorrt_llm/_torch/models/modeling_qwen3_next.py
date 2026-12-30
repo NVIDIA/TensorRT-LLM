@@ -56,8 +56,7 @@ from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding, LMHead
 from ..modules.expert_l2_prefetch import ExpertL2Prefetch
 from ..modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
-from ..modules.fp8_block_fusion import (HIDDEN_SIZE, INTERMEDIATE_SIZE,
-                                        OUTPUT_GATE_SHAPE, can_fuse_output_gate,
+from ..modules.fp8_block_fusion import (OUTPUT_GATE_SHAPE, can_fuse_output_gate,
                                         can_fuse_residual_norm,
                                         qwen_eager_fusion_disabled,
                                         single_rank_projection)
@@ -1386,10 +1385,8 @@ def _create_mlp(model_config, aux_stream, layer_idx, shared_gate_stream=None):
         if model_config.mapping.enable_attention_dp else None,
         config=model_config,
     )
-    if (_is_qwen3_5(model_config) and config.hidden_size == HIDDEN_SIZE
-            and config.intermediate_size == INTERMEDIATE_SIZE
-            and single_rank_projection(model_config.mapping)):
-        mlp.fp8_block_gate_up = Fp8BlockGateUp()
+    if _is_qwen3_5(model_config):
+        mlp.fp8_block_gate_up = Fp8BlockGateUp.for_config(model_config)
     return _DenseMlpAdapter(mlp, model_config.mapping)
 
 

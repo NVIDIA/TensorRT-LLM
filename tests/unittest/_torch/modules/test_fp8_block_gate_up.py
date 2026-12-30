@@ -30,6 +30,8 @@ from tensorrt_llm._torch.modules.linear import (
     FP8BlockScalesLinearMethod,
     Linear,
 )
+from tensorrt_llm.logger import logger
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 
 @pytest.mark.cpu_only
@@ -189,20 +191,28 @@ def test_packed_fp8_consumer_respects_backend_and_row_limits(
     assert not projection.accepts_packed_block_fp8(x)
 
 
+@pytest.fixture
+def gate_up_log(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    records = []
+
+    def record(severity: str, message: str, *values: object) -> None:
+        records.append((severity, message % values))
+
+    monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", raising=False)
+    monkeypatch.setattr(logger, "_appeared_keys", set())
+    monkeypatch.setattr(logger, "log", record)
+    return records
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("missing", ["specialization", "probe", "operator"])
 @torch.inference_mode()
 def test_missing_specialization_preserves_standard_mlp(
-    monkeypatch: pytest.MonkeyPatch, missing: str
+    monkeypatch: pytest.MonkeyPatch, missing: str, gate_up_log: list[tuple[str, str]]
 ) -> None:
     """The normal MLP handles every row without a layout copy or a fused launch."""
     from tensorrt_llm._torch.modules import gated_mlp
-    from tensorrt_llm.logger import logger
 
-    monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", raising=False)
-    monkeypatch.setattr(logger, "_appeared_keys", set())
-    log = Mock()
-    monkeypatch.setattr(logger, "log", log)
     launch = Mock(side_effect=AssertionError("unexpected Gate/Up launch"))
     quantize = Mock(side_effect=lambda h, *args: (h + 1, h))
     ops = SimpleNamespace(silu_and_mul_fp8_quantize_1x128_packed_ue8m0=quantize)
@@ -241,9 +251,10 @@ def test_missing_specialization_preserves_standard_mlp(
     mlp.post_load_weights()
     x = torch.ones((1025, 5120), dtype=torch.bfloat16)
     torch.testing.assert_close(mlp(x), x[:, :2] + 1)
-    log.assert_called_once()
-    reason = "build does not support" if missing == "specialization" else "library lacks"
-    assert reason in log.call_args.args[-1]
+    [(severity, message)] = gate_up_log
+    assert severity == logger.INFO
+    reason = "SM103 with 148 SMs" if missing == "specialization" else "library lacks"
+    assert reason in message
     assert not list(component.buffers())
     transform.assert_not_called()
     projection.forward.assert_called_once_with(x)
@@ -254,16 +265,23 @@ def test_missing_specialization_preserves_standard_mlp(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "model_type,hidden,tp,expected",
+    "model_type,hidden,tp,expected,reason",
     [
-        ("qwen3_5_text", 5120, 1, True),
-        ("qwen3_5_text", 5120, 2, False),
-        ("qwen3_5_text", 4096, 1, False),
-        ("qwen3_next", 5120, 1, False),
+        ("qwen3_5_text", 5120, 1, True, None),
+        ("qwen3_5_text", 5120, 2, False, "TP=2, CP=1, PP=1, attention DP=False"),
+        ("qwen3_5_text", 4096, 1, False, "hidden_size=4096 and intermediate_size=17408"),
+        ("qwen3_next", 5120, 1, False, None),
+        ("qwen3_next", 4096, 1, False, None),
     ],
 )
 def test_gate_up_selection_is_limited_to_dense_qwen(
-    monkeypatch: pytest.MonkeyPatch, model_type: str, hidden: int, tp: int, expected: bool
+    monkeypatch: pytest.MonkeyPatch,
+    gate_up_log: list[tuple[str, str]],
+    model_type: str,
+    hidden: int,
+    tp: int,
+    expected: bool,
+    reason: str | None,
 ) -> None:
     from tensorrt_llm._torch.models import modeling_qwen3_next as qwen
     from tensorrt_llm.mapping import Mapping
@@ -274,13 +292,63 @@ def test_gate_up_selection_is_limited_to_dense_qwen(
         intermediate_size=17408,
         torch_dtype=torch.bfloat16,
     )
-    config = SimpleNamespace(pretrained_config=text, mapping=Mapping(world_size=tp, tp_size=tp))
-    # Exercise the model factory without allocating checkpoint weights.
-    monkeypatch.setattr(
-        qwen, "GatedMLP", Mock(return_value=SimpleNamespace(fp8_block_gate_up=None))
+    config = SimpleNamespace(
+        pretrained_config=text,
+        mapping=Mapping(world_size=tp, tp_size=tp),
+        quant_config=SimpleNamespace(quant_algo=None),
     )
-    mlp = qwen._create_mlp(config, aux_stream=None, layer_idx=0).mlp
-    assert isinstance(mlp.fp8_block_gate_up, Fp8BlockGateUp) is expected
+    # Exercise the model factory without allocating checkpoint weights.
+    monkeypatch.setattr(qwen, "GatedMLP", lambda **kwargs: SimpleNamespace(fp8_block_gate_up=None))
+    qwen._create_mlp(config, aux_stream=None, layer_idx=0)
+    config.quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
+    monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
+    qwen._create_mlp(config, aux_stream=None, layer_idx=0)
+    assert not gate_up_log
+    monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED")
+    for layer in range(2):
+        mlp = qwen._create_mlp(config, aux_stream=None, layer_idx=layer).mlp
+        assert isinstance(mlp.fp8_block_gate_up, Fp8BlockGateUp) is expected
+    if reason is None:
+        assert not gate_up_log
+    else:
+        [(severity, message)] = gate_up_log
+        assert severity == logger.INFO and reason in message
+
+
+@pytest.mark.cpu_only
+@torch.inference_mode()
+def test_gate_up_runtime_fallbacks_log_once_per_reason(
+    monkeypatch: pytest.MonkeyPatch, gate_up_log: list[tuple[str, str]]
+) -> None:
+    component = Fp8BlockGateUp()
+    projection = object.__new__(Linear)
+    nn.Module.__init__(projection)
+    projection.lora = projection.bias = None
+    projection.weight = torch.empty((32768, 5120), device="meta")
+    x = torch.empty((1024, 5120), device="meta", dtype=torch.bfloat16)
+    monkeypatch.setattr(Fp8BlockGateUp, "_supports_device", staticmethod(lambda _: True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(logger, "is_debug_enabled", lambda: False)
+    assert component(projection, x[:4]) is None
+    assert component(projection, x) is None
+    assert not gate_up_log
+
+    monkeypatch.setattr(logger, "is_debug_enabled", lambda: True)
+    monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
+    assert component(projection, x[:8]) is None
+    assert component(projection, x) is None
+    assert not gate_up_log
+    monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED")
+    for rows in (4, 8):
+        assert component(projection, x[:rows]) is None
+        assert component(projection, x) is None
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    for _ in range(2):
+        assert component(projection, x) is None
+    small, capture, weight = gate_up_log
+    assert small[0] == logger.VERBOSE and "1024 rows. Got 4" in small[1]
+    assert capture[0] == logger.VERBOSE and "CUDA graph capture" in capture[1]
+    assert weight[0] == logger.INFO and "(34816, 5120). Got (32768, 5120)" in weight[1]
 
 
 @torch.inference_mode()
@@ -293,7 +361,6 @@ def test_missing_specialization_on_sm103_uses_standard_mlp(
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.models.modeling_qwen3_next import _create_mlp
     from tensorrt_llm.models.modeling_utils import QuantConfig
-    from tensorrt_llm.quantization.mode import QuantAlgo
 
     config = ModelConfig(
         pretrained_config=Qwen3_5TextConfig(

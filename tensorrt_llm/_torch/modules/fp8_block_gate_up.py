@@ -15,24 +15,70 @@
 
 """Direct SM103 block-FP8 Gate/Up epilogue on the standard Linear weights."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 from torch import nn
 
 from tensorrt_llm.logger import logger
+from tensorrt_llm.quantization.mode import QuantAlgo
 
-from .fp8_block_fusion import HIDDEN_SIZE, INTERMEDIATE_SIZE, qwen_eager_fusion_disabled
+from .fp8_block_fusion import (
+    HIDDEN_SIZE,
+    INTERMEDIATE_SIZE,
+    qwen_eager_fusion_disabled,
+    single_rank_projection,
+)
 from .linear import Linear
 
-
-def log_gate_up_fallback(reason: str) -> None:
-    logger.info_once(
-        f"Block-FP8 Gate/Up uses the standard MLP because {reason}",
-        key=f"fp8_block_gate_up_fallback_{reason}",
-    )
+if TYPE_CHECKING:
+    from ..model_config import ModelConfig
 
 
 class Fp8BlockGateUp(nn.Module):
     """Read the current projection tensors on each eager prefill, including after reloads."""
+
+    @classmethod
+    def for_config(cls, model_config: ModelConfig) -> Fp8BlockGateUp | None:
+        """Select a candidate before the loader assigns per-layer quantization."""
+        config = model_config.pretrained_config
+        if config is None:
+            return None
+        mapping = model_config.mapping
+        single_rank = single_rank_projection(mapping)
+        dims = (config.hidden_size, config.intermediate_size)
+        if single_rank and dims == (HIDDEN_SIZE, INTERMEDIATE_SIZE):
+            return cls()
+
+        quant = model_config.quant_config
+        if (
+            quant is None
+            or quant.quant_algo != QuantAlgo.FP8_BLOCK_SCALES
+            or qwen_eager_fusion_disabled()
+        ):
+            return None
+        if not single_rank:
+            logger.info_once(
+                "Using the standard MLP. Block-FP8 Gate/Up requires TP=CP=PP=1 "
+                "and attention DP off. Got TP=%d, CP=%d, PP=%d, attention DP=%s",
+                mapping.tp_size,
+                mapping.cp_size,
+                mapping.pp_size,
+                mapping.enable_attention_dp,
+                key="fp8_block_gate_up_parallelism",
+            )
+        if dims != (HIDDEN_SIZE, INTERMEDIATE_SIZE):
+            logger.info_once(
+                "Using the standard MLP. Block-FP8 Gate/Up requires hidden_size=%d "
+                "and intermediate_size=%d. Got hidden_size=%d and intermediate_size=%d",
+                HIDDEN_SIZE,
+                INTERMEDIATE_SIZE,
+                *dims,
+                key="fp8_block_gate_up_dimensions",
+            )
+        return None
 
     @staticmethod
     def _supports_device(device: torch.device) -> bool:
@@ -41,7 +87,11 @@ class Fp8BlockGateUp(nn.Module):
         if available is None or not hasattr(
             torch.ops.trtllm, "fp8_block_gate_up_swiglu_gate_first"
         ):
-            log_gate_up_fallback("the library lacks the gate-first operator or capability query")
+            logger.info_once(
+                "Block-FP8 Gate/Up uses the standard MLP because the library lacks "
+                "the gate-first operator or capability query",
+                key="fp8_block_gate_up_missing_op",
+            )
             return False
         if device.type != "cuda":
             return False
@@ -49,9 +99,13 @@ class Fp8BlockGateUp(nn.Module):
         if (properties.major, properties.minor) != (10, 3) or not available(
             properties.multi_processor_count
         ):
-            log_gate_up_fallback(
-                f"the build does not support SM{properties.major}{properties.minor} "
-                f"with {properties.multi_processor_count} SMs"
+            logger.info_once(
+                "Block-FP8 Gate/Up uses the standard MLP because the build does not support "
+                "SM%d%d with %d SMs",
+                properties.major,
+                properties.minor,
+                properties.multi_processor_count,
+                key="fp8_block_gate_up_unsupported_device",
             )
             return False
         return True
@@ -65,20 +119,45 @@ class Fp8BlockGateUp(nn.Module):
         if isinstance(input, tuple) and len(input) != 2:
             return None
         x = input[0] if isinstance(input, tuple) else input
+        if x.ndim != 2:
+            return None
+        if x.shape[0] < 1024:
+            if logger.is_debug_enabled() and not qwen_eager_fusion_disabled():
+                logger.debug_once(
+                    "Block-FP8 Gate/Up requires at least 1024 rows. Got %d",
+                    x.shape[0],
+                    key="fp8_block_gate_up_small_m",
+                )
+            return None
+        if x.shape[1] != HIDDEN_SIZE or not x.is_contiguous():
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            if logger.is_debug_enabled() and not qwen_eager_fusion_disabled():
+                logger.debug_once(
+                    "Block-FP8 Gate/Up uses the standard MLP during CUDA graph capture",
+                    key="fp8_block_gate_up_capture",
+                )
+            return None
         if (
-            x.ndim != 2
-            or x.shape[0] < 1024
-            or x.shape[1] != HIDDEN_SIZE
-            or not x.is_contiguous()
-            or torch.cuda.is_current_stream_capturing()
-            or qwen_eager_fusion_disabled()
+            qwen_eager_fusion_disabled()
             or not self._supports_device(projection.weight.device)
             or x.device != projection.weight.device
             or projection.lora is not None
             or projection.bias is not None
             or getattr(projection, "weight_scale_block128", None) is not None
-            or projection.weight.shape != (2 * INTERMEDIATE_SIZE, HIDDEN_SIZE)
-            or not projection.accepts_packed_block_fp8(x)
+        ):
+            return None
+        if projection.weight.shape != (2 * INTERMEDIATE_SIZE, HIDDEN_SIZE):
+            logger.info_once(
+                "Using the standard MLP. Block-FP8 Gate/Up requires weight shape (%d, %d). Got %s",
+                2 * INTERMEDIATE_SIZE,
+                HIDDEN_SIZE,
+                tuple(projection.weight.shape),
+                key="fp8_block_gate_up_weight_shape",
+            )
+            return None
+        if (
+            not projection.accepts_packed_block_fp8(x)
             or projection.weight.data_ptr() % 16 != 0
             or projection.weight_scale.data_ptr() % 16 != 0
         ):

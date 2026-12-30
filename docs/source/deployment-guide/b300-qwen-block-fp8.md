@@ -81,9 +81,12 @@ Check application accuracy before enabling that override.
 ## Verify execution
 
 At the INFO log level, check the first-use messages for each fusion.
-`Gate/Up SwiGLU epilogue selected` confirms dispatch. A message containing
-`Gate/Up uses the standard MLP` explains a fallback to the original path.
-Gate/Up inputs with fewer than 1024 rows use the standard MLP.
+`Gate/Up SwiGLU epilogue selected` confirms dispatch.
+Look for `Block-FP8 Gate/Up` and `standard MLP` in the same message to identify
+an unsupported configuration, weight shape, device or build. Each reason is
+logged once.
+Set `TLLM_LOG_LEVEL=DEBUG` before startup to see why small inputs or CUDA
+graph capture use the standard MLP.
 
 For video captioning, hold input files, prompts, sampled frames, generation
 budget, warmup and stop conditions fixed. Time video reading through completion
