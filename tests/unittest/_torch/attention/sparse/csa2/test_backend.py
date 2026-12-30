@@ -3091,7 +3091,14 @@ def test_flash_mla_sm90_passes_native_small_heads(monkeypatch, heads):
 
 @pytest.mark.parametrize(
     "heads,tokens,kernel_heads",
-    [(16, 32, 16), (16, 33, 64), (32, 16, 32), (32, 17, 64)],
+    [
+        (8, 32, 8),
+        (8, 33, 64),
+        (16, 32, 16),
+        (16, 33, 64),
+        (32, 16, 32),
+        (32, 17, 64),
+    ],
 )
 def test_flash_mla_sm100_small_head_token_limit(monkeypatch, heads, tokens, kernel_heads):
     """SM100 keeps native small heads up to the per-head token limit, then pads to 64."""
