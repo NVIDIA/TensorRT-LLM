@@ -293,19 +293,21 @@ def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
 
     ``routing.py`` imports each target class with ``from .<D>.<module> import <Class>``,
     so the target directory ``<D>`` is read from that import. CBTS reads targets the
-    same way, and tests a family whole while one of its returns is unknown.
+    same way, and tests a family whole while one of its returns is unknown. Each
+    non-component-only family's ``routing`` module must also be imported at top level
+    in ``models/__init__.py``.
     """
     problems = []
     waived = set()
     registry = repo / _PY / "models/__init__.py"
     registry_imports = []
-    routing_imports = set()
+    top_level_imports = set()
     if registry.is_file():
         registry_imports = _imports(registry, repo)
         for node in ast.parse(registry.read_text()).body:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 names, _ = _source.imported_names(node, _MODELS_PACKAGE)
-                routing_imports.update(names)
+                top_level_imports.update(names)
     else:
         problems.append(f"{registry.relative_to(repo)}: missing")
     for family_dir in _families(repo):
@@ -317,7 +319,7 @@ def test_every_routed_target_has_accuracy_tests(repo: Path = _REPO):
             if routing.exists() or imported:
                 problems.append(f"{where}: component-only exemption has routing or registration")
             continue
-        if f"{prefix}.routing" not in routing_imports:
+        if f"{prefix}.routing" not in top_level_imports:
             problems.append(
                 f"{registry.relative_to(repo)}: does not import {family_dir.name}'s routing module"
             )
@@ -676,7 +678,7 @@ def test_feature_decorators_are_on_innermost_step_targets(repo: Path = _REPO):
     assert not offenders, "\n".join(offenders)
 
 
-def test_unregistered_routed_family_fails_ci_selection(tmp_path: Path):
+def test_unregistered_routed_family_fails_ci_selection(tmp_path: Path) -> None:
     """An unregistered family in ``models/__init__.py`` fails routing validation."""
     models_root = tmp_path / _PY / "models"
     family_dir = models_root / "sample_family"

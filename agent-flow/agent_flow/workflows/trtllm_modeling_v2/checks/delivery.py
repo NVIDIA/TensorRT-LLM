@@ -721,7 +721,11 @@ def _is_routes_decorator(decorator: ast.expr) -> bool:
 
 
 def _routed_targets(tree: ast.Module) -> set[str]:
-    """Target directory names returned by top-level ``@routes(...)`` functions."""
+    """Target directory names returned by top-level ``@routes(...)`` functions.
+
+    Mirrors ``jenkins/scripts/cbts/cbts/rules/modeling_v2_source.py`` without importing
+    ``jenkins/``, which is absent in sparse checkouts.
+    """
     bound: dict[str, set[str | None]] = {}
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -783,7 +787,12 @@ def _family_registered(registry: Path, family: str, repo_root: Path) -> tuple[bo
 
 
 def check_routing(repo_root: Path, family: str, target_rel: str) -> list[Check]:
-    """The target is reachable: ``routing.py`` returns it and ``models/__init__.py`` registers it."""
+    """Check statically that routing can select the target.
+
+    Requires a top-level ``@routes`` function in ``routing.py`` returning a class from the
+    target directory, and a top-level import of the family's ``routing`` module in
+    ``models/__init__.py``.
+    """
     models_dir = repo_root / MODELING_V2_PACKAGE / "models"
     routing = models_dir / family / "routing.py"
     if not routing.is_file():
@@ -962,8 +971,9 @@ def _entry_selector(entry: str, wanted: str) -> str | None:
     if not parts:
         return None
     path, sep, node = parts[0].partition("::")
-    base = posixpath.normpath(path)
-    if base != "." and wanted != base and not wanted.startswith(base + "/"):
+    is_unit = wanted.startswith("unittest/")
+    base = posixpath.normpath(path) if is_unit else path.rstrip("/")
+    if (not is_unit or base != ".") and wanted != base and not wanted.startswith(base + "/"):
         return None
     selector = base + sep + node
     if len(parts) == 1 or "--ignore" not in parts[1] or wanted == base:
@@ -987,6 +997,14 @@ def _entry_selector(entry: str, wanted: str) -> str | None:
                 return None
             path = posixpath.dirname(path)
     return selector
+
+
+def _is_qa_test_selector(selector: str, wanted: str) -> bool:
+    """Whether ``selector`` names a test item in ``wanted`` (not a directory, file or class)."""
+    path, sep, node = selector.partition("::")
+    if path != wanted or not sep:
+        return False
+    return node.split("::")[-1].partition("[")[0].startswith("test")
 
 
 def _list_entries(path: Path, *, qa: bool) -> Iterable[tuple[str, str]]:
@@ -1015,7 +1033,11 @@ def _list_entries(path: Path, *, qa: bool) -> Iterable[tuple[str, str]]:
 
 
 def _list_matches(repo_root: Path, wanted: str) -> Iterable[tuple[str, str, str]]:
-    """Yield source, stage and selector. Only accuracy tests can use QA lists."""
+    """Yield source, stage and selector. Only accuracy tests can use QA lists.
+
+    Raises:
+        ValueError: A YAML list names ``wanted`` but is not valid YAML, so CI cannot read it.
+    """
     db, qa = repo_root / TEST_DB_DIR, repo_root / QA_LISTS_DIR
     lists = sorted(db.glob("*.yml"))
     if wanted.startswith("accuracy/"):
@@ -1063,7 +1085,9 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
     for label, stage, entry in matches:
         if label not in listed:
             listed.append(label)
-        if case_ids is not None:
+        if stage == "qa" and not _is_qa_test_selector(entry, wanted):
+            invalid_selectors.append(f"{label}:{entry} (QA lists require a test selector)")
+        elif case_ids is not None:
             matched = _E2E_CASE_SELECTOR.match(entry)
             path, sep, _ = entry.partition("::")
             if not sep:
@@ -1085,7 +1109,7 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
                 name="tests:test-db",
                 passed=False,
                 detail=(
-                    f"{accuracy_test} has invalid test-db selector(s): "
+                    f"{accuracy_test} has invalid test-list selector(s): "
                     + "; ".join(invalid_selectors)
                 ),
             )
@@ -1099,8 +1123,8 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
                 detail=(
                     f"{accuracy_test} has {len(case_ids)} cases in e2e_cases.yaml but has "
                     f"unscoped registration(s): {', '.join(unscoped)}; register individual case "
-                    "IDs (`::Test...::test_e2e[<case-id>]`) tiered across pre_merge (1-2 core "
-                    "cases) and post_merge"
+                    "IDs (`::Test...::test_e2e[<case-id>]`); in test-db lists, tier them across "
+                    "pre_merge (1-2 core cases) and post_merge"
                 ),
             )
         )
@@ -1189,9 +1213,16 @@ def check_ci_test_registration(repo_root: Path, nodes: Mapping[str, Sequence[str
             if not name:
                 unnamed.append(node)
                 continue
+            file = name.partition("::")[0]
             try:
-                for label, _, entry in _list_matches(repo_root, name.partition("::")[0]):
-                    if _selects(entry, name):
+                for label, stage, entry in _list_matches(repo_root, file):
+                    if stage == "qa":
+                        matched = _is_qa_test_selector(entry, file) and (
+                            entry == name or entry.startswith((f"{name}::", f"{name}["))
+                        )
+                    else:
+                        matched = _selects(entry, name)
+                    if matched:
                         hits.append(f"{label}:{entry}")
             except ValueError as exc:
                 return [*checks, Check(name="tests:test-db", passed=False, detail=str(exc))]
