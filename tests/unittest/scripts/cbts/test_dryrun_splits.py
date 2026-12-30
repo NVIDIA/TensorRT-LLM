@@ -55,7 +55,9 @@ def _capture_cbts(monkeypatch):
 
 def test_registry_snapshot_gets_dynamic_counts(monkeypatch, tmp_path):
     _fake_worktree(monkeypatch, {dryrun.STAGE_CONFIG_REL: json.dumps({"configs": []})})
-    monkeypatch.setattr(dryrun, "_emit_dynamic_splits", lambda wt: {"DGX_B200-8_GPUs-PyTorch": 2})
+    monkeypatch.setattr(
+        dryrun, "_emit_dynamic_splits", lambda wt, stage_config: {"DGX_B200-8_GPUs-PyTorch": 2}
+    )
     seen = _capture_cbts(monkeypatch)
 
     result = dryrun._cbts_for_snapshot(tmp_path, "abc123", ["a.py"], {"a.py": ""}, tmp_path)
@@ -67,7 +69,7 @@ def test_registry_snapshot_gets_dynamic_counts(monkeypatch, tmp_path):
 def test_static_splits_flag_skips_sizing(monkeypatch, tmp_path):
     _fake_worktree(monkeypatch, {dryrun.STAGE_CONFIG_REL: json.dumps({"configs": []})})
 
-    def boom(wt):
+    def boom(wt, stage_config):
         raise AssertionError("sizing must not run with dynamic_splits=False")
 
     monkeypatch.setattr(dryrun, "_emit_dynamic_splits", boom)
@@ -83,7 +85,7 @@ def test_static_splits_flag_skips_sizing(monkeypatch, tmp_path):
 
 def test_failed_sizing_keeps_static_counts(monkeypatch, tmp_path):
     _fake_worktree(monkeypatch, {dryrun.STAGE_CONFIG_REL: json.dumps({"configs": []})})
-    monkeypatch.setattr(dryrun, "_emit_dynamic_splits", lambda wt: None)
+    monkeypatch.setattr(dryrun, "_emit_dynamic_splits", lambda wt, stage_config: None)
     seen = _capture_cbts(monkeypatch)
 
     result = dryrun._cbts_for_snapshot(tmp_path, "abc123", ["a.py"], {"a.py": ""}, tmp_path)
@@ -92,11 +94,30 @@ def test_failed_sizing_keeps_static_counts(monkeypatch, tmp_path):
     assert "_dynamic_split_counts" not in result
 
 
+def test_previous_registry_path_is_not_legacy(monkeypatch, tmp_path):
+    previous = dryrun.STAGE_CONFIG_RELS[1]
+    _fake_worktree(monkeypatch, {previous: json.dumps({"configs": []})})
+    sized_from = {}
+
+    def fake_sizing(wt, stage_config):
+        sized_from["path"] = stage_config
+        return {"DGX_B200-8_GPUs-PyTorch": 2}
+
+    monkeypatch.setattr(dryrun, "_emit_dynamic_splits", fake_sizing)
+    seen = _capture_cbts(monkeypatch)
+
+    result = dryrun._cbts_for_snapshot(tmp_path, "abc123", ["a.py"], {"a.py": ""}, tmp_path)
+
+    assert sized_from["path"].as_posix().endswith(previous)
+    assert seen["payload"]["dynamic_split_counts"] == {"DGX_B200-8_GPUs-PyTorch": 2}
+    assert "_legacy_stage_config" not in result
+
+
 def test_groovy_only_snapshot_stays_static(monkeypatch, tmp_path):
     groovy = '"A10-PyTorch-1": ["a10", "l0_a10", 1, 1],\n'
     _fake_worktree(monkeypatch, {dryrun.LEGACY_GROOVY_REL: groovy})
 
-    def boom(wt):
+    def boom(wt, stage_config):
         raise AssertionError("pre-registry snapshots keep their static counts")
 
     monkeypatch.setattr(dryrun, "_emit_dynamic_splits", boom)
@@ -110,7 +131,7 @@ def test_groovy_only_snapshot_stays_static(monkeypatch, tmp_path):
 
 def test_emit_failure_returns_none(tmp_path):
     # An empty directory has no stage config, so the sizing script exits non-zero.
-    assert dryrun._emit_dynamic_splits(tmp_path) is None
+    assert dryrun._emit_dynamic_splits(tmp_path, tmp_path / dryrun.STAGE_CONFIG_REL) is None
 
 
 def test_summary_states_which_layout_was_used():

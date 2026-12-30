@@ -396,10 +396,14 @@ def main():
     parser.add_argument('--repo-root',
                         default=os.path.dirname(os.path.dirname(__file__)),
                         help='Path to repository root')
+    parser.add_argument(
+        '--stage-config',
+        help=('Path to the stage config JSON (default: '
+              '<repo-root>/jenkins/config/test_stage_configs.json)'))
     args = parser.parse_args()
 
-    stage_config = os.path.join(args.repo_root, 'jenkins', 'config',
-                                'test_stage_configs.json')
+    stage_config = args.stage_config or os.path.join(
+        args.repo_root, 'jenkins', 'config', 'test_stage_configs.json')
     db_dir = os.path.join(args.repo_root, 'tests', 'integration', 'test_lists',
                           'test-db')
     durations_path = os.path.join(args.repo_root, 'tests', 'integration',

@@ -21,7 +21,8 @@ be inspected without firing real CI.
 Each commit is replayed with its own snapshot of
 `tests/integration/test_lists/test-db/` and `jenkins/config/test_stage_configs.json`
 (extracted via `git show`), so the result reflects what CBTS would have
-decided at the time the PR landed.
+decided at the time the PR landed. Snapshots that keep the stage config at
+`jenkins/scripts/test_stage_configs.json` use that file.
 
 Snapshots that predate the JSON stage config still run through the current `cbts`
 package: their `jenkins/L0_Test.groovy` stage tables are read as text (regex, never
@@ -87,6 +88,8 @@ DEFAULT_REPO_ROOT = THIS_FILE.parents[5]  # repo root
 
 TEST_DB_REL = "tests/integration/test_lists/test-db"
 STAGE_CONFIG_REL = "jenkins/config/test_stage_configs.json"
+# Snapshots are searched for the stage config JSON in this order: the current path first.
+STAGE_CONFIG_RELS = (STAGE_CONFIG_REL, "jenkins/scripts/test_stage_configs.json")
 # Snapshots older than the JSON stage-config migration define stages in this Groovy file.
 LEGACY_GROOVY_REL = "jenkins/L0_Test.groovy"
 
@@ -287,14 +290,23 @@ def groovy_to_stage_config(groovy_text: str) -> dict:
     return {"configs": list(families.values())}
 
 
-def _emit_dynamic_splits(wt: Path) -> Optional[dict[str, int]]:
+def _emit_dynamic_splits(wt: Path, stage_config: Path) -> Optional[dict[str, int]]:
     """Family -> shard count as Jenkins' `computeDynamicSplitCounts` would size it for `wt`.
 
     Runs the current checkout's `test_to_stage_mapping.py --emit-splits` against the replayed
     worktree's stage config, test-db and `.test_durations`. Returns None when sizing fails, so
     the caller keeps the registry's static splits, as CI does.
     """
-    argv = [sys.executable, "-B", str(EMIT_SPLITS_SCRIPT), "--emit-splits", "--repo-root", str(wt)]
+    argv = [
+        sys.executable,
+        "-B",
+        str(EMIT_SPLITS_SCRIPT),
+        "--emit-splits",
+        "--repo-root",
+        str(wt),
+        "--stage-config",
+        str(stage_config),
+    ]
     env = dict(os.environ, PYTHONPATH=str(CBTS_OUTER_DIR))
     res = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
     if res.returncode != 0:
@@ -459,20 +471,22 @@ def _cbts_for_snapshot(
         _git(repo, "worktree", "add", "--detach", str(wt), tip_sha)
         try:
             test_db = wt / TEST_DB_REL
-            stage_config = wt / STAGE_CONFIG_REL
-            legacy = not stage_config.is_file()
+            stage_config = next(
+                (wt / rel for rel in STAGE_CONFIG_RELS if (wt / rel).is_file()), None
+            )
+            legacy = stage_config is None
             if legacy:
                 groovy = wt / LEGACY_GROOVY_REL
                 if not groovy.is_file():
                     return {
-                        "_error": f"snapshot {tip_sha[:8]} has neither {STAGE_CONFIG_REL} "
-                        f"nor {LEGACY_GROOVY_REL}; cannot replay"
+                        "_error": f"snapshot {tip_sha[:8]} has none of "
+                        f"{', '.join(STAGE_CONFIG_RELS)} and {LEGACY_GROOVY_REL}; cannot replay"
                     }
                 stage_config = Path(td) / "legacy_stage_configs.json"
                 stage_config.write_text(json.dumps(groovy_to_stage_config(groovy.read_text())))
             sized: Optional[dict[str, int]] = None
             if dynamic_splits and not legacy:
-                sized = _emit_dynamic_splits(wt)
+                sized = _emit_dynamic_splits(wt, stage_config)
                 if sized is not None:
                     payload["dynamic_split_counts"] = sized
             shared_out = wt / "cbts_test_db"
