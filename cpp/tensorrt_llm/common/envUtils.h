@@ -41,7 +41,7 @@ enum class NcclGraphPolicy
 {
     kNone,
     kSync,
-    kAuto,
+    kNcclGraphMixing,
     kSplit,
 };
 

@@ -121,8 +121,8 @@ def test_profiling_scope_cannot_be_enabled_inside_capture(runtime: SimpleNamespa
     assert runtime.events == []
 
 
-def test_auto_profiling_scope_does_not_query_cuda(runtime: SimpleNamespace) -> None:
-    runtime.policy = "auto"
+def test_nccl_graph_mixing_profiling_scope_does_not_query_cuda(runtime: SimpleNamespace) -> None:
+    runtime.policy = "nccl_graph_mixing"
     runtime.torch.cuda.is_current_stream_capturing = lambda: pytest.fail("Unexpected CUDA query")
     with runtime.module.nccl_graph_profiling():
         pass
