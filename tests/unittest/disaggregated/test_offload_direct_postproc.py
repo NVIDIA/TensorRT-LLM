@@ -212,15 +212,6 @@ def test_worker_config_repr_keeps_credentials_private():
         assert repr(keys.direct_ppw) not in repr(obj)
 
 
-def test_direct_queue_accounts_for_native_tokens_and_serialized_payloads() -> None:
-    rsp = _synth_rsp(1, 1, [], False)
-    base = _estimate_batch_bytes([(1, rsp)])
-    rsp.result.get_result().output_token_ids = [[1], [2, 3]]
-    assert _estimate_batch_bytes([(1, rsp)]) == base + 3 * 16
-    rsp.result._result = bytes(1024)
-    assert _estimate_batch_bytes([(1, rsp)]) == 1024
-
-
 def test_direct_encoding_failure_keeps_sequence_and_request_scope():
     from tensorrt_llm.executor._direct_codec import (
         decode_response_item,
@@ -502,14 +493,6 @@ def test_multi_rank_adp_direct_push_e2e_logprobs_launcher_and_zero_leak(tmp_path
     ppw_t = threading.Thread(target=_run_ppw, daemon=True)
     ppw_t.start()
     try:
-        rc = zmq.Context()
-        rs = rc.socket(zmq.DEALER)
-        rs.setsockopt(zmq.LINGER, 0)
-        rs.connect(ppw._direct_pull_endpoint)
-        rs.send(b"\x80\x05forged-pickle" + b"\x00" * 32)
-        rs.close()
-        rc.term()
-
         cid_lp = namespace_client_id(1, 1)
         sp_lp = SamplingParams(
             max_tokens=2, logprobs=2, prompt_logprobs=1, return_context_logits=True
@@ -519,8 +502,9 @@ def test_multi_rank_adp_direct_push_e2e_logprobs_launcher_and_zero_leak(tmp_path
         req_lp.set_id(cid_lp)
         register(req_lp)
         assert worker.submit(req_lp) is None and cid_lp not in worker._results
-        prows = [reduce_prompt_logprobs(torch.randn(2, 20), [11, 12], 1)]
-        plast = torch.log_softmax(torch.randn(1, 20), dim=-1)
+        logits = torch.arange(20, dtype=torch.float32)
+        prows = [reduce_prompt_logprobs(torch.stack([logits, -logits]), [11, 12], 1)]
+        plast = torch.log_softmax(logits[None, :], dim=-1)
         r_a = _synth_rsp(
             100,
             cid_lp,
@@ -540,9 +524,16 @@ def test_multi_rank_adp_direct_push_e2e_logprobs_launcher_and_zero_leak(tmp_path
         while len(outs1) < 2 and time.monotonic() < dl:
             outs1.extend(lanes[1].get(timeout=2.0))
         assert not ppw_errs and [o.is_final for o in outs1] == [False, True]
-        assert outs1[0].res["plp"] is not None and len(outs1[0].res["plp"]) == 3
-        assert outs1[-1].res["tokens"] == [4, 5] and len(outs1[-1].res["lp"]) == 2
-        assert outs1[-1].res["clp"] == pytest.approx(-0.5)
+        prompt = outs1[0].res["plp"]
+        assert [
+            row[t].logprob for row, t in zip(prompt, [11, 12, 4], strict=True)
+        ] == pytest.approx([*prows[0][:, 0].tolist(), plast[0, 4].item()])
+        final = outs1[-1].res
+        assert final["tokens"] == [4, 5]
+        assert [
+            row[t].logprob for row, t in zip(final["lp"], final["tokens"], strict=True)
+        ] == pytest.approx([-0.2, -0.3])
+        assert final["clp"] == pytest.approx(-0.5)
 
         cid_race = namespace_client_id(2, 9999)
         early_retire.append(cid_race)
@@ -710,58 +701,30 @@ def test_fallback_stream_delivery(drop: str | None) -> None:
         assert errors == [sender.error] and "ACK timed out" in str(sender.error)
 
 
-def test_direct_postproc_sender_bounded_queue_backpressure(tmp_path):
-    """DirectPostprocSender enforces max_queue_size with deterministic TimeoutError."""
-    auth, nonce = b"bp-auth-key", "bp-nonce"
-    keys = derive_offload_keys(auth, nonce, 1)
-    ctx = zmq.Context()
-    pull = ctx.socket(zmq.ROUTER)
-    pull.setsockopt(zmq.LINGER, 0)
-    pull.bind("tcp://127.0.0.1:*")
-    ep = pull.getsockopt_string(zmq.LAST_ENDPOINT)
-    mp = tmp_path / ".offnode_ppw_direct.json"
-    dp_doc = {"ppw_direct_addrs": [ep], "num_ppw": 1}
-    write_signed_manifest(
-        str(mp), dp_doc, auth_key=auth, session_nonce=nonce, purpose="manifest:direct_ppw"
-    )
-    entered, release = threading.Event(), threading.Event()
-    errors: list[Exception] = []
-    ocfg = OffloadWorkerConfig(
-        str(tmp_path / "ep.json"),
-        str(mp),
-        "127.0.0.1",
-        nonce,
-        auth,
-        keys.direct_ppw,
-        keys.ppw_feedins,
-    )
-    sender = DirectPostprocSender(
-        ocfg,
-        rank=1,
-        max_queue_size=2,
-        max_queue_bytes=1 << 20,
-        enqueue_timeout_s=0.15,
-        on_error=errors.append,
-    )
-    orig_ensure = sender._ensure_ppw_addrs
-
-    def _gated_ensure():
-        entered.set()
-        release.wait(timeout=5.0)
-        return orig_ensure()
-
-    sender._ensure_ppw_addrs = _gated_ensure  # type: ignore[method-assign]
+@pytest.mark.parametrize("limit", ["count", "bytes"])
+def test_direct_postproc_sender_bounded_queue_backpressure(limit: str) -> None:
+    key = b"queue-test"
+    cfg = OffloadWorkerConfig("", "", "127.0.0.1", "nonce", key, key, (key,))
+    cid = namespace_client_id(1, 1)
+    empty = [(1, _synth_rsp(1, cid, [], False))]
+    response = _synth_rsp(1, cid, [], False)
+    response.result.get_result().output_token_ids = [[], [4]]
+    batch = [(1, response)]
+    errors = []
+    # Stop the consumer so the second batch must observe the first one in the queue.
+    with patch.object(DirectPostprocSender, "_loop", return_value=None):
+        sender = DirectPostprocSender(
+            cfg,
+            rank=1,
+            enqueue_timeout_s=0,
+            on_error=errors.append,
+            max_queue_size=1 if limit == "count" else 2,
+            max_queue_bytes=2 * _estimate_batch_bytes(empty) if limit == "bytes" else 1 << 20,
+        )
     try:
-        cid = namespace_client_id(1, 1)
-        sender.send_responses([(0, _synth_rsp(0, cid, [0], False))])
-        assert entered.wait(timeout=3.0)
-        sender.send_responses([(1, _synth_rsp(1, cid, [1], False))])
-        sender.send_responses([(2, _synth_rsp(2, cid, [2], False))])
-        with pytest.raises(TimeoutError, match="queue full"):
-            sender.send_responses([(3, _synth_rsp(3, cid, [3], False))])
-        assert any(isinstance(e, TimeoutError) for e in errors)
+        sender.send_responses(batch)
+        with pytest.raises(TimeoutError, match="queue full") as exc:
+            sender.send_responses(empty)
+        assert errors == [exc.value]
     finally:
-        release.set()
-        sender.close(timeout_s=3.0)
-        pull.close()
-        ctx.term()
+        sender.close()

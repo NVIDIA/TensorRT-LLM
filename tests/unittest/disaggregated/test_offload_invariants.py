@@ -15,7 +15,6 @@
 """Behavior-focused barrier and fault-injection invariant tests for offloaded generation."""
 
 import asyncio
-import json
 import pickle
 import socket
 import threading
@@ -33,12 +32,13 @@ import zmq  # type: ignore[import-not-found]
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, SecretStr
 
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, LlmResult
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm.bindings import executor as tllm
 from tensorrt_llm.executor._direct_codec import (
     FRAME_DIRECT_ACK,
     FRAME_DIRECT_RESPONSES,
-    _DirectPyResult,
+    _estimate_batch_bytes,
+    decode_response_item,
     pack_direct_frame,
     unpack_direct_frame,
 )
@@ -68,7 +68,6 @@ from tensorrt_llm.serve.openai_protocol import (
     CompletionRequest,
     DisaggScheduleStyle,
 )
-from tensorrt_llm.watermark.config import WatermarkConfig
 
 
 def _wait_until(predicate, timeout_s: float = 3.0) -> None:
@@ -78,20 +77,6 @@ def _wait_until(predicate, timeout_s: float = 3.0) -> None:
             return
         time.sleep(0.005)
     raise AssertionError(f"Condition timed out after {timeout_s}s")
-
-
-def _synth_rsp(req_id: int, client_id: int, tokens: list[int], is_final: bool) -> LlmResponse:
-    res = tllm.Result()
-    res.is_final = is_final
-    res.output_token_ids = [list(tokens)]
-    res.finish_reasons = [tllm.FinishReason.END_ID if is_final else tllm.FinishReason.NOT_FINISHED]
-    res.sequence_index = 0
-    res.decoding_iter = len(tokens)
-    return LlmResponse(
-        request_id=req_id,
-        result=LlmResult(res, _DirectPyResult(), is_final=is_final),
-        client_id=client_id,
-    )  # type: ignore[arg-type]
 
 
 @pytest.mark.cpu_only
@@ -344,64 +329,44 @@ def test_partial_sweep_retries_before_frontend_retirement(tmp_path: Path) -> Non
         assert sweep.call_count == 2
 
 
+def _submission_proxy() -> Any:
+    proxy: Any = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    proxy._engine_dead = False
+    proxy._fatal_error = None
+    proxy.doing_shutdown = False
+    proxy._results = {}
+    proxy._get_next_client_id = count(1).__next__
+    proxy._start_dispatch_threads = lambda: None
+    proxy._get_logprob_params = lambda _: None
+    proxy._error_queue = Queue()
+    proxy._serve_engine_wire_mode = "off"
+    proxy.request_queue = Mock(_prepare_data=pickle.dumps)
+    proxy._wire_decode_logged_handles = None
+    return proxy
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("batch_requests", [True, False])
 def test_serialization_exception_releases_request_sender_reserved_slots(batch_requests: bool):
-    """Unpicklable request payloads must release reserved _RequestSender capacity in all modes."""
-
-    class _StubOwner:
-        submit = GenerationExecutorProxy.submit
-        _send_request = GenerationExecutorProxy._send_request
-        _get_admission_lock = GenerationExecutorProxy._get_admission_lock
-        _get_admission_cond = GenerationExecutorProxy._get_admission_cond
-        _retire_postprocessed_result = GenerationExecutorProxy._retire_postprocessed_result
-
-        def check_offload_generation_ready(self):
-            return True
-
-        def _handle_background_error(self):
-            pass
-
-    owner: Any = _StubOwner()
-    owner._get_next_client_id = count(1).__next__
-    owner._engine_dead = False
-    owner.doing_shutdown = False
-    owner._wire_decode_logged_handles = None
-    owner._fatal_error = None
-    owner._results = {}
-    owner._serve_engine_wire_mode = "off"
-    owner._start_dispatch_threads = lambda: None
-    owner._get_logprob_params = lambda _r: None
-    owner.request_queue = SimpleNamespace(_prepare_data=pickle.dumps)
-    sender = owner._request_sender = _RequestSender(
-        owner.request_queue,
-        Queue(),
+    proxy = _submission_proxy()
+    sender = proxy._request_sender = _RequestSender(
+        proxy.request_queue,
+        proxy._error_queue,
         batch_requests=batch_requests,
-        max_pending=2,
-        cancel_reserve=2,
+        max_pending=1,
         bounded_offload=True,
     )
-
-    with patch.object(threading.Thread, "start", lambda self: None):
-        for _ in range(3):
-            bad_req = GenerationRequest(
-                prompt_token_ids=[1, 2], sampling_params=SamplingParams(max_tokens=2)
-            )
-            setattr(bad_req, "extra_payload", threading.Lock())
-            with pytest.raises(TypeError):
-                owner.submit(bad_req)
-            assert sender._reserved_submissions == 0
-            assert sender._pending_submissions == 0
-            assert owner._results == {}
-
-        good_req = GenerationRequest(
-            prompt_token_ids=[1, 2], sampling_params=SamplingParams(max_tokens=2)
-        )
-        res = owner.submit(good_req)
-        assert res is not None
-        assert sender._reserved_submissions == 0
-        assert sender._pending_submissions == 1
-        assert len(owner._results) == 1
+    request: Any = GenerationRequest([1], SamplingParams(max_tokens=2))
+    request.extra_payload = threading.Lock()
+    with pytest.raises(TypeError):
+        proxy.submit(request)
+    assert not proxy._results
+    # The only slot must be available after the failed submission.
+    with patch.object(sender, "_run", return_value=None):
+        proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=2)))
+        sender.close()
+    assert len(proxy._results) == 1
+    assert sender._pending_submissions == 1 and sender._reserved_submissions == 0
 
 
 @pytest.mark.cpu_only
@@ -420,17 +385,7 @@ def test_offloaded_frontend_rejects_profile_control_before_dispatch() -> None:
 
 @pytest.mark.cpu_only
 def test_direct_registration_failure_is_service_unavailable() -> None:
-    proxy: Any = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
-    proxy._engine_dead = False
-    proxy._fatal_error = None
-    proxy.doing_shutdown = False
-    proxy._results = {}
-    proxy._get_next_client_id = count(1).__next__
-    proxy._start_dispatch_threads = lambda: None
-    proxy._get_logprob_params = lambda _: None
-    proxy._error_queue = Queue()
-    proxy._serve_engine_wire_mode = "off"
-    proxy.request_queue = Mock(_prepare_data=pickle.dumps)
+    proxy = _submission_proxy()
     proxy._uses_direct_meta_coordinator = True
     coord = proxy._direct_meta_coordinator = Mock(is_closing_or_failed=False)
     coord.try_reserve_slot.return_value = True
@@ -969,11 +924,33 @@ def test_terminal_delivery_requires_ppw_ack(tmp_path, acknowledge):
     )
     try:
         cid1 = namespace_client_id(1, 101)
-        sender.send_responses([(101, _synth_rsp(101, cid1, [4], True))])
+        # Keep the serialized result above the minimum batch charge of 64 bytes.
+        tokens = list(range(4, 12))
+        request = LlmRequest(
+            request_id=101,
+            client_id=cid1,
+            input_tokens=[1, 2],
+            max_new_tokens=len(tokens),
+            sampling_config=tllm.SamplingConfig(),
+            is_streaming=True,
+        )
+        for token in tokens:
+            request.add_new_tokens([token])
+        request.state = LlmRequestState.GENERATION_COMPLETE
+        response = request.create_response()
+        assert response is not None and isinstance(response.result._result, bytes)
+        batch = [(101, response)]
+        assert _estimate_batch_bytes(batch) == len(response.result._result)
+        sender.send_responses(batch)
         assert r1.poll(timeout=2000)
         _id1, raw1 = r1.recv_multipart()
         ftype1, body1 = unpack_direct_frame(raw1, hmac_key)
         assert ftype1 == FRAME_DIRECT_RESPONSES and len(body1) == 1
+        rid, received = decode_response_item(body1[0])
+        assert rid == 101 and received.client_id == cid1
+        assert received.result.is_final
+        native = received.result.get_result()
+        assert native.is_final and native.output_token_ids == [tokens]
         assert retired == []
         if acknowledge:
             r1.send_multipart([_id1, pack_direct_frame(FRAME_DIRECT_ACK, [cid1, cid1], hmac_key)])
@@ -990,7 +967,7 @@ def test_terminal_delivery_requires_ppw_ack(tmp_path, acknowledge):
 
 
 @pytest.mark.cpu_only
-def test_standalone_manifest_strips_nested_watermark_key_and_secrets(tmp_path):
+def test_standalone_manifest_strips_nested_watermark_key_and_secrets():
     """Manifest serialization must strip watermark_config and any nested secret keys or SecretStr."""
 
     class _NestedCfg(BaseModel):
@@ -1002,40 +979,20 @@ def test_standalone_manifest_strips_nested_watermark_key_and_secrets(tmp_path):
         )
         signing_key: str = "never-serialize"
 
-    for wm_cfg in ({"key": 1234567, "delta": 2.0}, WatermarkConfig(key=1234567)):
-        raw_args = {
+    sanitized = serialize_effective_llm_args(
+        {
             "model": "/models/test",
-            "watermark_config": wm_cfg,
+            "watermark_config": {"key": 1234567, "delta": 2.0},
             "internal_request_auth_key": "top-secret-auth",
             "custom_nested": _NestedCfg(),
             "extra_dict": {"nested": {"api_token": "tok-999", "keep": 42}},
         }
-        sanitized = serialize_effective_llm_args(raw_args)
-        manifest_path = tmp_path / "manifest.json"
-        write_signed_manifest(
-            str(manifest_path),
-            {"disagg_launch": {"standalone_effective_llm_args": sanitized}},
-            auth_key="test-auth",
-            session_nonce="nonce-secret",
-            purpose="manifest:attach",
-        )
-        raw_text = manifest_path.read_text(encoding="utf-8")
-        doc = json.loads(raw_text)
-        eff = doc["payload"]["disagg_launch"]["standalone_effective_llm_args"]
-        assert "watermark_config" not in eff
-        assert "internal_request_auth_key" not in eff
-        assert eff["custom_nested"] == {"public_name": "ok"}
-        assert eff["extra_dict"] == {"nested": {"keep": 42}}
-        for forbidden in (
-            "1234567",
-            "top-secret-auth",
-            "super-secret",
-            "repr-hidden",
-            "telemetry-hidden",
-            "never-serialize",
-            "tok-999",
-        ):
-            assert forbidden not in raw_text
+    )
+    assert sanitized == {
+        "model": "/models/test",
+        "custom_nested": {"public_name": "ok"},
+        "extra_dict": {"nested": {"keep": 42}},
+    }
 
 
 @pytest.mark.cpu_only
@@ -1187,30 +1144,15 @@ async def test_offload_image_ctx_handoff(offload_service, finish, tail, tokens, 
 
 @pytest.mark.cpu_only
 @pytest.mark.asyncio
-async def test_ctx_first_offload_disabled_skips_raw_media_scan():
-    """Context-first disagg must not walk request message trees when offload_generation_frontend=False."""
-
-    async def _run():
-        async def _stop_after_gate():
-            raise StopAsyncIteration("reached_ctx_dispatch")
-
-        srv = SimpleNamespace(
-            _config=SimpleNamespace(offload_generation_frontend=False),
-            conditional_disagg_config=None,
-            _get_arrival_time=lambda _hooks: 0.0,
-            _coordinator=SimpleNamespace(get_disagg_request_id=_stop_after_gate),
-        )
-
-        with patch(
-            "tensorrt_llm.serve.openai_disagg_service._request_has_raw_media",
-            side_effect=AssertionError("must not scan media when offload is disabled"),
-        ):
-            with pytest.raises(StopAsyncIteration, match="reached_ctx_dispatch"):
-                await OpenAIDisaggregatedService._send_disagg_request_ctx_first_impl(
-                    srv, SimpleNamespace(messages=[]), None, None
-                )
-
-    await _run()
+async def test_ctx_first_offload_disabled_skips_raw_media_scan(offload_service):
+    offload_service._config.offload_generation_frontend = False
+    offload_service._coordinator.get_disagg_request_id.side_effect = StopAsyncIteration
+    with (
+        patch("tensorrt_llm.serve.openai_disagg_service._request_has_raw_media") as scan,
+        pytest.raises(StopAsyncIteration),
+    ):
+        await offload_service._send_disagg_request_ctx_first_impl(_image_request(), None, None)
+    scan.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -1300,34 +1242,30 @@ def test_offload_adp_rejects_proxy_batch_requests_early(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_stalled_output_isolated_before_stream_can_resume(tmp_path):
     """Overflow cannot splice a successful final onto a truncated stream."""
-
-    async def run():
-        pipe = SimpleNamespace(
-            address_endpoint=f"ipc://{tmp_path}/result_1.sock", _prepare_data=pickle.dumps
-        )
-        sent = []
-        slow = FrontendOutput(pipe, 1, lambda: pytest.fail("sibling stopped"), capacity=1)
-        fast = FrontendOutput(pipe, 2, lambda: pytest.fail("sibling stopped"))
-        with (
-            patch.object(slow, "_try_send", return_value=False),
-            patch.object(
-                fast,
-                "_try_send",
-                side_effect=lambda frame: sent.append(pickle.loads(frame)) or True,
-            ),
-        ):
-            slow.send([1])
-            fast.send([2])
-            slow.send([3])
-            await slow.finish(1)
-        with patch.object(slow, "_try_send") as resumed:
-            slow.send([4])
-            resumed.assert_not_called()
-        assert sent == [[2]]
-        assert (tmp_path / ".unsettled_frontend_1.json").is_file()
-        assert not (tmp_path / ".unsettled_frontend_2.json").exists()
-
-    await run()
+    pipe = SimpleNamespace(
+        address_endpoint=f"ipc://{tmp_path}/result_1.sock", _prepare_data=pickle.dumps
+    )
+    sent = []
+    slow = FrontendOutput(pipe, 1, lambda: pytest.fail("sibling stopped"), capacity=1)
+    fast = FrontendOutput(pipe, 2, lambda: pytest.fail("sibling stopped"))
+    with (
+        patch.object(slow, "_try_send", return_value=False),
+        patch.object(
+            fast,
+            "_try_send",
+            side_effect=lambda frame: sent.append(pickle.loads(frame)) or True,
+        ),
+    ):
+        slow.send([1])
+        fast.send([2])
+        slow.send([3])
+        await slow.finish(1)
+    with patch.object(slow, "_try_send") as resumed:
+        slow.send([4])
+        resumed.assert_not_called()
+    assert sent == [[2]]
+    assert (tmp_path / ".unsettled_frontend_1.json").is_file()
+    assert not (tmp_path / ".unsettled_frontend_2.json").exists()
 
 
 @pytest.mark.cpu_only

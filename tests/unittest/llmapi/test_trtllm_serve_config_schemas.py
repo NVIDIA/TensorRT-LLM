@@ -76,6 +76,15 @@ _COLD_PAGE_FORMAT_CASES = [
 ]
 
 
+_OFFLOAD_GEN = {
+    "urls": ["10.0.0.2:8002"],
+    "num_serve_frontends": 2,
+    "num_postprocess_workers": 1,
+}
+_OFFLOAD_ROOT = {"offload_generation_frontend": True, "internal_request_auth_key": "k"}
+_STANDALONE_OFFLOAD = {"offload_generation_frontend_disagg_config": "/shared/disagg.yaml"}
+
+
 @pytest.mark.parametrize(
     ("filename", "config", "valid"),
     [
@@ -223,19 +232,7 @@ _COLD_PAGE_FORMAT_CASES = [
             {"multimodal_config": {"vision_gpu_normalize": False}},
             True,
         ),
-        (
-            generator.DISAGG_SCHEMA,
-            {
-                "offload_generation_frontend": True,
-                "internal_request_auth_key": "k",
-                "generation_servers": {
-                    "urls": ["10.0.0.2:8002"],
-                    "num_serve_frontends": 2,
-                    "num_postprocess_workers": 1,
-                },
-            },
-            True,
-        ),
+        (generator.DISAGG_SCHEMA, {**_OFFLOAD_ROOT, "generation_servers": _OFFLOAD_GEN}, True),
         (
             generator.DISAGG_SCHEMA,
             {
@@ -243,7 +240,7 @@ _COLD_PAGE_FORMAT_CASES = [
                 "num_serve_frontends": 2,
                 "num_postprocess_workers": 1,
                 "generation_servers": {
-                    "urls": ["10.0.0.2:8002"],
+                    "urls": _OFFLOAD_GEN["urls"],
                     "internal_request_auth_key": "k",
                 },
             },
@@ -252,69 +249,29 @@ _COLD_PAGE_FORMAT_CASES = [
         (
             generator.DISAGG_SCHEMA,
             {
-                "offload_generation_frontend": True,
-                "internal_request_auth_key": "k",
-                "generation_servers": {
-                    "urls": ["10.0.0.2:8002", "10.0.0.3:8003"],
-                    "num_serve_frontends": 2,
-                    "num_postprocess_workers": 1,
-                },
+                **_OFFLOAD_ROOT,
+                "generation_servers": {**_OFFLOAD_GEN, "urls": ["10.0.0.2:8002", "10.0.0.3:8003"]},
             },
             False,
         ),
         (
             generator.DISAGG_SCHEMA,
-            {
-                "offload_generation_frontend": True,
-                "internal_request_auth_key": "k",
-                "generation_servers": {"urls": ["10.0.0.2:8002"]},
-            },
+            {"offload_generation_frontend": True, "generation_servers": _OFFLOAD_GEN},
             False,
         ),
-        (
-            generator.DISAGG_SCHEMA,
-            {
-                "offload_generation_frontend": True,
-                "generation_servers": {
-                    "urls": ["10.0.0.2:8002"],
-                    "num_serve_frontends": 2,
-                    "num_postprocess_workers": 1,
-                },
-            },
-            False,
-        ),
-        (generator.DISAGG_SCHEMA, {"offload_generation_frontend": True}, False),
         (generator.DISAGG_SCHEMA, {"offload_generation_frontend": "yes"}, False),
         (generator.DISAGG_SCHEMA, {"offload_generation_frontend_port": 0}, False),
+        (generator.SERVE_SCHEMA, _STANDALONE_OFFLOAD, True),
         (
             generator.SERVE_SCHEMA,
-            {"offload_generation_frontend_disagg_config": "/shared/disagg.yaml"},
+            {**_STANDALONE_OFFLOAD, "offload_generation_frontend_instance_idx": 0},
             True,
         ),
+        (generator.SERVE_SCHEMA, {"offload_generation_frontend_disagg_config": ""}, False),
+        (generator.SERVE_SCHEMA, {"offload_generation_frontend_instance_idx": 0}, False),
         (
             generator.SERVE_SCHEMA,
-            {
-                "offload_generation_frontend_disagg_config": "/shared/disagg.yaml",
-                "offload_generation_frontend_instance_idx": 0,
-            },
-            True,
-        ),
-        (
-            generator.SERVE_SCHEMA,
-            {"offload_generation_frontend_disagg_config": ""},
-            False,
-        ),
-        (
-            generator.SERVE_SCHEMA,
-            {"offload_generation_frontend_instance_idx": 0},
-            False,
-        ),
-        (
-            generator.SERVE_SCHEMA,
-            {
-                "offload_generation_frontend_disagg_config": "/shared/disagg.yaml",
-                "offload_generation_frontend_instance_idx": -1,
-            },
+            {**_STANDALONE_OFFLOAD, "offload_generation_frontend_instance_idx": -1},
             False,
         ),
         (
@@ -1003,6 +960,14 @@ def test_config_validation(
     assert (not errors) == valid, [error.message for error in errors]
 
 
+@pytest.mark.parametrize("missing", ["num_serve_frontends", "num_postprocess_workers"])
+def test_offload_requires_each_gen_count(schemas: dict[str, dict], missing: str) -> None:
+    gen = _OFFLOAD_GEN.copy()
+    del gen[missing]
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    assert not validator.is_valid({**_OFFLOAD_ROOT, "generation_servers": gen})
+
+
 @pytest.mark.parametrize(
     "setting",
     [
@@ -1012,15 +977,7 @@ def test_config_validation(
     ],
 )
 def test_offload_inherited_gen_constraints(schemas: dict[str, dict], setting: dict) -> None:
-    config = {
-        **setting,
-        "internal_request_auth_key": "k",
-        "generation_servers": {
-            "urls": ["10.0.0.2:8002"],
-            "num_serve_frontends": 2,
-            "num_postprocess_workers": 1,
-        },
-    }
+    config = {**setting, "internal_request_auth_key": "k", "generation_servers": _OFFLOAD_GEN}
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     assert validator.is_valid(config)
     assert not validator.is_valid({**config, "offload_generation_frontend": True})
