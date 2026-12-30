@@ -283,6 +283,7 @@ def test_encode_cuda_graph_and_return_raw_logits(bert_encode_llm_cuda_graph):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.cpu_only
 class TestEncodeExtraInputSpec:
     """Validation of the user-facing spec class. Pure Pydantic; no model load."""
 

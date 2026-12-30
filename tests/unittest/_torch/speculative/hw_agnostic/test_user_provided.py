@@ -41,6 +41,7 @@ def _make_sampling_params() -> SamplingParams:
 
 
 # User-provided drafters do not support overlap scheduling (support_overlap_scheduler() excludes them).
+@pytest.mark.post_merge
 @pytest.mark.parametrize("attn_backend", ["TRTLLM", "FLASHINFER"])
 def test_llama_user_provided(attn_backend: str) -> None:
     """Verify user-provided drafter parity (eager + CUDA graph for TRTLLM, eager for FLASHINFER)."""

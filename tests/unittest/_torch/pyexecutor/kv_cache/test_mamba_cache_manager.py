@@ -8981,6 +8981,7 @@ def test_v2_hybrid_dynamic_tree_promotes_accepted_leaf_state(monkeypatch):
     )
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 @pytest.mark.parametrize(
     "mamba_ssm_cache_dtype",
@@ -9017,6 +9018,7 @@ def test_cpp_hybrid_passes_per_window_pool_dtypes_for_nvfp4_kv_cache(
     assert torch.equal(mgr.kv_cache_pool_pointers[1, :, 1], compact_scale_pointers[0])
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_merges_compact_scale_rows_with_unmanaged_layers():
     mgr = _build_hybrid_with_mamba_layer(
@@ -9040,6 +9042,7 @@ def test_cpp_hybrid_merges_compact_scale_rows_with_unmanaged_layers():
     assert torch.equal(mgr.kv_cache_pool_pointers[1, :, 1], compact_scale_pointers[0])
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_recurrent_pool_reserves_cuda_graph_padding_slot():
     """Without spec decoding, the recurrent-state snapshot pool must
@@ -9056,6 +9059,7 @@ def test_cpp_hybrid_recurrent_pool_reserves_cuda_graph_padding_slot():
     )
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_recurrent_pool_reserves_draft_len_sentinel_slots():
     """With spec decoding, CUDAGraphRunner._get_padded_batch issues a
@@ -9129,6 +9133,7 @@ _skip_under_ray = pytest.mark.skipif(
 )
 
 
+@pytest.mark.post_merge
 @_skip_under_ray
 @skip_no_cuda
 @pytest.mark.parametrize("pp_size", [2, 4])
@@ -9154,6 +9159,7 @@ def test_cpp_hybrid_recurrent_pool_scales_with_pp_size(pp_size):
     )
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_recurrent_pool_floor_with_block_reuse():
     """With block reuse enabled, the block-reuse branch must not drop the
@@ -9178,6 +9184,7 @@ def test_cpp_hybrid_recurrent_pool_floor_with_block_reuse():
     )
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_dry_run_recurrent_pool_additive_with_block_reuse():
     """Dry-run path (is_estimating_kv_cache=True) under block reuse must
@@ -9273,6 +9280,7 @@ def _build_zero_mamba_hybrid(
     return mgr
 
 
+@pytest.mark.post_merge
 @skip_no_cuda
 def test_cpp_hybrid_zero_local_mamba_layers():
     """End-to-end: real parent KVCacheManager + real early-exit. Verifies

@@ -17,6 +17,8 @@ import pytest
 
 from tensorrt_llm.conversation_params import ConversationParams
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test_conversation_params_normalizes_conversation_id():
     params = ConversationParams(conversation_id=" body-id ")

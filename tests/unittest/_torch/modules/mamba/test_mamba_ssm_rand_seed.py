@@ -200,6 +200,7 @@ def _build_cpp_hybrid(*, spec_config, use_replay: bool, sr: bool, max_batch_size
     )
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_cpp_hybrid_non_replay_mtp_layer_cache_carries_rand_seed():
     """Regression: CppMambaHybridCacheManager.mamba_layer_cache() with
@@ -226,6 +227,7 @@ def test_cpp_hybrid_non_replay_mtp_layer_cache_carries_rand_seed():
     assert layer_cache.old_x is None
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_cpp_hybrid_replay_mtp_layer_cache_still_carries_rand_seed():
     """Backward-compat: the replay branch must keep forwarding the seed

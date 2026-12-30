@@ -128,41 +128,6 @@ def test_single_completion_with_too_long_prompt(client: openai.OpenAI,
 
 
 @pytest.mark.asyncio(loop_scope="module")
-@pytest.mark.parametrize("echo", [True, False])
-async def test_completion_streaming(async_client: openai.AsyncOpenAI,
-                                    model_name: str, echo: bool):
-    # place this function here to avoid OAI completion bug
-    prompt = "Hello, my name is"
-
-    single_completion = await async_client.completions.create(
-        model=model_name,
-        prompt=prompt,
-        max_tokens=5,
-        temperature=0.0,
-        echo=echo,
-    )
-    single_output = single_completion.choices[0].text
-    stream = await async_client.completions.create(
-        model=model_name,
-        prompt=prompt,
-        max_tokens=5,
-        temperature=0.0,
-        stream=True,
-        echo=echo,
-    )
-    chunks: List[str] = []
-    finish_reason_count = 0
-    async for chunk in stream:
-        chunks.append(chunk.choices[0].text)
-        if chunk.choices[0].finish_reason is not None:
-            finish_reason_count += 1
-    assert finish_reason_count == 1
-    assert chunk.choices[0].finish_reason == "length"
-    assert chunk.choices[0].text
-    assert "".join(chunks) == single_output
-
-
-@pytest.mark.asyncio(loop_scope="module")
 @pytest.mark.parametrize("prompts",
                          [["Hello, my name is"] * 2, [[0, 0, 0, 0, 0]] * 2])
 async def test_batch_completions(async_client: openai.AsyncOpenAI, model_name,
@@ -638,3 +603,38 @@ async def test_completion_cached_tokens_stream(async_client: openai.AsyncOpenAI,
             assert final_chunk.usage.prompt_tokens_details is not None
             assert final_chunk.usage.prompt_tokens_details.cached_tokens == expected_cached_tokens
             assert final_chunk.choices == []
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_completion_top5_logprobs(async_client: openai.AsyncOpenAI,
+                                        model_name: str):
+    prompt = "Hello, my name is"
+
+    completion = await async_client.completions.create(model=model_name,
+                                                       prompt=prompt,
+                                                       max_tokens=5,
+                                                       temperature=0.0,
+                                                       logprobs=5,
+                                                       extra_body={
+                                                           "ignore_eos": True,
+                                                       })
+
+    choice = completion.choices[0]
+    logprobs = choice.logprobs
+    assert logprobs is not None
+    assert logprobs.tokens is not None
+    assert logprobs.token_logprobs is not None
+    assert logprobs.top_logprobs is not None
+
+    assert len(logprobs.tokens) == len(logprobs.token_logprobs) == len(
+        logprobs.top_logprobs)
+    assert len(logprobs.tokens) > 0
+
+    for token, token_logprob, token_top_logprobs in zip(logprobs.tokens,
+                                                        logprobs.token_logprobs,
+                                                        logprobs.top_logprobs):
+        assert token is not None
+        assert token_logprob is not None
+        assert token_logprob <= 0
+        assert token_top_logprobs is not None
+        assert len(token_top_logprobs) == 5

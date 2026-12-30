@@ -37,6 +37,7 @@ def _make_sampling_params() -> SamplingParams:
 
 
 # NGram does not support overlap scheduling (support_overlap_scheduler() excludes it).
+@pytest.mark.post_merge
 @pytest.mark.parametrize("attn_backend", ["TRTLLM", "FLASHINFER"])
 @pytest.mark.high_cuda_memory
 def test_llama_ngram(attn_backend: str) -> None:
