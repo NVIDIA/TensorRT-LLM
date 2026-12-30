@@ -15,6 +15,7 @@
 """Behavior-focused barrier and fault-injection invariant tests for offloaded generation."""
 
 import asyncio
+import json
 import pickle
 import socket
 import threading
@@ -372,7 +373,7 @@ def _submission_proxy() -> Any:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("batch_requests", [True, False])
-def test_serialization_exception_releases_request_sender_reserved_slots(batch_requests: bool):
+def test_offload_submission_failure_preserves_sender_capacity(batch_requests: bool) -> None:
     proxy = _submission_proxy()
     sender = proxy._request_sender = _RequestSender(
         proxy.request_queue,
@@ -385,13 +386,52 @@ def test_serialization_exception_releases_request_sender_reserved_slots(batch_re
     request.extra_payload = threading.Lock()
     with pytest.raises(TypeError):
         proxy.submit(request)
-    assert not proxy._results
+    assert not proxy._results and sender._reserved_submissions == 0
+
+    def fail_result(*args, **kwargs) -> None:
+        assert sender._reserved_submissions == 1
+        raise RuntimeError("result creation failed")
+
+    with (
+        patch("tensorrt_llm.llmapi.engine_client.proxy.GenerationResult", side_effect=fail_result),
+        pytest.raises(RuntimeError, match="result creation failed"),
+    ):
+        proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=2)))
+    assert not proxy._results and sender._reserved_submissions == 0
     # The only slot must be available after the failed submission.
     with patch.object(sender, "_run", return_value=None):
-        proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=2)))
+        result = proxy.submit(GenerationRequest([1], SamplingParams(max_tokens=2)))
         sender.close()
-    assert len(proxy._results) == 1
+    assert proxy._results == {result.request_id: result}
     assert sender._pending_submissions == 1 and sender._reserved_submissions == 0
+    # The stubbed writer cannot deliver a terminal response.
+    proxy._retire_postprocessed_result(result.request_id, result)
+
+
+@pytest.mark.cpu_only
+def test_offload_sender_bounds_distinct_cancellations() -> None:
+    proxy = _submission_proxy()
+    proxy.request_queue.send_raw_noblock.return_value = True
+    sender = proxy._request_sender = _RequestSender(
+        proxy.request_queue, proxy._error_queue, bounded_offload=True, cancel_reserve=2
+    )
+    result = SimpleNamespace(request_id=3, queue=Queue())
+    proxy._results[3] = result
+    try:
+        # Keep the writer from draining the queue until all cancellations arrive.
+        with sender._cond:
+            proxy.abort_request(1)
+            proxy.abort_request(2)
+            proxy.abort_request(1)
+            with pytest.raises(RuntimeError, match="request queue is saturated"):
+                proxy.abort_request(3)
+            proxy._fail_offload_launcher_waiters([3], "PPW disconnected")
+            assert result.queue.get_nowait().should_abort
+            assert len(sender._pending) == 2
+            assert sender._pending_keys == {("cancel", 1), ("cancel", 2)}
+    finally:
+        sender.close(timeout=3)
+    assert not sender.is_alive() and not sender._pending_keys and proxy._error_queue.empty()
 
 
 @pytest.mark.cpu_only
@@ -991,9 +1031,9 @@ def test_standalone_manifest_strips_nested_watermark_key_and_secrets():
 
     class _NestedCfg(BaseModel):
         public_name: str = "ok"
-        nested_secret: SecretStr = Field(default=SecretStr("super-secret"))
+        label: SecretStr = Field(default=SecretStr("super-secret"))
         hidden_field: str = Field(default="repr-hidden", repr=False)
-        telemetry_secret: str = Field(
+        description: str = Field(
             default="telemetry-hidden", json_schema_extra={"telemetry": {"exclude": True}}
         )
         signing_key: str = "never-serialize"
@@ -1103,7 +1143,26 @@ async def test_offload_rejects_nonportable_prefill(
 @pytest.mark.cpu_only
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reuse", [True, False])
-async def test_offload_fleet_image_admission(offload_service, reuse: bool) -> None:
+async def test_offload_fleet_image_admission(offload_service, reuse: bool, tmp_path: Path) -> None:
+    from test_common.serve.app_factory import AggConfig, isolated_serve_env
+
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(AggConfig(role=ServerRole.GENERATION))
+        generator = server.generator
+        generator._disaggregated_params = {}
+        generator._startup_metrics = {}
+        generator._executor.get_kv_cache_capacity = Mock(return_value={})
+        generator.args.kv_cache_config = (
+            KvCacheConfig(enable_block_reuse=False) if reuse else KvCacheConfig()
+        )
+        configured = json.loads((await server.get_server_info()).body)
+        assert configured["kv_cache_enable_block_reuse"] is (not reuse)
+        with patch.object(generator._executor, "_offload_block_reuse", reuse, create=True):
+            info = json.loads((await server.get_server_info()).body)
+        assert info["kv_cache_enable_block_reuse"] is reuse
+
     service = offload_service
     local = LoadBalancingRouter(ServerRole.GENERATION, [])
     router = CoordinatorDelegatingRouter("http://localhost", local, "generation")
@@ -1117,7 +1176,7 @@ async def test_offload_fleet_image_admission(offload_service, reuse: bool) -> No
     with patch.object(
         local,
         "_fetch_server_info",
-        side_effect=[RuntimeError(), {"kv_cache_enable_block_reuse": reuse}],
+        side_effect=[RuntimeError(), info],
     ) as fetch:
         with pytest.raises(ServerPreparationPending):
             await admit()

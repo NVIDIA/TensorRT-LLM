@@ -4799,8 +4799,10 @@ class OpenAIServer:
                     "kv_cache_hash_algo"] = get_effective_kv_cache_event_hash_algo(
                         kv_cache_config.kv_cache_event_hash_algo,
                         kv_cache_config.use_kv_cache_manager_v2)
-                content["kv_cache_enable_block_reuse"] = bool(
-                    kv_cache_config.enable_block_reuse)
+                # The GEN worker can disable reuse when it creates the KV cache.
+                reuse = getattr(executor, "_offload_block_reuse", None)
+                content["kv_cache_enable_block_reuse"] = (reuse if isinstance(
+                    reuse, bool) else bool(kv_cache_config.enable_block_reuse))
                 if kv_cache_config.tokens_per_block is not None:
                     content[
                         "tokens_per_block"] = kv_cache_config.tokens_per_block

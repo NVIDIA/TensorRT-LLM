@@ -1927,6 +1927,9 @@ def worker_main(
                             # Probe the PPW before admitting the first request.
                             worker.start()
                         offload_ready_ep = {
+                            "kv_cache_enable_block_reuse":
+                            getattr(worker.engine, "enable_kv_cache_reuse",
+                                    None),
                             "gen_ip":
                             offload_cfg.bind_ip,
                             "request_addr":

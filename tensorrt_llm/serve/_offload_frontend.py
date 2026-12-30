@@ -1404,6 +1404,7 @@ class OffloadGenFrontendManager:
                 "rpc_addr": att["rpc_addr"],
                 "rpc_hmac_key": keys.rpc.hex(),
                 "prompt_tail_tokens": att.get("prompt_tail_tokens", 0),
+                "kv_cache_enable_block_reuse": att.get("kv_cache_enable_block_reuse"),
             }
             if ppw_procs and direct_on:
                 d_addrs = [

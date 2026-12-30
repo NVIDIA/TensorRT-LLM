@@ -339,14 +339,13 @@ class _RequestSender:
                     self._pending) - self._pending_submissions
                 if (self._closed or
                     (is_submission and
-                     (self._submissions_closed or self._gen_disconnected))
-                        or (is_submission and not reserved_submission
-                            and self._max_pending is not None and
-                            (self._pending_submissions +
-                             self._reserved_submissions) >= self._max_pending)
-                        or (not is_submission and dedup_key is None
-                            and self._cancel_reserve is not None
-                            and pending_controls >= self._cancel_reserve)):
+                     (self._submissions_closed or self._gen_disconnected)) or
+                    (is_submission and not reserved_submission
+                     and self._max_pending is not None and
+                     (self._pending_submissions + self._reserved_submissions)
+                     >= self._max_pending) or
+                    (not is_submission and self._cancel_reserve is not None
+                     and pending_controls >= self._cancel_reserve)):
                     duplicate = False
                     dropped = True
                 else:
@@ -739,10 +738,12 @@ class _RequestSender:
                                and self._pending[0][2] is None
                                and (mon is None
                                     or self._pending[0][4] == is_submission)
-                               and isinstance(self._pending[0][0], bytes)):
+                               and not isinstance(self._pending[0][0],
+                                                  RawServeEngineFrame)
+                               and (not self._bounded_offload
+                                    or isinstance(self._pending[0][0], bytes))):
                             item_payload, item_on_drop, _ = (
                                 self._pop_pending())
-                            assert isinstance(item_payload, bytes)
                             batch.append(item_payload)
                             if item_on_drop is not None:
                                 batch_on_drops.append(item_on_drop)
@@ -1615,7 +1616,10 @@ class GenerationExecutorProxy(GenerationExecutor):
                         f"Incomplete offload READY endpoints; missing {missing_keys}"
                     ))
             self.rpc_addr = ep["rpc_addr"]
+            self._offload_block_reuse = ep.get("kv_cache_enable_block_reuse")
             self._offload_attach = {
+                "kv_cache_enable_block_reuse":
+                self._offload_block_reuse,
                 "mode":
                 "classic",
                 "offnode":
@@ -3476,16 +3480,17 @@ class GenerationExecutorProxy(GenerationExecutor):
                     to_fail.append((cid, res_obj))
         for cid, gen_result in to_fail:
             try:
-                self._send_request(CancellingRequest(cid))
-            except Exception:
-                pass
+                cancelled = self._send_request(CancellingRequest(cid))
+            except Exception as exc:
+                logger.warning(f"Failed to queue GEN cancel {cid}: {exc}")
+                cancelled = False
             self._fail_results_once(
                 [gen_result],
                 ErrorResponse(
                     cid,
                     OffloadNotReadyError(reason),
                     gen_result.request_id,
-                    should_abort=False,
+                    should_abort=not cancelled,
                 ),
                 use_postproc_pool=False,
             )
@@ -7276,6 +7281,9 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         # A supervised or classic attachment can also use a TCP endpoint.
         self._is_remote_offload_frontend = (not supervised and
                                             attach_info.get("offnode") is True)
+        if self._is_remote_offload_frontend:
+            self._offload_block_reuse = attach_info.get(
+                "kv_cache_enable_block_reuse")
         self._offload_ready_lock = threading.Lock()
         self._offload_ready_cached = False
         self._offload_ready_checked_at = 0.0
