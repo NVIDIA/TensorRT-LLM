@@ -45,7 +45,7 @@ shows the directories.
 | Target | A class in a ModelCore that runs the forward pass of one kind of step. Some older identifiers, such as `NoTarget`, `_WAIVED_ACCURACY_TARGETS` and "target" in test names, mean the ModelCore. |
 | Op | A subclass of `OpWrapper` that wraps a kernel call. The README calls it an operation. |
 | Kernel | GPU code other than a plain PyTorch operation: CuTe DSL or Triton code, usually in `kernels/`; C++/CUDA code in `csrc/`; shared TensorRT-LLM kernels anywhere in TensorRT-LLM, such as those called through `torch.ops.trtllm.*`; and kernels from libraries such as FlashInfer. |
-| `modeling_v2` | An LLM API option. `off`: use Modeling V1. `auto` (the default): use Modeling V2 when a ModelCore fits, otherwise Modeling V1. `require`: use Modeling V2, and fail when no ModelCore fits. |
+| `modeling_v2` | An LLM API option. `off`: disable Modeling V2. `auto` (the default): use Modeling V2 when a ModelCore fits. Otherwise, use Modeling V1 if available or report the refusal. `require`: use Modeling V2, and fail when no ModelCore fits. |
 | Speculative decoding | Each step predicts several tokens, the model verifies them, and the correct ones are accepted. MTP, Eagle3 and DFlash2 are some of its modes. |
 | Acceptance length | With speculative decoding on, the average number of tokens accepted per step. |
 | Modality | A kind of media input: image, video or audio. |
@@ -139,9 +139,11 @@ After load, a step only applies the choices fixed at load.
 **Code.** `_router_index.py` and `models/<family>/routing.py`.
 
 **Purpose.** Routing decides which ModelCore serves a deployment before any
-weights load. If none can serve it, `auto` uses Modeling V1 and `require`
-reports an error with the reason. The user does not discover an unsupported
-deployment halfway through loading or during serving.
+weights load. If routing declines the deployment, `auto` falls back to Modeling V1
+only if the architecture has a built-in implementation. For V2-only architectures,
+`auto` reports the refusal. `require` always reports a refusal as an error.
+The user learns why the deployment is unsupported before loading weights or
+serving requests.
 
 **Rules**
 

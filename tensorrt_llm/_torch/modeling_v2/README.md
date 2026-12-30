@@ -24,15 +24,14 @@ The `modeling_v2` LLM API option selects the implementation:
 
 | `modeling_v2` | Behavior |
 |---|---|
-| `off` | Use Modeling V1. No Modeling V2 routing or ModelCore code is loaded. |
-| `auto` (default) | Use a Modeling V2 ModelCore if one matches this deployment; otherwise use Modeling V1. |
+| `off` | Disable Modeling V2. Use Modeling V1 if available. |
+| `auto` (default) | Use a matching ModelCore. If routing declines the deployment, use Modeling V1 when available. Otherwise report the refusal. |
 | `require` | Use a Modeling V2 ModelCore, or raise an error that says why none matches. |
 
 Because `auto` is the default, a deployment that a ModelCore matches runs on
-Modeling V2 without any option set. Every other deployment runs on Modeling V1
-as before. ModelCores decorated with `@disable_v2_by_default` are the exception:
-under the default they are skipped, and a deployment uses them only when it
-sets `modeling_v2` to `auto` or `require` itself. See
+Modeling V2 without any option set. The default skips ModelCores decorated with
+`@disable_v2_by_default`. To use one, set `modeling_v2` to `auto` or `require`
+explicitly. See
 [Adding a family or a ModelCore](#adding-a-family-or-a-modelcore).
 
 Python API:
@@ -48,15 +47,15 @@ LLM(model, modeling_v2="require")
 modeling_v2: require
 ```
 
-To opt out and always use Modeling V1, set `modeling_v2="off"` in the Python
+To opt out of Modeling V2, set `modeling_v2="off"` in the Python
 API or `modeling_v2: "off"` in the configuration file. Quote it there: YAML
 reads a bare `off` as `false`, which the configuration rejects.
 
 Use `require` when you validate or benchmark a ModelCore, so the run cannot fall
 back to Modeling V1 without you noticing. A ModelCore can also read the mode with
-`resolved_mode()` when it is constructed. Under `auto`, its constructor can
-raise `NoTarget` to decline, and the engine then uses Modeling V1 for the
-whole model. Under `require`, the same `NoTarget` is an error.
+`resolved_mode()` when it is constructed. If its constructor raises `NoTarget`
+under `auto`, the engine tries the built-in implementation for the whole model.
+Under `require`, the same `NoTarget` is an error.
 
 ## Families, ModelCores and Targets
 
@@ -381,8 +380,11 @@ batch composition or prefill versus decode are handled inside the ModelCore,
 which picks a Target on each step.
 
 Check in `route` every requirement the ModelCore has, not only in the ModelCore's
-constructor. A configuration that `route` declines falls back to Modeling V1
-under `auto`; one that the constructor rejects with an assertion fails.
+constructor. Under `auto`, a refusal falls back to Modeling V1 only if a built-in
+implementation exists. A family with no built-in implementation declares
+`@routes(..., has_builtin=False)`. For these architectures, `auto` raises
+`NoTarget` with the reason for the refusal. A constructor assertion fails the
+load instead of triggering a fallback.
 
 Expert load balancing (EPLB) is checked for every ModelCore. When a deployment
 runs EPLB (`moe_config.load_balancer` is set, the architecture is in
@@ -927,9 +929,8 @@ also the place for optimizations specific to one model. Modeling V1 will eventua
 deprecated, as the models it supports are deprecated, but not now.
 
 Users keep using the LLM API and `trtllm-serve`. The `modeling_v2` option
-selects the implementation. It defaults to `auto`, which uses a Modeling V2
-ModelCore where one matches the deployment and Modeling V1 everywhere else. See
-[Using it](#using-it).
+selects the implementation. It defaults to `auto`. See [Using it](#using-it)
+for the fallback behavior.
 
 ### Is Modeling V2 a separate inference engine?
 
