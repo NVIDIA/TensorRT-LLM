@@ -6388,6 +6388,47 @@ def test_worker_over_egm_shares_a_failed_setup_before_raising(
     assert sent[-1] == (None, None)
 
 
+@pytest.mark.parametrize("nvlink", [True, False], ids=["nvlink", "off_nvlink"])
+def test_node_budget_counts_the_segment_the_donor_mounts(
+    store_config, fake_store, monkeypatch, nvlink
+):
+    """Over NVLink 1.5 GiB and 1 GiB per rank both mount 1 GiB and count so.
+
+    Off NVLink the budget counts the configured size, as before.
+    """
+    from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
+
+    gib = 1 << 30
+    counted = {}
+    for segment in (3 * gib // 2, gib):
+        budgets = []
+        set_pool_setting(store_config, global_segment_size=segment)
+        if nvlink:
+            set_pool_setting(store_config, protocol="nvlink")
+            for name in (*shd._EGM_ENV_SET, *shd._EGM_ENV_POP):
+                monkeypatch.setenv(name, "")
+                monkeypatch.delenv(name)
+            monkeypatch.setitem(shd._EGM_STATE, "clients", 0)
+            _fake_mooncake_store(
+                monkeypatch, ReplicateConfig=_ReplicateConfig, SoftPinAction=_SoftPinAction
+            )
+            monkeypatch.setattr(worker_module, "adopt_store_segment", lambda size, *a, **kw: size)
+            monkeypatch.setattr(worker_module, "record_segment", lambda *_a, **_kw: None)
+            monkeypatch.setattr(worker_module, "egm_lending_stopped", lambda: False)
+        monkeypatch.setattr(
+            worker_module,
+            "validate_node_budget",
+            lambda config, **_kw: budgets.append(config.global_segment_size),
+        )
+        with make_worker(fake_store):
+            pass
+        counted[segment] = budgets[0]
+    if nvlink:
+        assert counted == {3 * gib // 2: gib, gib: gib}
+    else:
+        assert counted == {3 * gib // 2: 3 * gib // 2, gib: gib}
+
+
 def test_worker_over_egm_counts_no_segment_once_lending_stopped(
     store_config, fake_store, monkeypatch, egm_env
 ):
