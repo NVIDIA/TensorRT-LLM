@@ -773,3 +773,38 @@ def test_kv_cache_sizing_reserves_the_context_score_bound() -> None:
             return _CustomBackend
 
     assert reserve("LlamaForCausalLM", "llama", modeling_v2_target=_CustomTarget) == 12345
+
+
+@pytest.mark.parametrize(
+    "local_heads,tokens,kernel_heads",
+    [(17, 16, 32), (17, 17, 64), (9, 32, 16), (9, 33, 64)],
+)
+def test_sm100_head_count_selection_follows_token_limit(
+    monkeypatch, local_heads, tokens, kernel_heads
+):
+    """SM100 keeps rounded-up small head counts only up to the per-head token limit."""
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import backend as glm_backend
+
+    seen_heads: list[int] = []
+
+    def fake_flash_mla_sparse_fwd(q_latent, kv_rows, topk_rows, scale, kv_lora_rank):
+        seen_heads.append(q_latent.shape[1])
+        return torch.zeros_like(q_latent), None, None
+
+    monkeypatch.setattr(glm_backend, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(glm_backend, "flash_mla_sparse_fwd", fake_flash_mla_sparse_fwd)
+
+    backend = object.__new__(GlmKpoolSparseAttention)
+    backend._kernel_topk_align = 64
+    backend._split_topk = False
+    backend.softmax_scale = 512**-0.5
+    backend.kv_lora_rank = 512
+
+    q_latent = torch.zeros(tokens, local_heads, 512, dtype=torch.bfloat16)
+    kv_rows = torch.zeros(4, 1, 512, dtype=torch.bfloat16)
+    topk_rows = torch.zeros(tokens, 8, dtype=torch.int32)
+
+    out = backend._dispatch_sparse_core(q_latent, kv_rows, topk_rows)
+
+    assert seen_heads == [kernel_heads]
+    assert out.shape == (tokens, local_heads, 512)
