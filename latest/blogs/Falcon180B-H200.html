@@ -26,9 +26,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -38,11 +38,11 @@
     <link rel="stylesheet" type="text/css" href="../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -59,9 +59,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'blogs/Falcon180B-H200';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -105,7 +105,8 @@
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../search.html"
@@ -120,7 +121,7 @@
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -179,15 +180,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -199,10 +200,10 @@
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -229,10 +230,10 @@
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -300,15 +301,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -407,7 +408,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -548,6 +549,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
@@ -587,6 +589,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -757,7 +760,7 @@ performantly.</p>
 step further by performing FP8 computation on Hopper GPUs instead of the
 standard FP16.</p>
 <p>Similar examples running Falcon-180B with quantization in TensorRT LLM are
-available in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842/examples/models/contrib/falcon">examples/models/contrib/falcon</a>.</p>
+available in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/examples/models/contrib/falcon">examples/models/contrib/falcon</a>.</p>
 </section>
 <section id="llama-70b-on-h200-up-to-6-7x-a100">
 <span id="llama-70b-on-h200-up-to-67x-a100"></span><h2>Llama-70B on H200 up to 6.7x A100<a class="headerlink" href="#llama-70b-on-h200-up-to-6-7x-a100" title="Link to this heading">#</a></h2>
@@ -844,7 +847,7 @@ NVIDIA GPUs.</p>
 <p>These improvements will be published in the <code class="docutils literal notranslate"><span class="pre">main</span></code> branch soon, and will be
 included in the v0.7 &amp; v0.8 releases.</p>
 <p>Similar examples running Llama-70B in TensorRT LLM are published in
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842/examples/models/core/llama">examples/models/core/llama</a>.</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/examples/models/core/llama">examples/models/core/llama</a>.</p>
 <p>For more information about H200, please see the <a class="reference internal" href="H200launch.html"><span class="std std-doc">H200 announcement blog</span></a>.</p>
 <p>Throughput is calculated as output tokens per second per gpu.
 <code class="docutils literal notranslate"><span class="pre">out_tps=output_seqlen*batch_size/total_latency/tp</span></code></p>
@@ -930,9 +933,9 @@ ISL = Input Sequence Length
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -1004,9 +1007,9 @@ ISL = Input Sequence Length
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

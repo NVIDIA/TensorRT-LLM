@@ -26,9 +26,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -38,11 +38,11 @@
     <link rel="stylesheet" type="text/css" href="../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -59,9 +59,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/multi-modality';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -105,7 +105,8 @@
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../search.html"
@@ -120,7 +121,7 @@
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -179,15 +180,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -199,10 +200,10 @@
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -229,10 +230,10 @@
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -300,15 +301,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -407,7 +408,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -548,6 +549,7 @@
 <li class="toctree-l1 current active"><a aria-current="page" class="current reference internal" href="#">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="quantization.html">Quantization</a></li>
@@ -587,6 +589,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -727,6 +730,61 @@ Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 <li><p><strong>Multimodal Encoder</strong>: Encodes the processed input into embeddings that are aligned with the LLM’s embedding space.</p></li>
 <li><p><strong>Integration with LLM Decoder</strong>: Fuses multimodal embeddings with text embeddings as the input to the LLM decoder.</p></li>
 </ul>
+</section>
+<section id="mixing-image-and-video-representations">
+<h2>Mixing image and video representations<a class="headerlink" href="#mixing-image-and-video-representations" title="Link to this heading">#</a></h2>
+<p>Images and videos in the same request can use different scales. For example,
+you can pass a floating-point image with a video decoded as <code class="docutils literal notranslate"><span class="pre">uint8</span></code>.
+For multiple images or multiple videos, mixing floating-point items with
+PIL images or <code class="docutils literal notranslate"><span class="pre">uint8</span></code> items in the same modality raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>
+regardless of KV block reuse. For videos supplied as frame lists, the check
+uses each video’s first frame. Individual models still determine which
+containers and channel layouts they accept.</p>
+<p>Gemma 3 and Gemma 4 use the image processor’s rescaling setting for PIL
+and NumPy images. With the default setting, supply these images in the
+0–255 range. Supply normalized floating-point tensors in the 0–1 range.</p>
+<p>The Qwen-VL fast image processor chooses rescaling per image by default. Set
+<code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs={&quot;images_kwargs&quot;:</span> <span class="pre">{&quot;do_rescale&quot;:</span> <span class="pre">True}}</span></code> for a floating
+NumPy image whose values fit in <code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">1]</span></code> but represent byte-scale pixels. For
+video, Qwen-VL can choose a single rescale setting for multiple clips. The
+item digest includes the resolved setting, so a clip processed at a different
+scale gets a different cache key.</p>
+<p>Some processors infer channel order or input scale from the first image or
+clip. For example, a 3 × 3 RGB video can be read as either channel-first or
+channel-last. When containers or channel conventions differ within a modality,
+the digest includes the first convention and the conventions present. In
+these batches an item can receive a new key even when its pixels match its
+standalone output.</p>
+<p>Qwen3-VL and Cosmos3 select frames for each video independently.
+The cache key includes the source timing and sampling options for each clip.
+For clips that you already sampled, set
+<code class="docutils literal notranslate"><span class="pre">mm_processor_kwargs={&quot;do_sample_frames&quot;:</span> <span class="pre">False}</span></code>.</p>
+<p>Kimi K2.5 matches the items of a request with a video to the markers in its
+prompt. The prompt marks every image and video, or none of them; a request
+with videos only may also mark just its first videos, and the others then
+follow the last marker as in a prompt without markers. An image has
+the framed marker that the chat template writes,
+<code class="docutils literal notranslate"><span class="pre">&lt;|media_begin|&gt;image&lt;|media_content|&gt;&lt;|media_pad|&gt;&lt;|media_end|&gt;</span></code>, and a video
+has the model’s video placeholder. The shared marker
+<code class="docutils literal notranslate"><span class="pre">&lt;|media_begin|&gt;&lt;|media_pad|&gt;&lt;|media_end|&gt;</span></code>, which <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> writes for
+both, takes its modality from <code class="docutils literal notranslate"><span class="pre">mm_item_order</span></code>; without an item order it is an
+image when the request has images and a video otherwise. The markers must
+follow <code class="docutils literal notranslate"><span class="pre">mm_item_order</span></code> when the request gives one; otherwise the markers set
+the order. A prompt without these markers is used as written: it must hold one
+<code class="docutils literal notranslate"><span class="pre">&lt;|media_pad|&gt;</span></code> per image and per video chunk, and a request with both images
+and videos must give <code class="docutils literal notranslate"><span class="pre">mm_item_order</span></code>. A request whose markers and items
+disagree is rejected.</p>
+<p>Nemotron-H dynamic tiling divides the available token budget among the
+images. Adding an image can change another image’s target size. The cache
+key includes the chosen size.</p>
+<p>The Python API decodes image file paths, HTTP(S) URLs, base64 data URLs and
+base64 strings that name no file with the server image loader. For RGB output
+it preserves the stored
+orientation and composites RGBA transparency onto white. <code class="docutils literal notranslate"><span class="pre">load_image</span></code> and
+<code class="docutils literal notranslate"><span class="pre">load_video</span></code> return editable media. A video from <code class="docutils literal notranslate"><span class="pre">load_video</span></code> carries
+a digest of its source file in <code class="docutils literal notranslate"><span class="pre">raw_bytes_hash</span></code>, and its cache key uses
+that digest and the sampling metadata instead of the frames. Set
+<code class="docutils literal notranslate"><span class="pre">raw_bytes_hash</span></code> to <code class="docutils literal notranslate"><span class="pre">None</span></code> after editing the frames.</p>
 </section>
 <section id="optimizations">
 <h2>Optimizations<a class="headerlink" href="#optimizations" title="Link to this heading">#</a></h2>
@@ -918,7 +976,9 @@ Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 after the <code class="docutils literal notranslate"><span class="pre">&lt;nemo:img&gt;</span></code> placeholder.
 The processor uses <a class="reference internal" href="#optional-dependencies">OpenCV</a> to resize images and video frames,
 so image requests for this model need that package too.</p>
-<p>For video, checkpoints with a single-frame video processor (<code class="docutils literal notranslate"><span class="pre">video_temporal_patch_size</span> <span class="pre">==</span> <span class="pre">1</span></code>) support the chat template with a video content item.
+<p>For video, checkpoints that set <code class="docutils literal notranslate"><span class="pre">video_temporal_patch_size</span></code> in <code class="docutils literal notranslate"><span class="pre">config.json</span></code> support the chat template with a video content item.
+When this value <code class="docutils literal notranslate"><span class="pre">T</span></code> is greater than 1, the model packs <code class="docutils literal notranslate"><span class="pre">T</span></code> consecutive frames into one tubelet (repeating the last frame if the final tubelet is incomplete), and each tubelet uses one frame’s visual tokens.
+A checkpoint with <code class="docutils literal notranslate"><span class="pre">T</span> <span class="pre">&gt;</span> <span class="pre">1</span></code> must contain <code class="docutils literal notranslate"><span class="pre">model.video_patch_conv.weight</span></code> and must not set <code class="docutils literal notranslate"><span class="pre">separate_video_embedder</span></code> to <code class="docutils literal notranslate"><span class="pre">false</span></code>.
 When decoding video files or paths without caller-supplied sampling overrides, TensorRT-LLM samples video frames uniformly (by default, 2 FPS and up to 64 frames).
 The model adds timestamps from the source frame indices to the prompt. Set
 <code class="docutils literal notranslate"><span class="pre">multimodal_config.video_pruning_rate</span></code> to <code class="docutils literal notranslate"><span class="pre">0.0</span></code> to keep all visual tokens or
@@ -943,7 +1003,7 @@ for processor metadata, payload selection, model hooks, and encoder/prefill hand
 <p>The following examples demonstrate how to use TensorRT LLM’s multimodal support in various scenarios, including quick run examples, serving endpoints, and performance benchmarking.</p>
 <section id="quick-start">
 <h3>Quick start<a class="headerlink" href="#quick-start" title="Link to this heading">#</a></h3>
-<p>Quickly try out TensorRT LLM’s multimodal support using our <code class="docutils literal notranslate"><span class="pre">LLM-API</span></code> and a ready-to-run <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842/examples/llm-api/quickstart_multimodal.py">example</a>. The script imports helpers from its sibling file <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842/examples/llm-api/quickstart_advanced.py"><code class="docutils literal notranslate"><span class="pre">quickstart_advanced.py</span></code></a>, so run it from a checkout of the <code class="docutils literal notranslate"><span class="pre">examples/llm-api/</span></code> directory rather than as a single downloaded file:</p>
+<p>Quickly try out TensorRT LLM’s multimodal support using our <code class="docutils literal notranslate"><span class="pre">LLM-API</span></code> and a ready-to-run <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/examples/llm-api/quickstart_multimodal.py">example</a>. The script imports helpers from its sibling file <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/examples/llm-api/quickstart_advanced.py"><code class="docutils literal notranslate"><span class="pre">quickstart_advanced.py</span></code></a>, so run it from a checkout of the <code class="docutils literal notranslate"><span class="pre">examples/llm-api/</span></code> directory rather than as a single downloaded file:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Get the examples directory first; quickstart_multimodal.py imports from</span>
 <span class="c1"># quickstart_advanced.py next to it.</span>
 git<span class="w"> </span>clone<span class="w"> </span>--depth<span class="w"> </span><span class="m">1</span><span class="w"> </span>https://github.com/NVIDIA/TensorRT-LLM.git
@@ -958,7 +1018,7 @@ python3<span class="w"> </span>quickstart_multimodal.py<span class="w"> </span>-
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>trtllm-serve<span class="w"> </span>Qwen/Qwen2-VL-7B-Instruct<span class="w">  </span>--backend<span class="w"> </span>pytorch
 </pre></div>
 </div>
-<p>You can then send OpenAI-compatible requests, such as via curl or API clients, to the server endpoint. See <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842/examples/serve/curl_chat_client_for_multimodal.sh">curl chat client for multimodal script</a> as an example.</p>
+<p>You can then send OpenAI-compatible requests, such as via curl or API clients, to the server endpoint. See <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/examples/serve/curl_chat_client_for_multimodal.sh">curl chat client for multimodal script</a> as an example.</p>
 <p><code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> renders the chat template itself and marks the resulting <code class="docutils literal notranslate"><span class="pre">TextPrompt</span></code> with <code class="docutils literal notranslate"><span class="pre">chat_template_applied</span></code>, as do the multimodal prompt builders in <code class="docutils literal notranslate"><span class="pre">tensorrt_llm.inputs.utils</span></code>. An input processor that would otherwise apply the chat template to a raw <code class="docutils literal notranslate"><span class="pre">prompt</span></code> should use such a prompt verbatim; see <code class="docutils literal notranslate"><span class="pre">TextPrompt</span></code> in <code class="docutils literal notranslate"><span class="pre">tensorrt_llm/inputs/data.py</span></code>.</p>
 </section>
 <section id="precomputed-embeddings">
@@ -972,7 +1032,7 @@ python3<span class="w"> </span>quickstart_multimodal.py<span class="w"> </span>-
 <span class="nt">enable_iter_perf_stats</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">/prometheus/metrics</span></code> exposes these histograms; <code class="docutils literal notranslate"><span class="pre">/metrics</span></code> serves iteration statistics as JSON.</p>
+<p><code class="docutils literal notranslate"><span class="pre">/prometheus/metrics</span></code> exposes these metrics, histograms unless a row says otherwise; <code class="docutils literal notranslate"><span class="pre">/metrics</span></code> serves iteration statistics as JSON.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Metric</p></th>
@@ -1004,8 +1064,29 @@ python3<span class="w"> </span>quickstart_multimodal.py<span class="w"> </span>-
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm_media_processing_seconds{stage=&quot;decode_queue&quot;,</span> <span class="pre">modality=&quot;image&quot;}</span></code></p></td>
 <td><p>Per-item wait for a media decode worker.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm_multimodal_encoder_gpu_time_seconds</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm_media_processing_seconds{stage=&quot;decode&quot;,</span> <span class="pre">modality=&quot;other&quot;}</span></code></p></td>
+<td><p>Per-item decode of a base64 tensor payload, such as an <code class="docutils literal notranslate"><span class="pre">image_embeds</span></code> part, in the common media worker. Its <code class="docutils literal notranslate"><span class="pre">decode_queue</span></code> wait has the same label, and the JSONL key is <code class="docutils literal notranslate"><span class="pre">media_decode_other</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm_multimodal_encoder_gpu_time_seconds</span></code></p></td>
 <td><p>Rank-0 CUDA-event elapsed time per encoder call through <code class="docutils literal notranslate"><span class="pre">MultimodalModelMixin</span></code>, including item scheduling, inline encoding and side-stream prefetch.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm_multimodal_encoder_cache_hits_total</span></code></p></td>
+<td><p>Counter. Lookups of one media item in the multimodal encoder cache that found a stored encoder output.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm_multimodal_encoder_cache_misses_total</span></code></p></td>
+<td><p>Counter. Lookups of one media item that found no stored output.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm_multimodal_encoder_cache_evictions_total</span></code></p></td>
+<td><p>Counter. Stored outputs the cache removed, least recently used first, to make room.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm_multimodal_encoder_cache_bytes</span></code></p></td>
+<td><p>Gauge. Bytes of encoder outputs stored in the cache.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm_multimodal_encoder_cache_items</span></code></p></td>
+<td><p>Gauge. Entries in the cache, including outputs that are being encoded.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">trtllm_multimodal_encoder_cache_max_bytes</span></code></p></td>
+<td><p>Gauge. Cache capacity in bytes: <code class="docutils literal notranslate"><span class="pre">multimodal_config.encoder_cache_max_bytes</span></code>, or, with item scheduling, the output budget of one encoder iteration when that is larger.</p></td>
 </tr>
 </tbody>
 </table>
@@ -1015,6 +1096,11 @@ python3<span class="w"> </span>quickstart_multimodal.py<span class="w"> </span>-
 <p>Encoder-only servers expose the same Prometheus endpoint and completed-request input timings when metrics are enabled. Applications that configure a <code class="docutils literal notranslate"><span class="pre">ProcessPoolExecutor</span></code> for media loading retain the direct worker submission path; per-worker <code class="docutils literal notranslate"><span class="pre">decode</span></code> and <code class="docutils literal notranslate"><span class="pre">decode_queue</span></code> timings are available only for thread executors.</p>
 <p>For selected requests, send <code class="docutils literal notranslate"><span class="pre">X-TRTLLM-return-metrics:</span> <span class="pre">1</span></code> to receive the same values in <code class="docutils literal notranslate"><span class="pre">Server-Timing</span></code>, for example <code class="docutils literal notranslate"><span class="pre">server_input_total;dur=150.000000</span></code> (milliseconds). Streaming responses use the existing <code class="docutils literal notranslate"><span class="pre">trtllm.perf_metrics</span></code> SSE event. These fields survive context/generation worker handoff and remain separate from executor timing and batch-level encoder GPU measurements. Stage histograms include failed attempts; request JSONL records follow the existing completed-request reporting path.</p>
 <p>Processor metrics cover the chat and text completion paths that offload preprocessing to the input processor pool. Encoder metrics exclude warmup, cache-only lookups and H2D transfers performed before the encoder call. Calls using precomputed embeddings or legacy paths outside <code class="docutils literal notranslate"><span class="pre">MultimodalModelMixin</span></code> do not produce encoder observations. The count is encoder calls, not requests or media items. The timings describe rank 0; they are not a sum or maximum across GPUs. Completed encoder observations may appear in a later iteration’s JSON field, <code class="docutils literal notranslate"><span class="pre">multimodalEncoderStats.gpuTimesMS</span></code>, because collection does not wait for the GPU.</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">trtllm_multimodal_encoder_cache_*</span></code> metrics describe the <a class="reference internal" href="../models/supported-models.html#side-streams-and-embeddings-cache"><span class="std std-ref">multimodal encoder cache</span></a>. They exist only while cross-request reuse is on. Reuse needs a model that supports the cache and <code class="docutils literal notranslate"><span class="pre">multimodal_config.encoder_cache_max_bytes</span></code> above <code class="docutils literal notranslate"><span class="pre">0</span></code> (the default is 128 MiB). A text-only model, a disabled cache or <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder</span></code> exports none of them.</p>
+<p>Hits and misses count lookups of one media item, not requests. <code class="docutils literal notranslate"><span class="pre">hits</span> <span class="pre">/</span> <span class="pre">(hits</span> <span class="pre">+</span> <span class="pre">misses)</span></code> is the fraction of counted lookups that found a stored output. It is a lookup ratio, not the share of encoder work saved. To measure what the cache saves, use the number of <code class="docutils literal notranslate"><span class="pre">trtllm_multimodal_encoder_gpu_time_seconds</span></code> observations and client TTFT.</p>
+<p>An item that needs no lookup counts as neither a hit nor a miss. A request with precomputed embeddings needs none. With item scheduling, a lookup that finds an output another request is already encoding also counts as neither. So does a lookup that the cache refuses because it has no free room. An item also counts as neither when its prompt tokens are reused from the KV cache before the lookup. Inline encoding skips a request whose media tokens are all reused, but looks up every item of a partly reused request. Item scheduling with KV cache manager V2 skips each item that confirmed KV reuse covers. The <code class="docutils literal notranslate"><span class="pre">EAGER</span></code> scheduling policy can look an item up before reuse is known, and then the item counts. Side-stream prefetch looks items up before reuse is known, so reused items count. Item scheduling with KV cache manager V1 does the same.</p>
+<p>An item can be counted more than once. With item scheduling, a request can wait for room in an encoder iteration or in the cache. A scheduling pass can then release items it looked up for that request, hits included. A later pass looks them up again. Under load, hits, misses or both can therefore grow with the number of passes a request waits. An item whose output was released under memory pressure is also looked up again. With item scheduling, an item of a request without content hashes never counts as a hit. It counts as a miss each time the cache reserves room for it. Inline encoding counts such an item as neither. After a side-stream prefetch fails, inline encoding can look its items up again. With inline encoding or side-stream prefetch, some models cannot encode only the missing items of a request. When only some items hit, such a model encodes all items again (Gemma 4 video).</p>
+<p>Like the encoder timings, the numbers are rank 0’s and not a sum across GPUs. Tensor-parallel ranks hold the same requests, so rank 0 sees every item. With attention data parallelism, each rank caches only the items of its own requests. The gauges hold the values of the latest measured rank-0 iteration. Every measured rank-0 iteration carries the same numbers in the JSON field <code class="docutils literal notranslate"><span class="pre">multimodalEncoderStats.cache</span></code>. Its keys are <code class="docutils literal notranslate"><span class="pre">hits</span></code>, <code class="docutils literal notranslate"><span class="pre">misses</span></code>, <code class="docutils literal notranslate"><span class="pre">evictions</span></code>, <code class="docutils literal notranslate"><span class="pre">currentBytes</span></code>, <code class="docutils literal notranslate"><span class="pre">itemCount</span></code> and <code class="docutils literal notranslate"><span class="pre">maxBytes</span></code>. The counts are cumulative since the cache was created, so the latest record that has the field is enough.</p>
 <p>Media loading and chat rendering can overlap. Encoder work can overlap LLM execution. Do not add these histogram averages to reconstruct TTFT or divide a shared encoder call across requests. Use client TTFT and throughput alongside the stage distributions to identify bottlenecks.</p>
 <p><a class="reference external" href="https://docs.nvidia.com/aiperf/server-metrics/server-metrics-collection">AIPerf server metrics</a> can scrape these metrics without a TRT-LLM-specific adapter. Add the explicit endpoint to your profile command:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>aiperf<span class="w"> </span>profile<span class="w"> </span>--model<span class="w"> </span>MODEL<span class="w"> </span>--url<span class="w"> </span>http://localhost:8000<span class="w"> </span><span class="se">\</span>
@@ -1082,6 +1168,7 @@ python3<span class="w"> </span>quickstart_multimodal.py<span class="w"> </span>-
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#background">Background</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mixing-image-and-video-representations">Mixing image and video representations</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#optimizations">Optimizations</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#encoder-attention-backends">Encoder attention backends</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#model-support-matrix">Model Support Matrix</a><ul class="nav section-nav flex-column">
@@ -1115,9 +1202,9 @@ python3<span class="w"> </span>quickstart_multimodal.py<span class="w"> </span>-
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -1189,9 +1276,9 @@ python3<span class="w"> </span>quickstart_multimodal.py<span class="w"> </span>-
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

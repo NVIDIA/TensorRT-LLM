@@ -26,9 +26,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -38,11 +38,11 @@
     <link rel="stylesheet" type="text/css" href="../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -61,9 +61,9 @@
     <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-glm-5.3-flash-on-trtllm';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -80,7 +80,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -107,7 +107,8 @@
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../search.html"
@@ -122,7 +123,7 @@
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -181,15 +182,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -201,10 +202,10 @@
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -231,10 +232,10 @@
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -302,15 +303,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -409,7 +410,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 current active has-children"><a class="reference internal" href="index.html">Model Recipes</a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul class="current">
-<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -550,6 +551,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
@@ -589,6 +591,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -720,7 +723,7 @@
 <span id="deployment-guide-for-glm-53-flash-on-tensorrt-llm---blackwell-hardware"></span><h1>Deployment Guide for GLM-5.3-Flash on TensorRT LLM - Blackwell Hardware<a class="headerlink" href="#deployment-guide-for-glm-5-3-flash-on-tensorrt-llm-blackwell-hardware" title="Link to this heading">#</a></h1>
 <section id="introduction">
 <h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
-<p>This guide describes how to deploy GLM-5.3-Flash with the TensorRT LLM PyTorch backend and the official FP8 checkpoint on NVIDIA Blackwell GPUs.</p>
+<p>This guide describes how to deploy GLM-5.3-Flash with the TensorRT LLM PyTorch backend on NVIDIA Blackwell GPUs. It covers the official FP8 checkpoint and the ModelOpt NVFP4 checkpoint.</p>
 <p>GLM-5.3-Flash is a 320B-parameter mixture-of-experts model with 18B active parameters. It combines KDA linear attention with sparse Multi-Latent Attention and is served through <code class="docutils literal notranslate"><span class="pre">Glm5NextForConditionalGeneration</span></code>. The model supports text, image, and video inputs, as well as Multi-Token Prediction (MTP) for speculative decoding.</p>
 <section id="validated-features">
 <h3>Validated Features<a class="headerlink" href="#validated-features" title="Link to this heading">#</a></h3>
@@ -750,27 +753,30 @@
 <section id="prerequisites">
 <h2>Prerequisites<a class="headerlink" href="#prerequisites" title="Link to this heading">#</a></h2>
 <ul>
-<li><p>GPU: 4x NVIDIA B200 (SM100) for aggregated serving; 8x B200 for disaggregated serving.</p></li>
+<li><p>GPU: 4x NVIDIA B200 (SM100) or B300 (SM103) for aggregated serving; 8x B200 or B300 for disaggregated serving.</p></li>
 <li><p>OS: Linux</p></li>
 <li><p>Drivers: CUDA Driver 575 or later</p></li>
 <li><p>Docker with NVIDIA Container Toolkit installed</p></li>
-<li><p>Minimum TensorRT LLM version: 1.3.0rc29</p></li>
-<li><p>Text-only serving works with the Transformers version installed with TensorRT LLM. Image and video inputs require the native <code class="docutils literal notranslate"><span class="pre">Glm5NextProcessor</span></code> from <code class="docutils literal notranslate"><span class="pre">transformers==5.17.0</span></code>; install it in the GLM deployment environment:</p>
+<li><p>Minimum TensorRT LLM version: 1.3.0rc29 (1.4.0rc6 or later for the NVFP4 SM100/SM103 TP4 Modeling V2 target).</p></li>
+<li><p>Text-only serving works with the Transformers version installed with TensorRT LLM (<code class="docutils literal notranslate"><span class="pre">transformers==5.5.4</span></code>). Set <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> whenever the deployment uses the built-in <code class="docutils literal notranslate"><span class="pre">Glm5NextVLM</span></code> path. Without <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code>, <code class="docutils literal notranslate"><span class="pre">Glm5NextVLM</span></code> initializes the vision encoder and fails at startup on older Transformers versions. The NVFP4 Modeling V2 targets skip the vision encoder regardless of <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder</span></code>, while the block-FP8 Modeling V2 target requires <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code>. Image and video inputs require the native <code class="docutils literal notranslate"><span class="pre">Glm5NextProcessor</span></code> from <code class="docutils literal notranslate"><span class="pre">transformers==5.17.0</span></code>. Install <code class="docutils literal notranslate"><span class="pre">transformers==5.17.0</span></code> in the deployment environment for multimodal serving:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"transformers==5.17.0"</span>
 </pre></div>
 </div>
 </li>
-<li><p>Install <code class="docutils literal notranslate"><span class="pre">fla-core</span></code> and <code class="docutils literal notranslate"><span class="pre">einops</span></code> in the container: <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">fla-core</span> <span class="pre">einops</span></code>.</p></li>
+<li><p>TensorRT LLM <code class="docutils literal notranslate"><span class="pre">1.4.0rc2</span></code> and later release containers include <code class="docutils literal notranslate"><span class="pre">fla-core</span></code> and <code class="docutils literal notranslate"><span class="pre">einops</span></code>. On earlier <code class="docutils literal notranslate"><span class="pre">1.3.x</span></code> containers, run <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">fla-core</span> <span class="pre">einops</span></code>.</p></li>
 </ul>
 </section>
 <section id="models">
 <h2>Models<a class="headerlink" href="#models" title="Link to this heading">#</a></h2>
 <ul class="simple">
 <li><p>FP8 model: <a class="reference external" href="https://huggingface.co/zai-org/GLM-5.3-Flash">zai-org/GLM-5.3-Flash</a></p></li>
+<li><p>NVFP4 model: <a class="reference external" href="https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4">nvidia/GLM-5.3-Flash-NVFP4</a> (ModelOpt NVFP4 routed experts and dense MLPs; BF16 attention, router, shared experts, and MTP layer)</p></li>
 </ul>
 <p>Download the checkpoint to the model directory mounted into the container:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>lfs<span class="w"> </span>install
 git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/zai-org/GLM-5.3-Flash<span class="w"> </span>/models/GLM-5.3-Flash
+<span class="c1"># Or download the ModelOpt NVFP4 checkpoint:</span>
+git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4<span class="w"> </span>/models/GLM-5.3-Flash-NVFP4
 </pre></div>
 </div>
 </section>
@@ -785,14 +791,18 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/z
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p>B200/GB200</p></td>
+<tr class="row-even"><td><p>B200/GB200/B300/GB300</p></td>
 <td><p>FP8</p></td>
 <td><p>TRTLLM, DEEPGEMM</p></td>
+</tr>
+<tr class="row-odd"><td><p>B200/GB200/B300/GB300</p></td>
+<td><p>NVFP4</p></td>
+<td><p>TRTLLM, CUTLASS (built-in and SM100 default targets)</p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<p>On B200, the default <code class="docutils literal notranslate"><span class="pre">moe_config.backend</span></code> (<code class="docutils literal notranslate"><span class="pre">AUTO</span></code>) selects <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> for this checkpoint. <code class="docutils literal notranslate"><span class="pre">DEEPGEMM</span></code> is also supported.</p>
+<p>On B200 and B300, <code class="docutils literal notranslate"><span class="pre">moe_config.backend:</span> <span class="pre">AUTO</span></code> selects <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> for the FP8 checkpoint; <code class="docutils literal notranslate"><span class="pre">DEEPGEMM</span></code> also works. For the NVFP4 checkpoint on the built-in path, <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> selects <code class="docutils literal notranslate"><span class="pre">CUTLASS</span></code>, and you can also set <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code>. The NVFP4 SM100/SM103 TP4 Modeling V2 target runs its own compiled NVFP4 MoE kernels.</p>
 </section>
 <section id="deployment-steps">
 <h2>Deployment Steps<a class="headerlink" href="#deployment-steps" title="Link to this heading">#</a></h2>
@@ -805,7 +815,7 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/z
 <span class="w">    </span>-p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>-v<span class="w"> </span>/path/to/your/models:/models<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-<span class="w">    </span>nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc29<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc6<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>/bin/bash
 </pre></div>
 </div>
@@ -822,7 +832,7 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/z
 </section>
 <section id="recommended-performance-settings">
 <h3>Recommended Performance Settings<a class="headerlink" href="#recommended-performance-settings" title="Link to this heading">#</a></h3>
-<p>Use these configurations as starting points for 4x B200 with FP8 weights and a BF16 KV cache. Tune the batch size and token budget for your workload.</p>
+<p>Use these configurations as starting points for 4x B200 with FP8 weights and a BF16 KV cache. Tune the batch size and token budget for your workload. For text-only serving with the bundled Transformers version, add <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> to these FP8 configurations.</p>
 <p>For low-concurrency serving of long prompts, run the routed experts tensor-parallel with <code class="docutils literal notranslate"><span class="pre">--ep_size</span> <span class="pre">1</span></code> instead of <code class="docutils literal notranslate"><span class="pre">--ep_size</span> <span class="pre">4</span></code>. With prompts of more than 10K tokens, short outputs, MTP (<code class="docutils literal notranslate"><span class="pre">max_draft_len:</span> <span class="pre">3</span></code>) and an FP8 KV cache, EP1 raised per-user output speed at concurrency 1 by about 6% on 4x B300, with concurrency-8 throughput about the same, because it avoids the expert-parallel load imbalance in the MoE all-reduce. This applies to the tensor-parallel configurations; keep <code class="docutils literal notranslate"><span class="pre">--ep_size</span> <span class="pre">4</span></code> with attention data parallelism, which targets high concurrency, where expert-parallel load evens out. The chart in <a class="reference internal" href="#performance">Performance</a> shows where each configuration is fastest.</p>
 <p>For latency-sensitive serving, consider <code class="docutils literal notranslate"><span class="pre">TRTLLM_LOW_M_GEMM_BACKEND=auto</span></code> before launching the server. It routes BF16 projections with at most 32 rows to autotuned low-M GEMM kernels, so it is worth trying when decoding steps run with few tokens in flight. The kernel tuning it triggers adds minutes to every server start, so it suits long-running servers rather than ones that restart often.</p>
 <section id="b200-fp8-config">
@@ -877,10 +887,60 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/z
 </div>
 <p>To use FP8 KV cache with any of these aggregated-serving configurations, add <code class="docutils literal notranslate"><span class="pre">dtype:</span> <span class="pre">fp8</span></code> under <code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code>. This halves latent KV storage; indexer and KDA state precision are unchanged. On SM100/SM103 GPUs with 16, 32 or 64 attention heads per rank (TP4, TP2, TP1 or attention data parallelism), sparse MLA runs directly on the FP8 cache with FP8 queries, for prefill and decode alike. Other configurations, such as TP8 or other GPU architectures, dequantize the selected KV rows in bounded query chunks and run FlashMLA; there, repeated staging can increase time to first token and reduce prefill throughput for large prefills, so prefer BF16 KV when prioritizing latency or prefill throughput. <code class="docutils literal notranslate"><span class="pre">dtype:</span> <span class="pre">auto</span></code> inherits the checkpoint’s KV-cache quantization metadata, so BF16 also requires that metadata not to enable FP8 KV quantization. The performance results below use BF16 KV cache.</p>
 </section>
+<section id="b200-b300-nvfp4-config-modeling-v2-tp4-text-only">
+<span id="b200b300-nvfp4-config-modeling-v2-tp4-text-only"></span><h4>B200/B300 NVFP4 Config (Modeling V2 TP4, Text-Only)<a class="headerlink" href="#b200-b300-nvfp4-config-modeling-v2-tp4-text-only" title="Link to this heading">#</a></h4>
+<p>TensorRT LLM provides the Modeling V2 target <code class="docutils literal notranslate"><span class="pre">glm_5_3_flash_nvfp4__sm_10x__tp4</span></code> (<code class="docutils literal notranslate"><span class="pre">ModelingV2Glm53FlashNvfp4Sm10xTp4</span></code>) for <code class="docutils literal notranslate"><span class="pre">nvidia/GLM-5.3-Flash-NVFP4</span></code> on 4x B200/GB200 (SM100) and 4x B300/GB300 (SM103). This target serves text only and rejects requests with image or video inputs.</p>
+<p>To route to <code class="docutils literal notranslate"><span class="pre">ModelingV2Glm53FlashNvfp4Sm10xTp4</span></code>, match these requirements:</p>
+<ul class="simple">
+<li><p>Use 4 GPUs on one node with <code class="docutils literal notranslate"><span class="pre">--tp_size</span> <span class="pre">4</span></code>, <code class="docutils literal notranslate"><span class="pre">--pp_size</span> <span class="pre">1</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_attention_dp:</span> <span class="pre">false</span></code>, and <code class="docutils literal notranslate"><span class="pre">--ep_size</span> <span class="pre">4</span></code> or <code class="docutils literal notranslate"><span class="pre">--ep_size</span> <span class="pre">1</span></code>.</p></li>
+<li><p>Set <code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype:</span> <span class="pre">auto</span></code> (or <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>). This target uses a BF16 latent KV cache and rejects <code class="docutils literal notranslate"><span class="pre">dtype:</span> <span class="pre">fp8</span></code>.</p></li>
+<li><p>Set <code class="docutils literal notranslate"><span class="pre">kv_cache_config.tokens_per_block:</span> <span class="pre">128</span></code>. The default value (<code class="docutils literal notranslate"><span class="pre">32</span></code>) causes routing to reject this target.</p></li>
+<li><p>Set <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> to <code class="docutils literal notranslate"><span class="pre">256</span></code> or less. Set <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> to a multiple of <code class="docutils literal notranslate"><span class="pre">4</span></code>. Keep <code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_kv_pool_rebalance:</span> <span class="pre">false</span></code> (the default).</p></li>
+<li><p>Omit <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code>, or enable one-model MTP with <code class="docutils literal notranslate"><span class="pre">max_draft_len:</span> <span class="pre">3</span></code> and no guided decoding.</p></li>
+</ul>
+<p>When a configuration does not satisfy the TP4 target requirements, routing behavior depends on the GPU and <code class="docutils literal notranslate"><span class="pre">modeling_v2</span></code>:</p>
+<ul class="simple">
+<li><p>On B200 (SM100), single-stage deployments (<code class="docutils literal notranslate"><span class="pre">--pp_size</span> <span class="pre">1</span></code>, <code class="docutils literal notranslate"><span class="pre">--cp_size</span> <span class="pre">1</span></code>) with supported speculation route to an SM100 default Modeling V2 target when TP4 declines them. Configurations such as <code class="docutils literal notranslate"><span class="pre">--pp_size</span> <span class="pre">2</span></code> or unsupported speculation raise <code class="docutils literal notranslate"><span class="pre">NoTarget</span></code> and fall back to built-in <code class="docutils literal notranslate"><span class="pre">Glm5NextVLM</span></code> under <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">auto</span></code>.</p></li>
+<li><p>On B300 (SM103), NVFP4 has only the TP4 target, so any unmet requirement raises <code class="docutils literal notranslate"><span class="pre">NoTarget</span></code> and falls back to <code class="docutils literal notranslate"><span class="pre">Glm5NextVLM</span></code> under <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">auto</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">require</span></code> blocks fallback to built-in <code class="docutils literal notranslate"><span class="pre">Glm5NextVLM</span></code>, not routing between Modeling V2 targets. On B200, leaving <code class="docutils literal notranslate"><span class="pre">tokens_per_block</span></code> at <code class="docutils literal notranslate"><span class="pre">32</span></code> still starts on an SM100 default target and logs <code class="docutils literal notranslate"><span class="pre">routing</span> <span class="pre">to</span> <span class="pre">the</span> <span class="pre">sm100</span> <span class="pre">default</span> <span class="pre">targets</span></code>.</p></li>
+<li><p>Keep <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code> for text-only serving so any fallback to <code class="docutils literal notranslate"><span class="pre">Glm5NextVLM</span></code> starts with the bundled Transformers version.</p></li>
+</ul>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cat<span class="w"> </span>&gt;<span class="w"> </span>/tmp/config_nvfp4.yml<span class="w"> </span><span class="s">&lt;&lt;EOF</span>
+<span class="s">modeling_v2: require</span>
+<span class="s">disable_mm_encoder: true</span>
+<span class="s">cuda_graph_config:</span>
+<span class="s">  enable_padding: true</span>
+<span class="s">  max_batch_size: 64</span>
+<span class="s">enable_attention_dp: false</span>
+<span class="s">enable_chunked_prefill: true</span>
+<span class="s">kv_cache_config:</span>
+<span class="s">  dtype: auto</span>
+<span class="s">  tokens_per_block: 128</span>
+<span class="s">  enable_block_reuse: false</span>
+<span class="s">  free_gpu_memory_fraction: 0.5</span>
+<span class="s">EOF</span>
+</pre></div>
+</div>
+<p>Add <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code> with <code class="docutils literal notranslate"><span class="pre">decoding_type:</span> <span class="pre">MTP</span></code> and <code class="docutils literal notranslate"><span class="pre">max_draft_len:</span> <span class="pre">3</span></code> to enable MTP on this target. Launch the server with the NVFP4 checkpoint:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>trtllm-serve<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>/models/GLM-5.3-Flash-NVFP4<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--served_model_name<span class="w"> </span>nvidia/GLM-5.3-Flash-NVFP4<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--host<span class="w"> </span><span class="m">0</span>.0.0.0<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--port<span class="w"> </span><span class="m">8000</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--max_batch_size<span class="w"> </span><span class="m">64</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--max_num_tokens<span class="w"> </span><span class="m">16384</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--max_seq_len<span class="w"> </span><span class="m">16384</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--tp_size<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--ep_size<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--pp_size<span class="w"> </span><span class="m">1</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--config<span class="w"> </span>/tmp/config_nvfp4.yml
+</pre></div>
+</div>
+</section>
 </section>
 <section id="launch-the-tensorrt-llm-server">
 <h3>Launch the TensorRT LLM Server<a class="headerlink" href="#launch-the-tensorrt-llm-server" title="Link to this heading">#</a></h3>
-<p>Below is an example command to launch the TensorRT LLM server with GLM-5.3-Flash from within the container.</p>
+<p>Use this command to launch the TensorRT LLM server with the FP8 checkpoint and <code class="docutils literal notranslate"><span class="pre">/tmp/config.yml</span></code>:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>trtllm-serve<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>/models/GLM-5.3-Flash<span class="w"> </span><span class="se">\</span>
 <span class="w">  </span>--served_model_name<span class="w"> </span>zai-org/GLM-5.3-Flash<span class="w"> </span><span class="se">\</span>
@@ -935,7 +995,8 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/z
 <ul>
 <li><p><code class="docutils literal notranslate"><span class="pre">enable_block_reuse</span></code>: Enables prefix reuse. Requires <code class="docutils literal notranslate"><span class="pre">mamba_state_config.periodic_snapshot_interval</span></code> (for example <code class="docutils literal notranslate"><span class="pre">256</span></code>); without this policy, reuse is disabled.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code>: Fraction of free GPU memory reserved for caches after loading the model. <strong>Recommendation</strong>: <code class="docutils literal notranslate"><span class="pre">0.5</span></code>; reduce it if you encounter OOM errors.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">dtype</span></code>: Attention KV-cache data type. <strong>Default</strong>: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, which follows the checkpoint’s KV-cache quantization metadata. Set to <code class="docutils literal notranslate"><span class="pre">fp8</span></code> to reduce latent KV storage; this also works with MTP and attention data parallelism.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">dtype</span></code>: Attention KV-cache data type. <strong>Default</strong>: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, which follows the checkpoint’s KV-cache quantization metadata. Set to <code class="docutils literal notranslate"><span class="pre">fp8</span></code> to reduce latent KV storage; this also works with MTP and attention data parallelism. Keep <code class="docutils literal notranslate"><span class="pre">auto</span></code> or <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> for the NVFP4 SM100/SM103 TP4 Modeling V2 target.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tokens_per_block</span></code>: Tokens per KV cache page. <strong>Default</strong>: <code class="docutils literal notranslate"><span class="pre">32</span></code>. Set to <code class="docutils literal notranslate"><span class="pre">128</span></code> for the NVFP4 SM100/SM103 TP4 Modeling V2 target.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">mamba_ssm_cache_dtype</span></code>: GLM-5.3-Flash uses FP32 for KDA recurrent state and logs a warning when <code class="docutils literal notranslate"><span class="pre">float16</span></code> or <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> falls back to FP32. Set <code class="docutils literal notranslate"><span class="pre">auto</span></code> or <code class="docutils literal notranslate"><span class="pre">float32</span></code> to use FP32 directly.</p></li>
 </ul>
 </li>
@@ -986,6 +1047,12 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/z
 <span id="enable_attention_dp"></span><h4><code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#enable-attention-dp" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description</strong>: Enables attention data parallelism with expert-parallel MoE. <strong>Default</strong>: <code class="docutils literal notranslate"><span class="pre">false</span></code>. When enabled, use <code class="docutils literal notranslate"><span class="pre">--max_num_tokens</span> <span class="pre">4096</span></code> for the configuration above. MTP can be enabled with the same <code class="docutils literal notranslate"><span class="pre">speculative_config</span></code> as tensor parallelism.</p></li>
+</ul>
+</section>
+<section id="disable-mm-encoder">
+<span id="disable_mm_encoder"></span><h4><code class="docutils literal notranslate"><span class="pre">disable_mm_encoder</span></code><a class="headerlink" href="#disable-mm-encoder" title="Link to this heading">#</a></h4>
+<ul class="simple">
+<li><p><strong>Description</strong>: Skips building and loading the vision encoder for text-only serving. <strong>Default</strong>: <code class="docutils literal notranslate"><span class="pre">false</span></code>. Set to <code class="docutils literal notranslate"><span class="pre">true</span></code> when serving text-only requests on the built-in <code class="docutils literal notranslate"><span class="pre">Glm5NextVLM</span></code> path with the bundled Transformers version. Requests that contain image or video inputs fail when this option is <code class="docutils literal notranslate"><span class="pre">true</span></code>.</p></li>
 </ul>
 <p>See the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full list of options which can be used in the YAML configuration file.</p>
 </section>
@@ -1052,7 +1119,7 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/z
 <h3>Troubleshooting Tips<a class="headerlink" href="#troubleshooting-tips" title="Link to this heading">#</a></h3>
 <ul class="simple">
 <li><p><strong>CUDA OOM errors:</strong> Reduce <code class="docutils literal notranslate"><span class="pre">--max_batch_size</span></code>, <code class="docutils literal notranslate"><span class="pre">--max_num_tokens</span></code>, or <code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code>. Keep <code class="docutils literal notranslate"><span class="pre">cuda_graph_config.max_batch_size</span></code> consistent with the server batch limit.</p></li>
-<li><p><strong>Configuration or processor errors:</strong> Check that the Transformers version in <a class="reference internal" href="#prerequisites">Prerequisites</a> is installed in the serving environment.</p></li>
+<li><p><strong>Configuration or processor errors:</strong> Install <code class="docutils literal notranslate"><span class="pre">transformers==5.17.0</span></code> for image or video inputs. For text-only serving on the bundled Transformers version, set <code class="docutils literal notranslate"><span class="pre">disable_mm_encoder:</span> <span class="pre">true</span></code>.</p></li>
 <li><p><strong>Block reuse disabled:</strong> Configure the periodic snapshot policy described in <a class="reference internal" href="#kv-cache-config"><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code></a>.</p></li>
 </ul>
 </section>
@@ -1240,6 +1307,7 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#b200-fp8-config">B200 FP8 Config</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#b200-fp8-config-with-mtp">B200 FP8 Config with MTP</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#b200-fp8-config-with-attention-data-parallelism">B200 FP8 Config with Attention Data Parallelism</a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#b200-b300-nvfp4-config-modeling-v2-tp4-text-only">B200/B300 NVFP4 Config (Modeling V2 TP4, Text-Only)</a></li>
 </ul>
 </li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#launch-the-tensorrt-llm-server">Launch the TensorRT LLM Server</a></li>
@@ -1251,6 +1319,7 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#speculative-config"><code class="docutils literal notranslate"><span class="pre">speculative_config</span></code></a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#enable-chunked-prefill"><code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code></a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#enable-attention-dp"><code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code></a></li>
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#disable-mm-encoder"><code class="docutils literal notranslate"><span class="pre">disable_mm_encoder</span></code></a></li>
 </ul>
 </li>
 </ul>
@@ -1293,9 +1362,9 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -1367,9 +1436,9 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

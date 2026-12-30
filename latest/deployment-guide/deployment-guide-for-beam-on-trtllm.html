@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>Beam baseline serving &#8212; TensorRT LLM</title>
+    <title>Deployment Guide for Beam on TensorRT LLM &#8212; TensorRT LLM</title>
   
   
   
@@ -26,9 +26,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -38,11 +38,11 @@
     <link rel="stylesheet" type="text/css" href="../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -59,9 +59,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-beam-on-trtllm';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -105,7 +105,8 @@
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../search.html"
@@ -120,7 +121,7 @@
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -179,15 +180,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -199,10 +200,10 @@
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -229,10 +230,10 @@
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -300,15 +301,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -407,7 +408,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 current active has-children"><a class="reference internal" href="index.html">Model Recipes</a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul class="current">
-<li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Beam baseline serving</a></li>
+<li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -548,6 +549,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
@@ -587,6 +589,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -697,7 +700,7 @@
     
     <li class="breadcrumb-item"><a href="index.html" class="nav-link">Model Recipes</a></li>
     
-    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Beam baseline serving</span></li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Deployment Guide for Beam on TensorRT LLM</span></li>
   </ul>
 </nav>
 </div>
@@ -714,75 +717,446 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section class="tex2jax_ignore mathjax_ignore" id="beam-baseline-serving">
-<h1>Beam baseline serving<a class="headerlink" href="#beam-baseline-serving" title="Link to this heading">#</a></h1>
-<p>The 52-layer Beam target uses ModelingV2/StairCase with NVFP4 experts, attention TP4,
-MoE TP4/EP1 and BF16 KV on four GB300 GPUs. Supply an authorized checkpoint separately.
-Execution is eager, with overlap scheduling disabled.</p>
+  <!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+<section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-beam-on-tensorrt-llm">
+<h1>Deployment Guide for Beam on TensorRT LLM<a class="headerlink" href="#deployment-guide-for-beam-on-tensorrt-llm" title="Link to this heading">#</a></h1>
+<p>This guide serves the complete 52-layer Beam model with NVFP4 weights through the standard
+<code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> command, using TensorRT LLM’s ModelingV2 implementation. The same
+configuration is available to the Python <code class="docutils literal notranslate"><span class="pre">LLM</span></code> API.</p>
+<p>One node with four GB300 GPUs serves prefill and decode.</p>
+<p>The recipe uses DFlash2 speculative decoding. It stores the target’s KV in FP8 with
+unit scales by default and the drafter’s KV in BF16. The server provides streaming and
+non-streaming text chat completions through the native OpenAI-compatible server.</p>
+<p>The eager recipe provides a baseline. The <code class="docutils literal notranslate"><span class="pre">-go.yaml</span></code> recipe enables grouped GPU expert dispatch,
+decode CUDA graphs and DFlash2 overlap. At startup the executor captures eligible generation
+steps for batch sizes 1, 2, 4, 8, 16, 32 and 64. A batch can replay a padded graph if its draft
+cache is eligible. Steps that include context run eagerly.</p>
 <p>Tool calling is unsupported with <code class="docutils literal notranslate"><span class="pre">reasoning_parser:</span> <span class="pre">beam_harmony_text</span></code>.
 Chat Completions and Responses reject nonempty <code class="docutils literal notranslate"><span class="pre">tools</span></code> lists with HTTP 400 before
 generation, including streaming requests and <code class="docutils literal notranslate"><span class="pre">tool_choice:</span> <span class="pre">none</span></code>. Omit <code class="docutils literal notranslate"><span class="pre">tools</span></code>
 or pass an empty list for text-only requests.</p>
-<section id="checkpoint-and-launch">
-<h2>Checkpoint and launch<a class="headerlink" href="#checkpoint-and-launch" title="Link to this heading">#</a></h2>
-<p>Stage <code class="docutils literal notranslate"><span class="pre">config.json</span></code>, <code class="docutils literal notranslate"><span class="pre">tokenizer.json</span></code>, the checkpoint’s chat template,
-<code class="docutils literal notranslate"><span class="pre">model.safetensors.index.json</span></code> and every shard named by the index. The target reads
-the ModelOpt recipe from <code class="docutils literal notranslate"><span class="pre">hf_quant_config.json</span></code> when present, otherwise from
-<code class="docutils literal notranslate"><span class="pre">quantization_config</span></code> in <code class="docutils literal notranslate"><span class="pre">config.json</span></code>. It requires NVFP4 experts with group size 16.
-The <code class="docutils literal notranslate"><span class="pre">exclude_modules</span></code> patterns must cover every non-expert linear layer (attention,
-router, dense feed-forward and output head) and leave every expert projection quantized.
-KV-cache quantization settings must be absent or null. An incompatible recipe,
-including an FP8-KV export, is refused at startup with <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">require</span></code>.</p>
-<p>Launch from the repository root:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>trtllm-serve<span class="w"> </span>/path/to/checkpoint<span class="w"> </span>--config<span class="w"> </span>examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml
+<section id="prerequisites">
+<h2>Prerequisites<a class="headerlink" href="#prerequisites" title="Link to this heading">#</a></h2>
+<ul>
+<li><p><strong>GPUs</strong>: four NVIDIA GB300 GPUs (SM103) per node, visible to the same Linux environment, with
+working GPU peer communication. The worker runs attention
+TP4; single-GPU execution and other parallel layouts are not supported.</p></li>
+<li><p><strong>TensorRT LLM</strong>: an installation containing the Beam ModelingV2 target and matching native
+libraries. Follow the <a class="reference internal" href="../installation/build-from-source.html"><span class="std std-doc">source build instructions</span></a> for
+the checkout containing this guide. An older release image may not contain this target.</p></li>
+<li><p><strong>Two checkpoints</strong> must be readable by every rank of every worker.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Placeholder</p></th>
+<th class="head"><p>Input</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">&lt;TARGET_CHECKPOINT&gt;</span></code></p></td>
+<td><p><a class="reference external" href="https://huggingface.co/reflection/Beam-1.0-501B-A23B-NVFP4/tree/80a30d8345244752aef49aa9ad66c9f6df1e2dea">reflection/Beam-1.0-501B-A23B-NVFP4</a>. Download the full snapshot, including all indexed weight shards, quantization metadata, tokenizer and chat template.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">&lt;DRAFTER_CHECKPOINT&gt;</span></code></p></td>
+<td><p><a class="reference external" href="https://huggingface.co/reflection/Beam-1.0-501B-A23B-DFlash2/tree/163b276be744c8ce2b8385ea85de54edb3088211">reflection/Beam-1.0-501B-A23B-DFlash2</a>. Download its <code class="docutils literal notranslate"><span class="pre">config.json</span></code> and <code class="docutils literal notranslate"><span class="pre">model.safetensors</span></code>.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Point the recipe at the local directories for these revisions. The server reads the weights directly.
+In the shell, set <code class="docutils literal notranslate"><span class="pre">TARGET_CHECKPOINT</span></code> to the local target directory:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">TARGET_CHECKPOINT</span><span class="o">=</span><span class="s2">"/path/to/beam-target"</span>
 </pre></div>
 </div>
-<p>The recipe uses <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">1</span></code> for the single-request accuracy baseline.
-The target does not require a batch size of one for checkpoint selection.</p>
-<p>For example, request a short final answer with reasoning enabled:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>curl<span class="w"> </span>-s<span class="w"> </span>http://localhost:8000/v1/chat/completions<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>-H<span class="w"> </span><span class="s1">'Content-Type: application/json'</span><span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>-d<span class="w"> </span><span class="s1">'{"model":"&lt;SERVED_MODEL&gt;","messages":[{"role":"user","content":"What is 2 + 2?"}],"max_tokens":256,"chat_template_kwargs":{"reasoning_effort":128}}'</span>
-</pre></div>
-</div>
-<p>Use the served model ID from <code class="docutils literal notranslate"><span class="pre">/v1/models</span></code>. An illustrative non-streaming
-<code class="docutils literal notranslate"><span class="pre">choices[0].message</span></code> is:</p>
-<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span><span class="nt">"role"</span><span class="p">:</span><span class="s2">"assistant"</span><span class="p">,</span><span class="nt">"reasoning_content"</span><span class="p">:</span><span class="s2">"Adding two and two gives four."</span><span class="p">,</span><span class="nt">"content"</span><span class="p">:</span><span class="s2">"4"</span><span class="p">}</span>
-</pre></div>
-</div>
-<p>The same settings can be passed to <code class="docutils literal notranslate"><span class="pre">LLM()</span></code>; use <code class="docutils literal notranslate"><span class="pre">checkpoint_format=&quot;beam_nvfp4&quot;</span></code>
-and <code class="docutils literal notranslate"><span class="pre">modeling_v2=&quot;require&quot;</span></code>. The standard tokenizer loader recognizes Beam checkpoints automatically.
-The public <code class="docutils literal notranslate"><span class="pre">examples/llm-api/eval_gsm8k.py</span></code> evaluator can score an existing compatible
-endpoint; see its adjacent <code class="docutils literal notranslate"><span class="pre">gsm8k_eval/README.md</span></code> for arguments and resume behavior.</p>
-<p>Set <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> to an integer from 1 through 8192; <code class="docutils literal notranslate"><span class="pre">null</span></code> is not supported.
-Paged-context attention (cache reuse, chunked prefill)
-requires <code class="docutils literal notranslate"><span class="pre">kv_cache_config.tokens_per_block:</span> <span class="pre">32</span></code>.</p>
-<p>This baseline does not enable speculative decoding, FP8 KV, disaggregated serving,
-Dynamo, CUDA graphs or overlap scheduling. Those configurations require separate qualification.</p>
+<p>For the target weights, the loader reads <code class="docutils literal notranslate"><span class="pre">hf_quant_config.json</span></code> when present,
+otherwise <code class="docutils literal notranslate"><span class="pre">quantization_config</span></code> in <code class="docutils literal notranslate"><span class="pre">config.json</span></code>. It requires ModelOpt NVFP4
+with group size 16. Exclude all non-expert linear layers and leave all expert
+projections quantized. A checkpoint that declares KV-cache quantization is
+refused.</p>
+<p>For the <a class="reference download internal" download="" href="../_downloads/a1ecfca0a0b864865c9dcdd02f50a373/beam-nvfp4-bf16kv-baseline.yaml"><span class="xref download myst">eager BF16 KV baseline</span></a> on four GB300 GPUs, run
+<code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">&quot;$TARGET_CHECKPOINT&quot;</span> <span class="pre">--config</span> <span class="pre">examples/configs/curated/beam-nvfp4-bf16kv-baseline.yaml</span></code>
+from the repository root. The recipe sets <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">1</span></code> and leaves <code class="docutils literal notranslate"><span class="pre">kv_cache_config.max_tokens</span></code> unset.</p>
+</li>
+</ul>
+<p>The FP8 target uses a scale of <code class="docutils literal notranslate"><span class="pre">1.0</span></code> for keys and values in all 52 layers by default.
+Run the following commands from the repository root on each worker.</p>
 </section>
-<section id="baseline-accuracy-qualification">
-<h2>Baseline accuracy qualification<a class="headerlink" href="#baseline-accuracy-qualification" title="Link to this heading">#</a></h2>
-<p>The named <code class="docutils literal notranslate"><span class="pre">TestModelingV2BeamFullModelNvfp4Sm103Tp4</span></code> gate starts the baseline with
-<code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> and <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">require</span></code>, then runs the public evaluator’s pinned
-first 100 GSM8K questions. It requires at least 95 correct answers and no execution,
-parsing or truncation failures. It uses BF16 KV, no drafter, and one request at a time.
-The four-GB300 gate is listed in QA’s scheduled functional suite,
-<code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/qa/functional/llm_function_core.txt</span></code>, with a 45-minute cap.
-The evaluator has a 40-minute budget, reserving five minutes for cleanup and
-result writing. QA infrastructure controls the daily/release schedule; this
-test is not part of automatic L0 pre-merge or the nightly-release image build.
-It never evaluates the full dataset in CI.</p>
-<p>Stage an authorized target below <code class="docutils literal notranslate"><span class="pre">LLM_MODELS_ROOT</span></code>, set
-<code class="docutils literal notranslate"><span class="pre">TRTLLM_TEST_TARGET_RELATIVE_PATH</span></code> to its relative directory, and stage the pinned
-GSM8K files at <code class="docutils literal notranslate"><span class="pre">$LLM_MODELS_ROOT/datasets/openai/gsm8k</span></code> as described in the public
-evaluator README. Missing inputs fail the selected run. With exactly four GB300s visible:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pytest<span class="w"> </span>tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_accuracy.py<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>-k<span class="w"> </span>test_gsm8k_first100<span class="w"> </span>--timeout<span class="o">=</span><span class="m">2700</span>
+<section id="deployment-configuration">
+<h2>Deployment configuration<a class="headerlink" href="#deployment-configuration" title="Link to this heading">#</a></h2>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Setting</p></th>
+<th class="head"><p>Configuration</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Model</p></td>
+<td><p>All 52 layers, with checkpoint-defined sliding-window and full attention</p></td>
+</tr>
+<tr class="row-odd"><td><p>Parallelism</p></td>
+<td><p>Attention TP4, MoE TP4/EP1, PP1 per worker; attention data parallelism disabled</p></td>
+</tr>
+<tr class="row-even"><td><p>Precision</p></td>
+<td><p>Packed NVFP4 experts with native W4A4 GEMMs; BF16 excluded modules and activations; FP32 router</p></td>
+</tr>
+<tr class="row-odd"><td><p>Speculative decoding</p></td>
+<td><p>DFlash2 drafter (<code class="docutils literal notranslate"><span class="pre">decoding_type:</span> <span class="pre">DFlash</span></code>), seven proposals per step (eight verification rows), TRTLLM draft attention, strict greedy verification</p></td>
+</tr>
+<tr class="row-even"><td><p>KV cache</p></td>
+<td><p>One <code class="docutils literal notranslate"><span class="pre">KVCacheManagerV2</span></code> holds 52 FP8 E4M3 target layers and five BF16 draft layers. Only full blocks can be reused.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Attention backend</p></td>
+<td><p>TRTLLM</p></td>
+</tr>
+<tr class="row-even"><td><p>Execution</p></td>
+<td><p>Eager or native decode CUDA graphs with overlap. Chunked prefill is enabled.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Server</p></td>
+<td><p>Native OpenAI-compatible server, one frontend, text-only</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Download the DFlash2 recipe for your deployment from <code class="docutils literal notranslate"><span class="pre">examples/configs/curated/</span></code>.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Recipe</p></th>
+<th class="head"><p>Role</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><a class="reference download internal" download="" href="../_downloads/fc5e2af7dd6d4de95065eaafa99ae354/beam-nvfp4-dflash2-fp8kv-aggregated.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">beam-nvfp4-dflash2-fp8kv-aggregated.yaml</span></code></span></a></p></td>
+<td><p>Aggregated server</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference download internal" download="" href="../_downloads/be95ffe066a7a740cba56aa75766120a/beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml"><span class="xref download myst"><code class="docutils literal notranslate"><span class="pre">beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml</span></code></span></a></p></td>
+<td><p>Aggregated server with decode graphs and overlap</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>Set <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> to an integer from 1 through 8192; <code class="docutils literal notranslate"><span class="pre">null</span></code> is not supported.
+Paged-context attention (cache reuse, chunked prefill, or supported speculative decoding)
+requires <code class="docutils literal notranslate"><span class="pre">kv_cache_config.tokens_per_block:</span> <span class="pre">32</span></code>.</p>
+<p>Each recipe selects the Beam target and its supporting pieces by name:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">require</span></code> builds the ModelingV2 Beam target and fails clearly if the configuration
+does not fit it.</p></li>
+<li><p>Leave <code class="docutils literal notranslate"><span class="pre">checkpoint_format</span></code> at its default. Beam loads the packed target weights through
+<code class="docutils literal notranslate"><span class="pre">load_checkpoint()</span></code>. The Hugging Face loader reads the DFlash2 weights.</p></li>
+<li><p>The standard tokenizer loader recognizes Beam checkpoints through the shared config
+and tokenizer registries; no <code class="docutils literal notranslate"><span class="pre">custom_tokenizer</span></code> setting is required.</p></li>
+<li><p>The recipe sets <code class="docutils literal notranslate"><span class="pre">reasoning_parser:</span> <span class="pre">beam_harmony_text</span></code> to separate the model’s analysis
+channel from its final answer. To select the same parser on the command line, pass
+<code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">beam_harmony_text</span></code> to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">speculative_config</span></code> adds the DFlash2 drafter. Its KV layers are placed in the target’s KV
+cache after the target’s layers, so <code class="docutils literal notranslate"><span class="pre">kv_cache_config.max_tokens</span></code> sizes one cache for both.</p></li>
+</ul>
+<p>Settings that equal today’s defaults are written out on purpose: they are part of the qualified
+configuration. An explicit command-line flag still overrides the same recipe value, so do not
+add flags such as <code class="docutils literal notranslate"><span class="pre">--enable_chunked_prefill</span></code> or <code class="docutils literal notranslate"><span class="pre">--max_batch_size</span></code> unless you intend to leave the
+qualified configuration.</p>
+<p>FP8 is opt-in for the target. The drafter always uses BF16 KV. Without <code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype:</span> <span class="pre">fp8</span></code> the target keeps its
+default BF16 KV cache, which takes no scale table.</p>
+<p>For custom FP8 calibration, add the following top-level setting to the serving YAML.
+Use an absolute path readable by every worker. The YAML value takes precedence over
+the environment of the process that starts the server.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">env_overrides</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">TRTLLM_MODELING_V2_KV_CACHE_SCALES</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/absolute/path/to/kv_cache_scales.json</span>
 </pre></div>
 </div>
-<p>The test writes its server configuration, logs, per-question records and summary
-under pytest’s temporary directory. The timeout and incomplete runs are failures,
-not accuracy passes. A gate definition alone does not qualify this baseline.</p>
+<p>The JSON equivalent of the default is <code class="docutils literal notranslate"><span class="pre">{&quot;target&quot;:</span> <span class="pre">{&quot;layers&quot;:</span> <span class="pre">52,</span> <span class="pre">&quot;scale&quot;:</span> <span class="pre">1.0}}</span></code>.
+For per-layer calibration, replace <code class="docutils literal notranslate"><span class="pre">scale</span></code> with a <code class="docutils literal notranslate"><span class="pre">scales</span></code> map keyed by strings
+<code class="docutils literal notranslate"><span class="pre">&quot;0&quot;</span></code> through <code class="docutils literal notranslate"><span class="pre">&quot;51&quot;</span></code>. A missing or invalid file stops startup.</p>
+<section id="environment-settings">
+<h3>Environment settings<a class="headerlink" href="#environment-settings" title="Link to this heading">#</a></h3>
+<p>Export these in the shell that starts each <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> worker. The MPI session forwards
+<code class="docutils literal notranslate"><span class="pre">TRTLLM*</span></code> variables to every rank of the worker.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Variable</p></th>
+<th class="head"><p>Value</p></th>
+<th class="head"><p>Purpose</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_SKIP_KV_CACHE_ESTIMATION</span></code></p></td>
+<td><p>Leave unset for aggregated serving</p></td>
+<td><p>Setting this to <code class="docutils literal notranslate"><span class="pre">1</span></code> skips the startup profiling pass used to estimate KV capacity.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_MODELING_V2_KV_CACHE_SCALES</span></code></p></td>
+<td><p>Absolute JSON path (optional)</p></td>
+<td><p>Supplies custom FP8 target scales. All ranks must agree at load time.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">info</span></code> (optional)</p></td>
+<td><p>Shows the rank logs used in <a class="reference internal" href="#verify-the-deployment">Verify the deployment</a>.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section id="capacity-and-batching">
+<h3>Capacity and batching<a class="headerlink" href="#capacity-and-batching" title="Link to this heading">#</a></h3>
+<p>Both recipes use the following limits.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Limit</p></th>
+<th class="head"><p>Recipe value</p></th>
+<th class="head"><p>Basis</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Concurrent requests per engine step (<code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>)</p></td>
+<td><p>64</p></td>
+<td><p>In aggregated serving, 64 concurrent GSM8K requests were answered (64/64, finish reason <code class="docutils literal notranslate"><span class="pre">stop</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p>Prompt plus generated tokens per request (<code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>)</p></td>
+<td><p>1,048,576</p></td>
+<td><p>The target and drafter have the same context limit. Leave room for the reply.</p></td>
+</tr>
+<tr class="row-even"><td><p>New token rows per engine step (<code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>)</p></td>
+<td><p>8,192</p></td>
+<td><p>The target’s maximum per model call.</p></td>
+</tr>
+<tr class="row-odd"><td><p>KV-cache sizing limit (<code class="docutils literal notranslate"><span class="pre">kv_cache_config.max_tokens</span></code>)</p></td>
+<td><p>4,456,448</p></td>
+<td><p>The worker uses this limit to size the shared KV cache. Full-length concurrency depends on the capacity of each attention pool.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.max_tokens</span></code> caps the shared cache across requests. Setting it leaves the
+startup profiling pass enabled unless the skip flag is set.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> bounds the prompt plus all generated tokens, including reasoning tokens. A
+configured capacity is not a claim of evaluated accuracy at that length.</p></li>
+<li><p>Chunked prefill processes long prompts in steps of at most 8,192 tokens.</p></li>
+<li><p>On four GB300s, the manager set a device quota of 22.48 GiB per rank for the
+52 FP8 target layers and five BF16 draft layers. The target uses nine full-attention
+layers and 43 layers with a 512-token window. The drafter uses a 4,096-token window.
+At 32 tokens per block, one full-length request needs 32,768 full-attention blocks
+before scheduler reserves. Check the pool sizes in the startup log before choosing
+concurrency. The 64-request measurement used shorter GSM8K prompts.</p></li>
+<li><p>The drafter is trained with a larger block than the eight verification rows of this recipe, so
+the server logs a warning recommending a larger <code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code>. Seven proposals is the
+qualified setting; the target accepts no other draft length.</p></li>
+</ul>
+</section>
+</section>
+<section id="aggregated-serving">
+<h2>Aggregated serving<a class="headerlink" href="#aggregated-serving" title="Link to this heading">#</a></h2>
+<section id="launch-the-server">
+<h3>Launch the server<a class="headerlink" href="#launch-the-server" title="Link to this heading">#</a></h3>
+<p>To enable decode CUDA graphs and overlap, use <code class="docutils literal notranslate"><span class="pre">beam-nvfp4-dflash2-fp8kv-aggregated-go.yaml</span></code>
+in place of the eager recipe in the command below.</p>
+<p>Run one <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> process with access to all four GPUs of the node; it starts the TP4
+workers. Copy the aggregated recipe, then replace <code class="docutils literal notranslate"><span class="pre">&lt;DRAFTER_CHECKPOINT&gt;</span></code> in the YAML with the drafter
+directory.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>trtllm-serve<span class="w"> </span><span class="s2">"</span><span class="nv">$TARGET_CHECKPOINT</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--config<span class="w"> </span>beam-nvfp4-dflash2-fp8kv-aggregated.yaml<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--chat_template<span class="w"> </span><span class="s2">"</span><span class="nv">$TARGET_CHECKPOINT</span><span class="s2">/chat_template.jinja"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--served_model_name<span class="w"> </span>beam-nvfp4<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--host<span class="w"> </span><span class="m">127</span>.0.0.1<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span>
+</pre></div>
+</div>
+<p>The example binds to loopback; choose a reachable bind address when deploying behind your
+service’s access controls. Loading takes several minutes. The server is ready when
+<code class="docutils literal notranslate"><span class="pre">curl</span> <span class="pre">-s</span> <span class="pre">-o</span> <span class="pre">/dev/null</span> <span class="pre">-w</span> <span class="pre">'%{http_code}'</span> <span class="pre">http://127.0.0.1:8000/health</span></code> returns <code class="docutils literal notranslate"><span class="pre">200</span></code>.</p>
+</section>
+<section id="send-chat-requests">
+<h3>Send chat requests<a class="headerlink" href="#send-chat-requests" title="Link to this heading">#</a></h3>
+<p>Non-streaming:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>curl<span class="w"> </span>http://127.0.0.1:8000/v1/chat/completions<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-H<span class="w"> </span><span class="s1">'Content-Type: application/json'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-d<span class="w"> </span><span class="s1">'{</span>
+<span class="s1">    "model": "beam-nvfp4",</span>
+<span class="s1">    "messages": [{"role": "user", "content": "What is 12 plus 7?"}],</span>
+<span class="s1">    "temperature": 0,</span>
+<span class="s1">    "max_tokens": 256,</span>
+<span class="s1">    "chat_template_kwargs": {"reasoning_effort": 128}</span>
+<span class="s1">  }'</span>
+</pre></div>
+</div>
+<p>The response’s <code class="docutils literal notranslate"><span class="pre">choices[0].message.content</span></code> holds the final answer and
+<code class="docutils literal notranslate"><span class="pre">choices[0].message.reasoning_content</span></code> holds the analysis-channel text; the parser removes the
+channel delimiters.</p>
+<p>Streaming:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>curl<span class="w"> </span>-N<span class="w"> </span>http://127.0.0.1:8000/v1/chat/completions<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-H<span class="w"> </span><span class="s1">'Content-Type: application/json'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-d<span class="w"> </span><span class="s1">'{</span>
+<span class="s1">    "model": "beam-nvfp4",</span>
+<span class="s1">    "messages": [{"role": "user", "content": "What is 12 plus 7?"}],</span>
+<span class="s1">    "temperature": 0,</span>
+<span class="s1">    "max_tokens": 256,</span>
+<span class="s1">    "stream": true,</span>
+<span class="s1">    "chat_template_kwargs": {"reasoning_effort": 128}</span>
+<span class="s1">  }'</span>
+</pre></div>
+</div>
+<p>Each server-sent event carries <code class="docutils literal notranslate"><span class="pre">choices[0].delta.content</span></code> or <code class="docutils literal notranslate"><span class="pre">choices[0].delta.reasoning_content</span></code>;
+the stream ends with <code class="docutils literal notranslate"><span class="pre">data:</span> <span class="pre">[DONE]</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> includes reasoning tokens. A response that reaches its limit while reasoning may
+have no final answer (<code class="docutils literal notranslate"><span class="pre">finish_reason</span></code> is <code class="docutils literal notranslate"><span class="pre">length</span></code>); raise <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> within the configured
+sequence capacity.</p>
+</section>
+<section id="stop-the-server">
+<h3>Stop the server<a class="headerlink" href="#stop-the-server" title="Link to this heading">#</a></h3>
+<p>Stop the server with Ctrl+C in its terminal, or send SIGTERM to the <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> process. The
+TP4 workers exit with it. Confirm that <code class="docutils literal notranslate"><span class="pre">nvidia-smi</span></code> lists no remaining processes on the node’s
+GPUs before starting another deployment there.</p>
+</section>
+<section id="python-llm-api">
+<h3>Python LLM API<a class="headerlink" href="#python-llm-api" title="Link to this heading">#</a></h3>
+<p>The aggregated recipe’s settings, passed to <code class="docutils literal notranslate"><span class="pre">LLM()</span></code> in one process on the same node. The
+checkpoint’s tokenizer applies its chat template, and the registered <code class="docutils literal notranslate"><span class="pre">beam_harmony_text</span></code> parser
+splits the reply:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm</span><span class="w"> </span><span class="kn">import</span> <span class="n">LLM</span><span class="p">,</span> <span class="n">SamplingParams</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.llmapi</span><span class="w"> </span><span class="kn">import</span> <span class="n">DFlashDecodingConfig</span><span class="p">,</span> <span class="n">KvCacheConfig</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.llmapi.reasoning_parser</span><span class="w"> </span><span class="kn">import</span> <span class="n">ReasoningParserFactory</span>
+
+<span class="n">llm</span> <span class="o">=</span> <span class="n">LLM</span><span class="p">(</span>
+    <span class="n">model</span><span class="o">=</span><span class="s2">"&lt;TARGET_CHECKPOINT&gt;"</span><span class="p">,</span>
+    <span class="n">modeling_v2</span><span class="o">=</span><span class="s2">"require"</span><span class="p">,</span>
+    <span class="n">reasoning_parser</span><span class="o">=</span><span class="s2">"beam_harmony_text"</span><span class="p">,</span>
+    <span class="n">tensor_parallel_size</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span>
+    <span class="n">moe_tensor_parallel_size</span><span class="o">=</span><span class="mi">4</span><span class="p">,</span>
+    <span class="n">moe_expert_parallel_size</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
+    <span class="n">disable_overlap_scheduler</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+    <span class="n">enable_chunked_prefill</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+    <span class="n">cuda_graph_config</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+    <span class="n">max_batch_size</span><span class="o">=</span><span class="mi">64</span><span class="p">,</span>
+    <span class="n">max_seq_len</span><span class="o">=</span><span class="mi">1048576</span><span class="p">,</span>
+    <span class="n">kv_cache_config</span><span class="o">=</span><span class="n">KvCacheConfig</span><span class="p">(</span>
+        <span class="n">enable_partial_reuse</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">max_tokens</span><span class="o">=</span><span class="mi">4456448</span><span class="p">,</span>
+        <span class="n">dtype</span><span class="o">=</span><span class="s2">"fp8"</span><span class="p">,</span>
+    <span class="p">),</span>
+    <span class="n">speculative_config</span><span class="o">=</span><span class="n">DFlashDecodingConfig</span><span class="p">(</span>
+        <span class="n">max_draft_len</span><span class="o">=</span><span class="mi">7</span><span class="p">,</span> <span class="n">speculative_model</span><span class="o">=</span><span class="s2">"&lt;DRAFTER_CHECKPOINT&gt;"</span><span class="p">,</span> <span class="n">attention_backend</span><span class="o">=</span><span class="s2">"TRTLLM"</span>
+    <span class="p">),</span>
+<span class="p">)</span>
+<span class="n">messages</span> <span class="o">=</span> <span class="p">[{</span><span class="s2">"role"</span><span class="p">:</span> <span class="s2">"user"</span><span class="p">,</span> <span class="s2">"content"</span><span class="p">:</span> <span class="s2">"What is 12 plus 7?"</span><span class="p">}]</span>
+<span class="n">prompt</span> <span class="o">=</span> <span class="n">llm</span><span class="o">.</span><span class="n">tokenizer</span><span class="o">.</span><span class="n">apply_chat_template</span><span class="p">(</span>
+    <span class="n">messages</span><span class="p">,</span> <span class="n">tokenize</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">add_generation_prompt</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">reasoning_effort</span><span class="o">=</span><span class="mi">128</span>
+<span class="p">)</span>
+<span class="n">output</span> <span class="o">=</span> <span class="n">llm</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span><span class="n">prompt</span><span class="p">,</span> <span class="n">SamplingParams</span><span class="p">(</span><span class="n">temperature</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">max_tokens</span><span class="o">=</span><span class="mi">256</span><span class="p">))</span>
+<span class="n">reply</span> <span class="o">=</span> <span class="n">ReasoningParserFactory</span><span class="o">.</span><span class="n">create_reasoning_parser</span><span class="p">(</span><span class="s2">"beam_harmony_text"</span><span class="p">)</span><span class="o">.</span><span class="n">parse</span><span class="p">(</span>
+    <span class="n">output</span><span class="o">.</span><span class="n">outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">text</span>
+<span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">reply</span><span class="o">.</span><span class="n">content</span><span class="p">)</span>  <span class="c1"># the final answer</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">reply</span><span class="o">.</span><span class="n">reasoning_content</span><span class="p">)</span>  <span class="c1"># the analysis-channel text</span>
+<span class="n">llm</span><span class="o">.</span><span class="n">shutdown</span><span class="p">()</span>
+</pre></div>
+</div>
+</section>
+</section>
+<section id="verify-the-deployment">
+<h2>Verify the deployment<a class="headerlink" href="#verify-the-deployment" title="Link to this heading">#</a></h2>
+<p>With <code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL=info</span></code>, each rank of a worker logs the facts that identify this
+configuration:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">[modeling_v2]</span> <span class="pre">ModelingV2BeamFullModelNvfp4Sm103Tp4:</span> <span class="pre">52</span> <span class="pre">layers,</span> <span class="pre">rank</span> <span class="pre">&lt;r&gt;</span> <span class="pre">of</span> <span class="pre">4,</span> <span class="pre">...</span> <span class="pre">speculative</span> <span class="pre">decoding</span> <span class="pre">DFlash,</span> <span class="pre">KV</span> <span class="pre">cache</span> <span class="pre">FP8</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">[modeling_v2]</span> <span class="pre">FP8</span> <span class="pre">KV</span> <span class="pre">cache:</span> <span class="pre">{...}</span></code> with the source and all 52 target scales</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">DFlash:</span> <span class="pre">binding</span> <span class="pre">the</span> <span class="pre">drafter</span> <span class="pre">ctx</span> <span class="pre">cache</span></code> with five layers and <code class="docutils literal notranslate"><span class="pre">torch.bfloat16</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">DFlash:</span> <span class="pre">target</span> <span class="pre">and</span> <span class="pre">draft</span> <span class="pre">KV</span> <span class="pre">layers</span> <span class="pre">share</span> <span class="pre">one</span> <span class="pre">KV</span> <span class="pre">cache</span> <span class="pre">manager</span> <span class="pre">(57</span> <span class="pre">layers,</span> <span class="pre">disagg=False)</span></code></p></li>
+</ul>
+<p>Check for <code class="docutils literal notranslate"><span class="pre">source</span></code> set to <code class="docutils literal notranslate"><span class="pre">default</span></code> and 52 unit scales, or the same file digest on every rank for a custom table.</p>
+</section>
+<section id="accuracy-and-limitations">
+<h2>Accuracy and limitations<a class="headerlink" href="#accuracy-and-limitations" title="Link to this heading">#</a></h2>
+<p>The full 1,319-question GSM8K evaluation used BF16 KV without speculative decoding.
+That run set <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">128</span></code> and <code class="docutils literal notranslate"><span class="pre">kv_cache_config.max_tokens:</span> <span class="pre">1048576</span></code>.
+The <a class="reference internal" href="#first-100-gsm8k-regression">first-100 regression</a> evaluates DFlash2 with FP8 target KV and BF16 draft KV
+on a smaller set of questions.</p>
+<ul class="simple">
+<li><p>FP8 KV-cache quantization changes attention numerics relative to the BF16 KV cache.</p></li>
+<li><p>Speculative decoding commits only tokens that match the target’s own greedy choices; the
+drafter changes how many tokens a step commits. Greedy outputs can still differ across batch
+sizes and between fresh and reused-cache execution or speculative and ordinary decoding
+because the target’s own numerics differ
+across these execution shapes. Exact token parity across these modes is not established.</p></li>
+<li><p>Tool calling, attention data parallelism,
+other GPU architectures and other parallel layouts are not qualified by these recipes.</p></li>
+</ul>
+<p>The model’s implementation and generated-input regression coverage are described in the
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/modeling_v2/models/beam/README.md">Beam source README</a>.</p>
+</section>
+<section id="evaluate-gsm8k-accuracy">
+<h2>Evaluate GSM8K accuracy<a class="headerlink" href="#evaluate-gsm8k-accuracy" title="Link to this heading">#</a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">examples/llm-api/eval_gsm8k.py</span></code> asks the first N questions (1 to 1319) of the pinned GSM8K test
+split through <code class="docutils literal notranslate"><span class="pre">/v1/chat/completions</span></code> and scores the final answers. Stage the dataset at revision
+<code class="docutils literal notranslate"><span class="pre">cc7b047b6e5bb11b4f1af84efc572db110a51b3c</span></code> as described in
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/gsm8k_eval/README.md">the evaluator README</a>.
+Set these shell variables to the staged dataset directory and your desired output directory:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">DATASET_DIR</span><span class="o">=</span><span class="s2">"/path/to/gsm8k"</span>
+<span class="nv">RESULTS_DIR</span><span class="o">=</span><span class="s2">"/path/to/results"</span>
+</pre></div>
+</div>
+<p>For a running server, install <code class="docutils literal notranslate"><span class="pre">lm_eval[api]==0.4.10</span></code>, <code class="docutils literal notranslate"><span class="pre">requests</span></code> and <code class="docutils literal notranslate"><span class="pre">pyarrow</span></code> on the client.
+Endpoint mode leaves the server running.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/llm-api/eval_gsm8k.py<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--endpoint<span class="w"> </span>http://127.0.0.1:8000<span class="w"> </span>--served-model-name<span class="w"> </span>beam-nvfp4<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--chat-template-kwargs<span class="w"> </span><span class="s1">'{"reasoning_effort":128}'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--dataset-dir<span class="w"> </span><span class="s2">"</span><span class="nv">$DATASET_DIR</span><span class="s2">"</span><span class="w"> </span>--num-questions<span class="w"> </span><span class="m">100</span><span class="w"> </span>--output-dir<span class="w"> </span><span class="s2">"</span><span class="nv">$RESULTS_DIR</span><span class="s2">"</span>
+</pre></div>
+</div>
+<p>With a server that the evaluator launches, owns and stops (managed mode; the aggregated recipe
+with <code class="docutils literal notranslate"><span class="pre">&lt;DRAFTER_CHECKPOINT&gt;</span></code> replaced). The command sets the same skip flag as the GSM8K qualification run:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>examples/llm-api/eval_gsm8k.py<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--model<span class="w"> </span><span class="s2">"</span><span class="nv">$TARGET_CHECKPOINT</span><span class="s2">"</span><span class="w"> </span>--config<span class="w"> </span>beam-nvfp4-dflash2-fp8kv-aggregated.yaml<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--chat-template<span class="w"> </span><span class="s2">"</span><span class="nv">$TARGET_CHECKPOINT</span><span class="s2">/chat_template.jinja"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--server-env<span class="w"> </span><span class="nv">TRTLLM_SKIP_KV_CACHE_ESTIMATION</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--monitor-gpus<span class="w"> </span><span class="m">0</span>,1,2,3<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--chat-template-kwargs<span class="w"> </span><span class="s1">'{"reasoning_effort":128}'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--dataset-dir<span class="w"> </span><span class="s2">"</span><span class="nv">$DATASET_DIR</span><span class="s2">"</span><span class="w"> </span>--num-questions<span class="w"> </span><span class="m">100</span><span class="w"> </span>--output-dir<span class="w"> </span><span class="s2">"</span><span class="nv">$RESULTS_DIR</span><span class="s2">"</span>
+</pre></div>
+</div>
+<p>The evaluator records each question attempt in <code class="docutils literal notranslate"><span class="pre">results.jsonl</span></code> and summarizes the run in
+<code class="docutils literal notranslate"><span class="pre">summary.json</span></code>. To resume with unchanged settings, reuse the output directory.</p>
+<p>Use a fresh output directory if you change the FP8 scales, even at the same path.
+Managed mode checks the SHA-256 digest of any custom scale file.
+It also requires a fresh directory for older calibrated runs that lack this digest.
+Endpoint mode cannot detect changes to the server’s calibration.</p>
+</section>
+<section id="first-100-gsm8k-regression">
+<h2>First-100 GSM8K regression<a class="headerlink" href="#first-100-gsm8k-regression" title="Link to this heading">#</a></h2>
+<p>The QA/LR functional test runs the graph-enabled recipe on one node with four GB300 GPUs.
+It evaluates the first 100 GSM8K questions with a 45-minute timeout.
+The test requires <strong>at least 95 correct answers</strong> and a mean DFlash acceptance length
+of <strong>at least 4.75</strong> tokens per verification step across those same replies.</p>
+<p>The test counts a completed reply with an empty final answer or no parseable number as incorrect.
+Missing replies, execution errors, timeouts and truncated replies fail the test.
+A reply that stops normally after one token can omit speculative decoding counters.
+It still counts toward accuracy. The acceptance check requires valid counters for all other
+replies and at least one measured verification step overall.</p>
+<p>The manual commands above report accuracy. Only the QA test checks both thresholds.</p>
+<p>Both runs used the Beam Python sources with the TensorRT LLM
+<code class="docutils literal notranslate"><span class="pre">1.4.0rc8</span></code> native wheel on four GB300 GPUs.</p>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>DFlash2 recipe with FP8 target KV and BF16 draft KV</p></th>
+<th class="head text-right"><p>Correct answers</p></th>
+<th class="head text-right"><p>Mean acceptance length</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Eager</p></td>
+<td class="text-right"><p>98/100</p></td>
+<td class="text-right"><p>5.082</p></td>
+</tr>
+<tr class="row-odd"><td><p>Decode CUDA graphs and overlap</p></td>
+<td class="text-right"><p>98/100</p></td>
+<td class="text-right"><p>5.083</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The first-100 test runs outside L0. Full GSM8K evaluation is manual only.</p>
+<p>See the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/llm-api/gsm8k_eval/README.md#optimized-aggregated-recipe-test">nightly staging layout and environment overrides</a>.
+Nightly uses unit scales unless QA sets <code class="docutils literal notranslate"><span class="pre">TRTLLM_TEST_KV_SCALES_RELATIVE_PATH</span></code>.
+On a four-GB300 worker, the selected QA test uses the staged checkpoints by default and
+fails if required assets are missing. Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_RUN_NVFP4_SERVING_GSM8K100=0</span></code> to skip it explicitly.</p>
 </section>
 </section>
 
@@ -835,8 +1209,23 @@ not accuracy passes. A gate definition alone does not qualify this baseline.</p>
   </div>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#checkpoint-and-launch">Checkpoint and launch</a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#baseline-accuracy-qualification">Baseline accuracy qualification</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#prerequisites">Prerequisites</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#deployment-configuration">Deployment configuration</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#environment-settings">Environment settings</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#capacity-and-batching">Capacity and batching</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#aggregated-serving">Aggregated serving</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#launch-the-server">Launch the server</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#send-chat-requests">Send chat requests</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#stop-the-server">Stop the server</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#python-llm-api">Python LLM API</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#verify-the-deployment">Verify the deployment</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#accuracy-and-limitations">Accuracy and limitations</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#evaluate-gsm8k-accuracy">Evaluate GSM8K accuracy</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#first-100-gsm8k-regression">First-100 GSM8K regression</a></li>
 </ul>
   </nav></div>
 
@@ -854,9 +1243,9 @@ not accuracy passes. A gate definition alone does not qualify this baseline.</p>
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -928,9 +1317,9 @@ not accuracy passes. A gate definition alone does not qualify this baseline.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

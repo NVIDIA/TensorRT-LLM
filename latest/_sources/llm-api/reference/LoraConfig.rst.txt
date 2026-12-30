@@ -8,4 +8,4 @@ LoraConfig
     :special-members: __init__
     :member-order: groupwise
     :inherited-members:
-    :exclude-members: model_dump_json,json,model_validate_strings,model_json_schema,schema,copy,from_orm,model_config,dict,parse_file,validate,model_extra,parse_raw,model_fields,model_validate_json,update_forward_refs,model_fields_set,schema_json,model_parametrized_name,construct,Config,model_post_init,parse_obj,model_copy,model_computed_fields,model_rebuild,model_validate,model_construct,model_dump
+    :exclude-members: model_dump,model_post_init,model_validate,json,model_dump_json,model_fields_set,model_computed_fields,from_orm,model_json_schema,schema,dict,schema_json,Config,model_validate_strings,copy,parse_file,model_copy,parse_raw,model_config,model_parametrized_name,model_fields,model_construct,model_rebuild,validate,parse_obj,model_extra,model_validate_json,update_forward_refs,construct

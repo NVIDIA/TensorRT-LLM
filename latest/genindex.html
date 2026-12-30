@@ -25,9 +25,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -37,11 +37,11 @@
     <link rel="stylesheet" type="text/css" href="_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -416,9 +416,9 @@ window.addEventListener("load", load);
 window.runMermaid = runMermaid;</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'genindex';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="_static/searchtools.js"></script>
@@ -460,7 +460,8 @@ window.runMermaid = runMermaid;</script>
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="search.html"
@@ -475,7 +476,7 @@ window.runMermaid = runMermaid;</script>
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -534,15 +535,15 @@ window.runMermaid = runMermaid;</script>
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -554,10 +555,10 @@ window.runMermaid = runMermaid;</script>
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -584,10 +585,10 @@ window.runMermaid = runMermaid;</script>
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -651,15 +652,15 @@ window.runMermaid = runMermaid;</script>
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -758,7 +759,7 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -899,6 +900,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="features/quantization.html">Quantization</a></li>
@@ -938,6 +940,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -3945,12 +3948,12 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="llm-api/reference/MambaStateConfig.html#tensorrt_llm.llmapi.MambaStateConfig.cold_tier_states_per_request">cold_tier_states_per_request (tensorrt_llm.llmapi.MambaStateConfig attribute)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="llm-api/reference/ColdPageQuantizationCompressionConfig.html#tensorrt_llm.llmapi.ColdPageQuantizationCompressionConfig">ColdPageQuantizationCompressionConfig (class in tensorrt_llm.llmapi)</a>
 </li>
       <li><a href="llm-api/reference/AsyncLLM.html#tensorrt_llm.llmapi.AsyncLLM.collective_rpc">collective_rpc() (tensorrt_llm.llmapi.AsyncLLM method)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="llm-api/reference/TorchCompileConfig.html#tensorrt_llm.llmapi.TorchCompileConfig.compile_only_piecewise_graphs">compile_only_piecewise_graphs (tensorrt_llm.llmapi.TorchCompileConfig attribute)</a>
 </li>
       <li><a href="llm-api/reference/CompletionOutput.html#tensorrt_llm.llmapi.CompletionOutput">CompletionOutput (class in tensorrt_llm.llmapi)</a>
@@ -3965,9 +3968,15 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="llm-api/reference/DisaggScheduleStyle.html#tensorrt_llm.llmapi.DisaggScheduleStyle.conjugate">conjugate() (tensorrt_llm.llmapi.DisaggScheduleStyle method)</a>
 </li>
+      <li><a href="llm-api/reference/DisaggregatedParams.html#tensorrt_llm.llmapi.DisaggregatedParams.context_cancellation_token">context_cancellation_token (tensorrt_llm.llmapi.DisaggregatedParams attribute)</a>
+</li>
       <li><a href="llm-api/reference/SchedulerConfig.html#tensorrt_llm.llmapi.SchedulerConfig.context_chunk_cap">context_chunk_cap (tensorrt_llm.llmapi.SchedulerConfig attribute)</a>
 </li>
       <li><a href="llm-api/reference/SchedulerConfig.html#tensorrt_llm.llmapi.SchedulerConfig.context_chunking_policy">context_chunking_policy (tensorrt_llm.llmapi.SchedulerConfig attribute)</a>
+</li>
+      <li><a href="llm-api/reference/SchedulerConfig.html#tensorrt_llm.llmapi.SchedulerConfig.context_demote_max_iters">context_demote_max_iters (tensorrt_llm.llmapi.SchedulerConfig attribute)</a>
+</li>
+      <li><a href="llm-api/reference/SchedulerConfig.html#tensorrt_llm.llmapi.SchedulerConfig.context_demote_uncached_tokens">context_demote_uncached_tokens (tensorrt_llm.llmapi.SchedulerConfig attribute)</a>
 </li>
       <li><a href="llm-api/reference/DisaggScheduleStyle.html#tensorrt_llm.llmapi.DisaggScheduleStyle.CONTEXT_FIRST">CONTEXT_FIRST (tensorrt_llm.llmapi.DisaggScheduleStyle attribute)</a>
 </li>
@@ -4409,10 +4418,10 @@ window.runMermaid = runMermaid;</script>
       </ul></li>
       <li><a href="llm-api/reference/TorchCompileConfig.html#tensorrt_llm.llmapi.TorchCompileConfig.enable_piecewise_cuda_graph">enable_piecewise_cuda_graph (tensorrt_llm.llmapi.TorchCompileConfig attribute)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="llm-api/reference/CacheTransceiverConfig.html#tensorrt_llm.llmapi.CacheTransceiverConfig.enable_pipelined_transfer">enable_pipelined_transfer (tensorrt_llm.llmapi.CacheTransceiverConfig attribute)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="llm-api/reference/SchedulerConfig.html#tensorrt_llm.llmapi.SchedulerConfig.enable_prefix_aware_scheduling">enable_prefix_aware_scheduling (tensorrt_llm.llmapi.SchedulerConfig attribute)</a>
 </li>
       <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.enable_resource_governor">enable_resource_governor (tensorrt_llm.llmapi.TorchLlmArgs attribute)</a>
@@ -4511,6 +4520,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="llm-api/reference/MultimodalEncoder.html#tensorrt_llm.llmapi.MultimodalEncoder.engine_dead">(tensorrt_llm.llmapi.MultimodalEncoder property)</a>
 </li>
       </ul></li>
+      <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.engram_config">engram_config (tensorrt_llm.llmapi.TorchLlmArgs attribute)</a>
+</li>
       <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.env_overrides">env_overrides (tensorrt_llm.llmapi.TorchLlmArgs attribute)</a>
 </li>
       <li><a href="llm-api/reference/ContextChunkingPolicy.html#tensorrt_llm.llmapi.ContextChunkingPolicy.EQUAL_PROGRESS">EQUAL_PROGRESS (tensorrt_llm.llmapi.ContextChunkingPolicy attribute)</a>
@@ -4539,6 +4550,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="llm-api/reference/MultimodalEncoder.html#tensorrt_llm.llmapi.MultimodalEncoder.executor_available">(tensorrt_llm.llmapi.MultimodalEncoder property)</a>
 </li>
       </ul></li>
+      <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.executor_runtime_config">executor_runtime_config (tensorrt_llm.llmapi.TorchLlmArgs attribute)</a>
+</li>
       <li><a href="llm-api/reference/ExecutorMemoryType.html#tensorrt_llm.llmapi.ExecutorMemoryType">ExecutorMemoryType (class in tensorrt_llm.llmapi)</a>
 </li>
       <li><a href="llm-api/reference/CapacitySchedulerPolicy.html#tensorrt_llm.llmapi.CapacitySchedulerPolicy.expandtabs">expandtabs() (tensorrt_llm.llmapi.CapacitySchedulerPolicy method)</a>
@@ -5341,6 +5354,10 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.kv_cache_routing_account_for_in_transfer">kv_cache_routing_account_for_in_transfer (tensorrt_llm.llmapi.AttentionDpConfig attribute)</a>
 </li>
+      <li><a href="llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.kv_cache_routing_cached_token_threshold">kv_cache_routing_cached_token_threshold (tensorrt_llm.llmapi.AttentionDpConfig attribute)</a>
+</li>
+      <li><a href="llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.kv_cache_routing_cached_token_weight">kv_cache_routing_cached_token_weight (tensorrt_llm.llmapi.AttentionDpConfig attribute)</a>
+</li>
       <li><a href="llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.kv_cache_routing_cold_start_warmup">kv_cache_routing_cold_start_warmup (tensorrt_llm.llmapi.AttentionDpConfig attribute)</a>
 </li>
       <li><a href="llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.kv_cache_routing_conversation_affinity">kv_cache_routing_conversation_affinity (tensorrt_llm.llmapi.AttentionDpConfig attribute)</a>
@@ -5349,10 +5366,10 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.kv_cache_routing_home_wait_rounds">kv_cache_routing_home_wait_rounds (tensorrt_llm.llmapi.AttentionDpConfig attribute)</a>
 </li>
-      <li><a href="llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.kv_cache_routing_load_balance_weight">kv_cache_routing_load_balance_weight (tensorrt_llm.llmapi.AttentionDpConfig attribute)</a>
-</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.kv_cache_routing_load_balance_weight">kv_cache_routing_load_balance_weight (tensorrt_llm.llmapi.AttentionDpConfig attribute)</a>
+</li>
       <li><a href="llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.kv_cache_routing_match_rate_threshold">kv_cache_routing_match_rate_threshold (tensorrt_llm.llmapi.AttentionDpConfig attribute)</a>
 </li>
       <li><a href="llm-api/reference/AttentionDpConfig.html#tensorrt_llm.llmapi.AttentionDpConfig.kv_cache_routing_max_sessions">kv_cache_routing_max_sessions (tensorrt_llm.llmapi.AttentionDpConfig attribute)</a>
@@ -7028,6 +7045,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="llm-api/reference/RequestOutput.html#tensorrt_llm.llmapi.RequestOutput.PostprocWorker.CompletionDelta.stop_reason">(tensorrt_llm.llmapi.RequestOutput.PostprocWorker.CompletionDelta attribute)</a>
 </li>
       </ul></li>
+      <li><a href="llm-api/reference/RequestOutput.html#tensorrt_llm.llmapi.RequestOutput.PostprocWorker.Output.stop_string_matched">stop_string_matched (tensorrt_llm.llmapi.RequestOutput.PostprocWorker.Output attribute)</a>
+</li>
       <li><a href="llm-api/reference/SamplingParams.html#tensorrt_llm.llmapi.SamplingParams.stop_token_ids">stop_token_ids (tensorrt_llm.llmapi.SamplingParams attribute)</a>
 </li>
       <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.store_host_donor">store_host_donor (tensorrt_llm.llmapi.TorchLlmArgs attribute)</a>
@@ -13334,6 +13353,8 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_encoder_runtime_sizes">validate_encoder_runtime_sizes() (tensorrt_llm.llmapi.TorchLlmArgs class method)</a>
 </li>
+      <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_executor_runtime_config">validate_executor_runtime_config() (tensorrt_llm.llmapi.TorchLlmArgs method)</a>
+</li>
       <li><a href="llm-api/reference/KvCacheConfig.html#tensorrt_llm.llmapi.KvCacheConfig.validate_free_gpu_memory_fraction">validate_free_gpu_memory_fraction() (tensorrt_llm.llmapi.KvCacheConfig class method)</a>
 </li>
       <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_gen_preemption">validate_gen_preemption() (tensorrt_llm.llmapi.TorchLlmArgs method)</a>
@@ -13398,10 +13419,10 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_mixed_precision_kv">validate_mixed_precision_kv() (tensorrt_llm.llmapi.TorchLlmArgs method)</a>
 </li>
-      <li><a href="llm-api/reference/KvCacheConfig.html#tensorrt_llm.llmapi.KvCacheConfig.validate_mixed_precision_retention">validate_mixed_precision_retention() (tensorrt_llm.llmapi.KvCacheConfig method)</a>
-</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="llm-api/reference/KvCacheConfig.html#tensorrt_llm.llmapi.KvCacheConfig.validate_mixed_precision_retention">validate_mixed_precision_retention() (tensorrt_llm.llmapi.KvCacheConfig method)</a>
+</li>
       <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_mla_skip_correction_config">validate_mla_skip_correction_config() (tensorrt_llm.llmapi.TorchLlmArgs method)</a>
 </li>
       <li><a href="llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_model_streamer_config">validate_model_streamer_config() (tensorrt_llm.llmapi.TorchLlmArgs method)</a>
@@ -13701,9 +13722,9 @@ window.runMermaid = runMermaid;</script>
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -13775,9 +13796,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

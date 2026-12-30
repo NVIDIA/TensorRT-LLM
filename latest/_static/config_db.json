@@ -181,6 +181,30 @@
       "scenario": "Single RTX PRO 6000"
     },
     {
+      "command": "trtllm-serve nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 --config ${TRTLLM_DIR}/examples/configs/curated/nemotron-3.5-lightning-rtx-pro-6000.yaml",
+      "config_filename": "nemotron-3.5-lightning-rtx-pro-6000.yaml",
+      "config_github_url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/nemotron-3.5-lightning-rtx-pro-6000.yaml",
+      "config_path": "examples/configs/curated/nemotron-3.5-lightning-rtx-pro-6000.yaml",
+      "config_raw_url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/main/examples/configs/curated/nemotron-3.5-lightning-rtx-pro-6000.yaml",
+      "gpu_compatibility": "RTX PRO 6000",
+      "model": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+      "model_display_name": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+      "model_url": "",
+      "scenario": "Single RTX PRO 6000, agentic long-prefix serving, text only"
+    },
+    {
+      "command": "trtllm-serve nvidia/Qwen3.8-27B-NVFP4 --config ${TRTLLM_DIR}/examples/configs/curated/qwen3.8-27b-nvfp4-rtx-pro-6000.yaml",
+      "config_filename": "qwen3.8-27b-nvfp4-rtx-pro-6000.yaml",
+      "config_github_url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/qwen3.8-27b-nvfp4-rtx-pro-6000.yaml",
+      "config_path": "examples/configs/curated/qwen3.8-27b-nvfp4-rtx-pro-6000.yaml",
+      "config_raw_url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/main/examples/configs/curated/qwen3.8-27b-nvfp4-rtx-pro-6000.yaml",
+      "gpu_compatibility": "RTX PRO 6000",
+      "model": "nvidia/Qwen3.8-27B-NVFP4",
+      "model_display_name": "nvidia/Qwen3.8-27B-NVFP4",
+      "model_url": "",
+      "scenario": "Single RTX PRO 6000, agentic long-context serving, text only"
+    },
+    {
       "command": "trtllm-serve nvidia/Qwen3.5-397B-A17B-NVFP4 --config ${TRTLLM_DIR}/examples/configs/curated/qwen3.5.yaml",
       "config_filename": "qwen3.5.yaml",
       "config_github_url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/qwen3.5.yaml",
@@ -4506,9 +4530,17 @@
       "display_name": "Nemotron v3 Ultra (NVFP4)",
       "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4"
     },
+    "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4": {
+      "display_name": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+      "url": ""
+    },
     "nvidia/Qwen3.5-397B-A17B-NVFP4": {
       "display_name": "Qwen3.5-397B-A17B (NVFP4)",
       "url": "https://huggingface.co/nvidia/Qwen3.5-397B-A17B-NVFP4"
+    },
+    "nvidia/Qwen3.8-27B-NVFP4": {
+      "display_name": "nvidia/Qwen3.8-27B-NVFP4",
+      "url": ""
     },
     "openai/gpt-oss-120b": {
       "display_name": "gpt-oss-120b",

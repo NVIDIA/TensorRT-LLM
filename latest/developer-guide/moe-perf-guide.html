@@ -26,9 +26,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -38,11 +38,11 @@
     <link rel="stylesheet" type="text/css" href="../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -59,9 +59,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'developer-guide/moe-perf-guide';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -105,7 +105,8 @@
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../search.html"
@@ -120,7 +121,7 @@
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -179,15 +180,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -199,10 +200,10 @@
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -229,10 +230,10 @@
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -300,15 +301,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -407,7 +408,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -548,6 +549,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
@@ -587,6 +589,7 @@
 <li class="toctree-l1"><a class="reference internal" href="perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 current active has-children"><a aria-current="page" class="current reference internal" href="#">MoE Performance Guide</a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1017,9 +1020,31 @@
 <code class="docutils literal notranslate"><span class="pre">MEGAMOE_COMBINE_FORMAT</span></code> overrides this choice. Set <code class="docutils literal notranslate"><span class="pre">bf16</span></code>, <code class="docutils literal notranslate"><span class="pre">32e4m3xe8m0</span></code> or <code class="docutils literal notranslate"><span class="pre">16e2m1xbf16</span></code> on all EP ranks. SM107 uGPU layouts <code class="docutils literal notranslate"><span class="pre">expert_half</span></code> and <code class="docutils literal notranslate"><span class="pre">n_split</span></code> keep BF16 and reject explicit quantized formats. On SM107, Modeling V2 uses BF16 for Kimi K3 DEP16 and GLM-5.2 high-throughput generation buckets.</p>
 <p>Speculative MegaMoE drafts always use BF16. Quantized targets need separate symmetric buffers even with identical expert layouts. Blackwell allocates each layout at 256, 1024 and 4096 tokens below the per-rank cap, plus the cap itself.
 On eight GB300 GPUs, the DeepSeek-V4.1 Flash 1017 DSpark-3 draft used 571.22 MiB per GPU at an 8192-token cap. Its different top-k already required separate buffers with a BF16 target.</p>
-<p>On DeepSeek-V4 and DeepSeek-V4.1, <code class="docutils literal notranslate"><span class="pre">moe_config.megamoe_fuse_shared_expert:</span> <span class="pre">true</span></code> (prototype) requests fusion of the single FP8 block-scale shared expert. Fusion requires BF16 combine, SM100 or SM103, attention DP and <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code> 1. Layers with quantized combine run the shared expert separately.
-On DeepSeek-V4.1 Modeling V2 SM103, quantized combine requires one shared expert with hidden and intermediate widths divisible by 128.
+<p>On DeepSeek-V4 and DeepSeek-V4.1, <code class="docutils literal notranslate"><span class="pre">moe_config.megamoe_fuse_shared_expert:</span> <span class="pre">true</span></code> (prototype) requests fusion of the single FP8 block-scale shared expert.
+Fusion requires SM100 or SM103, attention DP and <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code> 1.
+The built-in <code class="docutils literal notranslate"><span class="pre">MEGAMOE_CUTEDSL</span></code> backend supports this fusion with BF16 or <code class="docutils literal notranslate"><span class="pre">16e2m1xbf16</span></code> combine.
+With <code class="docutils literal notranslate"><span class="pre">16e2m1xbf16</span></code>, only the routed experts use FP4 for communication. The reduction adds the local BF16 shared output before it rounds the sum to BF16.
+The model selects fusion when it loads the weights. A BF16 DSpark draft and an FP4 target decide independently because their workspaces differ.
+Measure representative batch sizes before enabling fusion. Some batches can take longer even when larger and smaller batches benefit.
+With either combine format, HALO-Q keeps the shared expert separate for breakable prefill CUDA graphs.
+HALO-R does not need this restriction.</p>
+<p>On SM103, the built-in DeepSeek-V4.1 implementation can reduce the preceding MoE layer’s packed FP4 outputs inside the Engram kernel.
+This optimization applies to eligible eager steps with prefill tokens and at least 4096 tokens per rank.
+Shared expert fusion disables this optimization. The MoE layer runs a separate top-k reduction and passes BF16 values to Engram.
+Measure prefill latency as well as decode latency before enabling fusion.</p>
+<p>DeepSeek-V4.1 Modeling V2 on SM103 runs the shared expert separately with quantized combine.
+This mode requires one shared expert with hidden and intermediate widths divisible by 128.
+To select the built-in implementation explicitly, set <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">&quot;off&quot;</span></code>.
 To restore BF16, set <code class="docutils literal notranslate"><span class="pre">MEGAMOE_COMBINE_FORMAT=bf16</span></code> on every EP rank. Fusion requires both the hidden width and twice the intermediate width to be divisible by 512. Otherwise, also set <code class="docutils literal notranslate"><span class="pre">moe_config.megamoe_fuse_shared_expert:</span> <span class="pre">false</span></code>.</p>
+<p>On GB300 with EP8, DeepSeek-V4.1 DSpark draft layers that use <code class="docutils literal notranslate"><span class="pre">MEGAMOE_DEEPGEMM</span></code>
+skip dispatch work for empty CTAs and zero-count experts by default.
+Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_DEEPGEMM_MOE_DISPATCH_OPT</span></code> before initialization. Leave it unset
+or empty for the model default. Set it to <code class="docutils literal notranslate"><span class="pre">0</span></code> to disable zero-skip or <code class="docutils literal notranslate"><span class="pre">1</span></code> to
+enable it for every <code class="docutils literal notranslate"><span class="pre">MEGAMOE_DEEPGEMM</span></code> layer on SM103, including target layers,
+B300 and all EP sizes. Check performance before overriding the default.
+At EP4, some skewed routes ran slower with 512 rows per active rank.
+Older builds without <code class="docutils literal notranslate"><span class="pre">MegaMoEDispatchOptions</span></code> use standard dispatch.
+Zero-skip leaves the global PDL policy unchanged.</p>
 </section>
 <section id="how-to-pin-an-implementation-with-tactic-prototype">
 <h5>How to pin an implementation with <code class="docutils literal notranslate"><span class="pre">tactic</span></code>? (prototype)<a class="headerlink" href="#how-to-pin-an-implementation-with-tactic-prototype" title="Link to this heading">#</a></h5>
@@ -1924,9 +1949,9 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -1998,9 +2023,9 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

@@ -1,8 +1,8 @@
 Evaluate GSM8K through a chat endpoint
 ======================================
-Source https://github.com/NVIDIA/TensorRT-LLM/blob/cacb84241957c5124629b73c6270868966a89b1d/examples/llm-api/eval_gsm8k.py.
+Source https://github.com/NVIDIA/TensorRT-LLM/blob/52e0a7bac22b8d0d5f088fca55ffc456e39653bf/examples/llm-api/eval_gsm8k.py.
 
 .. literalinclude:: ../../../examples/llm-api/eval_gsm8k.py
-    :lines: 4-297
+    :lines: 4-319
     :language: python
     :linenos:

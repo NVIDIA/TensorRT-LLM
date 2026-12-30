@@ -25,9 +25,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../../../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../../../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../../../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../../../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -37,11 +37,11 @@
     <link rel="stylesheet" type="text/css" href="../../../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../../../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../../../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../../../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../../../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../../../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -416,9 +416,9 @@ window.addEventListener("load", load);
 window.runMermaid = runMermaid;</script>
     <script>DOCUMENTATION_OPTIONS.pagename = '_modules/tensorrt_llm/llmapi/llm_args';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -460,7 +460,8 @@ window.runMermaid = runMermaid;</script>
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../../../search.html"
@@ -475,7 +476,7 @@ window.runMermaid = runMermaid;</script>
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -534,15 +535,15 @@ window.runMermaid = runMermaid;</script>
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -554,10 +555,10 @@ window.runMermaid = runMermaid;</script>
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -584,10 +585,10 @@ window.runMermaid = runMermaid;</script>
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -651,15 +652,15 @@ window.runMermaid = runMermaid;</script>
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -758,7 +759,7 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -899,6 +900,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/quantization.html">Quantization</a></li>
@@ -938,6 +940,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -3459,8 +3462,24 @@ window.runMermaid = runMermaid;</script>
     <span class="n">planner</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"lpt"</span><span class="p">,</span> <span class="s2">"cost"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="s2">"lpt"</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
-        <span class="s2">"Weigh each expert by its counted routes (lpt), or by its modelled MegaMoE cost "</span>
-        <span class="s2">"(active experts and routed rows per rank; better at EP16 / EP32)."</span><span class="p">,</span>
+        <span class="s2">"LPT uses route counts. Cost estimates MegaMoE work from active experts and routed picks. "</span>
+        <span class="s2">"On SM103, cost automatically uses a 256-row model tile from 512 planning rows per rank "</span>
+        <span class="s2">"in each pass, even without a target."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">cost_min_batch_size_per_rank</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PositiveInt</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">strict</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="mi">2</span><span class="o">**</span><span class="mi">31</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span>  <span class="c1"># Match the executor batch size type (SizeType32).</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Requires planner='cost'. Specify a positive integer for the minimum planning batch per EP rank. "</span>
+        <span class="s2">"This lower bound applies only to round max_migrations of the initial adaptation. "</span>
+        <span class="s2">"Higher measured loads take precedence. None uses measured rows. "</span>
+        <span class="s2">"An earlier deadline can freeze placement before this round. "</span>
+        <span class="s2">"A deadline without fresh rows skips planning. The lower bound never applies during re-adaptation. "</span>
+        <span class="s2">"Main uses one plus the draft length of rank zero's last counted forward. "</span>
+        <span class="s2">"Other passes use their registered rows per request. "</span>
+        <span class="s2">"Leave this field unset if draft length varies or steady load is unknown. "</span>
+        <span class="s2">"A high minimum can increase migration work. Route counters and migration thresholds stay unchanged."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
     <span class="n">min_pos</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
@@ -3524,6 +3543,13 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"First-order extrapolation gain applied on rounds 2+ to each layer's round-to-round "</span>
         <span class="s2">"normalized routing distribution delta; 0 disables extrapolation."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_validate_cost_min_batch_size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"MoeWarmupPlacementConfig"</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">cost_min_batch_size_per_rank</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">planner</span> <span class="o">!=</span> <span class="s2">"cost"</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"cost_min_batch_size_per_rank requires planner='cost'"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">_MoeLoadBalancerConfigBase</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
@@ -4007,9 +4033,11 @@ window.runMermaid = runMermaid;</script>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
         <span class="s2">"Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside "</span>
-        <span class="s2">"the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under "</span>
-        <span class="s2">"attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is "</span>
-        <span class="s2">"ignored otherwise."</span><span class="p">,</span>
+        <span class="s2">"the fused MoE kernel. Fusion requires MEGAMOE_CUTEDSL on SM100 or SM103, attention DP and "</span>
+        <span class="s2">"moe_tensor_parallel_size 1. The built-in implementation supports BF16 and 16e2m1xbf16 "</span>
+        <span class="s2">"combine. DeepSeek-V4.1 Modeling V2 requires BF16 combine for fusion. Set modeling_v2 "</span>
+        <span class="s1">'to "off" to select the built-in implementation. Fusion can increase latency at some '</span>
+        <span class="s2">"batch sizes. See the MoE performance guide for other restrictions."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
     <span class="p">)</span>
 
@@ -4074,9 +4102,7 @@ window.runMermaid = runMermaid;</script>
             <span class="n">request</span> <span class="o">=</span> <span class="n">_moe_tactic_request</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">tactic</span><span class="p">,</span> <span class="s2">"moe_config.tactic"</span><span class="p">)</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="nb">any</span><span class="p">(</span><span class="n">impl_cls</span><span class="o">.</span><span class="n">capabilities</span><span class="o">.</span><span class="n">supports_per_layer_dynamic_eplb</span>
                        <span class="k">for</span> <span class="n">impl_cls</span> <span class="ow">in</span> <span class="n">request</span><span class="o">.</span><span class="n">impls</span><span class="p">):</span>
-                <span class="n">matched</span> <span class="o">=</span> <span class="p">[</span>
-                    <span class="n">impl_cls</span><span class="o">.</span><span class="n">descriptor</span><span class="o">.</span><span class="n">impl_id</span> <span class="k">for</span> <span class="n">impl_cls</span> <span class="ow">in</span> <span class="n">request</span><span class="o">.</span><span class="n">impls</span>
-                <span class="p">]</span>
+                <span class="n">matched</span> <span class="o">=</span> <span class="n">request</span><span class="o">.</span><span class="n">impl_ids</span><span class="p">()</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="s2">"per-layer dynamic EPLB requires a moe_config.tactic that "</span>
                     <span class="s2">"matches an implementation consuming per-layer dynamic "</span>
@@ -4123,9 +4149,7 @@ window.runMermaid = runMermaid;</script>
             <span class="n">request</span> <span class="o">=</span> <span class="n">_moe_tactic_request</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">tactic</span><span class="p">,</span> <span class="s2">"moe_config.tactic"</span><span class="p">)</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="nb">any</span><span class="p">(</span><span class="n">impl_cls</span><span class="o">.</span><span class="n">capabilities</span><span class="o">.</span><span class="n">supports_adaptive_eplb</span>
                        <span class="k">for</span> <span class="n">impl_cls</span> <span class="ow">in</span> <span class="n">request</span><span class="o">.</span><span class="n">impls</span><span class="p">):</span>
-                <span class="n">matched</span> <span class="o">=</span> <span class="p">[</span>
-                    <span class="n">impl_cls</span><span class="o">.</span><span class="n">descriptor</span><span class="o">.</span><span class="n">impl_id</span> <span class="k">for</span> <span class="n">impl_cls</span> <span class="ow">in</span> <span class="n">request</span><span class="o">.</span><span class="n">impls</span>
-                <span class="p">]</span>
+                <span class="n">matched</span> <span class="o">=</span> <span class="n">request</span><span class="o">.</span><span class="n">impl_ids</span><span class="p">()</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="sa">f</span><span class="s2">"moe_config.tactic=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">tactic</span><span class="si">!r}</span><span class="s2"> matches </span><span class="si">{</span><span class="n">matched</span><span class="si">}</span><span class="s2">, none "</span>
                     <span class="sa">f</span><span class="s2">"of which supports adaptive EPLB; </span><span class="si">{</span><span class="n">why</span><span class="si">}</span><span class="s2">. Use a tactic "</span>
@@ -4329,6 +4353,25 @@ window.runMermaid = runMermaid;</script>
             <span class="s2">"prompt minus the conversation's previous prompt (all of it for a "</span>
             <span class="s2">"first turn). Existing conversation-&gt;rank pins are unaffected. Only "</span>
             <span class="s2">"used when kv_cache_routing_conversation_affinity is True."</span><span class="p">)</span>
+    <span class="n">kv_cache_routing_cached_token_weight</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
+        <span class="n">ge</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="mf">1.0</span><span class="p">,</span>
+        <span class="n">allow_inf_nan</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Fraction of cached or already processed prompt tokens "</span>
+        <span class="s2">"to add to pending prefill work. Only used with conversation affinity "</span>
+        <span class="s2">"and 'least_prefill' placement in the generic attention-DP router. "</span>
+        <span class="s2">"Model-specific routers such as Kimi K3.1 ignore it. Zero disables "</span>
+        <span class="s2">"weighting. Conversation pins and uncached estimates stay unchanged."</span><span class="p">)</span>
+    <span class="n">kv_cache_routing_cached_token_threshold</span><span class="p">:</span> <span class="n">NonNegativeInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Only used with a positive kv_cache_routing_cached_token_weight "</span>
+        <span class="s2">"in the generic 'least_prefill' conversation router. Weight a prompt "</span>
+        <span class="s2">"only when its total length exceeds this threshold in tokens. Zero "</span>
+        <span class="s2">"includes all nonempty prompts."</span><span class="p">)</span>
     <span class="n">kv_cache_routing_home_wait_rounds</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PositiveInt</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
@@ -4396,6 +4439,19 @@ window.runMermaid = runMermaid;</script>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="s2">"attention_dp_config.timeout_iters must be greater or equal to 0 when enable_balance is true"</span>
                 <span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_routing_cached_token_weight</span><span class="p">:</span>
+            <span class="k">if</span> <span class="p">(</span><span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_routing_conversation_affinity</span>
+                    <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_routing_new_conv_placement</span>
+                    <span class="o">!=</span> <span class="s2">"least_prefill"</span><span class="p">):</span>
+                <span class="n">logger</span><span class="o">.</span><span class="n">warning_once</span><span class="p">(</span>
+                    <span class="s2">"kv_cache_routing_cached_token_weight requires conversation "</span>
+                    <span class="s2">"affinity and 'least_prefill' placement."</span><span class="p">,</span>
+                    <span class="n">key</span><span class="o">=</span><span class="s2">"attention_dp_config.cached_token_weight"</span><span class="p">)</span>
+        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_routing_cached_token_threshold</span><span class="p">:</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning_once</span><span class="p">(</span>
+                <span class="s2">"kv_cache_routing_cached_token_threshold has no effect when "</span>
+                <span class="s2">"kv_cache_routing_cached_token_weight is zero."</span><span class="p">,</span>
+                <span class="n">key</span><span class="o">=</span><span class="s2">"attention_dp_config.cached_token_threshold"</span><span class="p">)</span>
         <span class="k">if</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_routing_home_wait_rounds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
                 <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_routing_conversation_affinity</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
@@ -4610,6 +4666,13 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">DecodingBaseConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
+    <span class="k">if</span> <span class="n">TYPE_CHECKING</span><span class="p">:</span>
+
+        <span class="c1"># Each concrete config defines its own discriminator field.</span>
+        <span class="nd">@property</span>
+        <span class="k">def</span><span class="w"> </span><span class="nf">decoding_type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+            <span class="o">...</span>
+
     <span class="n">max_draft_len</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">NonNegativeInt</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">description</span><span class="o">=</span><span class="s2">"The maximum number of draft tokens."</span><span class="p">)</span>
 
@@ -7971,6 +8034,24 @@ window.runMermaid = runMermaid;</script>
             <span class="s2">"manager V2 scheduler supports 'shortest_uncached_first'."</span><span class="p">),</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
 
+    <span class="n">context_demote_uncached_tokens</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">NonNegativeInt</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"With chunked V2 prefill, demote requests whose estimated "</span>
+        <span class="s2">"uncached token count exceeds this threshold. Estimates come from "</span>
+        <span class="s2">"attention DP with conversation affinity or active work-aware routing, "</span>
+        <span class="s2">"or from the prefix probe on disaggregated context workers without "</span>
+        <span class="s2">"attention DP. Requests without estimates are not demoted but can wait behind "</span>
+        <span class="s2">"an earlier started prefill. Zero disables demotion. None uses "</span>
+        <span class="s2">"TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS (default 0)."</span><span class="p">)</span>
+
+    <span class="n">context_demote_max_iters</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">NonNegativeInt</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Maximum scheduling iterations to demote a long prefill "</span>
+        <span class="s2">"before restoring its arrival order. Zero sets no limit. "</span>
+        <span class="s2">"None uses TLLM_V2_CTX_DEMOTE_MAX_ITERS (default 0)."</span><span class="p">)</span>
+
     <span class="n">context_starvation_iterations</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PositiveInt</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span><span class="p">(</span>
@@ -11163,6 +11244,74 @@ window.runMermaid = runMermaid;</script>
 <span class="n">_PER_LAYER_DYNAMIC_EPLB_PREFILL_CAPTURE_TOKENS</span> <span class="o">=</span> <span class="mi">8192</span>
 
 
+<span class="k">class</span><span class="w"> </span><span class="nc">EngramFabricConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Share DeepSeek-V4.1 host Engram tables across one NVLink domain."""</span>
+
+    <span class="n">role</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Literal</span><span class="p">[</span><span class="s2">"gen_export"</span><span class="p">,</span> <span class="s2">"ctx_import"</span><span class="p">]]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Infer the direction from the server role. Set it explicitly outside serving."</span>
+    <span class="p">)</span>
+    <span class="c1"># Require literal, nonempty components other than "." and "..".</span>
+    <span class="n">directory</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">pattern</span><span class="o">=</span><span class="sa">r</span><span class="s2">"^(?:/(?:\.{0,2}[^./$\x00]|\.\.\.)[^/$\x00]*)+/?$"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Absolute path to a private shared directory for this launch."</span><span class="p">)</span>
+    <span class="n">num_export_shards</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">strict</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="n">ge</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Generation shard count. Context workers use their Engram exchange size."</span>
+    <span class="p">)</span>
+    <span class="n">discovery_timeout_s</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mf">60.0</span><span class="p">,</span>
+        <span class="n">strict</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="n">ge</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="mi">3600</span><span class="p">,</span>
+        <span class="n">allow_inf_nan</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Maximum polling time per context table in seconds. Zero checks once."</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">for_server</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">server_role</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="s2">"EngramFabricConfig"</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Resolve the role without changing a shared configuration."""</span>
+        <span class="k">if</span> <span class="n">server_role</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">role</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"Set engram_config.fabric_sharing.role outside disaggregated serving"</span>
+                <span class="p">)</span>
+            <span class="k">return</span> <span class="bp">self</span>
+        <span class="n">expected</span> <span class="o">=</span> <span class="s2">"gen_export"</span> <span class="k">if</span> <span class="n">server_role</span> <span class="o">==</span> <span class="s2">"generation"</span> <span class="k">else</span> <span class="s2">"ctx_import"</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">role</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">role</span> <span class="o">!=</span> <span class="n">expected</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"engram_config.fabric_sharing.role=</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">role</span><span class="si">}</span><span class="s2"> conflicts with --server_role </span><span class="si">{</span><span class="n">server_role</span><span class="si">}</span><span class="s2">"</span>
+            <span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">role</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">model_copy</span><span class="p">(</span><span class="n">update</span><span class="o">=</span><span class="p">{</span><span class="s2">"role"</span><span class="p">:</span> <span class="n">expected</span><span class="p">})</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">shard_count</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">exchange_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Check the layout before allocating the table."""</span>
+        <span class="n">count</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_export_shards</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">role</span> <span class="o">==</span> <span class="s2">"ctx_import"</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">count</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">count</span> <span class="o">!=</span> <span class="n">exchange_size</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"num_export_shards=</span><span class="si">{</span><span class="n">count</span><span class="si">}</span><span class="s2"> must match context Engram exchange size </span><span class="si">{</span><span class="n">exchange_size</span><span class="si">}</span><span class="s2">"</span>
+                <span class="p">)</span>
+            <span class="k">return</span> <span class="n">exchange_size</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">role</span> <span class="o">!=</span> <span class="s2">"gen_export"</span> <span class="ow">or</span> <span class="n">count</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">exchange_size</span> <span class="o">%</span> <span class="n">count</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"Set num_export_shards to a divisor of generation Engram exchange size </span><span class="si">{</span><span class="n">exchange_size</span><span class="si">}</span><span class="s2">"</span>
+            <span class="p">)</span>
+        <span class="k">return</span> <span class="n">count</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">EngramRuntimeConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Runtime settings for the Engram module."""</span>
+
+    <span class="n">fabric_sharing</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">EngramFabricConfig</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Share host Engram tables over MNNVL. Disabled by default."</span><span class="p">)</span>
+
+
 <div class="viewcode-block" id="TorchCompileConfig">
 <a class="viewcode-back" href="../../../llm-api/reference/TorchCompileConfig.html#tensorrt_llm.llmapi.TorchCompileConfig">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">TorchCompileConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
@@ -11282,6 +11431,35 @@ window.runMermaid = runMermaid;</script>
         <span class="ow">and</span> <span class="n">transceiver</span><span class="o">.</span><span class="n">transceiver_runtime</span> <span class="o">!=</span> <span class="s2">"PYTHON"</span><span class="p">,</span>
     <span class="p">}</span>
     <span class="k">return</span> <span class="p">[</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">on</span> <span class="ow">in</span> <span class="n">full_prompt_readers</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">on</span><span class="p">]</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">ExecutorRuntimeConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Configure executor I/O scheduling and streaming response delivery."""</span>
+
+    <span class="n">stagger_stream_interval</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Spread periodic stream responses across decoding iterations "</span>
+        <span class="s2">"by request ID. Keep the first content and final emission rules."</span><span class="p">)</span>
+    <span class="n">stage_responses</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"With overlap and pipeline parallel size 1, publish responses "</span>
+        <span class="s2">"at the next GPU wait without changing request intake. This can add "</span>
+        <span class="s2">"one iteration. Early first tokens bypass staging."</span><span class="p">)</span>
+    <span class="n">rank0_io_gate_ms</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">ge</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="mi">30</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Maximum delay in milliseconds for rank-zero MPI worker I/O "</span>
+        <span class="s2">"during a forward or sampling launch. Requires overlap and pipeline "</span>
+        <span class="s2">"parallel size 1. Zero disables the gate. A positive value replaces "</span>
+        <span class="s2">"the intake wait of enable_client_io_during_gpu_wait but preserves "</span>
+        <span class="s2">"its response staging."</span><span class="p">)</span>
+    <span class="n">packed_postproc</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Forward packed stream updates from attention DP peers to "</span>
+        <span class="s2">"MPI worker-side IPC postprocessing workers. Requires the engine "</span>
+        <span class="s2">"protocol mode to be off and num_postprocess_workers above zero."</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="TorchLlmArgs">
@@ -11682,15 +11860,25 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"iter_perf_stats_interval iterations while enable_iter_perf_stats is true."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"beta"</span><span class="p">)</span>
 
+    <span class="n">executor_runtime_config</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">ExecutorRuntimeConfig</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Optional executor I/O scheduling and response delivery settings."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+
     <span class="n">enable_client_io_during_gpu_wait</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
-        <span class="s2">"With the overlap scheduler, publish the iteration's responses and "</span>
-        <span class="s2">"parse newly received requests while the executor waits on the GPU, "</span>
-        <span class="s2">"so the response and request threads do not compete with the "</span>
-        <span class="s2">"executor's own host work. Responses reach clients up to one "</span>
-        <span class="s2">"iteration later, and a new request is scheduled up to one iteration "</span>
-        <span class="s2">"later."</span><span class="p">,</span>
+        <span class="s2">"With overlap and pipeline parallel size 1, publish responses and "</span>
+        <span class="s2">"parse new requests during GPU waits. Either can take one extra "</span>
+        <span class="s2">"iteration. Early first tokens bypass staging. A positive "</span>
+        <span class="s2">"executor_runtime_config.rank0_io_gate_ms replaces the intake wait "</span>
+        <span class="s2">"but preserves response staging."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+
+    <span class="n">engram_config</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">EngramRuntimeConfig</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Runtime settings for DeepSeek-V4.1 Engram tables."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
 
     <span class="n">gen_prompt_tail_tokens</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
@@ -12782,7 +12970,7 @@ window.runMermaid = runMermaid;</script>
             <span class="n">derive_dflash_ctx_memory_budget_bytes</span><span class="p">,</span>
             <span class="n">estimate_checkpoint_weight_bytes</span><span class="p">,</span> <span class="n">validate_dflash_ctx_buffer_budget</span><span class="p">)</span>
 
-        <span class="n">spec_cfg</span> <span class="o">=</span> <span class="n">spec_config</span> <span class="k">if</span> <span class="n">spec_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span>
+        <span class="n">spec_cfg</span><span class="p">:</span> <span class="n">DFlashDecodingConfig</span> <span class="o">=</span> <span class="n">spec_config</span> <span class="k">if</span> <span class="n">spec_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span>
 
         <span class="c1"># Token budget: max_batch_size * (1 + max_draft_len) must fit</span>
         <span class="c1"># max_num_tokens or the config corrupts memory at engine init. Under</span>
@@ -12994,10 +13182,12 @@ window.runMermaid = runMermaid;</script>
                 <span class="n">_DYNAMIC_TREE_REJECTION_MAX_TOPK</span> <span class="o">=</span> <span class="mi">32</span>
                 <span class="n">rs_dynamic_tree_active</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span><span class="p">,</span>
                                                  <span class="s2">"use_dynamic_tree"</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
-                <span class="n">rs_dynamic_tree_topk_unsupported</span> <span class="o">=</span> <span class="p">(</span>
-                    <span class="n">rs_dynamic_tree_active</span>
-                    <span class="ow">and</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span><span class="o">.</span><span class="n">dynamic_tree_max_topK</span>
-                         <span class="ow">or</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&gt;</span> <span class="n">_DYNAMIC_TREE_REJECTION_MAX_TOPK</span><span class="p">)</span>
+                <span class="n">tree_topk</span> <span class="o">=</span> <span class="kc">None</span>
+                <span class="k">if</span> <span class="n">rs_dynamic_tree_active</span><span class="p">:</span>
+                    <span class="n">tree_config</span><span class="p">:</span> <span class="n">EagleDecodingConfig</span> <span class="o">|</span> <span class="n">MTPDecodingConfig</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span>
+                    <span class="n">tree_topk</span> <span class="o">=</span> <span class="n">tree_config</span><span class="o">.</span><span class="n">dynamic_tree_max_topK</span>
+                <span class="n">rs_dynamic_tree_topk_unsupported</span> <span class="o">=</span> <span class="p">((</span>
+                    <span class="n">tree_topk</span> <span class="ow">or</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&gt;</span> <span class="n">_DYNAMIC_TREE_REJECTION_MAX_TOPK</span><span class="p">)</span>
                 <span class="n">mtp_unsupported_combo</span> <span class="o">=</span> <span class="p">(</span>
                     <span class="n">rs_sa_active</span> <span class="ow">or</span> <span class="n">rs_dynamic_tree_topk_unsupported</span>
                     <span class="ow">or</span> <span class="p">(</span><span class="n">is_new_rejection_method</span> <span class="ow">and</span>
@@ -13022,7 +13212,7 @@ window.runMermaid = runMermaid;</script>
                         <span class="k">if</span> <span class="n">rs_dynamic_tree_topk_unsupported</span><span class="p">:</span>
                             <span class="n">reasons</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
                                 <span class="s2">"dynamic_tree_max_topK="</span>
-                                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span><span class="o">.</span><span class="n">dynamic_tree_max_topK</span><span class="si">}</span><span class="s2">"</span>
+                                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">tree_topk</span><span class="si">}</span><span class="s2">"</span>
                                 <span class="s2">" exceeds the dynamic-tree rejection kernel limit "</span>
                                 <span class="sa">f</span><span class="s2">"of </span><span class="si">{</span><span class="n">_DYNAMIC_TREE_REJECTION_MAX_TOPK</span><span class="si">}</span><span class="s2"> tried "</span>
                                 <span class="s2">"siblings per level"</span><span class="p">)</span>
@@ -13187,9 +13377,11 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># An embedded DSpark draft samples temperature-only target tokens without PP:</span>
         <span class="c1"># from vocabulary shards (TP &gt; 1 or ADP with enable_lm_head_tp_in_adp) or from a</span>
         <span class="c1"># replicated BF16 head via the fused Blackwell Gumbel-Max epilogue.</span>
-        <span class="n">dspark_temperature</span> <span class="o">=</span> <span class="p">(</span><span class="n">spec_config</span><span class="o">.</span><span class="n">spec_dec_mode</span><span class="o">.</span><span class="n">is_dspark</span><span class="p">()</span>
-                              <span class="ow">and</span> <span class="n">spec_config</span><span class="o">.</span><span class="n">draft_is_embedded_in_target</span>
-                              <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipeline_parallel_size</span> <span class="o">==</span> <span class="mi">1</span><span class="p">)</span>
+        <span class="n">dspark_temperature</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="k">if</span> <span class="n">spec_config</span><span class="o">.</span><span class="n">spec_dec_mode</span><span class="o">.</span><span class="n">is_dspark</span><span class="p">():</span>
+            <span class="n">dspark_config</span><span class="p">:</span> <span class="n">DSparkDecodingConfig</span> <span class="o">=</span> <span class="n">spec_config</span>
+            <span class="n">dspark_temperature</span> <span class="o">=</span> <span class="p">(</span><span class="n">dspark_config</span><span class="o">.</span><span class="n">draft_is_embedded_in_target</span>
+                                  <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipeline_parallel_size</span> <span class="o">==</span> <span class="mi">1</span><span class="p">)</span>
         <span class="c1"># Batches never select temperature_only with rejection sampling,</span>
         <span class="c1"># penalties or a watermark.</span>
         <span class="k">if</span> <span class="p">(</span><span class="n">spec_config</span><span class="o">.</span><span class="n">use_rejection_sampling</span> <span class="ow">or</span> <span class="n">spec_config</span><span class="o">.</span><span class="n">enable_penalty</span>
@@ -13205,6 +13397,29 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"attention DP or relaxed acceptance, or an embedded DSpark draft without "</span>
                 <span class="s2">"pipeline parallelism, and no rejection sampling, penalties or watermark_config"</span>
             <span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span></div>
+
+
+<div class="viewcode-block" id="TorchLlmArgs.validate_executor_runtime_config">
+<a class="viewcode-back" href="../../../llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_executor_runtime_config">[docs]</a>
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate_executor_runtime_config</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'TorchLlmArgs'</span><span class="p">:</span>
+        <span class="n">config</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">executor_runtime_config</span>
+        <span class="k">if</span> <span class="n">config</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span>
+        <span class="k">if</span> <span class="p">((</span><span class="n">config</span><span class="o">.</span><span class="n">stage_responses</span> <span class="ow">or</span> <span class="n">config</span><span class="o">.</span><span class="n">rank0_io_gate_ms</span><span class="p">)</span>
+                <span class="ow">and</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">disable_overlap_scheduler</span>
+                     <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">pipeline_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">)):</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"stage_responses and rank0_io_gate_ms require the "</span>
+                           <span class="s2">"overlap scheduler and pipeline_parallel_size=1."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">config</span><span class="o">.</span><span class="n">packed_postproc</span> <span class="ow">and</span> <span class="p">(</span><span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">enable_attention_dp</span>
+                                       <span class="ow">or</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_postprocess_workers</span><span class="p">):</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span><span class="s2">"packed_postproc requires attention DP and IPC "</span>
+                           <span class="s2">"postprocessing workers on the MPI worker."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">orchestrator_type</span> <span class="o">==</span> <span class="s2">"ray"</span> <span class="ow">and</span> <span class="p">(</span><span class="n">config</span><span class="o">.</span><span class="n">rank0_io_gate_ms</span>
+                                                <span class="ow">or</span> <span class="n">config</span><span class="o">.</span><span class="n">packed_postproc</span><span class="p">):</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
+                <span class="s2">"rank0_io_gate_ms and packed_postproc require an MPI worker."</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
@@ -13264,15 +13479,13 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"checkpoint_format will be set to HF."</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_format</span> <span class="o">=</span> <span class="n">CheckpointFormat</span><span class="o">.</span><span class="n">HF</span>
 
-        <span class="n">beam_loader</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_format</span> <span class="o">==</span> <span class="s2">"beam_nvfp4"</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_loader</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader</span><span class="w"> </span><span class="kn">import</span> \
-                <span class="n">BeamNvfp4CheckpointLoader</span>
-            <span class="n">beam_loader</span> <span class="o">=</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_loader</span><span class="p">,</span>
-                                     <span class="n">BeamNvfp4CheckpointLoader</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">beam_loader</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">modeling_v2</span> <span class="o">!=</span> <span class="s2">"require"</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="s2">"Beam NVFP4 checkpoint loading requires modeling_v2='require'"</span><span class="p">)</span>
+        <span class="c1"># Older Beam recipes named the former checkpoint loader explicitly.</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_format</span> <span class="o">==</span> <span class="s2">"beam_nvfp4"</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">modeling_v2</span> <span class="o">!=</span> <span class="s2">"require"</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"Beam NVFP4 checkpoint loading requires modeling_v2='require'"</span>
+                <span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_format</span> <span class="o">=</span> <span class="n">CheckpointFormat</span><span class="o">.</span><span class="n">HF</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
@@ -13354,10 +13567,11 @@ window.runMermaid = runMermaid;</script>
                                      <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">gms_config</span><span class="o">.</span><span class="n">mode</span> <span class="o">!=</span> <span class="s2">"auto"</span>
                                      <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">gms_config</span><span class="o">.</span><span class="n">tag</span> <span class="o">!=</span> <span class="s2">"weights"</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">gms_config_is_non_default</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">load_format</span> <span class="o">!=</span> <span class="n">LoadFormat</span><span class="o">.</span><span class="n">GMS</span><span class="p">:</span>
+            <span class="n">load_format</span><span class="p">:</span> <span class="n">LoadFormat</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">load_format</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
                 <span class="s2">"gms_config is set but load_format is '</span><span class="si">%s</span><span class="s2">', not 'GMS'. "</span>
                 <span class="s2">"The GMS config will be ignored. Set load_format='GMS' to "</span>
-                <span class="s2">"enable GPU Memory Service."</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">load_format</span><span class="o">.</span><span class="n">name</span><span class="p">)</span>
+                <span class="s2">"enable GPU Memory Service."</span><span class="p">,</span> <span class="n">load_format</span><span class="o">.</span><span class="n">name</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
@@ -13820,9 +14034,9 @@ window.runMermaid = runMermaid;</script>
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../../../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../../../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -13894,9 +14108,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

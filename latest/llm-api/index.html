@@ -26,9 +26,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -38,11 +38,11 @@
     <link rel="stylesheet" type="text/css" href="../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -59,9 +59,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'llm-api/index';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -105,7 +105,8 @@
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../search.html"
@@ -120,7 +121,7 @@
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -179,15 +180,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -199,10 +200,10 @@
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -229,10 +230,10 @@
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -300,15 +301,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -407,7 +408,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -548,6 +549,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
@@ -587,6 +589,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -754,7 +757,7 @@
 <span class="linenos">33</span>    <span class="n">main</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842/examples/llm-api/README.md">README</a>.</p>
+<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/examples/llm-api/README.md">README</a>.</p>
 </section>
 <section id="model-input">
 <h2>Model Input<a class="headerlink" href="#model-input" title="Link to this heading">#</a></h2>
@@ -1152,13 +1155,26 @@ and its directory only grows: nothing prunes it, and kernels whose generated nam
 per-process value add an entry on every launch. An entry is keyed on everything the compile
 reads: the traced kernel, the compile pipeline and options, the CuTe DSL build, the target
 architecture and the call’s TVM-FFI signature, so a changed kernel or toolchain compiles anew.
-Entries run as compiled code, so only trusted users may write to the directory. A process
-killed while it writes an entry leaves a <code class="docutils literal notranslate"><span class="pre">.tmp.&lt;pid&gt;.&lt;hex&gt;</span></code> file, which the cache never reads
-and which can be deleted.</p>
-<p>The directories are created by their respective consumers when needed.
-TensorRT-LLM does not add cache locking or cleanup, except for the per-worker
-and JIT-share isolation mechanisms described below. The configured values are
-forwarded to dynamically spawned MPI workers.</p>
+Entries run as compiled code, so only trusted users may write to the directory.</p>
+<p>Use a file system that supports <code class="docutils literal notranslate"><span class="pre">flock</span></code> across all processes that share <code class="docutils literal notranslate"><span class="pre">TRTLLM_CUTE_DSL_CACHE_DIR</span></code>.
+Each new lock file uses mode <code class="docutils literal notranslate"><span class="pre">0600</span></code> and sits beside its entry as <code class="docutils literal notranslate"><span class="pre">.&lt;filename&gt;.lock</span></code>.
+After five seconds of lock contention, the process uses a local result and skips that cache write.</p>
+<p>MLIR reads do not require a lock. After a miss, a process locks the entry and checks again before it compiles.
+If another account owns the lock file or the file system lacks <code class="docutils literal notranslate"><span class="pre">flock</span></code>, multiple processes can compile
+the same entry. Each process can still replace the single MLIR file atomically.</p>
+<p>One lock protects both files of each exported kernel (<code class="docutils literal notranslate"><span class="pre">.json</span></code> and <code class="docutils literal notranslate"><span class="pre">.o</span></code>).
+Without that lock, the process skips both loading and exporting the pair.
+When you copy a cache to read-only storage, include the hidden <code class="docutils literal notranslate"><span class="pre">.&lt;name&gt;.o.lock</span></code> files.
+You can also create empty, readable lock files before you mount the copy read-only.</p>
+<p>Use separate cache directories for versions that follow different locking rules.
+If you use <code class="docutils literal notranslate"><span class="pre">fork</span></code> without <code class="docutils literal notranslate"><span class="pre">exec</span></code>, start long-lived child processes before any thread uses the cache.
+Otherwise, an inherited descriptor can keep the lock until the child exits.
+Keep the lock files in place while processes use the cache.
+After all processes stop, you can delete abandoned <code class="docutils literal notranslate"><span class="pre">.tmp.&lt;pid&gt;.&lt;hex&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">*.part.o</span></code> and <code class="docutils literal notranslate"><span class="pre">*.part</span></code> files.</p>
+<p><code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code> supplies paths for component caches.
+It does not enable this separate CuTe DSL cache or provide shared eviction.
+Each cache creates its directory when needed. TensorRT LLM forwards the configured values
+to dynamically spawned MPI workers.</p>
 <p>Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_LOCAL_CACHE_DIR=&lt;path&gt;</span></code> before importing TensorRT-LLM to isolate
 <code class="docutils literal notranslate"><span class="pre">TRITON_CACHE_DIR</span></code> and <code class="docutils literal notranslate"><span class="pre">TORCHINDUCTOR_CACHE_DIR</span></code> per worker on node-local disk.
 Each worker claims an exclusive <code class="docutils literal notranslate"><span class="pre">flock</span></code>-protected <code class="docutils literal notranslate"><span class="pre">worker-&lt;N&gt;/{triton,inductor}</span></code>
@@ -1172,12 +1188,45 @@ or world-writable (<code class="docutils literal notranslate"><span class="pre">
 directory), on an executable mount, and under trusted ancestors; otherwise
 TensorRT-LLM warns and falls back to the default or <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code> paths.
 Spawned MPI pool and Ray workers drop the parent’s auto-managed paths so each
-worker claims its own local slot while preserving explicit overrides.</p>
+worker claims its own local slot while preserving explicit overrides.
+When you also set <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code> without setting <code class="docutils literal notranslate"><span class="pre">TRITON_CACHE_DIR</span></code>, each
+importing process seeds its local slot from <code class="docutils literal notranslate"><span class="pre">&lt;TRTLLM_CACHE_DIR&gt;/triton</span></code>.
+Seeding copies valid entries older than 60 s (Triton metadata, UTF-8 IR text,
+and ELF binaries) into the slot and promotes them into <code class="docutils literal notranslate"><span class="pre">&lt;local_root&gt;/.seed/</span></code>.
+Later <code class="docutils literal notranslate"><span class="pre">worker-&lt;N&gt;/triton</span></code> slots hard-link provenance-matched files from
+<code class="docutils literal notranslate"><span class="pre">.seed/</span></code> and write only their own group manifests. Seeding enforces a
+cooperative 300 s limit, keeps 512 MiB free, and stops on disk-full errors. Seeding stops admitting new entries once unique Triton bytes across <code class="docutils literal notranslate"><span class="pre">.seed/</span></code>
+and all <code class="docutils literal notranslate"><span class="pre">worker-*/triton</span></code> slots (including prior compilations and staging
+files) reach 1 GiB. This limit gates seed admissions only, not new Triton
+compilations, so size local disk for both seeded and compiled caches. Reserve
+at least 1.5 GiB locally for seeded files and free headroom, plus space for
+each slot’s newly compiled caches. Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_MPI_IDENTITY_TIMEOUT</span></code> above the
+seed time plus worker startup when running <code class="docutils literal notranslate"><span class="pre">MpiPoolSession(wait_shutdown=True)</span></code>
+with a large shared cache. At startup, each importing process records existing
+completion markers (<code class="docutils literal notranslate"><span class="pre">__grp__*.json</span></code> or standalone binaries) and publishes only
+new or marker-replaced entries every 60 s. This suppresses unchanged leftovers
+and child-only edits, while an external marker replacement can still publish a
+reused key. At clean Python exit, it runs one best-effort pass without the 5 s
+limit and waits up to 5 s. Forced kills such as <code class="docutils literal notranslate"><span class="pre">SIGKILL</span></code> or <code class="docutils literal notranslate"><span class="pre">ray.kill()</span></code> skip
+that exit pass and rely on the 60 s passes. Publishing uses atomic renames in
+random key order, stops on target-wide read-only or permission errors, and
+replaces empty shared key directories older than 60 s. Published manifests
+store the configured absolute <code class="docutils literal notranslate"><span class="pre">&lt;TRTLLM_CACHE_DIR&gt;/triton</span></code> path, so keep that
+alias pointing to the same backing store while publishers run. Direct readers
+without <code class="docutils literal notranslate"><span class="pre">TRTLLM_LOCAL_CACHE_DIR</span></code> must resolve that exact path or common
+symlink. Each writer cleans its own <code class="docutils literal notranslate"><span class="pre">.trtllm.*</span></code> temp directory; remove
+abandoned shared temp directories during maintenance after all writers stop.
+Seeded entries, including native <code class="docutils literal notranslate"><span class="pre">.so</span></code> modules and cubins, run as code in each
+process, so only trusted accounts may write to <code class="docutils literal notranslate"><span class="pre">&lt;TRTLLM_CACHE_DIR&gt;/triton</span></code>.
+Seeded files stay in <code class="docutils literal notranslate"><span class="pre">.seed/</span></code> and <code class="docutils literal notranslate"><span class="pre">worker-&lt;N&gt;/triton</span></code> until you delete them. To
+disable shared Triton seeding and publishing, unset <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code> or set
+<code class="docutils literal notranslate"><span class="pre">TRITON_CACHE_DIR</span></code> explicitly. Unsetting <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code> disables its other
+cache defaults, and setting <code class="docutils literal notranslate"><span class="pre">TRITON_CACHE_DIR</span></code> disables the local Triton slot.</p>
 <p>Configuring <code class="docutils literal notranslate"><span class="pre">TRTLLM_DG_CACHE_DIR</span></code>, either directly or through
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code>, also defaults <code class="docutils literal notranslate"><span class="pre">TRTLLM_DG_JIT_DUMP_CUBIN</span></code> to <code class="docutils literal notranslate"><span class="pre">1</span></code> so its
 NVRTC-generated cubins are persisted. An explicitly configured dump setting
 still takes precedence. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
 for details.</p>
 <p>Set <code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_DIR</span></code> to a directory that every process of a launch can see
 (on a multi-node launch, a shared file system; use a fresh directory per
@@ -1552,9 +1601,9 @@ stop command uses the same acknowledged protocol and unacknowledged exit code.</
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -1626,9 +1675,9 @@ stop command uses the same acknowledged protocol and unacknowledged exit code.</
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

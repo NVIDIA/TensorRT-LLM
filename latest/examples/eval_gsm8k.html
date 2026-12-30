@@ -26,9 +26,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -38,11 +38,11 @@
     <link rel="stylesheet" type="text/css" href="../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -59,9 +59,9 @@
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'examples/eval_gsm8k';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -78,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -105,7 +105,8 @@
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../search.html"
@@ -120,7 +121,7 @@
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -179,15 +180,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -199,10 +200,10 @@
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -229,10 +230,10 @@
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -296,15 +297,15 @@
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -403,7 +404,7 @@
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -544,6 +545,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../features/quantization.html">Quantization</a></li>
@@ -583,6 +585,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -712,7 +715,7 @@
                   
   <section id="evaluate-gsm8k-through-a-chat-endpoint">
 <h1>Evaluate GSM8K through a chat endpoint<a class="headerlink" href="#evaluate-gsm8k-through-a-chat-endpoint" title="Link to this heading">#</a></h1>
-<p>Source <a class="github reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/cacb84241957c5124629b73c6270868966a89b1d/examples/llm-api/eval_gsm8k.py">NVIDIA/TensorRT-LLM</a>.</p>
+<p>Source <a class="github reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/52e0a7bac22b8d0d5f088fca55ffc456e39653bf/examples/llm-api/eval_gsm8k.py">NVIDIA/TensorRT-LLM</a>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="linenos">  1</span>
 <span class="linenos">  2</span><span class="c1"># SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION &amp; AFFILIATES. All rights reserved.</span>
 <span class="linenos">  3</span><span class="c1"># SPDX-License-Identifier: Apache-2.0</span>
@@ -769,244 +772,266 @@
 <span class="linenos"> 54</span><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 <span class="linenos"> 55</span><span class="kn">import</span><span class="w"> </span><span class="nn">signal</span>
 <span class="linenos"> 56</span><span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
-<span class="linenos"> 57</span><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Sequence</span>
-<span class="linenos"> 58</span>
-<span class="linenos"> 59</span><span class="kn">from</span><span class="w"> </span><span class="nn">gsm8k_eval</span><span class="w"> </span><span class="kn">import</span> <span class="n">protocol</span><span class="p">,</span> <span class="n">runner</span>
-<span class="linenos"> 60</span>
-<span class="linenos"> 61</span><span class="n">DEFAULT_CONCURRENCY</span> <span class="o">=</span> <span class="mi">64</span>
-<span class="linenos"> 62</span><span class="n">DEFAULT_TIME_BUDGET_S</span> <span class="o">=</span> <span class="mf">2700.0</span>
-<span class="linenos"> 63</span>
+<span class="linenos"> 57</span><span class="kn">from</span><span class="w"> </span><span class="nn">contextlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">ExitStack</span>
+<span class="linenos"> 58</span><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Sequence</span>
+<span class="linenos"> 59</span>
+<span class="linenos"> 60</span><span class="kn">from</span><span class="w"> </span><span class="nn">gsm8k_eval</span><span class="w"> </span><span class="kn">import</span> <span class="n">protocol</span><span class="p">,</span> <span class="n">runner</span>
+<span class="linenos"> 61</span>
+<span class="linenos"> 62</span><span class="n">DEFAULT_CONCURRENCY</span> <span class="o">=</span> <span class="mi">64</span>
+<span class="linenos"> 63</span><span class="n">DEFAULT_TIME_BUDGET_S</span> <span class="o">=</span> <span class="mf">2700.0</span>
 <span class="linenos"> 64</span>
-<span class="linenos"> 65</span><span class="k">def</span><span class="w"> </span><span class="nf">_count</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="linenos"> 66</span>    <span class="k">try</span><span class="p">:</span>
-<span class="linenos"> 67</span>        <span class="n">value</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">text</span><span class="p">,</span> <span class="mi">10</span><span class="p">)</span>
-<span class="linenos"> 68</span>    <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
-<span class="linenos"> 69</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"not an integer: </span><span class="si">{</span><span class="n">text</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
-<span class="linenos"> 70</span>    <span class="k">try</span><span class="p">:</span>
-<span class="linenos"> 71</span>        <span class="k">return</span> <span class="n">protocol</span><span class="o">.</span><span class="n">check_count</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
-<span class="linenos"> 72</span>    <span class="k">except</span> <span class="ne">ValueError</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
-<span class="linenos"> 73</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">error</span><span class="p">))</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
-<span class="linenos"> 74</span>
+<span class="linenos"> 65</span>
+<span class="linenos"> 66</span><span class="k">def</span><span class="w"> </span><span class="nf">_count</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="linenos"> 67</span>    <span class="k">try</span><span class="p">:</span>
+<span class="linenos"> 68</span>        <span class="n">value</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">text</span><span class="p">,</span> <span class="mi">10</span><span class="p">)</span>
+<span class="linenos"> 69</span>    <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
+<span class="linenos"> 70</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"not an integer: </span><span class="si">{</span><span class="n">text</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
+<span class="linenos"> 71</span>    <span class="k">try</span><span class="p">:</span>
+<span class="linenos"> 72</span>        <span class="k">return</span> <span class="n">protocol</span><span class="o">.</span><span class="n">check_count</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+<span class="linenos"> 73</span>    <span class="k">except</span> <span class="ne">ValueError</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
+<span class="linenos"> 74</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">error</span><span class="p">))</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
 <span class="linenos"> 75</span>
-<span class="linenos"> 76</span><span class="k">def</span><span class="w"> </span><span class="nf">_positive_int</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="linenos"> 77</span>    <span class="k">try</span><span class="p">:</span>
-<span class="linenos"> 78</span>        <span class="n">value</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">text</span><span class="p">,</span> <span class="mi">10</span><span class="p">)</span>
-<span class="linenos"> 79</span>    <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
-<span class="linenos"> 80</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"not an integer: </span><span class="si">{</span><span class="n">text</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
-<span class="linenos"> 81</span>    <span class="k">if</span> <span class="n">value</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">:</span>
-<span class="linenos"> 82</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"must be at least 1, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-<span class="linenos"> 83</span>    <span class="k">return</span> <span class="n">value</span>
-<span class="linenos"> 84</span>
+<span class="linenos"> 76</span>
+<span class="linenos"> 77</span><span class="k">def</span><span class="w"> </span><span class="nf">_positive_int</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="linenos"> 78</span>    <span class="k">try</span><span class="p">:</span>
+<span class="linenos"> 79</span>        <span class="n">value</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">text</span><span class="p">,</span> <span class="mi">10</span><span class="p">)</span>
+<span class="linenos"> 80</span>    <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
+<span class="linenos"> 81</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"not an integer: </span><span class="si">{</span><span class="n">text</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
+<span class="linenos"> 82</span>    <span class="k">if</span> <span class="n">value</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">:</span>
+<span class="linenos"> 83</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"must be at least 1, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+<span class="linenos"> 84</span>    <span class="k">return</span> <span class="n">value</span>
 <span class="linenos"> 85</span>
-<span class="linenos"> 86</span><span class="k">def</span><span class="w"> </span><span class="nf">_positive_float</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="linenos"> 87</span>    <span class="k">try</span><span class="p">:</span>
-<span class="linenos"> 88</span>        <span class="n">value</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">text</span><span class="p">)</span>
-<span class="linenos"> 89</span>    <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
-<span class="linenos"> 90</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"not a number: </span><span class="si">{</span><span class="n">text</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
-<span class="linenos"> 91</span>    <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">value</span><span class="p">)</span> <span class="ow">or</span> <span class="n">value</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
-<span class="linenos"> 92</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"must be finite and positive, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-<span class="linenos"> 93</span>    <span class="k">return</span> <span class="n">value</span>
-<span class="linenos"> 94</span>
+<span class="linenos"> 86</span>
+<span class="linenos"> 87</span><span class="k">def</span><span class="w"> </span><span class="nf">_positive_float</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="linenos"> 88</span>    <span class="k">try</span><span class="p">:</span>
+<span class="linenos"> 89</span>        <span class="n">value</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">text</span><span class="p">)</span>
+<span class="linenos"> 90</span>    <span class="k">except</span> <span class="ne">ValueError</span><span class="p">:</span>
+<span class="linenos"> 91</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"not a number: </span><span class="si">{</span><span class="n">text</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
+<span class="linenos"> 92</span>    <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">value</span><span class="p">)</span> <span class="ow">or</span> <span class="n">value</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
+<span class="linenos"> 93</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"must be finite and positive, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+<span class="linenos"> 94</span>    <span class="k">return</span> <span class="n">value</span>
 <span class="linenos"> 95</span>
-<span class="linenos"> 96</span><span class="k">def</span><span class="w"> </span><span class="nf">_template_kwargs</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
-<span class="linenos"> 97</span>    <span class="k">try</span><span class="p">:</span>
-<span class="linenos"> 98</span>        <span class="n">value</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">text</span><span class="p">)</span>
-<span class="linenos"> 99</span>        <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">allow_nan</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
-<span class="linenos">100</span>    <span class="k">except</span> <span class="ne">ValueError</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
-<span class="linenos">101</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"invalid JSON: </span><span class="si">{</span><span class="n">error</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
-<span class="linenos">102</span>    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
-<span class="linenos">103</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="s2">"expected a JSON object"</span><span class="p">)</span>
-<span class="linenos">104</span>    <span class="k">return</span> <span class="n">value</span>
-<span class="linenos">105</span>
+<span class="linenos"> 96</span>
+<span class="linenos"> 97</span><span class="k">def</span><span class="w"> </span><span class="nf">_template_kwargs</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
+<span class="linenos"> 98</span>    <span class="k">try</span><span class="p">:</span>
+<span class="linenos"> 99</span>        <span class="n">value</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">text</span><span class="p">)</span>
+<span class="linenos">100</span>        <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">allow_nan</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+<span class="linenos">101</span>    <span class="k">except</span> <span class="ne">ValueError</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
+<span class="linenos">102</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"invalid JSON: </span><span class="si">{</span><span class="n">error</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
+<span class="linenos">103</span>    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+<span class="linenos">104</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="s2">"expected a JSON object"</span><span class="p">)</span>
+<span class="linenos">105</span>    <span class="k">return</span> <span class="n">value</span>
 <span class="linenos">106</span>
-<span class="linenos">107</span><span class="k">def</span><span class="w"> </span><span class="nf">_env_assignment</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]:</span>
-<span class="linenos">108</span>    <span class="n">name</span><span class="p">,</span> <span class="n">sep</span><span class="p">,</span> <span class="n">value</span> <span class="o">=</span> <span class="n">text</span><span class="o">.</span><span class="n">partition</span><span class="p">(</span><span class="s2">"="</span><span class="p">)</span>
-<span class="linenos">109</span>    <span class="k">if</span> <span class="ow">not</span> <span class="n">sep</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">name</span><span class="p">:</span>
-<span class="linenos">110</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"expected NAME=VALUE, got </span><span class="si">{</span><span class="n">text</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
-<span class="linenos">111</span>    <span class="k">return</span> <span class="n">name</span><span class="p">,</span> <span class="n">value</span>
-<span class="linenos">112</span>
+<span class="linenos">107</span>
+<span class="linenos">108</span><span class="k">def</span><span class="w"> </span><span class="nf">_env_assignment</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]:</span>
+<span class="linenos">109</span>    <span class="n">name</span><span class="p">,</span> <span class="n">sep</span><span class="p">,</span> <span class="n">value</span> <span class="o">=</span> <span class="n">text</span><span class="o">.</span><span class="n">partition</span><span class="p">(</span><span class="s2">"="</span><span class="p">)</span>
+<span class="linenos">110</span>    <span class="k">if</span> <span class="ow">not</span> <span class="n">sep</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">name</span><span class="p">:</span>
+<span class="linenos">111</span>        <span class="k">raise</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentTypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"expected NAME=VALUE, got </span><span class="si">{</span><span class="n">text</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
+<span class="linenos">112</span>    <span class="k">return</span> <span class="n">name</span><span class="p">,</span> <span class="n">value</span>
 <span class="linenos">113</span>
-<span class="linenos">114</span><span class="k">def</span><span class="w"> </span><span class="nf">build_parser</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentParser</span><span class="p">:</span>
-<span class="linenos">115</span>    <span class="n">parser</span> <span class="o">=</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentParser</span><span class="p">(</span>
-<span class="linenos">116</span>        <span class="n">description</span><span class="o">=</span><span class="vm">__doc__</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"</span><span class="se">\n\n</span><span class="s2">"</span><span class="p">)[</span><span class="mi">0</span><span class="p">],</span>
-<span class="linenos">117</span>        <span class="n">formatter_class</span><span class="o">=</span><span class="n">argparse</span><span class="o">.</span><span class="n">RawDescriptionHelpFormatter</span><span class="p">,</span>
-<span class="linenos">118</span>        <span class="n">epilog</span><span class="o">=</span><span class="s2">"See examples/llm-api/gsm8k_eval/README.md for the protocol and the outputs."</span><span class="p">,</span>
-<span class="linenos">119</span>    <span class="p">)</span>
-<span class="linenos">120</span>    <span class="n">where</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">add_mutually_exclusive_group</span><span class="p">(</span><span class="n">required</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-<span class="linenos">121</span>    <span class="n">where</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span><span class="s2">"--endpoint"</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"base URL of an existing OpenAI-compatible server"</span><span class="p">)</span>
-<span class="linenos">122</span>    <span class="n">where</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span><span class="s2">"--model"</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"model directory for a managed trtllm-serve launch"</span><span class="p">)</span>
-<span class="linenos">123</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">124</span>        <span class="s2">"--served-model-name"</span><span class="p">,</span>
-<span class="linenos">125</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"model id to request (default: the only one listed; required for endpoints "</span>
-<span class="linenos">126</span>        <span class="s2">"returning HTTP 404 for /v1/models)"</span><span class="p">,</span>
-<span class="linenos">127</span>    <span class="p">)</span>
-<span class="linenos">128</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">129</span>        <span class="s2">"--chat-template-kwargs"</span><span class="p">,</span>
-<span class="linenos">130</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_template_kwargs</span><span class="p">,</span>
-<span class="linenos">131</span>        <span class="n">metavar</span><span class="o">=</span><span class="s2">"JSON"</span><span class="p">,</span>
-<span class="linenos">132</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"optional JSON object sent to the model's chat template and recorded in the run identity"</span><span class="p">,</span>
-<span class="linenos">133</span>    <span class="p">)</span>
-<span class="linenos">134</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span><span class="s2">"--config"</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"managed mode: the trtllm-serve --config YAML"</span><span class="p">)</span>
-<span class="linenos">135</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">136</span>        <span class="s2">"--chat-template"</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"managed mode: the trtllm-serve --chat_template file"</span>
-<span class="linenos">137</span>    <span class="p">)</span>
-<span class="linenos">138</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">139</span>        <span class="s2">"--server-env"</span><span class="p">,</span>
-<span class="linenos">140</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_env_assignment</span><span class="p">,</span>
-<span class="linenos">141</span>        <span class="n">action</span><span class="o">=</span><span class="s2">"append"</span><span class="p">,</span>
-<span class="linenos">142</span>        <span class="n">default</span><span class="o">=</span><span class="p">[],</span>
-<span class="linenos">143</span>        <span class="n">metavar</span><span class="o">=</span><span class="s2">"NAME=VALUE"</span><span class="p">,</span>
-<span class="linenos">144</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"managed mode: an extra server environment variable (repeatable)"</span><span class="p">,</span>
-<span class="linenos">145</span>    <span class="p">)</span>
-<span class="linenos">146</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">147</span>        <span class="s2">"--monitor-gpus"</span><span class="p">,</span>
-<span class="linenos">148</span>        <span class="n">default</span><span class="o">=</span><span class="s2">""</span><span class="p">,</span>
-<span class="linenos">149</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"managed mode: comma-separated GPU indices to sample memory"</span><span class="p">,</span>
-<span class="linenos">150</span>    <span class="p">)</span>
-<span class="linenos">151</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span><span class="s2">"--dataset-dir"</span><span class="p">,</span> <span class="n">required</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"the staged openai/gsm8k dataset"</span><span class="p">)</span>
-<span class="linenos">152</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">153</span>        <span class="s2">"--num-questions"</span><span class="p">,</span>
-<span class="linenos">154</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_count</span><span class="p">,</span>
-<span class="linenos">155</span>        <span class="n">default</span><span class="o">=</span><span class="n">protocol</span><span class="o">.</span><span class="n">DEFAULT_NUM_QUESTIONS</span><span class="p">,</span>
-<span class="linenos">156</span>        <span class="n">help</span><span class="o">=</span><span class="sa">f</span><span class="s2">"evaluate test rows 0..N-1, 1 &lt;= N &lt;= </span><span class="si">{</span><span class="n">protocol</span><span class="o">.</span><span class="n">TEST_SPLIT_ROWS</span><span class="si">}</span><span class="s2"> (default %(default)s)"</span><span class="p">,</span>
-<span class="linenos">157</span>    <span class="p">)</span>
-<span class="linenos">158</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span><span class="s2">"--output-dir"</span><span class="p">,</span> <span class="n">required</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"results directory (resumable)"</span><span class="p">)</span>
-<span class="linenos">159</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">160</span>        <span class="s2">"--concurrency"</span><span class="p">,</span>
-<span class="linenos">161</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_positive_int</span><span class="p">,</span>
-<span class="linenos">162</span>        <span class="n">help</span><span class="o">=</span><span class="sa">f</span><span class="s2">"requests in flight (default: managed mode the config's max_batch_size, endpoint "</span>
-<span class="linenos">163</span>        <span class="sa">f</span><span class="s2">"mode </span><span class="si">{</span><span class="n">DEFAULT_CONCURRENCY</span><span class="si">}</span><span class="s2">)"</span><span class="p">,</span>
-<span class="linenos">164</span>    <span class="p">)</span>
-<span class="linenos">165</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">166</span>        <span class="s2">"--time-budget-s"</span><span class="p">,</span>
-<span class="linenos">167</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_positive_float</span><span class="p">,</span>
-<span class="linenos">168</span>        <span class="n">default</span><span class="o">=</span><span class="n">DEFAULT_TIME_BUDGET_S</span><span class="p">,</span>
-<span class="linenos">169</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"whole-run budget in seconds, startup included (default </span><span class="si">%(default)s</span><span class="s2">)"</span><span class="p">,</span>
-<span class="linenos">170</span>    <span class="p">)</span>
-<span class="linenos">171</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">172</span>        <span class="s2">"--request-timeout-s"</span><span class="p">,</span> <span class="nb">type</span><span class="o">=</span><span class="n">_positive_float</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"per-request read timeout"</span>
-<span class="linenos">173</span>    <span class="p">)</span>
-<span class="linenos">174</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">175</span>        <span class="s2">"--max-seq-len"</span><span class="p">,</span>
-<span class="linenos">176</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_positive_int</span><span class="p">,</span>
-<span class="linenos">177</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"the server's max_seq_len, to reject prompts that cannot hold the full allowance "</span>
-<span class="linenos">178</span>        <span class="s2">"(default: managed mode reads it from the config)"</span><span class="p">,</span>
-<span class="linenos">179</span>    <span class="p">)</span>
-<span class="linenos">180</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
-<span class="linenos">181</span>        <span class="s2">"--min-correct"</span><span class="p">,</span>
-<span class="linenos">182</span>        <span class="nb">type</span><span class="o">=</span><span class="nb">int</span><span class="p">,</span>
-<span class="linenos">183</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"also require at least this many correct answers (regression gate)"</span><span class="p">,</span>
-<span class="linenos">184</span>    <span class="p">)</span>
-<span class="linenos">185</span>    <span class="k">return</span> <span class="n">parser</span>
-<span class="linenos">186</span>
+<span class="linenos">114</span>
+<span class="linenos">115</span><span class="k">def</span><span class="w"> </span><span class="nf">build_parser</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentParser</span><span class="p">:</span>
+<span class="linenos">116</span>    <span class="n">parser</span> <span class="o">=</span> <span class="n">argparse</span><span class="o">.</span><span class="n">ArgumentParser</span><span class="p">(</span>
+<span class="linenos">117</span>        <span class="n">description</span><span class="o">=</span><span class="vm">__doc__</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"</span><span class="se">\n\n</span><span class="s2">"</span><span class="p">)[</span><span class="mi">0</span><span class="p">],</span>
+<span class="linenos">118</span>        <span class="n">formatter_class</span><span class="o">=</span><span class="n">argparse</span><span class="o">.</span><span class="n">RawDescriptionHelpFormatter</span><span class="p">,</span>
+<span class="linenos">119</span>        <span class="n">epilog</span><span class="o">=</span><span class="s2">"See examples/llm-api/gsm8k_eval/README.md for the protocol and the outputs."</span><span class="p">,</span>
+<span class="linenos">120</span>    <span class="p">)</span>
+<span class="linenos">121</span>    <span class="n">where</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">add_mutually_exclusive_group</span><span class="p">(</span><span class="n">required</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="linenos">122</span>    <span class="n">where</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span><span class="s2">"--endpoint"</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"base URL of an existing OpenAI-compatible server"</span><span class="p">)</span>
+<span class="linenos">123</span>    <span class="n">where</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span><span class="s2">"--model"</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"model directory for a managed trtllm-serve launch"</span><span class="p">)</span>
+<span class="linenos">124</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">125</span>        <span class="s2">"--served-model-name"</span><span class="p">,</span>
+<span class="linenos">126</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"model id to request (default: the only one listed; required for endpoints "</span>
+<span class="linenos">127</span>        <span class="s2">"returning HTTP 404 for /v1/models)"</span><span class="p">,</span>
+<span class="linenos">128</span>    <span class="p">)</span>
+<span class="linenos">129</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">130</span>        <span class="s2">"--chat-template-kwargs"</span><span class="p">,</span>
+<span class="linenos">131</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_template_kwargs</span><span class="p">,</span>
+<span class="linenos">132</span>        <span class="n">metavar</span><span class="o">=</span><span class="s2">"JSON"</span><span class="p">,</span>
+<span class="linenos">133</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"optional JSON object sent to the model's chat template and recorded in the run identity"</span><span class="p">,</span>
+<span class="linenos">134</span>    <span class="p">)</span>
+<span class="linenos">135</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span><span class="s2">"--config"</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"managed mode: the trtllm-serve --config YAML"</span><span class="p">)</span>
+<span class="linenos">136</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">137</span>        <span class="s2">"--chat-template"</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"managed mode: the trtllm-serve --chat_template file"</span>
+<span class="linenos">138</span>    <span class="p">)</span>
+<span class="linenos">139</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">140</span>        <span class="s2">"--server-env"</span><span class="p">,</span>
+<span class="linenos">141</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_env_assignment</span><span class="p">,</span>
+<span class="linenos">142</span>        <span class="n">action</span><span class="o">=</span><span class="s2">"append"</span><span class="p">,</span>
+<span class="linenos">143</span>        <span class="n">default</span><span class="o">=</span><span class="p">[],</span>
+<span class="linenos">144</span>        <span class="n">metavar</span><span class="o">=</span><span class="s2">"NAME=VALUE"</span><span class="p">,</span>
+<span class="linenos">145</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"managed mode: an extra server environment variable (repeatable)"</span><span class="p">,</span>
+<span class="linenos">146</span>    <span class="p">)</span>
+<span class="linenos">147</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">148</span>        <span class="s2">"--monitor-gpus"</span><span class="p">,</span>
+<span class="linenos">149</span>        <span class="n">default</span><span class="o">=</span><span class="s2">""</span><span class="p">,</span>
+<span class="linenos">150</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"managed mode: comma-separated GPU indices to sample memory"</span><span class="p">,</span>
+<span class="linenos">151</span>    <span class="p">)</span>
+<span class="linenos">152</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span><span class="s2">"--dataset-dir"</span><span class="p">,</span> <span class="n">required</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"the staged openai/gsm8k dataset"</span><span class="p">)</span>
+<span class="linenos">153</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">154</span>        <span class="s2">"--num-questions"</span><span class="p">,</span>
+<span class="linenos">155</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_count</span><span class="p">,</span>
+<span class="linenos">156</span>        <span class="n">default</span><span class="o">=</span><span class="n">protocol</span><span class="o">.</span><span class="n">DEFAULT_NUM_QUESTIONS</span><span class="p">,</span>
+<span class="linenos">157</span>        <span class="n">help</span><span class="o">=</span><span class="sa">f</span><span class="s2">"evaluate test rows 0..N-1, 1 &lt;= N &lt;= </span><span class="si">{</span><span class="n">protocol</span><span class="o">.</span><span class="n">TEST_SPLIT_ROWS</span><span class="si">}</span><span class="s2"> (default %(default)s)"</span><span class="p">,</span>
+<span class="linenos">158</span>    <span class="p">)</span>
+<span class="linenos">159</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span><span class="s2">"--output-dir"</span><span class="p">,</span> <span class="n">required</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"results directory (resumable)"</span><span class="p">)</span>
+<span class="linenos">160</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">161</span>        <span class="s2">"--concurrency"</span><span class="p">,</span>
+<span class="linenos">162</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_positive_int</span><span class="p">,</span>
+<span class="linenos">163</span>        <span class="n">help</span><span class="o">=</span><span class="sa">f</span><span class="s2">"requests in flight (default: managed mode the config's max_batch_size, endpoint "</span>
+<span class="linenos">164</span>        <span class="sa">f</span><span class="s2">"mode </span><span class="si">{</span><span class="n">DEFAULT_CONCURRENCY</span><span class="si">}</span><span class="s2">)"</span><span class="p">,</span>
+<span class="linenos">165</span>    <span class="p">)</span>
+<span class="linenos">166</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">167</span>        <span class="s2">"--time-budget-s"</span><span class="p">,</span>
+<span class="linenos">168</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_positive_float</span><span class="p">,</span>
+<span class="linenos">169</span>        <span class="n">default</span><span class="o">=</span><span class="n">DEFAULT_TIME_BUDGET_S</span><span class="p">,</span>
+<span class="linenos">170</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"whole-run budget in seconds, startup included (default </span><span class="si">%(default)s</span><span class="s2">)"</span><span class="p">,</span>
+<span class="linenos">171</span>    <span class="p">)</span>
+<span class="linenos">172</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">173</span>        <span class="s2">"--request-timeout-s"</span><span class="p">,</span> <span class="nb">type</span><span class="o">=</span><span class="n">_positive_float</span><span class="p">,</span> <span class="n">help</span><span class="o">=</span><span class="s2">"per-request read timeout"</span>
+<span class="linenos">174</span>    <span class="p">)</span>
+<span class="linenos">175</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">176</span>        <span class="s2">"--max-seq-len"</span><span class="p">,</span>
+<span class="linenos">177</span>        <span class="nb">type</span><span class="o">=</span><span class="n">_positive_int</span><span class="p">,</span>
+<span class="linenos">178</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"the server's max_seq_len, to reject prompts that cannot hold the full allowance "</span>
+<span class="linenos">179</span>        <span class="s2">"(default: managed mode reads it from the config)"</span><span class="p">,</span>
+<span class="linenos">180</span>    <span class="p">)</span>
+<span class="linenos">181</span>    <span class="n">parser</span><span class="o">.</span><span class="n">add_argument</span><span class="p">(</span>
+<span class="linenos">182</span>        <span class="s2">"--min-correct"</span><span class="p">,</span>
+<span class="linenos">183</span>        <span class="nb">type</span><span class="o">=</span><span class="nb">int</span><span class="p">,</span>
+<span class="linenos">184</span>        <span class="n">help</span><span class="o">=</span><span class="s2">"also require at least this many correct answers (regression gate)"</span><span class="p">,</span>
+<span class="linenos">185</span>    <span class="p">)</span>
+<span class="linenos">186</span>    <span class="k">return</span> <span class="n">parser</span>
 <span class="linenos">187</span>
-<span class="linenos">188</span><span class="k">def</span><span class="w"> </span><span class="nf">_managed</span><span class="p">(</span><span class="n">args</span><span class="p">:</span> <span class="n">argparse</span><span class="o">.</span><span class="n">Namespace</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">runner</span><span class="o">.</span><span class="n">ManagedServer</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]]:</span>
-<span class="linenos">189</span><span class="w">    </span><span class="sd">"""The managed launch and the concurrency/max_seq_len its config implies."""</span>
-<span class="linenos">190</span>    <span class="k">try</span><span class="p">:</span>
-<span class="linenos">191</span>        <span class="kn">import</span><span class="w"> </span><span class="nn">yaml</span>
-<span class="linenos">192</span>    <span class="k">except</span> <span class="ne">ImportError</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
-<span class="linenos">193</span>        <span class="k">raise</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span><span class="p">(</span><span class="s2">"managed mode requires PyYAML"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">error</span>
-<span class="linenos">194</span>
-<span class="linenos">195</span>    <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="p">,</span> <span class="s2">"rb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
-<span class="linenos">196</span>        <span class="n">raw</span> <span class="o">=</span> <span class="n">f</span><span class="o">.</span><span class="n">read</span><span class="p">()</span>
-<span class="linenos">197</span>    <span class="k">try</span><span class="p">:</span>
-<span class="linenos">198</span>        <span class="n">config</span> <span class="o">=</span> <span class="n">yaml</span><span class="o">.</span><span class="n">safe_load</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span>
-<span class="linenos">199</span>    <span class="k">except</span> <span class="p">(</span><span class="n">yaml</span><span class="o">.</span><span class="n">YAMLError</span><span class="p">,</span> <span class="ne">UnicodeError</span><span class="p">)</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
-<span class="linenos">200</span>        <span class="k">raise</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"cannot parse config </span><span class="si">{</span><span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">error</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">error</span>
-<span class="linenos">201</span>    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">config</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
-<span class="linenos">202</span>        <span class="k">raise</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="si">}</span><span class="s2"> is not a YAML mapping"</span><span class="p">)</span>
-<span class="linenos">203</span>    <span class="n">argv</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"trtllm-serve"</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">model</span><span class="p">,</span> <span class="s2">"--config"</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="p">]</span>
-<span class="linenos">204</span>    <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">chat_template</span><span class="p">:</span>
-<span class="linenos">205</span>        <span class="n">argv</span> <span class="o">+=</span> <span class="p">[</span><span class="s2">"--chat_template"</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">chat_template</span><span class="p">]</span>
-<span class="linenos">206</span>    <span class="n">env</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">)</span>
-<span class="linenos">207</span>    <span class="n">env</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="nb">dict</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">server_env</span><span class="p">))</span>
-<span class="linenos">208</span>    <span class="n">gpus</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">token</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span> <span class="k">for</span> <span class="n">token</span> <span class="ow">in</span> <span class="n">args</span><span class="o">.</span><span class="n">monitor_gpus</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">","</span><span class="p">)</span> <span class="k">if</span> <span class="n">token</span><span class="o">.</span><span class="n">strip</span><span class="p">())</span>
-<span class="linenos">209</span>    <span class="n">settings</span> <span class="o">=</span> <span class="p">{</span>
-<span class="linenos">210</span>        <span class="s2">"config"</span><span class="p">:</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">abspath</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="p">),</span>
-<span class="linenos">211</span>        <span class="s2">"config_sha256"</span><span class="p">:</span> <span class="n">hashlib</span><span class="o">.</span><span class="n">sha256</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span><span class="o">.</span><span class="n">hexdigest</span><span class="p">(),</span>
-<span class="linenos">212</span>        <span class="s2">"chat_template"</span><span class="p">:</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">abspath</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">chat_template</span><span class="p">)</span> <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">chat_template</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
-<span class="linenos">213</span>        <span class="s2">"chat_template_sha256"</span><span class="p">:</span> <span class="n">protocol</span><span class="o">.</span><span class="n">sha256_file</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">chat_template</span><span class="p">)</span>
-<span class="linenos">214</span>        <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">chat_template</span>
-<span class="linenos">215</span>        <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
-<span class="linenos">216</span>        <span class="s2">"server_env_names"</span><span class="p">:</span> <span class="nb">sorted</span><span class="p">({</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">_</span> <span class="ow">in</span> <span class="n">args</span><span class="o">.</span><span class="n">server_env</span><span class="p">}),</span>
-<span class="linenos">217</span>    <span class="p">}</span>
-<span class="linenos">218</span>    <span class="n">batch</span><span class="p">,</span> <span class="n">seq</span> <span class="o">=</span> <span class="n">config</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"max_batch_size"</span><span class="p">),</span> <span class="n">config</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"max_seq_len"</span><span class="p">)</span>
-<span class="linenos">219</span>    <span class="n">runner</span><span class="o">.</span><span class="n">check_max_seq_len</span><span class="p">(</span><span class="n">seq</span><span class="p">)</span>
-<span class="linenos">220</span>    <span class="k">return</span> <span class="p">(</span>
-<span class="linenos">221</span>        <span class="n">runner</span><span class="o">.</span><span class="n">ManagedServer</span><span class="p">(</span><span class="n">argv</span><span class="o">=</span><span class="nb">tuple</span><span class="p">(</span><span class="n">argv</span><span class="p">),</span> <span class="n">env</span><span class="o">=</span><span class="n">env</span><span class="p">,</span> <span class="n">gpu_ids</span><span class="o">=</span><span class="n">gpus</span><span class="p">,</span> <span class="n">settings</span><span class="o">=</span><span class="n">settings</span><span class="p">),</span>
-<span class="linenos">222</span>        <span class="n">batch</span> <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span> <span class="ow">is</span> <span class="nb">int</span> <span class="ow">and</span> <span class="n">batch</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
-<span class="linenos">223</span>        <span class="n">seq</span><span class="p">,</span>
-<span class="linenos">224</span>    <span class="p">)</span>
-<span class="linenos">225</span>
-<span class="linenos">226</span>
-<span class="linenos">227</span><span class="k">def</span><span class="w"> </span><span class="nf">_interrupt</span><span class="p">(</span><span class="n">signum</span><span class="p">,</span> <span class="n">frame</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos">228</span>    <span class="k">raise</span> <span class="ne">KeyboardInterrupt</span><span class="p">(</span><span class="sa">f</span><span class="s2">"signal </span><span class="si">{</span><span class="n">signum</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-<span class="linenos">229</span>
-<span class="linenos">230</span>
-<span class="linenos">231</span><span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">(</span><span class="n">argv</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Sequence</span><span class="p">[</span><span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="linenos">232</span>    <span class="n">parser</span> <span class="o">=</span> <span class="n">build_parser</span><span class="p">()</span>
-<span class="linenos">233</span>    <span class="n">args</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_args</span><span class="p">(</span><span class="n">argv</span><span class="p">)</span>
-<span class="linenos">234</span>    <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">endpoint</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos">235</span>        <span class="k">for</span> <span class="n">flag</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"config"</span><span class="p">,</span> <span class="s2">"chat_template"</span><span class="p">):</span>
-<span class="linenos">236</span>            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">args</span><span class="p">,</span> <span class="n">flag</span><span class="p">):</span>
-<span class="linenos">237</span>                <span class="n">parser</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="sa">f</span><span class="s2">"--</span><span class="si">{</span><span class="n">flag</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">'_'</span><span class="p">,</span><span class="w"> </span><span class="s1">'-'</span><span class="p">)</span><span class="si">}</span><span class="s2"> applies to managed mode (--model) only"</span><span class="p">)</span>
-<span class="linenos">238</span>        <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">server_env</span> <span class="ow">or</span> <span class="n">args</span><span class="o">.</span><span class="n">monitor_gpus</span><span class="p">:</span>
-<span class="linenos">239</span>            <span class="n">parser</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="s2">"--server-env and --monitor-gpus apply to managed mode (--model) only"</span><span class="p">)</span>
-<span class="linenos">240</span>    <span class="k">elif</span> <span class="ow">not</span> <span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="p">:</span>
-<span class="linenos">241</span>        <span class="n">parser</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="s2">"managed mode (--model) needs --config"</span><span class="p">)</span>
+<span class="linenos">188</span>
+<span class="linenos">189</span><span class="k">def</span><span class="w"> </span><span class="nf">_managed</span><span class="p">(</span><span class="n">args</span><span class="p">:</span> <span class="n">argparse</span><span class="o">.</span><span class="n">Namespace</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">runner</span><span class="o">.</span><span class="n">ManagedServer</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]]:</span>
+<span class="linenos">190</span><span class="w">    </span><span class="sd">"""The managed launch and the concurrency/max_seq_len its config implies."""</span>
+<span class="linenos">191</span>    <span class="k">try</span><span class="p">:</span>
+<span class="linenos">192</span>        <span class="kn">import</span><span class="w"> </span><span class="nn">yaml</span>
+<span class="linenos">193</span>    <span class="k">except</span> <span class="ne">ImportError</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
+<span class="linenos">194</span>        <span class="k">raise</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span><span class="p">(</span><span class="s2">"managed mode requires PyYAML"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">error</span>
+<span class="linenos">195</span>
+<span class="linenos">196</span>    <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="p">,</span> <span class="s2">"rb"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+<span class="linenos">197</span>        <span class="n">raw</span> <span class="o">=</span> <span class="n">f</span><span class="o">.</span><span class="n">read</span><span class="p">()</span>
+<span class="linenos">198</span>    <span class="k">try</span><span class="p">:</span>
+<span class="linenos">199</span>        <span class="n">config</span> <span class="o">=</span> <span class="n">yaml</span><span class="o">.</span><span class="n">safe_load</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span>
+<span class="linenos">200</span>    <span class="k">except</span> <span class="p">(</span><span class="n">yaml</span><span class="o">.</span><span class="n">YAMLError</span><span class="p">,</span> <span class="ne">UnicodeError</span><span class="p">)</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
+<span class="linenos">201</span>        <span class="k">raise</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"cannot parse config </span><span class="si">{</span><span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">error</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">error</span>
+<span class="linenos">202</span>    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">config</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+<span class="linenos">203</span>        <span class="k">raise</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="si">}</span><span class="s2"> is not a YAML mapping"</span><span class="p">)</span>
+<span class="linenos">204</span>    <span class="n">argv</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"trtllm-serve"</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">model</span><span class="p">,</span> <span class="s2">"--config"</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="p">]</span>
+<span class="linenos">205</span>    <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">served_model_name</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">206</span>        <span class="n">argv</span> <span class="o">+=</span> <span class="p">[</span><span class="s2">"--served_model_name"</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">served_model_name</span><span class="p">]</span>
+<span class="linenos">207</span>    <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">chat_template</span><span class="p">:</span>
+<span class="linenos">208</span>        <span class="n">argv</span> <span class="o">+=</span> <span class="p">[</span><span class="s2">"--chat_template"</span><span class="p">,</span> <span class="n">args</span><span class="o">.</span><span class="n">chat_template</span><span class="p">]</span>
+<span class="linenos">209</span>    <span class="n">env</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">)</span>
+<span class="linenos">210</span>    <span class="n">env</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="nb">dict</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">server_env</span><span class="p">))</span>
+<span class="linenos">211</span>    <span class="n">gpus</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">token</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span> <span class="k">for</span> <span class="n">token</span> <span class="ow">in</span> <span class="n">args</span><span class="o">.</span><span class="n">monitor_gpus</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">","</span><span class="p">)</span> <span class="k">if</span> <span class="n">token</span><span class="o">.</span><span class="n">strip</span><span class="p">())</span>
+<span class="linenos">212</span>    <span class="n">settings</span> <span class="o">=</span> <span class="p">{</span>
+<span class="linenos">213</span>        <span class="s2">"config"</span><span class="p">:</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">abspath</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="p">),</span>
+<span class="linenos">214</span>        <span class="s2">"config_sha256"</span><span class="p">:</span> <span class="n">hashlib</span><span class="o">.</span><span class="n">sha256</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span><span class="o">.</span><span class="n">hexdigest</span><span class="p">(),</span>
+<span class="linenos">215</span>        <span class="s2">"chat_template"</span><span class="p">:</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">abspath</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">chat_template</span><span class="p">)</span> <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">chat_template</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
+<span class="linenos">216</span>        <span class="s2">"chat_template_sha256"</span><span class="p">:</span> <span class="n">protocol</span><span class="o">.</span><span class="n">sha256_file</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">chat_template</span><span class="p">)</span>
+<span class="linenos">217</span>        <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">chat_template</span>
+<span class="linenos">218</span>        <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
+<span class="linenos">219</span>        <span class="s2">"server_env_names"</span><span class="p">:</span> <span class="nb">sorted</span><span class="p">({</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">_</span> <span class="ow">in</span> <span class="n">args</span><span class="o">.</span><span class="n">server_env</span><span class="p">}),</span>
+<span class="linenos">220</span>    <span class="p">}</span>
+<span class="linenos">221</span>    <span class="c1"># Worker env_overrides take precedence over the server process environment.</span>
+<span class="linenos">222</span>    <span class="n">key</span> <span class="o">=</span> <span class="s2">"TRTLLM_MODELING_V2_KV_CACHE_SCALES"</span>
+<span class="linenos">223</span>    <span class="n">overrides</span> <span class="o">=</span> <span class="n">config</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"env_overrides"</span><span class="p">)</span> <span class="ow">or</span> <span class="p">{}</span>
+<span class="linenos">224</span>    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">overrides</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+<span class="linenos">225</span>        <span class="k">raise</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span><span class="p">(</span><span class="s2">"env_overrides must be a mapping"</span><span class="p">)</span>
+<span class="linenos">226</span>    <span class="n">scale_path</span> <span class="o">=</span> <span class="n">overrides</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">))</span>
+<span class="linenos">227</span>    <span class="k">if</span> <span class="n">scale_path</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">228</span>        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">scale_path</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isabs</span><span class="p">(</span><span class="n">scale_path</span><span class="p">):</span>
+<span class="linenos">229</span>            <span class="k">raise</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">key</span><span class="si">}</span><span class="s2"> must be an absolute path"</span><span class="p">)</span>
+<span class="linenos">230</span>        <span class="k">try</span><span class="p">:</span>
+<span class="linenos">231</span>            <span class="n">settings</span><span class="p">[</span><span class="s2">"kv_scales_sha256"</span><span class="p">]</span> <span class="o">=</span> <span class="n">protocol</span><span class="o">.</span><span class="n">sha256_file</span><span class="p">(</span><span class="n">scale_path</span><span class="p">)</span>
+<span class="linenos">232</span>        <span class="k">except</span> <span class="ne">OSError</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
+<span class="linenos">233</span>            <span class="k">raise</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"cannot read KV-cache scales: </span><span class="si">{</span><span class="n">error</span><span class="o">.</span><span class="n">strerror</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="kc">None</span>
+<span class="linenos">234</span>    <span class="n">batch</span><span class="p">,</span> <span class="n">seq</span> <span class="o">=</span> <span class="n">config</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"max_batch_size"</span><span class="p">),</span> <span class="n">config</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"max_seq_len"</span><span class="p">)</span>
+<span class="linenos">235</span>    <span class="n">runner</span><span class="o">.</span><span class="n">check_max_seq_len</span><span class="p">(</span><span class="n">seq</span><span class="p">)</span>
+<span class="linenos">236</span>    <span class="k">return</span> <span class="p">(</span>
+<span class="linenos">237</span>        <span class="n">runner</span><span class="o">.</span><span class="n">ManagedServer</span><span class="p">(</span><span class="n">argv</span><span class="o">=</span><span class="nb">tuple</span><span class="p">(</span><span class="n">argv</span><span class="p">),</span> <span class="n">env</span><span class="o">=</span><span class="n">env</span><span class="p">,</span> <span class="n">gpu_ids</span><span class="o">=</span><span class="n">gpus</span><span class="p">,</span> <span class="n">settings</span><span class="o">=</span><span class="n">settings</span><span class="p">),</span>
+<span class="linenos">238</span>        <span class="n">batch</span> <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span> <span class="ow">is</span> <span class="nb">int</span> <span class="ow">and</span> <span class="n">batch</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
+<span class="linenos">239</span>        <span class="n">seq</span><span class="p">,</span>
+<span class="linenos">240</span>    <span class="p">)</span>
+<span class="linenos">241</span>
 <span class="linenos">242</span>
-<span class="linenos">243</span>    <span class="n">managed</span> <span class="o">=</span> <span class="kc">None</span>
-<span class="linenos">244</span>    <span class="n">concurrency</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">concurrency</span>
-<span class="linenos">245</span>    <span class="n">max_seq_len</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">max_seq_len</span>
-<span class="linenos">246</span>    <span class="n">identity_extra</span> <span class="o">=</span> <span class="p">{}</span>
-<span class="linenos">247</span>    <span class="k">try</span><span class="p">:</span>
-<span class="linenos">248</span>        <span class="k">with</span> <span class="n">runner</span><span class="o">.</span><span class="n">_setup_errors</span><span class="p">():</span>
-<span class="linenos">249</span>            <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">model</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos">250</span>                <span class="n">managed</span><span class="p">,</span> <span class="n">config_batch</span><span class="p">,</span> <span class="n">config_seq</span> <span class="o">=</span> <span class="n">_managed</span><span class="p">(</span><span class="n">args</span><span class="p">)</span>
-<span class="linenos">251</span>                <span class="k">if</span> <span class="n">concurrency</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos">252</span>                    <span class="k">if</span> <span class="n">config_batch</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos">253</span>                        <span class="n">parser</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="s2">"the config sets no max_batch_size; pass --concurrency"</span><span class="p">)</span>
-<span class="linenos">254</span>                    <span class="n">concurrency</span> <span class="o">=</span> <span class="n">config_batch</span>
-<span class="linenos">255</span>                <span class="n">max_seq_len</span> <span class="o">=</span> <span class="n">max_seq_len</span> <span class="k">if</span> <span class="n">max_seq_len</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">config_seq</span>
-<span class="linenos">256</span>                <span class="n">identity_extra</span> <span class="o">=</span> <span class="p">{</span>
-<span class="linenos">257</span>                    <span class="s2">"model"</span><span class="p">:</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">abspath</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">model</span><span class="p">),</span>
-<span class="linenos">258</span>                    <span class="s2">"server_settings"</span><span class="p">:</span> <span class="nb">dict</span><span class="p">(</span><span class="n">managed</span><span class="o">.</span><span class="n">settings</span><span class="p">),</span>
-<span class="linenos">259</span>                <span class="p">}</span>
-<span class="linenos">260</span>            <span class="k">elif</span> <span class="n">concurrency</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-<span class="linenos">261</span>                <span class="n">concurrency</span> <span class="o">=</span> <span class="n">DEFAULT_CONCURRENCY</span>
-<span class="linenos">262</span>        <span class="n">signal</span><span class="o">.</span><span class="n">signal</span><span class="p">(</span><span class="n">signal</span><span class="o">.</span><span class="n">SIGTERM</span><span class="p">,</span> <span class="n">_interrupt</span><span class="p">)</span>
-<span class="linenos">263</span>        <span class="n">summary</span> <span class="o">=</span> <span class="n">runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
-<span class="linenos">264</span>            <span class="n">dataset_dir</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">dataset_dir</span><span class="p">,</span>
-<span class="linenos">265</span>            <span class="n">output_dir</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">output_dir</span><span class="p">,</span>
-<span class="linenos">266</span>            <span class="n">num_questions</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">num_questions</span><span class="p">,</span>
-<span class="linenos">267</span>            <span class="n">concurrency</span><span class="o">=</span><span class="n">concurrency</span><span class="p">,</span>
-<span class="linenos">268</span>            <span class="n">time_budget_s</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">time_budget_s</span><span class="p">,</span>
-<span class="linenos">269</span>            <span class="n">endpoint</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">endpoint</span><span class="p">,</span>
-<span class="linenos">270</span>            <span class="n">served_model</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">served_model_name</span><span class="p">,</span>
-<span class="linenos">271</span>            <span class="n">managed</span><span class="o">=</span><span class="n">managed</span><span class="p">,</span>
-<span class="linenos">272</span>            <span class="n">max_seq_len</span><span class="o">=</span><span class="n">max_seq_len</span><span class="p">,</span>
-<span class="linenos">273</span>            <span class="n">min_correct</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">min_correct</span><span class="p">,</span>
-<span class="linenos">274</span>            <span class="n">request_timeout_s</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">request_timeout_s</span><span class="p">,</span>
-<span class="linenos">275</span>            <span class="n">chat_template_kwargs</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">chat_template_kwargs</span><span class="p">,</span>
-<span class="linenos">276</span>            <span class="n">identity_extra</span><span class="o">=</span><span class="n">identity_extra</span><span class="p">,</span>
-<span class="linenos">277</span>            <span class="n">attempt_extra</span><span class="o">=</span><span class="p">{</span><span class="s2">"client_concurrency"</span><span class="p">:</span> <span class="n">concurrency</span><span class="p">},</span>
-<span class="linenos">278</span>        <span class="p">)</span>
-<span class="linenos">279</span>        <span class="k">for</span> <span class="n">problem</span> <span class="ow">in</span> <span class="n">summary</span><span class="p">[</span><span class="s2">"verdict"</span><span class="p">][</span><span class="s2">"problems"</span><span class="p">]:</span>
-<span class="linenos">280</span>            <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"problem: </span><span class="si">{</span><span class="n">problem</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">file</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">stderr</span><span class="p">)</span>
-<span class="linenos">281</span>        <span class="k">return</span> <span class="mi">0</span> <span class="k">if</span> <span class="n">summary</span><span class="p">[</span><span class="s2">"verdict"</span><span class="p">][</span><span class="s2">"passed"</span><span class="p">]</span> <span class="k">else</span> <span class="mi">1</span>
-<span class="linenos">282</span>    <span class="k">except</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
-<span class="linenos">283</span>        <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"refused: </span><span class="si">{</span><span class="n">error</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">file</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">stderr</span><span class="p">)</span>
-<span class="linenos">284</span>        <span class="k">return</span> <span class="mi">2</span>
-<span class="linenos">285</span>    <span class="k">except</span> <span class="ne">KeyboardInterrupt</span><span class="p">:</span>
-<span class="linenos">286</span>        <span class="nb">print</span><span class="p">(</span><span class="s2">"interrupted; completed replies are kept and the run can be resumed"</span><span class="p">,</span> <span class="n">file</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">stderr</span><span class="p">)</span>
-<span class="linenos">287</span>        <span class="k">return</span> <span class="mi">130</span>
-<span class="linenos">288</span>    <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
-<span class="linenos">289</span>        <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"evaluation failed: </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">error</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">error</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">file</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">stderr</span><span class="p">)</span>
-<span class="linenos">290</span>        <span class="k">return</span> <span class="mi">3</span>
-<span class="linenos">291</span>
-<span class="linenos">292</span>
-<span class="linenos">293</span><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">"__main__"</span><span class="p">:</span>
-<span class="linenos">294</span>    <span class="n">sys</span><span class="o">.</span><span class="n">exit</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
+<span class="linenos">243</span><span class="k">def</span><span class="w"> </span><span class="nf">_interrupt</span><span class="p">(</span><span class="n">signum</span><span class="p">,</span> <span class="n">frame</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">244</span>    <span class="k">raise</span> <span class="ne">KeyboardInterrupt</span><span class="p">(</span><span class="sa">f</span><span class="s2">"signal </span><span class="si">{</span><span class="n">signum</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+<span class="linenos">245</span>
+<span class="linenos">246</span>
+<span class="linenos">247</span><span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">(</span><span class="n">argv</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Sequence</span><span class="p">[</span><span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="linenos">248</span>    <span class="n">parser</span> <span class="o">=</span> <span class="n">build_parser</span><span class="p">()</span>
+<span class="linenos">249</span>    <span class="n">args</span> <span class="o">=</span> <span class="n">parser</span><span class="o">.</span><span class="n">parse_args</span><span class="p">(</span><span class="n">argv</span><span class="p">)</span>
+<span class="linenos">250</span>    <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">endpoint</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">251</span>        <span class="k">for</span> <span class="n">flag</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"config"</span><span class="p">,</span> <span class="s2">"chat_template"</span><span class="p">):</span>
+<span class="linenos">252</span>            <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">args</span><span class="p">,</span> <span class="n">flag</span><span class="p">):</span>
+<span class="linenos">253</span>                <span class="n">parser</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="sa">f</span><span class="s2">"--</span><span class="si">{</span><span class="n">flag</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s1">'_'</span><span class="p">,</span><span class="w"> </span><span class="s1">'-'</span><span class="p">)</span><span class="si">}</span><span class="s2"> applies to managed mode (--model) only"</span><span class="p">)</span>
+<span class="linenos">254</span>        <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">server_env</span> <span class="ow">or</span> <span class="n">args</span><span class="o">.</span><span class="n">monitor_gpus</span><span class="p">:</span>
+<span class="linenos">255</span>            <span class="n">parser</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="s2">"--server-env and --monitor-gpus apply to managed mode (--model) only"</span><span class="p">)</span>
+<span class="linenos">256</span>    <span class="k">elif</span> <span class="ow">not</span> <span class="n">args</span><span class="o">.</span><span class="n">config</span><span class="p">:</span>
+<span class="linenos">257</span>        <span class="n">parser</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="s2">"managed mode (--model) needs --config"</span><span class="p">)</span>
+<span class="linenos">258</span>
+<span class="linenos">259</span>    <span class="n">managed</span> <span class="o">=</span> <span class="kc">None</span>
+<span class="linenos">260</span>    <span class="n">concurrency</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">concurrency</span>
+<span class="linenos">261</span>    <span class="n">max_seq_len</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">max_seq_len</span>
+<span class="linenos">262</span>    <span class="n">identity_extra</span> <span class="o">=</span> <span class="p">{}</span>
+<span class="linenos">263</span>    <span class="k">try</span><span class="p">:</span>
+<span class="linenos">264</span>        <span class="k">with</span> <span class="n">runner</span><span class="o">.</span><span class="n">_setup_errors</span><span class="p">():</span>
+<span class="linenos">265</span>            <span class="k">if</span> <span class="n">args</span><span class="o">.</span><span class="n">model</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">266</span>                <span class="n">managed</span><span class="p">,</span> <span class="n">config_batch</span><span class="p">,</span> <span class="n">config_seq</span> <span class="o">=</span> <span class="n">_managed</span><span class="p">(</span><span class="n">args</span><span class="p">)</span>
+<span class="linenos">267</span>                <span class="k">if</span> <span class="n">concurrency</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">268</span>                    <span class="k">if</span> <span class="n">config_batch</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">269</span>                        <span class="n">parser</span><span class="o">.</span><span class="n">error</span><span class="p">(</span><span class="s2">"the config sets no max_batch_size; pass --concurrency"</span><span class="p">)</span>
+<span class="linenos">270</span>                    <span class="n">concurrency</span> <span class="o">=</span> <span class="n">config_batch</span>
+<span class="linenos">271</span>                <span class="n">max_seq_len</span> <span class="o">=</span> <span class="n">max_seq_len</span> <span class="k">if</span> <span class="n">max_seq_len</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">config_seq</span>
+<span class="linenos">272</span>                <span class="n">identity_extra</span> <span class="o">=</span> <span class="p">{</span>
+<span class="linenos">273</span>                    <span class="s2">"model"</span><span class="p">:</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">abspath</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">model</span><span class="p">),</span>
+<span class="linenos">274</span>                    <span class="s2">"server_settings"</span><span class="p">:</span> <span class="nb">dict</span><span class="p">(</span><span class="n">managed</span><span class="o">.</span><span class="n">settings</span><span class="p">),</span>
+<span class="linenos">275</span>                <span class="p">}</span>
+<span class="linenos">276</span>            <span class="k">elif</span> <span class="n">concurrency</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+<span class="linenos">277</span>                <span class="n">concurrency</span> <span class="o">=</span> <span class="n">DEFAULT_CONCURRENCY</span>
+<span class="linenos">278</span>        <span class="k">with</span> <span class="n">ExitStack</span><span class="p">()</span> <span class="k">as</span> <span class="n">handlers</span><span class="p">:</span>
+<span class="linenos">279</span>            <span class="k">for</span> <span class="n">sig</span> <span class="ow">in</span> <span class="p">(</span><span class="n">signal</span><span class="o">.</span><span class="n">SIGTERM</span><span class="p">,</span> <span class="n">signal</span><span class="o">.</span><span class="n">SIGHUP</span><span class="p">):</span>
+<span class="linenos">280</span>                <span class="c1"># Preserve the hangup policy inherited from nohup.</span>
+<span class="linenos">281</span>                <span class="k">if</span> <span class="n">sig</span> <span class="o">==</span> <span class="n">signal</span><span class="o">.</span><span class="n">SIGHUP</span> <span class="ow">and</span> <span class="n">signal</span><span class="o">.</span><span class="n">getsignal</span><span class="p">(</span><span class="n">sig</span><span class="p">)</span> <span class="o">==</span> <span class="n">signal</span><span class="o">.</span><span class="n">SIG_IGN</span><span class="p">:</span>
+<span class="linenos">282</span>                    <span class="k">continue</span>
+<span class="linenos">283</span>                <span class="n">previous</span> <span class="o">=</span> <span class="n">signal</span><span class="o">.</span><span class="n">signal</span><span class="p">(</span><span class="n">sig</span><span class="p">,</span> <span class="n">_interrupt</span><span class="p">)</span>
+<span class="linenos">284</span>                <span class="n">handlers</span><span class="o">.</span><span class="n">callback</span><span class="p">(</span><span class="n">signal</span><span class="o">.</span><span class="n">signal</span><span class="p">,</span> <span class="n">sig</span><span class="p">,</span> <span class="n">previous</span><span class="p">)</span>
+<span class="linenos">285</span>            <span class="n">summary</span> <span class="o">=</span> <span class="n">runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
+<span class="linenos">286</span>                <span class="n">dataset_dir</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">dataset_dir</span><span class="p">,</span>
+<span class="linenos">287</span>                <span class="n">output_dir</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">output_dir</span><span class="p">,</span>
+<span class="linenos">288</span>                <span class="n">num_questions</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">num_questions</span><span class="p">,</span>
+<span class="linenos">289</span>                <span class="n">concurrency</span><span class="o">=</span><span class="n">concurrency</span><span class="p">,</span>
+<span class="linenos">290</span>                <span class="n">time_budget_s</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">time_budget_s</span><span class="p">,</span>
+<span class="linenos">291</span>                <span class="n">endpoint</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">endpoint</span><span class="p">,</span>
+<span class="linenos">292</span>                <span class="n">served_model</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">served_model_name</span><span class="p">,</span>
+<span class="linenos">293</span>                <span class="n">managed</span><span class="o">=</span><span class="n">managed</span><span class="p">,</span>
+<span class="linenos">294</span>                <span class="n">max_seq_len</span><span class="o">=</span><span class="n">max_seq_len</span><span class="p">,</span>
+<span class="linenos">295</span>                <span class="n">min_correct</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">min_correct</span><span class="p">,</span>
+<span class="linenos">296</span>                <span class="n">request_timeout_s</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">request_timeout_s</span><span class="p">,</span>
+<span class="linenos">297</span>                <span class="n">chat_template_kwargs</span><span class="o">=</span><span class="n">args</span><span class="o">.</span><span class="n">chat_template_kwargs</span><span class="p">,</span>
+<span class="linenos">298</span>                <span class="n">identity_extra</span><span class="o">=</span><span class="n">identity_extra</span><span class="p">,</span>
+<span class="linenos">299</span>                <span class="n">attempt_extra</span><span class="o">=</span><span class="p">{</span><span class="s2">"client_concurrency"</span><span class="p">:</span> <span class="n">concurrency</span><span class="p">},</span>
+<span class="linenos">300</span>            <span class="p">)</span>
+<span class="linenos">301</span>        <span class="k">for</span> <span class="n">problem</span> <span class="ow">in</span> <span class="n">summary</span><span class="p">[</span><span class="s2">"verdict"</span><span class="p">][</span><span class="s2">"problems"</span><span class="p">]:</span>
+<span class="linenos">302</span>            <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"problem: </span><span class="si">{</span><span class="n">problem</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">file</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">stderr</span><span class="p">)</span>
+<span class="linenos">303</span>        <span class="k">return</span> <span class="mi">0</span> <span class="k">if</span> <span class="n">summary</span><span class="p">[</span><span class="s2">"verdict"</span><span class="p">][</span><span class="s2">"passed"</span><span class="p">]</span> <span class="k">else</span> <span class="mi">1</span>
+<span class="linenos">304</span>    <span class="k">except</span> <span class="n">runner</span><span class="o">.</span><span class="n">EvaluationError</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
+<span class="linenos">305</span>        <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"refused: </span><span class="si">{</span><span class="n">error</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">file</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">stderr</span><span class="p">)</span>
+<span class="linenos">306</span>        <span class="k">return</span> <span class="mi">2</span>
+<span class="linenos">307</span>    <span class="k">except</span> <span class="ne">KeyboardInterrupt</span><span class="p">:</span>
+<span class="linenos">308</span>        <span class="nb">print</span><span class="p">(</span><span class="s2">"interrupted; completed replies are kept and the run can be resumed"</span><span class="p">,</span> <span class="n">file</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">stderr</span><span class="p">)</span>
+<span class="linenos">309</span>        <span class="k">return</span> <span class="mi">130</span>
+<span class="linenos">310</span>    <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
+<span class="linenos">311</span>        <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"evaluation failed: </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">error</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">error</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="n">file</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">stderr</span><span class="p">)</span>
+<span class="linenos">312</span>        <span class="k">return</span> <span class="mi">3</span>
+<span class="linenos">313</span>
+<span class="linenos">314</span>
+<span class="linenos">315</span><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">"__main__"</span><span class="p">:</span>
+<span class="linenos">316</span>    <span class="n">sys</span><span class="o">.</span><span class="n">exit</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </pre></div>
 </div>
 </section>
@@ -1062,9 +1087,9 @@
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -1136,9 +1161,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

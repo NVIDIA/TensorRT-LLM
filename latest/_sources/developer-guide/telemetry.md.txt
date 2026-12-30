@@ -32,7 +32,7 @@ unset or when the safety sanitizer rejects the runtime value.
 
 ### `TorchLlmArgs`
 
-453 captured fields.
+465 captured fields.
 
 | Captured key | Capture policy | Kind | Categorical domain |
 |--------------|----------------|------|--------------------|
@@ -45,6 +45,8 @@ unset or when the safety sanitizer rejects the runtime value.
 | `attention_dp_config.enable_packed_sync` | `bool` | `value` |  |
 | `attention_dp_config.enable_work_aware_routing` | `bool` | `value` |  |
 | `attention_dp_config.kv_cache_routing_account_for_in_transfer` | `bool` | `value` |  |
+| `attention_dp_config.kv_cache_routing_cached_token_threshold` | `int` | `value` |  |
+| `attention_dp_config.kv_cache_routing_cached_token_weight` | `float` | `value` |  |
 | `attention_dp_config.kv_cache_routing_cold_start_warmup` | `bool` | `value` |  |
 | `attention_dp_config.kv_cache_routing_conversation_affinity` | `bool` | `value` |  |
 | `attention_dp_config.kv_cache_routing_fair_share_multiplier` | `float` | `value` |  |
@@ -137,6 +139,13 @@ unset or when the safety sanitizer rejects the runtime value.
 | `encoder_cuda_graph_config.seq_lens` | `list[int]\|none` | `value` |  |
 | `encoder_max_batch_size` | `int\|none` | `value` |  |
 | `encoder_max_num_tokens` | `int\|none` | `value` |  |
+| `engram_config.fabric_sharing.discovery_timeout_s` | `float` | `value` |  |
+| `engram_config.fabric_sharing.num_export_shards` | `int\|none` | `value` |  |
+| `engram_config.fabric_sharing.role` | `literal\|none` | `categorical` | `gen_export`, `ctx_import` |
+| `executor_runtime_config.packed_postproc` | `bool` | `value` |  |
+| `executor_runtime_config.rank0_io_gate_ms` | `int` | `value` |  |
+| `executor_runtime_config.stage_responses` | `bool` | `value` |  |
+| `executor_runtime_config.stagger_stream_interval` | `bool` | `value` |  |
 | `force_dynamic_quantization` | `bool` | `value` |  |
 | `garbage_collection_gen0_threshold` | `int` | `value` |  |
 | `gather_generation_logits` | `bool` | `value` |  |
@@ -280,6 +289,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `moe_config.load_balancer.planner` | `literal` | `categorical` | `halo_q`, `halo_r` |
 | `moe_config.load_balancer.rows_per_expert` | `int` | `value` |  |
 | `moe_config.load_balancer.time_model` | `literal` | `categorical` | `auto`, `off` |
+| `moe_config.load_balancer.warmup_placement.cost_min_batch_size_per_rank` | `int\|none` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.count_every_steps` | `int` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.deadline_step` | `int\|none` | `value` |  |
 | `moe_config.load_balancer.warmup_placement.decay` | `float` | `value` |  |
@@ -352,6 +362,8 @@ unset or when the safety sanitizer rejects the runtime value.
 | `scheduler_config.context_chunk_cap.max_tokens_per_request` | `int` | `value` |  |
 | `scheduler_config.context_chunk_cap.min_waiting_requests` | `int` | `value` |  |
 | `scheduler_config.context_chunking_policy` | `enum[ContextChunkingPolicy]\|none` | `categorical` | `FIRST_COME_FIRST_SERVED`, `EQUAL_PROGRESS`, `FORCE_CHUNK` |
+| `scheduler_config.context_demote_max_iters` | `int\|none` | `value` |  |
+| `scheduler_config.context_demote_uncached_tokens` | `int\|none` | `value` |  |
 | `scheduler_config.context_scheduling_policy` | `enum[ContextSchedulingPolicy]` | `categorical` | `fcfs`, `shortest_uncached_first` |
 | `scheduler_config.context_starvation_iterations` | `int\|none` | `value` |  |
 | `scheduler_config.dynamic_batch_config.dynamic_batch_moving_average_window` | `int` | `value` |  |

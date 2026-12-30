@@ -25,9 +25,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../../../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../../../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../../../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../../../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -37,11 +37,11 @@
     <link rel="stylesheet" type="text/css" href="../../../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../../../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../../../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../../../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../../../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../../../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -416,9 +416,9 @@ window.addEventListener("load", load);
 window.runMermaid = runMermaid;</script>
     <script>DOCUMENTATION_OPTIONS.pagename = '_modules/tensorrt_llm/executor/mpi_session';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -460,7 +460,8 @@ window.runMermaid = runMermaid;</script>
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../../../search.html"
@@ -475,7 +476,7 @@ window.runMermaid = runMermaid;</script>
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -534,15 +535,15 @@ window.runMermaid = runMermaid;</script>
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -554,10 +555,10 @@ window.runMermaid = runMermaid;</script>
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -584,10 +585,10 @@ window.runMermaid = runMermaid;</script>
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -651,15 +652,15 @@ window.runMermaid = runMermaid;</script>
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -758,7 +759,7 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -899,6 +900,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/quantization.html">Quantization</a></li>
@@ -938,6 +940,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1079,13 +1082,15 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">traceback</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">collections</span><span class="w"> </span><span class="kn">import</span> <span class="n">deque</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Mapping</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Iterable</span><span class="p">,</span> <span class="n">Mapping</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">concurrent.futures</span><span class="w"> </span><span class="kn">import</span> <span class="n">CancelledError</span><span class="p">,</span> <span class="n">Future</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">concurrent.futures</span><span class="w"> </span><span class="kn">import</span> <span class="n">wait</span> <span class="k">as</span> <span class="n">futures_wait</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">queue</span><span class="w"> </span><span class="kn">import</span> <span class="n">SimpleQueue</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">NamedTuple</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">TypeVar</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">zmq</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">mpi4py</span><span class="w"> </span><span class="kn">import</span> <span class="n">MPI</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">mpi4py.futures</span><span class="w"> </span><span class="kn">import</span> <span class="n">MPIPoolExecutor</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._bootstrap</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">_UNIFIED_CACHE_ENV_VARS</span><span class="p">,</span>
                                      <span class="n">_clear_inherited_flashinfer_ccache</span><span class="p">)</span>
@@ -1096,17 +1101,15 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.._utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">global_mpi_rank</span><span class="p">,</span> <span class="n">mpi_rank</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..llmapi.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">logger_debug</span><span class="p">,</span> <span class="n">print_colored</span>
 
+<span class="c1"># Spawn info as MPIPoolExecutor takes it: an MPI.Info, or a mapping of info</span>
+<span class="c1"># keys to values.</span>
+<span class="n">_MpiSpawnInfo</span> <span class="o">=</span> <span class="n">MPI</span><span class="o">.</span><span class="n">Info</span> <span class="o">|</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span>
+
 <span class="k">if</span> <span class="n">ENABLE_MULTI_DEVICE</span><span class="p">:</span>
     <span class="kn">import</span><span class="w"> </span><span class="nn">mpi4py</span>
-    <span class="kn">from</span><span class="w"> </span><span class="nn">mpi4py.futures</span><span class="w"> </span><span class="kn">import</span> <span class="n">MPICommExecutor</span><span class="p">,</span> <span class="n">MPIPoolExecutor</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">mpi4py.futures</span><span class="w"> </span><span class="kn">import</span> <span class="n">MPICommExecutor</span>
 
     <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">global_mpi_size</span><span class="p">,</span> <span class="n">mpi_world_size</span>
-
-    <span class="c1"># Spawn info as MPIPoolExecutor takes it: an MPI.Info, or a mapping of info</span>
-    <span class="c1"># keys to values.</span>
-    <span class="n">_MpiSpawnInfo</span> <span class="o">=</span> <span class="n">mpi4py</span><span class="o">.</span><span class="n">MPI</span><span class="o">.</span><span class="n">Info</span> <span class="o">|</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span>
-<span class="k">else</span><span class="p">:</span>
-    <span class="n">_MpiSpawnInfo</span> <span class="o">=</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span>
 
 <span class="n">T</span> <span class="o">=</span> <span class="n">TypeVar</span><span class="p">(</span><span class="s2">"T"</span><span class="p">)</span>
 
@@ -1270,6 +1273,105 @@ window.runMermaid = runMermaid;</script>
 <span class="s2">                file=sys.stderr,</span>
 <span class="s2">            )</span>
 <span class="s2">"""</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_mpi_pool_worker_options</span><span class="p">(</span>
+    <span class="n">env_overrides</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">mpi_info</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">_MpiSpawnInfo</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">],</span> <span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">]]:</span>
+    <span class="n">overrides</span> <span class="o">=</span> <span class="n">env_overrides</span> <span class="ow">or</span> <span class="p">{}</span>
+    <span class="n">env</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="n">key</span><span class="p">:</span> <span class="n">value</span>
+        <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">_is_forwarded_env</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
+    <span class="p">}</span>
+    <span class="c1"># Drop parent-managed per-worker local cache paths so each spawned MPI</span>
+    <span class="c1"># worker claims its own slot under TRTLLM_LOCAL_CACHE_DIR while keeping</span>
+    <span class="c1"># explicit TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR overrides intact.</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._local_cache</span><span class="w"> </span><span class="kn">import</span> <span class="n">strip_managed_env</span>
+    <span class="n">strip_managed_env</span><span class="p">(</span><span class="n">env</span><span class="p">)</span>
+    <span class="n">workspace_managed</span> <span class="o">=</span> <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_MANAGED_ENV</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"1"</span>
+    <span class="c1"># Apply explicit worker overrides after removing the parent's generated settings.</span>
+    <span class="n">_clear_inherited_flashinfer_ccache</span><span class="p">(</span><span class="n">env</span><span class="p">)</span>
+    <span class="c1"># Worker bootstrap clears these variables even when Open MPI supplied</span>
+    <span class="c1"># them explicitly. Restore only hints for the current spawn.</span>
+    <span class="k">if</span> <span class="n">mpi_info</span><span class="p">:</span>
+        <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"env"</span><span class="p">,</span> <span class="s2">"PMIX_ENVAR"</span><span class="p">):</span>
+            <span class="k">for</span> <span class="n">entry</span> <span class="ow">in</span> <span class="p">(</span><span class="n">mpi_info</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">)</span> <span class="ow">or</span> <span class="s2">""</span><span class="p">)</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"</span><span class="se">\n</span><span class="s2">"</span><span class="p">):</span>
+                <span class="n">name</span><span class="p">,</span> <span class="n">sep</span><span class="p">,</span> <span class="n">value</span> <span class="o">=</span> <span class="n">entry</span><span class="o">.</span><span class="n">partition</span><span class="p">(</span><span class="s2">"="</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">sep</span> <span class="ow">and</span> <span class="p">(</span><span class="n">name</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"CCACHE_"</span><span class="p">)</span>
+                            <span class="ow">or</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">_NVCC_ENV_NAMES</span><span class="p">):</span>
+                    <span class="n">env</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">value</span>
+    <span class="n">env</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">overrides</span><span class="p">)</span>
+    <span class="n">explicit_workspace_override</span> <span class="o">=</span> <span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_ENV</span> <span class="ow">in</span> <span class="n">overrides</span><span class="p">)</span>
+    <span class="n">workspace_root</span> <span class="o">=</span> <span class="n">_FLASHINFER_WORKSPACE_ROOT</span>
+    <span class="k">if</span> <span class="n">cache_root</span> <span class="o">:=</span> <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"TRTLLM_CACHE_DIR"</span><span class="p">):</span>
+        <span class="n">workspace_root</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">expanduser</span><span class="p">(</span><span class="n">cache_root</span><span class="p">),</span>
+                                      <span class="s2">"flashinfer"</span><span class="p">)</span>
+        <span class="n">workspace_managed</span> <span class="o">|=</span> <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span>
+            <span class="n">_FLASHINFER_WORKSPACE_ENV</span><span class="p">)</span> <span class="o">==</span> <span class="n">workspace_root</span>
+    <span class="c1"># Every pool is isolated, a single-worker one included, so concurrent</span>
+    <span class="c1"># instances on one node never share a FlashInfer workspace.</span>
+    <span class="n">isolate_workspace</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS"</span><span class="p">,</span> <span class="s2">"1"</span><span class="p">)</span> <span class="o">!=</span> <span class="s2">"0"</span>
+        <span class="ow">and</span> <span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_ENV</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">env</span> <span class="ow">or</span>
+             <span class="p">(</span><span class="n">workspace_managed</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">explicit_workspace_override</span><span class="p">)))</span>
+    <span class="n">python_args</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"-c"</span><span class="p">,</span> <span class="n">_WORKER_ENV_BOOTSTRAP</span> <span class="o">+</span> <span class="n">_WORKER_SERVER_MAIN</span><span class="p">]</span>
+    <span class="k">if</span> <span class="n">isolate_workspace</span><span class="p">:</span>
+        <span class="n">env</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_ENV</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">cache_root</span><span class="p">:</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">warning_once</span><span class="p">(</span>
+                <span class="s2">"TRTLLM_CACHE_DIR keeps FlashInfer isolation enabled; "</span>
+                <span class="s2">"set TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0 for better "</span>
+                <span class="s2">"cache reuse at the risk of concurrent writes."</span><span class="p">,</span>
+                <span class="n">key</span><span class="o">=</span><span class="s2">"flashinfer_unified_cache_isolation"</span><span class="p">)</span>
+        <span class="n">python_args</span> <span class="o">=</span> <span class="p">[</span>
+            <span class="s2">"-c"</span><span class="p">,</span> <span class="n">_WORKER_ENV_BOOTSTRAP</span> <span class="o">+</span> <span class="n">_FLASHINFER_WORKER_BOOTSTRAP</span><span class="p">,</span>
+            <span class="n">workspace_root</span>
+        <span class="p">]</span>
+    <span class="k">elif</span> <span class="n">explicit_workspace_override</span><span class="p">:</span>
+        <span class="c1"># The override is user-owned, including in any further nested pool.</span>
+        <span class="n">env</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_MANAGED_ENV</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">env</span><span class="p">,</span> <span class="n">python_args</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">create_mpi_pool_executor</span><span class="p">(</span>
+        <span class="n">max_workers</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">initializer</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="nb">object</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">initargs</span><span class="p">:</span> <span class="n">Iterable</span><span class="p">[</span><span class="nb">object</span><span class="p">]</span> <span class="o">=</span> <span class="p">(),</span>
+        <span class="o">*</span><span class="p">,</span>
+        <span class="n">env</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">mpi_info</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">_MpiSpawnInfo</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">path</span><span class="p">:</span> <span class="n">Iterable</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">(),</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">MPIPoolExecutor</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Create an MPIPoolExecutor with MpiPoolSession worker options.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        max_workers: Maximum number of MPI workers to spawn. ``None`` uses</span>
+<span class="sd">            mpi4py's default.</span>
+<span class="sd">        initializer: Optional callable that runs at worker startup.</span>
+<span class="sd">        initargs: Positional arguments passed to ``initializer``.</span>
+<span class="sd">        env: Extra environment variables applied over forwarded ``TRTLLM*``,</span>
+<span class="sd">            ``TLLM*``, ``CCACHE_*``, and unified-cache parent variables and</span>
+<span class="sd">            over ``mpi_info`` hints. Passing ``FLASHINFER_WORKSPACE_BASE``</span>
+<span class="sd">            keeps a caller-owned workspace and disables per-rank isolation.</span>
+<span class="sd">            Setting ``TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0`` also disables</span>
+<span class="sd">            isolation.</span>
+<span class="sd">        mpi_info: MPI spawn info as an ``MPI.Info`` or string mapping.</span>
+<span class="sd">            ``None`` uses mpi4py's default.</span>
+<span class="sd">        path: Extra ``sys.path`` entries prepended in each worker.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        An ``MPIPoolExecutor`` configured with the resolved worker environment</span>
+<span class="sd">        and managed bootstrap ``python_args``.</span>
+<span class="sd">    """</span>
+    <span class="n">worker_env</span><span class="p">,</span> <span class="n">python_args</span> <span class="o">=</span> <span class="n">_mpi_pool_worker_options</span><span class="p">(</span><span class="n">env</span><span class="p">,</span> <span class="n">mpi_info</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">MPIPoolExecutor</span><span class="p">(</span><span class="n">max_workers</span><span class="o">=</span><span class="n">max_workers</span><span class="p">,</span>
+                           <span class="n">initializer</span><span class="o">=</span><span class="n">initializer</span><span class="p">,</span>
+                           <span class="n">initargs</span><span class="o">=</span><span class="n">initargs</span><span class="p">,</span>
+                           <span class="n">env</span><span class="o">=</span><span class="n">worker_env</span><span class="p">,</span>
+                           <span class="n">python_args</span><span class="o">=</span><span class="n">python_args</span><span class="p">,</span>
+                           <span class="n">mpi_info</span><span class="o">=</span><span class="n">mpi_info</span><span class="p">,</span>
+                           <span class="n">path</span><span class="o">=</span><span class="n">path</span><span class="p">)</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">MPINodeState</span><span class="p">:</span>
@@ -1834,6 +1936,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">                Open MPI cache and NVCC environment hints override forwarded</span>
 <span class="sd">                parent settings. ``env_overrides`` takes precedence over both.</span>
 <span class="sd">        """</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">comm</span> <span class="o">=</span> <span class="n">MPI</span><span class="o">.</span><span class="n">COMM_WORLD</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span> <span class="o">=</span> <span class="n">n_workers</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_wait_shutdown</span> <span class="o">=</span> <span class="n">wait_shutdown</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_env_overrides</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">env_overrides</span><span class="p">)</span> <span class="k">if</span> <span class="n">env_overrides</span> <span class="k">else</span> <span class="p">{}</span>
@@ -1854,8 +1957,6 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">_start_mpi_pool</span><span class="p">()</span>
         <span class="k">if</span> <span class="n">wait_shutdown</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_worker_identities</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_collect_worker_identities</span><span class="p">()</span>
-        <span class="k">if</span> <span class="n">ENABLE_MULTI_DEVICE</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">comm</span> <span class="o">=</span> <span class="n">mpi4py</span><span class="o">.</span><span class="n">MPI</span><span class="o">.</span><span class="n">COMM_WORLD</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_get_submit_lock</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">:</span>
         <span class="n">lock</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_submit_lock'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
@@ -2123,8 +2224,11 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        mpi4py leaves the futures pending forever in that case.</span>
 <span class="sd">        """</span>
         <span class="n">pool</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span>
+        <span class="k">if</span> <span class="n">pool</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">None</span>
         <span class="n">thread</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">pool</span><span class="p">,</span> <span class="s1">'_pool'</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s1">'thread'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">thread</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">thread</span><span class="o">.</span><span class="n">is_alive</span><span class="p">()</span> <span class="ow">or</span> <span class="n">pool</span><span class="o">.</span><span class="n">_shutdown</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">thread</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">thread</span><span class="o">.</span><span class="n">is_alive</span><span class="p">()</span> <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span>
+                <span class="n">pool</span><span class="p">,</span> <span class="s1">'_shutdown'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
             <span class="k">return</span> <span class="kc">None</span>
         <span class="k">return</span> <span class="ne">RuntimeError</span><span class="p">(</span>
             <span class="s2">"MPI pool manager thread died (worker spawn failed?)"</span><span class="p">)</span>
@@ -2155,63 +2259,10 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">_start_mpi_pool</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
         <span class="k">assert</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span><span class="p">,</span> <span class="s1">'MPI session already started'</span>
 
-        <span class="n">env</span> <span class="o">=</span> <span class="p">{</span>
-            <span class="n">key</span><span class="p">:</span> <span class="n">value</span>
-            <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">_is_forwarded_env</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
-        <span class="p">}</span>
-        <span class="c1"># Drop parent-managed per-worker local cache paths so each spawned MPI</span>
-        <span class="c1"># worker claims its own slot under TRTLLM_LOCAL_CACHE_DIR while keeping</span>
-        <span class="c1"># explicit TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR overrides intact.</span>
-        <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._local_cache</span><span class="w"> </span><span class="kn">import</span> <span class="n">strip_managed_env</span>
-        <span class="n">strip_managed_env</span><span class="p">(</span><span class="n">env</span><span class="p">)</span>
-        <span class="n">workspace_managed</span> <span class="o">=</span> <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_MANAGED_ENV</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"1"</span>
-        <span class="c1"># Apply explicit worker overrides after removing the parent's generated settings.</span>
-        <span class="n">_clear_inherited_flashinfer_ccache</span><span class="p">(</span><span class="n">env</span><span class="p">)</span>
-        <span class="c1"># Worker bootstrap clears these variables even when Open MPI supplied</span>
-        <span class="c1"># them explicitly. Restore only hints for the current spawn.</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mpi_info</span><span class="p">:</span>
-            <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"env"</span><span class="p">,</span> <span class="s2">"PMIX_ENVAR"</span><span class="p">):</span>
-                <span class="k">for</span> <span class="n">entry</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mpi_info</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="s2">""</span><span class="p">)</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"</span><span class="se">\n</span><span class="s2">"</span><span class="p">):</span>
-                    <span class="n">name</span><span class="p">,</span> <span class="n">sep</span><span class="p">,</span> <span class="n">value</span> <span class="o">=</span> <span class="n">entry</span><span class="o">.</span><span class="n">partition</span><span class="p">(</span><span class="s2">"="</span><span class="p">)</span>
-                    <span class="k">if</span> <span class="n">sep</span> <span class="ow">and</span> <span class="p">(</span><span class="n">name</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"CCACHE_"</span><span class="p">)</span>
-                                <span class="ow">or</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">_NVCC_ENV_NAMES</span><span class="p">):</span>
-                        <span class="n">env</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">value</span>
-        <span class="n">env</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_env_overrides</span><span class="p">)</span>
-        <span class="n">explicit_workspace_override</span> <span class="o">=</span> <span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_ENV</span>
-                                       <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_env_overrides</span><span class="p">)</span>
-        <span class="n">workspace_root</span> <span class="o">=</span> <span class="n">_FLASHINFER_WORKSPACE_ROOT</span>
-        <span class="k">if</span> <span class="n">cache_root</span> <span class="o">:=</span> <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"TRTLLM_CACHE_DIR"</span><span class="p">):</span>
-            <span class="n">workspace_root</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">expanduser</span><span class="p">(</span><span class="n">cache_root</span><span class="p">),</span>
-                                          <span class="s2">"flashinfer"</span><span class="p">)</span>
-            <span class="n">workspace_managed</span> <span class="o">|=</span> <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span>
-                <span class="n">_FLASHINFER_WORKSPACE_ENV</span><span class="p">)</span> <span class="o">==</span> <span class="n">workspace_root</span>
-        <span class="c1"># Every pool is isolated, a single-worker one included, so concurrent</span>
-        <span class="c1"># instances on one node never share a FlashInfer workspace.</span>
-        <span class="n">isolate_workspace</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS"</span><span class="p">,</span> <span class="s2">"1"</span><span class="p">)</span> <span class="o">!=</span> <span class="s2">"0"</span>
-            <span class="ow">and</span> <span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_ENV</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">env</span> <span class="ow">or</span>
-                 <span class="p">(</span><span class="n">workspace_managed</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">explicit_workspace_override</span><span class="p">)))</span>
-        <span class="n">python_args</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"-c"</span><span class="p">,</span> <span class="n">_WORKER_ENV_BOOTSTRAP</span> <span class="o">+</span> <span class="n">_WORKER_SERVER_MAIN</span><span class="p">]</span>
-        <span class="k">if</span> <span class="n">isolate_workspace</span><span class="p">:</span>
-            <span class="n">env</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_ENV</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">cache_root</span><span class="p">:</span>
-                <span class="n">logger</span><span class="o">.</span><span class="n">warning_once</span><span class="p">(</span>
-                    <span class="s2">"TRTLLM_CACHE_DIR keeps FlashInfer isolation enabled; "</span>
-                    <span class="s2">"set TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0 for better "</span>
-                    <span class="s2">"cache reuse at the risk of concurrent writes."</span><span class="p">,</span>
-                    <span class="n">key</span><span class="o">=</span><span class="s2">"flashinfer_unified_cache_isolation"</span><span class="p">)</span>
-            <span class="n">python_args</span> <span class="o">=</span> <span class="p">[</span>
-                <span class="s2">"-c"</span><span class="p">,</span> <span class="n">_WORKER_ENV_BOOTSTRAP</span> <span class="o">+</span> <span class="n">_FLASHINFER_WORKER_BOOTSTRAP</span><span class="p">,</span>
-                <span class="n">workspace_root</span>
-            <span class="p">]</span>
-        <span class="k">elif</span> <span class="n">explicit_workspace_override</span><span class="p">:</span>
-            <span class="c1"># The override is user-owned, including in any further nested pool.</span>
-            <span class="n">env</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_MANAGED_ENV</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="o">=</span> <span class="n">MPIPoolExecutor</span><span class="p">(</span><span class="n">max_workers</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span><span class="p">,</span>
-                                        <span class="n">path</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">path</span><span class="p">,</span>
-                                        <span class="n">env</span><span class="o">=</span><span class="n">env</span><span class="p">,</span>
-                                        <span class="n">python_args</span><span class="o">=</span><span class="n">python_args</span><span class="p">,</span>
-                                        <span class="n">mpi_info</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_mpi_info</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">mpi_pool</span> <span class="o">=</span> <span class="n">create_mpi_pool_executor</span><span class="p">(</span><span class="n">max_workers</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span><span class="p">,</span>
+                                                 <span class="n">path</span><span class="o">=</span><span class="n">sys</span><span class="o">.</span><span class="n">path</span><span class="p">,</span>
+                                                 <span class="n">env</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_env_overrides</span><span class="p">,</span>
+                                                 <span class="n">mpi_info</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_mpi_info</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__del__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
         <span class="k">if</span> <span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_shutdown_wait_error'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
@@ -3220,9 +3271,9 @@ window.runMermaid = runMermaid;</script>
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../../../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../../../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -3294,9 +3345,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

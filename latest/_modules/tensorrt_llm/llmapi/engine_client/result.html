@@ -25,9 +25,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../../../../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../../../../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../../../../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../../../../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../../../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -37,11 +37,11 @@
     <link rel="stylesheet" type="text/css" href="../../../../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../../../../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../../../../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../../../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../../../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../../../../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../../../../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../../../../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -416,9 +416,9 @@ window.addEventListener("load", load);
 window.runMermaid = runMermaid;</script>
     <script>DOCUMENTATION_OPTIONS.pagename = '_modules/tensorrt_llm/llmapi/engine_client/result';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../../../../_static/searchtools.js"></script>
@@ -460,7 +460,8 @@ window.runMermaid = runMermaid;</script>
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../../../../search.html"
@@ -475,7 +476,7 @@ window.runMermaid = runMermaid;</script>
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -534,15 +535,15 @@ window.runMermaid = runMermaid;</script>
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -554,10 +555,10 @@ window.runMermaid = runMermaid;</script>
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -584,10 +585,10 @@ window.runMermaid = runMermaid;</script>
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -651,15 +652,15 @@ window.runMermaid = runMermaid;</script>
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -758,7 +759,7 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -899,6 +900,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../features/quantization.html">Quantization</a></li>
@@ -938,6 +940,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../../developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1097,7 +1100,8 @@ window.runMermaid = runMermaid;</script>
                                   <span class="n">reduce_prompt_logprobs</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">...executor.utils</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">EngineDeadError</span><span class="p">,</span> <span class="n">ErrorResponse</span><span class="p">,</span> <span class="n">ResponseWrapper</span><span class="p">,</span>
                                <span class="n">_build_perf_metrics_dict</span><span class="p">,</span> <span class="n">get_metrics_dict</span><span class="p">,</span>
-                               <span class="n">has_event_loop</span><span class="p">,</span> <span class="n">is_llm_response</span><span class="p">)</span>
+                               <span class="n">has_event_loop</span><span class="p">,</span> <span class="n">is_llm_response</span><span class="p">,</span>
+                               <span class="n">is_wrapped_result</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">...logger</span><span class="w"> </span><span class="kn">import</span> <span class="n">logger</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">...metrics</span><span class="w"> </span><span class="kn">import</span> <span class="n">MetricNames</span><span class="p">,</span> <span class="n">RequestEventTiming</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">...metrics.perf</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">FINISH_REASON_LABEL</span><span class="p">,</span> <span class="n">PerfMetricsCollector</span><span class="p">,</span>
@@ -1122,6 +1126,7 @@ window.runMermaid = runMermaid;</script>
 
 <span class="k">if</span> <span class="n">TYPE_CHECKING</span><span class="p">:</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">...executor.request</span><span class="w"> </span><span class="kn">import</span> <span class="n">GenerationRequest</span><span class="p">,</span> <span class="n">PostprocParams</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">...executor.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">RawResponse</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">.executor</span><span class="w"> </span><span class="kn">import</span> <span class="n">GenerationExecutor</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">.postproc_worker</span><span class="w"> </span><span class="kn">import</span> <span class="n">PostprocWorker</span>
 
@@ -1314,6 +1319,8 @@ window.runMermaid = runMermaid;</script>
 
 <span class="k">class</span><span class="w"> </span><span class="nc">GenerationResultBase</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""This holds the core logic of the GenerationResult class."""</span>
+
+    <span class="n">_multimodal_hashes</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
                  <span class="nb">id</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
@@ -1778,7 +1785,7 @@ window.runMermaid = runMermaid;</script>
                       <span class="n">color</span><span class="o">=</span><span class="s2">"red"</span><span class="p">,</span>
                       <span class="n">category</span><span class="o">=</span><span class="s2">"GenerationResultBase"</span><span class="p">)</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_handle_response</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
-                         <span class="n">response</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="s2">"PostprocWorker.Output"</span><span class="p">,</span> <span class="n">tllm</span><span class="o">.</span><span class="n">Response</span><span class="p">,</span>
+                         <span class="n">response</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="s2">"PostprocWorker.Output"</span><span class="p">,</span> <span class="s2">"RawResponse"</span><span class="p">,</span>
                                          <span class="n">ResponseWrapper</span><span class="p">,</span> <span class="n">ErrorResponse</span><span class="p">]):</span>
 <span class="w">        </span><span class="sd">"""Update outputs, completion state, and handoff metadata from a response.</span>
 
@@ -1836,14 +1843,11 @@ window.runMermaid = runMermaid;</script>
 
             <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">res</span><span class="p">,</span> <span class="n">PostprocWorker</span><span class="o">.</span><span class="n">SequenceOutputs</span><span class="p">):</span>
                 <span class="n">target_output</span><span class="o">.</span><span class="n">request_perf_metrics</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">request_perf_metrics</span>
-            <span class="k">if</span> <span class="ow">not</span> <span class="n">target_output</span><span class="o">.</span><span class="n">disaggregated_params</span><span class="p">:</span>
-                <span class="n">disaggregated_params</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">disaggregated_params</span>
-
-                <span class="c1"># Generation only response has no disaggregated_params attached</span>
-                <span class="k">if</span> <span class="ow">not</span> <span class="n">disaggregated_params</span><span class="p">:</span>
-                    <span class="n">disaggregated_params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">disaggregated_params</span>
-
-                <span class="n">target_output</span><span class="o">.</span><span class="n">disaggregated_params</span> <span class="o">=</span> <span class="n">disaggregated_params</span>
+            <span class="n">returned_params</span> <span class="o">=</span> <span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">disaggregated_params</span>
+                               <span class="ow">or</span> <span class="n">target_output</span><span class="o">.</span><span class="n">disaggregated_params</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">returned_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span> <span class="o">=</span> <span class="n">returned_params</span>
+            <span class="n">target_output</span><span class="o">.</span><span class="n">disaggregated_params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">disaggregated_params</span>
 
             <span class="k">if</span> <span class="n">response</span><span class="o">.</span><span class="n">metrics</span><span class="p">:</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">metrics_dict</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">metrics</span><span class="p">)</span>
@@ -1890,7 +1894,7 @@ window.runMermaid = runMermaid;</script>
                 <span class="k">return</span>  <span class="c1"># Never fall through to response.result</span>
 
             <span class="n">response_result</span> <span class="o">=</span> <span class="n">response</span><span class="o">.</span><span class="n">result</span>
-            <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">response_result</span><span class="p">,</span> <span class="s2">"_result"</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span>
+            <span class="k">if</span> <span class="n">is_wrapped_result</span><span class="p">(</span><span class="n">response_result</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span>
                     <span class="n">response_result</span><span class="o">.</span><span class="n">_result</span><span class="p">,</span> <span class="nb">bytes</span><span class="p">):</span>
                 <span class="n">response_result</span><span class="o">.</span><span class="n">deserialize</span><span class="p">()</span>
 
@@ -1953,6 +1957,16 @@ window.runMermaid = runMermaid;</script>
                         <span class="s2">"prompt_embeds"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
                     <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">existing_disagg_params</span><span class="p">,</span> <span class="s2">"prompt_embeds"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
                 <span class="p">)</span>
+
+            <span class="k">if</span> <span class="p">(</span><span class="n">mm_embedding_handles</span> <span class="o">:=</span>
+                    <span class="nb">getattr</span><span class="p">(</span><span class="n">response_result</span><span class="p">,</span> <span class="s2">"mm_embedding_handles"</span><span class="p">,</span>
+                            <span class="kc">None</span><span class="p">))</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span> <span class="ow">or</span> <span class="n">DisaggregatedParams</span><span class="p">()</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span> <span class="o">=</span> <span class="n">dataclasses</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span>
+                    <span class="n">params</span><span class="p">,</span>
+                    <span class="n">multimodal_hashes</span><span class="o">=</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"_multimodal_hashes"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                    <span class="ow">or</span> <span class="n">params</span><span class="o">.</span><span class="n">multimodal_hashes</span><span class="p">,</span>
+                    <span class="n">multimodal_embedding_handles</span><span class="o">=</span><span class="n">mm_embedding_handles</span><span class="p">)</span>
 
             <span class="n">finish_reasons</span> <span class="o">=</span> <span class="n">response_result</span><span class="o">.</span><span class="n">finish_reasons</span>
             <span class="c1"># output_token_ids = (beams, tokens). Read the attribute once: on</span>
@@ -2019,17 +2033,6 @@ window.runMermaid = runMermaid;</script>
                     <span class="n">response_result</span><span class="o">.</span><span class="n">context_logits</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_context_logits</span> <span class="o">=</span> <span class="n">context_logits</span>
 
-            <span class="k">if</span> <span class="p">(</span><span class="n">mm_embedding_handles</span> <span class="o">:=</span>
-                    <span class="nb">getattr</span><span class="p">(</span><span class="n">response_result</span><span class="p">,</span> <span class="s2">"mm_embedding_handles"</span><span class="p">,</span>
-                            <span class="kc">None</span><span class="p">))</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span><span class="o">.</span><span class="n">multimodal_embedding_handles</span> <span class="o">=</span> <span class="n">mm_embedding_handles</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span><span class="o">.</span><span class="n">multimodal_hashes</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_multimodal_hashes</span>
-                <span class="k">else</span><span class="p">:</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span> <span class="o">=</span> <span class="n">DisaggregatedParams</span><span class="p">(</span>
-                        <span class="n">multimodal_embedding_handles</span><span class="o">=</span><span class="n">mm_embedding_handles</span><span class="p">,</span>
-                        <span class="n">multimodal_hashes</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_multimodal_hashes</span><span class="p">)</span>
-
             <span class="c1"># Handle mrope handles for both:</span>
             <span class="c1"># 1. Regular mm_embedding case (disaggregated_params was just created/updated above)</span>
             <span class="c1"># 2. Prefill-only EPD requests (mm_embedding_handle is None because embeddings</span>
@@ -2039,7 +2042,8 @@ window.runMermaid = runMermaid;</script>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span> <span class="o">=</span> <span class="p">(</span>
                     <span class="n">response_result</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span><span class="p">)</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_deltas_handle</span> <span class="o">=</span> <span class="p">(</span>
-                    <span class="n">response_result</span><span class="o">.</span><span class="n">mrope_position_deltas_handle</span><span class="p">)</span>
+                    <span class="nb">getattr</span><span class="p">(</span><span class="n">response_result</span><span class="p">,</span> <span class="s2">"mrope_position_deltas_handle"</span><span class="p">,</span>
+                            <span class="kc">None</span><span class="p">))</span>
 
             <span class="c1"># Processing background errors here ASAF during generation.</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_background_error_handler</span> <span class="ow">and</span> <span class="p">(</span>
@@ -2336,7 +2340,10 @@ window.runMermaid = runMermaid;</script>
             <span class="k">return</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">abort</span><span class="p">()</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">_handle_response</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">response</span><span class="p">:</span> <span class="s2">"GenerationExecutor.Response"</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_handle_response</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">response</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="s2">"PostprocWorker.Output"</span><span class="p">,</span> <span class="s2">"RawResponse"</span><span class="p">,</span>
+                              <span class="n">ResponseWrapper</span><span class="p">,</span> <span class="n">ErrorResponse</span><span class="p">]</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">raw_response</span> <span class="o">=</span> <span class="p">(</span><span class="n">response</span><span class="o">.</span><span class="n">_response</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span>
             <span class="n">response</span><span class="p">,</span> <span class="n">ResponseWrapper</span><span class="p">)</span> <span class="k">else</span> <span class="n">response</span><span class="p">)</span>
         <span class="k">try</span><span class="p">:</span>
@@ -2559,6 +2566,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        executor (GenerationExecutor, optional): The executor that created this result. Defaults to None.</span>
 <span class="sd">    """</span>
 
+    <span class="n">_cached_prompt_logprobs</span><span class="p">:</span> <span class="n">TokenLogprobs</span> <span class="o">|</span> <span class="n">SimpleTokenLogprobs</span> <span class="o">|</span> <span class="kc">None</span>
+
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">generation_request</span><span class="p">:</span> <span class="s2">"GenerationRequest"</span><span class="p">,</span>
@@ -2585,20 +2594,19 @@ window.runMermaid = runMermaid;</script>
             <span class="s2">"GenerationExecutor"</span><span class="p">]]</span> <span class="o">=</span> <span class="n">weakref</span><span class="o">.</span><span class="n">ref</span><span class="p">(</span><span class="n">executor</span><span class="p">)</span> <span class="k">if</span> <span class="n">executor</span> <span class="k">else</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_postproc_terminal_published</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">threading</span><span class="o">.</span><span class="n">Event</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
 
-        <span class="n">mm_input</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
-            <span class="nb">getattr</span><span class="p">(</span><span class="n">generation_request</span><span class="p">,</span> <span class="s2">"multimodal_params"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
-            <span class="s2">"multimodal_input"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_multimodal_hashes</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">mm_input</span><span class="p">,</span> <span class="s2">"multimodal_hashes"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="n">mm_positions</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">mm_input</span><span class="p">,</span> <span class="s2">"multimodal_positions"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="n">mm_lengths</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">mm_input</span><span class="p">,</span> <span class="s2">"multimodal_lengths"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-        <span class="k">if</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span><span class="o">.</span><span class="n">request_type</span> <span class="o">==</span> <span class="s2">"context_only"</span>
-                <span class="ow">and</span> <span class="n">mm_positions</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+        <span class="n">params</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">generation_request</span><span class="p">,</span> <span class="s2">"multimodal_params"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="n">mm_input</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">params</span><span class="p">,</span> <span class="s2">"multimodal_input"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_multimodal_hashes</span> <span class="o">=</span> <span class="p">[</span>
+            <span class="nb">list</span><span class="p">(</span><span class="n">digest</span><span class="p">)</span> <span class="k">for</span> <span class="n">digest</span> <span class="ow">in</span> <span class="n">mm_input</span><span class="o">.</span><span class="n">multimodal_hashes</span>
+        <span class="p">]</span> <span class="k">if</span> <span class="n">mm_input</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="p">(</span><span class="n">disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="ow">and</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">request_type</span> <span class="o">==</span> <span class="s2">"context_only"</span>
+                <span class="ow">and</span> <span class="n">mm_input</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
             <span class="c1"># Seed before postprocessing workers receive the request metadata.</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span> <span class="o">=</span> <span class="n">dataclasses</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">_disaggregated_params</span><span class="p">,</span>
-                <span class="n">multimodal_positions</span><span class="o">=</span><span class="nb">list</span><span class="p">(</span><span class="n">mm_positions</span><span class="p">),</span>
-                <span class="n">multimodal_lengths</span><span class="o">=</span><span class="nb">list</span><span class="p">(</span><span class="n">mm_lengths</span><span class="p">),</span>
+                <span class="n">disaggregated_params</span><span class="p">,</span>
+                <span class="n">multimodal_positions</span><span class="o">=</span><span class="nb">list</span><span class="p">(</span><span class="n">mm_input</span><span class="o">.</span><span class="n">multimodal_positions</span><span class="p">),</span>
+                <span class="n">multimodal_lengths</span><span class="o">=</span><span class="nb">list</span><span class="p">(</span><span class="n">mm_input</span><span class="o">.</span><span class="n">multimodal_lengths</span><span class="p">),</span>
             <span class="p">)</span>
 
     <span class="nd">@property</span>
@@ -2833,9 +2841,9 @@ window.runMermaid = runMermaid;</script>
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../../../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../../../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../../../../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../../../../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -2907,9 +2915,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       

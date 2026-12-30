@@ -25,9 +25,9 @@
     </style>
   </noscript>
   
-  <!-- Loaded before other Sphinx assets -->
-  <link href="../../../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
-<link href="../../../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+  
+  <link href="../../../_static/styles/theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
+<link href="../../../_static/styles/pydata-sphinx-theme.css?digest=366ec14ee10bffa6bf17" rel=stylesheet>
 
     <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../../_static/styles/nvidia-sphinx-theme.css?v=933278ad" />
@@ -37,11 +37,11 @@
     <link rel="stylesheet" type="text/css" href="../../../_static/config_selector.css?v=4351f35f" />
     <link rel="stylesheet" type="text/css" href="../../../_static/custom.css?v=19d20f17" />
   
-  <!-- So that users can add custom icons -->
-  <script defer src="../../../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
-  <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
-<link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
+  
+  <script defer src="../../../_static/scripts/fontawesome.js?digest=366ec14ee10bffa6bf17"></script>
+  
+  <link rel=preload as=script href="../../../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17">
+<link rel=preload as=script href="../../../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17">
 
 
 
@@ -416,9 +416,9 @@ window.addEventListener("load", load);
 window.runMermaid = runMermaid;</script>
     <script>DOCUMENTATION_OPTIONS.pagename = '_modules/tensorrt_llm/llmapi/llm';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.26.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612230007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc9.dev202612300007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -433,7 +433,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc9.dev202612230007" />
+  <meta name="docsearch:version" content="1.4.0rc9.dev202612300007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -460,7 +460,8 @@ window.runMermaid = runMermaid;</script>
   
   
   
-  <dialog id="pst-search-dialog">
+  
+  <dialog id="pst-search-dialog" tabindex="-1">
     
 <form class="bd-search d-flex align-items-center"
       action="../../../search.html"
@@ -475,7 +476,7 @@ window.runMermaid = runMermaid;</script>
          autocorrect="off"
          autocapitalize="off"
          spellcheck="false"/>
-  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+  <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
 </form>
   </dialog>
 
@@ -534,15 +535,15 @@ window.runMermaid = runMermaid;</script>
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-2"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-2"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-2">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
       
@@ -554,10 +555,10 @@ window.runMermaid = runMermaid;</script>
         <div class="navbar-item navbar-persistent--container">
           
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
         </div>
       
@@ -584,10 +585,10 @@ window.runMermaid = runMermaid;</script>
   
     <div class="navbar-persistent--mobile">
 
-<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+<button type="button" class="btn search-button-field search-button__button pst-js-only" title="Search" aria-keyshortcuts="Control+K" data-bs-placement="bottom" data-bs-toggle="tooltip">
  <i class="fa-solid fa-magnifying-glass"></i>
  <span class="search-button__default-text">Search</span>
- <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+ <span class="search-button__kbd-shortcut" aria-hidden="true"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
 </button>
     </div>
   
@@ -651,15 +652,15 @@ window.runMermaid = runMermaid;</script>
     data-bs-toggle="dropdown"
     aria-haspopup="listbox"
     aria-controls="pst-version-switcher-list-3"
-    aria-label="Version switcher list"
+    aria-label="Documentation version: Choose version"
   >
-    Choose version  <!-- this text may get changed later by javascript -->
+    Choose version  <!-- this text may get changed later by JavaScript -->
     <span class="caret"></span>
   </button>
   <div id="pst-version-switcher-list-3"
     class="version-switcher__menu dropdown-menu list-group-flush py-0"
     role="listbox" aria-labelledby="pst-version-switcher-button-3">
-    <!-- dropdown will be populated by javascript on page load -->
+    <!-- dropdown will be populated by JavaScript on page load -->
   </div>
 </div></div>
           
@@ -758,7 +759,7 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../examples/dynamo_k8s_example.html">Dynamo K8s Example</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../../deployment-guide/index.html">Model Recipes</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Beam baseline serving</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-beam-on-trtllm.html">Deployment Guide for Beam on TensorRT LLM</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-nemotron-3-on-trtllm.html">Deployment Guide for Nemotron v3 (Ultra &amp; Super) on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-gpt-oss-on-trtllm.html">Deployment Guide for GPT-OSS on TensorRT-LLM - Blackwell Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-musespark-open-on-trtllm.html">Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell</a></li>
@@ -899,6 +900,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/multi-modality.html">Multimodal Support in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/prompt-embeds.html">Prompt Embeddings</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/overlap-scheduler.html">Overlap Scheduler</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../features/host-completion-events.html">Host Waits on GPU Work</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/paged-attention-ifb-scheduler.html">Paged Attention, IFB, and Request Scheduling</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/parallel-strategy.html">Parallelism in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../features/quantization.html">Quantization</a></li>
@@ -938,6 +940,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/perf-analysis.html">Performance Analysis</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/profiler-metadata.html">Shared profiler metadata contract</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/kv-transfer-profiler.html">Correlated KV transfer profiler events</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/nccl-profiler-metadata.html">NCCL operation tracing</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../developer-guide/perf-benchmarking.html">TensorRT LLM Benchmarking</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../../developer-guide/moe-perf-guide.html">MoE Performance Guide</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1103,7 +1106,6 @@ window.runMermaid = runMermaid;</script>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">mpi_disabled</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.checkpoint_format</span><span class="w"> </span><span class="kn">import</span> <span class="n">CheckpointFormat</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.multimodal</span><span class="w"> </span><span class="kn">import</span> <span class="n">MultimodalParams</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.multimodal_data</span><span class="w"> </span><span class="kn">import</span> <span class="n">MEDIA_MODALITIES</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.inputs.registry</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">BaseMultimodalInputProcessor</span><span class="p">,</span>
                                           <span class="n">InputProcessor</span><span class="p">,</span> <span class="n">_mm_data_to_counts</span><span class="p">,</span>
@@ -1135,6 +1137,8 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..inputs</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">GenerationInputs</span><span class="p">,</span> <span class="n">PromptInputs</span><span class="p">,</span> <span class="n">TokensPrompt</span><span class="p">,</span>
                       <span class="n">create_input_processor</span><span class="p">,</span> <span class="n">create_input_processor_with_hash</span><span class="p">,</span>
                       <span class="n">maybe_compute_mm_embed_cumsum</span><span class="p">,</span> <span class="n">prompt_inputs</span><span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">..inputs.multimodal</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">MultimodalParams</span><span class="p">,</span> <span class="n">_conflicting_mm_field</span><span class="p">,</span>
+                                 <span class="n">_validate_multimodal_run_order</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..inputs.prompt_embeds</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">PrebuiltPromptEmbeds</span><span class="p">,</span> <span class="n">PromptEmbeds</span><span class="p">,</span>
                                     <span class="n">build_prompt_embeds</span><span class="p">,</span> <span class="n">multimodal_item_spans</span><span class="p">,</span>
                                     <span class="n">multimodal_run_spans</span><span class="p">,</span> <span class="n">remap_prompt_embeds</span><span class="p">)</span>
@@ -1156,6 +1160,14 @@ window.runMermaid = runMermaid;</script>
 <span class="c1"># TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.utils</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">append_docstring</span><span class="p">,</span> <span class="n">exception_handler</span><span class="p">,</span> <span class="n">logger_debug</span><span class="p">,</span>
                     <span class="n">set_api_status</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_has_mm_handoff</span><span class="p">(</span><span class="n">handoff</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">DisaggregatedParams</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">return</span> <span class="n">handoff</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span>
+        <span class="n">handoff</span><span class="o">.</span><span class="n">multimodal_embedding_handles</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">or</span> <span class="n">handoff</span><span class="o">.</span><span class="n">multimodal_input_layout</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">or</span> <span class="n">handoff</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">or</span> <span class="n">handoff</span><span class="o">.</span><span class="n">mrope_position_deltas_handle</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_handoff_exports</span><span class="p">(</span>
@@ -1182,7 +1194,6 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    receive their own release while an export shared across both views is</span>
 <span class="sd">    released once.</span>
 <span class="sd">    """</span>
-    <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._torch.shared_tensor</span><span class="w"> </span><span class="kn">import</span> <span class="n">SharedTensorContainer</span>
     <span class="n">detached</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
     <span class="k">if</span> <span class="n">multimodal_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">try</span><span class="p">:</span>
@@ -1190,16 +1201,18 @@ window.runMermaid = runMermaid;</script>
         <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
             <span class="n">logger</span><span class="o">.</span><span class="n">error</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"Failed to detach unsubmitted request exports: </span><span class="si">{</span><span class="n">error</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-    <span class="n">unmatched</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">detached</span><span class="p">)</span>
-    <span class="n">handles</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">detached</span><span class="p">)</span>
-    <span class="k">for</span> <span class="n">handle</span> <span class="ow">in</span> <span class="n">_handoff_exports</span><span class="p">(</span><span class="n">handoff</span><span class="p">):</span>
-        <span class="k">for</span> <span class="n">idx</span><span class="p">,</span> <span class="n">owned</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">unmatched</span><span class="p">):</span>
-            <span class="k">if</span> <span class="n">handle</span> <span class="ow">is</span> <span class="n">owned</span> <span class="ow">or</span> <span class="n">handle</span> <span class="o">==</span> <span class="n">owned</span><span class="p">:</span>
-                <span class="n">unmatched</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">idx</span><span class="p">)</span>
-                <span class="k">break</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">handles</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">handle</span><span class="p">)</span>
+    <span class="n">_release_unused_exports</span><span class="p">(</span><span class="n">detached</span><span class="p">,</span> <span class="p">[])</span>
+    <span class="n">_release_unused_exports</span><span class="p">(</span><span class="n">_handoff_exports</span><span class="p">(</span><span class="n">handoff</span><span class="p">),</span> <span class="n">detached</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_release_unused_exports</span><span class="p">(</span><span class="n">handles</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]],</span>
+                            <span class="n">retained</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Match aliases one for one. Independent exports can have equal descriptors."""</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._torch.shared_tensor</span><span class="w"> </span><span class="kn">import</span> <span class="n">SharedTensorContainer</span>
     <span class="k">for</span> <span class="n">handle</span> <span class="ow">in</span> <span class="n">handles</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">handle</span> <span class="ow">in</span> <span class="n">retained</span><span class="p">:</span>
+            <span class="n">retained</span><span class="o">.</span><span class="n">remove</span><span class="p">(</span><span class="n">handle</span><span class="p">)</span>
+            <span class="k">continue</span>
         <span class="k">try</span><span class="p">:</span>
             <span class="n">SharedTensorContainer</span><span class="o">.</span><span class="n">release_dict</span><span class="p">(</span><span class="n">handle</span><span class="p">)</span>
         <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">error</span><span class="p">:</span>
@@ -1404,8 +1417,8 @@ window.runMermaid = runMermaid;</script>
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_place_prompt_embeds</span><span class="p">(</span>
         <span class="n">prompt_embeds</span><span class="p">:</span> <span class="n">PromptEmbeds</span><span class="p">,</span> <span class="n">original_ids</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span>
-        <span class="n">expanded_ids</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span>
-        <span class="n">multimodal_params</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">MultimodalParams</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">PromptEmbeds</span><span class="p">:</span>
+        <span class="n">expanded_ids</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span> <span class="n">multimodal_params</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">MultimodalParams</span><span class="p">],</span>
+        <span class="n">disaggregated_params</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">DisaggregatedParams</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">PromptEmbeds</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Move the positions from ``original_ids`` onto ``expanded_ids``.</span>
 
 <span class="sd">    ``original_ids`` are a copy of the submitted ids, taken before input</span>
@@ -1423,6 +1436,9 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"truncate_prompt_tokens); pass the final ids instead."</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">prompt_embeds</span>
     <span class="n">multimodal_input</span> <span class="o">=</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_input</span>
+    <span class="k">if</span> <span class="p">(</span><span class="n">multimodal_input</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+            <span class="ow">and</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">request_type</span> <span class="o">!=</span> <span class="s2">"generation_only"</span><span class="p">):</span>
+        <span class="n">multimodal_input</span> <span class="o">=</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">multimodal_input_layout</span>
     <span class="n">spans</span> <span class="o">=</span> <span class="p">((</span><span class="n">multimodal_item_spans</span><span class="p">(</span><span class="n">multimodal_input</span><span class="p">),</span>
               <span class="n">multimodal_run_spans</span><span class="p">(</span><span class="n">multimodal_input</span><span class="p">))</span>
              <span class="k">if</span> <span class="n">multimodal_input</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">([],</span> <span class="p">[]))</span>
@@ -2128,6 +2144,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">cache_salt</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">priority</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">DEFAULT_REQUEST_PRIORITY</span><span class="p">,</span>
         <span class="n">kv_hints</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">KvHintsInput</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">_keep_prompt_int32</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">RequestOutput</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Generate output for the given prompt in the asynchronous mode.</span>
 <span class="sd">        Asynchronous generation accepts single prompt only.</span>
@@ -2187,40 +2204,56 @@ window.runMermaid = runMermaid;</script>
                 <span class="n">inputs</span><span class="p">,</span> <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_split_prompt_embeds</span><span class="p">(</span><span class="n">inputs</span><span class="p">)</span>
                 <span class="c1"># Rows index these ids; a processor may edit the list in place.</span>
                 <span class="n">submitted_ids</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">inputs</span><span class="p">[</span><span class="s2">"prompt_token_ids"</span><span class="p">])</span>
+            <span class="k">elif</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="n">PreprocessedInputs</span><span class="p">)</span>
+                  <span class="ow">and</span> <span class="n">inputs</span><span class="o">.</span><span class="n">prompt_embeds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+                <span class="n">_check_prompt_embeds_execution_mode</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span>
+                <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="n">_resnapshot_prompt_embeds</span><span class="p">(</span>
+                    <span class="n">inputs</span><span class="o">.</span><span class="n">prompt_embeds</span><span class="p">,</span> <span class="n">inputs</span><span class="o">.</span><span class="n">prompt_token_ids</span><span class="p">)</span>
+                <span class="n">submitted_ids</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">inputs</span><span class="o">.</span><span class="n">prompt_token_ids</span><span class="p">)</span>
 
-            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="n">PreprocessedInputs</span><span class="p">):</span>
+            <span class="k">if</span> <span class="p">(</span><span class="ow">not</span> <span class="n">is_gen_only</span> <span class="ow">and</span> <span class="n">disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">multimodal_embedding_handles</span>
+                    <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">multimodal_input_layout</span> <span class="ow">is</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="n">multimodal_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">embeddings</span> <span class="ow">is</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">item_metadata</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+                <span class="c1"># Without an encoder layout, the expanded IDs cannot reconstruct</span>
+                <span class="c1"># the original prompt. Use the prepared media and their positions.</span>
+                <span class="n">unused</span> <span class="o">=</span> <span class="n">_handoff_exports</span><span class="p">(</span><span class="n">disaggregated_params</span><span class="p">)</span>
+                <span class="n">mm_input</span> <span class="o">=</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_input</span>
+                <span class="n">disaggregated_params</span> <span class="o">=</span> <span class="n">replace</span><span class="p">(</span>
+                    <span class="n">disaggregated_params</span><span class="p">,</span>
+                    <span class="n">multimodal_hashes</span><span class="o">=</span><span class="n">mm_input</span><span class="o">.</span><span class="n">multimodal_hashes</span>
+                    <span class="k">if</span> <span class="n">mm_input</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
+                    <span class="n">multimodal_embedding_handles</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+                    <span class="n">mrope_position_ids_handle</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+                    <span class="n">mrope_position_deltas_handle</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
+                <span class="n">mrope</span> <span class="o">=</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_data</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"mrope_config"</span><span class="p">)</span>
+                <span class="n">_release_unused_exports</span><span class="p">(</span><span class="n">unused</span><span class="p">,</span> <span class="nb">list</span><span class="p">((</span><span class="n">mrope</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">values</span><span class="p">()))</span>
+
+            <span class="k">if</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="n">PreprocessedInputs</span><span class="p">)</span>
+                    <span class="ow">and</span> <span class="n">inputs</span><span class="o">.</span><span class="n">encoder_input_token_ids</span> <span class="ow">is</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="p">(</span><span class="n">is_gen_only</span> <span class="ow">or</span>
+                         <span class="p">(</span><span class="n">disaggregated_params</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span>
+                          <span class="p">(</span><span class="n">prompt_embeds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                           <span class="ow">or</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="o">.</span><span class="n">prompt_token_ids</span><span class="p">,</span> <span class="nb">list</span><span class="p">))))):</span>
                 <span class="n">prompt_token_ids</span> <span class="o">=</span> <span class="n">inputs</span><span class="o">.</span><span class="n">prompt_token_ids</span>
                 <span class="n">prompt</span> <span class="o">=</span> <span class="kc">None</span>
-                <span class="k">if</span> <span class="n">inputs</span><span class="o">.</span><span class="n">prompt_embeds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                    <span class="n">_check_prompt_embeds_execution_mode</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span>
-                    <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="n">_resnapshot_prompt_embeds</span><span class="p">(</span>
-                        <span class="n">inputs</span><span class="o">.</span><span class="n">prompt_embeds</span><span class="p">,</span> <span class="n">prompt_token_ids</span><span class="p">)</span>
-                    <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="n">_place_prompt_embeds</span><span class="p">(</span>
-                        <span class="n">prompt_embeds</span><span class="p">,</span> <span class="n">prompt_token_ids</span><span class="p">,</span> <span class="n">prompt_token_ids</span><span class="p">,</span>
-                        <span class="n">multimodal_params</span><span class="p">)</span>
+                <span class="n">encoder_input_token_ids</span> <span class="o">=</span> <span class="kc">None</span>
                 <span class="k">if</span> <span class="n">multimodal_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">_validate_prepared_media</span><span class="p">(</span><span class="n">multimodal_params</span><span class="p">)</span>
-                <span class="n">preprocessed_encoder_input_token_ids</span> <span class="o">=</span> <span class="n">inputs</span><span class="o">.</span><span class="n">encoder_input_token_ids</span>
-                <span class="k">if</span> <span class="n">preprocessed_encoder_input_token_ids</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                    <span class="n">preprocessed_encoder_input_token_ids</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize_token_ids</span><span class="p">(</span>
-                        <span class="n">preprocessed_encoder_input_token_ids</span><span class="p">,</span>
-                        <span class="s2">"inputs.encoder_input_token_ids"</span><span class="p">)</span>
-                <span class="n">encoder_input_token_ids</span> <span class="o">=</span> <span class="n">preprocessed_encoder_input_token_ids</span>
-                <span class="k">if</span> <span class="p">(</span><span class="n">encoder_input_token_ids</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-                        <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_encoder_decoder_model</span><span class="p">()):</span>
-                    <span class="n">prompt_token_ids</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_decoder_prompt_token_ids</span><span class="p">(</span>
-                        <span class="n">sampling_params</span><span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="p">(</span><span class="n">prompt_token_ids</span><span class="p">,</span> <span class="n">prompt</span><span class="p">,</span> <span class="n">multimodal_params</span><span class="p">,</span>
                  <span class="n">encoder_input_token_ids</span><span class="p">)</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_preprocess</span><span class="p">(</span>
-                     <span class="n">inputs</span><span class="p">,</span>
-                     <span class="n">sampling_params</span><span class="p">,</span>
-                     <span class="n">disaggregated_params</span><span class="p">,</span>
-                 <span class="p">)</span>
-                <span class="k">if</span> <span class="n">prompt_embeds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                    <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="n">_place_prompt_embeds</span><span class="p">(</span>
-                        <span class="n">prompt_embeds</span><span class="p">,</span> <span class="n">submitted_ids</span><span class="p">,</span> <span class="n">prompt_token_ids</span><span class="p">,</span>
-                        <span class="n">multimodal_params</span><span class="p">)</span>
+                     <span class="n">inputs</span><span class="p">,</span> <span class="n">sampling_params</span><span class="p">,</span> <span class="n">disaggregated_params</span><span class="p">)</span>
+
+            <span class="k">if</span> <span class="n">prompt_embeds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="n">_place_prompt_embeds</span><span class="p">(</span><span class="n">prompt_embeds</span><span class="p">,</span>
+                                                     <span class="n">submitted_ids</span><span class="p">,</span>
+                                                     <span class="n">prompt_token_ids</span><span class="p">,</span>
+                                                     <span class="n">multimodal_params</span><span class="p">,</span>
+                                                     <span class="n">disaggregated_params</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">is_gen_only</span> <span class="ow">and</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">prompt_embeds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="c1"># The context result carries the identity; resent rows must match</span>
                 <span class="c1"># it, and the worker gets only the identity.</span>
@@ -2260,8 +2293,13 @@ window.runMermaid = runMermaid;</script>
                         <span class="p">)</span>
 
             <span class="k">if</span> <span class="p">(</span><span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">mm_encoder_only</span>
-                    <span class="ow">and</span> <span class="n">disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span>
-                    <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">multimodal_input_layout</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+                    <span class="ow">and</span> <span class="n">disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">multimodal_input_layout</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="p">(</span><span class="n">is_gen_only</span> <span class="ow">or</span>
+                         <span class="p">(</span><span class="n">multimodal_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span>
+                          <span class="p">(</span><span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_input</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                           <span class="ow">or</span> <span class="s2">"multimodal_embedding"</span>
+                           <span class="ow">in</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_data</span><span class="p">)))):</span>
                 <span class="n">disaggregated_params</span> <span class="o">=</span> <span class="n">replace</span><span class="p">(</span><span class="n">disaggregated_params</span><span class="p">,</span>
                                                <span class="n">multimodal_input_layout</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
 
@@ -2286,6 +2324,9 @@ window.runMermaid = runMermaid;</script>
                 <span class="n">_postproc_params</span><span class="o">.</span><span class="n">postproc_args</span><span class="o">.</span><span class="n">num_prompt_tokens</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span>
                     <span class="n">prompt_token_ids</span><span class="p">)</span>
         <span class="k">except</span> <span class="ne">BaseException</span><span class="p">:</span>
+            <span class="k">if</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="n">PreprocessedInputs</span><span class="p">)</span>
+                    <span class="ow">and</span> <span class="n">inputs</span><span class="o">.</span><span class="n">prompt_embeds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+                <span class="n">multimodal_params</span> <span class="o">=</span> <span class="n">inputs</span><span class="o">.</span><span class="n">multimodal_params</span>
             <span class="n">_release_unsubmitted_exports</span><span class="p">(</span><span class="n">multimodal_params</span><span class="p">,</span>
                                          <span class="n">disaggregated_params</span><span class="p">)</span>
             <span class="k">raise</span>
@@ -2308,6 +2349,7 @@ window.runMermaid = runMermaid;</script>
             <span class="n">priority</span><span class="o">=</span><span class="n">priority</span><span class="p">,</span>
             <span class="n">kv_hints</span><span class="o">=</span><span class="n">kv_hints</span><span class="p">,</span>
             <span class="n">prompt_embeds</span><span class="o">=</span><span class="n">prompt_embeds</span><span class="p">,</span>
+            <span class="n">keep_prompt_int32</span><span class="o">=</span><span class="n">_keep_prompt_int32</span><span class="p">,</span>
         <span class="p">)</span>
 
         <span class="k">if</span> <span class="n">sampling_params</span><span class="o">.</span><span class="n">return_perf_metrics</span><span class="p">:</span>
@@ -2385,7 +2427,7 @@ window.runMermaid = runMermaid;</script>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_preprocess</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
-        <span class="n">inputs</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PromptInputs</span><span class="p">],</span>
+        <span class="n">inputs</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="n">PromptInputs</span><span class="p">,</span> <span class="n">PreprocessedInputs</span><span class="p">]],</span>
         <span class="n">sampling_params</span><span class="p">:</span> <span class="n">SamplingParams</span><span class="p">,</span>
         <span class="n">disaggregated_params</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">DisaggregatedParams</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">],</span> <span class="n">Optional</span><span class="p">[</span><span class="n">MultimodalParams</span><span class="p">],</span>
@@ -2398,7 +2440,20 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Returns:</span>
 <span class="sd">            `(prompt_token_ids, prompt, multimodal_params, encoder_input_token_ids)`</span>
 <span class="sd">        """</span>
-        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="n">has_mm_handoff</span> <span class="o">=</span> <span class="n">_has_mm_handoff</span><span class="p">(</span><span class="n">disaggregated_params</span><span class="p">)</span>
+        <span class="n">prepared</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="n">PreprocessedInputs</span><span class="p">):</span>
+            <span class="n">prepared</span> <span class="o">=</span> <span class="n">inputs</span>
+            <span class="k">if</span> <span class="n">prepared</span><span class="o">.</span><span class="n">multimodal_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_validate_prepared_media</span><span class="p">(</span><span class="n">prepared</span><span class="o">.</span><span class="n">multimodal_params</span><span class="p">)</span>
+            <span class="n">inputs</span> <span class="o">=</span> <span class="n">prepared</span><span class="o">.</span><span class="n">prompt_token_ids</span>
+            <span class="k">if</span> <span class="n">prepared</span><span class="o">.</span><span class="n">multimodal_params</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">has_mm_handoff</span><span class="p">:</span>
+                <span class="c1"># Keep flat arrays intact for the executor's int32 buffer.</span>
+                <span class="n">inputs</span> <span class="o">=</span> <span class="n">TokensPrompt</span><span class="p">(</span><span class="n">prompt_token_ids</span><span class="o">=</span><span class="n">inputs</span><span class="p">)</span>
+            <span class="k">elif</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
+                <span class="n">inputs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize_token_ids</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span>
+                                                   <span class="s2">"inputs.prompt_token_ids"</span><span class="p">)</span>
+        <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
             <span class="n">inputs</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_copy_prompt_inputs</span><span class="p">(</span><span class="n">inputs</span><span class="p">)</span>
             <span class="k">if</span> <span class="s2">"encoder_inputs"</span> <span class="ow">in</span> <span class="n">inputs</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
@@ -2426,7 +2481,8 @@ window.runMermaid = runMermaid;</script>
                 <span class="sa">f</span><span class="s2">"The inputs must be type str or list of int, but got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">inputs</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
             <span class="p">)</span>
 
-        <span class="n">inputs</span> <span class="o">=</span> <span class="n">prompt_inputs</span><span class="p">(</span><span class="n">inputs</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">prepared</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+            <span class="n">inputs</span> <span class="o">=</span> <span class="n">prompt_inputs</span><span class="p">(</span><span class="n">inputs</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="s2">"multi_item_part_lens"</span> <span class="ow">in</span> <span class="n">inputs</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
@@ -2443,15 +2499,32 @@ window.runMermaid = runMermaid;</script>
         <span class="n">is_gen_only</span> <span class="o">=</span> <span class="p">(</span><span class="n">disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span>
                        <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">request_type</span> <span class="o">==</span> <span class="s2">"generation_only"</span><span class="p">)</span>
 
+        <span class="k">if</span> <span class="p">(</span><span class="ow">not</span> <span class="n">is_gen_only</span>
+                <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"prompt_token_ids"</span><span class="p">),</span> <span class="nb">tuple</span><span class="p">)</span> <span class="ow">and</span>
+            <span class="p">(</span><span class="n">has_mm_handoff</span> <span class="ow">or</span> <span class="n">inputs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"multi_modal_data"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+             <span class="ow">or</span> <span class="n">inputs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"multi_modal_embeddings"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)):</span>
+            <span class="n">inputs</span><span class="p">[</span><span class="s2">"prompt_token_ids"</span><span class="p">]</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">inputs</span><span class="p">[</span><span class="s2">"prompt_token_ids"</span><span class="p">])</span>
+        <span class="k">if</span> <span class="n">is_gen_only</span> <span class="ow">and</span> <span class="n">is_mm_disagg</span> <span class="ow">and</span> <span class="n">prepared</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"Generation-only mode should not need multimodal parameters"</span><span class="p">)</span>
+
         <span class="n">multimodal_params</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="n">prompt</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="c1"># Only exports created here are released here; borrowed handoff</span>
         <span class="c1"># exports stay with the caller's cleanup.</span>
         <span class="n">owns_exports</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="n">export_handles</span> <span class="o">=</span> <span class="kc">False</span>
 
+        <span class="c1"># Prepared inputs skip the processor unless prefill needs encoder handles.</span>
+        <span class="k">if</span> <span class="n">prepared</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span>
+                <span class="n">is_gen_only</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">is_mm_disagg</span> <span class="ow">or</span>
+            <span class="p">(</span><span class="n">prepared</span><span class="o">.</span><span class="n">multimodal_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="s2">"multimodal_embedding"</span>
+             <span class="ow">in</span> <span class="n">prepared</span><span class="o">.</span><span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_data</span><span class="p">)):</span>
+            <span class="n">prompt_token_ids</span> <span class="o">=</span> <span class="n">inputs</span><span class="p">[</span><span class="s2">"prompt_token_ids"</span><span class="p">]</span>
+            <span class="n">multimodal_params</span> <span class="o">=</span> <span class="n">prepared</span><span class="o">.</span><span class="n">multimodal_params</span>
         <span class="c1"># This branch is applicable for Encode --&gt; Prefill handoff scenario,</span>
         <span class="c1"># in E/P/D/ and E/PD settings. Prefill worker executes this code path.</span>
-        <span class="k">if</span> <span class="n">is_mm_disagg</span><span class="p">:</span>
+        <span class="k">elif</span> <span class="n">disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">is_mm_disagg</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">is_gen_only</span><span class="p">:</span>
             <span class="n">build_prefill_inputs</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">input_processor</span><span class="p">,</span> <span class="s2">"build_disagg_prefill_multimodal_inputs"</span><span class="p">,</span>
                 <span class="kc">None</span><span class="p">)</span>
@@ -2474,39 +2547,57 @@ window.runMermaid = runMermaid;</script>
                 <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                     <span class="s2">"build_disagg_prefill_multimodal_inputs must return "</span>
                     <span class="s2">"(prompt_token_ids, MultimodalParams)"</span><span class="p">)</span>
+            <span class="n">mm_input</span> <span class="o">=</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_input</span>
+            <span class="n">uuids</span> <span class="o">=</span> <span class="n">inputs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"multi_modal_uuids"</span><span class="p">)</span>
+            <span class="n">local</span> <span class="o">=</span> <span class="n">prepared</span><span class="o">.</span><span class="n">multimodal_params</span> <span class="k">if</span> <span class="n">prepared</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">mm_input</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">local</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="n">local</span><span class="o">.</span><span class="n">multimodal_input</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+                <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_input</span> <span class="o">=</span> <span class="n">replace</span><span class="p">(</span>
+                    <span class="n">mm_input</span><span class="p">,</span>
+                    <span class="n">multimodal_uuids</span><span class="o">=</span><span class="n">local</span><span class="o">.</span><span class="n">multimodal_input</span><span class="o">.</span><span class="n">multimodal_uuids</span><span class="p">)</span>
+            <span class="k">elif</span> <span class="n">mm_input</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">uuids</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="ow">and</span> <span class="n">uuids</span><span class="p">:</span>
+                <span class="c1"># The encoder supplies the digests. Local UUIDs label cache events.</span>
+                <span class="n">refs</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">get_item_layout</span><span class="p">()</span>
+                <span class="n">labels</span> <span class="o">=</span> <span class="p">{</span>
+                    <span class="p">(</span><span class="n">modality</span><span class="p">,</span> <span class="n">i</span><span class="p">):</span> <span class="n">uuid</span>
+                    <span class="k">for</span> <span class="n">modality</span><span class="p">,</span> <span class="n">values</span> <span class="ow">in</span> <span class="n">uuids</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+                    <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">uuid</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span>
+                        <span class="n">values</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">values</span><span class="p">,</span> <span class="nb">list</span><span class="p">)</span> <span class="k">else</span> <span class="p">[</span><span class="n">values</span><span class="p">])</span>
+                    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">uuid</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span>
+                <span class="p">}</span>
+                <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_input</span> <span class="o">=</span> <span class="n">replace</span><span class="p">(</span>
+                    <span class="n">mm_input</span><span class="p">,</span>
+                    <span class="n">multimodal_uuids</span><span class="o">=</span><span class="p">[</span><span class="n">labels</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">ref</span><span class="p">)</span> <span class="k">for</span> <span class="n">ref</span> <span class="ow">in</span> <span class="n">refs</span><span class="p">])</span>
             <span class="n">prompt</span> <span class="o">=</span> <span class="n">inputs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"prompt"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">is_gen_only</span><span class="p">:</span>
-                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                    <span class="s2">"Generation-only mode should not need multimodal parameters"</span>
-                <span class="p">)</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="c1"># BaseWorker resolves embedding handles to local tensor views.</span>
-                <span class="n">multimodal_data</span> <span class="o">=</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_data</span>
-                <span class="k">if</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                    <span class="k">if</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_deltas_handle</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-                        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                            <span class="s2">"mRoPE position IDs require position deltas"</span><span class="p">)</span>
-                    <span class="n">shape</span> <span class="o">=</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span><span class="p">[</span>
-                        <span class="s2">"tensor_size"</span><span class="p">]</span>
-                    <span class="k">if</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">shape</span><span class="p">)</span> <span class="o">!=</span> <span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="nb">len</span><span class="p">(</span><span class="n">prompt_token_ids</span><span class="p">)):</span>
-                        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                            <span class="sa">f</span><span class="s2">"Encoder mRoPE shape </span><span class="si">{</span><span class="n">shape</span><span class="si">}</span><span class="s2"> does not match prefill prompt "</span>
-                            <span class="sa">f</span><span class="s2">"length </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">prompt_token_ids</span><span class="p">)</span><span class="si">}</span><span class="s2">; preserve the encoder prompt layout"</span>
-                        <span class="p">)</span>
-                    <span class="n">mrope_config</span> <span class="o">=</span> <span class="p">{}</span>
-                    <span class="n">mrope_config</span><span class="p">[</span>
-                        <span class="s2">"mrope_position_ids"</span><span class="p">]</span> <span class="o">=</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span>
-                    <span class="n">mrope_config</span><span class="p">[</span>
-                        <span class="s2">"mrope_position_deltas"</span><span class="p">]</span> <span class="o">=</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_deltas_handle</span>
-                    <span class="n">multimodal_data</span><span class="p">[</span><span class="s2">"mrope_config"</span><span class="p">]</span> <span class="o">=</span> <span class="n">mrope_config</span>
-                <span class="c1"># Backfill multimodal_embed_mask_cumsum so downstream chunked-prefill</span>
-                <span class="c1"># logic can slice the pre-computed embeddings correctly.</span>
-                <span class="n">maybe_compute_mm_embed_cumsum</span><span class="p">(</span>
-                    <span class="n">prompt_token_ids</span><span class="p">,</span> <span class="p">{</span><span class="s2">"multimodal_data"</span><span class="p">:</span> <span class="n">multimodal_data</span><span class="p">},</span>
-                    <span class="n">cast</span><span class="p">(</span><span class="n">BaseMultimodalInputProcessor</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">input_processor</span><span class="p">))</span>
+            <span class="c1"># BaseWorker resolves embedding handles to local tensor views.</span>
+            <span class="n">multimodal_data</span> <span class="o">=</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_data</span>
+            <span class="k">if</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_deltas_handle</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                        <span class="s2">"mRoPE position IDs require position deltas"</span><span class="p">)</span>
+                <span class="n">shape</span> <span class="o">=</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span><span class="p">[</span>
+                    <span class="s2">"tensor_size"</span><span class="p">]</span>
+                <span class="k">if</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">shape</span><span class="p">)</span> <span class="o">!=</span> <span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="nb">len</span><span class="p">(</span><span class="n">prompt_token_ids</span><span class="p">)):</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                        <span class="sa">f</span><span class="s2">"Encoder mRoPE shape </span><span class="si">{</span><span class="n">shape</span><span class="si">}</span><span class="s2"> does not match prefill prompt "</span>
+                        <span class="sa">f</span><span class="s2">"length </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">prompt_token_ids</span><span class="p">)</span><span class="si">}</span><span class="s2">; preserve the encoder prompt layout"</span>
+                    <span class="p">)</span>
+                <span class="n">mrope_config</span> <span class="o">=</span> <span class="p">{}</span>
+                <span class="n">mrope_config</span><span class="p">[</span>
+                    <span class="s2">"mrope_position_ids"</span><span class="p">]</span> <span class="o">=</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span>
+                <span class="n">mrope_config</span><span class="p">[</span>
+                    <span class="s2">"mrope_position_deltas"</span><span class="p">]</span> <span class="o">=</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_deltas_handle</span>
+                <span class="n">multimodal_data</span><span class="p">[</span><span class="s2">"mrope_config"</span><span class="p">]</span> <span class="o">=</span> <span class="n">mrope_config</span>
+            <span class="c1"># Backfill multimodal_embed_mask_cumsum so downstream chunked-prefill</span>
+            <span class="c1"># logic can slice the pre-computed embeddings correctly.</span>
+            <span class="n">maybe_compute_mm_embed_cumsum</span><span class="p">(</span>
+                <span class="n">prompt_token_ids</span><span class="p">,</span> <span class="p">{</span><span class="s2">"multimodal_data"</span><span class="p">:</span> <span class="n">multimodal_data</span><span class="p">},</span>
+                <span class="n">cast</span><span class="p">(</span><span class="n">BaseMultimodalInputProcessor</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">input_processor</span><span class="p">))</span>
         <span class="c1"># This condition is to ensure that this branch is not hit for models that expand</span>
         <span class="c1"># placeholder token IDs with MM data.</span>
         <span class="k">elif</span> <span class="p">(</span><span class="s2">"prompt_token_ids"</span> <span class="ow">in</span> <span class="n">inputs</span>
+              <span class="ow">and</span> <span class="p">(</span><span class="ow">not</span> <span class="n">has_mm_handoff</span> <span class="ow">or</span> <span class="n">is_gen_only</span>
+                   <span class="ow">or</span> <span class="n">inputs</span><span class="p">[</span><span class="s2">"prompt_token_ids"</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
               <span class="ow">and</span> <span class="n">inputs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"multi_modal_data"</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span>
               <span class="ow">and</span> <span class="n">inputs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"multi_modal_embeddings"</span><span class="p">)</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">):</span>
             <span class="n">prompt_token_ids</span> <span class="o">=</span> <span class="n">inputs</span><span class="p">[</span><span class="s1">'prompt_token_ids'</span><span class="p">]</span>
@@ -2515,6 +2606,9 @@ window.runMermaid = runMermaid;</script>
             <span class="k">if</span> <span class="n">disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_ids_handle</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="c1"># ModelEngine assumes both are present when using mrope.</span>
                 <span class="k">if</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">mrope_position_deltas_handle</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="ow">not</span> <span class="n">is_gen_only</span><span class="p">:</span>
+                        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                            <span class="s2">"mRoPE position IDs require position deltas"</span><span class="p">)</span>
                     <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span>
                         <span class="s2">"`mrope_position_ids_handle` and `mrope_position_deltas_handle` must both "</span>
                         <span class="s2">"be provided, or both `None`."</span><span class="p">)</span>
@@ -2542,18 +2636,8 @@ window.runMermaid = runMermaid;</script>
                             <span class="s2">"This worker runs no multimodal encoder "</span>
                             <span class="s2">"(disable_mm_encoder=True). Send raw media to a "</span>
                             <span class="s2">"worker that encodes it."</span><span class="p">)</span>
-                <span class="c1"># TODO: The current design uses a wrapper for existing input processor (input_processor_with_hash)</span>
-                <span class="c1"># to handle/add multimodal hashes, positions, and lengths. Now we only support image modality.</span>
-                <span class="c1"># In the future, we should refactor this to:</span>
-                <span class="c1"># 1. Extend support for more modalities and models</span>
-                <span class="c1"># 2. Decouple input processor into distinct phases (preprocessor (all preprocessing logics), vision model (fuse in model fwd), etc.</span>
                 <span class="n">input_processor_with_hash</span> <span class="o">=</span> <span class="n">create_input_processor_with_hash</span><span class="p">(</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">input_processor</span><span class="p">,</span>
-                    <span class="n">encoder_cache_enabled</span><span class="o">=</span><span class="p">(</span>
-                        <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">multimodal_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-                        <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">multimodal_config</span><span class="o">.</span><span class="n">encoder_cache_max_bytes</span>
-                        <span class="o">&gt;</span> <span class="mi">0</span><span class="p">),</span>
-                <span class="p">)</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">input_processor</span><span class="p">)</span>
                 <span class="k">with</span> <span class="n">nvtx_range_debug</span><span class="p">(</span><span class="s2">"input_processor_with_hash"</span><span class="p">):</span>
                     <span class="n">prompt_token_ids</span><span class="p">,</span> <span class="n">extra_processed_inputs</span> <span class="o">=</span> <span class="n">input_processor_with_hash</span><span class="p">(</span>
                         <span class="n">inputs</span><span class="p">,</span> <span class="n">sampling_params</span><span class="p">)</span>
@@ -2584,13 +2668,71 @@ window.runMermaid = runMermaid;</script>
                 <span class="k">if</span> <span class="ow">not</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">has_content</span><span class="p">():</span>
                     <span class="n">multimodal_params</span> <span class="o">=</span> <span class="kc">None</span>
                 <span class="k">else</span><span class="p">:</span>
-                    <span class="c1"># Convert to shared tensor handle to reduce IPC overhead</span>
-                    <span class="n">multimodal_params</span><span class="o">.</span><span class="n">to_handle</span><span class="p">(</span><span class="s2">"multimodal_data"</span><span class="p">)</span>
-                    <span class="n">owns_exports</span> <span class="o">=</span> <span class="kc">True</span>
+                    <span class="n">export_handles</span> <span class="o">=</span> <span class="kc">True</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"The inputs must be type str or list of int, but got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">inputs</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
             <span class="p">)</span>
+
+        <span class="k">if</span> <span class="p">(</span><span class="ow">not</span> <span class="n">is_gen_only</span> <span class="ow">and</span> <span class="n">disaggregated_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="ow">and</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">multimodal_input_layout</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+            <span class="n">layout</span> <span class="o">=</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">multimodal_input_layout</span>
+            <span class="n">mm_input</span> <span class="o">=</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_input</span> <span class="k">if</span> <span class="n">multimodal_params</span> <span class="k">else</span> <span class="kc">None</span>
+            <span class="n">starts</span><span class="p">,</span> <span class="n">sizes</span> <span class="o">=</span> <span class="p">(</span><span class="n">layout</span><span class="o">.</span><span class="n">multimodal_run_positions</span><span class="p">,</span>
+                             <span class="n">layout</span><span class="o">.</span><span class="n">multimodal_run_lengths</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">starts</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">sizes</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="c1"># Without runs, each item span is one run.</span>
+                <span class="n">starts</span><span class="p">,</span> <span class="n">sizes</span> <span class="o">=</span> <span class="p">(</span><span class="n">layout</span><span class="o">.</span><span class="n">multimodal_positions</span><span class="p">,</span>
+                                 <span class="n">layout</span><span class="o">.</span><span class="n">multimodal_lengths</span><span class="p">)</span>
+            <span class="n">_validate_multimodal_run_order</span><span class="p">(</span>
+                <span class="n">layout</span><span class="o">.</span><span class="n">multimodal_positions</span><span class="p">,</span>
+                <span class="n">layout</span><span class="o">.</span><span class="n">multimodal_item_run_cu_offsets</span><span class="p">,</span> <span class="n">starts</span><span class="p">,</span> <span class="n">sizes</span><span class="p">,</span>
+                <span class="nb">len</span><span class="p">(</span><span class="n">layout</span><span class="o">.</span><span class="n">prompt_token_ids</span><span class="p">))</span>
+            <span class="n">typed_layout</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">mm_input</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">layout</span><span class="o">.</span><span class="n">item_types</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="n">prepared</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">):</span>
+                <span class="k">assert</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">input_processor</span><span class="p">,</span>
+                               <span class="s2">"get_disagg_prefill_inputs"</span><span class="p">)</span>
+                <span class="k">assert</span> <span class="n">multimodal_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="n">typed_layout</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">input_processor</span><span class="o">.</span><span class="n">get_disagg_prefill_inputs</span><span class="p">(</span>
+                    <span class="n">prompt_token_ids</span><span class="p">,</span> <span class="n">multimodal_params</span><span class="p">)</span>
+            <span class="c1"># A prepared prompt is compared as supplied: the prefill builder</span>
+            <span class="c1"># returns the layout's own IDs. A built-in list compares as it is;</span>
+            <span class="c1"># checking and copying each token would cost milliseconds on a</span>
+            <span class="c1"># long prompt.</span>
+            <span class="n">ids</span> <span class="o">=</span> <span class="p">(</span><span class="n">inputs</span><span class="p">[</span><span class="s2">"prompt_token_ids"</span><span class="p">]</span>
+                   <span class="k">if</span> <span class="n">prepared</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">prompt_token_ids</span><span class="p">)</span>
+            <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">ids</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">list</span><span class="p">:</span>
+                <span class="n">ids</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize_token_ids</span><span class="p">(</span><span class="n">ids</span><span class="p">,</span> <span class="s2">"prompt_token_ids"</span><span class="p">)</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">ids</span> <span class="o">!=</span> <span class="n">layout</span><span class="o">.</span><span class="n">prompt_token_ids</span> <span class="ow">or</span>
+                <span class="p">(</span><span class="n">typed_layout</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                 <span class="ow">and</span> <span class="n">_conflicting_mm_field</span><span class="p">(</span><span class="n">typed_layout</span><span class="p">,</span> <span class="n">layout</span><span class="p">,</span> <span class="nb">vars</span><span class="p">(</span><span class="n">layout</span><span class="p">)))</span>
+                    <span class="ow">or</span> <span class="p">(</span><span class="n">mm_input</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                        <span class="ow">and</span> <span class="n">_conflicting_mm_field</span><span class="p">(</span><span class="n">mm_input</span><span class="p">,</span> <span class="n">layout</span><span class="p">))):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"Multimodal handoff differs from the processed prompt or item runs"</span>
+                <span class="p">)</span>
+
+        <span class="k">if</span> <span class="n">export_handles</span><span class="p">:</span>
+            <span class="k">assert</span> <span class="n">multimodal_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+            <span class="c1"># Convert to shared tensor handle to reduce IPC overhead</span>
+            <span class="n">multimodal_params</span><span class="o">.</span><span class="n">to_handle</span><span class="p">(</span><span class="s2">"multimodal_data"</span><span class="p">)</span>
+            <span class="n">owns_exports</span> <span class="o">=</span> <span class="kc">True</span>
+
+        <span class="k">if</span> <span class="n">prepared</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">prepared</span><span class="o">.</span><span class="n">multimodal_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="n">prepared</span><span class="o">.</span><span class="n">multimodal_params</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">multimodal_params</span><span class="p">):</span>
+                <span class="n">_release_unused_exports</span><span class="p">(</span>
+                    <span class="n">prepared</span><span class="o">.</span><span class="n">multimodal_params</span><span class="o">.</span><span class="n">_detach_handles</span><span class="p">(),</span>
+                    <span class="n">_handoff_exports</span><span class="p">(</span><span class="n">disaggregated_params</span><span class="p">))</span>
+            <span class="n">encoder_ids</span> <span class="o">=</span> <span class="n">prepared</span><span class="o">.</span><span class="n">encoder_input_token_ids</span>
+            <span class="k">if</span> <span class="n">encoder_ids</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">encoder_ids</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize_token_ids</span><span class="p">(</span>
+                    <span class="n">encoder_ids</span><span class="p">,</span> <span class="s2">"inputs.encoder_input_token_ids"</span><span class="p">)</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_encoder_decoder_model</span><span class="p">():</span>
+                    <span class="n">prompt_token_ids</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_decoder_prompt_token_ids</span><span class="p">(</span>
+                        <span class="n">sampling_params</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">prompt_token_ids</span><span class="p">,</span> <span class="n">prompt</span><span class="p">,</span> <span class="n">multimodal_params</span><span class="p">,</span> <span class="n">encoder_ids</span>
 
         <span class="n">normalized_encoder_input_token_ids</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_encoder_decoder_model</span><span class="p">():</span>
@@ -2652,6 +2794,11 @@ window.runMermaid = runMermaid;</script>
         <span class="n">multimodal_params</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="k">try</span><span class="p">:</span>
             <span class="n">sampling_params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prepare_sampling_params</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">)</span>
+            <span class="k">if</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="n">PreprocessedInputs</span><span class="p">)</span>
+                    <span class="ow">and</span> <span class="n">inputs</span><span class="o">.</span><span class="n">multimodal_params</span> <span class="ow">is</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="ow">not</span> <span class="n">_has_mm_handoff</span><span class="p">(</span><span class="n">disaggregated_params</span><span class="p">)):</span>
+                <span class="c1"># Only generate_async accepts prepared text prompts.</span>
+                <span class="n">prompt_inputs</span><span class="p">(</span><span class="n">inputs</span><span class="p">)</span>
             <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="kc">None</span>
             <span class="n">submitted_ids</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">()</span>
             <span class="k">if</span> <span class="n">_carries_prompt_embeds</span><span class="p">(</span><span class="n">inputs</span><span class="p">):</span>
@@ -2668,7 +2815,8 @@ window.runMermaid = runMermaid;</script>
                 <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="n">_place_prompt_embeds</span><span class="p">(</span><span class="n">prompt_embeds</span><span class="p">,</span>
                                                      <span class="n">submitted_ids</span><span class="p">,</span>
                                                      <span class="n">prompt_token_ids</span><span class="p">,</span>
-                                                     <span class="n">multimodal_params</span><span class="p">)</span>
+                                                     <span class="n">multimodal_params</span><span class="p">,</span>
+                                                     <span class="n">disaggregated_params</span><span class="p">)</span>
         <span class="k">except</span> <span class="ne">BaseException</span><span class="p">:</span>
             <span class="n">_release_unsubmitted_exports</span><span class="p">(</span><span class="n">multimodal_params</span><span class="p">,</span>
                                          <span class="n">disaggregated_params</span><span class="p">)</span>
@@ -4021,9 +4169,9 @@ window.runMermaid = runMermaid;</script>
   </div>
   
 
-  <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../../../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
-<script defer src="../../../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
+  
+  <script defer src="../../../_static/scripts/bootstrap.js?digest=366ec14ee10bffa6bf17"></script>
+<script defer src="../../../_static/scripts/pydata-sphinx-theme.js?digest=366ec14ee10bffa6bf17"></script>
 
 
   <footer class="bd-footer">
@@ -4095,9 +4243,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 23, 2026.</p>
+  <p>Last updated on December 30, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cacb842">cacb842</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/52e0a7b">52e0a7b</a>.</p>
   
 </div></div>
       
