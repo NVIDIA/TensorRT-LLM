@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -40,12 +40,20 @@ public:
 
     void* data() override
     {
-        return TLLM_LIKELY(getSize() > 0) ? mTensor.data_ptr() : nullptr;
+        if (getSize() > 0) [[likely]]
+        {
+            return mTensor.data_ptr();
+        }
+        return nullptr;
     }
 
     [[nodiscard]] void const* data() const override
     {
-        return TLLM_LIKELY(getSize() > 0) ? mTensor.data_ptr() : nullptr;
+        if (getSize() > 0) [[likely]]
+        {
+            return mTensor.data_ptr();
+        }
+        return nullptr;
     }
 
     [[nodiscard]] size_t getSize() const override
