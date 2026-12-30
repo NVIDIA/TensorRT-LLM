@@ -1837,6 +1837,16 @@ def test_split_host_mla_build_kv_write_meta_reuses_paged_projection(
             max_calls += 1
             return super().max(*a, **k)
 
+    real_asarray = transfer_mod.np.asarray
+    monkeypatch.setattr(
+        transfer_mod.np,
+        "asarray",
+        lambda a, *args, **kwargs: (
+            real_asarray(a, *args, **kwargs).view(_NoMax)
+            if isinstance(a, _NoMax)
+            else real_asarray(a, *args, **kwargs)
+        ),
+    )
     src_nm = np.array([0, 2], dtype=np.int64).view(_NoMax)
     dst_nm = np.array([1, 3], dtype=np.int64).view(_NoMax)
     task_res = transfer_mod.KVSendTask(
@@ -1845,5 +1855,10 @@ def test_split_host_mla_build_kv_write_meta_reuses_paged_projection(
         slice_id=0,
         prompt_len=64,
     )
+    # Control: host-pool split executes both .max() reductions once on the cached projection.
+    assert sender._build_kv_write_meta(task_res, _req(9040, "gen", dst_nm)).src_ptrs.size > 0
+    assert calls == 1 and max_calls == 2
+    # Resident-only VRAM handoff stays uncached and skips both .max() reductions.
+    calls = max_calls = 0
     assert sender._build_kv_write_meta(task_res, _req(904, "gen_res", dst_nm)).src_ptrs.size > 0
     assert calls == 2 and max_calls == 0
