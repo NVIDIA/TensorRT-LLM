@@ -54,7 +54,6 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
 if TYPE_CHECKING:
-    from tensorrt_llm._device_copy import DeviceCopyBuffer as LegacyDeviceCopyBuffer
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
@@ -419,8 +418,8 @@ class MambaHybridCacheManager(BaseResourceManager, BaseMambaCacheManager):
     _supports_additional_snapshot_offsets = False
 
     if TYPE_CHECKING:
-        _state_indices_buffer: DeviceCopyBuffer | LegacyDeviceCopyBuffer
-        _dummy_request_mask_buffer: DeviceCopyBuffer | LegacyDeviceCopyBuffer | None
+        _state_indices_buffer: DeviceCopyBuffer
+        _dummy_request_mask_buffer: DeviceCopyBuffer | None
         enable_block_reuse: bool
         kv_cache_config: KvCacheConfig
         spec_config: DecodingBaseConfig | None
