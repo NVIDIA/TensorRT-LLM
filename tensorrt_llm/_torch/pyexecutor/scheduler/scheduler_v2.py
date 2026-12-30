@@ -1654,7 +1654,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # charge in sync with _try_schedule_generation and scheduleGenerationPrefix.
                 self._lost_kv_error = None
                 failed_allocation_tokens = None
-                if self._try_allocate_generation(req):
+                if self._try_allocate_prefix_generation(req):
                     req_it = 1
                     tokens = 0
                     remaining_tokens = None if max_tokens is None else max_tokens - head_tokens
@@ -1665,7 +1665,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                                 requests_list,
                                 remaining_requests,
                                 remaining_tokens,
-                                self._try_allocate_generation,
+                                self._try_allocate_prefix_generation,
                                 req_it,
                             )
                         )
@@ -4117,8 +4117,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
         """
+        if self.kv_cache_manager.defers_generation_resume(req):
+            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+
         if failed_allocation_tokens is not None:
-            # Prefix admission already checked the budget and attempted allocation.
+            # Prefix admission already checked the budget and attempted allocation (or left
+            # it to the deferral above).
             # Preserve the manager, prior active state, and any lost-KV error for recovery.
             req_tokens = failed_allocation_tokens
             was_active = self._failed_gen_was_active
@@ -4254,6 +4258,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._suspend_request(req)
 
         return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
+
+    def _try_allocate_prefix_generation(self, req: LlmRequest) -> bool:
+        """Admit one generation step from prefix admission.
+
+        Refuses a request whose resume must wait, without touching its cache. The refusal
+        reaches ``_try_schedule_generation``, which checks the deferral first and skips it.
+        """
+        if self.kv_cache_manager.defers_generation_resume(req):
+            return False
+        return self._try_allocate_generation(req)
 
     def _try_allocate_generation(self, req: LlmRequest) -> bool:
         """Atomically admit one generation step in target and draft pools.
