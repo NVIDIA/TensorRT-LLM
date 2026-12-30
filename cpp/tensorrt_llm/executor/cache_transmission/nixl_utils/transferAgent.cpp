@@ -1433,6 +1433,7 @@ std::vector<int> NixlTransferAgent::parseCpuList(std::string_view cpuList)
 void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
 {
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::registerMemory called after shutdown");
+    std::lock_guard<std::mutex> registration(mRegistrationMutex);
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::registerMemory called after shutdown");
     // Split VRAM descriptors at VMM chunk boundaries so each sub-descriptor
@@ -1462,11 +1463,15 @@ void NixlTransferAgent::registerMemory(RegisterDescs const& descs)
     std::string localMD;
     status = mRawAgent->getLocalMD(localMD);
     TLLM_CHECK(status == NIXL_SUCCESS);
+    lock.unlock();
+    mRegisteredVram.add(descs);
 }
 
 void NixlTransferAgent::deregisterMemory(RegisterDescs const& descs)
 {
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
+    std::lock_guard<std::mutex> registration(mRegistrationMutex);
+    mRegisteredVram.remove(descs);
     std::unique_lock<std::shared_mutex> lock(mLock);
     TLLM_CHECK_WITH_INFO(!mShutdown.load(), "NixlTransferAgent::deregisterMemory called after shutdown");
     // Split using per-region registry info to match what was registered
@@ -1710,6 +1715,17 @@ std::unique_ptr<TransferStatus> NixlTransferAgent::postXferRequest(TransferOp op
         }
         return nullptr;
     }
+    // Allocate the owning status object before posting so std::bad_alloc cannot strand an active backend handle.
+    std::unique_ptr<NixlTransferStatus> transferStatus;
+    try
+    {
+        transferStatus = std::make_unique<NixlTransferStatus>(std::weak_ptr<nixlAgent>(mRawAgent), handle);
+    }
+    catch (...)
+    {
+        (void) mRawAgent->releaseXferReq(handle);
+        throw;
+    }
     {
         NVTX3_SCOPED_RANGE(postXferReq);
         status = mRawAgent->postXferReq(handle, reqParams);
@@ -1720,7 +1736,7 @@ std::unique_ptr<TransferStatus> NixlTransferAgent::postXferRequest(TransferOp op
             nixlEnumStrings::statusStr(status).c_str());
         // The status object still owns the handle; its release()/dtor retries the backend release.
     }
-    return std::make_unique<NixlTransferStatus>(std::weak_ptr<nixlAgent>(mRawAgent), handle);
+    return transferStatus;
 }
 
 bool NixlTransferAgent::registerRegionImpl(void* base, std::size_t bytes, int deviceId)
@@ -2103,6 +2119,22 @@ extern "C"
     {
         TLLM_CHECK(config);
         return std::make_shared<NixlLoopbackAgent>(*config);
+    }
+
+    bool initNixlWrapperThreadLoggerWithoutCuda(int level, int rank) noexcept
+    {
+        try
+        {
+            common::Logger::ThreadInitConfig cfg{};
+            cfg.level = static_cast<common::Logger::Level>(level);
+            cfg.rank = rank;
+            common::Logger::ensureCurrentThreadInitializedWithoutCuda(cfg);
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
     }
 }
 

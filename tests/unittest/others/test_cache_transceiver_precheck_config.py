@@ -31,6 +31,8 @@ __extra_import_path__ = ["~/tests/scripts/perf-sanity/cache_transceiver_precheck
 import precheck_config as pcfg
 import run_precheck as rp
 
+pytestmark = pytest.mark.cpu_only
+
 _PRECHECK_DIR = os.path.dirname(os.path.abspath(pcfg.__file__))
 
 

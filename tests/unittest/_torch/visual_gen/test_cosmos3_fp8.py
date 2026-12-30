@@ -287,6 +287,9 @@ def test_topology_follows_quantization(checkpoint_subdir, static_fp8):
         # activation quantization is conditional.
         und_attn = transformer.language_model.layers[0].self_attn
         assert und_attn._maybe_share_qkv_quantize is static_fp8
+
+        # The generation attention projects Q, K and V from the same tokens in both topologies.
+        assert transformer.gen_layers[0].cross_attention.separate_qkv_is_self_attention
     finally:
         del transformer
         gc.collect()

@@ -398,8 +398,8 @@ def test_buffered_cache_reset_does_not_start_event_gather(failure_stage):
 
 
 @pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear"])
-def test_reset_route_state_follows_native_cache_clear(failure_stage):
+@pytest.mark.parametrize("case", ["open_cache", "conversation_clear"])
+def test_reset_route_state_follows_native_cache_clear(case):
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm._torch.route_capture import RouteCapture
@@ -410,13 +410,14 @@ def test_reset_route_state_follows_native_cache_clear(failure_stage):
     tokens = _token_ids(1, 9)
     _commit_and_close(native, cast(CudaStream, stream_holder.handle), tokens)
     assert native.probe_reuse(input_tokens=tokens) == len(tokens)
-    held = native.create_kv_cache() if failure_stage == "native_clear" else None
+    held = native.create_kv_cache() if case == "open_cache" else None
     wrapper = KVCacheManagerV2.__new__(KVCacheManagerV2)
     wrapper.impl = native
+    wrapper.kv_cache_map = {42: held} if held is not None else {}
     wrapper.event_manager = None
     wrapper.conversation_manager = Mock()
     wrapper._sharing = None
-    if failure_stage == "conversation_clear":
+    if case == "conversation_clear":
         wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
     route_capture = RouteCapture(rank=0)
     route_capture._shared[1] = torch.ones((1, 1), dtype=torch.int16)
@@ -426,17 +427,14 @@ def test_reset_route_state_follows_native_cache_clear(failure_stage):
     executor.model_engine = SimpleNamespace(route_capture=route_capture)
 
     try:
-        expected_error = (
-            r"KV cache\(s\) still open"
-            if failure_stage == "native_clear"
-            else "conversation clear failed"
-        )
-        with pytest.raises(RuntimeError, match=expected_error):
+        if case == "open_cache":
             PyExecutor.reset_prefix_cache(executor)
-        if failure_stage == "native_clear":
-            assert native.probe_reuse(input_tokens=tokens) == len(tokens)
-            assert 1 in route_capture._shared
+            assert native.probe_reuse(input_tokens=tokens) == 0
+            assert not route_capture._shared
+            assert 42 in route_capture._stale_rids
         else:
+            with pytest.raises(RuntimeError, match="conversation clear failed"):
+                PyExecutor.reset_prefix_cache(executor)
             assert native.probe_reuse(input_tokens=tokens) == 0
             assert not route_capture._shared
     finally:
@@ -468,11 +466,16 @@ def test_streaming_reset_failure_flushes_pending_events(failure_stage):
     wrapper._sharing = None
     stream_holder = CachedCudaStream()
     _commit_and_close(native, cast(CudaStream, stream_holder.handle), _token_ids(1, 5))
-    held = native.create_kv_cache() if failure_stage == "native_clear" else None
-    if failure_stage == "conversation_clear":
+    if failure_stage == "native_clear":
+        wrapper.impl = SimpleNamespace(
+            clear_reusable_blocks=Mock(side_effect=RuntimeError("native clear failed"))
+        )
+        expected_error = "native clear failed"
+    else:
         wrapper.conversation_manager.clear.side_effect = RuntimeError("conversation clear failed")
+        expected_error = "conversation clear failed"
     try:
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match=expected_error):
             wrapper.reset_reuse_state()
         assert len(published) == 1
         wire_events = msgspec.msgpack.decode(msgspec.msgpack.encode(published[0]))[1]
@@ -481,8 +484,6 @@ def test_streaming_reset_failure_flushes_pending_events(failure_stage):
             failure_stage == "conversation_clear"
         )
     finally:
-        if held is not None:
-            held.close()
         native.shutdown()
         events.shutdown()
 

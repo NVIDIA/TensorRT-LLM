@@ -32,6 +32,10 @@ class SplitSpec:
     attn_dim: int
 
 
+class ParallelVAEResolutionError(ValueError):
+    """A request extent cannot be split by its selected parallel VAE."""
+
+
 class ParallelVAEBase(nn.Module):
     """nn.Module wrapper that parallelises a VAE across a process group.
 
@@ -86,6 +90,18 @@ class ParallelVAEBase(nn.Module):
         Every concrete subclass must override this.
         """
         raise NotImplementedError
+
+    @staticmethod
+    def validate_spatial_split(size: int, world_size: int, scale_factor: int) -> None:
+        """Validate the pixel extent for both encoding and latent decoding."""
+        if size <= 0:
+            raise ValueError(f"Parallel VAE split extent {size} must be positive.")
+        multiple = world_size * scale_factor
+        if size % multiple != 0:
+            raise ValueError(
+                f"Parallel VAE split extent {size} must be divisible by {multiple} "
+                f"(group size {world_size}, spatial compression {scale_factor})."
+            )
 
     # ------------------------------------------------------------------
     # Attribute delegation
@@ -187,6 +203,27 @@ class ParallelVAEFactory:
             )
         spec = parallel_cls.make_spec(split_dim)
         return parallel_cls(vae, pg, spec, adj_groups)
+
+    @classmethod
+    def validate_resolution(
+        cls,
+        vae: nn.Module,
+        height: int,
+        width: int,
+        split_dim: Literal["height", "width"],
+        world_size: int,
+        *,
+        latent: bool = False,
+    ) -> None:
+        """Apply the selected VAE's pixel or latent split constraint on every rank."""
+        parallel_cls = type(vae) if isinstance(vae, ParallelVAEBase) else cls._resolve(type(vae))
+        if parallel_cls is not None:
+            size = height if split_dim == "height" else width
+            scale_factor = 1 if latent else vae.config.scale_factor_spatial
+            try:
+                parallel_cls.validate_spatial_split(size, world_size, scale_factor)
+            except ValueError as exc:
+                raise ParallelVAEResolutionError(str(exc)) from exc
 
     @classmethod
     def _resolve(cls, vae_type: type) -> Type[ParallelVAEBase] | None:

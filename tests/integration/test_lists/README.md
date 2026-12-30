@@ -109,10 +109,10 @@ entry or a supported inner unittest name.
 | --- | --- |
 | `<test>` | All platforms receiving the waive file. Unprefixed integration waives also work locally without `--test-prefix`. |
 | `full:DGX_H100/<test>` | `DGX_H100` stages, e.g., `DGX_H100-PyTorch-1`. |
-| `full:GH200/<test>` | `GH200` stages, e.g., `GH200-PyTorch-Post-Merge-1`. |
+| `full:GB200/<test>` | `GB200` stages, e.g., `GB200-4_GPUs-PyTorch-1`. |
 | `full:A100X/<test>` | `A100X` stages, e.g., `A100X-PyTorch-1`. |
 | `full:CPU/<test>` | Standard `CPU-Generic-x86-*` and `CPU-Generic-arm-*` stages (`l0_cpu.yml`, zero GPUs). |
-| `full:sm90/<test>` | Exact SM90 detected by the collecting pytest process (e.g., `DGX_H100` and `GH200`). See limits below. |
+| `full:sm90/<test>` | Exact SM90 detected by the collecting pytest process (e.g., `DGX_H100` and `H100_PCIe`). See limits below. |
 
 - **Prefix matching:** `full:` supplies the prefix instead of prepending the
   current one. When the part before the first `-` in `--test-prefix` matches,

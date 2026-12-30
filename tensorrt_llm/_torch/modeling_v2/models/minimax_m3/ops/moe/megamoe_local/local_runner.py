@@ -36,6 +36,14 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
+from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import (
+    MegaMoeBuffers,
+    MegaMoECuteDslWeightView,
+    MegaMoeKernel,
+    MegaMoeProblem,
+    bind_cutedsl_megamoe_nvfp4,
+)
 from tensorrt_llm.logger import logger
 
 from . import local_plan
@@ -43,6 +51,7 @@ from . import local_plan
 __all__ = [
     "GATHER_INDEX_OOB_BASE",
     "RecordedLaunch",
+    "bind_local_kernel",
     "fill_gather_index_padding",
     "local_runner_class",
     "record_next_launch",
@@ -217,3 +226,67 @@ def local_runner_class() -> Optional[type]:
                     )
 
     return MegaMoELocalRunner
+
+
+def bind_local_kernel(
+    problem: MegaMoeProblem, capacity: int, in_kernel_fc2_reduce: bool
+) -> MegaMoeKernel:
+    """Bind the local tactic and its optional eager replay to one layer and bucket."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    runner = local_runner_class()
+    if runner is None:
+        raise RuntimeError("MiniMax DEP needs the SM107 MegaMoE runner")
+    previous = op.set_active_megamoe_runner_class(runner)
+    try:
+        kernel = bind_cutedsl_megamoe_nvfp4(problem, capacity, in_kernel_fc2_reduce)
+    finally:
+        op.set_active_megamoe_runner_class(previous)
+
+    # One entry per bucket. Replacing the stream or any of the input views
+    # invalidates it. A new binding cannot inherit a previous layer's record.
+    last: tuple[MegaMoeBuffers, MegaMoECuteDslWeightView, int, RecordedLaunch] | None = None
+
+    def run(
+        descriptor: MegaMoeKernel,
+        inputs: MegaMoeBuffers,
+        weights: MegaMoECuteDslWeightView,
+        rows: int,
+        deferred: bool,
+    ) -> None:
+        nonlocal last
+        eager = (
+            not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and not AutoTuner.get().is_tuning_mode
+            and not in_kernel_fc2_reduce
+            and not deferred
+        )
+        if eager:
+            stream = torch.cuda.current_stream().cuda_stream
+            if last is not None and last[0] is inputs and last[1] is weights and last[2] == stream:
+                launch = last[3]
+                if recording_live(launch):
+                    output = inputs.combine_output
+                    if rows:
+                        output = output[:rows]
+                    kwargs = dict(launch.launch_kwargs)
+                    kwargs["output_activation"] = op._cute_launch_helpers()[0](
+                        output.view(-1, problem.hidden), 32
+                    )
+                    launch.compiled(**kwargs)
+                    return
+            last = None
+            record_next_launch()
+
+        old = op.set_active_megamoe_runner_class(runner)
+        try:
+            kernel.run(descriptor, inputs, weights, rows, deferred)
+        finally:
+            op.set_active_megamoe_runner_class(old)
+            if eager:
+                recorded = take_recorded_launch()
+        if eager and recorded is not None:
+            last = (inputs, weights, stream, recorded)
+
+    return dataclasses.replace(kernel, run=run)

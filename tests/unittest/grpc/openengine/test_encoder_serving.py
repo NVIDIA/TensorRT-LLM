@@ -15,7 +15,9 @@ from test_encoder import wire_request as request
 from utils.native_encoder import model, native_result
 
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+from tensorrt_llm.contracts.engine.v1.bindings import common_pb2
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
+from tensorrt_llm.executor.utils import EngineDeadError, RequestError, RequestRejectedError
 from tensorrt_llm.grpc.openengine import encoding, servicer
 from tensorrt_llm.grpc.openengine.bindings import encoding_pb2, lifecycle_pb2, model_pb2, server_pb2
 from tensorrt_llm.grpc.openengine.capabilities import MediaCapabilities
@@ -26,6 +28,7 @@ from tensorrt_llm.grpc.openengine.errors import (
     EncoderUnavailableError,
     MediaUnavailableError,
 )
+from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineRequestError, EngineValidationError
 
 pytestmark = pytest.mark.cpu_only
 
@@ -45,6 +48,8 @@ async def prepared_encode(*args):
 def encoder_inference(tmp_path, monkeypatch):
     llm, _ = model()
     llm.args = SimpleNamespace(mm_encoder_only=True, guided_decoding_backend=None)
+    llm.check_health = lambda: True
+    llm.engine_dead = False
     result, _source_tensors = native_result()
 
     class Handle:
@@ -128,7 +133,7 @@ async def test_prefill_reclaims_native_mrope_results_on_every_exit(monkeypatch, 
     llm, _ = model()
     llm.args = SimpleNamespace(guided_decoding_backend=None)
     llm.tokenizer = None
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     fresh, _source_tensors = native_result()
     params = fresh.disaggregated_params
     SharedTensorContainer.release_dict(params.multimodal_embedding_handles.pop())
@@ -196,7 +201,7 @@ async def test_prefill_reclaims_native_mrope_results_on_every_exit(monkeypatch, 
         return []
 
     monkeypatch.setattr(servicer, "_format_result", format_result)
-    monkeypatch.setattr(servicer, "_engine_error_response", lambda *args: None)
+    monkeypatch.setattr(servicer, "_engine_error_response", lambda *args, **kwargs: None)
     context = FakeServicerContext()
     context.is_cancelled = ending == "cancelled"
     req = request()
@@ -286,7 +291,7 @@ async def test_prefill_cancel_waits_for_late_exports_only_for_multimodal_inputs(
     llm, _ = model()
     llm.args = SimpleNamespace(guided_decoding_backend=None)
     llm.tokenizer = None
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     waits = []
 
     class Handle:
@@ -317,7 +322,7 @@ async def test_prefill_cancel_waits_for_late_exports_only_for_multimodal_inputs(
 
     monkeypatch.setattr(servicer, "_load_prepared_input", prepared_input)
     monkeypatch.setattr(servicer, "_format_result", lambda *args: [])
-    monkeypatch.setattr(servicer, "_engine_error_response", lambda *args: None)
+    monkeypatch.setattr(servicer, "_engine_error_response", lambda *args, **kwargs: None)
     inference = servicer.OpenEngineInferenceServicer(llm, "qwen")
     assert not inference.encoder_role
     if epd:
@@ -384,7 +389,7 @@ async def test_encode_export_release_failure_withdraws_readiness(
     llm, _ = model()
     llm.args = SimpleNamespace(mm_encoder_only=True, guided_decoding_backend=None)
     llm.tokenizer = None
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     result, _source_tensors = native_result()
     params = result.disaggregated_params
     expected = [
@@ -728,6 +733,66 @@ async def test_encode_publication_errors_preserve_status_and_metrics(
         raise failure
 
     monkeypatch.setattr(inference._encoder_cache, "publish", publish)
+    context = FakeServicerContext()
+    with pytest.raises(AbortError):
+        await OpenEngineEncoderServicer(inference).Encode(encode_request(), context)
+    assert context.abort_code == status, context.abort_details
+    assert outcomes == [("encode", outcome)]
+    await inference.drain_encoder_cleanup()
+    assert inference.active_request_count() == 0
+    assert not inference._encoder_cleanup_failed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure, status, outcome",
+    [
+        (
+            RequestRejectedError("prompt length exceeds max_num_tokens"),
+            encoding.grpc.StatusCode.INVALID_ARGUMENT,
+            "rejected",
+        ),
+        (
+            EngineRequestError(common_pb2.ERROR_CODE_INVALID_ARGUMENT, "bad argument"),
+            encoding.grpc.StatusCode.INVALID_ARGUMENT,
+            "rejected",
+        ),
+        (
+            EngineValidationError("context too long", code=common_pb2.ERROR_CODE_CONTEXT_TOO_LONG),
+            encoding.grpc.StatusCode.INVALID_ARGUMENT,
+            "rejected",
+        ),
+        (
+            RequestError("multimodal to_tensor failed"),
+            encoding.grpc.StatusCode.INTERNAL,
+            "engine_error",
+        ),
+        (
+            EngineRequestError(common_pb2.ERROR_CODE_DRAINING, "engine draining"),
+            encoding.grpc.StatusCode.INTERNAL,
+            "engine_error",
+        ),
+        (
+            EngineDeadError(RuntimeError("event loop crashed")),
+            encoding.grpc.StatusCode.INTERNAL,
+            "engine_error",
+        ),
+        (
+            RuntimeError("unexpected submission fault"),
+            encoding.grpc.StatusCode.INTERNAL,
+            "engine_error",
+        ),
+    ],
+)
+async def test_encode_submission_errors_preserve_status_and_metrics(
+    encoder_inference, failure, status, outcome
+):
+    inference, _handle, outcomes = encoder_inference
+
+    def _fail(**kwargs):
+        raise failure
+
+    inference._llm.generate_async = _fail
     context = FakeServicerContext()
     with pytest.raises(AbortError):
         await OpenEngineEncoderServicer(inference).Encode(encode_request(), context)

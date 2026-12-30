@@ -110,26 +110,6 @@ _PERF_PRESETS = {
         'stream_interval': 10,
         'moe_config.backend': 'DEEPGEMM',
     },
-    'gpt_oss_eagle3': {
-        'enable_autotuner': False,
-        'enable_chunked_prefill': True,
-        'kv_cache_config.enable_block_reuse': False,
-        'speculative_config': {
-            'speculative_model_dir':
-            '${LLM_MODELS_ROOT}/gpt_oss/gpt-oss-120b-Eagle3',
-            'decoding_type': 'Eagle',
-            'max_draft_len': 3,
-        },
-    },
-    'gpt_oss_eagle3_throughput': {
-        'enable_autotuner': False,
-        'speculative_config': {
-            'speculative_model_dir':
-            '${LLM_MODELS_ROOT}/gpt_oss/gpt-oss-120b-Eagle3-throughput',
-            'decoding_type': 'Eagle',
-            'max_draft_len': 3,
-        },
-    },
     'kimi_k3_dep8': {
         'enable_chunked_prefill': True,
         'kv_cache_config.enable_block_reuse': False,
@@ -250,6 +230,7 @@ _PERF_PRESETS = {
         10,
     },
     'qwen38_flash_next_tep4': {
+        'disable_mm_encoder': True,
         'speculative_config.decoding_type': 'MTP',
         'speculative_config.max_draft_len': 3,
         'enable_chunked_prefill': True,

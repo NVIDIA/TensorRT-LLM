@@ -323,7 +323,7 @@ def _attend_tile(
     return next_max, running_sum, acc_even, acc_odd
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_cache_pages", "num_requests", "page_table_width"])
 def _nvfp4_sparse_gqa_prefill_kernel(
     q,
     k_cache,
@@ -451,7 +451,7 @@ def _nvfp4_sparse_gqa_prefill_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows", "num_cache_pages", "num_requests", "page_table_width"])
 def _nvfp4_sparse_gqa_splitk_kernel(
     q,
     k_cache,
@@ -603,7 +603,7 @@ def _nvfp4_sparse_gqa_splitk_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _nvfp4_merge_splitk_kernel(
     partial_output,
     partial_lse,
@@ -672,6 +672,23 @@ def _splitk_launch_config(
     num_tiles = triton.cdiv(selected_width, block_n)
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
     return block_n, min(max_useful_splits, target_splits), num_warps
+
+
+def context_warm_rows(num_kv_heads: int, selected_width: int) -> tuple[int, ...]:
+    """The smallest context row count of each kernel variant a context call compiles.
+
+    The list has one row count for each split-K launch configuration (with its merge), then
+    `512 // num_kv_heads + 1` rows for the prefill kernel. The kernels do not specialize on
+    the row count, so one call for each entry compiles every variant."""
+    limit = 512 // num_kv_heads
+    rows, seen = [], set()
+    for n in range(1, limit + 1):
+        block_n, splits, warps = _splitk_launch_config(n, num_kv_heads, selected_width)
+        key = (block_n, splits, warps, splits > 1 and _qsa_pdl_enabled(n))
+        if key not in seen:
+            seen.add(key)
+            rows.append(n)
+    return (*rows, limit + 1)
 
 
 def _sparse_gqa_nvfp4(

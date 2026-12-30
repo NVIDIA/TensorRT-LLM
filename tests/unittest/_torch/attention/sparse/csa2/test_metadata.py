@@ -4,6 +4,7 @@
 
 from contextlib import nullcontext
 from copy import copy
+from functools import partial
 from itertools import accumulate
 from types import SimpleNamespace
 
@@ -1169,7 +1170,7 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
     manager_requests: tuple[CSA2CacheManager, list[LlmRequest]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
-    from tensorrt_llm._torch.attention.backends.sparse.dsa import indexer as dsa_indexer
+    from tensorrt_llm._torch.attention.backends.sparse.params import csa2_indexer_logits_budget
     from tensorrt_llm._torch.metadata import KVCacheParams
 
     if torch.cuda.get_device_capability()[0] != 10:
@@ -1214,13 +1215,14 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
     assert not get_attention_workspace_is_chunked_prefill_bounded(model_config)
     # At this power-of-two geometry, eager and graph arenas have equal size.
     # Compare the estimator declaration against real retained GPU storage, plus
-    # one prefill indexer group's FP32 logits (8 rows x 512 columns, or the
-    # element budget) and block maxima. Per attended token, the ratio-1 owner's
+    # one prefill group's FP32 logits (padded to 16 rows x 512 columns even
+    # under a sub-tile budget) and block maxima. Per attended token, the ratio-1 owner's
     # shared bank stages a BF16 row and a selection word, and one indexer group
     # gathers a 69-byte key; neither depends on the logits budget.
     rate = 512 * 2 + 4 + 69
-    for budget, logits in ((1 << 31, 8 * 512), (1024, 1024)):
-        monkeypatch.setattr(dsa_indexer, "_INDEXER_MQA_LOGITS_ELEM_BUDGET", budget)
+    logits = 16 * 512
+    for budget in (1 << 31, 1024):
+        monkeypatch.setenv("TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET", str(budget))
         assert get_attention_workspace_fixed_bytes(
             model_config,
             Mapping(),
@@ -1228,8 +1230,38 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
             max_num_tokens=8,
             max_seq_len=512,
             enable_cuda_graph=True,
-        ) == 2 * expected + 4 * (logits + logits // 8)
+        ) == 2 * expected + 4 * (logits + logits // 8) + 4 * (2 * 512 + 2 * 512 // 8)
         assert get_attention_workspace_bytes_per_token(model_config, Mapping()) == rate
+
+    monkeypatch.setattr(CSA2TrtllmMetadata, "workspace_reservation_bytes", lambda *a, **kw: 0)
+    model_config.extra_attrs = {}
+    monkeypatch.setenv("TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET", str(1 << 28))
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    wide = partial(
+        get_attention_workspace_fixed_bytes,
+        model_config,
+        Mapping(),
+        max_batch_size=512,
+        max_num_tokens=512,
+        max_seq_len=1 << 20,
+        enable_cuda_graph=False,
+    )
+    prefill, decode = 1 << 30, 2 << 30
+    assert wide() == (prefill + decode) * 9 // 8
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    assert wide() == prefill * 9 // 8
+    assert wide(enable_cuda_graph=True) == (prefill + decode) * 9 // 8
+    metadata.csa2_request_query_ranges = [(0, 8192)]
+    metadata.csa2_num_context_requests = 1
+    metadata.csa2_request_start_positions = [253952]
+    metadata.csa2_global_max_positions = {1: 131072, 3: 262144}
+    manager.indexer_logits_budget = csa2_indexer_logits_budget(model_config)
+    metadata._prepare_indexer_plans(lambda _, rows: rows)
+    assert [group.hi - group.lo for group in metadata.csa2_indexer_groups[3]] == [1024] * 8
+    model_config.modeling_v2_target = object()
+    assert wide() == (prefill + decode) * 9 // 8
+    model_config.extra_attrs["csa2_context_swa_layer_limit"] = 1
+    assert wide() == prefill * 9 // 8
 
 
 @pytest.mark.cpu_only
@@ -1272,11 +1304,16 @@ def test_selection_forward_key_names_one_forward(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.parametrize("swa_only", [False, True])
 @pytest.mark.parametrize("attention_dp", [False, True])
 @pytest.mark.parametrize("enable_cuda_graph", [False, True])
+@pytest.mark.parametrize("batch,draft_width,tokens,expected", [(2, 1, 8, 2), (8, 6, 32, 32)])
 def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
     monkeypatch: pytest.MonkeyPatch,
     swa_only: bool,
     attention_dp: bool,
     enable_cuda_graph: bool,
+    batch: int,
+    draft_width: int,
+    tokens: int,
+    expected: int,
 ) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend, prims_ts
     from tensorrt_llm._torch.attention.backends.sparse.csa2._prims_ts_bank import (
@@ -1284,7 +1321,9 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
         main_record_owners_reserved_rows,
         main_records_rows_limit,
     )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import decode_capacity
 
+    assert decode_capacity(batch, draft_width, tokens) == expected
     monkeypatch.setenv("TRTLLM_CSA2_COMPUTE_BACKEND", "auto")
     monkeypatch.setattr(backend, "is_sm_100f", lambda: True)
     monkeypatch.setattr(backend, "get_sm_version", lambda: 100)
@@ -1340,13 +1379,16 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
     config = SimpleNamespace(
         pretrained_config=SimpleNamespace(**config_layout, num_attention_heads=128),
         sparse_attention_config=SimpleNamespace(use_fp8_staging=None),
-        spec_config=None,
+        spec_config=SimpleNamespace(tokens_per_gen_step=draft_width) if draft_width > 1 else None,
         # PrimTS is the default only on the fp8 KV cache, which the model loader records here.
         extra_attrs={"kv_cache_dtype": "fp8"},
     )
     mapping = SimpleNamespace(enable_attention_dp=attention_dp, tp_size=2)
     kwargs = dict(
-        max_batch_size=2, max_num_tokens=8, max_seq_len=512, enable_cuda_graph=enable_cuda_graph
+        max_batch_size=batch,
+        max_num_tokens=tokens,
+        max_seq_len=512,
+        enable_cuda_graph=enable_cuda_graph,
     )
     automatic = backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(config, mapping, **kwargs)
     widths = {128} if swa_only else {128, 640}
@@ -1355,11 +1397,10 @@ def test_prims_ts_workspace_reservation_honors_packed_sources_and_head_sharding(
     for device, heads, _, queries, generation_queries, main_pool_rows in calls:
         assert device == torch.device("cuda", 0)
         assert heads == (128 if attention_dp else 64)
-        assert queries == 8
-        # One generation step of max_batch_size requests, one token each without drafts.
-        assert generation_queries == 2
+        assert queries == tokens
+        assert generation_queries == expected
         # max_batch_size requests of max_seq_len rows at the KV source's ratio of 1.
-        assert main_pool_rows == (0 if swa_only else 2 * 512)
+        assert main_pool_rows == (0 if swa_only else batch * 512)
     config.sparse_attention_config.use_fp8_staging = True
     native = backend.CSA2TrtllmAttention.runtime_workspace_fixed_bytes(config, mapping, **kwargs)
     assert automatic == native + 101 * len(widths)
@@ -3522,6 +3563,264 @@ def test_selected_decode_prepare_controls_indexer_dispatch(
     assert calls == [True, False, False]
 
 
+@pytest.mark.cpu_only
+def test_metadata_v2_replay_preserves_live_speculative_kv_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.attention.backends import interface as interface_module
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import DecoderReplayPlan
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
+        CSA2Layout,
+        CSA2MetadataParams,
+    )
+    from tensorrt_llm._torch.attention.metadata import core as core_module
+    from tensorrt_llm._torch.attention.metadata import csa2 as csa2_module
+    from tensorrt_llm._torch.attention.metadata.base import build_metadata
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs, MetadataConfig
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
+    from tensorrt_llm._torch.attention.metadata.sparse import SparseMetadata
+    from tensorrt_llm._torch.metadata import KVCacheParams
+
+    orig_empty = torch.empty
+
+    def cpu_empty(*args: object, **kwargs: object) -> torch.Tensor:
+        if kwargs.get("device") == "cuda":
+            kwargs = {**kwargs, "device": "cpu"}
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(
+        interface_module.AttentionMetadata,
+        "get_empty",
+        staticmethod(
+            lambda buffers, tensor_shape, dtype, cache_name, capture_graph=False: torch.zeros(
+                tensor_shape, dtype=dtype
+            )
+        ),
+    )
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(core_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(csa2_module, "apply_decoder_swa_floor", lambda meta, starts: None)
+
+    kv_mgr = SimpleNamespace(
+        num_pools=1,
+        max_blocks_per_seq=16,
+        max_seq_len=1024,
+        tokens_per_block=128,
+        host_kv_cache_block_offsets=torch.zeros((1, 4, 2, 16), dtype=torch.int32),
+        copy_batch_block_offsets=lambda *args, **kwargs: None,
+        swa_publication_token=object(),
+        open_swa_publication=lambda: object(),
+    )
+    cfg = MetadataConfig(
+        max_num_requests=4,
+        max_num_tokens=512,
+        max_num_sequences=4,
+        kv_cache_manager=kv_mgr,
+        sparse_metadata_params=CSA2MetadataParams(
+            layout=CSA2Layout((0, 1), (1,), (1,), window_size=128)
+        ),
+    )
+    root = build_metadata([TrtllmCoreMetadata, SparseMetadata, CSA2Metadata], cfg)
+    core = root.get_metadata(TrtllmCoreMetadata)
+    csa2 = root.get_metadata(CSA2Metadata)
+    assert core is not None and csa2 is not None
+    graph = core.create_cuda_graph_metadata(1).get_metadata(CSA2Metadata)
+    assert graph is not None
+    assert graph._csa2_query_tiles is csa2._csa2_query_tiles
+    assert graph._csa2_family_workspaces is csa2._csa2_family_workspaces
+    assert graph._csa2_prims_ts_arenas is csa2._csa2_prims_ts_arenas
+
+    def stub_prepare_csa2(*, swa_publication=None) -> None:
+        csa2._csa2_forward_serial = getattr(csa2, "_csa2_forward_serial", 0) + 1
+        csa2.csa2_indices = {}
+        csa2.csa2_candidates = {}
+        csa2.csa2_candidate_blocks = {}
+        csa2.csa2_candidate_counts = {}
+        csa2._csa2_last_layer = None
+
+    waited = []
+    stream = SimpleNamespace(wait_event=waited.append)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    object.__setattr__(csa2, "prepare_csa2", stub_prepare_csa2)
+    object.__setattr__(csa2, "_copy_csa2_tensor", lambda name, tensor: tensor)
+    object.__setattr__(csa2, "set_decoder_query_boundary", lambda layer: None)
+
+    # Sequence lengths [400, 7, 6], 2 contexts, window 128 -> first context keeps last 128 rows.
+    seq_lens = torch.tensor([400, 7, 6], dtype=torch.int)
+    kv_offsets = torch.tensor([-2], dtype=torch.int32)
+    step = BatchInputs(
+        seq_lens=seq_lens,
+        num_contexts=2,
+        request_ids=[1, 2, 3],
+        prompt_lens=[400, 7, 10],
+        kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0, 0, 10]),
+        kv_lens_offsets=kv_offsets,
+        stage_host=True,
+    )
+    root.prepare_all(step)
+    assert core.kv_lens_cuda_runtime.tolist() == [400, 7, 14]
+    assert core.inputs is step
+
+    total_rows = 400 + 7 + 6
+    csa2.csa2_indices = {0: torch.arange(total_rows, dtype=torch.int32).unsqueeze(1)}
+    csa2.csa2_candidates = {0: torch.arange(total_rows, dtype=torch.int32).unsqueeze(1)}
+    csa2.csa2_candidate_blocks = {0: torch.arange(total_rows, dtype=torch.int32).unsqueeze(1)}
+    csa2.csa2_candidate_counts = {0: torch.arange(total_rows, dtype=torch.int32)}
+    published = object()
+    csa2.publish_candidates_event(0, published)
+    csa2.csa2_precomputed_kv_layers = {0}
+    csa2._csa2_last_layer = 5
+
+    replay_rows = torch.cat(
+        [
+            torch.arange(400 - 128, 400, dtype=torch.int64),
+            torch.arange(400, 407, dtype=torch.int64),
+            torch.arange(407, 413, dtype=torch.int64),
+        ]
+    )
+    plan = DecoderReplayPlan(
+        rows=replay_rows,
+        replay_seq_lens=torch.tensor([128, 7, 6], dtype=torch.int),
+        replay_num_cached=[272, 0, 10],
+        saved_seq_lens=seq_lens.clone(),
+        saved_num_cached=[0, 0, 10],
+        replay_prompt_lens=[128, 7, 10],
+        saved_prompt_lens=[400, 7, 10],
+        num_encoder_tokens=total_rows,
+        swa_floors=[272, 0, 0],
+    )
+
+    enter_decoder_replay(root, plan, first_layer=1)
+    assert waited == [published]
+    assert core.seq_lens_cuda.tolist() == [128, 7, 6]
+
+    # Narrowed publications and live speculative KV endpoint (10 + 6 - 2 = 14) are preserved.
+    assert csa2.csa2_indices[0].squeeze(1).tolist() == replay_rows.tolist()
+    assert csa2.csa2_candidates[0].squeeze(1).tolist() == replay_rows.tolist()
+    assert csa2.csa2_candidate_blocks[0].squeeze(1).tolist() == replay_rows.tolist()
+    assert csa2.csa2_candidate_counts[0].tolist() == replay_rows.tolist()
+    assert core.kv_lens_cuda_runtime.tolist() == [400, 7, 14]
+    assert core.num_tokens == 141
+    assert csa2.kv_cache_params.num_cached_tokens_per_seq == [272, 0, 10]
+    assert csa2.prompt_lens == [128, 7, 10]
+
+    exit_decoder_replay(root, plan)
+    assert core.seq_lens_cuda.tolist() == seq_lens.tolist()
+    assert core.base_seq_lens_cuda[:3].tolist() == seq_lens.tolist()
+    assert core.kv_lens_cuda_runtime.tolist() == [400, 7, 14]
+    assert core.inputs is step
+    assert core.num_tokens == total_rows
+    assert csa2.kv_cache_params.num_cached_tokens_per_seq == [0, 0, 10]
+    assert csa2.prompt_lens == [400, 7, 10]
+    assert csa2.csa2_replay_query_rows is None
+
+    # Zero-replay-token branch: begin_decoder_replay returns None and exit restores state cleanly.
+    zero_plan = replace(
+        plan,
+        rows=torch.empty((0,), dtype=torch.int64),
+        replay_seq_lens=torch.tensor([0, 0, 0], dtype=torch.int),
+        replay_num_cached=[400, 7, 16],
+        replay_prompt_lens=[0, 0, 10],
+    )
+    assert csa2.begin_decoder_replay(zero_plan, first_layer=1) is None
+    assert core.num_tokens == 0
+    assert csa2.csa2_replay_query_rows.numel() == 0
+    csa2.exit_decoder_replay(zero_plan)
+    assert core.inputs is step
+    assert core.num_tokens == total_rows
+    assert core.kv_lens_cuda_runtime.tolist() == [400, 7, 14]
+    assert csa2.kv_cache_params.num_cached_tokens_per_seq == [0, 0, 10]
+    assert csa2.prompt_lens == [400, 7, 10]
+
+    chunk = BatchInputs(
+        seq_lens=torch.tensor([32], dtype=torch.int),
+        num_contexts=1,
+        request_ids=[1],
+        prompt_lens=[1024],
+        kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[992]),
+    )
+    root.prepare_all(chunk)
+    csa2.decoder_context_ends = (1024,)
+    identity = plan_decoder_replay(root, 128, private_decoder=True)
+    assert identity is not None and identity.swa_floors == [896]
+    assert identity.num_replay_tokens == identity.num_encoder_tokens == 32
+    enter_decoder_replay(root, identity, first_layer=1)
+    core.fmha_step_caches["replay"] = {}
+    with patch.object(core_module.device_copy, "copy") as copy_buffer:
+        exit_decoder_replay(root, identity)
+        copy_buffer.assert_not_called()
+    assert core.inputs is chunk
+    assert core.prompt_lens == [1024]
+    assert not core.fmha_step_caches
+
+
+@pytest.mark.cpu_only
+def test_metadata_v2_owner_staging_epoch_and_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.metadata.base import _Registry
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
+
+    registry = _Registry()
+    root = object.__new__(TrtllmCoreMetadata)
+    object.__setattr__(root, "_registry", registry)
+    owner = object.__new__(CSA2Metadata)
+    object.__setattr__(owner, "_registry", registry)
+    registry.add(root)
+    registry.add(owner)
+
+    root.kv_cache_manager = object()
+    root.is_cuda_graph = False
+    owner._csa2_stage_epoch = 1
+    registry.sealed = True
+
+    tile = object.__new__(CSA2TrtllmMetadata)
+    tile.prepared_lens = torch.zeros(4, dtype=torch.int32)
+    tile.num_sparse_topk = 16
+    tile.is_cuda_graph = False
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    entry1, compact1 = tile._stage_scratch(root, "g_eager", 4, "serial")
+    entry2, compact2 = tile._stage_scratch(root, "g_eager", 4, "serial")
+    entry3, scale1 = tile._stage_scratch(root, "g_eager", 4, "scale_serial")
+    entry4, scale2 = tile._stage_scratch(root, "g_eager", 4, "scale_serial")
+    assert compact1 is True and compact2 is False
+    assert scale1 is True and scale2 is False
+    assert entry1 is entry2 is entry3 is entry4
+
+    # Advancing only the owner's epoch invalidates both serial and scale_serial.
+    owner._csa2_stage_epoch = 2
+    _, compact3 = tile._stage_scratch(root, "g_eager", 4, "serial")
+    _, scale3 = tile._stage_scratch(root, "g_eager", 4, "scale_serial")
+    assert compact3 is True and scale3 is True
+
+    # A fresh set of selections also invalidates scratch within the same epoch.
+    owner.csa2_indices = {}
+    _, compact4 = tile._stage_scratch(root, "g_eager", 4, "serial")
+    assert compact4 is True
+
+    # Add a graph-reserved group, then release the eager context tile.
+    tile.is_cuda_graph = True
+    tile._stage_scratch(root, "g_graph", 4, "serial")
+    assert ("g_eager", 4, 16) in owner._csa2_stage_groups
+    assert ("g_graph", 4, 16) in owner._csa2_stage_groups
+    assert owner._csa2_stage_groups[("g_eager", 4, 16)]["graph_reserved"] is False
+    assert owner._csa2_stage_groups[("g_graph", 4, 16)]["graph_reserved"] is True
+
+    eager_tile = SimpleNamespace(
+        _csa2_graph_reserved=False, num_sparse_topk=16, workspace=torch.empty(1)
+    )
+    owner._csa2_query_tiles = {(0, 0, 4, 0, True, 0, 0, 0, 0): eager_tile}
+    owner._release_context_tiles()
+    assert ("g_eager", 4, 16) not in owner._csa2_stage_groups
+    assert ("g_graph", 4, 16) in owner._csa2_stage_groups
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()
 def test_prims_ts_metadata_main_bank_rows() -> None:
@@ -3706,3 +4005,312 @@ def test_fp8_pre_main_early_pv_layout_covers_rounded_tile(
     expected_early = ((main_keys + 31) // 32) * 32
     assert layout["early_main_rows"] == expected_early
     assert layout["k_rows"] >= expected_early
+
+
+@pytest.mark.cpu_only
+def test_shared_stage_reuse_parity_failure_and_workspace_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host-side shared-stage reuse/parity state machine and SM103 worklist workspace rate."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel as csa2_kernel
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import quantization as csa2_quant
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2BackendForwardArgs
+
+    class _Pool:
+        def __init__(self, cols: int, ptr: int):
+            self.ndim, self.dtype, self.shape = 2, torch.uint8, (4, cols)
+            self.device, self.is_cuda, self._ptr = torch.device("cpu"), True, ptr
+
+        def stride(self, dim: int) -> int:
+            return self.shape[1] if dim == 0 else 1
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+    md = object.__new__(CSA2TrtllmMetadata)
+    md._num_tokens, md.num_sparse_topk = 2, 256
+    md.swa_pool = torch.empty((1, 512), dtype=torch.bfloat16)
+    md.shared_pool = torch.empty((16, 512), dtype=torch.float8_e4m3fn)
+    md.shared_plan = SimpleNamespace(main_rows=65536)
+    swa_idx = torch.zeros((2, 2), dtype=torch.int64)
+    topk_idx = torch.zeros((2, 2), dtype=torch.int64)
+    logical = torch.zeros((2, 2), dtype=torch.int32)
+    swa_pool, main_a, main_b = _Pool(528, 0x1000), _Pool(288, 0x2000), _Pool(288, 0x3000)
+    src = SimpleNamespace(csa2_indices=torch.zeros(2), _csa2_stage_epoch=0)
+    state = SimpleNamespace(metadata=src)
+    calls, fail = [], [False]
+
+    def fake_stage(*_a, **kw):
+        calls.append((kw["compact"], kw["reuse_main"], kw["parity"], kw["use_sm103_worklist"]))
+        if fail[0]:
+            raise RuntimeError("injected staging failure")
+        md._csa2_shared_format = "sm103_worklist"
+
+    monkeypatch.setattr(csa2_quant, "_fused_gather_supported", lambda _: False)
+    monkeypatch.setattr(csa2_kernel, "can_use_sm103_shared_stage", lambda *a: True)
+    monkeypatch.setattr(csa2_kernel, "stage_shared_rows", fake_stage)
+
+    def run(group, pool=main_a):
+        args = CSA2BackendForwardArgs(
+            swa_pool=swa_pool,
+            swa_indices=swa_idx,
+            main_pool=pool,
+            topk_indices=topk_idx,
+            stage_group=group,
+            state=state,
+        )
+        md.stage_selected(args, main_logical=logical)
+
+    # Initial group -> repeated group -> changed index source (same owner) -> epoch & pool changes.
+    run((0, 0, 0))
+    run((0, 0, 0))
+    run((0, 1, 0))
+    src._csa2_stage_epoch = 1
+    run((0, 1, 0))
+    run((0, 2, 0), pool=main_b)
+    assert calls == [
+        (True, False, 0, True),
+        (False, False, 1, True),
+        (True, True, 0, True),
+        (True, False, 0, True),
+        (True, False, 0, True),
+    ]
+    assert md._csa2_shared_parity == 0 and md._csa2_shared_owner_serial is not None
+    # Failure clears published serials before staging so retry compacts fresh and commits on success.
+    fail[0] = True
+    with pytest.raises(RuntimeError, match="injected staging failure"):
+        run((0, 2, 0), pool=main_b)
+    assert md._csa2_shared_serial is None and md._csa2_shared_owner_serial is None
+    fail[0] = False
+    run((0, 2, 0), pool=main_b)
+    assert calls[-1] == (True, False, 0, True)
+    assert md._csa2_shared_serial is not None and md._csa2_shared_owner_serial is not None
+
+    layout = SimpleNamespace(
+        kv_source_layer_ids=(0,),
+        index_source_layer_ids=(0,),
+        compress_ratios={0: 1},
+        index_head_dim=128,
+    )
+    cfg = SimpleNamespace(
+        pretrained_config=None,
+        quant_config=None,
+        sparse_attention_config=None,
+        extra_attrs={"kv_cache_dtype": "fp8"},
+    )
+    monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
+    monkeypatch.setattr(CSA2Layout, "from_hf_config", lambda _: layout)
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 100)
+    sm100_rate = CSA2TrtllmMetadata.context_workspace_bytes_per_token(cfg)
+    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
+    sm103_rate = CSA2TrtllmMetadata.context_workspace_bytes_per_token(cfg)
+    assert sm103_rate - sm100_rate == 8
+    monkeypatch.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+    assert CSA2TrtllmMetadata.context_workspace_bytes_per_token(cfg) == sm100_rate
+    monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
+
+    # Escape hatch overrides cached auxiliary support and restores when cleared;
+    # indexer and auxiliary capability probes maintain independent cache entries.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
+
+    monkeypatch.setattr(sm103_support, "_NATIVE_SUPPORT_CACHE", {})
+    aux_probes, idx_probes = [0], [0]
+
+    def _aux_probe():
+        aux_probes[0] += 1
+        return True
+
+    def _idx_probe():
+        idx_probes[0] += 1
+        return False
+
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", _aux_probe)
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_indexer_sm103_supported", _idx_probe)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    assert csa2_kernel.sm103_aux_supported(0) is True
+    assert sm103_support.sm103_indexer_supported(0) is False
+    # Second query hits cache and must preserve distinct values without re-probing.
+    assert csa2_kernel.sm103_aux_supported(0) is True
+    assert sm103_support.sm103_indexer_supported(0) is False
+    monkeypatch.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+    assert csa2_kernel.sm103_aux_supported(0) is False
+    monkeypatch.delenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", raising=False)
+    assert csa2_kernel.sm103_aux_supported(0) is True
+    assert aux_probes == [1] and idx_probes == [1]
+
+    # Transient probe exceptions fall back without poisoning the support caches.
+    flaky_op, flaky_dev = [0], [0]
+
+    def _flaky_probe():
+        flaky_op[0] += 1
+        if flaky_op[0] == 1:
+            raise RuntimeError("transient cuda error")
+        return True
+
+    def _flaky_cap(_dev):
+        flaky_dev[0] += 1
+        if flaky_dev[0] == 1:
+            raise RuntimeError("transient capability error")
+        return (10, 3)
+
+    monkeypatch.setattr(sm103_support, "_SM103_DEVICE_CACHE", {})
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_aux_sm103_supported", _flaky_probe)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _flaky_cap)
+    assert csa2_kernel.sm103_aux_supported(0) is False
+    assert csa2_kernel.sm103_aux_supported(0) is True
+    assert csa2_kernel.sm103_aux_supported(0) is True
+    assert sm103_support.is_sm103_device(0) is False
+    assert sm103_support.is_sm103_device(0) is True
+    assert sm103_support.is_sm103_device(0) is True
+    assert flaky_op == [2] and flaky_dev == [2]
+
+    # Fake kernel returns contiguous gathered [N, 512] BF16 metadata on source device.
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        f_src = torch.empty((3, 512), dtype=torch.bfloat16, device="cuda")
+        f_idx = torch.empty((2,), dtype=torch.int64, device="cuda")
+        f_w = torch.empty((512,), dtype=torch.bfloat16, device="cuda")
+        f_out = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512_sm103(f_src, f_idx, f_w, 1e-6)
+        assert f_out.shape == (2, 512) and f_out.dtype == torch.bfloat16
+        assert f_out.device == f_src.device and f_out.is_contiguous()
+
+    # Real replay gather selector across owners and negative branches.
+    md.csa2_replay_mode = "encoder"
+    md.csa2_positions = torch.arange(6, dtype=torch.int32)
+    idx0, idx1 = torch.tensor([1, 4]), torch.tensor([0, 2, 5])
+    md.csa2_global_source_indices = {0: idx0, 1: idx1, 2: torch.empty(0, dtype=torch.int64)}
+    x6 = torch.empty((6, 4))
+    assert md.global_source_gather_indices(0, x6) is idx0
+    assert md.global_source_gather_indices(1, x6) is idx1
+    assert md.global_source_gather_indices(2, x6) is None
+    assert md.global_source_gather_indices(0, x6[:4]) is None
+    assert md.global_source_gather_indices(0, x6, x6) is None
+    md.csa2_replay_mode = None
+    assert md.global_source_gather_indices(0, x6) is None
+
+    # Real can_use_sm103_shared_stage requires 528-byte scaled SWA format, and real
+    # stage_shared_rows downgrades when compact=False encounters missing worklist buffers.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import selection_forward_key
+
+    monkeypatch.undo()
+    monkeypatch.setattr(csa2_kernel, "sm103_aux_supported", lambda _: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    big_plan = SimpleNamespace(main_rows=32768)
+    assert csa2_kernel.can_use_sm103_shared_stage(
+        md.shared_pool, swa_pool, main_a, big_plan, md, 2, "swa"
+    )
+    assert not csa2_kernel.can_use_sm103_shared_stage(
+        md.shared_pool, swa_pool, main_a, big_plan, md, 2, "swa_fp8"
+    )
+    assert not csa2_kernel.can_use_sm103_shared_stage(
+        md.shared_pool, _Pool(512, 0x1000), main_a, big_plan, md, 2, "swa"
+    )
+    monkeypatch.setattr(csa2_quant, "_fused_gather_supported", lambda _: False)
+    monkeypatch.setattr(csa2_kernel, "can_use_sm103_shared_stage", lambda *a: True)
+    monkeypatch.setattr(
+        csa2_kernel, "_cache_kernels", lambda: SimpleNamespace(SharedDecodeKernel=lambda *a: None)
+    )
+    launch_tags = []
+    monkeypatch.setattr(csa2_kernel, "_launch", lambda key, *a, **kw: launch_tags.append(key[0]))
+    monkeypatch.setattr(csa2_kernel, "_ptr", lambda *a, **kw: 0)
+    monkeypatch.setattr(csa2_kernel, "_stream", lambda *a, **kw: 0)
+    md2 = object.__new__(CSA2TrtllmMetadata)
+    md2._num_tokens, md2.num_sparse_topk = 2, 256
+    md2.swa_pool = torch.empty((1, 512), dtype=torch.bfloat16)
+    md2.shared_pool = torch.empty((6, 512), dtype=torch.float8_e4m3fn)
+    md2._csa2_shared_selected = torch.zeros(6, dtype=torch.int32)
+    md2._csa2_shared_main_scales = torch.zeros(2, dtype=torch.int32)
+    md2.prepared_counter = torch.zeros(1, dtype=torch.uint32)
+    md2.prepared_indices = torch.zeros((2, 256), dtype=torch.int32)
+    md2.prepared_lens = torch.zeros(2, dtype=torch.int32)
+    md2.mla_bmm1_scale = torch.zeros(2, dtype=torch.float32)
+    md2.mla_bmm2_scale = torch.zeros(1, dtype=torch.float32)
+    md2.shared_plan = SimpleNamespace(
+        swa_rows=2,
+        main_rows=3,
+        swa_pages=torch.zeros((1, 1), dtype=torch.int32),
+        main_pages=torch.zeros((1, 1), dtype=torch.int32),
+        swa_starts=torch.zeros(1, dtype=torch.int64),
+        swa_offsets=torch.zeros(2, dtype=torch.int64),
+        main_offsets=torch.zeros(2, dtype=torch.int64),
+        swa_page_size=8,
+        main_page_size=8,
+        num_requests=1,
+    )
+    md2._csa2_shared_format = "sm103_worklist"
+    md2._csa2_shared_serial = ((0, 0, 0), "swa", *selection_forward_key(src), 2)
+    md2._csa2_shared_parity = 0
+    md2.stage_selected(
+        CSA2BackendForwardArgs(
+            swa_pool=swa_pool,
+            swa_indices=swa_idx,
+            main_pool=main_a,
+            topk_indices=topk_idx,
+            stage_group=(0, 0, 0),
+            state=state,
+        ),
+        main_logical=logical,
+        kv_scale_orig_quant=torch.ones(1),
+        kv_scale_quant_orig=torch.ones(1),
+        q_scale_quant_orig=torch.ones(1),
+    )
+    assert md2._csa2_shared_format == "fallback"
+    assert launch_tags == ["shared_decode"]
+
+
+@pytest.mark.cpu_only
+def test_sm103_gen_fmha_non_sm103_python_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-SM103 capability and missing native op symbol fail closed in gen_fmha Python helpers."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+
+    gen_fmha.gen_fmha_device_supported.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
+        assert not gen_fmha.gen_fmha_device_supported(0)
+        assert not gen_fmha.sm103_engine_supported(0)
+
+        # Missing native probe symbol on an SM103-capable device must return False without entering CUDA context.
+        gen_fmha.gen_fmha_device_supported.cache_clear()
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 3))
+        monkeypatch.setattr(torch.ops, "trtllm", SimpleNamespace())
+
+        def _forbid_cuda_device(_idx: int):
+            raise AssertionError("should not enter CUDA device context when op symbol is missing")
+
+        monkeypatch.setattr(torch.cuda, "device", _forbid_cuda_device)
+        assert gen_fmha.gen_fmha_device_supported(0)
+        assert not gen_fmha.sm103_engine_supported(0)
+    finally:
+        gen_fmha.gen_fmha_device_supported.cache_clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_sm103_gen_fmha_non_sm103_op_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On non-SM103 CUDA GPUs, csa2_sparse_gen_fmha fails closed without module-level fused-decode skip."""
+    import tensorrt_llm  # noqa: F401
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+
+    dev = torch.cuda.current_device()
+    if torch.cuda.get_device_capability(dev) != (10, 3):
+        assert not torch.ops.trtllm.csa2_sparse_gen_fmha_supported()
+        assert not gen_fmha.sm103_engine_supported(dev)
+        with pytest.raises(RuntimeError, match="SM103"):
+            torch.ops.trtllm.csa2_sparse_gen_fmha(
+                torch.zeros((128, 512), device="cuda", dtype=torch.float8_e4m3fn),
+                torch.zeros((4, 64, 512), device="cuda", dtype=torch.float8_e4m3fn),
+                torch.zeros((4, 128), device="cuda", dtype=torch.int32),
+                torch.ones((4,), device="cuda", dtype=torch.int32),
+                torch.ones((2,), device="cuda", dtype=torch.float32),
+                torch.ones((1,), device="cuda", dtype=torch.float32),
+                None,
+                torch.empty((4, 64, 512), device="cuda", dtype=torch.bfloat16),
+            )
+    gen_fmha.gen_fmha_device_supported.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (10, 0))
+        assert not gen_fmha.gen_fmha_device_supported(dev)
+        assert not gen_fmha.sm103_engine_supported(dev)
+    finally:
+        gen_fmha.gen_fmha_device_supported.cache_clear()

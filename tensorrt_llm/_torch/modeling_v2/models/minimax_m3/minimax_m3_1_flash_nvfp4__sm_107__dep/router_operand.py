@@ -39,7 +39,7 @@ from tensorrt_llm.logger import logger
 from . import shared_mxfp8 as _shared
 from .m31_switches import m31_disabled
 from .merge_mxfp8 import MAX_ROWS
-from .tail import flashinfer_norm_decline_reason
+from .norm_checks import flashinfer_norm_decline_reason
 
 DEP_ROUTER_OPERAND = not m31_disabled("DEP_ROUTER_OPERAND")
 

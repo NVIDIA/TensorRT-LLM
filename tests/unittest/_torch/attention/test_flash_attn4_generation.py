@@ -459,3 +459,10 @@ def test_split_workspaces_are_owned_per_kv_cache_manager():
     assert _split_workspace(first, 2, 4, 4, 4, 64, q) is workspace
     other = _split_workspace(second, 2, 4, 4, 4, 64, q)
     assert all(a.data_ptr() != b.data_ptr() for a, b in zip(workspace, other))
+    # Smaller shapes slice the same high-water backing without adding another cache entry.
+    smaller = _split_workspace(first, 1, 2, 2, 4, 64, q)
+    assert smaller[0].shape == (2, 2, 4, 64)
+    assert all(
+        a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+        for a, b in zip(workspace, smaller, strict=True)
+    )

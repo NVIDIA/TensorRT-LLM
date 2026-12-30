@@ -32,7 +32,10 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as fused
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as fi
-from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import min_p_renorm_probs
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import (
+    GREEDY_TEMPERATURE_THRESHOLD,
+    min_p_renorm_probs,
+)
 
 DISABLE_TOPK = torch.iinfo(torch.int32).max
 DISABLE_TOPP = 1.0
@@ -162,6 +165,61 @@ def _rng(
         torch.tensor([seed], dtype=torch.int64, device=device),
         torch.tensor([offset], dtype=torch.int64, device=device),
     )
+
+
+@pytest.mark.parametrize(
+    "rows,vocab",
+    [
+        (48, 4096),  # many rows: one CTA per row, for all three ops
+        (
+            2,
+            151936,
+        ),  # few rows, large vocabulary: the split path of the two ops that return probabilities
+    ],
+)
+def test_greedy_rows_take_the_lowest_tied_argmax_and_the_one_hot(rows: int, vocab: int) -> None:
+    """Rows at or below ``greedy_threshold`` get the lowest index among exactly tied maxima, and the
+    one-hot of it as probabilities. Sampled rows in the same call are left alone. ``torch.randn``
+    never ties, so the test plants the maxima at known indices.
+    """
+    dev = "cuda"
+    torch.manual_seed(1)
+    logits = torch.randn(rows, vocab, device=dev) * 3.0
+    # Three bit-identical maxima per row, one third of the vocabulary apart, so they fall in different
+    # vocabulary splits; the lowest index is nonzero and differs per row.
+    gap = vocab // 3
+    low = torch.linspace(1, vocab - 2 * gap - 1, rows, device=dev).long()
+    tie_idx = torch.stack([low, low + gap, low + 2 * gap], dim=1)
+    logits.scatter_(1, tie_idx, logits.max().item() + 1.0)
+    greedy = torch.arange(rows, device=dev) % 2 == 0
+    temps, top_ks, top_ps, min_ps = _params(rows, device=dev, top_p=0.9)
+    temps[greedy] = (
+        GREEDY_TEMPERATURE_THRESHOLD / 10
+    )  # the sentinel speculative decoding gives a greedy row
+    seed, offset = _rng(rows, dev)
+    threshold = GREEDY_TEMPERATURE_THRESHOLD
+
+    expected_token = low.int()
+    expected_probs = torch.zeros(rows, vocab, device=dev).scatter_(1, low[:, None], 1.0)
+
+    tokens = fused.fused_sample_from_logits(
+        logits, temps, top_ks, top_ps, min_ps, seed=seed, offset=offset, greedy_threshold=threshold
+    )
+    tokens_wp, probs_wp = fused.fused_sample_from_logits_with_probs(
+        logits, temps, top_ks, top_ps, min_ps, seed=seed, offset=offset, greedy_threshold=threshold
+    )
+    probs = fused.fused_compute_probs_from_logits(
+        logits, temps, top_ks, top_ps, min_ps, greedy_threshold=threshold
+    )
+    for got in (tokens, tokens_wp):
+        assert torch.equal(got[greedy], expected_token[greedy])
+        # A sampled row still draws a valid token.
+        assert ((got[~greedy] >= 0) & (got[~greedy] < vocab)).all()
+    for got in (probs, probs_wp):
+        assert torch.equal(got[greedy], expected_probs[greedy])
+        torch.testing.assert_close(got[~greedy].sum(-1), torch.ones_like(got[~greedy][:, 0]))
+        # A sampled row is not collapsed to one token: the three tied maxima share the nucleus.
+        assert ((got[~greedy] > 0).sum(-1) > 1).all()
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

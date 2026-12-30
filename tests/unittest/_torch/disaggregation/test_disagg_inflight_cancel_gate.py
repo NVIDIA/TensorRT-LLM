@@ -19,6 +19,7 @@ from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
+from fake_kv_cache_transceiver import FakeKvCacheTransceiver
 
 from tensorrt_llm._torch.disaggregation import kv_cache_transceiver as transceiver_module
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
@@ -37,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+from tensorrt_llm.mapping import Mapping
 
 
 @pytest.fixture(autouse=True)
@@ -394,6 +396,10 @@ def test_preclassified_fatal_error_keeps_adp_response_collectives_aligned() -> N
     executor.executor_request_queue.enqueue_shutdown_request.assert_called_once_with()
 
 
+def _create_transceiver(config: CacheTransceiverConfig):
+    return transceiver_module.create_kv_cache_transceiver(Mapping(), Mock(), Mock(), Mock(), config)
+
+
 @pytest.mark.parametrize(
     "backend,runtime,nixl_backend",
     [
@@ -410,7 +416,7 @@ def test_feature_opt_in_rejects_unqualified_config(monkeypatch, backend, runtime
     config = CacheTransceiverConfig(backend=backend, transceiver_runtime=runtime)
 
     with pytest.raises(ValueError, match="currently supported only"):
-        transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+        _create_transceiver(config)
 
 
 @pytest.mark.parametrize("nixl_backend", [None, "UCX"])
@@ -419,11 +425,11 @@ def test_feature_opt_in_accepts_cpp_nixl_ucx(monkeypatch, nixl_backend):
     if nixl_backend is not None:
         monkeypatch.setenv(transceiver_module._NIXL_KVCACHE_BACKEND_ENV, nixl_backend)
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
-    expected = object()
+    expected = FakeKvCacheTransceiver()
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
-    result = transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    result = _create_transceiver(config)
 
     assert result is expected
     assert config.backend == "NIXL"
@@ -444,7 +450,7 @@ def test_feature_opt_in_rejects_unsupported_transfer_mode(monkeypatch, unsupport
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
 
     with pytest.raises(ValueError, match="currently supported only"):
-        transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+        _create_transceiver(config)
 
 
 def test_feature_opt_in_requires_finite_transfer_timeout(monkeypatch):
@@ -454,7 +460,7 @@ def test_feature_opt_in_requires_finite_transfer_timeout(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="finite kv_transfer_timeout_ms"):
-        transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+        _create_transceiver(config)
 
 
 def test_feature_opt_in_rejects_default_backend(monkeypatch):
@@ -463,7 +469,7 @@ def test_feature_opt_in_rejects_default_backend(monkeypatch):
     config = CacheTransceiverConfig(backend="DEFAULT")
 
     with pytest.raises(ValueError, match="backend='DEFAULT'"):
-        transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+        _create_transceiver(config)
 
 
 def test_feature_opt_in_rejects_ambiguous_legacy_backend_env(monkeypatch):
@@ -473,7 +479,7 @@ def test_feature_opt_in_rejects_ambiguous_legacy_backend_env(monkeypatch):
     config = CacheTransceiverConfig(backend="DEFAULT")
 
     with pytest.raises(ValueError, match="multiple legacy backend selectors"):
-        transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+        _create_transceiver(config)
 
 
 def test_feature_opt_in_explicit_backend_ignores_legacy_selectors(monkeypatch):
@@ -481,11 +487,11 @@ def test_feature_opt_in_explicit_backend_ignores_legacy_selectors(monkeypatch):
     monkeypatch.setenv("TRTLLM_USE_NIXL_KVCACHE", "1")
     monkeypatch.setenv("TRTLLM_USE_UCX_KVCACHE", "1")
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
-    expected = object()
+    expected = FakeKvCacheTransceiver()
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
-    result = transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    result = _create_transceiver(config)
 
     assert result is expected
     constructor.assert_called_once()
@@ -501,11 +507,11 @@ def test_direct_cpp_wrapper_rejects_python_runtime_opt_in(monkeypatch):
 
 def test_flag_unset_preserves_existing_backend_selection(monkeypatch):
     config = CacheTransceiverConfig(backend="UCX", transceiver_runtime="CPP")
-    expected = object()
+    expected = FakeKvCacheTransceiver()
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
-    result = transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    result = _create_transceiver(config)
 
     assert result is expected
     assert config.backend == "UCX"
@@ -514,13 +520,13 @@ def test_flag_unset_preserves_existing_backend_selection(monkeypatch):
 
 def test_flag_unset_preserves_python_transceiver(monkeypatch):
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
-    expected = object()
+    expected = FakeKvCacheTransceiver()
     constructor = Mock(return_value=expected)
     fake_module = SimpleNamespace(KvCacheTransceiverV2=constructor)
     monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.disaggregation.transceiver", fake_module)
 
     result = transceiver_module.create_kv_cache_transceiver(
-        Mock(), Mock(), Mock(spec=KVCacheManagerV2), Mock(), config
+        Mapping(), Mock(), Mock(spec=KVCacheManagerV2), Mock(), config
     )
 
     assert result is expected
@@ -529,14 +535,14 @@ def test_flag_unset_preserves_python_transceiver(monkeypatch):
 
 def test_python_nixl_transceiver_accepts_v2_mamba_manager(monkeypatch):
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
-    expected = object()
+    expected = FakeKvCacheTransceiver()
     constructor = Mock(return_value=expected)
     fake_module = SimpleNamespace(KvCacheTransceiverV2=constructor)
     monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.disaggregation.transceiver", fake_module)
     manager = object.__new__(MambaHybridCacheManagerV2)
 
     result = transceiver_module.create_kv_cache_transceiver(
-        Mock(), Mock(), manager, Mock(), config, manager
+        Mapping(), Mock(), manager, Mock(), config, manager
     )
 
     assert result is expected
@@ -550,7 +556,7 @@ def test_cpp_runtime_rejects_v2_mamba_manager(runtime):
 
     with pytest.raises(ValueError, match="requires transceiver_runtime='PYTHON'"):
         transceiver_module.create_kv_cache_transceiver(
-            Mock(), Mock(), manager, Mock(), config, manager
+            Mapping(), Mock(), manager, Mock(), config, manager
         )
 
 
@@ -560,7 +566,7 @@ def test_python_runtime_rejects_cpp_mamba_manager():
 
     with pytest.raises(ValueError, match="cannot drive CppMambaHybridCacheManager"):
         transceiver_module.create_kv_cache_transceiver(
-            Mock(), Mock(), manager, Mock(), config, manager
+            Mapping(), Mock(), manager, Mock(), config, manager
         )
 
 
@@ -568,12 +574,12 @@ def test_python_runtime_rejects_cpp_mamba_manager():
 def test_cpp_runtime_keeps_cpp_mamba_manager(monkeypatch, runtime):
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime=runtime)
     manager = object.__new__(CppMambaHybridCacheManager)
-    expected = object()
+    expected = FakeKvCacheTransceiver()
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
     result = transceiver_module.create_kv_cache_transceiver(
-        Mock(), Mock(), manager, Mock(), config, manager
+        Mapping(), Mock(), manager, Mock(), config, manager
     )
 
     assert result is expected
@@ -583,11 +589,11 @@ def test_cpp_runtime_keeps_cpp_mamba_manager(monkeypatch, runtime):
 def test_flag_unset_preserves_libfabric_selection(monkeypatch):
     monkeypatch.setenv(transceiver_module._NIXL_KVCACHE_BACKEND_ENV, "LIBFABRIC")
     config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
-    expected = object()
+    expected = FakeKvCacheTransceiver()
     constructor = Mock(return_value=expected)
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
-    result = transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    result = _create_transceiver(config)
 
     assert result is expected
     constructor.assert_called_once()
@@ -605,10 +611,10 @@ def test_flag_unset_preserves_libfabric_selection(monkeypatch):
 def test_flag_unset_preserves_legacy_backend_env(monkeypatch, selector, expected_backend):
     monkeypatch.setenv(selector, "1")
     config = CacheTransceiverConfig(backend="DEFAULT", transceiver_runtime="CPP")
-    constructor = Mock(return_value=object())
+    constructor = Mock(return_value=FakeKvCacheTransceiver())
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", constructor)
 
-    transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    _create_transceiver(config)
 
     assert config.backend == expected_backend
     constructor.assert_called_once()
@@ -625,7 +631,7 @@ def test_flag_unset_preserves_legacy_backend_env_precedence(monkeypatch):
     config = CacheTransceiverConfig(backend="DEFAULT", transceiver_runtime="CPP")
     monkeypatch.setattr(transceiver_module, "BindKvCacheTransceiver", Mock())
 
-    transceiver_module.create_kv_cache_transceiver(Mock(), Mock(), Mock(), Mock(), config)
+    _create_transceiver(config)
 
     assert config.backend == "NIXL"
 
@@ -669,7 +675,7 @@ def test_cpp_capability_is_config_scoped(
         impl=object(),
     )
 
-    transceiver = BindKvCacheTransceiver(Mock(), dist, kv_cache_manager, Mock(), config)
+    transceiver = BindKvCacheTransceiver(Mock(cp_size=1), dist, kv_cache_manager, Mock(), config)
 
     assert transceiver.consumes_transfer_buffer
     assert transceiver.supports_inflight_request_cancellation() is expected

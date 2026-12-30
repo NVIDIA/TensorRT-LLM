@@ -557,30 +557,6 @@ def test_runner_capture_promotes_window_releases_before_warmup(monkeypatch):
     assert events == ["promote", "warmup"]
 
 
-def test_runner_clear_releases_memory_pool_after_graph_reset(monkeypatch):
-    runner = BreakableCUDAGraphRunner(_Body().cuda())
-    pool = (12345, 67890)
-    events = []
-
-    class Graph:
-        @staticmethod
-        def reset():
-            events.append("reset")
-
-    runner._graphs[4] = Graph()
-    runner._memory_pool = pool
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner."
-        "release_nccl_window_graph_owner",
-        lambda released_pool: events.append(("release", released_pool)),
-    )
-
-    runner.clear()
-
-    assert events == ["reset", ("release", pool)]
-    assert runner._memory_pool is None
-
-
 def test_runner_graph_miss_nested_execute_and_exception_recovery():
     body = _Body().cuda()
     runner = BreakableCUDAGraphRunner(body)

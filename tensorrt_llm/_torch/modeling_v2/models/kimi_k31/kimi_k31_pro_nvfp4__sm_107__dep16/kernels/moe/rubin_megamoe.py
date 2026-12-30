@@ -64,6 +64,7 @@ class MegaMoeBucket(NamedTuple):
     # (``masks_invalid_routes``).
     routes_adaptive: bool = False
     masks_invalid_routes: bool = False
+    resolved_tactic: tuple | None = None
 
 
 class MegaMoeWorkspace(NamedTuple):
@@ -241,6 +242,7 @@ def build_workspace(
                 precomputed_tactic,
                 bool(properties.routes_adaptive),
                 bool(properties.masks_invalid_routes),
+                properties.resolved_tactic,
             )
         else:
             regions = get_megamoe_symm_provider(
@@ -268,6 +270,7 @@ def build_workspace(
                 precomputed_tactic,
                 bool(properties.routes_adaptive),
                 bool(properties.masks_invalid_routes),
+                properties.resolved_tactic,
             )
         buckets.append(bucket)
     if ep_rank == 0:

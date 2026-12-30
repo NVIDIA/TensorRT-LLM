@@ -286,7 +286,7 @@ def test_save_videos_path_list_no_extension_appends(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# libx264 preset (TRTLLM_VIDEO_ENCODING_X264_PRESET)
+# libx264 settings (TRTLLM_VIDEO_ENCODING_X264_PRESET and per-save settings)
 # ---------------------------------------------------------------------------
 
 _PRESET_ENV = "TRTLLM_VIDEO_ENCODING_X264_PRESET"
@@ -308,21 +308,60 @@ def test_x264_preset_rejects_unknown_value(monkeypatch):
         encoding._x264_preset()
 
 
-def test_ffmpeg_encoder_passes_preset_to_ffmpeg(monkeypatch, tmp_path):
-    monkeypatch.setenv(_PRESET_ENV, "veryfast")
+def _encoded_command(tmp_path, name="out.mp4") -> list:
     # The mocked process takes the clip in the serial path's single communicate() call.
-    monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
     process = mock.Mock(returncode=0)
     process.communicate.return_value = (b"", b"")
     with (
+        mock.patch.dict("os.environ", {encoding._PIPE_MODE_ENV: "serial"}),
         mock.patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"),
         mock.patch.object(encoding.subprocess, "Popen", return_value=process) as popen,
     ):
         encoding._FfmpegCliEncoder().encode_video(
-            _dummy_video(), str(tmp_path / "out.mp4"), frame_rate=16.0
+            _dummy_video(), str(tmp_path / name), frame_rate=16.0
         )
-    cmd = popen.call_args.args[0]
-    assert cmd[cmd.index("-preset") + 1] == "veryfast"
+    return popen.call_args.args[0]
+
+
+def _preset_and_crf(cmd) -> tuple:
+    return cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]
+
+
+def test_ffmpeg_encoder_defaults_to_medium_and_crf_23(tmp_path, monkeypatch):
+    monkeypatch.delenv(_PRESET_ENV, raising=False)
+    assert _preset_and_crf(_encoded_command(tmp_path)) == ("medium", "23")
+
+
+def test_ffmpeg_encoder_passes_the_preset_variable_to_an_mp4(tmp_path, monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "veryfast")
+    assert _preset_and_crf(_encoded_command(tmp_path)) == ("veryfast", "23")
+
+
+def test_an_ffmpeg_avi_uses_the_server_preset_and_crf_23(tmp_path, monkeypatch):
+    # A save's own settings are for MP4; the AVI takes the server's preset, as before them.
+    monkeypatch.setenv(_PRESET_ENV, "veryfast")
+    token = encoding._x264_settings.set(encoding.X264Settings(preset="slow", crf=18))
+    try:
+        cmd = _encoded_command(tmp_path, "out.avi")
+    finally:
+        encoding._x264_settings.reset(token)
+    assert _preset_and_crf(cmd) == ("veryfast", "23")
+
+
+def test_an_ffmpeg_avi_refuses_a_bad_server_preset(tmp_path, monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "turbo")
+    with pytest.raises(ValueError, match="TRTLLM_VIDEO_ENCODING_X264_PRESET"):
+        _encoded_command(tmp_path, "out.avi")
+
+
+def test_ffmpeg_encoder_passes_the_saves_preset_and_crf(tmp_path, monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "slow")
+    token = encoding._x264_settings.set(encoding.X264Settings(preset="veryfast", crf=18))
+    try:
+        cmd = _encoded_command(tmp_path)
+    finally:
+        encoding._x264_settings.reset(token)
+    assert _preset_and_crf(cmd) == ("veryfast", "18")
 
 
 # ---------------------------------------------------------------------------

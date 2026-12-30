@@ -148,6 +148,7 @@ class MlaDecodeConfig(Nvfp4KVConfig):
     epilogue_sync_threads: int = 128  # 4 warps * 32
     softmax_order_bar_0_id: int = 5
     softmax_order_bar_1_id: int = 6
+    softmax_tile_bar_id: int = 7
 
     # TMEM sync barrier (for alloc/dealloc)
     tmem_sync_bar_id: int = 1

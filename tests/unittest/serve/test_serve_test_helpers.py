@@ -15,14 +15,18 @@
 """Self-tests of the serve test seam: the helpers other serve tests build on."""
 
 import asyncio
+import functools
 import json
 import os
+import subprocess
 import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi import APIRouter, FastAPI
 from prometheus_client import REGISTRY
+from test_common.serve import cpu_tests
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
 from test_common.serve.cpu_tests import select_entries
 from test_common.serve.fakes import (
@@ -36,8 +40,11 @@ from test_common.serve.middleware import middleware_snapshot
 from test_common.serve.routes import _records_conflict, compare, effective_routes, snapshot_routes
 
 import tensorrt_llm._utils
+from tensorrt_llm.executor.utils import RequestError, RequestRejectedError
 from tensorrt_llm.inputs.media_io import BaseMediaIO
+from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.serve import openai_server
 from tensorrt_llm.usage import usage_lib
 
 # threadleak is off: the scripted-generation tests create TestClients and run
@@ -49,7 +56,6 @@ pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _MISSING = object()
-
 
 # ---------------------------------------------------------------------------
 # effective_routes
@@ -176,7 +182,11 @@ def test_middleware_snapshot_format():
 # ---------------------------------------------------------------------------
 
 
-def test_isolated_serve_env_restores_global_state(tmp_path):
+def test_isolated_serve_env_restores_global_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An inherited embeddings limit must not reach the server under test.
+    monkeypatch.setenv("TRTLLM_MM_EMBEDS_MAX_BYTES", "1")
     environ_before = dict(os.environ)
     media_executor_before = BaseMediaIO._executor
     prometheus_dir_before = getattr(tensorrt_llm._utils, "prometheus_multiproc_dir", _MISSING)
@@ -185,11 +195,13 @@ def test_isolated_serve_env_restores_global_state(tmp_path):
 
     with isolated_serve_env(tmp_path) as env:
         env.build_openai_server(AggConfig(return_perf_metrics=True))
+        assert "TRTLLM_MM_EMBEDS_MAX_BYTES" not in os.environ
         os.environ["A2_RESTORE_SENTINEL"] = "1"
         sink = env.record_terminations()
         assert usage_lib._SESSION is not None and sink == []
 
     assert dict(os.environ) == environ_before
+    assert os.environ["TRTLLM_MM_EMBEDS_MAX_BYTES"] == "1"
     assert BaseMediaIO._executor is media_executor_before
     prometheus_dir_after = getattr(tensorrt_llm._utils, "prometheus_multiproc_dir", _MISSING)
     if prometheus_dir_before is _MISSING:
@@ -307,6 +319,53 @@ def test_cpu_tests_selection_keeps_node_ids(tmp_path):
         assert not notes, notes
 
 
+@pytest.mark.parametrize(
+    "outcomes, expected",
+    [((0, None, 5), 124), ((7, None, 0), 7), ((0, 0, 0), 0)],
+    ids=["timeout-continues", "first-failure", "success"],
+)
+def test_serve_cpu_runner_bounds_each_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    outcomes: tuple[int | None, ...],
+    expected: int,
+) -> None:
+    targets = [f"unittest/serve/test_{index}.py" for index in range(3)]
+    serve_directory = tmp_path / "tests" / "unittest" / "serve"
+    serve_directory.mkdir(parents=True)
+    for target in targets:
+        (tmp_path / "tests" / target).write_text(
+            "import pytest\npytestmark = pytest.mark.cpu_only\n"
+        )
+    cpu_list = tmp_path / "l0_cpu.yml"
+    cpu_list.write_text("tests:\n" + "".join(f"  - {target}\n" for target in targets))
+    monkeypatch.setattr(cpu_tests, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(cpu_tests, "select_entries", functools.partial(select_entries, cpu_list))
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+    calls = []
+
+    def run_entry(
+        command: list[str], *, cwd: Path, env: dict[str, str], timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        index = len(calls)
+        calls.append(command)
+        assert command[-2:] == [targets[index], "-q"]
+        assert cwd == tmp_path / "tests"
+        assert env["LLM_MODELS_ROOT"] == str(tmp_path)
+        assert env["PYTHONPATH"].split(os.pathsep)[0] == str(tmp_path / "tests" / "unittest")
+        assert timeout == 3600
+        returncode = outcomes[index]
+        if returncode is None:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, returncode)
+
+    monkeypatch.setattr(cpu_tests.subprocess, "run", run_entry)
+    assert cpu_tests.main(["-q"]) == expected
+    assert len(calls) == len(targets)
+    assert ("timed out after 3600 seconds" in capfd.readouterr().err) == (None in outcomes)
+
+
 # ---------------------------------------------------------------------------
 # Scripted generation through the production handlers
 # ---------------------------------------------------------------------------
@@ -389,16 +448,194 @@ def test_postprocess_worker_path_answers_through_postprocess_result(serve_env):
     assert any('"content"' in line for line in lines[:-1])
 
 
-def test_raise_on_call_returns_400_and_records_the_call(serve_env):
-    server = serve_env.build_openai_server(AggConfig())
-    server.generator.script(ScriptedOutput(raise_on_call=RuntimeError("scripted failure")))
+_COMPLETION_BODY = {"model": "fake-model", "prompt": "hi"}
+_RESPONSES_BODY = {"model": "fake-model", "input": "hi", "store": False}
+
+
+_SECRET = "scripted failure TRTLLM_SH1"  # carries an opaque-state marker
+
+
+def _remote_rejection(message: str) -> RequestError:
+    """A remote (gRPC) engine's refusal of a request."""
+    from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineRequestError, pb
+
+    return EngineRequestError(pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, message)
+
+
+def _validation_rejection(message: str) -> RequestError:
+    """A remote engine's frontend refusing a request before submitting it (also a ValueError)."""
+    from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineValidationError
+
+    return EngineValidationError(message)
+
+
+@pytest.mark.parametrize(
+    "error_type, config, path, body, message",
+    [
+        (RuntimeError, AggConfig(), "/v1/chat/completions", _CHAT_BODY, "scripted failure"),
+        (RuntimeError, AggConfig(), "/v1/chat/completions", _CHAT_BODY, _SECRET),
+        (RequestRejectedError, AggConfig(), "/v1/chat/completions", _CHAT_BODY, "scripted failure"),
+        (RequestRejectedError, AggConfig(), "/v1/chat/completions", _CHAT_BODY, _SECRET),
+        (
+            RequestRejectedError,
+            AggConfig(),
+            "/v1/completions",
+            _COMPLETION_BODY,
+            "scripted failure",
+        ),
+        (RequestRejectedError, AggConfig(), "/v1/responses", _RESPONSES_BODY, "scripted failure"),
+        (
+            RequestRejectedError,
+            AggConfig(model_type="gpt_oss"),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
+        (
+            _remote_rejection,
+            AggConfig(model_type="gpt_oss"),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
+        (
+            _validation_rejection,
+            AggConfig(),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
+        (
+            _validation_rejection,
+            AggConfig(),
+            "/v1/completions",
+            _COMPLETION_BODY,
+            "scripted failure",
+        ),
+        (
+            _validation_rejection,
+            AggConfig(model_type="gpt_oss"),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
+        # An ordinary invalid request is answered without a log line.
+        (ValueError, AggConfig(), "/v1/chat/completions", _CHAT_BODY, "scripted failure"),
+        (
+            ValueError,
+            AggConfig(model_type="gpt_oss"),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
+        (
+            RequestRejectedError,
+            AggConfig(role=ServerRole.MM_ENCODER),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
+        # Any other request error keeps its traceback on every route.
+        (RequestError, AggConfig(), "/v1/completions", _COMPLETION_BODY, "scripted failure"),
+        (RequestError, AggConfig(), "/v1/responses", _RESPONSES_BODY, "scripted failure"),
+        (
+            RequestError,
+            AggConfig(model_type="gpt_oss"),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
+        (
+            RequestError,
+            AggConfig(role=ServerRole.MM_ENCODER),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
+    ],
+    ids=[
+        "chat-error",
+        "chat-error-secret",
+        "chat",
+        "chat-secret",
+        "completions",
+        "responses",
+        "harmony",
+        "harmony-remote",
+        "chat-validation",
+        "completions-validation",
+        "harmony-validation",
+        "chat-value",
+        "harmony-value",
+        "mm_encoder",
+        "completions-error",
+        "responses-error",
+        "harmony-error",
+        "mm_encoder-error",
+    ],
+)
+def test_raise_on_call_returns_400_and_records_the_call(
+    serve_env, monkeypatch, error_type, config, path, body, message
+):
+    server = serve_env.build_openai_server(config)
+    if server.use_harmony:
+        # A stub adapter, so the case loads no Harmony vocab file.
+        server.harmony_adapter = Mock(spec=openai_server.HarmonyAdapter)
+        server.harmony_adapter.openai_to_harmony_tokens.return_value = [5]
+        server.harmony_adapter.get_stop_tokens.return_value = [1]
+    server.generator.script(ScriptedOutput(raise_on_call=error_type(message)))
+    logged = []
+    for level in ("error", "warning"):
+        monkeypatch.setattr(
+            openai_server.logger,
+            level,
+            # Rendered as logging would, so arguments are checked too.
+            lambda msg, *args, level=level: logged.append((level, msg % args if args else msg)),
+        )
+    debugged = []
+    monkeypatch.setattr(
+        openai_server.logger,
+        "debug",
+        lambda msg, *args: debugged.append(msg % args if args else msg),
+    )
     client = serve_env.client(server.app)
-    response = client.post("/v1/chat/completions", json=_CHAT_BODY)
+    response = client.post(path, json=body)
     assert response.status_code == 400
-    assert response.json()["message"] == "scripted failure"
+    # A message with an opaque-state marker is redacted in the reply and logs.
+    shown = "[REDACTED]" if message == _SECRET else message
+    if error_type in (_remote_rejection, _validation_rejection):
+        shown = f"[ERROR_CODE_INVALID_ARGUMENT] {shown}"
+    rejected = error_type in (RequestRejectedError, _remote_rejection, _validation_rejection)
+    assert response.json()["message"] == shown
+    # Harmony types any other error as internal, as on main.
+    harmony_other = server.use_harmony and not rejected and error_type is not ValueError
+    err_type = "internal_error" if harmony_other else "BadRequestError"
+    assert (response.json()["type"], response.json()["code"]) == (err_type, 400)
+    if rejected:
+        # A rejected request is a client error: one warning line, no traceback.
+        assert logged == [("warning", f"Request rejected: {shown}")]
+        assert not any("Traceback" in msg for msg in debugged)
+    elif error_type is ValueError:
+        assert logged == []
+        assert not any("Traceback" in msg for msg in debugged)
+    elif message == _SECRET:
+        assert logged == [("error", "[REDACTED]")]
+    elif server.use_harmony:
+        # Harmony logs any other error as one line, its traceback at debug.
+        assert logged == [("error", f"Error in harmony chat completion: {message}")]
+        (detail,) = [msg for msg in debugged if "Traceback" in msg]
+        assert 'File "' in detail
+        assert detail.rstrip().endswith(f"{error_type.__name__}: {message}")
+    else:
+        # Any other error keeps its whole traceback: frames, type and message.
+        ((level, msg),) = logged
+        assert level == "error" and msg.startswith("Traceback") and 'File "' in msg
+        assert msg.rstrip().endswith(f"{error_type.__name__}: {message}")
+    assert not any("TRTLLM_SH1" in msg for msg in [msg for _, msg in logged] + debugged)
     call = server.generator.generate_calls[0]
     assert call.result is None  # recorded before the scripted exception fired
-    assert isinstance(call.sampling_params, SamplingParams)
+    if config.role is not ServerRole.MM_ENCODER:  # the encoder samples nothing
+        assert isinstance(call.sampling_params, SamplingParams)
 
 
 def test_raise_after_steps_ends_a_stream_with_the_scripted_error(serve_env):

@@ -69,6 +69,13 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         self.model_world_size = model_world_size
         self._create_mpi_session(model_world_size, mpi_session)
 
+        from ..._torch.pyexecutor.forward_hot_reload import \
+            propagate_startup_environment
+        worker_kwargs = dict(worker_kwargs)
+        if worker_kwargs.get("llm_args") is not None:
+            worker_kwargs["llm_args"] = propagate_startup_environment(
+                worker_kwargs["llm_args"], copy_args=True)
+
         # Inject the generated HMAC key into worker_kwargs for workers
         worker_kwargs['hmac_key'] = self.hmac_key
         self.worker_kwargs = worker_kwargs
@@ -334,15 +341,24 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                       output_dir=None,
                       num_steps=None,
                       start_step: int = 0,
-                      activities=None) -> None:
-        return self.rpc_client.start_profile(
+                      activities=None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
+        return self.rpc_client.start_engine_profile(
             output_dir=output_dir,
             num_steps=num_steps,
             start_step=start_step,
-            activities=activities).remote(need_response=True)
+            activities=activities,
+            with_stack=with_stack,
+            record_shapes=record_shapes,
+            profile_memory=profile_memory,
+            profile_prefix=profile_prefix).remote(need_response=True)
 
     def stop_profile(self) -> None:
-        return self.rpc_client.stop_profile().remote(need_response=True)
+        return self.rpc_client.stop_engine_profile().remote(need_response=True)
 
     def shutdown(self):
         if self._shutdown_event.is_set():

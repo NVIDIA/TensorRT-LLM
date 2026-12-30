@@ -20,10 +20,7 @@ from types import SimpleNamespace
 import jinja2
 import pytest
 
-from tensorrt_llm.llmapi.reasoning_parser import (
-    ReasoningParserFactory,
-    detect_auto_reasoning_parser,
-)
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory, detect_auto_reasoning_parser
 from tensorrt_llm.serve.extensions.qwen3_8 import Qwen38ServingExtension, normalize_qwen38_effort
 from tensorrt_llm.serve.extensions.qwen4 import Qwen4ServingExtension
 from tensorrt_llm.serve.openai_protocol import (
@@ -33,9 +30,9 @@ from tensorrt_llm.serve.openai_protocol import (
     ResponseFormat,
     _response_format_to_guided_decoding_params,
 )
+from tensorrt_llm.serve.parsers.tool.qwen3_coder_parser import Qwen3CoderToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import resolve_auto_tool_parser
 from tensorrt_llm.serve.serving_extensions import get_serving_extension, normalize_reasoning_effort
-from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import Qwen3CoderToolParser
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import resolve_auto_tool_parser
 
 pytestmark = pytest.mark.cpu_only
 
@@ -201,14 +198,18 @@ def test_effort_forwarding_and_structured_output() -> None:
     resp_fmt = ResponseFormat(type="json_object")
     for on_kwargs in ({"enable_thinking": True}, {"thinking": False}):
         params = _response_format_to_guided_decoding_params(
-            resp_fmt, reasoning_parser="qwen3_5", chat_template_kwargs=on_kwargs
+            resp_fmt,
+            structured_output_format=ReasoningParserFactory.structured_output_format("qwen3_5"),
+            chat_template_kwargs=on_kwargs,
         )
         elems = json.loads(params.structural_tag)["format"]["elements"]
         assert (elems[0]["begin"], elems[0]["end"]) == ("", "</think>")
         assert (elems[1]["type"], elems[1]["json_schema"]) == ("json_schema", {"type": "object"})
 
     off = _response_format_to_guided_decoding_params(
-        resp_fmt, reasoning_parser="qwen3_5", chat_template_kwargs={"enable_thinking": False}
+        resp_fmt,
+        structured_output_format=ReasoningParserFactory.structured_output_format("qwen3_5"),
+        chat_template_kwargs={"enable_thinking": False},
     )
     assert off.structural_tag is None and off.json_object is True
 

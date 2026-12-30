@@ -122,7 +122,8 @@ def _core_inplace(hidden_states: torch.Tensor, layer_key: str, output: torch.Ten
 class _IdentityRope:
     """The identity rope table (cos=1, sin=0 in the duplicated GPT-J layout ``[positions, rope_dim, 2]`` fp32) every
     K3 MLA layer of a device shares, and its inverse frequencies (theta 10000, which the MLA kernels do not read but
-    the attention op is handed). Grown, never shrunk: a larger table holds the smaller one's rows."""
+    the attention op is handed). Grown in place while serving; cleared by ``release_identity_rope_tables`` on
+    process-level teardown."""
 
     _tables: Dict[torch.device, "_IdentityRope"] = {}
     # The tables a larger one replaced: a CUDA graph captured with one still reads its memory.
@@ -151,6 +152,36 @@ class _IdentityRope:
             table = cls(device, positions, rope_dim)
             cls._tables[device] = table
         return table
+
+    @classmethod
+    def clear(cls, *, include_active: bool = False) -> None:
+        """Release superseded (and optionally active) identity rope tables after graph teardown."""
+        devices = {t.cos_sin.device for t in cls._superseded if t.cos_sin.is_cuda}
+        if include_active:
+            devices.update(t.cos_sin.device for t in cls._tables.values() if t.cos_sin.is_cuda)
+        for dev in devices:
+            torch.cuda.synchronize(dev)
+        cls._superseded.clear()
+        if include_active:
+            cls._tables.clear()
+
+
+def release_identity_rope_tables(*, include_active: bool = False) -> None:
+    """Release superseded (and optionally active) Kimi K3 MLA identity rope tables.
+
+    Callers pass ``include_active=True`` only after all live executors and CUDA
+    graphs referencing these tables have shut down.
+    """
+    _IdentityRope.clear(include_active=include_active)
+
+
+def _register_identity_rope_teardown_hook() -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor import register_process_cache_release_hook
+
+    register_process_cache_release_hook(lambda: release_identity_rope_tables(include_active=True))
+
+
+_register_identity_rope_teardown_hook()
 
 
 def resolve_attention_quant_config(

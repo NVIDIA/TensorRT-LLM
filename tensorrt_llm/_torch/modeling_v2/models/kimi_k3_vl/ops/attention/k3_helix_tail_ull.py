@@ -62,8 +62,12 @@ def _combine(values: Sequence[torch.Tensor], stats: Sequence[torch.Tensor]) -> t
     sums = torch.stack([s[..., 1].double() for s in stats])
     global_max = maxima.amax(0)
     weights = torch.where(sums != 0, sums * (maxima - global_max).exp(), 0.0)
-    num = sum(w.unsqueeze(-1) * v.double() for w, v in zip(weights, values))
-    return num / weights.sum(0).unsqueeze(-1)
+    num = sum(
+        w.unsqueeze(-1) * torch.where(s.unsqueeze(-1) != 0, v.double(), 0.0)
+        for w, s, v in zip(weights, sums, values)
+    )
+    total = weights.sum(0).unsqueeze(-1)
+    return torch.where(total != 0, num / total, 0.0)
 
 
 def _mxfp8_reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

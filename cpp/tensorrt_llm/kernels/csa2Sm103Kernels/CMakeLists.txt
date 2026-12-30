@@ -15,7 +15,12 @@
 # the License.
 #
 
-add_library(csa2_sm103_kernels_src OBJECT csa2H8MlaSm103.cu)
+add_library(csa2_sm103_kernels_src OBJECT csa2H8MlaSm103.cu csa2AuxSm103.cu)
+
+# SM103-specific CSA2 kernels (H8 decode, low-M MXFP8 projection, prefix gather,
+# worklist shared-bank staging, and BF16 D=512 gather-RMSNorm). Without sm_103a
+# in the build targets, this compiles trapping placeholders and support checks
+# return false.
 set_cuda_architectures(csa2_sm103_kernels_src 103)
 set_target_properties(
   csa2_sm103_kernels_src PROPERTIES POSITION_INDEPENDENT_CODE ON

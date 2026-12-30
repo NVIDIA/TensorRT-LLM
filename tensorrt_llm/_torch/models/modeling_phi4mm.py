@@ -18,7 +18,8 @@ import os
 import sys
 from pathlib import Path
 from types import MethodType
-from typing import Dict, List, Optional, Tuple, Union
+from typing import (TYPE_CHECKING, Callable, Dict, List, Optional, Protocol,
+                    Tuple, Union)
 
 import torch
 import torchvision
@@ -32,6 +33,7 @@ from transformers.utils import TensorType
 
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.tokenization import _tokenize_text
 
 from ...executor.request import LoRARequest
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -39,6 +41,8 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        ExtraProcessedInputs, MultimodalPlaceholderMetadata,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
+from ...inputs.multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+                                  MultimodalItemMetadata)
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -50,6 +54,28 @@ from .modeling_multimodal_utils import (_is_mm_disagg, find_input_mm_embeds,
                                         fuse_input_embeds,
                                         get_multimodal_embeddings)
 from .modeling_utils import register_auto_model
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
+
+    class _Phi4ImageProcessor(Protocol):
+        dynamic_hd: int
+        dynamic_preprocess: MethodType
+        preprocess: MethodType
+
+        def __call__(self, images: ImageInput, *,
+                     return_tensors: str) -> BatchFeature:
+            ...
+
+    class _Phi4Processor(Protocol):
+        image_processor: _Phi4ImageProcessor
+        audio_processor: Callable[..., BatchFeature]
+
+        def _convert_images_audios_text_to_inputs(
+                self, image_inputs: BatchFeature, audio_inputs: BatchFeature,
+                texts: List[str]) -> BatchFeature:
+            ...
+
 
 # Special token ids from the original Phi-4-multimodal-instruct implementation
 # Hardcoded in https://huggingface.co/microsoft/Phi-4-multimodal-instruct/blob/main/processing_phi4mm.py#L44.
@@ -458,7 +484,8 @@ def image_preprocess(
     ]
     base_resolution = _BASE_RESOLUTION
     if is_pil_image(images[0]):
-        images = [image.convert('RGB') for image in images]
+        pil_images: list['Image'] = images
+        images = [image.convert('RGB') for image in pil_images]
     mask_resolution = _MASK_RESOLUTION
     elems, image_attention_masks = [], []
     for im in images:
@@ -767,7 +794,7 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
     def __init__(self,
                  model_path: str,
                  config: transformers.PretrainedConfig,
-                 tokenizer: transformers.AutoTokenizer,
+                 tokenizer: transformers.PreTrainedTokenizerBase | None,
                  trust_remote_code: bool = True,
                  **kwargs):
         super().__init__(model_path=model_path,
@@ -805,7 +832,7 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         return self._config
 
     @property
-    def tokenizer(self) -> transformers.AutoTokenizer:
+    def tokenizer(self) -> transformers.PreTrainedTokenizerBase:
         return self._tokenizer
 
     @property
@@ -813,7 +840,7 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         return self._model_path
 
     @property
-    def processor(self) -> transformers.AutoProcessor:
+    def processor(self) -> "_Phi4Processor":
         return self._processor
 
     @property
@@ -824,30 +851,6 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         return torch.tensor([_IMAGE_SPECIAL_TOKEN_ID, _AUDIO_SPECIAL_TOKEN_ID],
                             dtype=torch.int32,
                             device=self.device)
-
-    def get_num_tokens_per_image(
-        self,
-        *,
-        image: torch.Tensor,
-        **kwargs,
-    ):
-        images = [image]
-        # Dynamic HD
-        base_resolution = _BASE_RESOLUTION
-        mask_resolution = _MASK_RESOLUTION
-        image_attention_masks = []
-        for im in images:
-            _, attention_mask = self.processor.image_processor.dynamic_preprocess(
-                image=im,
-                max_num=self.processor.image_processor.dynamic_hd,
-                image_size=base_resolution,
-                mask_size=mask_resolution,
-                return_image=False,
-            )
-            image_attention_masks.append(attention_mask)
-        _, num_img_tokens = _reshape_attention_masks(image_attention_masks,
-                                                     mask_resolution)
-        return num_img_tokens[0]
 
     def _post_process(self, image_inputs: BatchFeature,
                       audio_inputs: BatchFeature,
@@ -909,16 +912,19 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
 
         # Return ahead of time if no multimodal data.
         if images is None and audios is None:
-            input_ids = self.tokenizer.encode(text_prompt,
-                                              add_special_tokens=False,
-                                              return_tensors="pt")
+            input_ids = _tokenize_text(self.tokenizer.encode,
+                                       text_prompt,
+                                       add_special_tokens=False,
+                                       return_tensors="pt")
             return input_ids[0].to(torch.int32).tolist(), {}
 
         # Processing for multimodal data.
         image_inputs = self.processor.image_processor(
-            images, return_tensors='pt') if images is not None else {}
+            images,
+            return_tensors='pt') if images is not None else BatchFeature()
         audio_inputs = self.processor.audio_processor(
-            audios, return_tensors='pt') if audios is not None else {}
+            audios,
+            return_tensors='pt') if audios is not None else BatchFeature()
 
         # Postprocessing for multimodal data.
         inputs = self._post_process(image_inputs, audio_inputs, text_prompt)
@@ -935,6 +941,28 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         multimodal_data['audio_attention_mask'] = inputs['audio_attention_mask']
         multimodal_data['audio_projection_mode'] = inputs[
             'audio_projection_mode']
+        # Images and clips fill the runs of their own token in prompt order.
+        sources = []
+        if images is not None:
+            sources.append(("image", _IMAGE_SPECIAL_TOKEN_ID,
+                            image_inputs["num_img_tokens"]))
+        if audios is not None:
+            sources.append(("audio", _AUDIO_SPECIAL_TOKEN_ID,
+                            audio_inputs["audio_embed_sizes"]))
+        items = []
+        for modality, token, counts in sources:
+            counts = torch.as_tensor(counts).tolist()
+            slots = (inputs['input_ids'][0] == token).nonzero().flatten()
+            if len(slots) == sum(counts) and min(counts) > 0:
+                start = 0
+                for i, count in enumerate(counts):
+                    items.append((int(slots[start]), (modality, i), count))
+                    start += count
+        items.sort()
+        multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = (
+            MultimodalItemMetadata(
+                [ref for _, ref, _ in items],
+                output_embedding_lengths=[count for _, _, count in items]))
         return inputs['input_ids'][0].to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,
         }

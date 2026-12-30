@@ -7,7 +7,7 @@ import enum
 import queue
 import threading
 import time
-from typing import Callable, Iterable, List, Literal, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Literal, Optional
 
 import numpy as np
 
@@ -17,6 +17,13 @@ from tensorrt_llm.disaggregated_params import get_local_request_id
 from ..distributed import Distributed
 from .llm_request import ExecutorRequest
 from .request_utils import get_num_child_requests
+
+if TYPE_CHECKING:
+    from ray.actor import ActorHandle
+
+    from .request_delivery import ResponseChannel
+
+    _ResultWaiter = tuple[ResponseChannel, ActorHandle]
 
 SHUTDOWN_REQUEST_ID = -1
 CONTROL_REQUEST_ID = -2
@@ -28,6 +35,7 @@ PROFILE_STOP_REQUEST_ID = -4
 PREFIX_LOAD_COMPLETION_REQUEST_ID = -5
 # Rank 0 asks every rank to vote on draining the current benchmark stage.
 BENCHMARK_STAGE_VOTE_REQUEST_ID = -6
+CONTEXT_TOKEN_CANCEL_REQUEST_ID = -7
 # Shortest wait between two idle_tick calls in get_from_request_queue.
 _MIN_IDLE_TICK_WAIT_S = 0.001
 
@@ -53,12 +61,18 @@ class RequestQueueItem:
     # A completed frontend result may no longer map its client identity to an
     # engine request. Resolve this only against retained CTX transfers.
     cancel_context_client_id: Optional[int] = None
+    cancel_context_token: Optional[str] = None
+    # Keep identity on the envelope: raw Python request fields are attached
+    # after special-item handling on receiving ranks.
+    context_cancellation_token: Optional[str] = None
     # Only meaningful for control requests. True = drain active/waiting
     # queues before firing the action. False = fire at the next scheduler
     # step boundary with in-flight requests still in the engine.
     # See ``PyExecutor.control_action``.
     control_requires_drain: bool = True
     control_id: Optional[str] = None
+    control_strict_transfer_drain: bool = False
+    control_handler: Optional[str] = None
     # Payload for profile-control items. Populated only when
     # ``is_profile_start_request`` is true; contains the ``output_dir``,
     # ``num_steps``, ``start_step``, and ``activities`` that every rank
@@ -76,6 +90,9 @@ class RequestQueueItem:
     # that owns such a request (see RequestBroadcaster).
     num_input_tokens: Optional[int] = None
     prompt_token_ids: Optional[np.ndarray] = None
+    # When the broadcast skips prompt IDs, merge_helix_requests uses
+    # num_input_tokens to reconstruct this rank's positions and placeholders.
+    gen_skip_prompt: bool = False
 
     def __post_init__(self) -> None:
         # Normalize bound inputs before any queue, ADP, or broadcast handoff.
@@ -373,7 +390,12 @@ class ExecutorRequestQueue:
 
         return child_req_ids
 
-    def _enqueue_impl(self, requests: Iterable[ExecutorRequest]) -> List[int]:
+    def _enqueue_impl(
+        self,
+        requests: Iterable[ExecutorRequest],
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> list[int]:
         req_ids = []
         with self.enqueue_lock:
             assert self.active, "PyExecutor has already been shutdown."
@@ -399,28 +421,58 @@ class ExecutorRequestQueue:
                     self.start_times[req_id] = start_time
                 child_req_ids = self._generate_child_request_ids(request)
 
+                params = getattr(request, "py_disaggregated_params", None)
                 item = RequestQueueItem(
                     req_id,
                     request,
                     child_req_ids=child_req_ids,
-                    num_input_tokens=request.num_input_tokens)
+                    num_input_tokens=request.num_input_tokens,
+                    context_cancellation_token=getattr(
+                        params, "context_cancellation_token", None))
                 if self._stamp_admission_times is not None:
                     self._stamp_admission_times(item, time.monotonic())
-                self.request_queue.put(item)
+                if waiter is not None:
+                    # The consumer can finish the request before put returns.
+                    channel, result_wait_queue = waiter
+                    channel.register([req_id], result_wait_queue)
+                try:
+                    self.request_queue.put(item)
+                except BaseException:
+                    if waiter is not None:
+                        waiter[0].release(req_id)
+                    raise
                 req_ids.append(req_id)
         return req_ids
 
-    def enqueue_requests(self, requests: List[ExecutorRequest]) -> List[int]:
-        """
-        Enqueue new requests
-        """
-        return self._enqueue_impl(requests)
+    def enqueue_requests(
+        self,
+        requests: list[ExecutorRequest],
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> list[int]:
+        """Queue requests and return their ids in order.
 
-    def enqueue_request(self, request: ExecutorRequest) -> int:
+        If an insertion fails, earlier requests stay queued and keep their registrations.
+
+        Args:
+            requests: Requests to admit.
+            waiter: Response channel and Ray result queue for each request.
         """
-        Enqueue a new request.
+        return self._enqueue_impl(requests, waiter=waiter)
+
+    def enqueue_request(
+        self,
+        request: ExecutorRequest,
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> int:
+        """Queue one request and return its id.
+
+        Args:
+            request: Request to admit.
+            waiter: Response channel and Ray result queue for the request.
         """
-        return self._enqueue_impl([request])[0]
+        return self._enqueue_impl([request], waiter=waiter)[0]
 
     def enqueue_cancel_request(self, req_id: int):
         with self.enqueue_lock:
@@ -448,8 +500,9 @@ class ExecutorRequestQueue:
         with self.request_queue.mutex:
             return {
                 item.id
-                for item in self.request_queue.queue if item.is_canceled_request
-                and item.cancel_context_client_id is None
+                for item in self.request_queue.queue
+                if item.is_canceled_request and item.cancel_context_client_id is
+                None and item.cancel_context_token is None
             }
 
     def has_pending_non_cancellation_requests(self) -> bool:
@@ -458,20 +511,50 @@ class ExecutorRequestQueue:
             return any(not item.is_canceled_request
                        for item in self.request_queue.queue)
 
-    def enqueue_control_request(
-            self,
-            drain: bool = True,
-            control_id: Optional[str] = None,
-            checkpoint_session: Optional[str] = None) -> None:
+    def enqueue_context_token_cancel(self, token: str) -> bool:
+        """Queue cancellation of one authenticated context request instance.
+
+        Args:
+            token: The worker-validated, single-use admission identity.
+
+        Returns:
+            Whether intent was queued, not whether the worker handled it or
+            physical access ended.
+        """
+        with self.enqueue_lock:
+            if not self._can_enqueue_cancellation():
+                return False
+            self.request_queue.put(
+                RequestQueueItem(CONTEXT_TOKEN_CANCEL_REQUEST_ID,
+                                 is_canceled_request=True,
+                                 cancel_context_token=token))
+            return True
+
+    def enqueue_control_request(self,
+                                drain: bool = True,
+                                control_id: Optional[str] = None,
+                                checkpoint_session: Optional[str] = None,
+                                *,
+                                strict_transfer_drain: bool = False,
+                                handler: Optional[str] = None) -> None:
         """Enqueue a control-action sentinel. See ``PyExecutor.control_action``."""
         with self.enqueue_lock:
             if self._checkpoint_session != checkpoint_session:
                 raise RuntimeError(
                     "Checkpoint owns the scheduler control boundary.")
+            if handler == "forward_hot_reload" and (not self.active
+                                                    or self.dist.rank != 0):
+                raise RuntimeError(
+                    "Cannot enqueue forward hot reload control request on inactive or non-leader queue."
+                )
             self.request_queue.put(
-                RequestQueueItem(id=CONTROL_REQUEST_ID,
-                                 control_requires_drain=drain,
-                                 control_id=control_id))
+                RequestQueueItem(
+                    id=CONTROL_REQUEST_ID,
+                    control_requires_drain=drain,
+                    control_id=control_id,
+                    control_strict_transfer_drain=strict_transfer_drain,
+                    control_handler=handler,
+                ))
 
     def enqueue_profile_start_request(self, profile_config: dict):
         """Enqueue a profile-start control item that is broadcasted to

@@ -36,6 +36,7 @@ import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+import numpy as np
 from pydantic import ValidationError
 
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
@@ -47,7 +48,11 @@ from tensorrt_llm.inputs.utils import (
     uses_tokenizer_native_renderer,
 )
 from tensorrt_llm.sampling_params import SamplingParams
-from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+from tensorrt_llm.serve.chat_utils import (
+    close_media_loads,
+    conversation_media,
+    parse_chat_messages_coroutines,
+)
 from tensorrt_llm.serve.prompt_embeds import has_prompt_embeds_parts
 from tensorrt_llm.serve.serving_extensions import ServingExtension
 
@@ -109,6 +114,7 @@ def _template_kwargs(
     injected_chat_template_kwargs: Any,
     enable_tokenize: bool,
     mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> Dict[str, Any]:
     kwargs = dict(
         model_type=res.model_type or "",
@@ -126,6 +132,8 @@ def _template_kwargs(
     )
     if mm_data is not None:
         kwargs["mm_data"] = mm_data
+    if allow_i32_array:
+        kwargs["allow_i32_array"] = True
     return kwargs
 
 
@@ -247,11 +255,27 @@ def _finish(
     add_special_tokens: bool,
     truncate_prompt_tokens: Optional[int],
     encode_rendered: Optional[Callable[[str, Any], List[int]]],
+    allow_i32_array: bool = False,
 ) -> RenderedPrompt:
     if not isinstance(rendered, str):
+        if (
+            allow_i32_array
+            and isinstance(rendered, np.ndarray)
+            and rendered.ndim == 1
+            and np.issubdtype(rendered.dtype, np.integer)
+        ):
+            arr = np.ascontiguousarray(rendered, dtype=np.int32)
+            if truncate_prompt_tokens is not None:
+                arr = arr[-truncate_prompt_tokens:]
+            return RenderedPrompt(token_ids_i32=arr)
         # A native renderer that tokenizes for itself returns ids; truncation keeps their
         # last ``truncate_prompt_tokens``, as it does a text prompt's.
-        token_ids = list(rendered)
+        if hasattr(rendered, "tolist"):
+            token_ids = rendered.tolist()
+        elif isinstance(rendered, list):
+            token_ids = rendered
+        else:
+            token_ids = list(rendered)
         if truncate_prompt_tokens is not None:
             token_ids = token_ids[-truncate_prompt_tokens:]
         return RenderedPrompt(
@@ -299,6 +323,7 @@ async def render_conversation(
     truncate_prompt_tokens: Optional[int] = None,
     encode_rendered: Optional[Callable[[str, Any], List[int]]] = None,
     mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> RenderedPrompt:
     """Render an already-parsed conversation without blocking the event loop.
 
@@ -332,6 +357,7 @@ async def render_conversation(
             injected_chat_template_kwargs=injected_chat_template_kwargs,
             enable_tokenize=native_ids,
             mm_data=mm_data,
+            allow_i32_array=allow_i32_array,
         )
     )
     if (
@@ -355,6 +381,7 @@ async def render_conversation(
             add_special_tokens=add_special_tokens,
             truncate_prompt_tokens=truncate_prompt_tokens,
             encode_rendered=encode_rendered,
+            allow_i32_array=allow_i32_array,
         )
     return _finish(
         res,
@@ -364,6 +391,7 @@ async def render_conversation(
         add_special_tokens=add_special_tokens,
         truncate_prompt_tokens=truncate_prompt_tokens,
         encode_rendered=encode_rendered,
+        allow_i32_array=allow_i32_array,
     )
 
 
@@ -375,8 +403,9 @@ async def render_conversation_with_media(
     Returns ``(rendered, (mm_data, mm_embeddings))``. Rendering overlaps the media
     loading, unless the model's renderer needs the loaded media (see
     ``renders_from_loaded_media``); it then renders afterwards, from the
-    loaded media, which rules out precomputed embeddings. ``render_kwargs`` are
-    those of :func:`render_conversation`.
+    loaded media, which rules out precomputed embeddings: a conversation with
+    embedding parts is rejected before any media is loaded. ``render_kwargs``
+    are those of :func:`render_conversation`.
     """
     if not renders_from_loaded_media(res.model_type):
         # A render failure cancels the media loads still running.
@@ -384,12 +413,14 @@ async def render_conversation_with_media(
             render_conversation(res, **render_kwargs), mm_coroutines
         )
         return rendered, media
-    mm_data, mm_embeddings = await mm_coroutines
-    if mm_embeddings:
+    conversation = render_kwargs["conversation"]
+    if any(item["is_embedding"] for item in conversation_media(conversation)):
+        close_media_loads(conversation, mm_coroutines)
         raise ValueError(
             "This model renders its prompt from the loaded media, so it cannot take "
             "multimodal embeddings."
         )
+    mm_data, mm_embeddings = await mm_coroutines
     rendered = await render_conversation(res, mm_data=mm_data, **render_kwargs)
     return rendered, (mm_data, mm_embeddings)
 
@@ -661,7 +692,7 @@ def preparation_context(
     thinking: Dict[str, bool] = {}
     if rendered.template_text and request.add_generation_prompt:
         # Deferred: the reasoning parsers module is only needed here.
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         # For every parser that reads its mode off the prompt, not only the one this
         # renderer was configured with: that setting is not part of the compatibility

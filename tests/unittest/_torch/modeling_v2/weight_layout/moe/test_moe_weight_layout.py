@@ -12,9 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from dataclasses import replace
+
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import (
+    CUTEDSL_GROUPED_GEMM_NVFP4_ID,
+    assert_cutedsl_nvfp4_weights_match_layout,
+    build_cutedsl_nvfp4_weight_layout,
+)
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.mega_moe import (
     build_megamoe_shared_expert_weight_layout,
 )
@@ -30,6 +37,7 @@ from tensorrt_llm._torch.modeling_v2.weight_layout.moe.spec import (
     prepare_logical_fc1,
     prepare_logical_fc2,
 )
+from tensorrt_llm._torch.moe.core.cutedsl.weights import NvFp4WeightView
 
 pytestmark = pytest.mark.cpu_only
 
@@ -410,6 +418,51 @@ def test_fc1_interleave_on_distinct_up_and_gate(
         expected[2 * row + tile : 2 * (row + tile)] = second[row : row + tile]
     actual = layout.fc1_weight.apply(logical)
     _assert_bytes(actual, expected.view(actual.dtype))
+
+
+def test_cutedsl_nvfp4_packed_expert_storage() -> None:
+    layout = build_cutedsl_nvfp4_weight_layout(
+        _H, _I, sm=107, impl_id=CUTEDSL_GROUPED_GEMM_NVFP4_ID
+    )
+    weights = NvFp4WeightView(
+        w3_w1_weight=torch.empty(1, _N, _H // 16, dtype=_I64),
+        fc1_weight_scale=torch.empty(1, _N, _H // 64, dtype=_I32),
+        fc1_global_scale=torch.ones(1),
+        w2_weight=torch.empty(1, _H, _I // 16, dtype=_I64),
+        fc2_weight_scale=torch.empty(1, _H, _I // 64, dtype=_I32),
+        fc2_global_scale=torch.ones(1),
+        expert_size_per_partition=1,
+        slot_start=0,
+        layout=layout,
+    )
+    assert_cutedsl_nvfp4_weights_match_layout(weights, layout)
+
+    # PyTorch ignores the singleton expert stride; the kernel's tensor maps use it.
+    for name in ("w3_w1_weight", "fc1_weight_scale", "w2_weight", "fc2_weight_scale"):
+        t = getattr(weights, name)
+        wrong_stride = t.as_strided(t.shape, (0, *t.stride()[1:]))
+        assert wrong_stride.is_contiguous()
+        invalid = replace(weights, **{name: wrong_stride})
+        with pytest.raises(ValueError, match="packed stride"):
+            assert_cutedsl_nvfp4_weights_match_layout(invalid, layout)
+
+    fc1, fc2 = weights.w3_w1_weight, weights.w2_weight
+    unaligned = fc1.new_empty(fc1.numel() + 1)[1:].view_as(fc1)
+    wrong_width = replace(layout, padded_inter_part=2 * _I)
+    for invalid, reason in (
+        (replace(weights, layout=None), "bound weight layout"),
+        (replace(weights, layout=wrong_width), "layout fingerprint"),
+        (replace(weights, w3_w1_weight=fc1.float()), "FC1 weight must have dtype"),
+        (
+            replace(weights, fc1_weight_scale=weights.fc1_weight_scale[:, :-1]),
+            "FC1 block scales.*shape",
+        ),
+        (replace(weights, w2_weight=fc2.mT.contiguous().mT), "FC2 weight.*stride"),
+        (replace(weights, w3_w1_weight=unaligned), "FC1 weight needs 32-byte alignment"),
+        (replace(weights, fc2_global_scale=torch.empty(0)), "FC2 alpha.*shape"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            assert_cutedsl_nvfp4_weights_match_layout(invalid, layout)
 
 
 @pytest.mark.parametrize("scale_dtype", [_U8, torch.float8_e8m0fnu])

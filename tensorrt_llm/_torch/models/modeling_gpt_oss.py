@@ -604,8 +604,11 @@ class GptOssForCausalLM(SpecDecOneEngineForCausalLM[Transformer, GptOssConfig]):
         self,
         model_config: ModelConfig[GptOssConfig],
     ):
-        # Map config to HF format.
-        if hasattr(model_config.pretrained_config, 'num_experts'):
+        # Map legacy non-HF config to HF format.
+        if (hasattr(model_config.pretrained_config, 'num_experts')
+                and hasattr(model_config.pretrained_config, 'experts_per_token')
+                and hasattr(model_config.pretrained_config,
+                            'rope_scaling_factor')):
             model_config.pretrained_config.num_local_experts = model_config.pretrained_config.num_experts
             model_config.pretrained_config.num_experts_per_tok = model_config.pretrained_config.experts_per_token
             model_config.pretrained_config.rope_scaling = {

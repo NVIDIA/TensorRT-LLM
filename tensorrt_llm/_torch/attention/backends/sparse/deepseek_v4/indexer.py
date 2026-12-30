@@ -52,7 +52,7 @@ class DeepseekV4Indexer(Indexer):
         )
         # Keep the checkpoint's FP8 quantization while deriving the scale view
         # consumed by the fused CuTe DSL indexer-Q projection.
-        self.wq_b.use_indexer_q_cutedsl_fusion = True
+        setattr(self.wq_b, "use_indexer_q_cutedsl_fusion", True)
         # Override base Indexer.weights_proj to bf16 (matches V4 checkpoint).
         self.weights_proj = Linear(
             self.hidden_size,

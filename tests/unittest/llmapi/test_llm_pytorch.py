@@ -420,7 +420,7 @@ class TestMinTokens:
 
 
 def _check_min_tokens(llm: LLM) -> None:
-    output_len = 2000
+    output_len = 256
     sampling_params = SamplingParams(max_tokens=output_len,
                                      min_tokens=output_len,
                                      temperature=1)

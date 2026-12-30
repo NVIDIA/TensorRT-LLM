@@ -49,6 +49,38 @@ __extra_import_path__ = ["~/tests/unittest"]
 from utils.util import skip_pre_hopper
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_pp4_fp8_full_kv_slot_mapping() -> None:
+    # The pool slots cross the 32-bit byte-address boundary. The last row
+    # exercises the same final-column clamp as the generic GPU mapping.
+    table = torch.tensor(
+        [[800000, 13, 29, 0], [17, 23, 31, 0], [41, 43, 47, 0]],
+        device="cuda",
+        dtype=torch.int32,
+    )[:, :3]
+    params = SimpleNamespace(
+        num_contexts=3,
+        cached_kv_tokens=torch.tensor([63, 0, 128]),
+        kv_lens=torch.tensor([65, 0, 197]),
+        head_dim=128,
+        quant_block_size=128,
+        tokens_per_block=64,
+        use_fp4=False,
+    )
+    md = SimpleNamespace(
+        enable_context_mla_with_cached_kv=True,
+        skip_indexer_for_ctx_reqs=False,
+        indexer_k_cache_block_offsets=table,
+        use_fp8_fullkv_mapping=False,
+    )
+    K31Indexer.recompute_context_kv_gather_mappings(md, params)
+    keys, scales = md.slot_mapping_fp8_fullkv, md.slot_mapping_scale_fullkv
+    md.use_fp8_fullkv_mapping = True
+    K31Indexer.recompute_context_kv_gather_mappings(md, params)
+    assert torch.equal(md.slot_mapping_fp8_fullkv, keys)
+    assert torch.equal(md.slot_mapping_scale_fullkv, scales)
+
+
 def has_deep_gemm():
     """Return True if the DeepGEMM library is available."""
     try:
@@ -574,3 +606,63 @@ def test_indexer_chunked_prefill(
     assert avg_similarity >= 0.9, (
         f"Chunked and non-chunked results differ significantly: avg similarity {avg_similarity:.4f} < 0.9"
     )
+
+
+@pytest.mark.cpu_only
+def test_prefill_radix_remap_uses_existing_path_without_compiler(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    import tvm_ffi.cpp
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
+        prefill_radix_remap,
+    )
+
+    attempts = []
+
+    def missing_compiler(*args, **kwargs):
+        attempts.append(args)
+        raise FileNotFoundError("ninja")
+
+    monkeypatch.setattr(tvm_ffi.cpp, "load_inline", missing_compiler)
+    monkeypatch.setenv("CUTE_DSL_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    warm = prefill_radix_remap.prewarm_prefill_radix_remap
+    warm.cache_clear()
+    try:
+        assert warm(torch.device("cuda:0")) is None
+        assert warm(torch.device("cuda:0")) is None
+        assert len(attempts) == 1
+    finally:
+        warm.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_prefill_radix_remap_reports_launch_failure(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    import tvm_ffi.cpp
+
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import (
+        prefill_radix_remap,
+    )
+
+    def invalid_launch(*args):
+        raise RuntimeError("injected launch failure")
+
+    monkeypatch.setattr(
+        tvm_ffi.cpp, "load_inline", lambda *args, **kwargs: SimpleNamespace(remap=invalid_launch)
+    )
+    monkeypatch.setenv("CUTE_DSL_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    original_full = torch.full
+    monkeypatch.setattr(
+        torch, "full", lambda *args, **kwargs: original_full(*args, **{**kwargs, "device": "cpu"})
+    )
+    warm = prefill_radix_remap.prewarm_prefill_radix_remap
+    warm.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="injected launch failure"):
+            warm(torch.device("cuda:0"))
+    finally:
+        warm.cache_clear()

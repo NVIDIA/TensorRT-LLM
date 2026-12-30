@@ -23,7 +23,9 @@ from transformers import PretrainedConfig
 
 if TYPE_CHECKING:
     from ...models.modeling_utils import QuantConfig
+    from ..modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
 
+from ..._errors import UnsupportedError
 from ...inputs import (
     ContentFormat,
     ExtraProcessedInputs,
@@ -80,6 +82,7 @@ from .modeling_utils import (
     register_auto_model,
     register_vision_encoder,
     remove_weights,
+    resolve_text_recurrent_state_dtype,
 )
 
 _PendingBlockOutput = torch.Tensor | _DeferredSharedExpertFinalize
@@ -623,6 +626,7 @@ class Qwen4ExpModel(DecoderModel):
         # ``input_ids``), so no decode information is lost. Prefill reuses the
         # device mirror already owned by attention metadata below.
         uniform_row_width = None
+        sequence_lengths = None
         if is_decode:
             input_ids = input_ids[:num_seq]
             seq_lens = None
@@ -752,7 +756,7 @@ class Qwen4ExpModel(DecoderModel):
              the cache slot capacity exposed by ``attn_metadata`` (never
              ``int(state_indices.max().item())``, so no host-device sync).
         """
-        kv_cache_manager = attn_metadata.kv_cache_manager
+        kv_cache_manager: "Qwen4ExpHybridCacheManager | None" = attn_metadata.kv_cache_manager
         if kv_cache_manager is not None:
             if not hasattr(kv_cache_manager, "ple_layer_cache"):
                 raise RuntimeError("Qwen4-Exp PLE requires cache-manager-owned recurrent pools")
@@ -1162,15 +1166,40 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
 
     # The GDN layers' Mamba metadata, whichever cache manager serves the model.
     mamba_metadata_cls = GDNMambaMetadata
+    # The context path resets the GDN state for a fresh request.
+    resets_recurrent_state_in_context = True
+
+    supports_prompt_embeds = True
+
+    def prompt_embeds_model_inputs(
+        self, input_ids: torch.Tensor, embed_rows: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Per-layer n-gram embeddings read ids; embedding rows use their placeholder id."""
+        return {"orig_input_ids": input_ids}
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         _normalize_qwen35_exclude_modules(model_config)
         _normalize_qwen35_quant_config_dict(model_config)
         spec_config = getattr(model_config, "spec_config", None)
-        if spec_config is not None and spec_config.spec_dec_mode.is_mtp_one_model():
-            # The checkpoint contains one trained layer. Multi-token drafting
-            # replays that layer recurrently rather than expecting distinct weights.
-            model_config.pretrained_config.num_nextn_predict_layers = 1
+        if spec_config is not None:
+            mode = spec_config.spec_dec_mode
+            if mode.is_mtp_one_model() and not spec_config.use_dynamic_tree:
+                # The checkpoint contains one trained layer, replayed for each draft token.
+                setattr(model_config.pretrained_config, "num_nextn_predict_layers", 1)
+            elif mode.use_one_engine() or mode.has_spec_drafter():
+                if mode.is_mtp_vanilla():
+                    reason = (
+                        "does not support dynamic trees with vanilla MTP (use_dynamic_tree=True)"
+                    )
+                else:
+                    name = spec_config.decoding_type
+                    if mode.is_mtp_eagle_one_model():
+                        name = "MTP-Eagle (use_dynamic_tree=True)"
+                    reason = f"cannot roll back PLE and QSA state with {name}"
+                raise UnsupportedError(
+                    f"Qwen4-Exp {reason}. "
+                    "Use vanilla MTP or linear MTP-Eagle with use_dynamic_tree=False."
+                )
         SpecDecOneEngineForCausalLM.__init__(
             self,
             Qwen4ExpModel(model_config),
@@ -1246,6 +1275,14 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         from ..modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
 
         return Qwen4ExpHybridCacheManager
+
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the flattened hyper-connection hidden width passed to MTP."""
+        hidden_size = getattr(pretrained_config, "hidden_size", None)
+        if hidden_size is None:
+            return None
+        return hidden_size * getattr(pretrained_config, "hc_count", 1)
 
     def load_weights(
         self,
@@ -1438,14 +1475,12 @@ class Qwen4ExpInputProcessor(Qwen3VLInputProcessorBase):
 class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
     """Composite model using the production Qwen3-VL vision stack."""
 
-    # Its text model's per-layer embeddings read token ids that embedding rows lack.
-    supports_prompt_embeds = False
-
     supported_encoder_attention_backends = Qwen3VLModelBase.supported_encoder_attention_backends
 
     supports_encoder_cache = True
     # The inner decoder's GDN layers read it.
     mamba_metadata_cls = Qwen4ExpForCausalLM.mamba_metadata_cls
+    get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
@@ -1458,20 +1493,31 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
         return "V2"
 
     @staticmethod
+    def get_language_model_config(pretrained_config: Any) -> Any:
+        """Return the Qwen4-Exp text config nested under ``text_config``."""
+        return getattr(pretrained_config, "text_config", None) or pretrained_config
+
+    @staticmethod
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,
         quant_config: Optional["QuantConfig"] = None,
     ) -> RecurrentStateSpec:
         """Return the text core's declaration, read from ``text_config``."""
-        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        text_config = Qwen4ExpForConditionalGeneration.get_language_model_config(pretrained_config)
         return Qwen4ExpForCausalLM.get_recurrent_state_spec(text_config, quant_config=quant_config)
 
     @staticmethod
     def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
         """Return the text core's cache manager class."""
-        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        text_config = Qwen4ExpForConditionalGeneration.get_language_model_config(pretrained_config)
         return Qwen4ExpForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
+
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the text core's MTP hidden width, read from ``text_config``."""
+        text_config = Qwen4ExpForConditionalGeneration.get_language_model_config(pretrained_config)
+        return Qwen4ExpForCausalLM.get_mtp_hidden_size(text_config)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs) -> None:
         kwargs["vision_model_class"] = Qwen3VisionModel

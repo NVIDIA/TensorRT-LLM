@@ -1665,6 +1665,18 @@ def _vec4_rows(tensor: torch.Tensor, dim: int = -1) -> bool:
     )
 
 
+MAX_STREAMED_K5_REQUESTS = 36
+
+
+def state_sector_aligned(state: torch.Tensor) -> bool:
+    """Rows can commit eight consecutive FP32 values to aligned 32-byte sectors."""
+    return (
+        state.data_ptr() % 32 == 0
+        and state.stride(-1) == 1
+        and all(stride % 8 == 0 for stride in state.stride()[:-1])
+    )
+
+
 def _verify_operands_ok(*, w_q, w_k, w_v, state, projections, rows, conv_caches, g_cache) -> bool:
     """Operands of the runtime verify contract that ``kda_decode_mtp_v2_kernel`` and
     ``kda_decode_mtp_2cta_kernel`` take.
@@ -1699,6 +1711,29 @@ def supports_device(device: torch.device) -> bool:
         return False
     index = device.index if device.index is not None else torch.cuda.current_device()
     return _is_supported_capability(index)
+
+
+_STRIDED_POOL_ARG_INDICES = frozenset({0, 7, 8, 9, 17, 18, 19, 20})
+
+
+def _wide_dlpack_arg(tensor: torch.Tensor, *, assumed_align: int):
+    arg = cute.runtime.from_dlpack(
+        tensor,
+        assumed_align=assumed_align,
+        use_32bit_stride=False,
+    )
+    for dim, stride in enumerate(tensor.stride()):
+        if stride == 1:
+            return arg.mark_layout_dynamic(dim)
+    return arg.mark_layout_dynamic()
+
+
+def _wide_layout_key(tensor: torch.Tensor, arg, *, assumed_align: int):
+    shape = tuple(None if dyn else size for size, dyn in zip(tensor.shape, arg.dynamic_shapes_mask))
+    stride = tuple(
+        None if dyn else val for val, dyn in zip(tensor.stride(), arg.dynamic_strides_mask)
+    )
+    return (tensor.dtype, shape, stride, False, assumed_align)
 
 
 # Compiled launchers keyed by the kernel, operand layouts and the kernel's constexprs (no data
@@ -1746,8 +1781,16 @@ def k31_kda_mtp_verify_impl(
     kernel: Optional[str] = None,
     use_pdl: bool = False,
     state_evict_last: bool = False,
+    mx_out: Optional[tuple] = None,
+    stream_wide_state: bool = False,
+    pipelined_group: bool = False,
 ) -> torch.Tensor:
     """Launch the verify on the current stream; see ``k31_kda_mtp_verify``.
+
+    ``mx_out``: ``(codes, scales, sf_blocks)``: the two-CTA kernel also stores the MXFP8 activation
+    the o_proj mid-M GEMM makes of the output (``float8_e4m3fn [T_total, HV * V]`` codes, its
+    ``[HV * V / 128][sf_blocks][512 B]`` scales; ``mxfp8_lowm_gemm.Mxfp8MidQuantKernel``'s bits).
+    Only with the two-CTA kernel (raises otherwise).
 
     ``kernel``: ``"v2"`` (``kda_decode_mtp_v2_kernel``, one CTA or a cluster pair per tile, in
     waves) or ``"two_cta"`` (``kda_decode_mtp_2cta_kernel``, two tiles per SM); by default the
@@ -1755,8 +1798,9 @@ def k31_kda_mtp_verify_impl(
     the same bits. ``use_pdl``: launch the two-CTA
     kernel as a programmatic dependent that reads only the new-token rows and gates after
     ``griddepcontrol.wait`` and releases its dependent right after it (same bits); the v2 kernel
-    launches plainly. ``state_evict_last``: the two-CTA kernel loads the recurrent state with an L2
-    evict-last cache policy (same bits; ignored by the v2 kernel).
+    launches plainly. With ``state_evict_last``, the two-CTA kernel loads the recurrent state with an L2
+    evict-last cache policy. Automatic SM103 wide k5 verification commits the aligned FP32 state halves as their
+    MMAs finish, keeping the requested load policy.
     """
     _, T_total, _, D = x_q.shape
     H = A_log.shape[0]
@@ -1851,17 +1895,101 @@ def k31_kda_mtp_verify_impl(
             "state"
         )
     beta_cache_assumed_align = _beta_cache_assumed_align(beta_cache)
-    if kernel is None:
+    # A full 96-head verify can commit each produced half-state directly from
+    # its two warpgroups. Keep the caller's load cache policy independent of this store.
+    grouped_k5 = pipelined_group and 2 <= N <= 10
+    wide_verify = mx_out is None and 11 <= N <= 32
+    auto_pipelined_store = (
+        kernel is None
+        and (grouped_k5 or wide_verify)
+        and state_evict_last
+        and HV == 96
+        and num_spec == 5
+        and beta.dtype == torch.bfloat16
+        and _vec4_rows(beta)
+        and state_sector_aligned(h0_arg)
+        and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+    )
+    wide_stream_batch = (
+        32 < N <= MAX_STREAMED_K5_REQUESTS
+        and kernel == "two_warpgroups"
+        and stream_wide_state
+        and state_evict_last
+        and beta.dtype == torch.bfloat16
+        and _vec4_rows(beta)
+        and state_sector_aligned(h0_arg)
+        and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+    )
+    # The eight-token verify needs more registers per thread. Use two warpgroups
+    # with the regular state store and only replay accepted tokens.
+    small_k7 = (
+        kernel is None
+        and num_spec == 7
+        and HV == 96
+        and 2 <= N <= 4
+        and state_evict_last
+        and mx_out is None
+        and beta.dtype == torch.bfloat16
+        and _vec4_rows(beta)
+        and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+    )
+    if auto_pipelined_store:
+        kernel = "two_warpgroups"
+    elif kernel is None:
         kernel = "two_cta" if HV * N > _num_sms(x_q.device) else "v2"
-    if kernel == "two_cta":
+    if kernel in ("two_cta", "two_warpgroups"):
         from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.kda_mtp_decode_2cta import (
             run_kda_decode_mtp_2cta as runner,
         )
 
         variant = {"PDL": bool(use_pdl)}
+        if kernel == "two_warpgroups":
+            if not (
+                num_spec == 5
+                and HV == 96
+                and (
+                    (mx_out is None and (11 <= N <= 32 or wide_stream_batch))
+                    or (grouped_k5 and auto_pipelined_store)
+                )
+            ):
+                raise ValueError("Unsupported two-warpgroup KDA verify batch or head layout")
+            variant["CTA_THREADS"] = 256
+        elif small_k7 or (
+            not use_flat_layout
+            and state_evict_last
+            and num_spec == 5
+            and HV == 96
+            and 2 <= N <= 3
+            and mx_out is None
+            and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+        ):
+            # Two warpgroups leave room for 64-bit cache addresses at two resident CTAs.
+            variant["CTA_THREADS"] = 256
         if state_evict_last:
             variant["S0_EVICT_LAST"] = True
+            if (
+                HV == 96
+                and 4 <= num_spec <= 7
+                and (small_k7 or auto_pipelined_store or 4 <= N <= 32 or wide_stream_batch)
+                and torch.cuda.get_device_capability(x_q.device) == (10, 3)
+            ):
+                variant["ACCEPTED_REPLAY_ONLY"] = True
+                if kernel == "two_warpgroups" and beta.dtype == torch.bfloat16 and _vec4_rows(beta):
+                    variant["ASYNC_BETA_PAIRS"] = True
+                    if stream_wide_state:
+                        variant["S0_EVICT_LAST"] = False
+                        variant["S0_EVICT_FIRST"] = True
+                    if auto_pipelined_store or (stream_wide_state and state_sector_aligned(h0_arg)):
+                        variant["PIPELINED_STATE_STORE"] = True
+        if mx_out is not None:
+            from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.ssm.kda_mtp_decode_2cta import (
+                run_kda_decode_mtp_2cta_mx as runner,
+            )
+
+            variant["MX_SF_BLOCKS"] = int(mx_out[2])
     elif kernel == "v2":
+        if mx_out is not None:
+            raise ValueError("mx_out needs the two-CTA verify kernel")
         runner = _run_kda_decode_mtp_v2
         # Two CTAs per (head, request) while they fit in one wave (see SPLIT_MAX_TILES).
         variant = {"SPLIT_V": 2 if HV * N <= SPLIT_MAX_TILES else 1}
@@ -1904,20 +2032,76 @@ def k31_kda_mtp_verify_impl(
         USE_FLAT_LAYOUT=use_flat_layout,
         **variant,
     )
+    # Strided per-layer cache views can cross the 32-bit element-offset boundary when the pool
+    # grows for the final executor; bind them with 64-bit strides consistently across pool sizes.
+    wide_pool = not use_flat_layout
+    views = [
+        _wide_dlpack_arg(t, assumed_align=a)
+        if wide_pool and idx in _STRIDED_POOL_ARG_INDICES
+        else _dlpack_arg(t, assumed_align=a)
+        for idx, (t, a) in enumerate(args)
+    ]
+    if (
+        mx_out is None
+        and variant.get("ACCEPTED_REPLAY_ONLY")
+        and num_spec == 5
+        and (20 <= N <= 32 or wide_stream_batch)
+    ):
+        # Singleton-mode strides do not participate in addressing. In particular the leading
+        # projection stride may change with M while the physical pitch between token rows stays fixed.
+        constexprs["OPERAND_STRIDES"] = tuple(
+            tuple(0 if size == 1 else stride for size, stride in zip(t.shape, t.stride()))
+            for t, _ in args
+        )
+        layouts = tuple(view.__cache_key__ for view in views)
+    else:
+        layouts = tuple(
+            _wide_layout_key(t, views[idx], assumed_align=a)
+            if wide_pool and idx in _STRIDED_POOL_ARG_INDICES
+            else _layout_key(t, dynamic_layout=True, assumed_align=a)
+            for idx, (t, a) in enumerate(args)
+        )
     key = (
         kernel,
-        tuple(_layout_key(t, dynamic_layout=True, assumed_align=a) for t, a in args),
+        layouts,
         tuple(sorted(constexprs.items())),
     )
+    if mx_out is not None:
+        codes, scales, _ = mx_out
+        if (
+            codes.dtype != torch.float8_e4m3fn
+            or tuple(codes.shape) != (T_total, HV * V_dim)
+            or not codes.is_contiguous()
+            or scales.dtype != torch.uint8
+            or not scales.is_contiguous()
+            or int(mx_out[2]) * 128 < T_total
+            or scales.numel() != (HV * V_dim // 128) * int(mx_out[2]) * 512
+        ):
+            raise ValueError(
+                "mx_out: codes [T_total, HV * V] float8_e4m3fn and the mid-M scale bytes"
+            )
+        mx_args = (cutlass.Int64(codes.data_ptr()), cutlass.Int64(scales.data_ptr()))
+        key = key + ("mx",)
+        if key not in _compiled_cache:
+            _compiled_cache[key] = cute.compile(
+                runner,
+                *views,
+                N,
+                *mx_args,
+                **constexprs,
+                stream=stream,
+            )
+        _compiled_cache[key](*views, N, *mx_args, stream)
+        return out
     if key not in _compiled_cache:
         _compiled_cache[key] = cute.compile(
             runner,
-            *[_dlpack_arg(t, assumed_align=a) for t, a in args],
+            *views,
             N,
             **constexprs,
             stream=stream,
         )
-    _compiled_cache[key](*[_dlpack_arg(t, assumed_align=a) for t, a in args], N, stream)
+    _compiled_cache[key](*views, N, stream)
     return out
 
 
@@ -1950,6 +2134,8 @@ def k31_kda_mtp_verify(
     onorm_eps: float,
     use_pdl: bool = False,
     state_evict_last: bool = False,
+    two_warpgroups: bool = False,
+    stream_wide_state: bool = False,
 ) -> torch.Tensor:
     """Fused KDA multi-token verify with in-place state commit and the gated RMSNorm epilogue.
 
@@ -1960,7 +2146,8 @@ def k31_kda_mtp_verify(
     golden row and caches the new drafts. Returns the normed core, bf16 ``[1, T_total, H, V]``.
     Grids with more (head, request) tiles than SMs run the two-CTA kernel, which ``use_pdl``
     launches as a programmatic dependent and ``state_evict_last`` makes load the state with an L2
-    evict-last cache policy (same bits).
+    evict-last cache policy. The streaming DEP24 plan loads the state evict-first and commits aligned FP32 state halves
+    directly when their producing MMAs complete.
     """
     return k31_kda_mtp_verify_impl(
         x_q=x_q,
@@ -1990,5 +2177,7 @@ def k31_kda_mtp_verify(
         onorm_weight=onorm_weight,
         onorm_eps=onorm_eps,
         use_pdl=use_pdl,
+        kernel="two_warpgroups" if two_warpgroups else None,
         state_evict_last=state_evict_last,
+        stream_wide_state=stream_wide_state,
     )

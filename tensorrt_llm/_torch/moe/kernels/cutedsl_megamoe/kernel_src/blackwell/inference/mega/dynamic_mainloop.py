@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
 # Dynamic UMMA N for fused fc1+fc2 swap-AB MegaMoE kernel.
 #
 # Emits the block-scaled UMMA instruction as literal PTX text (via
@@ -35,7 +38,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import dsl_user_op, Int32, Boolean
 from cutlass._mlir import ir
-from cutlass._mlir.dialects import builtin
+from cutlass._mlir.dialects import arith, builtin
 from cutlass._mlir.dialects import llvm
 
 from .....quant_def import QuantKind
@@ -269,6 +272,7 @@ def issue_dynamic_block_scaled_mma_tile(
     # ``cta_group`` (1 vs 2) is inferred from M: 256 -> 2cta, 128 -> 1cta
     # (kernel constraint per_cta_m == 128).
     mma_tiler_mnk: tuple = (256, 256, 256),
+    use_ultra96: bool = False,
     loc: Optional[ir.Location] = None,
     ip: Optional[ir.InsertionPoint] = None,
 ) -> None:
@@ -305,7 +309,9 @@ def issue_dynamic_block_scaled_mma_tile(
     m_inner = 0
     n_inner = 0
 
-    for k_inner in range(num_k_inner):  # Python int -> compile-time unroll
+    # SM103 issues 96 + 96 + 64 in the same K256 stage. The second instruction
+    # starts 48 bytes into both packed operands and two scale groups into K64.
+    for k_inner in ((0, 1, 3) if use_ultra96 else range(num_k_inner)):
         a_atom = a_frag_tile[(None, m_inner, k_inner)]
         b_atom = b_frag_tile[(None, n_inner, k_inner)]
         # SF id per-K-iter is encoded in SF TMEM address top bits; the
@@ -327,8 +333,16 @@ def issue_dynamic_block_scaled_mma_tile(
         operand_sfb_i32 = _tmem_ptr_to_i32(sfb_iter_val)
         operand_acc_i32 = _tmem_ptr_to_i32(acc_iter_val)
 
+        base = static_idesc_base
+        if use_ultra96 and k_inner != 3:
+            base |= 1 << _BIT_K_SIZE
+            if k_inner == 1:
+                offset = arith.constant(ir.IntegerType.get_signless(64), 3)
+                operand_a = arith.addi(_smem_desc_to_i64(_as_value(a_frag_tile[(None, 0, 0)].iterator)), offset)
+                operand_b = arith.addi(_smem_desc_to_i64(_as_value(b_frag_tile[(None, 0, 0)].iterator)), offset)
+                base |= (2 << _BIT_A_SF_ID) | (2 << _BIT_B_SF_ID)
         idesc = compute_idesc(
-            static_base=static_idesc_base,
+            static_base=base,
             n_dim_value=n_dim_value,
             sfa_tmem_addr_i32=operand_sfa_i32,
             sfb_tmem_addr_i32=operand_sfb_i32,

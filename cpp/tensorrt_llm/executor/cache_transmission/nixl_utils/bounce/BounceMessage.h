@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceToken.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -45,8 +47,9 @@ enum class BounceMsgType : std::uint16_t
 
 #pragma pack(push, 1)
 
-/// Fixed 40-byte header prefixing every message. Field meaning is per-type (documented at each
+/// Fixed 72-byte header prefixing every message. Field meaning is per-type (documented at each
 /// encode function); unused fields are 0.
+/// The receive and request tokens authorize the message; see 'Authorization' in BounceTransport.h.
 struct BounceMsgHeader
 {
     std::uint32_t magic;     // kMagic
@@ -59,6 +62,8 @@ struct BounceMsgHeader
     std::uint32_t numChunks;    // DATA/ACK
     std::uint32_t count;        // number of trailing entries (credits / chunk sizes / scatter)
     std::uint32_t payloadBytes; // bytes of trailing payload
+    ReceiveToken receiveToken;  // WANT/DATA/cancel: the receiver's receive token; zero elsewhere
+    RequestToken requestToken;  // every message: the token of the request it belongs to
 };
 
 /// Credit = permission to RDMA-write one chunk into a receiver arena allocation. `addr` is its
@@ -93,41 +98,47 @@ struct BounceScatterRun
 
 #pragma pack(pop)
 
-static_assert(sizeof(BounceMsgHeader) == 40, "BounceMsgHeader must be 40 bytes");
+static_assert(sizeof(BounceMsgHeader) == 72, "BounceMsgHeader must be 72 bytes");
 static_assert(sizeof(BounceCreditEntry) == 24, "BounceCreditEntry must be 24 bytes");
 static_assert(sizeof(BounceScatterRun) == 36, "BounceScatterRun must be 36 bytes");
 
 inline constexpr std::uint32_t kBounceMagic = 0x424E4332U; // 'B''N''C''2'
-// The handshake checks the control version before bounce is selected. Version 3 requires the
-// receiver to acknowledge cancellation after its destination scatters finish.
-inline constexpr std::uint16_t kBounceVersion = 3U;
+// The handshake checks the control version before bounce is selected. Version 4: every message has
+// the 72-byte header with the receive and request tokens, and the receiver acknowledges a cancel
+// with DRAIN_ACK once its destination scatters for the request have finished.
+inline constexpr std::uint16_t kBounceVersion = 4U;
 
 // ---- encode (each returns a self-contained blob: header + payload) ----
 /// WANT carries the per-chunk byte sizes the sender will write (the receiver allocates a region of
 /// each size as it grants) AND the sender's own bounce control endpoint. An EMPTY size list cancels.
-/// The endpoint lets the receiver self-bootstrap the reverse control path (addPeer the sender) so
+/// The endpoint lets the receiver self-bootstrap the reverse control path (addReplyRoute) so
 /// GRANT/ACK can flow back when disaggregated serving exchanges metadata only from this sender to
 /// the receiver. Payload layout:
 ///   [count * u32 chunkBytes][u32 endpointLen][endpointLen bytes endpoint]
 /// decode via decodeWant.
-[[nodiscard]] std::string encodeWant(
-    std::uint64_t requestId, std::vector<std::uint32_t> const& chunkBytes, std::string const& endpoint);
+[[nodiscard]] std::string encodeWant(std::uint64_t requestId, ReceiveToken const& receiveToken,
+    RequestToken const& requestToken, std::vector<std::uint32_t> const& chunkBytes, std::string const& endpoint);
 /// Cancel/retract a request: a WANT with an EMPTY chunk list (the receiver frees everything it
 /// allocated/held for `requestId`). This is the ONLY meaning of an empty WANT — submit() never sends
 /// a zero-chunk WANT (a 0-chunk transfer resolves SUCCESS without any WANT) — so an empty chunk list
 /// is unambiguously a cancel. Thin named wrapper over encodeWant to make the intent explicit at call
 /// sites; the wire form is identical (still a WANT), so it reuses the receiver's onWant/reclaim path.
-[[nodiscard]] std::string encodeCancel(std::uint64_t requestId, std::string const& endpoint);
-[[nodiscard]] std::string encodeGrant(std::uint64_t requestId, std::vector<BounceCreditEntry> const& credits);
-[[nodiscard]] std::string encodeData(std::uint64_t requestId, std::uint32_t chunkIdx, std::uint32_t numChunks,
-    std::uint64_t regionHandle, std::vector<BounceScatterRun> const& entries);
-[[nodiscard]] std::string encodeAck(std::uint64_t requestId, std::uint32_t chunkIdx, std::uint64_t regionHandle);
+[[nodiscard]] std::string encodeCancel(std::uint64_t requestId, ReceiveToken const& receiveToken,
+    RequestToken const& requestToken, std::string const& endpoint);
+[[nodiscard]] std::string encodeGrant(
+    std::uint64_t requestId, RequestToken const& requestToken, std::vector<BounceCreditEntry> const& credits);
+[[nodiscard]] std::string encodeData(std::uint64_t requestId, ReceiveToken const& receiveToken,
+    RequestToken const& requestToken, std::uint32_t chunkIdx, std::uint32_t numChunks, std::uint64_t regionHandle,
+    std::vector<BounceScatterRun> const& entries);
+[[nodiscard]] std::string encodeAck(
+    std::uint64_t requestId, RequestToken const& requestToken, std::uint32_t chunkIdx, std::uint64_t regionHandle);
 /// NACK: the receiver KNOWS this chunk/request cannot complete (scatter failure, ungrantable chunk
 /// size, plan overflow), so the sender fails it now instead of waiting out requestTimeoutMs.
 /// Header-only like ACK. The sender fails the WHOLE request on any NACK, so chunkIdx/regionHandle are
 /// informational only (0 when the receiver has no chunk context, e.g. a rejected WANT).
-[[nodiscard]] std::string encodeNack(std::uint64_t requestId, std::uint32_t chunkIdx, std::uint64_t regionHandle);
-[[nodiscard]] std::string encodeDrainAck(std::uint64_t requestId);
+[[nodiscard]] std::string encodeNack(
+    std::uint64_t requestId, RequestToken const& requestToken, std::uint32_t chunkIdx, std::uint64_t regionHandle);
+[[nodiscard]] std::string encodeDrainAck(std::uint64_t requestId, RequestToken const& requestToken);
 
 // ---- decode ----
 /// Decode the fixed header. Returns false on short blob, bad magic, or version mismatch.
@@ -174,7 +185,8 @@ enum class BounceControlKind : std::uint8_t
 /// down to a power of two): arena sizes only matter when one side's usable capacity is below
 /// max_chunk_size (it then clamps that side's cap and the pair falls back to standard NIXL unless the
 /// other side clamps to the same value); otherwise arena sizes are local and may differ. The usable
-/// arena capacity is carried for diagnostics.
+/// arena capacity is carried for diagnostics. The receive token is not compared: it is what a peer
+/// must put on every WANT, DATA and cancel it sends to this agent.
 struct BounceHandshake
 {
     std::uint16_t wireVersion{kBounceVersion};              // control-message codec version; must match exactly
@@ -190,6 +202,8 @@ struct BounceHandshake
     // receiver-side peer teardown (forget()/invalidateRemoteAgent); on the lease path it needs no
     // extra margin of its own.
     std::int32_t requestTimeoutMs{0};
+    // This agent's receive token (see BounceMsgHeader::receiveToken). Advertised only here.
+    ReceiveToken receiveToken{};
     // Control-channel address: a zmq endpoint (kZMQ).
     std::string endpoint;
 };

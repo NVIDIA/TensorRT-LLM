@@ -7,14 +7,39 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.norm.flashinfer_gemma_rmsnorm import (  # noqa: E501
     flashinfer_gemma_rmsnorm as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "flashinfer_gemma_rmsnorm requires a CUDA device"
+
+#: The Qwen4 ModelCores' one call site, the MTP draft layer's embedding norm over the
+#: contiguous `[T, 2048]` embedding (`pre_fc_norm_embedding`), on every rank at every layout.
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 MTP embedding norm, {rows} x 2048 ({why}), every layout: contiguous",
+        spec=dict(shape=(rows, 2048), dtype=torch.bfloat16, eps=1e-6),
+    )
+    for rows, why in (
+        (1, "one draft row"),
+        (64, "16 requests x 4 MTP3 rows"),
+        (8192, "draft over an 8192-row prefill chunk"),
+        (32768, "draft over a 32768-row prefill step"),
+    )
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
 
 
 def _seed(text: str) -> int:
@@ -40,7 +65,7 @@ def _build(spec, seed):
     return buffer, x, weight, spec["eps"]
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     buffer, x, weight, eps = _build(cell.spec, seed=_seed(cell.why))
