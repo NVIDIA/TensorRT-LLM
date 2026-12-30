@@ -209,10 +209,16 @@ async def test_collector_emits_on_metrics_thread_and_buffers_on_event_loop():
     server._iteration_stats_poll_interval = _GATE_TIMEOUT_S
     server._iteration_stats_wakeup_event = asyncio.Event()
     server._iteration_stats_wakeup_event.set()
+    loop = asyncio.get_running_loop()
+    emit_started = asyncio.Event()
+    gate = threading.Event()
     buffered = asyncio.Event()
     emitted = []
 
     def emit(record):
+        if not emitted:
+            loop.call_soon_threadsafe(emit_started.set)
+            gate.wait(_GATE_TIMEOUT_S)
         emitted.append((record.iteration_stats(), threading.current_thread().name))
 
     class Buffer(deque):
@@ -229,11 +235,16 @@ async def test_collector_emits_on_metrics_thread_and_buffers_on_event_loop():
         server._metrics_stats_executor = executor
         task = asyncio.create_task(server._iteration_stats_collector_loop())
         try:
+            await asyncio.wait_for(emit_started.wait(), _GATE_TIMEOUT_S)
+            await asyncio.wait_for(_run_ready_tasks(), _GATE_TIMEOUT_S)
+            assert not emitted, "the first update finished before the loop could run"
+            gate.set()
             await asyncio.wait_for(buffered.wait(), _GATE_TIMEOUT_S)
             assert emitted == [(row, generator.stats_threads[0]) for row in stats]
             assert _response_content(await server.get_iteration_stats()) == stats
             assert _response_content(await server.get_iteration_stats()) == []
         finally:
+            gate.set()
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
