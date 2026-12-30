@@ -178,6 +178,7 @@ def _run_group(
     scheds,
     fused_prefix: PrefillWorkspace | None = None,
     shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    prefix_ready: bool = False,
 ) -> int:
     """One packed group (stock's `_run_packed_group`): its picks into `out` (and candidates into `cands`) rows. A
     function of its own, as stock's, so a group's gathered keys and logits are freed before the next group allocates
@@ -205,8 +206,8 @@ def _run_group(
         else:
             kdata, kscale = buffers
         valid = torch.empty(keys, dtype=torch.bool, device=dev)
-    if shared is not None and keys < len(shared[0]):
-        # A narrower tile shares the mapped prefix at key zero, with its own causal ends.
+    if shared is not None and prefix_ready:
+        # Adjacent tiles can have the same compressed width but different causal ends.
         row_ends = vis[first:last].clamp(0, width).int()
         zeros = row_starts = torch.zeros_like(row_ends)
         row_lengths = row_ends
@@ -405,6 +406,7 @@ class Csa2IndexerTopkPacked(OpWrapper):
             if buffers is not None:
                 shared = (*buffers, torch.empty(keys, dtype=torch.bool, device=dev))
         cols_out = 0
+        prefix_ready = False
         for group in reversed(groups) if shared is not None else groups:
             if group[2] > 0 and group[3] > 0:  # rows without a visible key keep -1
                 cols_out = max(
@@ -431,8 +433,10 @@ class Csa2IndexerTopkPacked(OpWrapper):
                         if fused_prefix is not None and gvr_v2_group_supported(group)
                         else None,
                         shared,
+                        prefix_ready=prefix_ready,
                     ),
                 )
+                prefix_ready = shared is not None
         k = min(topk, max(cols_out, 8))
         return (out if k == topk else out[:, :k].contiguous()), cands
 

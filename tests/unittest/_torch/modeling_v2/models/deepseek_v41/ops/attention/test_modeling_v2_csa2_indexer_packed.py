@@ -135,28 +135,33 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         check_consumer_picks(picks, q2, w, rid, pool, table, ratio, TOPK, cand[0], vis, width)
 
 
-def test_fused_prefix_tiles() -> None:
-    """The final visible key must survive a shared gather but never leak into the first tile."""
+@pytest.mark.parametrize(("rows", "last_width"), [(17, 49160), (19, 49161)])
+def test_fused_prefix_tiles(rows: int, last_width: int) -> None:
+    """Equal and unequal prefix widths share one gather, with a causal limit per row."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rows_io import (
         csa2_row_addr,
         csa2_scatter_rows_footer,
     )
 
-    pool, table, _, _, segs, q, w, vis = _step(2, [(98304, 19)], seed=9)
+    pool, table, _, _, segs, q, w, vis = _step(2, [(98304, rows)], seed=9)
     q.fill_(1)
     w.fill_(1)
-    key = torch.tensor([49160], device=DEV)
+    key = torch.tensor([last_width - 1], device=DEV)
     address = csa2_row_addr(table, torch.zeros_like(key), key, 64)
     packed = csa2_pack_rows(torch.full((1, 128), 16.0, device=DEV), "index")
     csa2_scatter_rows_footer(pool, address, packed, torch.ones_like(key, dtype=torch.bool))
     plan = csa2_indexer_plan(segs, 2, MAX_SEQ // 2, 1 << 20, DEV)
-    assert [g[2] for g in plan[0]] == [49160, 49161]
+    assert [g[2] for g in plan[0]] == [49160, last_width]
     workspace = reserve_gvr_v2_prefill(q.device, 16)
     args = (q, w, vis, pool, table, 2, TOPK, plan, MAX_SEQ // 2)
-    with patch.object(kernel, "gather_prefix_keys_", wraps=kernel.gather_prefix_keys_) as gather:
+    with (
+        patch.object(kernel, "gather_prefix_keys_", wraps=kernel.gather_prefix_keys_) as gather,
+        patch.object(kernel, "mask_packed_logits_", wraps=kernel.mask_packed_logits_) as dense_mask,
+    ):
         got, _ = csa2_indexer_topk_packed(*args, fused_prefix=workspace)
     gather.assert_called_once()
+    dense_mask.assert_not_called()
     assert gather.call_args.args[6].data_ptr() == workspace.pool.inputs[3].data_ptr()
     assert gather.call_args.args[7].data_ptr() == workspace.pool.inputs[4].data_ptr()
     assert ((got == key).any(dim=1) == (vis > key)).all()
