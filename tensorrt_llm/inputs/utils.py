@@ -368,13 +368,15 @@ async def _load_media(budget: _DecodedMediaBudget,
 
 
 def _raise_embedding_limit(max_bytes: int, setting: Optional[str],
-                           min_part_bytes: int) -> NoReturn:
+                           min_part_bytes: int, amount: int,
+                           unit: str) -> NoReturn:
     """Refuse a request whose embeddings parts exceed ``max_bytes``."""
     source = f" set by {setting}" if setting else ""
     floor = (f"; each part counts as at least {min_part_bytes} bytes"
              if min_part_bytes else "")
-    raise ValueError(f"Embedding payloads in this request exceed the "
-                     f"{max_bytes}-byte limit{source}{floor}.")
+    raise ValueError(
+        f"Embedding payloads in this request exceed the "
+        f"{max_bytes}-byte limit{source}{floor}. Got {amount} {unit}.")
 
 
 class MultimodalDataTracker:
@@ -388,7 +390,11 @@ class MultimodalDataTracker:
         charge_embeddings: bool = True,
         processor: Any = None,
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        _media_policy: Optional[_MediaPolicy] = None,
     ):
+        self._media_policy = _media_policy
+        self._media_budget = (_DecodedMediaBudget(
+            _media_policy.max_decoded_media_bytes) if _media_policy else None)
         self._model_type = model_type
         self._data = defaultdict[str, list](list)
         self._embeddings = defaultdict[str, list](list)
@@ -410,11 +416,11 @@ class MultimodalDataTracker:
         self._placeholder_order: list[dict[str, Union[str, int]]] = []
         # Base64 characters charged for the request's embeddings parts so far.
         self._embedding_payload_chars = 0
-        # Decoded bytes of the request's embeddings parts so far.
         self._embedding_decoded_bytes = 0
         # Embeddings parts of this request that may decode at once, so one
         # request cannot queue thousands of jobs on the shared media pool.
-        self.embedding_decode_slots = asyncio.Semaphore(8)
+        self.embedding_decode_slots = asyncio.Semaphore(
+            _MAX_CONCURRENT_MEDIA_LOADS)
         # Off when the request's media is discarded, not decoded.
         self._charge_embeddings = charge_embeddings
         self._multimodal_server_config = multimodal_server_config if multimodal_server_config is not None else MultimodalServerConfig(
@@ -480,8 +486,14 @@ class MultimodalDataTracker:
             return None, None
         # _data and _embeddings also gathered concurrently
         with _time_input_processing("media_load"):
-            data_result, embed_result = await gather_or_cancel(
-                _retrieve(self._data), _retrieve(self._embeddings))
+            try:
+                data_result, embed_result = await gather_or_cancel(
+                    _retrieve(self._data), _retrieve(self._embeddings))
+            except BaseException:
+                if self._media_budget is not None:
+                    self._media_budget.cancel()
+                self.close_pending()
+                raise
         return data_result, embed_result
 
     async def discard_all_async(
@@ -548,7 +560,9 @@ class MultimodalDataTracker:
             num_chars - max_base64_line_breaks(num_chars),
             min_part_bytes * 4 // 3)
         if self._embedding_payload_chars > base64_encoded_len(max_bytes):
-            _raise_embedding_limit(max_bytes, setting, min_part_bytes)
+            _raise_embedding_limit(max_bytes, setting, min_part_bytes,
+                                   self._embedding_payload_chars,
+                                   "charged base64 characters")
 
     def charge_decoded_embedding(self,
                                  num_bytes: int,
@@ -563,9 +577,15 @@ class MultimodalDataTracker:
         """
         if not self._charge_embeddings:
             return
-        self._embedding_decoded_bytes += max(num_bytes, min_part_bytes)
-        if self._embedding_decoded_bytes > max_bytes:
-            _raise_embedding_limit(max_bytes, setting, min_part_bytes)
+        size = max(num_bytes, min_part_bytes)
+        if self._media_budget is None:
+            self._embedding_decoded_bytes += size
+            total = self._embedding_decoded_bytes
+        else:
+            total = self._media_budget.charge_attachment(size, max_bytes)
+        if total > max_bytes:
+            _raise_embedding_limit(max_bytes, setting, min_part_bytes, total,
+                                   "bytes")
 
     def add_data(self,
                  media_type: str,
@@ -577,6 +597,9 @@ class MultimodalDataTracker:
         placeholder = retrieve_multimodal_placeholder(self._model_type,
                                                       media_type, current_count)
         if not is_embedding:
+            if self._media_policy is not None:
+                assert self._media_budget is not None
+                self._media_budget.add_item(self._media_policy)
             self._item_message.append(self._message_index)
             self._item_order.append({
                 "modality": media_type,

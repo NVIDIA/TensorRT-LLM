@@ -757,7 +757,9 @@ class TestServingChatTemplateGather:
 
         server_config = object()
         input_processor = object()
+        policy = Mock()
         governor = rg.ResourceGovernor(
+            _media_policy=policy,
             resource_governor_queue=None,
             tokenizer=Mock(),
             model_config=Mock(),
@@ -772,8 +774,14 @@ class TestServingChatTemplateGather:
             return ({"image": ["data"]}, None)
 
         def fake_parse(
-            messages: list, model_config: object, multimodal_server_config: object, *, processor
+            messages: list,
+            model_config: object,
+            multimodal_server_config: object,
+            *,
+            processor,
+            _media_policy,
         ) -> tuple:
+            assert _media_policy is policy
             parsed_with.append((multimodal_server_config, processor))
             return [], fake_mm_coroutine(), [{}], None
 
@@ -826,7 +834,12 @@ class TestServingChatTemplateGather:
         monkeypatch.setattr(
             ru,
             "parse_chat_messages_coroutines",
-            lambda messages, model_config, multimodal_server_config=None, *, processor: (
+            lambda messages,
+            model_config,
+            multimodal_server_config=None,
+            *,
+            processor,
+            _media_policy: (
                 conversation,
                 fake_mm_coroutine(),
                 [{}],

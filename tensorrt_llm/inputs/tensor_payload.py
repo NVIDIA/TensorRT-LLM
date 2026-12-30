@@ -10,6 +10,7 @@ import pickletools  # nosec B403
 import struct
 import sys
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 from typing import NamedTuple, Optional
@@ -543,7 +544,11 @@ def load_base64_tensor(
 
 
 def load_base64_tensor_sized(
-    data: str, *, max_bytes: int, max_abs: Optional[float] = None
+    data: str,
+    *,
+    max_bytes: int,
+    max_abs: Optional[float] = None,
+    _charge: Callable[[int], None] | None = None,
 ) -> tuple[torch.Tensor, int]:
     """Decode one tensor from base64-encoded ``torch.save`` bytes.
 
@@ -567,6 +572,7 @@ def load_base64_tensor_sized(
             positive int of at most ``sys.maxsize``.
         max_abs: If set, NaN, Inf and values whose magnitude exceeds it are
             refused.
+        _charge: Charge the archive size before reading the tensor storage.
 
     Returns:
         The decoded tensor on CPU, and the size of the decoded ``torch.save``
@@ -621,6 +627,8 @@ def load_base64_tensor_sized(
         raise ValueError(
             f"Tensor payload is {len(content)} bytes, over the {max_bytes}-byte limit."
         )
+    if _charge is not None:
+        _charge(len(content))
     spec, storage = _read_tensor_archive(content, max_bytes)
     tensor = storage.view(spec.dtype).as_strided(spec.size, spec.stride, spec.offset)
     if max_abs is not None:
@@ -643,10 +651,16 @@ async def async_load_base64_tensor(
 
 
 async def async_load_base64_tensor_sized(
-    data: str, *, max_bytes: int, max_abs: Optional[float] = None
+    data: str,
+    *,
+    max_bytes: int,
+    max_abs: Optional[float] = None,
+    _charge: Callable[[int], None] | None = None,
 ) -> tuple[torch.Tensor, int]:
     """Run :func:`load_base64_tensor_sized` off the event loop, as :func:`async_load_base64_tensor` does."""
     kwargs = {} if max_abs is None else {"max_abs": max_abs}
+    if _charge is not None:
+        kwargs["_charge"] = _charge
     return await BaseMediaIO._run_in_executor(
         load_base64_tensor_sized, data, max_bytes=max_bytes, **kwargs
     )

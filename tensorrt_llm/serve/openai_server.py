@@ -52,6 +52,7 @@ from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_request_rejection)
 from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
+from tensorrt_llm.inputs.media_budget import _MediaPolicy
 from tensorrt_llm.inputs.media_io import (BaseMediaIO,
                                           log_allowed_local_media_path)
 from tensorrt_llm.inputs.multimodal import (MultimodalServerConfig,
@@ -888,6 +889,7 @@ class _AggregatedChatBackend:
 
 
 class OpenAIServer:
+    _media_policy = _MediaPolicy()
 
     @staticmethod
     def _iteration_stats_buffer_maxlen(
@@ -921,7 +923,8 @@ class OpenAIServer:
             multi_frontend_serving: Optional[MultiFrontendServing] = None,
             graceful_shutdown_timeout: Optional[int] = None,
             enable_checkpoint_mode: bool = False,
-            enable_prompt_embeds: bool = False) -> None:
+            enable_prompt_embeds: bool = False,
+            _media_policy: Optional[_MediaPolicy] = None) -> None:
         if server_role is ServerRole.VISUAL_GEN:
             raise ValueError(
                 "ServerRole.VISUAL_GEN is served by VisualGenServer, "
@@ -996,6 +999,8 @@ class OpenAIServer:
         self.metadata_server = (create_metadata_server(metadata_server_cfg)
                                 if self._registers_server else None)
         self.disagg_cluster_config = disagg_cluster_config
+        if _media_policy is not None:
+            self._media_policy = _media_policy
         # A copy, so neither the media-IO defaults nor the embeddings limit
         # below reach another server built from the same config.
         self.multimodal_server_config = copy.copy(multimodal_server_config
@@ -1779,6 +1784,7 @@ class OpenAIServer:
             from .resource_governor import ResourceGovernor
             self.resource_governor = ResourceGovernor(
                 resource_governor_queue=resource_governor_queue,
+                _media_policy=self._media_policy,
                 tokenizer=self.tokenizer,
                 model_config=self.model_config,
                 processor=self.processor,
@@ -3178,6 +3184,7 @@ class OpenAIServer:
                     request.messages,
                     self.model_config,
                     self.multimodal_server_config,
+                    _media_policy=self._media_policy,
                     request_media_io_kwargs=request.media_io_kwargs,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
@@ -3193,6 +3200,7 @@ class OpenAIServer:
                     raw_messages,
                     self.model_config,
                     self.multimodal_server_config,
+                    _media_policy=self._media_policy,
                     request_media_io_kwargs=request.media_io_kwargs,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
@@ -3563,6 +3571,7 @@ class OpenAIServer:
                     request.messages,
                     self.model_config,
                     self.multimodal_server_config,
+                    _media_policy=self._media_policy,
                     request_media_io_kwargs=request.media_io_kwargs,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
@@ -3575,6 +3584,7 @@ class OpenAIServer:
                     raw_messages,
                     self.model_config,
                     self.multimodal_server_config,
+                    _media_policy=self._media_policy,
                     request_media_io_kwargs=request.media_io_kwargs,
                     processor=self._media_processor,
                     mm_processor_kwargs=request.mm_processor_kwargs,
@@ -4308,6 +4318,7 @@ class OpenAIServer:
                 reasoning_parser=self.generator.args.reasoning_parser
                 if not self.use_harmony else "gpt_oss",
                 multimodal_server_config=self.multimodal_server_config,
+                _media_policy=self._media_policy,
                 chat_template=self.chat_template
                 if not self.use_harmony else None,
                 input_processor=getattr(self.generator, "input_processor", None)

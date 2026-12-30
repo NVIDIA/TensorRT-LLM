@@ -6,7 +6,7 @@ import json
 import secrets
 import string
 import uuid
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import (Any, Awaitable, Callable, Coroutine, Dict, Iterable, List,
                     Literal, Optional, Tuple, TypeAlias, TypedDict, Union, cast)
@@ -22,8 +22,9 @@ from typing_extensions import Required
 
 from tensorrt_llm.inputs import (ContentFormat, ConversationMessage,
                                  MultimodalData, MultimodalDataTracker)
+from tensorrt_llm.inputs.media_budget import _DecodedMediaBudget, _MediaPolicy
 from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
-                                          is_local_media_url)
+                                          ImageMediaIO, is_local_media_url)
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
@@ -183,36 +184,47 @@ def _parse_embeds_part(
         key: value
         for key, value in content.items() if key != "data" and value is not None
     }
-    max_bytes = mm_data_tracker.multimodal_server_config.embeds_max_bytes
+    config = mm_data_tracker.multimodal_server_config
+    max_bytes = config.embeds_max_bytes
+    setting = MM_EMBEDS_MAX_BYTES_ENV
+    policy = mm_data_tracker._media_policy
+    if policy and policy.max_decoded_media_bytes < max_bytes:
+        max_bytes = policy.max_decoded_media_bytes
+        setting = None
     mm_data_tracker.charge_embedding_payload(
         len(data),
         max_bytes,
-        setting=MM_EMBEDS_MAX_BYTES_ENV,
+        setting=setting,
         min_part_bytes=_MM_EMBEDS_MIN_PART_BYTES)
-    slots = mm_data_tracker.embedding_decode_slots
+    return _decode_embeds_part(mm_data_tracker, data, metadata, max_bytes,
+                               setting)
 
-    async def decode() -> Any:
-        async with slots:
-            tensor, archive_bytes = await async_load_base64_tensor_sized(
-                data, max_bytes=max_bytes, max_abs=_MM_EMBEDS_MAX_ABS)
-        # The whole decoded archive, which holds the whole storage even under
-        # a smaller view of it.
-        mm_data_tracker.charge_decoded_embedding(
-            archive_bytes,
-            max_bytes,
-            setting=MM_EMBEDS_MAX_BYTES_ENV,
-            min_part_bytes=_MM_EMBEDS_MIN_PART_BYTES)
-        if not metadata:
-            return tensor
-        return {"mm_embeddings": tensor, **metadata}
 
-    return decode()
+async def _decode_embeds_part(tracker: MultimodalDataTracker, data: str,
+                              metadata: dict, max_bytes: int,
+                              setting: Optional[str]) -> Any:
+    charge = partial(tracker.charge_decoded_embedding,
+                     max_bytes=max_bytes,
+                     setting=setting,
+                     min_part_bytes=_MM_EMBEDS_MIN_PART_BYTES)
+    async with tracker.embedding_decode_slots:
+        tensor, size = await async_load_base64_tensor_sized(
+            data,
+            max_bytes=max_bytes,
+            max_abs=_MM_EMBEDS_MAX_ABS,
+            _charge=charge if tracker._media_policy else None)
+    if tracker._media_policy is None:
+        charge(size)
+    if not metadata:
+        return tensor
+    return {"mm_embeddings": tensor, **metadata}
 
 
 def _make_media_io(
     modality: str,
     server_config: Optional[MultimodalServerConfig],
     request_kwargs: Optional[Dict[str, Dict[str, Any]]],
+    budget: Optional[_DecodedMediaBudget] = None,
     *,
     processor: object | None = None,
 ) -> BaseMediaIO:
@@ -224,10 +236,10 @@ def _make_media_io(
     if media_io_cls is None:
         raise ValueError(f"Unsupported modality {modality!r}. "
                          f"Registered modalities: {list(MEDIA_IO_REGISTRY)}")
-    loader = media_io_cls.create(
-        server_kwargs.get(modality),
-        request_kwargs.get(modality),
-    )
+    options = request_kwargs.get(modality)
+    if budget is not None:
+        options = budget.loader_options(modality, options)
+    loader = media_io_cls.create(server_kwargs.get(modality), options)
     return loader.sourced() if _identifies_media_items(processor) else loader
 
 
@@ -241,9 +253,14 @@ async def _load_request_media(media_io: BaseMediaIO, url: str) -> Any:
     runs when the load is awaited, so a request whose media is discarded
     unread is unaffected.
     """
+    # Each part owns its image loader. Set the limit without another copy.
+    if isinstance(media_io, ImageMediaIO):
+        media_io._limit_base64 = True
+    else:
+        media_io = media_io.with_base64_limit()
     if is_local_media_url(url):
         return await media_io.async_load_allowed_local_file(url)
-    return await media_io.with_base64_limit().async_load(url)
+    return await media_io.async_load(url)
 
 
 def _parse_chat_message_content_mm_part(
@@ -288,6 +305,7 @@ def parse_chat_message_content_part(
         image_io = _make_media_io("image",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs,
+                                  mm_data_tracker._media_budget,
                                   processor=mm_data_tracker._processor)
         return MultimodalData(modality="image",
                               data=_load_request_media(image_io, str_content),
@@ -303,7 +321,8 @@ def parse_chat_message_content_part(
         str_content = cast(str, content)
         video_io = _make_media_io("video",
                                   mm_data_tracker._multimodal_server_config,
-                                  mm_data_tracker.video_media_io_kwargs())
+                                  mm_data_tracker.video_media_io_kwargs(),
+                                  mm_data_tracker._media_budget)
         return MultimodalData(modality="video",
                               data=_load_request_media(video_io, str_content),
                               is_embedding=False)
@@ -313,6 +332,7 @@ def parse_chat_message_content_part(
         audio_io = _make_media_io("audio",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs,
+                                  mm_data_tracker._media_budget,
                                   processor=mm_data_tracker._processor)
         return MultimodalData(modality="audio",
                               data=_load_request_media(audio_io, str_content),
@@ -332,6 +352,7 @@ def parse_chat_message_content_part(
         audio_io = _make_media_io("audio",
                                   mm_data_tracker._multimodal_server_config,
                                   mm_data_tracker.request_media_io_kwargs,
+                                  mm_data_tracker._media_budget,
                                   processor=mm_data_tracker._processor)
         return MultimodalData(
             modality="audio",
@@ -630,6 +651,7 @@ def parse_chat_messages_coroutines(
     prompt_embeds_parts: Optional[list[ChatPromptEmbedsPart]] = None,
     processor: Any = None,
     mm_processor_kwargs: Optional[dict[str, Any]] = None,
+    _media_policy: _MediaPolicy = _MediaPolicy(),
 ) -> Tuple[List[ConversationMessage], Coroutine[Any, Any, tuple[Optional[Dict[
         str, List[Any]]], Optional[Dict[str, List[Any]]]]], list[dict[str,
                                                                       int]]]:
@@ -671,6 +693,7 @@ def parse_chat_messages_coroutines(
         model_type,
         multimodal_server_config,
         request_media_io_kwargs=request_media_io_kwargs,
+        _media_policy=_media_policy if resolve_media else None,
         charge_embeddings=resolve_media,
         processor=processor if resolve_media else None,
         mm_processor_kwargs=mm_processor_kwargs)

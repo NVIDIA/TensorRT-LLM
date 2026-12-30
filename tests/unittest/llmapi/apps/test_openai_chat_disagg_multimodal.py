@@ -23,6 +23,7 @@ The engine is stubbed, so what these tests read is the prompt dict as it leaves
 ``openai_chat``.
 """
 
+import asyncio
 import base64
 import inspect
 import io
@@ -36,6 +37,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from tensorrt_llm.inputs import media_io
+from tensorrt_llm.inputs.media_budget import _MediaPolicy
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 from tensorrt_llm.serve.exception_handling.register import (
     OPENAI,
@@ -334,3 +337,155 @@ def test_refused_media_is_rejected_before_any_is_loaded(
     assert all(inspect.getcoroutinestate(load) == inspect.CORO_CLOSED for load in loads)
     decode.assert_not_awaited()
     generate_async.assert_not_called()
+
+
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+def test_http_media_limits_span_messages(tmp_path, route) -> None:
+    generate = Mock(return_value=SimpleNamespace(request_id=1, prompt_token_ids=[1], finished=True))
+    server = make_stub_openai_server(tmp_path, MODEL, _StubModelConfig(), generate)
+    server.chat_template = "{{ messages }}"
+    server.await_disconnected = AsyncMock()
+    server._create_chat_response = AsyncMock(return_value=_stub_response())
+    app = FastAPI()
+    install_exception_handlers(app, renderers=default_error_renderers(), default_dialect=OPENAI)
+    app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
+    app.add_api_route("/v1/responses", server.openai_responses, methods=["POST"])
+    message = {"role": "user", "content": [_image_url_part()]}
+    body = {"model": MODEL, "messages": [message, message], "prompt_token_ids": RELAYED_TOKEN_IDS}
+    if route == "/v1/responses":
+        body = {"model": MODEL, "input": [message, message]}
+    client = TestClient(app)
+    for count, size, error, part in [
+        (1, 384, "at most 1 media", _image_url_part),
+        (2, 383, "383 bytes", _image_url_part),
+        (2, 131071, "131071-byte limit", _image_embeds_part),
+    ]:
+        message["content"] = [part()]
+        server._media_policy = _MediaPolicy(count, size)
+        with patch("tensorrt_llm.serve.render.chat.async_apply_chat_template", return_value="test"):
+            response = client.post(route, json=body)
+        assert response.status_code == 400 and error in response.text, response.text
+        generate.assert_not_called()
+
+    def check_peak(loader, data):
+        loader._decoded_memory_reserver(769, 384)
+        pytest.fail("The load exceeds the request peak")
+
+    message["content"] = [_image_url_part()]
+    server._media_policy = _MediaPolicy(2, 384)
+    with (
+        patch.object(media_io.ImageMediaIO, "load_bytes", check_peak),
+        patch("tensorrt_llm.serve.render.chat.async_apply_chat_template", return_value="test"),
+    ):
+        response = client.post(route, json=body)
+    assert response.status_code == 400 and "768 bytes" in response.text
+    generate.assert_not_called()
+    if route == "/v1/chat/completions":
+        assert client.post(route, json=body).status_code == 200
+        generate.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_http_requests_load_independently(monkeypatch, fail: bool) -> None:
+    from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+
+    budgets = []
+    ready = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def load(loader, url):
+        budget = loader._decoded_memory_reserver.__self__
+        budget.reserve(6, 3).commit(3)
+        budgets.append(budget)
+        if len(budgets) == 5:
+            ready.set()
+        await finish.wait()
+        if fail:
+            raise ValueError("failed load")
+        return "done"
+
+    monkeypatch.setattr(media_io.ImageMediaIO, "async_load", load)
+    messages = [{"role": "user", "content": [_image_url_part()]}]
+    tasks = [
+        asyncio.create_task(parse_chat_messages_coroutines(messages, _StubModelConfig())[1])
+        for _ in range(5)
+    ]
+    try:
+        await asyncio.wait_for(ready.wait(), 5)
+        if not fail:
+            for task in tasks:
+                task.cancel()
+    finally:
+        finish.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert all(
+        isinstance(error, ValueError if fail else asyncio.CancelledError) for error in results
+    )
+    assert len(set(budgets)) == 5
+    assert all(b._used == b._reserved_retained == b._retained == 0 for b in budgets)
+
+
+@pytest.mark.asyncio
+async def test_http_downloads_all_urls_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+
+    ready = asyncio.Event()
+    started = set()
+    image = base64.b64decode(_image_url_part()["image_url"]["url"].split(",")[1])
+
+    async def download(self: media_io.ImageMediaIO, url: str) -> bytes:
+        started.add(url)
+        if len(started) == 16:
+            ready.set()
+        await ready.wait()
+        return image
+
+    monkeypatch.setattr(media_io.ImageMediaIO, "_download", download)
+    parts = [
+        {"type": "image_url", "image_url": {"url": f"https://example.com/{i}.png"}}
+        for i in range(16)
+    ]
+    messages = [{"role": "user", "content": parts}]
+    _, loads, _, _ = parse_chat_messages_coroutines(messages, _StubModelConfig())
+    data, _ = await asyncio.wait_for(loads, 5)
+    assert data is not None and len(data["image"]) == 16
+
+
+@pytest.mark.asyncio
+async def test_truncation_accepts_mixed_media_within_budget() -> None:
+    from tensorrt_llm.serve.openai_protocol import KVCacheTruncateRequest
+    from tensorrt_llm.serve.resource_governor import ResourceGovernor
+
+    size = 8 * 8 * 3 + 65536
+    governor = ResourceGovernor(
+        resource_governor_queue=Mock(),
+        tokenizer=Mock(),
+        model_config=_StubModelConfig(),
+        input_processor=None,
+        _media_policy=_MediaPolicy(max_decoded_media_bytes=size),
+    )
+    parts = [_image_url_part(), _image_embeds_part()]
+
+    async def convert() -> list[int]:
+        return await governor._convert_messages(
+            [{"role": "user", "content": parts}], None, True, None, None, None
+        )
+
+    with patch("tensorrt_llm.serve.render.chat.async_apply_chat_template", return_value=[1]):
+        assert await convert() == [1]
+        governor._media_policy = _MediaPolicy(max_decoded_media_bytes=size - 1)
+        with pytest.raises(ValueError, match="decoded media exceeds"):
+            await convert()
+
+        governor._media_policy = _MediaPolicy()
+        image = _image_url_part()
+        request = KVCacheTruncateRequest(
+            model=MODEL,
+            messages=[{"role": "user", "content": [image] * 40}],
+            messages_to_retain=[{"role": "user", "content": [image] * 25}],
+        )
+        assert (await governor._truncate_kv_cache(request)).status_code == 200
+        request.messages = [{"role": "user", "content": [image] * 65}]
+        response = await governor._truncate_kv_cache(request)
+        assert response.status_code == 400 and b"got 65" in response.body
