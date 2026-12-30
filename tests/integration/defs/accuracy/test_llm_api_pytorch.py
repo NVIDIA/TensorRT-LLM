@@ -284,6 +284,28 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
     def test_bfloat16(self, mtp_nextn, attention_dp, cuda_graph,
                       overlap_scheduler, torch_compile, enable_chunked_prefill,
                       v2_kv_cache):
+        self._run_bfloat16(mtp_nextn, attention_dp, cuda_graph,
+                           overlap_scheduler, torch_compile,
+                           enable_chunked_prefill, v2_kv_cache)
+
+    @skip_no_sm100f
+    @pytest.mark.skip_less_device_memory(60000)
+    @pytest.mark.private_mpi_session
+    @pytest.mark.parametrize("attn_metadata", [("v2", 1)], ids=["metadata_v2"])
+    def test_bfloat16_mtp(self, metadata_config: dict) -> None:
+        self._run_bfloat16(mtp_nextn=2,
+                           attention_dp=True,
+                           cuda_graph=True,
+                           overlap_scheduler=True,
+                           torch_compile=False,
+                           enable_chunked_prefill=False,
+                           v2_kv_cache=False,
+                           **metadata_config)
+
+    def _run_bfloat16(self, mtp_nextn: int, attention_dp: bool,
+                      cuda_graph: bool, overlap_scheduler: bool,
+                      torch_compile: bool, enable_chunked_prefill: bool,
+                      v2_kv_cache: bool, **llm_kwargs) -> None:
         kv_cache_config = KvCacheConfig(
             free_gpu_memory_fraction=0.75,
             use_kv_cache_manager_v2=v2_kv_cache,
@@ -301,6 +323,7 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
                  kv_cache_config=kv_cache_config,
                  enable_chunked_prefill=enable_chunked_prefill,
                  max_num_tokens=256 if enable_chunked_prefill else 8192,
+                 **llm_kwargs,
                  **pytorch_config,
                  enable_attention_dp=attention_dp,
                  speculative_config=mtp_config,
@@ -2270,10 +2293,11 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
 
     # The native MXFP4 case overrides the NVFP4 path for page-cache warming and CI sharding.
     # The DP8 device marker also enables the two-node GB200 test.
-    @pytest.mark.parametrize("tp_size,attention_dp,model_path", [
+    @pytest.mark.parametrize("tp_size,attention_dp,model_path,attn_metadata", [
         pytest.param(4,
                      False,
                      MXFP4_MODEL_PATH,
+                     None,
                      id="mxfp4-tp4",
                      marks=[
                          pytest.mark.skip_less_mpi_world_size(4),
@@ -2281,22 +2305,35 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
                      ]),
         pytest.param(4,
                      False,
+                     MXFP4_MODEL_PATH, ("v2", 4),
+                     id="mxfp4-tp4-metadata_v2",
+                     marks=[
+                         pytest.mark.skip_less_mpi_world_size(4),
+                         pytest.mark.prefetch_model_dir(MXFP4_MODEL_PATH),
+                         pytest.mark.private_mpi_session,
+                     ]),
+        pytest.param(4,
+                     False,
                      MODEL_PATH,
+                     None,
                      id="nvfp4-1017-tp4",
                      marks=pytest.mark.skip_less_mpi_world_size(4)),
         pytest.param(4,
                      True,
                      MODEL_PATH,
+                     None,
                      id="nvfp4-1017-dp4",
                      marks=pytest.mark.skip_less_mpi_world_size(4)),
         pytest.param(8,
                      False,
                      MODEL_PATH,
+                     None,
                      id="nvfp4-1017-tp8",
                      marks=pytest.mark.skip_less_mpi_world_size(8)),
         pytest.param(8,
                      True,
                      MODEL_PATH,
+                     None,
                      id="nvfp4-1017-dp8",
                      marks=[
                          pytest.mark.skip_less_mpi_world_size(8),
@@ -2305,14 +2342,15 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
                      ]),
     ])
     def test_gsm8k_dspark(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-                          tp_size: int, attention_dp: bool,
-                          model_path: str) -> None:
+                          tp_size: int, attention_dp: bool, model_path: str,
+                          metadata_config: dict) -> None:
         for name in tuple(os.environ):
             if name.startswith("TRTLLM_V41_"):
                 monkeypatch.delenv(name)
 
         with LLM(
                 model_path,
+                **metadata_config,
                 tensor_parallel_size=tp_size,
                 moe_expert_parallel_size=tp_size,
                 gpus_per_node=4,
@@ -2583,13 +2621,21 @@ class TestDeepSeekV4Flash(LlmapiAccuracyTestHarness):
             task.evaluate(llm, extra_acc_spec="moe_quant_algo=NVFP4_PLUS")
 
     @pytest.mark.skip_less_mpi_world_size(4)
-    def test_tep_mtp_separate_draft_kv_cache(self):
+    @pytest.mark.parametrize("attn_metadata", [
+        pytest.param(None, id=pytest.HIDDEN_PARAM),
+        pytest.param(("v2", 4),
+                     id="metadata_v2",
+                     marks=[skip_no_sm100f, pytest.mark.private_mpi_session]),
+    ])
+    def test_tep_mtp_separate_draft_kv_cache(self,
+                                             metadata_config: dict) -> None:
         # TEP (attention_dp=False) + one-model MTP exercises the separate draft
         # KV cache manager path. CUDA graphs cover draft capture and replay.
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.5,
                                         dtype="fp8")
         with LLM(
                 self.MODEL_PATH,
+                **metadata_config,
                 tensor_parallel_size=4,
                 moe_expert_parallel_size=4,
                 moe_config=MoeConfig(tactic="trtllm_gen"),
@@ -2889,12 +2935,36 @@ class TestDeepSeekV4Pro(LlmapiAccuracyTestHarness):
         system_prompt=_DEEPSEEK_V4_GSM8K_SYSTEM_PROMPT,
     )
 
-    @DEEPSEEKV4_PARALLELISM
-    def test_gsm8k_full_accuracy(self, tp_size, attention_dp):
+    @pytest.mark.parametrize(
+        "tp_size,attention_dp,attn_metadata",
+        [
+            pytest.param(4,
+                         True,
+                         None,
+                         id="dp4",
+                         marks=pytest.mark.skip_less_mpi_world_size(4)),
+            pytest.param(8,
+                         True,
+                         None,
+                         id="dp8",
+                         marks=pytest.mark.skip_less_mpi_world_size(8)),
+            pytest.param(8,
+                         True, ("v2", 8),
+                         id="dp8-metadata_v2",
+                         marks=[
+                             skip_no_sm100f,
+                             pytest.mark.skip_less_mpi_world_size(8),
+                             pytest.mark.private_mpi_session
+                         ]),
+        ],
+    )
+    def test_gsm8k_full_accuracy(self, tp_size: int, attention_dp: bool,
+                                 metadata_config: dict) -> None:
         _skip_unless_deepseekv4_4gpu_memory(
             tp_size,
             min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
         with LLM(self.MODEL_PATH,
+                 **metadata_config,
                  autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  **_deepseekv4_pro_agg_llm_kwargs(
                      tp_size=tp_size, attention_dp=attention_dp)) as llm:

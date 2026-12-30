@@ -16,6 +16,7 @@ import gc
 import math
 import os
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -857,6 +858,29 @@ class LlmapiAccuracyTestHarness:
     # Model
     MODEL_NAME = None
     MODEL_PATH = None
+
+    @pytest.fixture
+    def metadata_config(self, attn_metadata: tuple[str, int] | None,
+                        monkeypatch: pytest.MonkeyPatch) -> Iterator[dict]:
+        """Apply the metadata version to the driver and worker ranks.
+
+        Set attn_metadata to (version, worker count) and mark the case with
+        private_mpi_session. Use None to keep the default LLM settings.
+        """
+        if attn_metadata is None:
+            yield {}
+            return
+
+        from test_common.grouped_test_utils import preserve_worker_env
+
+        from tensorrt_llm._torch.attention.metadata.base import \
+            ATTENTION_METADATA_VERSION_ENV
+
+        version, workers = attn_metadata
+        monkeypatch.setenv(ATTENTION_METADATA_VERSION_ENV, version)
+        with preserve_worker_env(workers, ATTENTION_METADATA_VERSION_ENV):
+            yield dict(modeling_v2="off",
+                       env_overrides={ATTENTION_METADATA_VERSION_ENV: version})
 
     @pytest.fixture(autouse=True, scope="class")
     @classmethod
