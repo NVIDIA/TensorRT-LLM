@@ -557,7 +557,8 @@ def forward_sparse_mla_kvcache_bf16(
     q_concat = torch.cat([q_nope_out, q_rope], dim=-1)
 
     sm_version = get_sm_version()
-    # FlashMLA sparse kernel (bf16) requires num_heads=128 on sm100 or multiple of 64 on sm90
+    # FlashMLA sparse kernel (bf16) requires num_heads=128 on sm100; on sm90 it
+    # supports native 8/16/32 heads (ETAP) as well as multiples of 64.
     if sm_version >= 100:
         padding = 128
         assert self.num_heads_tp <= padding, (
@@ -565,7 +566,11 @@ def forward_sparse_mla_kvcache_bf16(
             f"got {self.num_heads_tp}. Padding from values > {padding} is not supported."
         )
     else:  # SM90
-        padding = ((self.num_heads_tp + 63) // 64) * 64  # multiple of 64
+        padding = (
+            self.num_heads_tp
+            if self.num_heads_tp in (8, 16, 32)
+            else ((self.num_heads_tp + 63) // 64) * 64
+        )
 
     if self.num_heads_tp != padding:
         logger.warning_once(

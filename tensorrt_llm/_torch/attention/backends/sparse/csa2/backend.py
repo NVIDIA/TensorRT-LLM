@@ -1430,9 +1430,20 @@ class CSA2FlashMLA(CSA2ComputeCapabilities):
             raise ValueError("CSA2 FlashMLA supports up to 128 query heads")
         if tokens == 0:
             return torch.empty_like(q)
-        padded_heads = 64 if heads <= 64 else 128
-        q_padded = F.pad(q, (0, 0, 0, padded_heads - heads)).contiguous()
-        sink_padded = F.pad(sink.float(), (0, padded_heads - heads), value=torch.inf)
+        if get_sm_version() == 90 and heads in (8, 16, 32):
+            padded_heads = heads
+        else:
+            padded_heads = 64 if heads <= 64 else 128
+        q_padded = (
+            F.pad(q, (0, 0, 0, padded_heads - heads)).contiguous()
+            if padded_heads != heads
+            else q.contiguous()
+        )
+        sink_padded = (
+            F.pad(sink.float(), (0, padded_heads - heads), value=torch.inf)
+            if padded_heads != heads
+            else sink.float().contiguous()
+        )
         indices = F.pad(indices, (0, -indices.shape[1] % 128), value=-1).unsqueeze(1)
         output, _, _ = flash_mla_sparse_fwd(
             q_padded, bank.view(-1, 1, dim), indices, scale, d_v=dim, attn_sink=sink_padded
