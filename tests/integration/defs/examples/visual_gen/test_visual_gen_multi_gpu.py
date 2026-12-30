@@ -597,9 +597,9 @@ def _wan22_fp8_ce_quality_worker(rank, world_size, model_path, output_dir):
                 helper.close()
 
 
+@pytest.mark.skip_less_device(4)
 def test_wan22_fp8_ce_reduce_scatter_quality(_visual_gen_deps, tmp_path):
     """A full-model reorder-quality gate that verifies production CE dispatch actually ran."""
-    _skip_if_insufficient_gpus_for_parallel({"tp_size": 4})
     from tensorrt_llm._utils import is_sm_100f
 
     if not is_sm_100f():

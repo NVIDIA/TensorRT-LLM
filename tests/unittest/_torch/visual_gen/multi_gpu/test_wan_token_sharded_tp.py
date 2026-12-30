@@ -997,6 +997,7 @@ def _logic_fp8_block_scales_block(
         fused_rs.append(type(act))
         return ce_rs(consumer, act, input_is_padded=input_is_padded)
 
+    emu_nccl = None
     with torch.no_grad():
         ref = ar_block(*block_inputs)
         tp.all_gather, tp.ce_gather_gemm = spy_gather, spy_ce
@@ -1059,6 +1060,7 @@ def _logic_fp8_block_scales_block(
     if reduce_scatter_mode == "copy_engine":
         # Design 5.2 (C) at the block level: bitwise the NCCL-reduced emulation at tp = 2 (one
         # add), else within the all-reduce TP tolerance (never bitwise: the ring rounds per hop).
+        assert emu_nccl is not None
         err = _rel_l2(out, emu_nccl)
         if world_size == 2:
             _check(torch.equal(out, emu_nccl), f"{desc}: != NCCL-reduced block at tp=2 ({err:.3e})")
@@ -1096,6 +1098,23 @@ def _logic_fp8_block_scales_block(
                     lambda: _token_sharded_block_forward(
                         helper, compiled_block, x, block_inputs, batch, seq
                     )
+                )
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CPU]
+                ) as profile:
+                    _token_sharded_block_forward(
+                        helper, compiled_block, x, block_inputs, batch, seq
+                    )
+                calls = {event.key: event.count for event in profile.key_averages()}
+                _check(
+                    calls.get("trtllm::token_sharded_fp8_ce_gather_gemm", 0)
+                    == (3 if mode == "copy_engine" else 0),
+                    f"{desc}: compiled {mode} gather dispatch {calls}",
+                )
+                _check(
+                    calls.get("trtllm::token_sharded_fp8_ce_gemm_reduce_scatter", 0)
+                    == (sum(engaged) if reduce_scatter_mode == "copy_engine" else 0),
+                    f"{desc}: compiled {mode} reduce-scatter dispatch {calls}",
                 )
         _check(
             other_tp.effective_gather_mode == other_mode

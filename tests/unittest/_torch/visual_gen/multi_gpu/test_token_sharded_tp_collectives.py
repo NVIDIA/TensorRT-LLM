@@ -31,6 +31,7 @@ import functools
 import sys
 import traceback
 from collections.abc import Callable
+from contextlib import ExitStack
 from unittest.mock import patch
 
 import pytest
@@ -1378,35 +1379,19 @@ def _logic_compile_fullgraph_ce(rank, world_size, device):
         ok = all(torch.equal(g, r) for g, r in zip(got[1:], ref[1:]))
         _check(ok, f"{what} CE gather + GEMM {(b, s)}", device)
 
-    def run_compiled(compiled, args):
-        try:
-            return compiled(*args)
-        except torch._dynamo.exc.Unsupported as e:
-            if "all_reduce" in str(e).lower() or "allreduce" in str(e).lower():
-                print(
-                    f"SKIP _logic_compile_fullgraph_ce: the AllReduce in the overlay is not "
-                    f"traceable under fullgraph=True ({e})",
-                    flush=True,
-                )
-                return None
-            raise
-
     for b, s in [(2, 256), (2, 5), (1, 5), (1, 418)]:
         tp.begin(b, s)
         _check(tp.effective_gather_mode == "copy_engine", _ce_reason(tp), device)
         args = _fp8_chain_inputs(tp, b, s, d, device)
         torch._dynamo.reset()
-        got = run_compiled(torch.compile(chain, fullgraph=True), args)
-        if got is None:
-            tp.close()
-            return
+        got = torch.compile(chain, fullgraph=True)(*args)
         compare(got, chain(*args), b, s, "compiled")
     torch._dynamo.reset()
     compiled = torch.compile(chain, fullgraph=True)
     for b, s in [(2, 256), (1, 5), (2, 256)]:
         tp.begin(b, s)
         args = _fp8_chain_inputs(tp, b, s, d, device)
-        compare(run_compiled(compiled, args), chain(*args), b, s, "recompiled")
+        compare(compiled(*args), chain(*args), b, s, "recompiled")
     tp.close()
 
 
@@ -1414,7 +1399,7 @@ def _logic_cuda_graph_ce(rank, world_size, device):
     """CUDA-graph capture + replay of the FP8 boundary chain with the copy-engine gather on:
     begin() reserves the pool eagerly, two eager boundaries precede the capture (the transport
     waits are in the graph), the replay is bitwise the eager chain on new inputs, and a larger
-    shape after the captures is refused rather than growing the pool under the graphs."""
+    shape after capture uses NCCL without growing the captured pool."""
     d = 256
     tp, col, row = _fp8_chain_parts(rank, world_size, device, d, gather_mode="copy_engine")
     chain = _make_fp8_chain(tp, col, row)
@@ -1447,10 +1432,17 @@ def _logic_cuda_graph_ce(rank, world_size, device):
         ok = all(torch.equal(got_t, ref_t) for got_t, ref_t in zip(static_out, ref))
         _check(ok, f"CE CUDA graph second replay vs eager {(b, s)}", device)
         del graph
-    # The pool holds the captured graphs' buffers: a shape that needs a larger pool must now
-    # be refused (rank-symmetrically, before any collective) instead of reallocating.
-    with pytest.raises(RuntimeError, match="shape exceeds captured CE gather capacity"):
-        tp.begin(2, 512)
+    # Oversized requests use NCCL while the captured pool keeps its allocation.
+    pool = tp._ce_state.pool
+    address = pool.region(0, rank, 0, 1).data_ptr()
+    capacity = pool.nbytes
+    tp.begin(2, 512)
+    _check(tp.effective_gather_mode == "nccl", "oversized gather must use NCCL", device)
+    _check(
+        pool.nbytes == capacity and pool.region(0, rank, 0, 1).data_ptr() == address,
+        "oversized gather must preserve captured pool addresses",
+        device,
+    )
     tp.close()
 
 
@@ -1602,6 +1594,17 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
     across shapes and never shrinks; close() unregisters the state and the op refuses to run
     without one."""
     rs = _rs_module()
+    partials = torch.zeros((world_size, 3, 8), dtype=torch.bfloat16, device=device)
+    bias_storage = torch.tensor([1.0, 9.0] * 8, dtype=torch.bfloat16, device=device)
+    for bias in (bias_storage[::2], bias_storage[::2].contiguous(), None):
+        reduced = torch.empty((3, 8), dtype=torch.bfloat16, device=device)
+        rs.fixed_order_reduce_bf16(partials, bias, reduced)
+        _check(
+            torch.equal(reduced, rs.reference_fixed_order_reduce(partials, bias)),
+            "fixed-order reduction must respect the bias stride",
+            device,
+        )
+
     n = 5120
     rows = {k: _fp8_row_linear(rank, world_size, device, k, n, seed=k) for k in (1280, 3456)}
     tp = TokenShardedTP(dist.group.WORLD, reduce_scatter_mode="copy_engine")
@@ -1704,21 +1707,50 @@ def _logic_ce_reduce_scatter_op(rank, world_size, device):
             _check(not torch.equal(with_b, without), f"{(b, s)}: the bias had no effect", device)
 
     # (B) Determinism: 24 boundaries at one shape (the pool already holds a larger one, so the
-    # partials view runs at the pool's region stride); at boundary i source i % tp sleeps on the
-    # side stream of a rotating destination before the op, so that one push lands last there
-    # while its other pushes and every other source's are unaffected (design 5.2 B); every
-    # output equals the first, which is the reference chain.
+    # partials view uses the pool's region stride). Hold one push until its destination has
+    # received every other remote source. Each output must equal the fixed-order reference.
     plan = tp.begin(2, 256)
     state = rs.get_rs_state(group_name)
     transport = state.transport
     for k_local, (row, _) in rows.items():
         first = None
         for i in range(24):
-            if rank == i % world_size:
-                dst = transport.dest_order[i % len(transport.dest_order)]
-                with torch.cuda.stream(transport.ce._streams[dst]):
-                    torch.cuda._sleep(2_000_000)
-            _, _, raw, _, c5 = boundary(row, k_local, plan, 5 + k_local + 31 * rank, True)
+            delayed_src = i % world_size
+            delayed_dst = (delayed_src - 1 - i % (world_size - 1)) % world_size
+            deferred = []
+            push, wait_all = transport.push, transport.wait_all
+
+            def hold_push(dst, slot, block):
+                if rank == delayed_src and dst == delayed_dst:
+                    deferred.append((dst, slot, block))
+                else:
+                    push(dst, slot, block)
+
+            def release_after_other_sources(slot):
+                ready = transport._ready_channel(slot)
+                if rank == delayed_dst:
+                    sources = set(range(world_size)) - {rank, delayed_src}
+                    for src in sources:
+                        transport.ce.wait_ready(src, ready)
+                    torch.cuda.current_stream(device).synchronize()
+                    assert all((src, ready) in transport.ce._received for src in sources)
+                held = rank != delayed_src or (
+                    len(deferred) == 1 and delayed_dst not in transport._pushed[slot]
+                )
+                states = [None] * world_size
+                dist.all_gather_object(states, held, group=transport._control_group)
+                assert all(states), (
+                    "the selected push must remain pending until other sources arrive"
+                )
+                for args in deferred:
+                    push(*args)
+                wait_all(slot)
+
+            with (
+                patch.object(transport, "push", hold_push),
+                patch.object(transport, "wait_all", release_after_other_sources),
+            ):
+                _, _, raw, _, c5 = boundary(row, k_local, plan, 5 + k_local + 31 * rank, True)
             if first is None:
                 first = c5
                 ref = rs.reference_fixed_order_reduce(
@@ -2014,7 +2046,7 @@ def _logic_adapters_ce_reduce_scatter(rank, world_size, device):
         drift_ref = _rel_l2(mlp_ref_c(x_loc), mlp_ref(x_loc))
         drift_ce = _rel_l2(mlp_c(x_loc), mlp_ce(x_loc))
         _check(
-            drift_ce <= max(1e-2, 2.0 * drift_ref),
+            drift_ref <= 2e-2 and drift_ce <= 2e-2 and drift_ce <= max(1e-2, 2.0 * drift_ref),
             f"compiled CE MLP adapter drifts from eager by rel-L2 {drift_ce:.3e} {(b, s)} "
             f"(NCCL MLP compiled vs eager: {drift_ref:.3e})",
             device,
@@ -2122,35 +2154,19 @@ def _logic_compile_fullgraph_ce_rs(rank, world_size, device):
         ok = torch.equal(got[1], ref[1]) and torch.equal(got[2], ref[2])
         _check(ok, f"{what} CE gather + GEMM / GEMM + RS {(b, s)}", device)
 
-    def run_compiled(compiled, args):
-        try:
-            return compiled(*args)
-        except torch._dynamo.exc.Unsupported as e:
-            if "all_reduce" in str(e).lower() or "allreduce" in str(e).lower():
-                print(
-                    f"SKIP _logic_compile_fullgraph_ce_rs: the AllReduce in the overlay is not "
-                    f"traceable under fullgraph=True ({e})",
-                    flush=True,
-                )
-                return None
-            raise
-
     for b, s in [(2, 256), (2, 5), (1, 5), (1, 418)]:  # m % 4 == 0 and != 0, padded
         tp.begin(b, s)
         _check_rs_modes(tp, device)
         args = _fp8_chain_inputs(tp, b, s, d, device)
         torch._dynamo.reset()
-        got = run_compiled(torch.compile(chain, fullgraph=True), args)
-        if got is None:
-            tp.close()
-            return
+        got = torch.compile(chain, fullgraph=True)(*args)
         compare(got, chain(*args), b, s, "compiled")
     torch._dynamo.reset()
     compiled = torch.compile(chain, fullgraph=True)
     for b, s in [(2, 256), (1, 5), (2, 256)]:
         tp.begin(b, s)
         args = _fp8_chain_inputs(tp, b, s, d, device)
-        compare(run_compiled(compiled, args), chain(*args), b, s, "recompiled")
+        compare(compiled(*args), chain(*args), b, s, "recompiled")
     tp.close()
 
 
@@ -2567,6 +2583,7 @@ def _logic_shared_input_dense_fallbacks(rank, world_size, device):
         for with_lora in (False, True):
             consumers = (columns[0], columns[2]) if with_lora else tuple(columns)
             options = {}
+            params = lora_a = lora_b = None
             if with_lora:
                 col = columns[0]
                 col.lora = LoraLayer([LoraModuleType.ATTENTION_Q], [128])
@@ -2612,6 +2629,7 @@ def _logic_shared_input_dense_fallbacks(rank, world_size, device):
             if with_lora:
                 base = Linear.forward(columns[0], dense_rows).view(1, plan.seq_len, -1)
                 _check(not torch.equal(actual[0], base), "LoRA was not active", device)
+                assert params is not None and lora_a is not None and lora_b is not None
                 delta = columns[0].lora(dense_rows, params, 0)
                 expected_delta = (dense_rows @ lora_a.t()) @ lora_b.t()
                 _check_close(delta, expected_delta, device, 2e-2, 2e-2, "native LoRA delta")
@@ -2769,10 +2787,11 @@ def _logic_parallel_config_gather(rank, world_size, device):
                 transport = tp._ce_state.transport
                 with patch.object(transport, "issue", wraps=transport.issue) as issued:
                     shared = tp.share_input(loc, consumers)
+                    actual = tuple(consumer(shared) for consumer in consumers)
                 _check(issued.call_count == 1, "YAML CE gather was not shared", device)
             else:
                 shared = tp.share_input(loc, consumers)
-            actual = tuple(consumer(shared) for consumer in consumers)
+                actual = tuple(consumer(shared) for consumer in consumers)
             del tp.all_gather
             _check(len(moved) == (gather_mode == "nccl"), "YAML gather count", device)
             _check(
@@ -2837,25 +2856,31 @@ def _logic_parallel_config_collectives(rank, world_size, device):
                 reference = col(loc), mlp(loc)
                 moved = _spy_all_gather(tp)
                 scattered = _spy_reduce_scatter(tp)
-                if gather_mode == "copy_engine":
-                    transport = tp._ce_state.transport
-                    with patch.object(transport, "issue", wraps=transport.issue) as issued:
+                issued = None
+                with ExitStack() as spies:
+                    if gather_mode == "copy_engine":
+                        transport = tp._ce_state.transport
+                        issued = spies.enter_context(
+                            patch.object(transport, "issue", wraps=transport.issue)
+                        )
                         shared = tp.share_input(loc, (col, mlp))
-                    _check(issued.call_count == 1, "YAML CE gather was not shared", device)
-                else:
-                    shared = tp.share_input(loc, (col, mlp))
-                if use_ce_reduce:
-                    transport = tp._rs_state.transport
-                    with patch.object(transport, "begin", wraps=transport.begin) as rounds:
+                    else:
+                        shared = tp.share_input(loc, (col, mlp))
+                    if use_ce_reduce:
+                        transport = tp._rs_state.transport
+                        with patch.object(transport, "begin", wraps=transport.begin) as rounds:
+                            actual = col(shared), mlp(shared)
+                        expected_rounds = (rows + rs.CHUNK_ROWS - 1) // rs.CHUNK_ROWS
+                        _check(
+                            rounds.call_count == expected_rounds,
+                            "YAML CE reduction did not follow chunked production dispatch",
+                            device,
+                        )
+                    else:
                         actual = col(shared), mlp(shared)
-                    expected_rounds = (rows + rs.CHUNK_ROWS - 1) // rs.CHUNK_ROWS
-                    _check(
-                        rounds.call_count == expected_rounds,
-                        "YAML CE reduction did not follow chunked production dispatch",
-                        device,
-                    )
-                else:
-                    actual = col(shared), mlp(shared)
+                    if gather_mode == "copy_engine":
+                        assert issued is not None
+                        _check(issued.call_count == 1, "YAML CE gather was not shared", device)
                 del tp.all_gather, tp.reduce_scatter
                 _check(len(moved) == (gather_mode == "nccl"), "YAML gather backend", device)
                 _check(len(scattered) == (not use_ce_reduce), "YAML RS backend/fallback", device)

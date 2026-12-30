@@ -36,8 +36,13 @@ def _exchange_and_recover(rank: int, world_size: int) -> None:
     transport.close()
 
     for mismatch, nflags in ((True, 4), (False, 34)):
-        transport = CeTransport.create(dist.group.WORLD, device, min_channels=nflags + 1)
+        with patch.object(_wait_many, "warm_wait_many", wraps=_wait_many.warm_wait_many) as warm:
+            transport = CeTransport.create(
+                dist.group.WORLD, device, min_channels=nflags + 1, timeout_ms=123_456
+            )
         assert transport is not None
+        warm.assert_called_once_with(device, 123_456)
+        assert transport.pool.timeout_ms == 123_456
         pool = transport.pool
         # Only rank 0 looks in the wrong word. Native signaling still uses the real pad.
         with (
