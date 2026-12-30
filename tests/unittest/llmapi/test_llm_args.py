@@ -1996,7 +1996,8 @@ def test_dspark_target_layer_ids_order_mismatch_rejected(tmp_path):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("cfg_cls", [DFlashDecodingConfig, DSparkDecodingConfig])
+@pytest.mark.parametrize("cfg_cls",
+                         [DFlashDecodingConfig, DSparkDecodingConfig])
 @pytest.mark.parametrize("bad_ids", [[], [1, 1], [-1], [True], [2.0]])
 def test_target_layer_ids_invalid_config_rejected(cfg_cls, bad_ids) -> None:
     with pytest.raises(ValueError):
@@ -2017,8 +2018,8 @@ def test_dflash_target_layer_ids_resolved_from_checkpoint(tmp_path) -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("override", [[2, 9], [9, 2]])
-def test_dflash_target_layer_ids_matching_override_accepted(
-        tmp_path, override) -> None:
+def test_dflash_target_layer_ids_matching_override_accepted(tmp_path,
+                                                            override) -> None:
     (tmp_path / "config.json").write_text(
         json.dumps({"dflash_config": {
             "target_layer_ids": [2, 9]

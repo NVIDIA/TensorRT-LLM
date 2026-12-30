@@ -55,10 +55,13 @@ def test_embedded_dspark_metadata_requires_resolved_capture_layers(layer_ids):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("mode, embedded", [
-    (SpeculativeDecodingMode.DFLASH, False),
-    (SpeculativeDecodingMode.DSPARK, False),
-])
+@pytest.mark.parametrize(
+    "mode, embedded",
+    [
+        (SpeculativeDecodingMode.DFLASH, False),
+        (SpeculativeDecodingMode.DSPARK, False),
+    ],
+)
 @pytest.mark.parametrize("bad_ids", [None, [], [1, 1], [-1], [32]])
 def test_dflash_and_standalone_dspark_metadata_validate_target_layer_ids(
     mode, embedded, bad_ids

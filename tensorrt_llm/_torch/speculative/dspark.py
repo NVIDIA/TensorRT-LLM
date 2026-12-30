@@ -32,10 +32,7 @@ from torch import nn
 from typing_extensions import NotRequired, TypedDict
 
 from tensorrt_llm._utils import env_switch, is_blackwell_datacenter, prefer_pinned
-from tensorrt_llm.llmapi.llm_args import (
-    AdvancedSamplingMode,
-    _validate_target_layer_ids,
-)
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode, _validate_target_layer_ids
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 

@@ -5255,9 +5255,8 @@ def _validate_target_layer_ids(
     indices outside ``[0, num_hidden_layers)``.
     """
     if not isinstance(target_layer_ids, (list, tuple)):
-        raise ValueError(
-            f"{name} must be a list or tuple of integers; got "
-            f"{type(target_layer_ids).__name__}.")
+        raise ValueError(f"{name} must be a list or tuple of integers; got "
+                         f"{type(target_layer_ids).__name__}.")
     ids = list(target_layer_ids)
     if not ids:
         raise ValueError(f"{name} must be non-empty.")

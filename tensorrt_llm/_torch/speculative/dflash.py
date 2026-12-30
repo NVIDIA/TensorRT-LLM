@@ -25,10 +25,7 @@ from torch import nn
 from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.custom_ops import inplace_slice_copy
 from tensorrt_llm._utils import env_switch, prefer_pinned
-from tensorrt_llm.llmapi.llm_args import (
-    AdvancedSamplingMode,
-    _validate_target_layer_ids,
-)
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode, _validate_target_layer_ids
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
