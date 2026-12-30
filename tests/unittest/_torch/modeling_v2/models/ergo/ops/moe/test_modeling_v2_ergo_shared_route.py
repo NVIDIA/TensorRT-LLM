@@ -67,16 +67,17 @@ def test_shared_route(cell, certifying) -> None:  # noqa: F811
 def test_balancer_on_ready_count_matches_grid_wait(rows: int, dynamic: bool) -> None:
     """The ready-count balancer gives the grid-waiting balancer's slots and statistics."""
     device = torch.device("cuda", torch.cuda.current_device())
-    g = torch.Generator(device=device).manual_seed(2000 + rows)
-    x = torch.randn(rows, 8192, generator=g, device=device).bfloat16()
-    shared_up = (0.02 * torch.randn(1024, 8192, generator=g, device=device)).bfloat16().t()
-    router = (0.02 * torch.randn(256, 8192, generator=g, device=device)).bfloat16()
+    # A CPU generator gives every GPU the same inputs; CUDA streams depend on the SM count.
+    g = torch.Generator().manual_seed(2000 + rows)
+    x = torch.randn(rows, 8192, generator=g).bfloat16().to(device)
+    shared_up = (0.02 * torch.randn(1024, 8192, generator=g)).bfloat16().to(device).t()
+    router = (0.02 * torch.randn(256, 8192, generator=g)).bfloat16().to(device)
     # Scores of a few experts cluster near the top-8 boundary.
     router[64:72] += 0.01 * x.float().mean(0).bfloat16()
+    shared_down = (0.02 * torch.randn(8192, 1024, generator=g)).bfloat16().to(device).t()
+    bias = (0.01 * torch.randn(256, generator=g)).to(device)
     # Overload owner 2 so that its replicated experts move to owner 3.
-    router[64:96] += (0.05 * x.float().mean(0)).bfloat16()
-    shared_down = (0.02 * torch.randn(8192, 1024, generator=g, device=device)).bfloat16().t()
-    bias = 0.01 * torch.randn(256, generator=g, device=device)
+    bias[64:96] += 0.5
     plan = SharedProjectionPlan(device, range(rows, rows + 1))
     balance = BalancedSlotPlan.build(device, dynamic)
     tile = 8 if rows <= 36 else 16
