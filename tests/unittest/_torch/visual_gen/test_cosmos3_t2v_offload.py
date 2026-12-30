@@ -186,6 +186,6 @@ class TestCosmos3OffloadCudaGraphRaisesError:
         )
         with pytest.raises(
             NotImplementedError,
-            match="CUDA graphs are not supported with visual generation offloading",
+            match="CUDA graphs are not supported by Cosmos3OmniMoTPipeline",
         ):
             PipelineLoader(args).load(skip_warmup=True)

@@ -31,6 +31,7 @@ from tensorrt_llm.serve.api.visual_gen.protocol import (ImageEditRequest,
                                                         ImageObject)
 from tensorrt_llm.serve.api.visual_gen.serving_base import (
     VisualGenBaseServing, VisualGenServingArgs)
+from tensorrt_llm.serve.api.visual_gen.utils import params_for_log
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen.output import VisualGenOutput
@@ -219,7 +220,7 @@ class ImageServing(VisualGenBaseServing):
             try:
                 params = await self._parse_visual_gen_params(request)
                 logger.info(
-                    f"Generating image: {image_id} with params: {params} and prompt: {request.prompt}"
+                    f"Generating image: {image_id} with params: {params_for_log(params)} and prompt: {request.prompt}"
                 )
                 image_gen_start = time.perf_counter()
                 # Offload the blocking resolve/enqueue off the event loop but
@@ -456,7 +457,7 @@ class ImageServing(VisualGenBaseServing):
                     return path_error
                 params = await self._parse_visual_gen_params(request)
                 logger.info(
-                    f"Editing image: {image_id} with params: {params} and prompt: {request.prompt}"
+                    f"Editing image: {image_id} with params: {params_for_log(params)} and prompt: {request.prompt}"
                 )
                 image_edit_start = time.perf_counter()
 
