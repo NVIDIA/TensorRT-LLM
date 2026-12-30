@@ -167,8 +167,10 @@ from ..runtime_hooks import FencedSteadyDSABackend, build_tp_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
 from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
+from .ops.attention.ssmax_q_absorb_rope import MAX_TOKENS as _POSTWQ_MAX_TOKENS
+from .ops.attention.ssmax_q_absorb_rope import MIN_TOKENS as _POSTWQ_MIN_TOKENS
 from .ops.attention.ssmax_q_absorb_rope import (
-    can_use_postwq_fusion,
+    can_use_postwq_static,
     prewarm_postwq_fusion,
     sm107_tp4_postwq_absorb_rope,
 )
@@ -1571,6 +1573,15 @@ class DecodeTarget(_TpTargetBase):
 
         self._moe_locality_mode = "none"
         dev = self._norm0.device
+        self._postwq_enabled = can_use_postwq_static(
+            tp_size=core.tp_size,
+            heads=core.heads,
+            qk_dim=core.qk_dim,
+            kv_lora=core.kv_lora,
+            rope_dim=core.rope_dim,
+            layers=self._layers,
+            rope_table=core._rope.indexer if core._rope is not None else None,
+        )
         is_context_role = normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE")) == "context"
         if dev.type == "cuda":
             moe_loc_req, max_decode_rows, use_cuda_graph = _resolve_tp_ugpu_gate(core.model_config)
@@ -1679,9 +1690,11 @@ class DecodeTarget(_TpTargetBase):
         next_n = rows // num_gens
         kv_lens = step["kv_lens_cuda"][:num_gens]
         # MV2-EXCEPTION(target): ISS selects between two distinct two-op indexer protocols
-        # (key-sharded MQA + MNNVL hist_topk vs replicated MQA + local dsa_indexer_topk_decode)
-        # using the load-fixed context-length threshold; merging both multi-op protocols into one
-        # op would violate Layer 4 ("orchestration is not an op").
+        # (key-sharded MQA + MNNVL hist_topk/tp4_iss_select vs replicated MQA + local
+        # dsa_indexer_topk_decode) using the load-fixed context-length threshold, and dispatches
+        # tp4_iss_select vs hist_topk on the load-time constant `core._tp4_iss is not None`;
+        # merging both multi-op protocols into one op would violate Layer 4 ("orchestration is not
+        # an op").
         if iss is not None:
             logits = cute_dsl_fp8_paged_mqa_logits(
                 torch.reshape(q_fp8, [num_gens, next_n, core.idx_heads, core.idx_dim]),
@@ -1801,23 +1814,7 @@ class DecodeTarget(_TpTargetBase):
         def query():
             q = ml4_mx_gemv(x, L.wq, L.wq_s)
             q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
-            use_postwq = can_use_postwq_fusion(
-                tp_size=core.tp_size,
-                rows=rows,
-                heads=core.heads,
-                qk_dim=core.qk_dim,
-                kv_lora=core.kv_lora,
-                rope_dim=core.rope_dim,
-                nope=L.nope,
-                rope=L.rope,
-                q=q3,
-                k_b=L.k_b,
-                pos=pos,
-                s=L.ssmax_s,
-                b=L.ssmax_b,
-                fused_q=fq,
-                rope_table=rope_table,
-            )
+            use_postwq = self._postwq_enabled and _POSTWQ_MIN_TOKENS <= rows <= _POSTWQ_MAX_TOKENS
             if use_postwq:
                 sm107_tp4_postwq_absorb_rope(
                     q3,

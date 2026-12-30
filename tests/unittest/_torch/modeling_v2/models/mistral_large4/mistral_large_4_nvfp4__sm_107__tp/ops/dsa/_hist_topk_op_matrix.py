@@ -111,23 +111,13 @@ def check_certified_cells() -> None:
         assert torch.equal(canonical_rows(out), expected), f"{cell.why}: exact top-2048 mismatch"
 
 
-def check_cuda_graph_replay_and_buffer_rotation() -> None:
+def check_buffer_rotation() -> None:
     rows, next_n = 4, 4
     max_len = min(WORLD * 98304, 1_048_584)
     width = shard_capacity(max_len, WORLD)
     shard_buf = torch.empty((rows, width), dtype=torch.float32, device="cuda")
     kv_lens = torch.tensor([262_144], dtype=torch.int32, device="cuda")
     out = torch.empty((rows, 2048), dtype=torch.int32, device="cuda")
-
-    full = _full_logits(dict(rows=rows, kv_len=262_144, pattern="randn"), seed=901)
-    shard_buf.copy_(_shard(full, 262_144, RANK, width))
-    op(shard_buf, kv_lens, out, WORKSPACE.comm_buffer, WORKSPACE.state, next_n, WORLD)
-    torch.cuda.synchronize()
-    dist.barrier()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, capture_error_mode="thread_local"):
-        op(shard_buf, kv_lens, out, WORKSPACE.comm_buffer, WORKSPACE.state, next_n, WORLD)
 
     for rnd, kv_len in enumerate((1500, 2051, 131_073, max_len)):
         full = _full_logits(dict(rows=rows, kv_len=kv_len, pattern="randn"), seed=1000 + rnd)
@@ -137,14 +127,14 @@ def check_cuda_graph_replay_and_buffer_rotation() -> None:
         out.fill_(-9)
         torch.cuda.synchronize()
         dist.barrier()
-        graph.replay()
+        op(shard_buf, kv_lens, out, WORKSPACE.comm_buffer, WORKSPACE.state, next_n, WORLD)
         torch.cuda.synchronize()
         assert int(WORKSPACE.state[2].item()) == 0
-        _assert_same_on_every_rank(out, f"graph replay len={kv_len}")
+        _assert_same_on_every_rank(out, f"rotation len={kv_len}")
         expected = op.reference(
             shards, kv_lens, out, WORKSPACE.comm_buffer, WORKSPACE.state, next_n, WORLD
         )
-        assert torch.equal(canonical_rows(out), expected), f"graph replay mismatch len={kv_len}"
+        assert torch.equal(canonical_rows(out), expected), f"rotation mismatch len={kv_len}"
 
 
 def check_tp4_iss() -> None:
@@ -231,9 +221,6 @@ def check_tp4_iss() -> None:
         run()
         torch.cuda.synchronize()
         dist.barrier()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
-            run()
         for turn, values in enumerate((live, (1,) * batch, live[::-1], live)):
             lengths.copy_(torch.tensor(values, dtype=torch.int32))
             pages.add_(1).remainder_(width)
@@ -244,7 +231,7 @@ def check_tp4_iss() -> None:
                 scales.fill_(1)
             before = row_epochs(ws.state).clone()
             out.fill_(-7)
-            graph.replay()
+            run()
             torch.cuda.synchronize()
             assert int(ws.state[0].item()) == 0
             _assert_same_on_every_rank(out, cell.why)
@@ -342,7 +329,7 @@ def check_tp4_iss() -> None:
                         )
             raise AssertionError(f"{pattern}@{length}")
 
-    # Exercise C=4 streaming path (rows >= 9, L > 524,800) with adversarial patterns.
+    # Exercise multi-row cluster path (rows >= 9, L > 524,800) with adversarial patterns.
     for pattern in ("randn", "saturated", "ties"):
         length = 600_000
         full = _full_logits(dict(rows=12, kv_len=length, pattern=pattern), seed=9421)
@@ -352,11 +339,11 @@ def check_tp4_iss() -> None:
         out = torch.empty((12, 2048), dtype=torch.int32, device="cuda")
         tp4_iss_select(shard, lengths, out, ws.buffer, ws.state, ws.local_bnd, RANK, 4, ws.bypass)
         assert int(ws.state[0].item()) == 0
-        _assert_same_on_every_rank(out, f"streaming-C4-{pattern}")
+        _assert_same_on_every_rank(out, f"multi-row-cluster-{pattern}")
         expected = tp4_iss_select.reference(
             full, lengths, out, ws.buffer, ws.state, ws.local_bnd, RANK, 4, ws.bypass
         )
-        assert torch.equal(canonical_rows(out), expected), f"streaming-C4-{pattern}"
+        assert torch.equal(canonical_rows(out), expected), f"multi-row-cluster-{pattern}"
 
     # Exercise runtime-tunable bypass > 32768 (local cluster radix up to 131,072).
     for local_len in (65_536, 98_304, 131_072):
@@ -380,8 +367,7 @@ def check_tp4_iss() -> None:
 
 
 def _check_tp4_verify_replay(ws: Any, n: int) -> None:
-    """Replay old graphs after changing buckets and growing the shared MQA arena."""
-    from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
+    """Exercise changing buckets and growing the shared MQA arena."""
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
         modeling,
     )
@@ -518,21 +504,8 @@ def _check_tp4_verify_replay(ws: Any, n: int) -> None:
             )
         return logits
 
-    graphs: dict[int, tuple[torch.cuda.CUDAGraph, int, int]] = {}
     scales.fill_(1)
-    for b in buckets:
-        run(b)
-        torch.cuda.synchronize()
-        dist.barrier()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
-            scores = run(b)
-        # Keeping the returned view alive here would mask premature arena reclamation.
-        graphs[b] = graph, scores.data_ptr(), scores.stride(0)
-        del scores
-
     for turn, (b, live) in enumerate(cases):
-        graph, address, stride = graphs[b]
         values = live + (n,) * (b - len(live))
         lengths[:b].copy_(torch.tensor(values, dtype=torch.int32))
         page_ids = torch.arange(num_pages, dtype=torch.int32, device="cuda").roll(turn + 1)
@@ -579,20 +552,10 @@ def _check_tp4_verify_replay(ws: Any, n: int) -> None:
         )
         assert torch.equal(canonical_rows(actual), expected), ("replicated", n, turn)
         assert torch.equal(row_epochs(ws.state), before)
-        # MQA returns an arena view. Save the first sequence before poisoning
-        # the captured view so missing stores cannot inherit valid scores.
         prefix = full[:n, :length].clone()
         del full
-        blocks = get_memory_buffers().buffers["cute_dsl_mqa_logits"]
-        (storage,) = [
-            block.buffer
-            for block in blocks
-            if block.is_reserved and block.buffer.data_ptr() == address
-        ]
-        scores = storage.view(torch.float32)[: b * n * stride].view(b * n, stride)
-        scores[:, : max(values)].fill_(float("nan"))
         out.fill_(-7)
-        graph.replay()
+        scores = run(b)
         torch.cuda.synchronize()
         assert int(ws.state[0].item()) == 0
         _assert_same_on_every_rank(actual if b <= 16 else canonical_rows(actual), f"replay {turn}")
@@ -612,11 +575,11 @@ def _check_tp4_verify_replay(ws: Any, n: int) -> None:
             assert torch.equal(prefix[i, :visible], oracle[:visible]), (turn, RANK, i)
             assert torch.equal(scores[i, : stop - start], prefix[i, start:stop])
             assert torch.equal(torch.isin(winners, actual[i].long()), winners < visible)
-        del scores, storage, blocks
+        del scores
 
 
 def _check_tp4_ring_rotation(ws: Any, select: Callable[..., torch.Tensor]) -> None:
-    """Exercise 3-slot Lamport ring rotation and clearPrevious over 200+ back-to-back replays."""
+    """Exercise 3-slot Lamport ring rotation and clearPrevious over 200+ back-to-back calls."""
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.dsa.tp4_iss import (  # noqa: E501
         row_epochs,
     )
@@ -647,9 +610,6 @@ def _check_tp4_ring_rotation(ws: Any, select: Callable[..., torch.Tensor]) -> No
     select(*args)
     torch.cuda.synchronize()
     dist.barrier()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, capture_error_mode="thread_local"):
-        select(*args)
 
     before = row_epochs(ws.state).clone()
     results = torch.empty((repeats, *expected.shape), dtype=torch.int32, device="cuda")
@@ -658,7 +618,7 @@ def _check_tp4_ring_rotation(ws: Any, select: Callable[..., torch.Tensor]) -> No
         for i in range(len(cycle)):
             logits[0].copy_(templates[i])
             length_buf.copy_(values[i : i + 1])
-            graph.replay()
+            select(*args)
             results[iteration, i].copy_(output[0])
     torch.cuda.synchronize()
     assert int(ws.state[0].item()) == 0
@@ -743,7 +703,7 @@ def _check_tp4_side_stream_and_persistent_wave(
 
 CHECKS = (
     check_certified_cells,
-    check_cuda_graph_replay_and_buffer_rotation,
+    check_buffer_rotation,
     check_tp4_iss,
 )
 

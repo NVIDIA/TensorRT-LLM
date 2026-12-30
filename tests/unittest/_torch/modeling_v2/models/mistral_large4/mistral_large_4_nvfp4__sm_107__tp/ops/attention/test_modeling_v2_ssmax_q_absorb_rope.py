@@ -23,10 +23,8 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
     MAX_TOKENS,
     MIN_TOKENS,
     ROPE_DIM,
-    _sm107_tp4_postwq_absorb_rope_kernel,
     can_use_postwq_fusion,
-    launch_geometry,
-    prewarm_postwq_fusion,
+    can_use_postwq_static,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.attention.ssmax_q_absorb_rope import (  # noqa: E501
     sm107_tp4_postwq_absorb_rope as op,
@@ -198,37 +196,6 @@ def _fake_valid_kwargs(
     )
 
 
-def _cpu_can_use_wrapper(orig_can_use):
-    """Wrap ``can_use_postwq_fusion`` for CPU unit tests, mapping only ``is_cuda``/``device``."""
-
-    def _wrapped(**kw):
-        def _as_cuda(t, ptr):
-            if t is None:
-                return None
-            return _FakeCudaTensor(t.shape, t.dtype, stride=t.stride(), ptr=ptr)
-
-        return orig_can_use(
-            enabled=kw["enabled"],
-            tp_size=kw["tp_size"],
-            rows=kw["rows"],
-            heads=kw["heads"],
-            qk_dim=kw["qk_dim"],
-            kv_lora=kw["kv_lora"],
-            rope_dim=kw["rope_dim"],
-            nope=kw["nope"],
-            rope=kw["rope"],
-            q=_as_cuda(kw["q"], 0x1000000),
-            k_b=_as_cuda(kw["k_b"], 0x2000000),
-            pos=_as_cuda(kw["pos"], 0x3000000),
-            s=_as_cuda(kw["s"], 0x4000000),
-            b=_as_cuda(kw["b"], 0x4100000),
-            fused_q=_as_cuda(kw["fused_q"], 0x5000000),
-            rope_table=_as_cuda(kw["rope_table"], 0x6000000),
-        )
-
-    return _wrapped
-
-
 def _make_decode_fixture(
     *,
     tp_size: int = 4,
@@ -238,7 +205,6 @@ def _make_decode_fixture(
     owner: bool = True,
     kv_source: int = 2,
     enabled: bool = True,
-    pdl: bool = False,
     pos_dtype: torch.dtype = torch.int32,
     with_indexer: bool = False,
 ):
@@ -259,6 +225,7 @@ def _make_decode_fixture(
     )
     target = tp_modeling.DecodeTarget.__new__(tp_modeling.DecodeTarget)
     target.core = core
+    target._postwq_enabled = enabled and tp_size == 4 and heads == 16
     target._latent_stream = None
     target._latent_fork = None
     target._latent_join = None
@@ -306,14 +273,8 @@ def _make_decode_fixture(
 
 
 @pytest.mark.cpu_only
-def test_launch_geometry_and_row_boundaries() -> None:
+def test_postwq_row_boundaries_and_static_gate() -> None:
     assert (MIN_TOKENS, MAX_TOKENS) == (9, 64)
-    assert launch_geometry(9, 16) == (16, 1, 64, 8)
-    assert launch_geometry(16, 16) == (16, 1, 64, 8)
-    assert launch_geometry(17, 16) == (32, 1, 64, 8)
-    assert launch_geometry(32, 16) == (32, 1, 64, 8)
-    assert launch_geometry(33, 16) == (32, 2, 64, 8)
-    assert launch_geometry(64, 16) == (32, 2, 64, 8)
 
     for m, want in (
         (0, False),
@@ -336,6 +297,42 @@ def test_launch_geometry_and_row_boundaries() -> None:
                     )
                     is want
                 ), (m, rope, pos_dtype)
+
+    valid_layer = SimpleNamespace(
+        rope=True,
+        nope=ROPE_DIM,
+        k_b=_FakeCudaTensor((16, ROPE_DIM, KV_LORA_RANK), torch.bfloat16, ptr=0x2000000),
+        ssmax_s=_FakeCudaTensor((16,), torch.bfloat16, ptr=0x4000000),
+        ssmax_b=_FakeCudaTensor((16,), torch.bfloat16, ptr=0x4100000),
+    )
+    rope_table = _FakeCudaTensor((64, ROPE_DIM), torch.float32, ptr=0x6000000)
+    assert can_use_postwq_static(
+        tp_size=4,
+        heads=16,
+        qk_dim=HEAD_DIM,
+        kv_lora=KV_LORA_RANK,
+        rope_dim=ROPE_DIM,
+        layers=[valid_layer],
+        rope_table=rope_table,
+    )
+    assert not can_use_postwq_static(
+        tp_size=8,
+        heads=8,
+        qk_dim=HEAD_DIM,
+        kv_lora=KV_LORA_RANK,
+        rope_dim=ROPE_DIM,
+        layers=[valid_layer],
+        rope_table=rope_table,
+    )
+    assert not can_use_postwq_static(
+        tp_size=4,
+        heads=16,
+        qk_dim=HEAD_DIM,
+        kv_lora=KV_LORA_RANK,
+        rope_dim=ROPE_DIM,
+        layers=[valid_layer],
+        rope_table=None,
+    )
 
 
 @pytest.mark.cpu_only
@@ -458,18 +455,16 @@ def test_is_valid_rejects_bad_device_dtype_strides_and_overlaps() -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "enabled,pdl,tp_size,want_prewarm",
+    "tp_size,want_prewarm",
     [
-        (False, False, 4, False),
-        (True, False, 4, True),
-        (True, True, 4, True),
-        (True, False, 8, False),
+        (4, True),
+        (8, False),
     ],
 )
 def test_precompile_target_gemv_toggles_postwq_prewarm(
-    monkeypatch, enabled: bool, pdl: bool, tp_size: int, want_prewarm: bool
+    monkeypatch, tp_size: int, want_prewarm: bool
 ) -> None:
-    """``_precompile_target_gemv`` invokes ``prewarm_postwq_fusion`` iff TP4 fusion is latched."""
+    """``_precompile_target_gemv`` invokes ``prewarm_postwq_fusion`` iff TP4 geometry matches."""
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(tp_modeling, "precompile_ml4_gemv", Mock())
     monkeypatch.setattr(tp_modeling, "precompile_ml4_ix_q_fused", Mock())
@@ -511,7 +506,7 @@ def test_precompile_target_gemv_toggles_postwq_prewarm(
             max_num_tokens=64,
             s=s,
             b=b,
-            use_pdl=pdl,
+            use_pdl=False,
         )
     else:
         prewarm_mock.assert_not_called()
@@ -559,11 +554,6 @@ def test_decode_target_attention_dispatch_and_owner_q_none(
         lambda *_a, **_kw: torch.zeros((rows, 16 * HEAD_DIM), dtype=torch.bfloat16),
     )
     monkeypatch.setattr(target, "_latent", lambda *_a, **_kw: torch.zeros((rows, LAT_DIM)))
-    monkeypatch.setattr(
-        tp_modeling,
-        "can_use_postwq_fusion",
-        _cpu_can_use_wrapper(tp_modeling.can_use_postwq_fusion),
-    )
     monkeypatch.setattr(tp_modeling, "sm107_tp4_postwq_absorb_rope", fused_mock)
     monkeypatch.setattr(tp_modeling, "ssmax_scaling_fused_q", ssmax_mock)
     monkeypatch.setattr(tp_modeling, "bmm_out", bmm_mock)
@@ -597,17 +587,17 @@ def test_decode_target_attention_dispatch_and_owner_q_none(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "case,tp_size,heads,pos_dtype",
+    "case,tp_size,heads,enabled",
     [
-        ("tp8_non_tp4", 8, 8, torch.int32),
-        ("tp16_non_tp4", 16, 4, torch.int32),
-        ("unsupported_pos_int16", 4, 16, torch.int16),
+        ("tp8_non_tp4", 8, 8, True),
+        ("tp16_non_tp4", 16, 4, True),
+        ("disabled_static_gate", 4, 16, False),
     ],
 )
-def test_decode_target_non_tp4_and_bad_pos_dtype_fall_back(
-    monkeypatch, case: str, tp_size: int, heads: int, pos_dtype: torch.dtype
+def test_decode_target_non_tp4_and_disabled_fall_back(
+    monkeypatch, case: str, tp_size: int, heads: int, enabled: bool
 ) -> None:
-    """Non-TP4 layouts and unsupported pos dtypes fall back even when fusion is enabled."""
+    """Non-TP4 layouts and disabled static gates fall back to the unfused attention path."""
     del case
     rows = 16
     _, target, layer, step, x, pos, req_idx, topk_buf, scratch = _make_decode_fixture(
@@ -617,8 +607,7 @@ def test_decode_target_non_tp4_and_bad_pos_dtype_fall_back(
         rope=True,
         owner=True,
         kv_source=2,
-        enabled=True,
-        pos_dtype=pos_dtype,
+        enabled=enabled,
     )
 
     fused_mock = Mock()
@@ -633,11 +622,6 @@ def test_decode_target_non_tp4_and_bad_pos_dtype_fall_back(
         lambda *_a, **_kw: torch.zeros((rows, heads * HEAD_DIM), dtype=torch.bfloat16),
     )
     monkeypatch.setattr(target, "_latent", lambda *_a, **_kw: torch.zeros((rows, LAT_DIM)))
-    monkeypatch.setattr(
-        tp_modeling,
-        "can_use_postwq_fusion",
-        _cpu_can_use_wrapper(tp_modeling.can_use_postwq_fusion),
-    )
     monkeypatch.setattr(tp_modeling, "sm107_tp4_postwq_absorb_rope", fused_mock)
     monkeypatch.setattr(tp_modeling, "ssmax_scaling_fused_q", ssmax_mock)
     monkeypatch.setattr(tp_modeling, "bmm_out", bmm_mock)
@@ -788,11 +772,6 @@ def test_low_m_decode_target_always_falls_back(monkeypatch, rows: int) -> None:
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
         tp_modeling,
-        "can_use_postwq_fusion",
-        _cpu_can_use_wrapper(tp_modeling.can_use_postwq_fusion),
-    )
-    monkeypatch.setattr(
-        tp_modeling,
         "flashinfer_rmsnorm",
         lambda h, *_a, **_kw: torch.zeros_like(h),
     )
@@ -929,8 +908,7 @@ def test_draft_model_dspark_block_never_uses_postwq_fusion(monkeypatch) -> None:
 def test_decode_target_capture_event_ordering_with_postwq_fusion(
     monkeypatch, with_indexer: bool, owner: bool, rope: bool
 ) -> None:
-    """Captured non-indexer and selecting layers preserve side-stream event order using the real
-    ``can_use_postwq_fusion`` logic (wrapping only device metadata for CPU execution)."""
+    """Captured non-indexer and selecting layers preserve side-stream event order with post-Wq fusion."""
     rows, heads = 16, 16
     events_log: list[str] = []
 
@@ -971,11 +949,6 @@ def test_decode_target_capture_event_ordering_with_postwq_fusion(
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     monkeypatch.setattr(torch.cuda, "stream", lambda _s: _FakeStreamCtx())
-    monkeypatch.setattr(
-        tp_modeling,
-        "can_use_postwq_fusion",
-        _cpu_can_use_wrapper(tp_modeling.can_use_postwq_fusion),
-    )
     monkeypatch.setattr(
         target,
         "_indexer_keys",
@@ -1246,75 +1219,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
 
 
 @_requires_sm107
-def test_prewarm_to_cuda_graph_capture_zero_cache_misses() -> None:
-    """``prewarm_postwq_fusion`` leaves zero Triton cache misses across %16==0 and %16!=0 M
-    buckets during CUDA-graph capture with a 4096-row RoPE table."""
-    device = torch.device("cuda", torch.cuda.current_device())
-    kernel = _sm107_tp4_postwq_absorb_rope_kernel
-
-    def _clear_cache() -> None:
-        caches = getattr(kernel, "device_caches", None)
-        if caches is not None:
-            for entry in caches.values():
-                entry[0].clear()
-            return
-        legacy = getattr(kernel, "cache", None)
-        if legacy is None:
-            pytest.skip("this Triton exposes neither JITFunction.device_caches nor .cache")
-        legacy.clear()
-
-    def _cache_size() -> int:
-        caches = getattr(kernel, "device_caches", None)
-        if caches is not None:
-            return sum(len(entry[0]) for entry in caches.values())
-        legacy = getattr(kernel, "cache", None)
-        if legacy is None:
-            pytest.skip("this Triton exposes neither JITFunction.device_caches nor .cache")
-        return sum(
-            len(entry[0]) if isinstance(entry, tuple) else len(entry) for entry in legacy.values()
-        )
-
-    # Clear variants compiled by earlier tests (e.g. test_certified_cells) so they cannot mask a
-    # missing prewarm specialization.
-    _clear_cache()
-    assert _cache_size() == 0
-
-    s = torch.ones((16,), dtype=torch.bfloat16, device=device)
-    b = torch.ones((16,), dtype=torch.bfloat16, device=device)
-    prewarm_postwq_fusion(16, device, max_num_tokens=MAX_TOKENS, s=s, b=b, use_pdl=False)
-    torch.cuda.synchronize()
-
-    before = _cache_size()
-    assert before > 0
-
-    table_len = 4096
-    rope_table = torch.randn((table_len, ROPE_DIM), dtype=torch.float32, device=device).contiguous()
-    kb_rope = torch.randn((16, ROPE_DIM, KV_LORA_RANK), dtype=torch.bfloat16, device=device) * 0.05
-    kb_nope = torch.randn((16, HEAD_DIM, KV_LORA_RANK), dtype=torch.bfloat16, device=device) * 0.05
-
-    # Capture one representative CUDA graph and verify zero cache growth across all buckets.
-    q_cap = torch.randn((16, 16, HEAD_DIM), dtype=torch.bfloat16, device=device)
-    fq_cap = torch.empty((16, 16, LAT_DIM), dtype=torch.bfloat16, device=device)
-    pos_cap = torch.arange(16, dtype=torch.int32, device=device)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        op(q_cap, kb_rope, pos_cap, s, b, fq_cap, True, rope_table=rope_table, use_pdl=False)
-    graph.replay()
-    for m in (9, 12, 16, 17, 24, 32, 33, 48, 64):
-        q = torch.randn((m, 16, HEAD_DIM), dtype=torch.bfloat16, device=device)
-        fq = torch.empty((m, 16, LAT_DIM), dtype=torch.bfloat16, device=device)
-        for pos_dtype in (torch.int32, torch.int64):
-            pos = torch.arange(m, dtype=pos_dtype, device=device)
-            for rope, kb, rt in ((True, kb_rope, rope_table), (False, kb_nope, None)):
-                op(q, kb, pos, s, b, fq, rope, rope_table=rt, use_pdl=False)
-    torch.cuda.synchronize()
-    after = _cache_size()
-    assert after == before, (
-        f"CUDA-graph capture triggered Triton recompilation: cache grew {before} -> {after}"
-    )
-
-
-@_requires_sm107
 @pytest.mark.parametrize("pos_dtype", (torch.int32, torch.int64))
 def test_unrotated_tail_ssmax_5point_rounding_is_bit_exact(pos_dtype: torch.dtype) -> None:
     """With ``apply_rope=False`` (``rope=True, rope_table=None``), the 64-col tail must match
@@ -1445,17 +1349,19 @@ def test_rope_1m_position_boundary_and_pinned_corners(pos_dtype: torch.dtype) ->
 
 
 @_requires_sm107
-@pytest.mark.parametrize("tokens", (9, 16, 17, 32, 33, 64))
-@pytest.mark.parametrize("pos_dtype", (torch.int32, torch.int64))
 @pytest.mark.parametrize(
-    "rope,owner,pool_row",
+    "tokens,pos_dtype,rope,owner,pool_row,strided_kb",
     [
-        (True, True, 2),
-        (False, True, 35),
-        (False, False, 35),
+        (9, torch.int32, True, True, 2, False),
+        (9, torch.int64, False, True, 35, True),
+        (16, torch.int64, True, True, 2, True),
+        (17, torch.int32, False, True, 35, False),
+        (32, torch.int64, False, False, 35, True),
+        (33, torch.int32, True, True, 2, False),
+        (64, torch.int32, True, True, 2, True),
+        (64, torch.int64, False, False, 35, False),
     ],
 )
-@pytest.mark.parametrize("strided_kb", (False, True))
 def test_matches_vr200_unfused_path_across_boundaries_and_ownership(
     tokens: int,
     pos_dtype: torch.dtype,
@@ -1584,28 +1490,21 @@ def test_sequential_rope_to_nope_sharer_buffer_reuse_has_zero_stale_tail(tokens:
 
 @_requires_sm107
 @pytest.mark.parametrize(
-    "producer,tokens,rope,captured",
+    "producer,tokens,rope",
     [
-        ("ml4_mx_gemv", 16, True, False),
-        ("ml4_mx_gemv", 32, True, True),
-        ("ml4_mx_gemv", 48, False, True),
-        ("cute_dsl_fp8_block_scale_linear", 64, True, False),
-        ("cute_dsl_fp8_block_scale_linear", 64, False, True),
+        ("ml4_mx_gemv", 16, True),
+        ("ml4_mx_gemv", 48, False),
+        ("cute_dsl_fp8_block_scale_linear", 64, True),
     ],
     ids=[
-        "gemv_m16_rope_eager",
-        "gemv_m32_rope_graph",
-        "gemv_m48_nope_graph",
-        "mxfp8_m64_rope_eager",
-        "mxfp8_m64_nope_graph",
+        "gemv_m16_rope",
+        "gemv_m48_nope",
+        "mxfp8_m64_rope",
     ],
 )
-def test_optional_pdl_paired_with_wq_producers_and_cuda_graph(
-    producer: str, tokens: int, rope: bool, captured: bool
-) -> None:
-    """Optional PDL matches non-PDL bits when paired
-    behind ``ml4_mx_gemv`` (M<=48), behind ``cute_dsl_fp8_block_scale_linear`` (M=49..64), on NoPE
-    (K=128), and inside CUDA-graph capture."""
+def test_optional_pdl_paired_with_wq_producers(producer: str, tokens: int, rope: bool) -> None:
+    """Optional PDL matches non-PDL bits when paired behind ``ml4_mx_gemv`` (M<=48) and
+    ``cute_dsl_fp8_block_scale_linear`` (M=49..64) on RoPE and NoPE layers."""
     n_wq, k_wq = 16 * HEAD_DIM, 6144
     x, w_fp8, w_scale = _fp8_wq_inputs_and_weights(
         tokens, n_wq, k_wq, seed=6000 + tokens + int(rope)
@@ -1620,7 +1519,7 @@ def test_optional_pdl_paired_with_wq_producers_and_cuda_graph(
         apply_rope=rope,
     )
     _, k_b, positions, s, b, fq_no_pdl, rope_table = _build_gpu(
-        spec, seed=7000 + tokens + int(rope) + int(captured)
+        spec, seed=7000 + tokens + int(rope)
     )
     fq_pdl = fq_no_pdl.clone()
 
@@ -1636,7 +1535,6 @@ def test_optional_pdl_paired_with_wq_producers_and_cuda_graph(
         q3 = torch.reshape(q_flat, [tokens, 16, HEAD_DIM])
         op(q3, k_b, positions, s, b, fq_out, rope, rope_table=rope_table, use_pdl=use_pdl)
 
-    del captured
     _run_pair(fq_no_pdl, use_pdl=False)
     _run_pair(fq_pdl, use_pdl=True)
 

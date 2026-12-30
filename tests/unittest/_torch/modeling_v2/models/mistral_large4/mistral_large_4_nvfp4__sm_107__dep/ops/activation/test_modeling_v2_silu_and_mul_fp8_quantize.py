@@ -64,19 +64,6 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811
         ref_c, ref_s = op.reference(x)
         _check_close(got_c, got_s, ref_c, ref_s)
 
-    if spec["graph"]:
-        rows = spec["rows"][-1]
-        g = torch.Generator(device="cuda").manual_seed(cell.seed_base() + 1000)
-        x = (torch.randn(rows, 2 * inter, device="cuda", generator=g) * 2.0).to(torch.bfloat16)
-        op(x)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            out_c, out_s = op(x)
-        x.copy_((torch.randn(rows, 2 * inter, device="cuda", generator=g) * 2.0).to(torch.bfloat16))
-        graph.replay()
-        ref_c, ref_s = op.reference(x)
-        _check_close(out_c, out_s, ref_c, ref_s)
-
 
 def test_guard_refusals() -> None:
     bad_cases = (

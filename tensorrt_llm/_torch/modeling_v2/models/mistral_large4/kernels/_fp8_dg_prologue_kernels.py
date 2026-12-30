@@ -605,7 +605,7 @@ def layer_norm_fp8_quantize_r128c4(
     norm_b: torch.Tensor,
     eps: float,
     *,
-    use_pdl: bool | None = None,
+    use_pdl: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused LayerNorm + 1x128 FP8 E4M3 quantization with SM107 R128c4 uint8 UE8M0 scales.
 
@@ -623,7 +623,7 @@ def layer_norm_fp8_quantize_r128c4(
     codes = torch.empty((rows, n), dtype=torch.float8_e4m3fn, device=x.device)
     scale = torch.empty((padded * n // 32,), dtype=torch.uint8, device=x.device)
     if rows:
-        pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
+        pdl = bool(use_pdl)
         aligned = x.stride(0) % 8 == 0
         if rows > _R128C4_ONEPASS_MAX_ROWS and n % _TILED_BLOCK_C == 0:
             layer_norm_fp8_quantize_r128c4_tiled_kernel[(padded,)](
@@ -758,7 +758,7 @@ def v_up_fp8_quantize_r128c4_into(
     row_offset: int,
     scale_end: int,
     *,
-    use_pdl: bool | None = None,
+    use_pdl: bool = True,
 ) -> None:
     """Fused V up-projection + K128 FP8 quantize into preallocated SM107 R128c4 ``(codes, scale_u8)``.
 
@@ -773,7 +773,7 @@ def v_up_fp8_quantize_r128c4_into(
         return
     span = max(slice_rows, scale_end - row_offset)
     block_m, block_k, warps, stages = _v_up_launch_config(max(slice_rows, 1))
-    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
+    pdl = bool(use_pdl)
     v_st_h, v_st_k, v_st_n = v_b_t.stride(0), v_b_t.stride(1), v_b_t.stride(2)
     v_k_contig = v_st_k == 1
     v_n_contig = (not v_k_contig) and (v_st_n == 1)
@@ -815,7 +815,7 @@ def v_up_fp8_quantize_r128c4(
     lat: torch.Tensor,
     v_b_t: torch.Tensor,
     *,
-    use_pdl: bool | None = None,
+    use_pdl: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused MLA V-up BMM (``lat @ v_b_t``) + 1x128 FP8 E4M3 quantization with SM107 R128c4 scales."""
     if lat.dim() != 3 or lat.stride(2) != 1:

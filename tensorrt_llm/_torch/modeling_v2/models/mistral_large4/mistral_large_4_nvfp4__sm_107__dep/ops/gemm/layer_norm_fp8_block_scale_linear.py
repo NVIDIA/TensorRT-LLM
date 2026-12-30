@@ -10,7 +10,6 @@ import torch
 import triton
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
     layer_norm_fp8_quantize_r128c4,
@@ -30,7 +29,12 @@ WQ_B = 4096
 
 
 def layer_norm_fp8_quantize(
-    x: torch.Tensor, norm_weight: torch.Tensor, norm_bias: torch.Tensor, eps: float
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    eps: float,
+    *,
+    use_pdl: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``fp8_quantize_1x128_packed_ue8m0(layer_norm(x, ...), use_r128c4_layout=True)``: e4m3
     codes ``[rows, N]`` and the uint8 R128c4 scale (each K128 exponent in its four K32 slots,
@@ -38,12 +42,12 @@ def layer_norm_fp8_quantize(
     kernel for large prefill rows (``rows > 212``) and the single-pass kernel otherwise."""
     rows, n = x.shape
     if rows > 212 and n % 2048 == 0:
-        return layer_norm_fp8_quantize_r128c4(x, norm_weight, norm_bias, eps)
+        return layer_norm_fp8_quantize_r128c4(x, norm_weight, norm_bias, eps, use_pdl=use_pdl)
     codes = torch.empty((rows, n), dtype=torch.float8_e4m3fn, device=x.device)
     padded = (rows + SF_TILE_ROWS - 1) // SF_TILE_ROWS * SF_TILE_ROWS
     scale = torch.empty((padded * n // 32,), dtype=torch.uint8, device=x.device)
     if rows:
-        pdl = get_env_enable_pdl()
+        pdl = bool(use_pdl)
         layer_norm_fp8_quantize_kernel[(padded,)](
             x,
             x.stride(0),
@@ -106,8 +110,10 @@ class LayerNormFp8BlockScaleLinear(OpWrapper):
         eps: float,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
-        codes, scale = layer_norm_fp8_quantize(x, norm_weight, norm_bias, eps)
+        codes, scale = layer_norm_fp8_quantize(x, norm_weight, norm_bias, eps, use_pdl=use_pdl)
         return torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin(
             codes, weight, scale, weight_scale, fine_grained_m=True
         )
@@ -120,9 +126,12 @@ class LayerNormFp8BlockScaleLinear(OpWrapper):
         eps: float,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         """The two entries' references in sequence: fp64 LayerNorm rounded to bf16, then
         the FP8 linear's fp32 product of the quantized operands."""
+        del use_pdl
         normed = layer_norm.reference(x, norm_weight, norm_bias, eps)
         return cute_dsl_fp8_block_scale_linear.reference(normed, weight, weight_scale)
 
@@ -134,7 +143,10 @@ class LayerNormFp8BlockScaleLinear(OpWrapper):
         eps: float,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         assert x.dtype == torch.bfloat16 and x.dim() == 2 and x.stride(-1) == 1, (
             f"x must be 2-D bf16 with unit stride over its last dim; got {x.dtype}, "
             f"{tuple(x.shape)}, strides {tuple(x.stride())}"

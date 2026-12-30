@@ -2640,11 +2640,11 @@ template <int32_t kCtas>
 void ensureConfigured(int device)
 {
     static thread_local bool configured[64] = {};
-    if (device >= 64 || !configured[device])
+    if (device < 0 || device >= 64 || !configured[device])
     {
         check(cudaFuncSetAttribute(selectClusterKernel<kCtas>, cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(ClusterLayout<kCtas>::kSmemBytes)));
-        if (device < 64)
+        if (device >= 0 && device < 64)
         {
             configured[device] = true;
         }
@@ -2655,7 +2655,7 @@ template <int32_t kCtas>
 int maxClustersForDevice(int device)
 {
     static thread_local int cached[64] = {};
-    if (device < 64 && cached[device] > 0)
+    if (device >= 0 && device < 64 && cached[device] > 0)
     {
         return cached[device];
     }
@@ -2673,7 +2673,7 @@ int maxClustersForDevice(int device)
     cfg.numAttrs = 1;
     int maxClusters = 0;
     check(cudaOccupancyMaxActiveClusters(&maxClusters, selectClusterKernel<kCtas>, &cfg));
-    if (device < 64 && maxClusters > 0)
+    if (device >= 0 && device < 64 && maxClusters > 0)
     {
         cached[device] = maxClusters;
     }

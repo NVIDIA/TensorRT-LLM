@@ -163,13 +163,13 @@ from ..ops.gemm.low_m_cublas_mm import low_m_cublas_mm as cublas_mm
 from ..runtime_hooks import build_dep_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
-from .kernels._sparse_meta_fused import (
-    fused_remap_verify_slots_group,
-    fused_select_sparse_history_units,
-)
 from .ops.activation.silu_and_mul_fp8_quantize import silu_and_mul_fp8_quantize
 from .ops.activation.triton_widen_softcap import triton_widen_softcap
 from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
+from .ops.cache.sparse_meta_fused import (
+    fused_remap_verify_slots_group,
+    fused_select_sparse_history_units,
+)
 from .ops.comm._moe_workspace import use_one_shot
 from .ops.comm.a2a_moe_combine import a2a_moe_combine
 from .ops.comm.moe_combine import moe_combine, moe_combine_epilogue
@@ -996,7 +996,7 @@ class PrefillTarget:
         if skip_ctx and skip_gen:
             return
         q = layer_norm_fp8_block_scale_linear(
-            x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, ix.wq_b, ix.wq_b_s
+            x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, ix.wq_b, ix.wq_b_s, use_pdl=core._use_pdl
         )
         q = torch.reshape(q, [rows, core.idx_heads, -1])
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
@@ -1145,7 +1145,9 @@ class PrefillTarget:
         )
 
     def _v_up_quantize_into(self, L, lat, codes, scale_u8, row_offset: int, scale_end: int):
-        v_up_fp8_quantize_into(lat, L.v_b_t, codes, scale_u8, row_offset, scale_end)
+        v_up_fp8_quantize_into(
+            lat, L.v_b_t, codes, scale_u8, row_offset, scale_end, use_pdl=self.core._use_pdl
+        )
 
     def _attn_ctx_quant(
         self, step, L, fused_q, codes, scale_u8, req_idx, topk_buf, ctx, ws_rows, has_gen: bool
@@ -1179,13 +1181,13 @@ class PrefillTarget:
 
     def _dense_prequant(self, o_fp8, o_fp8_s, L):
         gu = self._linear_fp8_prequant(o_fp8, o_fp8_s, L.mlp_gu, L.mlp_gu_s)
-        codes, scale = silu_and_mul_fp8_quantize(gu)
+        codes, scale = silu_and_mul_fp8_quantize(gu, use_pdl=self.core._use_pdl)
         del gu
         return self._linear_fp8_prequant(codes, scale, L.mlp_dn, L.mlp_dn_s)
 
     def _dense(self, o, L):
         gu = self._linear_fp8(o, L.mlp_gu, L.mlp_gu_s)
-        codes, scale = silu_and_mul_fp8_quantize(gu)
+        codes, scale = silu_and_mul_fp8_quantize(gu, use_pdl=self.core._use_pdl)
         del gu
         return self._linear_fp8_prequant(codes, scale, L.mlp_dn, L.mlp_dn_s)
 
@@ -1264,7 +1266,13 @@ class PrefillTarget:
                     main.wait_event(self._shared_join)
                     if residual is not None:
                         res = moe_combine_epilogue(
-                            routed, shared, residual, L.next_norm, core.eps, emit_fp8=emit_fp8
+                            routed,
+                            shared,
+                            residual,
+                            L.next_norm,
+                            core.eps,
+                            emit_fp8=emit_fp8,
+                            use_pdl=core._use_pdl,
                         )
                     else:
                         res = torch.add(routed, shared)
@@ -1286,7 +1294,13 @@ class PrefillTarget:
                 main.wait_event(self._moe_join)
                 if residual is not None:
                     res = moe_combine_epilogue(
-                        routed, shared, residual, L.next_norm, core.eps, emit_fp8=emit_fp8
+                        routed,
+                        shared,
+                        residual,
+                        L.next_norm,
+                        core.eps,
+                        emit_fp8=emit_fp8,
+                        use_pdl=core._use_pdl,
                     )
                 else:
                     res = torch.add(routed, shared)
@@ -1302,7 +1316,13 @@ class PrefillTarget:
             del routed_all, o_fp8, o_fp8_s
             if residual is not None:
                 return moe_combine_epilogue(
-                    routed, shared, residual, L.next_norm, core.eps, emit_fp8=emit_fp8
+                    routed,
+                    shared,
+                    residual,
+                    L.next_norm,
+                    core.eps,
+                    emit_fp8=emit_fp8,
+                    use_pdl=core._use_pdl,
                 )
             routed.add_(shared)
             return routed
@@ -1330,7 +1350,7 @@ class PrefillTarget:
             mlp = moe_combine(routed_all, shared, None, None, core.eps, counts, comm)
             if emit_fp8:
                 o_bf16_out, fp8_c, fp8_s, _ = fused_add_rmsnorm_bf16_fp8_quantize(
-                    mlp, residual, L.next_norm, core.eps
+                    mlp, residual, L.next_norm, core.eps, use_pdl=core._use_pdl
                 )
                 return o_bf16_out, fp8_c, fp8_s
             x_out, _ = flashinfer_fused_add_rmsnorm(mlp, residual, L.next_norm, core.eps)
@@ -1550,14 +1570,14 @@ class PrefillTarget:
             del x, x_fp8_ref
             if L.moe is None:
                 o_fp8, o_fp8_s, residual = fused_add_rmsnorm_fp8_quantize(
-                    wo_out, residual, L.ffn_norm, core.eps
+                    wo_out, residual, L.ffn_norm, core.eps, use_pdl=core._use_pdl
                 )
                 del wo_out
                 dense_out = self._dense_prequant(o_fp8, o_fp8_s, L)
                 del o_fp8, o_fp8_s
                 if emit_next_fp8:
                     x, x_fp8_c, x_fp8_s, residual = fused_add_rmsnorm_bf16_fp8_quantize(
-                        dense_out, residual, L.next_norm, core.eps
+                        dense_out, residual, L.next_norm, core.eps, use_pdl=core._use_pdl
                     )
                     x_fp8 = (x_fp8_c, x_fp8_s)
                     del x_fp8_c, x_fp8_s
@@ -1569,7 +1589,12 @@ class PrefillTarget:
             else:
                 o_pack = list(
                     fused_add_rmsnorm_fp8_fp4_quantize(
-                        wo_out, residual, L.ffn_norm, L.moe.gscale, core.eps
+                        wo_out,
+                        residual,
+                        L.ffn_norm,
+                        L.moe.gscale,
+                        core.eps,
+                        use_pdl=core._use_pdl,
                     )
                 )
                 del wo_out
@@ -1695,7 +1720,7 @@ class DecodeTarget:
         rows = x.shape[0]
         table = core._rope.indexer if ix.rope else core._rope.identity
         q = layer_norm_fp8_block_scale_linear(
-            x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, ix.wq_b, ix.wq_b_s
+            x, ix.q_norm_w, ix.q_norm_b, core.idx_eps, ix.wq_b, ix.wq_b_s, use_pdl=core._use_pdl
         )
         q = torch.reshape(q, [rows, core.idx_heads, -1])
         q_fp8 = torch.empty_like(q, dtype=torch.float8_e4m3fn)
@@ -1729,7 +1754,7 @@ class DecodeTarget:
 
     def _dense(self, o, L):
         gu = cute_dsl_fp8_block_scale_linear(o, L.mlp_gu, L.mlp_gu_s)
-        codes, scale = silu_and_mul_fp8_quantize(gu)
+        codes, scale = silu_and_mul_fp8_quantize(gu, use_pdl=self.core._use_pdl)
         del gu
         return torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin(
             codes, L.mlp_dn, scale, L.mlp_dn_s, fine_grained_m=True
@@ -1849,7 +1874,9 @@ class DecodeTarget:
                     s.fused_q, arena_kv, follower_slots, s.offload_sched, core.softmax_scale,
                     None, topk_length=s.topk_len, s_q=s.seq_len_q,
                 )  # fmt: skip
-                return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s)
+                return mla_v_up_fp8_block_scale_linear(
+                    lat, L.v_b_t, L.wo, L.wo_s, use_pdl=core._use_pdl
+                )
 
             # Group-owner path (runs once per shared-indexer group).
             topk_3d = topk_buf.view(num_seqs, q_len, core.idx_topk)
@@ -2055,7 +2082,9 @@ class DecodeTarget:
                 s.fused_q, arena_kv, owner_slots, s.offload_sched, core.softmax_scale, None,
                 topk_length=s.topk_len, s_q=s.seq_len_q,
             )  # fmt: skip
-            return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s)
+            return mla_v_up_fp8_block_scale_linear(
+                lat, L.v_b_t, L.wo, L.wo_s, use_pdl=core._use_pdl
+            )
 
         latent = None
         latent_on_main = L.owner and L.indexer is None and capturing
@@ -2100,7 +2129,7 @@ class DecodeTarget:
             s.fused_q, step["latent_kv"], slots, s.sched, core.softmax_scale, None,
             topk_length=s.topk_len, s_q=s.seq_len_q,
         )  # fmt: skip
-        return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s)
+        return mla_v_up_fp8_block_scale_linear(lat, L.v_b_t, L.wo, L.wo_s, use_pdl=core._use_pdl)
 
     def forward(
         self,

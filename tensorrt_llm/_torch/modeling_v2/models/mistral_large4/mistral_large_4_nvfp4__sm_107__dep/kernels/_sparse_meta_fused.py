@@ -1,31 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# MV2-EXCEPTION(kernel): internal int32 index-remapping Triton kernels for the SM107 DEP
-# sparse-KV cache-arena lifecycle (parallel to _torch/attention/backends/sparse/offload_kernels.py)
-# rather than standalone model math ops; verified bit-identically against reference formulas.
 """Fused Triton sparse-offload metadata kernels for SM107 DEP.
 
-Two drop-in, CUDA-graph-safe Triton kernels eliminate per-step index-wrangling overhead on
-host-offloaded sparse decode layers (e.g. ``off45`` = 18 selection groups, 27 followers):
+Two CUDA-graph-safe Triton kernels implement host-offloaded sparse decode metadata updates:
 
 1. ``fused_remap_verify_slots_group``:
-   Replaces the group owner's ``remap_verify_slots`` PLUS every follower's
-   ``offset_sparse_slots_inplace`` by loading ``fetched_slots``, ``in_flight_slots``,
-   ``topk_indices``, and ``remap`` ONCE and simultaneously writing all ``G in {1, 2, 3}``
-   member layers' shifted arena row slots into ``out_group_slots[G, B * Q_len, K]``.
-   Follower layers execute ZERO metadata kernels and pass ``out_group_slots[member_idx]``
-   directly to ``flash_mla_sparse_decode``.
+   Loads ``fetched_slots``, ``in_flight_slots``, ``topk_indices``, and ``remap`` once and writes
+   all ``G in {1, 2, 3}`` shared-indexer member layers' shifted arena row slots into
+   ``out_group_slots[G, B * Q_len, K]``. Follower layers read ``out_group_slots[member_idx]``
+   directly in ``flash_mla_sparse_decode``.
 
 2. ``fused_select_sparse_history_units``:
-   Single-pass replacement for ``out.fill_(-1)`` + ``_select_sparse_history_units_kernel``.
-   Launched with grid ``(NUM_ROWS, cdiv(TOPK, BLOCK_K))`` over native Batch rows: each CTA
-   maps its native Batch row back to the owning live query (via a tiny register scan of
-   ``batch_rows[:active_count]`` — at most ``NUM_ROWS <= 64`` int32 loads from L1/const
-   cache) and writes either the masked history unit ordinal or ``-1`` (inactive / padded /
-   in-flight / out-of-range) in a single coalesced store pass without a prior ``out.fill_(-1)``.
+   Single-pass selection and inactive-row ``-1`` clearing over native Batch rows with grid
+   ``(NUM_ROWS, cdiv(TOPK, BLOCK_K))``. Each CTA maps its native Batch row back to the owning
+   live query via a register scan of ``batch_rows[:active_count]`` and writes either the masked
+   history unit ordinal or ``-1`` in a single coalesced store pass.
 
-Both kernels support a CPU reference path for pure-CPU unit testing and obey Triton 3.9
-constraints (zero ``.to(...)`` calls on ``tl.constexpr`` Python ints).
+Both kernels support a CPU path for pure-CPU unit testing and obey Triton 3.9 constraints
+(no ``.to(...)`` calls on ``tl.constexpr`` Python ints).
 """
 
 from __future__ import annotations

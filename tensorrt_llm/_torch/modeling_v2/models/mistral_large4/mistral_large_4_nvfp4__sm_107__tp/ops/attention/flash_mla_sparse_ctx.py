@@ -51,6 +51,10 @@ class FlashMlaSparseCtxTp(OpWrapper):
             spec=dict(heads=8, contexts=((1000, 500), (500, 500)), held=4096),
         ),
         Cell(
+            why="tp4 small-Q context step (direct paged-FP8 cute_dsl_ds_mla_sparse_decode)",
+            spec=dict(heads=16, contexts=((3000, 32),), held=4096, direct_decode=True),
+        ),
+        Cell(
             why="tp16 overflow context step exceeding workspace (convert_req_index_to_global + decode)",
             spec=dict(heads=4, contexts=((5000, 600),), held=4096),
         ),

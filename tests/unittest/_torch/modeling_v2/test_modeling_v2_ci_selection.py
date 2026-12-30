@@ -445,8 +445,8 @@ _NO_CI_STAGE = {
         "single-GPU GR100 stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
     ),
     "unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm": (
-        "4, 8 or 16 ranks on sm_107 (symmetric logits gather); CI has only the single-GPU GR100 "
-        "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
+        "4, 8 or 16 ranks on sm_107 (symmetric logits gather and fused prefill AR parity); "
+        "CI has only the single-GPU GR100 stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
     ),
     (
         "unittest/_torch/modeling_v2/models/mistral_large4/"

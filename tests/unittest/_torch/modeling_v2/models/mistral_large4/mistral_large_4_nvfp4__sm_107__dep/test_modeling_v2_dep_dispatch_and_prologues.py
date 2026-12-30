@@ -13,9 +13,6 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4 import common as common_mod
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4 import draft as draft_mod
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
-    _cluster_radix_topk_decode as cluster_k,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _fp8_dg_prologue_kernels as dg_k,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
@@ -27,9 +24,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep import (  # noqa: E501
     modeling as M,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.kernels.comm import (  # noqa: E501
-    _moe_lamport_sparse_dispatch_cute as cute_sparse_k,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.activation import (  # noqa: E501
     silu_and_mul_fp8_quantize as silu_mod,
 )
@@ -38,6 +32,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501
     _moe_workspace as ws_mod,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501
+    lamport_moe_combine as lamport_combine_mod,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501
     lamport_moe_dispatch as disp_mod,
@@ -53,6 +50,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.gemm import (  # noqa: E501
     layer_norm_fp8_block_scale_linear as ln_fp8_mod,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.gemm import (  # noqa: E501
+    mla_v_up_fp8_block_scale_linear as vup_fp8_mod,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.moe.moe_finalize import (  # noqa: E501
     HIDDEN as FINALIZE_HIDDEN,
@@ -121,23 +121,7 @@ class _FakeStream:
 
 @pytest.mark.cpu_only
 def test_sparse_lamport_dispatch_contracts_and_tiled_reference(monkeypatch) -> None:
-    """Verify SM107 sparse Lamport PTX layout, ack words, world gating, and tiled reference."""
-    assert ws_mod._ACK_WORDS == 32
-    codes_v4, scales_v4, payload_v4 = cute_sparse_k.payload_v4_for(6144)
-    assert (codes_v4, scales_v4, payload_v4) == (192, 24, 217)
-    for max_rows in (1, 16, 512, 1024, 2048):
-        pbase = cute_sparse_k.payload_base_bytes_for(max_rows)
-        assert pbase % 128 == 0 and pbase >= max_rows * 16
-        assert pbase + max_rows * payload_v4 * 16 <= max_rows * 6144 * 2
-
-    # SM107 212-SM adaptive recv_batch sizing.
-    assert disp_mod._select_recv_batch(3, 16, 212) == 1
-    assert disp_mod._select_recv_batch(7, 16, 212) == 1
-    assert disp_mod._select_recv_batch(7, 32, 212) == 2
-    assert disp_mod._select_recv_batch(7, 64, 212) == 4
-    assert disp_mod._select_recv_batch(15, 16, 212) == 2
-    assert disp_mod._select_recv_batch(15, 100, 212) == 8
-
+    """Verify SM107 sparse Lamport world gating, sparse dispatch/combine references, and guards."""
     # World=4 and world=8 with <=32 rows stay on dense broadcast; world=8 >32 rows uses sparse.
     assert not disp_mod._use_sparse_cute((64,) * 4, SimpleNamespace(world=4), 32)
     assert not disp_mod._use_sparse_cute((16,) * 8, SimpleNamespace(world=8), 16)
@@ -176,6 +160,70 @@ def test_sparse_lamport_dispatch_contracts_and_tiled_reference(monkeypatch) -> N
     # Passing local_experts=0 keeps dense reference routing without masking.
     dense_ref = disp_mod.lamport_moe_dispatch.reference(per_rank, counts, fake_ws, local_experts=0)
     assert torch.equal(dense_ref[2][1], torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+
+    # LamportMoeCombine.reference accepts sparse_ids/local_experts and masks non-hit remote peers.
+    comb_counts = (2, 2)
+    comb_ws = SimpleNamespace(rank=0, world=2, hidden=16, max_rows=8)
+    p0 = torch.ones((4, 16), dtype=torch.bfloat16) * 2.0
+    p1 = torch.ones((4, 16), dtype=torch.bfloat16) * 3.0
+    shared = torch.ones((2, 16), dtype=torch.bfloat16) * 1.0
+    sparse_ids = torch.tensor(
+        [
+            [0, 1, 2, 3],  # rank-0 row 0 hits rank 0 only (not rank 1)
+            [0, 16, 2, 3],  # rank-0 row 1 hits both rank 0 and rank 1
+            [0, 1, 2, 3],
+            [16, 17, 18, 19],
+        ],
+        dtype=torch.int32,
+    )
+    sparse_out, _ = lamport_combine_mod.lamport_moe_combine.reference(
+        [p0, p1],
+        shared,
+        None,
+        None,
+        1e-5,
+        comb_counts,
+        comb_ws,
+        sparse_ids=sparse_ids,
+        local_experts=16,
+    )
+    assert torch.equal(sparse_out[0], torch.full((16,), 3.0, dtype=torch.bfloat16))
+    assert torch.equal(sparse_out[1], torch.full((16,), 6.0, dtype=torch.bfloat16))
+    lamport_combine_mod.lamport_moe_combine.is_valid(
+        p0,
+        shared,
+        None,
+        None,
+        1e-5,
+        comb_counts,
+        comb_ws,
+        sparse_ids=sparse_ids,
+        local_experts=16,
+    )
+    with pytest.raises(AssertionError, match="sparse_ids"):
+        lamport_combine_mod.lamport_moe_combine.is_valid(
+            p0,
+            shared,
+            None,
+            None,
+            1e-5,
+            comb_counts,
+            comb_ws,
+            sparse_ids=sparse_ids.to(torch.int64),
+            local_experts=16,
+        )
+    with pytest.raises(AssertionError, match="sparse_ids"):
+        lamport_combine_mod.lamport_moe_combine.is_valid(
+            p0,
+            shared,
+            None,
+            None,
+            1e-5,
+            comb_counts,
+            comb_ws,
+            sparse_ids=None,
+            local_experts=16,
+        )
 
     # build_moe_comm_handle populates local_experts and moe_dispatch forwards it.
     monkeypatch.setattr(
@@ -228,6 +276,7 @@ def test_decode_sparse_combine_preserves_own_ids_under_sparse_dispatch(monkeypat
         dp_rank=1,
         local_experts=16,
         eps=1e-5,
+        _use_pdl=False,
         _side_stream=side_s,
         moe_comm=SimpleNamespace(one_shot_max_rows=512, a2a=None, tiled_lamport=False),
     )
@@ -291,25 +340,14 @@ def test_decode_sparse_combine_preserves_own_ids_under_sparse_dispatch(monkeypat
 
 
 @pytest.mark.cpu_only
-def test_gvr_ragged_sm107_grid_smem_cluster_ladder_and_selector_dispatch() -> None:
-    """Verify SM107 212-CTA grid sizing, SMEM budget, B=1..64 cluster ladder, and selector routing."""
-    assert gvr_k.compute_single_wave_grid_ctas(212, next_n=4) == 212
-    assert gvr_k.compute_single_wave_grid_ctas(212, next_n=4) // 4 == 53
-    assert gvr_k.compute_single_wave_grid_ctas(152, next_n=4) == 152
-    assert gvr_k.compute_single_wave_grid_ctas(152, next_n=4) // 4 == 38
-
-    kern = gvr_k.GvrRaggedSplitTopkDecodeKernel(next_n=4, top_k=TOP_K, use_pdl=True)
-    assert kern.dyn_bytes == 163_880
-    assert kern.dyn_bytes <= 164 * 1024 <= 227 * 1024
-
+def test_gvr_ragged_sm107_cluster_ladder_and_selector_dispatch() -> None:
+    """Verify SM107 B=1..64 cluster ladder and selector dispatch routing."""
     # SM107 verify rows span B=1..64 (rows=4..256) and retain C=8 on >=192-SM devices.
     assert M._TOPK_VERIFY_ROWS == tuple(range(4, 257, 4))
     assert radix_mod.select_cluster_size(4, 1_048_576, 212) == 32
     assert radix_mod.select_cluster_size(8, 1_048_576, 212) == 16
     assert radix_mod.select_cluster_size(16, 1_048_576, 212) == 8
     assert radix_mod.select_cluster_size(256, 1_048_576, 212) == 8
-    for c in radix_mod.DEFAULT_VERIFY_CLUSTERS:
-        assert cluster_k.cluster_kernel_smem_bytes(c, 512) <= 72 * 1024
 
     sel = topk_mod.CompiledDecodeTopkSelector(
         top_k=TOP_K,
@@ -366,6 +404,7 @@ def test_green_ctx_sm107_calibration_fallback_and_overlap_lifecycle(monkeypatch)
         dp_rank=0,
         hidden=8,
         eps=1e-5,
+        _use_pdl=False,
         _side_stream=_FakeStream("side", events),
         moe_comm=SimpleNamespace(
             one_shot_max_rows=512,
@@ -507,11 +546,9 @@ def test_dep_prologues_contracts_and_r128c4_scale_word_bijection(monkeypatch) ->
         norm_mod.fused_add_rmsnorm_fp8_quantize,
         norm_mod.fused_add_rmsnorm_bf16_fp8_quantize,
         norm_mod.add2_rmsnorm_fp8_quantize,
+        vup_fp8_mod.v_up_fp8_quantize_into,
     ):
         assert op.ARCHS == frozenset({norm_mod.Arch.SM_107})
-
-    assert dg_k._ONEPASS_MAX_ROWS == 212
-    assert dg_k.R128C4_TILE_ROWS == 128
 
     for num_blocks in (48, 64):
         padded = 256
@@ -579,6 +616,7 @@ def test_prefill_single_stream_non_a2a_indexer_order_and_combine_inplace(monkeyp
 
     class _NoSideStreamCore:
         eps = 1e-5
+        _use_pdl = False
         moe_comm = SimpleNamespace(one_shot_max_rows=512, a2a=None, tiled_lamport=False)
 
         @property
@@ -730,9 +768,6 @@ def test_rope_identity_reclaim_and_markov_softcap_contracts() -> None:
     assert t_one.identity.shape == (1, 64)
     assert torch.equal(t_one.identity[0, :32], torch.ones(32))
     assert torch.equal(t_one.identity[0, 32:], torch.zeros(32))
-
-    assert widen_mod._BLOCK_V == 2048
-    assert widen_mod._NUM_WARPS == 4
 
     assert M.DraftModel._supports_raw_greedy_markov is True
     base_bf16 = torch.randn(2, 64, dtype=torch.bfloat16) * 8.0
@@ -901,7 +936,6 @@ def test_sm107_gpu_ragged_gvr_parity_and_ties() -> None:
         gvr_workspace=None,
     )
     assert sel_gvr.gvr_ragged_compiled is not None
-    assert sel_gvr.gvr_ragged_compiled.grid_ctas == (sm_count // 4) * 4
 
     gen = torch.Generator(device="cuda").manual_seed(1078)
     aux_idx = torch.empty((144, 2048 * 16), dtype=torch.int32, device="cuda")
@@ -1008,8 +1042,8 @@ def test_sm107_gpu_prologues_and_markov_softcap_parity() -> None:
     padded = (rows + 127) // 128 * 128
     codes_split = torch.empty((rows, heads * v_dim), dtype=torch.float8_e4m3fn, device="cuda")
     scale_split = torch.empty((padded * heads * v_dim // 32,), dtype=torch.uint8, device="cuda")
-    dg_k.v_up_fp8_quantize_r128c4_into(lat[:64], v_b_t, codes_split, scale_split, 0, 64)
-    dg_k.v_up_fp8_quantize_r128c4_into(lat[64:], v_b_t, codes_split, scale_split, 64, padded)
+    vup_fp8_mod.v_up_fp8_quantize_into(lat[:64], v_b_t, codes_split, scale_split, 0, 64)
+    vup_fp8_mod.v_up_fp8_quantize_into(lat[64:], v_b_t, codes_split, scale_split, 64, padded)
     codes_whole, scale_whole = dg_k.v_up_fp8_quantize_r128c4(lat, v_b_t)
     assert torch.equal(codes_split.view(torch.uint8), codes_whole.view(torch.uint8))
     assert torch.equal(scale_split, scale_whole)

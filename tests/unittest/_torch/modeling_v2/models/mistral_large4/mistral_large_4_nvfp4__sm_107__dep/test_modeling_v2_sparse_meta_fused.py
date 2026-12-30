@@ -11,7 +11,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.sparse import offload as offload_mod
 from tensorrt_llm._torch.attention.backends.sparse import offload_kernels as offload_kernels_mod
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.kernels._sparse_meta_fused import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.cache.sparse_meta_fused import (  # noqa: E501
     fused_remap_verify_slots_group,
     fused_select_sparse_history_units,
 )
@@ -32,6 +32,99 @@ _requires_sm107_sparse = pytest.mark.skipif(
     not _IS_SM107 or not _HAS_SPARSE_OFFLOAD_RUNTIME,
     reason="requires VR200/SM107 and sparse KV offload runtime helpers",
 )
+
+
+@pytest.mark.cpu_only
+def test_sparse_meta_op_wrapper_contracts() -> None:
+    """Both sparse metadata ops expose stateless OpWrapper contracts (ARCHS, CELLS, reference, is_valid)."""
+    assert fused_remap_verify_slots_group.ARCHS
+    assert fused_select_sparse_history_units.ARCHS
+    assert len(fused_remap_verify_slots_group.CELLS) >= 1
+    assert len(fused_select_sparse_history_units.CELLS) >= 1
+
+    num_rows, batch, q_len, topk, max_inf = 4, 2, 4, 16, 4
+    fetched = torch.arange(num_rows * q_len * topk, dtype=torch.int32).view(num_rows, q_len * topk)
+    in_flight = torch.full((num_rows, max_inf), 9000, dtype=torch.int32)
+    batch_rows = torch.tensor([1, -1], dtype=torch.int32)
+    history_lengths = torch.tensor([10, 20, 30, 40], dtype=torch.int32)
+    topk_indices = torch.full((batch, q_len, topk), -1, dtype=torch.int32)
+    topk_indices[0, 0, 0] = 5
+    topk_indices[0, 0, 1] = 20
+    remap = torch.zeros((batch, q_len, topk), dtype=torch.int32)
+    out_group = torch.full((2, batch * q_len, topk), -99, dtype=torch.int32)
+    ref_out = torch.full_like(out_group, -99)
+    offsets = (0, 1000)
+
+    fused_remap_verify_slots_group.is_valid(
+        fetched,
+        in_flight,
+        batch_rows,
+        history_lengths,
+        topk_indices,
+        remap,
+        out_group,
+        offsets,
+        unit_tokens=1,
+    )
+    fused_remap_verify_slots_group(
+        fetched,
+        in_flight,
+        batch_rows,
+        history_lengths,
+        topk_indices,
+        remap,
+        out_group,
+        offsets,
+        unit_tokens=1,
+    )
+    ref_out = fused_remap_verify_slots_group.reference(
+        fetched,
+        in_flight,
+        batch_rows,
+        history_lengths,
+        topk_indices,
+        remap,
+        ref_out,
+        offsets,
+        unit_tokens=1,
+    )
+    assert torch.equal(out_group, ref_out)
+
+    with pytest.raises(ValueError, match="out_group_slots shape"):
+        fused_remap_verify_slots_group.is_valid(
+            fetched,
+            in_flight,
+            batch_rows,
+            history_lengths,
+            topk_indices,
+            remap,
+            out_group,
+            (0, 1, 2, 3),
+            unit_tokens=1,
+        )
+
+    sel_topk = torch.tensor([[0, 5, 99, -1]], dtype=torch.int32)
+    req_idx = torch.tensor([0], dtype=torch.int32)
+    sel_rows = torch.tensor([1, -1], dtype=torch.int32)
+    active = torch.tensor([1], dtype=torch.int32)
+    ulens = torch.tensor([10], dtype=torch.int32)
+    hlens = torch.tensor([10, 8], dtype=torch.int32)
+    sel_out = torch.zeros((2, 4), dtype=torch.int32)
+    sel_ref = torch.zeros_like(sel_out)
+    fused_select_sparse_history_units.is_valid(
+        sel_topk, req_idx, sel_rows, active, ulens, hlens, sel_out, unit_tokens=1
+    )
+    fused_select_sparse_history_units(
+        sel_topk, req_idx, sel_rows, active, ulens, hlens, sel_out, unit_tokens=1
+    )
+    sel_ref = fused_select_sparse_history_units.reference(
+        sel_topk, req_idx, sel_rows, active, ulens, hlens, sel_ref, unit_tokens=1
+    )
+    assert torch.equal(sel_out, sel_ref)
+    with pytest.raises(ValueError, match="unit_tokens"):
+        fused_select_sparse_history_units.is_valid(
+            sel_topk, req_idx, sel_rows, active, ulens, hlens, sel_out, unit_tokens=0
+        )
 
 
 @pytest.mark.cpu_only

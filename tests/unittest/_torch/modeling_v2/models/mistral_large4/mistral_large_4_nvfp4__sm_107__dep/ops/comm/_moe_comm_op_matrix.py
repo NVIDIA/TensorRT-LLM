@@ -155,13 +155,44 @@ def _check_dispatch(counts, seed: int, bits: bool = False, local_experts: int = 
             _bitwise(o, r, f"lamport_moe_dispatch {counts}")
 
 
-def _check_combine(counts, seed: int, *, norm: bool, bits: bool = False) -> None:
+def _check_combine(
+    counts,
+    seed: int,
+    *,
+    norm: bool,
+    bits: bool = False,
+    local_experts: int = 0,
+) -> None:
     partial, shared, residual = _combine_inputs(counts, seed, RANK, bits=bits)
     w = _norm_weight(seed) if norm else None
     res_in = residual.clone() if norm else None
-    out = combine(partial, shared, residual if norm else None, w, 1e-5, counts, WS)
+    sparse_ids = None
+    if local_experts > 0:
+        per_rank_ids = [_dispatch_inputs(counts[r], seed, r)[2] for r in range(WORLD)]
+        sparse_ids = torch.cat(per_rank_ids, dim=0)
+    out = combine(
+        partial,
+        shared,
+        residual if norm else None,
+        w,
+        1e-5,
+        counts,
+        WS,
+        sparse_ids=sparse_ids,
+        local_experts=local_experts,
+    )
     partials = [_combine_inputs(counts, seed, r, bits=bits)[0] for r in range(WORLD)]
-    ref, ref_res = combine.reference(partials, shared, res_in, w, 1e-5, counts, WS)
+    ref, ref_res = combine.reference(
+        partials,
+        shared,
+        res_in,
+        w,
+        1e-5,
+        counts,
+        WS,
+        sparse_ids=sparse_ids,
+        local_experts=local_experts,
+    )
     if norm:
         _bitwise(residual, ref_res, f"lamport_moe_combine {counts} residual")
         _within_one_ulp(out, ref, f"lamport_moe_combine {counts} norm")
@@ -228,6 +259,7 @@ def check_one_shot_eager_cells() -> None:
             cell.seed_base(),
             norm=cell.spec["norm"],
             bits=cell.spec.get("payload") == "bits",
+            local_experts=int(cell.spec.get("local_experts", 0)),
         )
         DRIVEN[cell.why] = 1
 
@@ -235,21 +267,24 @@ def check_one_shot_eager_cells() -> None:
 def check_one_shot_graph_cells() -> None:
     d_cells = [c for c in _cells(dispatch) if c.spec.get("graph")]
     c_cells = {c.spec["counts"]: c for c in _cells(combine) if c.spec.get("graph")}
-    for cell in d_cells:
+    for idx, cell in enumerate(d_cells):
         counts = cell.spec["counts"]
         sites = cell.spec["sites"]
         w = _norm_weight(cell.seed_base())
         d_in = [_dispatch_inputs(counts[RANK], 10 + s, RANK) for s in range(sites)]
         c_in = [_combine_inputs(counts, 10 + s, RANK) for s in range(sites)]
-        dispatch(*d_in[0], counts, WS)
-        combine(c_in[0][0], c_in[0][1], c_in[0][2].clone(), w, 1e-5, counts, WS)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            d_out = [dispatch(*d_in[s], counts, WS) for s in range(sites)]
-            c_out = [
-                combine(c_in[s][0], c_in[s][1], c_in[s][2], w, 1e-5, counts, WS)
-                for s in range(sites)
-            ]
+        if idx == 0:
+            dispatch(*d_in[0], counts, WS)
+            combine(c_in[0][0], c_in[0][1], c_in[0][2].clone(), w, 1e-5, counts, WS)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                d_out = [dispatch(*d_in[s], counts, WS) for s in range(sites)]
+                c_out = [
+                    combine(c_in[s][0], c_in[s][1], c_in[s][2], w, 1e-5, counts, WS)
+                    for s in range(sites)
+                ]
+        else:
+            graph = None
         for r_idx in range(REPLAYS):
             seed = cell.seed_base() + 1000 * (r_idx + 1)
             for s in range(sites):
@@ -258,7 +293,14 @@ def check_one_shot_graph_cells() -> None:
                 for dst, src in zip(c_in[s], _combine_inputs(counts, seed + s, RANK)):
                     dst.copy_(src)
             res_in = [c[2].clone() for c in c_in]
-            graph.replay()
+            if graph is not None:
+                graph.replay()
+            else:
+                d_out = [dispatch(*d_in[s], counts, WS) for s in range(sites)]
+                c_out = [
+                    combine(c_in[s][0], c_in[s][1], c_in[s][2], w, 1e-5, counts, WS)
+                    for s in range(sites)
+                ]
             for s in range(sites):
                 every = [_dispatch_inputs(counts[r], seed + s, r) for r in range(WORLD)]
                 for o, r in zip(d_out[s], dispatch.reference(every, counts, WS)):

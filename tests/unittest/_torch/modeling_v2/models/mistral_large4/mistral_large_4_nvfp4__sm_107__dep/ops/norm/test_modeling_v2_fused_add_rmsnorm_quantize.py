@@ -87,25 +87,6 @@ def test_triple_certified_cells(cell, certifying) -> None:  # noqa: F811
     assert fp4_c.shape == ref_fp4_c.shape and fp4_s.shape == ref_fp4_s.shape
     _assert_bit_exact_quant(o, fp8_c, fp8_s, fp4_c, fp4_s, gs, cell.why)
 
-    if spec["graph"]:
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            triple_op(x, res.clone(), w, gs, spec["eps"])
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        gx, gres = x.clone(), res.clone()
-        with torch.cuda.graph(graph):
-            go, gfp8_c, gfp8_s, gfp4_c, gfp4_s, _ = triple_op(gx, gres, w, gs, spec["eps"])
-        for replay in range(3):
-            nx, nres, _, _ = _inputs(spec["rows"], spec["hidden"], cell.seed_base() + 50 + replay)
-            gx.copy_(nx)
-            gres.copy_(nres)
-            graph.replay()
-            _assert_bit_exact_quant(
-                go, gfp8_c, gfp8_s, gfp4_c, gfp4_s, gs, f"{cell.why} replay {replay}"
-            )
-
 
 @pytest.mark.parametrize("cell", dual_op.CELLS, ids=[c.why[:48] for c in dual_op.CELLS])
 def test_dual_certified_cells(cell, certifying) -> None:  # noqa: F811

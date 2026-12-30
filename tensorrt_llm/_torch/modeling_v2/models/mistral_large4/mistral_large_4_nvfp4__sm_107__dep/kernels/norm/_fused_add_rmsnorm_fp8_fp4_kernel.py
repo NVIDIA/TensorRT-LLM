@@ -1,8 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# MV2-EXCEPTION(kernel): SM107 Rubin R128c4 uint8 UE8M0 + 212-SM launch-tuned variant of
-# the fused residual-add + RMSNorm + FP8/NVFP4 prologue kernel (distinct from SM103's
-# DeepGEMM MN-major int32 scale layout and 152-SM threshold).
 """Fused Triton residual-add + RMSNorm + SM107 R128c4 FP8 UE8M0 (+ NVFP4 E2M1/E4M3) quantize kernels.
 
 Produces in one pass over ``(x, residual, weight)``:
@@ -23,7 +20,6 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (
     R128C4_TILE_ROWS,
     quantize_k128_ue8m0_exponents,
@@ -316,7 +312,7 @@ def fused_add_rmsnorm_quantize_launch(
     gscale: torch.Tensor | None = None,
     write_bf16: bool = True,
     write_fp4: bool = True,
-    use_pdl: bool | None = None,
+    use_pdl: bool = True,
 ) -> tuple[
     torch.Tensor | None,
     torch.Tensor,
@@ -351,7 +347,7 @@ def fused_add_rmsnorm_quantize_launch(
     fp4_scales_arg = fp4_scales if write_fp4 else fp8_codes
 
     if rows:
-        pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
+        pdl = bool(use_pdl)
         aligned = (x.stride(0) % 8 == 0) and (residual.stride(0) % 8 == 0)
         if rows > _ONEPASS_MAX_ROWS and n % _TILED_BLOCK_C == 0:
             fused_add_rmsnorm_quantize_tiled_kernel[(padded,)](
@@ -561,7 +557,7 @@ def add2_rmsnorm_quantize_launch(
     eps: float,
     *,
     emit_fp8: bool = True,
-    use_pdl: bool | None = None,
+    use_pdl: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
     """Launch fused ``residual += bf16(routed + shared)`` + RMSNorm (+ optional R128c4 FP8).
 
@@ -584,7 +580,7 @@ def add2_rmsnorm_quantize_launch(
 
     grid_rows = padded if emit_fp8 else rows
     if grid_rows:
-        pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
+        pdl = bool(use_pdl)
         aligned = (
             (routed.stride(0) % 8 == 0)
             and (shared.stride(0) % 8 == 0)

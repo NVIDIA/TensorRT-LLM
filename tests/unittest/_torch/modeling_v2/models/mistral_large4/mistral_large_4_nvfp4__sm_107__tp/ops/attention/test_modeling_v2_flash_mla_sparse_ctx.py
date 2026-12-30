@@ -15,6 +15,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.attention.flash_mla_sparse_ctx import (  # noqa: E501
     flash_mla_sparse_ctx as op,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
+    build as build_mla_decode,
+)
 
 __extra_import_path__ = ["../../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
@@ -73,22 +76,32 @@ def test_flash_mla_sparse_ctx_tp_cells(cell, certifying) -> None:  # noqa: F811
     req_idx = torch.cat(
         [torch.full((n,), r, dtype=torch.int32, device=dev) for r, n in enumerate(new_lens)]
     )
+    direct_decode = bool(spec.get("direct_decode", False))
     pos = torch.cat([torch.arange(c, c + n, device=dev) for c, n in contexts])
     tc = pos.numel()
-    q = torch.zeros(tc, _FLASH_HEADS, _LAT_DIM, dtype=torch.bfloat16, device=dev)
-    q[:, :heads] = (torch.randn(tc, heads, _LAT_DIM, generator=g, device=dev) * 0.1).to(
-        torch.bfloat16
-    )
+    if direct_decode:
+        q = (torch.randn(tc, heads, _LAT_DIM, generator=g, device=dev) * 0.1).to(torch.bfloat16)
+    else:
+        q = torch.zeros(tc, _FLASH_HEADS, _LAT_DIM, dtype=torch.bfloat16, device=dev)
+        q[:, :heads] = (torch.randn(tc, heads, _LAT_DIM, generator=g, device=dev) * 0.1).to(
+            torch.bfloat16
+        )
     sel = _selections(pos, g)
     lat_out = torch.empty(tc, heads, _NOPE, dtype=torch.bfloat16, device=dev)
 
     cu_kv = torch.tensor([0, *kv_lens], dtype=torch.int64, device=dev).cumsum(0)
     cu_kv_host = cu_kv.cpu().tolist()
     step = dict(num_contexts=len(contexts), cu_ctx_kv=cu_kv, host_cu_ctx_kv=cu_kv_host)
-    target = M.PrefillTarget.__new__(M.PrefillTarget)
-    target.core = SimpleNamespace(ctx_workspace_rows=held, lat_dim=_LAT_DIM)
-    target._ws_buf = None
-    ctx = target._ctx_workspace(step, tc, dev)
+    mla_decode = (
+        build_mla_decode(torch.cuda.current_device(), num_heads=heads) if direct_decode else None
+    )
+    if direct_decode:
+        ctx = SimpleNamespace(ws_buf=None, sub_batches=[(0, tc)], sched={}, direct_decode=True)
+    else:
+        target = M.PrefillTarget.__new__(M.PrefillTarget)
+        target.core = SimpleNamespace(ctx_workspace_rows=held, lat_dim=_LAT_DIM)
+        target._ws_buf = None
+        ctx = target._ctx_workspace(step, tc, dev)
 
     got = op(
         q,
@@ -106,6 +119,7 @@ def test_flash_mla_sparse_ctx_tp_cells(cell, certifying) -> None:  # noqa: F811
         tokens_per_block=_TPB,
         stride_factor=_OWNERS * _TPB,
         idx_topk=_TOPK,
+        mla_decode=mla_decode,
     )
     assert got is lat_out
     sample = torch.randperm(tc, generator=g, device=dev)[:64]
@@ -125,6 +139,7 @@ def test_flash_mla_sparse_ctx_tp_cells(cell, certifying) -> None:  # noqa: F811
         tokens_per_block=_TPB,
         stride_factor=_OWNERS * _TPB,
         idx_topk=_TOPK,
+        mla_decode=mla_decode,
     )
     rel = float((got[sample].float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12))
     assert rel < 1e-2, rel

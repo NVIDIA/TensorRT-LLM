@@ -63,6 +63,18 @@ class LamportMoeCombine(OpWrapper):
             why="dep8 two-node eager ragged counts with fused residual and RMSNorm",
             spec=dict(_ML4_DEP8, counts=(512, 1, 16, 257, 1, 40, 300, 3), norm=True),
         ),
+        Cell(
+            why="dep4 sparse combine skipping zero-hit peer rows (local_experts=32, topk=4)",
+            spec=dict(_ML4_DEP4, counts=(64,) * 4, norm=True, local_experts=32, topk=4),
+        ),
+        Cell(
+            why="dep8 two-node sparse combine skipping zero-hit peer rows (local_experts=16, topk=4)",
+            spec=dict(_ML4_DEP8, counts=(32,) * 8, norm=True, local_experts=16, topk=4),
+        ),
+        Cell(
+            why="dep4 multi-round tiled combine past workspace.max_rows=512 with trailing ack sync",
+            spec=dict(_ML4_DEP4, counts=(600, 16, 128, 513), norm=False),
+        ),
     )
 
     note = """
@@ -146,20 +158,32 @@ class LamportMoeCombine(OpWrapper):
         eps: float,
         counts: Sequence[int],
         workspace: MoeCommWorkspace,
+        *,
+        sparse_ids: Optional[torch.Tensor] = None,
+        local_experts: int = 0,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """``(out, new_residual)``: ``new_residual`` None without ``residual``, which is not
         modified.
 
         ``partials`` is every rank's partial in rank order (the collective exception to mirroring
         ``__call__``). The sum is fp32 in rank order over this rank's rows, every -0.0 a peer
-        sends taken as +0.0; the norm is fp64 and rounds once."""
+        sends taken as +0.0; when ``sparse_ids`` and ``local_experts > 0`` are provided, a peer's
+        contribution is included only for rows routing at least one expert into that peer's
+        ``[p * local_experts, (p + 1) * local_experts)`` window. The norm is fp64 and rounds once."""
         lo = sum(counts[: workspace.rank])
         hi = lo + counts[workspace.rank]
+        use_sparse = sparse_ids is not None and local_experts > 0
+        own_ids = sparse_ids[lo:hi] if use_sparse else None
         acc = torch.zeros(shared.shape, dtype=torch.float32, device=shared.device)
         for p, part in enumerate(partials):
             block = part[lo:hi].float()
             if p != workspace.rank:
                 block = torch.where(block == 0, torch.zeros_like(block), block)
+            if use_sparse:
+                lo_e = p * local_experts
+                hi_e = lo_e + local_experts
+                hit = ((own_ids >= lo_e) & (own_ids < hi_e)).any(dim=-1, keepdim=True)
+                block = torch.where(hit, block, torch.zeros_like(block))
             acc += block
         mlp = (acc.to(torch.bfloat16).float() + shared.float()).to(torch.bfloat16)
         if residual is None:
@@ -182,7 +206,6 @@ class LamportMoeCombine(OpWrapper):
         sparse_ids: Optional[torch.Tensor] = None,
         local_experts: int = 0,
     ) -> None:
-        del sparse_ids, local_experts
         assert len(counts) == workspace.world <= _MAX_WORLD, (len(counts), workspace.world)
         assert max(counts) > 0, "at least one rank must combine a row"
         assert partial.shape == (sum(counts), workspace.hidden), (
@@ -197,6 +220,22 @@ class LamportMoeCombine(OpWrapper):
             assert workspace.region_words > workspace.ack_off, (
                 f"tiled/zero-row Lamport combine needs trailing ack words "
                 f"(region={workspace.region_words}, ack_off={workspace.ack_off})"
+            )
+        assert local_experts >= 0, f"local_experts must be non-negative, got {local_experts}"
+        if sparse_ids is not None or local_experts > 0:
+            assert sparse_ids is not None and local_experts > 0, (
+                "sparse_ids and positive local_experts must be passed together"
+            )
+            assert (
+                sparse_ids.dim() == 2
+                and sparse_ids.shape[0] == sum(counts)
+                and sparse_ids.shape[1] > 0
+                and sparse_ids.dtype == torch.int32
+                and sparse_ids.device == partial.device
+                and sparse_ids.is_contiguous()
+            ), (
+                f"sparse_ids must be contiguous int32 [{sum(counts)}, topk] on {partial.device}, "
+                f"got {sparse_ids.dtype} {tuple(sparse_ids.shape)} on {sparse_ids.device}"
             )
         assert (residual is None) == (norm_weight is None), "residual and norm_weight go together"
         if residual is not None:

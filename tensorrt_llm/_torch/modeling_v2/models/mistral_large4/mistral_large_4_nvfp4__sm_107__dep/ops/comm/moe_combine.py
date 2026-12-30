@@ -27,10 +27,11 @@ def moe_combine_epilogue(
     eps: float,
     *,
     emit_fp8: bool = False,
+    use_pdl: bool = True,
 ):
     """Fused post-combine epilogue: ``residual += bf16(routed + shared)`` + RMSNorm (+ optional R128c4 FP8)."""
     o_bf16, fp8_codes, fp8_scale, _ = add2_rmsnorm_fp8_quantize(
-        routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8
+        routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8, use_pdl=use_pdl
     )
     if emit_fp8:
         return o_bf16, fp8_codes, fp8_scale
@@ -120,10 +121,21 @@ class MoeCombine(OpWrapper):
         counts: Sequence[int],
         comm: MoeCommHandle,
         hits: Optional[Sequence[torch.Tensor]] = None,
+        *,
+        sparse_ids: Optional[torch.Tensor] = None,
+        local_experts: int = 0,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         if use_one_shot(counts, comm):
             return lamport_moe_combine.reference(
-                partials, shared, residual, norm_weight, eps, counts, comm.lamport
+                partials,
+                shared,
+                residual,
+                norm_weight,
+                eps,
+                counts,
+                comm.lamport,
+                sparse_ids=sparse_ids,
+                local_experts=local_experts,
             )
         if comm.a2a is not None:
             assert hits is not None

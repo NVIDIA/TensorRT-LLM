@@ -10,13 +10,17 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
     v_up_fp8_quantize_r128c4_into,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.cute_dsl_fp8_block_scale_linear import (  # noqa: E501
     cute_dsl_fp8_block_scale_linear,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
+    E4M3_MAX,
+    UE8M0_BIAS,
+    block_exponents,
 )
 
 from ...kernels.gemm._mxfp8_quant_triton import SF_TILE_ROWS
@@ -33,6 +37,7 @@ __all__ = [
     "HIDDEN",
     "KV_LORA",
     "MlaVUpFp8BlockScaleLinear",
+    "MlaVUpFp8QuantizeInto",
     "SF_TILE_ROWS",
     "V_DIM",
     "mla_v_up_fp8_block_scale_linear",
@@ -41,16 +46,115 @@ __all__ = [
 ]
 
 
-def v_up_fp8_quantize_into(
-    lat: torch.Tensor,
-    v_b_t: torch.Tensor,
-    codes: torch.Tensor,
-    scale_u8: torch.Tensor,
-    row_offset: int,
-    scale_end: int,
-) -> None:
-    """Fused per-head MLA V-up and K128 R128c4 FP8 quantize into preallocated slices."""
-    v_up_fp8_quantize_r128c4_into(lat, v_b_t, codes, scale_u8, row_offset, scale_end)
+class MlaVUpFp8QuantizeInto(OpWrapper):
+    """Fused per-head MLA V-up and K128 R128c4 FP8 quantize into preallocated ``(codes, scale_u8)``."""
+
+    ARCHS = frozenset({Arch.SM_107})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="dep prefill V-up slice at row offset 0 with trailing R128c4 tile zeroing",
+            spec=dict(rows=192, slice_rows=192, row_offset=0, heads=HEADS, kv=KV_LORA, v=V_DIM),
+        ),
+        Cell(
+            why="dep prefill split V-up slices across non-aligned row offsets",
+            spec=dict(rows=300, slice_rows=100, row_offset=200, heads=HEADS, kv=KV_LORA, v=V_DIM),
+        ),
+    )
+
+    def __call__(
+        self,
+        lat: torch.Tensor,
+        v_b_t: torch.Tensor,
+        codes: torch.Tensor,
+        scale_u8: torch.Tensor,
+        row_offset: int,
+        scale_end: int,
+        *,
+        use_pdl: bool = True,
+    ) -> None:
+        v_up_fp8_quantize_r128c4_into(
+            lat, v_b_t, codes, scale_u8, row_offset, scale_end, use_pdl=use_pdl
+        )
+
+    def reference(
+        self,
+        lat: torch.Tensor,
+        v_b_t: torch.Tensor,
+        codes: torch.Tensor,
+        scale_u8: torch.Tensor,
+        row_offset: int,
+        scale_end: int,
+        *,
+        use_pdl: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del use_pdl
+        slice_rows, heads, _ = lat.shape
+        v = v_b_t.shape[2]
+        out_codes = codes.clone()
+        out_scale = scale_u8.clone()
+        padded = scale_u8.numel() // (heads * v // 32)
+        logical = (
+            out_scale.reshape(padded // SF_TILE_ROWS, heads, 32, 4, 4)
+            .permute(0, 3, 2, 1, 4)
+            .reshape(padded, heads, 4)
+            .clone()
+        )
+        if slice_rows > 0:
+            with true_fp32_matmul():
+                attn = torch.bmm(lat.transpose(0, 1).float(), v_b_t.float()).transpose(0, 1)
+            attn = attn.to(torch.bfloat16).reshape(slice_rows, heads * v)
+            e = block_exponents(attn)
+            s = torch.ldexp(torch.ones_like(e, dtype=torch.float64), e)
+            q = (attn.double() / s.repeat_interleave(128, dim=1)[:, : heads * v]).float()
+            out_codes[row_offset : row_offset + slice_rows] = q.clamp(-E4M3_MAX, E4M3_MAX).to(
+                torch.float8_e4m3fn
+            )
+            logical[row_offset : row_offset + slice_rows] = (
+                (e + UE8M0_BIAS).to(torch.uint8).unsqueeze(-1).expand(slice_rows, heads, 4)
+            )
+        if scale_end > row_offset + slice_rows:
+            logical[row_offset + slice_rows : scale_end].zero_()
+        repacked = (
+            logical.reshape(padded // SF_TILE_ROWS, 4, 32, heads, 4)
+            .permute(0, 3, 2, 1, 4)
+            .contiguous()
+            .reshape(-1)
+        )
+        return out_codes, repacked
+
+    def is_valid(
+        self,
+        lat: torch.Tensor,
+        v_b_t: torch.Tensor,
+        codes: torch.Tensor,
+        scale_u8: torch.Tensor,
+        row_offset: int,
+        scale_end: int,
+        *,
+        use_pdl: bool = True,
+    ) -> None:
+        del use_pdl
+        assert lat.dtype == torch.bfloat16 and lat.dim() == 3 and lat.stride(-1) == 1, (
+            f"lat must be 3-D bf16 with unit stride over the latent; got {lat.dtype}, "
+            f"{tuple(lat.shape)}, strides {tuple(lat.stride())}"
+        )
+        assert lat.shape[2] % 128 == 0, f"latent dim {lat.shape[2]} must be a multiple of 128"
+        assert v_b_t.dtype == torch.bfloat16 and v_b_t.shape[:2] == lat.shape[1:], (
+            f"v_b_t must be bf16 [heads, KV, V] matching lat; got {v_b_t.dtype} {tuple(v_b_t.shape)}"
+        )
+        assert v_b_t.shape[2] == 128, f"V dim must be 128, got {v_b_t.shape[2]}"
+        heads = lat.shape[1]
+        assert codes.dtype == torch.float8_e4m3fn and codes.dim() == 2 and codes.is_contiguous()
+        assert codes.shape[1] == heads * 128 and row_offset >= 0
+        assert row_offset + lat.shape[0] <= codes.shape[0]
+        assert scale_u8.dtype == torch.uint8 and scale_u8.dim() == 1 and scale_u8.is_contiguous()
+        padded = scale_u8.numel() // (heads * 4)
+        assert padded * heads * 4 == scale_u8.numel() and padded % SF_TILE_ROWS == 0
+        assert row_offset + lat.shape[0] <= scale_end <= padded
+
+
+v_up_fp8_quantize_into = MlaVUpFp8QuantizeInto()
 
 
 def _launch_config(rows: int) -> tuple[int, int, int, int]:
@@ -67,7 +171,9 @@ def _launch_config(rows: int) -> tuple[int, int, int, int]:
     return 64, 64, 8, 5
 
 
-def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def v_up_fp8_quantize(
+    lat: torch.Tensor, v_b_t: torch.Tensor, *, use_pdl: bool = True
+) -> tuple[torch.Tensor, torch.Tensor]:
     """``fp8_quantize_1x128_packed_ue8m0(bmm(lat, v_b_t) as [rows, heads * V])`` with the R128c4
     layout: e4m3 codes ``[rows, heads * V]`` and the uint8 R128c4 scale (each head's exponent in
     its four K32 slots, rows rounded up to 128, padding rows zero). ``lat`` is bf16
@@ -80,7 +186,7 @@ def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Ten
     if rows:
         block_m, block_k, warps, stages = _launch_config(rows)
         n_m_blocks = (rows + block_m - 1) // block_m
-        pdl = get_env_enable_pdl()
+        pdl = bool(use_pdl)
         v_up_fp8_quantize_kernel[(heads, n_m_blocks)](
             lat,
             lat.stride(0),
@@ -150,8 +256,10 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
         v_b_t: torch.Tensor,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
-        codes, scale = v_up_fp8_quantize(lat, v_b_t)
+        codes, scale = v_up_fp8_quantize(lat, v_b_t, use_pdl=use_pdl)
         return torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin(
             codes, weight, scale, weight_scale, fine_grained_m=True
         )
@@ -162,8 +270,11 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
         v_b_t: torch.Tensor,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         """The per-head product in fp32 rounded once to bf16, then the FP8 linear's reference."""
+        del use_pdl
         with true_fp32_matmul():
             attn = torch.bmm(lat.transpose(0, 1).float(), v_b_t.float()).transpose(0, 1)
         attn = attn.to(torch.bfloat16).reshape(lat.shape[0], -1)
@@ -175,7 +286,10 @@ class MlaVUpFp8BlockScaleLinear(OpWrapper):
         v_b_t: torch.Tensor,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         assert lat.dtype == torch.bfloat16 and lat.dim() == 3 and lat.stride(-1) == 1, (
             f"lat must be 3-D bf16 with unit stride over the latent; got {lat.dtype}, "
             f"{tuple(lat.shape)}, strides {tuple(lat.stride())}"
