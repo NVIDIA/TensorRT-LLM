@@ -2176,6 +2176,115 @@ def test_broadcaster_transports_complete_envelopes(
     assert translated.py_original_end_id is None
 
 
+def _broadcast_media_rank(case: str) -> tuple[bool, bool, bool, list[bool]]:
+    import base64
+    import os
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.distributed import MPIDist
+    from tensorrt_llm._torch.pyexecutor._media_broadcast import _MIN_BYTES, _Envelope
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+    comm = MPI.COMM_WORLD
+    dist = MPIDist(Mapping(world_size=comm.size, rank=comm.rank, tp_size=comm.size))
+    broadcaster = RequestBroadcaster(dist, SimpleNamespace(pause=nullcontext))
+    size = _MIN_BYTES - int(case == "small")
+    expected = torch.arange(size, dtype=torch.uint8)
+    items = []
+    if dist.rank == 0:
+        data = {
+            "image": {"values": expected.clone()},
+            "other": torch.ones(_MIN_BYTES, dtype=torch.uint8),
+        }
+        if case == "partial":
+            data["image"]["extra"] = expected.clone()
+        request = ExecutorRequest(
+            trtllm.Request(input_token_ids=[1], max_tokens=1),
+            PythonRequestInputs(multimodal_data=data),
+        )
+        items.append(RequestQueueItem(1, request, is_canceled_request=case == "cancel"))
+
+    files = []
+    calls = []
+    broadcast = dist.broadcast
+    delta = SimpleNamespace(prefix_len=5, tail_bytes=b"tail")
+
+    def capture(obj: object, root: int = 0) -> object:
+        if case == "failed" and isinstance(obj, _Envelope):
+            obj.requests[0].control_id = lambda: None
+        result = broadcast(obj, root=root)
+        calls.append(isinstance(result, _Envelope))
+        if isinstance(result, _Envelope) and comm.rank == 1 and case == "partial":
+            result.handles[-1].info["storage_size"] += 1
+        return result
+
+    dump = SharedTensorContainer.dump_to_dict
+
+    def record(container: SharedTensorContainer) -> dict:
+        info = dump(container)
+        files.append(b"/dev/shm" + base64.b64decode(info["storage_handle"]))
+        return info
+
+    with (
+        patch.object(dist, "broadcast", capture),
+        patch.object(SharedTensorContainer, "dump_to_dict", record),
+        (
+            patch.object(broadcaster, "_root_payloads", return_value=[*items, delta])
+            if case == "mixed"
+            else nullcontext()
+        ),
+        (
+            patch.object(SharedTensorContainer, "get_local_view", side_effect=ValueError)
+            if case == "view" and comm.rank == 1
+            else nullcontext()
+        ),
+    ):
+        if case == "failed":
+            with pytest.raises(RuntimeError, match="[Ss]erialization"):
+                broadcaster.broadcast(items)
+            received = []
+        else:
+            received = broadcaster.broadcast(items)
+    correct = isolated = True
+    if received:
+        data = received[0].request.inputs.multimodal_data
+        values = data["image"]["values"]
+        correct = (
+            torch.equal(values, expected)
+            and data["other"].eq(1).all().item()
+            and received[0].is_canceled_request == (case == "cancel")
+        )
+        if comm.rank == 1:
+            if case == "mixed":
+                correct &= received[1:] == [delta]
+            values.zero_()
+        comm.Barrier()
+        isolated = comm.rank == 1 or torch.equal(values, expected)
+    del received, items
+    gc.collect()
+    comm.Barrier()
+    clean = not any(os.path.exists(path) for path in files)
+    if comm.rank == 0:
+        correct &= len(files) == {"small": 0, "partial": 2}.get(case, 1) * (comm.size - 1)
+    return correct, isolated, clean, calls
+
+
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_local_media_broadcast(mpi_pool_executor) -> None:
+    """Exercise the real MPI transport and check each export before the next request."""
+    for case, expected in (
+        ("media", [True]),
+        ("mixed", [True]),
+        ("small", [False]),
+        ("partial", [True, False]),
+        ("view", [True, False]),
+        ("cancel", [True]),
+        ("failed", []),
+    ):
+        results = list(mpi_pool_executor.starmap(_broadcast_media_rank, [(case,)] * 2))
+        assert results == [(True, True, True, expected)] * 2, case
+
+
 def _owner_prompt_fetch_rank(prompts_to_owners: bool) -> list:
     """One rank of the attention-DP fetch: broadcast, wait/route, deliver prompts, merge."""
     from contextlib import nullcontext

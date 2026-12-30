@@ -16,13 +16,14 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from tensorrt_llm._utils import nvtx_range
+from tensorrt_llm._utils import mpi_world_size, nvtx_range
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.bindings.executor import Request
 from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.mapping import CpType
 
-from ..distributed import Distributed
+from ..distributed import Distributed, MPIDist
+from ._media_broadcast import _broadcast_media
 from .hang_detector import HangDetector
 from .llm_request import ExecutorRequest, LlmRequest, executor_request_to_llm_request
 from .sampler.penalties import has_occurrence_penalty
@@ -784,6 +785,12 @@ class RequestBroadcaster:
         payloads = self._root_payloads(new_requests) if self.dist.rank == 0 else new_requests
 
         if not self.dist.has_pp:
+            if (
+                type(self.dist) is MPIDist
+                and self.dist.tp_size == self.dist.world_size == mpi_world_size()
+                and self.dist.local_world_size == self.dist.world_size
+            ):
+                return _broadcast_media(self.dist, payloads)
             return self.dist.broadcast(payloads, root=0)
 
         # Broadcast within first PP stage before send/recv chain to other PP stages.

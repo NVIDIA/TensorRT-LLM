@@ -38,6 +38,19 @@ The model owns the `TensorLRUCache`; the executor owns request cleanup.
 Text-only requests do not need a Params aggregate. Live cache references and
 CUDA events stay in the executor rather than the cross-process payload.
 
+When the MPI world is one tensor-parallel group on one host, rank zero can
+broadcast shared memory handles for media and attached embeddings.
+This applies to plain contiguous CPU tensors of at least 4 MiB that use
+their full storage. Each receiver makes a private copy before it acknowledges
+the transfer. Rank zero keeps the storage until all ranks acknowledge.
+The request owns the private copies. No transport handle survives admission.
+
+Allow space in `/dev/shm` for the frontend inputs and the largest concurrent
+broadcast. Rank zero checks for enough free space to export each tensor.
+If export or import fails, rank zero logs one warning and broadcasts the
+original requests as bytes. GPU tensors and requests across hosts or
+pipeline stages keep their existing transport.
+
 The worker converts the processor-side `multimodal_input` to C++ fields and
 preserves it for resubmission and encoder responses. Persistent encoder
 caching lazily reconstructs a Python `MultimodalInput` per request. Selected
