@@ -58,7 +58,7 @@ class SlurmBenchmarkConfig:
     cpus_per_task: int | None = None
     exclude_nodes: str | None = None
     time_limit: str = "01:00:00"
-    job_name: str = "fmha-rule-bench"
+    job_name: str = "fmha-perf-bench"
     python_executable: str = "python3"
     mpi_mode: str | None = "none"
     strip_mpi_env: bool = True

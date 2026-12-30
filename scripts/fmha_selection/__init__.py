@@ -13,4 +13,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CLI tooling for FMHA selection rule extraction, validation, and incremental updates."""
+"""Tooling for automated FMHA kernel selection performance-table sync and agent dispatch."""

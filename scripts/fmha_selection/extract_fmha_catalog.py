@@ -33,7 +33,9 @@ from pathlib import Path
 from typing import Any
 
 FMHA_BACKEND_REL_DIR = Path("tensorrt_llm/_torch/attention/backends/fmha")
+PERF_TABLES_REL_DIR = FMHA_BACKEND_REL_DIR / "perf_tables"
 REGISTRY_REL_PATH = FMHA_BACKEND_REL_DIR / "registry.py"
+DEFAULT_FINGERPRINTS_REL_PATH = Path("scripts/fmha_selection/backend_fingerprints.json")
 
 SELECTION_METHOD_NAMES = frozenset(
     {
@@ -54,6 +56,7 @@ SELECTION_METHOD_NAMES = frozenset(
 CAPABILITY_ATTR_PREFIXES = ("supports_",)
 CAPABILITY_ATTR_NAMES = frozenset(
     {
+        "compile_cost",
         "pairs_with_whole_batch_context",
         "requires_uniform_generation_rows",
         "step_stats_field",
@@ -118,6 +121,7 @@ class FmhaLibraryRecord:
     in_default_libs: bool
     default_rank: int | None
     capabilities: dict[str, Any] = field(default_factory=dict)
+    compile_cost: str = "PREBUILT"
     phases_served: list[str] = field(default_factory=list)
     selection_symbols: dict[str, SymbolFingerprint] = field(default_factory=dict)
     native_cpp_sources: list[str] = field(default_factory=list)
@@ -282,6 +286,15 @@ def _extract_class_capabilities(
     return caps
 
 
+def _resolve_compile_cost(class_name: str, caps: dict[str, Any], base_classes: list[str]) -> str:
+    raw = caps.get("compile_cost")
+    if isinstance(raw, str) and raw:
+        return raw.rsplit(".", 1)[-1].upper()
+    if "PrimsTS" in class_name or any("PrimsTS" in base for base in base_classes):
+        return "SLOW_JIT"
+    return "PREBUILT"
+
+
 def extract_fmha_catalog(
     repo_root: Path,
     *,
@@ -311,6 +324,7 @@ def extract_fmha_catalog(
             bases = [ast.unparse(base) for base in stmt.bases]
             doc = (ast.get_docstring(stmt) or "").splitlines()[0] if ast.get_docstring(stmt) else ""
             caps = _extract_class_capabilities(stmt, constants)
+            compile_cost = _resolve_compile_cost(stmt.name, caps, bases)
             phases = _extract_phases(stmt)
 
             symbols: dict[str, SymbolFingerprint] = {}
@@ -336,6 +350,7 @@ def extract_fmha_catalog(
                 in_default_libs=lib_name in default_rank_map,
                 default_rank=default_rank_map.get(lib_name),
                 capabilities=caps,
+                compile_cost=compile_cost,
                 phases_served=phases,
                 selection_symbols=symbols,
                 native_cpp_sources=native_cpp,
@@ -454,6 +469,42 @@ def build_tracked_sources_snapshot(
     return tracked
 
 
+def build_backend_fingerprints(
+    repo_root: Path,
+    catalog: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a per-backend source fingerprint snapshot for drift detection."""
+    cat = catalog if catalog is not None else extract_fmha_catalog(repo_root)
+    backends: dict[str, dict[str, Any]] = {}
+    for lib_name, info in sorted(cat["libraries"].items()):
+        cpp_hashes: dict[str, str] = {}
+        for cpp_rel in info["native_cpp_sources"]:
+            cpp_path = repo_root / cpp_rel
+            if cpp_path.is_file():
+                cpp_hashes[cpp_rel] = file_sha256(cpp_path)
+        backends[lib_name] = {
+            "class_name": info["class_name"],
+            "file": info["file"],
+            "file_sha256": info["file_sha256"],
+            "compile_cost": info.get("compile_cost", "PREBUILT"),
+            "in_default_libs": bool(info.get("in_default_libs", False)),
+            "phases_served": list(info.get("phases_served", [])),
+            "selection_symbols": {
+                sym_name: sym_data["ast_sha256"]
+                for sym_name, sym_data in sorted(info.get("selection_symbols", {}).items())
+            },
+            "native_cpp_sha256": cpp_hashes,
+        }
+    return {
+        "schema_version": 1,
+        "registry_file": cat["registry_file"],
+        "registry_sha256": cat["registry_sha256"],
+        "default_fmha_libs": list(cat["default_fmha_libs"]),
+        "fmha_lib_groups": {k: list(v) for k, v in sorted(cat["fmha_lib_groups"].items())},
+        "backends": backends,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Extract static FMHA library metadata and selection constraints."
@@ -482,6 +533,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Emit only the tracked_sources JSON snapshot for the selected --libs.",
     )
     parser.add_argument(
+        "--fingerprints-only",
+        action="store_true",
+        help="Emit per-backend source fingerprint JSON for drift detection.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -493,7 +549,9 @@ def main(argv: list[str] | None = None) -> int:
     selected = [tok.strip() for tok in args.libs.split(",") if tok.strip()] if args.libs else None
     catalog = extract_fmha_catalog(repo_root, selected_libs=selected)
 
-    if args.tracked_sources_only:
+    if args.fingerprints_only:
+        output_text = json.dumps(build_backend_fingerprints(repo_root, catalog), indent=2) + "\n"
+    elif args.tracked_sources_only:
         target_libs = selected if selected is not None else list(catalog["libraries"].keys())
         output_text = (
             json.dumps(build_tracked_sources_snapshot(repo_root, catalog, target_libs), indent=2)
@@ -505,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         output_text = json.dumps(catalog, indent=2) + "\n"
 
     if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(output_text, encoding="utf-8")
     else:
         sys.stdout.write(output_text)

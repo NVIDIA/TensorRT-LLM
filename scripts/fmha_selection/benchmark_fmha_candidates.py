@@ -14,16 +14,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Targeted GPU microbenchmark harness for FMHA candidate libraries.
+"""Targeted GPU microbenchmark harness for FMHA candidate backends.
 
-Consumes a benchmark plan emitted by ``detect_fmha_changes.py --benchmark-plan-output``
-(or generated directly from an ``fmha_rules.json`` policy), isolates each candidate
-FMHA library via ``FmhaManager(attn, fmha_libs=[lib])``, and measures steady-state
-CUDA latency across shapes with optional binary-search crossover refinement.
+Consumes a Schema v2 benchmark plan emitted by
+``detect_fmha_changes.py --benchmark-plan-output``, isolates each candidate FMHA
+backend via ``FmhaManager(attn, fmha_libs=[lib])``, and measures steady-state CUDA
+latency across ``(batch_size, kv_len)`` grids with optional binary-search crossover
+refinement.
 
+Output ``benchmark_results.json`` follows the exact Schema v2 ``records[]`` contract
+consumed by ``update_perf_tables.py`` and ``FmhaPerfTableStore.ingest_benchmark_results()``.
 Hardcoded heuristic ``_is_perf_favorable`` gates are bypassed by default via
-``bypass_fmha_perf_gates()`` so optimized kernels can be measured below legacy
-batch floors while preserving all kernel correctness checks.
+``bypass_fmha_perf_gates()`` so optimized kernels can be measured across all shapes.
 """
 
 from __future__ import annotations
@@ -178,7 +180,9 @@ def measure_candidate_libraries_gpu(
 
     is_generation = phase == "generation"
     kv_dtype = torch.float8_e4m3fn if has_fp8_kv else torch.bfloat16
-    tokens_per_block = 64 if is_mla else 32
+    tokens_per_block = int(
+        sweep.get("tokens_per_block", 64 if is_mla else 32) or (64 if is_mla else 32)
+    )
     q_lora_rank = int(sweep.get("q_lora_rank", 1536))
     kv_lora_rank = int(sweep.get("kv_lora_rank", 512))
     qk_rope_head_dim = int(sweep.get("qk_rope_head_dim", 64))
@@ -190,8 +194,8 @@ def measure_candidate_libraries_gpu(
         if is_mla
         else int(sweep.get("num_kv_heads", max(1, num_heads // 4)))
     )
-
-    max_seq_len = kv_seq_len + seq_len_q + tokens_per_block
+    effective_seq_len_q = max(1, seq_len_q) if is_generation else kv_seq_len
+    max_seq_len = kv_seq_len + effective_seq_len_q + tokens_per_block
     blocks_per_req = (max_seq_len + tokens_per_block - 1) // tokens_per_block + 1
     max_tokens = max(blocks_per_req * tokens_per_block * batch_size, tokens_per_block * 16)
 
@@ -472,14 +476,22 @@ def run_benchmark_plan(
     use_cuda_graph: bool = True,
     bypass_perf_gates_override: bool | None = None,
 ) -> dict[str, Any]:
-    """Execute all benchmark plans and return structured latency measurements."""
+    """Execute all per-SM benchmark plans and return Schema v2 benchmark results."""
     env = gpu_env if gpu_env is not None else detect_gpu_environment()
     current_sm = env.get("sm_version")
     plans = plan_bundle.get("plans", [])
-    plan_results: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
+    skipped_plans: list[dict[str, Any]] = []
 
     for plan in plans:
-        target_sms = [int(s) for s in (plan.get("sm_versions") or [])]
+        raw_sms = plan.get("sm_versions")
+        if raw_sms:
+            target_sms = [int(s) for s in raw_sms]
+        elif plan.get("sm_version") is not None:
+            target_sms = [int(plan["sm_version"])]
+        else:
+            target_sms = []
+
         bypass = (
             bypass_perf_gates_override
             if bypass_perf_gates_override is not None
@@ -491,15 +503,12 @@ def run_benchmark_plan(
             and current_sm not in target_sms
             and not allow_sm_mismatch
         ):
-            plan_results.append(
+            skipped_plans.append(
                 {
-                    "rule_file": plan["rule_file"],
-                    "policy_name": plan.get("policy_name", ""),
-                    "model_target": plan.get("model_target"),
                     "status": "skipped_sm_mismatch",
                     "expected_sm_versions": target_sms,
                     "actual_sm_version": current_sm,
-                    "sweeps": [],
+                    "changed_backends": plan.get("changed_backends", []),
                 }
             )
             continue
@@ -523,9 +532,9 @@ def run_benchmark_plan(
                 use_cuda_graph=use_cuda_graph,
             )
 
-        sweep_outputs: list[dict[str, Any]] = []
         for sweep in plan.get("sweeps", []):
-            kv_lens = [int(v) for v in (sweep.get("kv_seq_lens") or [4096])]
+            raw_kv_lens = sweep.get("kv_lens") or sweep.get("kv_seq_lens") or [4096]
+            kv_lens = sorted({int(v) for v in raw_kv_lens})
             batch_sizes = sorted({int(v) for v in (sweep.get("batch_sizes") or [1, 8, 32, 64])})
             measurements_by_kv: dict[int, dict[int, dict[str, dict[str, Any]]]] = {}
 
@@ -534,8 +543,12 @@ def run_benchmark_plan(
                 for b in batch_sizes:
                     per_batch[b] = _measure(sweep, b, kv_len)
 
-                # Binary-search refinement around every adjacent winner crossover.
-                if refine_crossovers and max_refine_steps > 0:
+                # Binary-search refinement around adjacent winner crossovers when >=2 candidates run.
+                if (
+                    refine_crossovers
+                    and max_refine_steps > 0
+                    and len(sweep.get("candidate_libs", [])) > 1
+                ):
                     for _ in range(max_refine_steps):
                         sorted_bs = sorted(per_batch.keys())
                         new_points: list[int] = []
@@ -555,53 +568,90 @@ def run_benchmark_plan(
 
                 measurements_by_kv[kv_len] = per_batch
 
-            points = []
+            rec_sm = int(
+                current_sm
+                if current_sm is not None
+                else (sweep.get("sm_version") or (target_sms[0] if target_sms else 0))
+            )
+            phase = str(sweep["phase"]).strip().lower()
+            num_heads = int(sweep["num_heads"])
+            head_dim = int(sweep.get("head_dim", 128))
+            is_mla = bool(sweep.get("is_mla", False))
+            q_dtype = str(sweep.get("q_dtype", "bfloat16"))
+            output_dtype = str(sweep.get("output_dtype", q_dtype))
+            tokens_per_block = int(sweep.get("tokens_per_block", 64 if is_mla else 32))
+            num_kv_heads = int(
+                sweep.get("num_kv_heads", 1 if (is_mla and phase == "generation") else num_heads)
+            )
+            v_head_dim = int(sweep.get("v_head_dim", head_dim))
+            seq_len_q = 0 if phase == "context" else int(sweep.get("seq_len_q", 1))
+
             for kv_len in sorted(measurements_by_kv.keys()):
                 for b in sorted(measurements_by_kv[kv_len].keys()):
                     lib_res = measurements_by_kv[kv_len][b]
-                    points.append(
+                    candidates_payload: dict[str, dict[str, Any]] = {}
+                    for lib_name, stats in lib_res.items():
+                        supported = (
+                            stats.get("status") == "ok" and stats.get("median_us") is not None
+                        )
+                        entry: dict[str, Any] = {"supported": supported}
+                        if supported:
+                            entry["median_us"] = float(stats["median_us"])
+                            if "mean_us" in stats:
+                                entry["mean_us"] = float(stats["mean_us"])
+                            if "min_us" in stats:
+                                entry["min_us"] = float(stats["min_us"])
+                            if "p90_us" in stats:
+                                entry["p90_us"] = float(stats["p90_us"])
+                            if "std_us" in stats:
+                                entry["std_us"] = float(stats["std_us"])
+                            if "samples" in stats:
+                                entry["samples"] = int(stats["samples"])
+                        else:
+                            entry["reason"] = str(
+                                stats.get("reason", stats.get("status", "unsupported"))
+                            )
+                        candidates_payload[lib_name] = entry
+
+                    records.append(
                         {
+                            "sm_version": rec_sm,
+                            "is_mla": is_mla,
+                            "num_heads": num_heads,
+                            "num_kv_heads": num_kv_heads,
+                            "head_dim": head_dim,
+                            "v_head_dim": v_head_dim,
+                            "has_fp8_kv_cache": bool(sweep.get("has_fp8_kv_cache", False)),
+                            "has_fp4_kv_cache": bool(sweep.get("has_fp4_kv_cache", False)),
+                            "q_dtype": q_dtype,
+                            "output_dtype": output_dtype,
+                            "tokens_per_block": tokens_per_block,
+                            "sparse_algorithm": str(sweep.get("sparse_algorithm", "")),
+                            "phase": phase,
+                            "seq_len_q": seq_len_q,
+                            "sliding_window": int(sweep.get("sliding_window", 0)),
+                            "has_sinks": bool(sweep.get("has_sinks", False)),
+                            "is_cross": bool(sweep.get("is_cross", False)),
+                            "is_chunked_prefill": bool(sweep.get("is_chunked_prefill", False)),
+                            "kv_replicas": int(sweep.get("kv_replicas", 1)),
                             "batch_size": b,
-                            "kv_seq_len": kv_len,
+                            "kv_len": kv_len,
                             "winner": _winner_from_lib_results(lib_res),
-                            "libraries": lib_res,
+                            "candidates": candidates_payload,
                         }
                     )
 
-            sweep_outputs.append(
-                {
-                    "phase": sweep["phase"],
-                    "is_mla": sweep.get("is_mla", False),
-                    "num_heads": sweep["num_heads"],
-                    "has_fp8_kv_cache": sweep.get("has_fp8_kv_cache", False),
-                    "seq_len_q": sweep["seq_len_q"],
-                    "candidate_libs": sweep["candidate_libs"],
-                    "existing_thresholds": sweep.get("existing_thresholds", []),
-                    "rule_ids": sweep.get("rule_ids", []),
-                    "points": points,
-                }
-            )
-
-        plan_results.append(
-            {
-                "rule_file": plan["rule_file"],
-                "policy_name": plan.get("policy_name", ""),
-                "model_target": plan.get("model_target"),
-                "status": "ok",
-                "expected_sm_versions": target_sms,
-                "actual_sm_version": current_sm,
-                "changed_libs": plan.get("changed_libs", []),
-                "bypass_perf_gates": bypass,
-                "sweeps": sweep_outputs,
-            }
-        )
-
     return {
-        "schema_version": 1,
-        "git_commit": _git_head_sha(repo_root),
-        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "gpu_environment": env,
-        "results": plan_results,
+        "schema_version": 2,
+        "metadata": {
+            "git_commit": _git_head_sha(repo_root),
+            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "sm_version": current_sm,
+            "gpu_name": env.get("gpu_name"),
+            "multi_processor_count": env.get("multi_processor_count"),
+        },
+        "skipped_plans": skipped_plans,
+        "records": records,
     }
 
 

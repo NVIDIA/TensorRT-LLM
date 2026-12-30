@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Install an opt-in local git hook that detects FMHA updates and triggers incremental rule sync."""
+"""Install an opt-in local git hook that detects FMHA updates and triggers perf-table sync."""
 
 from __future__ import annotations
 
@@ -23,9 +23,14 @@ import stat
 import subprocess
 from pathlib import Path
 
-from extract_fmha_catalog import find_repo_root
+if __package__:
+    from .extract_fmha_catalog import find_repo_root
+    from .trigger_perf_table_update import VALID_RUNNERS
+else:
+    from extract_fmha_catalog import find_repo_root
+    from trigger_perf_table_update import VALID_RUNNERS
 
-HOOK_MARKER = "# managed-by: fmha-selection-rule-sync"
+HOOK_MARKER = "# managed-by: fmha-selection-perf-table-sync"
 
 
 def _resolve_hooks_dir(repo_root: Path) -> Path:
@@ -47,12 +52,13 @@ def render_hook_script(runner: str, agent_cmd: str | None) -> str:
         f"{HOOK_MARKER}\n"
         "set -euo pipefail\n"
         'REPO_ROOT="$(git rev-parse --show-toplevel)"\n'
-        'python3 "$REPO_ROOT/scripts/fmha_selection/trigger_rule_update.py" '
+        'python3 "$REPO_ROOT/scripts/fmha_selection/trigger_perf_table_update.py" '
         f'--repo-root "$REPO_ROOT" --base HEAD~1 --head HEAD --runner {runner}{extra} || {{\n'
         "  rc=$?\n"
         '  if [ "$rc" -eq 2 ]; then\n'
-        '    echo "[fmha-rules] Stale FMHA selection rules detected. Run "\n'
-        '    echo "  scripts/fmha_selection/trigger_rule_update.py --runner devin"\n'
+        '    echo "[fmha-selection] FMHA backend update detected; perf tables may need sync."\n'
+        '    echo "  Run: python3 scripts/fmha_selection/trigger_perf_table_update.py '
+        '--base HEAD~1 --runner devin-cli"\n'
         "    exit 0\n"
         "  fi\n"
         '  exit "$rc"\n'
@@ -61,14 +67,14 @@ def render_hook_script(runner: str, agent_cmd: str | None) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Install local git hook for FMHA rule sync.")
-    parser.add_argument("--repo-root", type=Path, default=None)
-    parser.add_argument("--hook", choices=("post-commit", "pre-push"), default="post-commit")
-    parser.add_argument(
-        "--runner",
-        choices=("dry-run", "devin", "agent-flow", "command"),
-        default="dry-run",
+    parser = argparse.ArgumentParser(
+        description="Install local git hook for automatic FMHA perf-table sync detection."
     )
+    parser.add_argument("--repo-root", type=Path, default=None)
+    parser.add_argument(
+        "--hook", choices=("post-commit", "post-merge", "pre-push"), default="post-commit"
+    )
+    parser.add_argument("--runner", choices=VALID_RUNNERS, default="dry-run")
     parser.add_argument("--agent-cmd", type=str, default=None)
     parser.add_argument(
         "--force", action="store_true", help="Overwrite an existing non-managed hook."
@@ -89,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
 
     hook_path.write_text(render_hook_script(args.runner, args.agent_cmd), encoding="utf-8")
     hook_path.chmod(hook_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    print(f"Installed FMHA rule sync hook at {hook_path} (runner={args.runner}).")
+    print(f"Installed FMHA perf-table sync hook at {hook_path} (runner={args.runner}).")
     return 0
 
 
