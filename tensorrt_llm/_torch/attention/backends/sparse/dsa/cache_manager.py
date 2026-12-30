@@ -35,11 +35,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManagerConfig as KVCacheManagerConfigPy
 
-from ..offload import (
-    SPARSE_OFFLOAD_STATE_COPIES,
-    SparseOffloadCacheMixin,
-    SparseOffloadLayerDescriptor,
-)
+from ..offload import SparseOffloadCacheMixin, SparseOffloadLayerDescriptor
 from .params import DSAParams
 
 # A DSA selection names single tokens of the MLA latent.
@@ -1136,7 +1132,8 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
 
         Per Batch row and query token a request may feed a step, the page table
         holds a K and a V offset and the write slots one entry, and the attention
-        reads ``topk`` merged indices. Both metadata copies hold them.
+        reads ``topk`` merged indices. Each metadata holding the offload state
+        holds them too.
         """
         scratch = super().get_sparse_offload_scratch_bytes(config)
         if scratch:
@@ -1144,7 +1141,7 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             writer_entries = 3 * query_rows
             attn_index_entries = query_rows * self._sparse_offload_topk
             scratch += (
-                SPARSE_OFFLOAD_STATE_COPIES
+                self._sparse_offload_state_copies()
                 * (writer_entries + attn_index_entries)
                 * torch.int32.itemsize
             )

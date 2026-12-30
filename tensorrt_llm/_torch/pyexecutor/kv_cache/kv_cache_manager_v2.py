@@ -3274,6 +3274,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # copy; 0 without offload.
     _sparse_batch_buffer_bytes: int = 0
     _sparse_batch_staging_bytes: int = 0
+    # Whether the model runs decode CUDA graphs, whose attention metadata holds offload
+    # scratch of its own. On the class too, for instances tests build without __init__.
+    enable_cuda_graph: bool = True
     # The manager config offload is sized from, built once with a placeholder
     # device quota; None until offload sizing first asks for it.
     _offload_sizing_config: Optional[KVCacheManagerConfigPy] = None
@@ -3366,6 +3369,7 @@ class KVCacheManagerV2(BaseResourceManager):
         cold_page_codec_provider: Optional[object] = None,
         joint_kv_cache_reuse: bool = False,
         max_cuda_graph_batch_size: Optional[int] = None,
+        enable_cuda_graph: bool = True,
         layer_specs: Optional[Sequence[KVCacheLayerSpec]] = None,
         sparse_kv_offload_config: Optional[SparseKvCacheOffloadConfig] = None,
         shared_draft_block_width: Optional[int] = None,
@@ -3382,6 +3386,9 @@ class KVCacheManagerV2(BaseResourceManager):
         """Initialize the V2 KV cache manager.
 
         Args:
+            enable_cuda_graph: Whether the model runs decode CUDA graphs, whose attention
+                metadata holds buffers of its own beside the eager metadata's. Sizing counts
+                those buffers only when it is True. Defaults to True.
             numa_local_pinned_buffers: Prefer the GPU's NUMA node for the standard
                 pinned host block table. Custom layouts control their own allocation.
                 Defaults to False.
@@ -3692,6 +3699,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._engine_max_seq_len = max_seq_len
         self.max_batch_size = max_batch_size
         self.max_cuda_graph_batch_size = max_cuda_graph_batch_size
+        self.enable_cuda_graph = enable_cuda_graph
         self.max_num_tokens = max_num_tokens
         self.kv_factor = 1 if kv_cache_type == CacheTypeCpp.SELFKONLY else 2
         from tensorrt_llm._torch.speculative import draft_prompt_lookahead, get_num_extra_kv_tokens

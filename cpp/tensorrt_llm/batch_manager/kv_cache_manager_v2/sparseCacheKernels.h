@@ -597,7 +597,8 @@ struct SparseHistoryAdvanceArgs
     int32_t* flushRanges;
 };
 
-//! Launch the history advance. One thread per row.
+//! Launch the history advance: one CTA, which checks a map against a shared-memory bitmap of
+//! the rows it has named, so the check costs one pass over the inputs.
 void launchSparseHistoryAdvance(SparseHistoryAdvanceArgs const& args, CUstream stream);
 
 //! Carry the staged histories into the array the resolves read, leaving a row alone where

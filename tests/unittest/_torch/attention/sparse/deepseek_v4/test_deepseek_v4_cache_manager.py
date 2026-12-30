@@ -4870,6 +4870,9 @@ def test_offload_scratch_counts_both_attention_metadata_copies() -> None:
     assert per_copy == 68_751_364
     # The eager attention metadata holds one, and the CUDA graph metadata share one.
     assert manager.get_sparse_offload_scratch_bytes(config) == 2 * per_copy
+    # Without CUDA graphs only the eager metadata holds one.
+    manager.enable_cuda_graph = False
+    assert manager.get_sparse_offload_scratch_bytes(config) == per_copy
 
     manager._enable_kv_cache_offload = False
     assert manager.get_sparse_offload_scratch_bytes(_v4_flash_offload_config(manager)) == 0

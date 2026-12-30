@@ -61,6 +61,16 @@ constexpr int kResolveThreadsNarrow = 256;
 constexpr int kResolveThreadsWide = 512;
 constexpr uint32_t kWarpSize = 32;
 constexpr int32_t kWarpsPerCopyCta = kThreads / static_cast<int>(kWarpSize);
+//! The history advance runs in one CTA of up to this many threads, so a step of this many
+//! members or fewer gives each thread one of them.
+constexpr int kAdvanceThreads = 1024;
+
+//! 32-bit words of the history advance's bitmap of the rows a map has named.
+__host__ __device__ constexpr int32_t advanceRowWords(int32_t numRows)
+{
+    return (numRows + static_cast<int32_t>(kWarpSize) - 1) / static_cast<int32_t>(kWarpSize);
+}
+
 //! kBadPageIndex as a plain int32, since device code cannot use the strong typedef.
 constexpr int32_t kBadPageIndexValue = kBadPageIndex.value();
 
@@ -1166,55 +1176,67 @@ __global__ __launch_bounds__(kThreads) void sparseFlushListKernel(SparseFlushLis
     gridDependencyRelease();
 }
 
-//! One thread per row. The ranges are written before the history they are derived from
-//! moves, and nothing else in the kernel reads either.
-__global__ __launch_bounds__(kThreads) void sparseHistoryAdvanceKernel(SparseHistoryAdvanceArgs args)
+//! One CTA, each thread taking every blockDim.x-th input. The ranges are written before the
+//! history they are derived from moves, and nothing else in the kernel reads either.
+//!
+//! The CTA holds one bit per row in shared memory, set by the input that names the row, so a
+//! map that names a row twice is caught in the one pass over it. Two threads would advance
+//! that row at once, and with one entry per member another member would not be advanced at
+//! all.
+__global__ __launch_bounds__(kAdvanceThreads) void sparseHistoryAdvanceKernel(SparseHistoryAdvanceArgs args)
 {
-    int32_t const input = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (input >= args.numInputs)
-    {
-        return;
-    }
-    int32_t const row = args.batchRows == nullptr ? input : args.batchRows[input];
-    KVCM2_SPARSE_REQUIRE(row >= 0 && row < args.numRows);
+    extern __shared__ uint32_t namedRows[];
     if (args.batchRows != nullptr)
     {
-        // Two threads would advance a row named twice at once, and with one entry per
-        // member another member would not be advanced at all.
-        for (int32_t earlier = 0; earlier < input; ++earlier)
+        for (int32_t word = static_cast<int32_t>(threadIdx.x); word < advanceRowWords(args.numRows);
+             word += static_cast<int32_t>(blockDim.x))
         {
-            KVCM2_SPARSE_REQUIRE(args.batchRows[earlier] != row);
+            namedRows[word] = 0U;
         }
+        __syncthreads();
     }
-    if (args.leases[row] == kNoSparseLease)
-    {
-        // A row the last publish left free. Row order gives it an entry that keeps nothing;
-        // a map names members only, so a free row in it stands where a member should.
-        KVCM2_SPARSE_REQUIRE(args.batchRows == nullptr);
-        return;
-    }
-    int32_t const history = args.historyTokens[row];
-    int32_t const advance = args.advance[input];
-    // Compared as a difference, so a count large enough to wrap the sum is caught too.
-    KVCM2_SPARSE_REQUIRE(advance >= 0 && advance <= args.capacityTokens[row] - history);
-    int32_t const advanced = history + advance;
 
-    for (int32_t lifeCycle = 0; lifeCycle < args.numLifeCycles; ++lifeCycle)
+    for (int32_t input = static_cast<int32_t>(threadIdx.x); input < args.numInputs;
+         input += static_cast<int32_t>(blockDim.x))
     {
-        int32_t const unitTokens = args.unitTokens[lifeCycle];
-        if (unitTokens == 0)
+        int32_t const row = args.batchRows == nullptr ? input : args.batchRows[input];
+        KVCM2_SPARSE_REQUIRE(row >= 0 && row < args.numRows);
+        if (args.batchRows != nullptr)
         {
+            uint32_t const bit = 1U << (static_cast<uint32_t>(row) % kWarpSize);
+            KVCM2_SPARSE_REQUIRE((atomicOr(&namedRows[static_cast<uint32_t>(row) / kWarpSize], bit) & bit) == 0U);
+        }
+        if (args.leases[row] == kNoSparseLease)
+        {
+            // A row the last publish left free. Row order gives it an entry that keeps
+            // nothing; a map names members only, so a free row in it stands where a member
+            // should.
+            KVCM2_SPARSE_REQUIRE(args.batchRows == nullptr);
             continue;
         }
-        auto* const ranges
-            = args.flushRanges + static_cast<ptrdiff_t>(kFlushRangeFields) * lifeCycle * args.numRows + row;
-        auto const field = [&](size_t index) -> int32_t& { return ranges[index * args.numRows]; };
-        field(kFlushFromUnit) = history / unitTokens;
-        field(kFlushToUnit) = advanced / unitTokens;
-        field(kFlushFromToken) = history;
-        field(kFlushToToken) = advanced;
+        int32_t const history = args.historyTokens[row];
+        int32_t const advance = args.advance[input];
+        // Compared as a difference, so a count large enough to wrap the sum is caught too.
+        KVCM2_SPARSE_REQUIRE(advance >= 0 && advance <= args.capacityTokens[row] - history);
+        int32_t const advanced = history + advance;
+
+        for (int32_t lifeCycle = 0; lifeCycle < args.numLifeCycles; ++lifeCycle)
+        {
+            int32_t const unitTokens = args.unitTokens[lifeCycle];
+            if (unitTokens == 0)
+            {
+                continue;
+            }
+            auto* const ranges
+                = args.flushRanges + static_cast<ptrdiff_t>(kFlushRangeFields) * lifeCycle * args.numRows + row;
+            auto const field = [&](size_t index) -> int32_t& { return ranges[index * args.numRows]; };
+            field(kFlushFromUnit) = history / unitTokens;
+            field(kFlushToUnit) = advanced / unitTokens;
+            field(kFlushFromToken) = history;
+            field(kFlushToToken) = advanced;
+        }
+        args.historyTokens[row] = advanced;
     }
-    args.historyTokens[row] = advanced;
 }
 
 //! One thread per row.
@@ -1280,19 +1302,26 @@ void launchSparseFlushList(SparseFlushListArgs const& args, CUstream stream)
 
 void launchSparseHistoryAdvance(SparseHistoryAdvanceArgs const& args, CUstream stream)
 {
-    TLLM_CHECK_WITH_INFO(args.numRows > 0 && args.numLifeCycles > 0,
-        "launchSparseHistoryAdvance: rows and life cycles must be positive");
+    TLLM_CHECK_WITH_INFO(args.numRows > 0 && args.numInputs > 0 && args.numLifeCycles > 0,
+        "launchSparseHistoryAdvance: rows, inputs and life cycles must be positive");
     TLLM_CHECK_WITH_INFO(args.leases != nullptr && args.advance != nullptr && args.historyTokens != nullptr
             && args.capacityTokens != nullptr && args.unitTokens != nullptr && args.flushRanges != nullptr,
         "launchSparseHistoryAdvance: every device array must be provided");
+    // The bitmap of named rows, which only a map needs. Within the dynamic shared memory every
+    // device grants without opting in, so a launch never needs an attribute set first.
+    size_t const sharedBytes
+        = args.batchRows == nullptr ? 0 : static_cast<size_t>(advanceRowWords(args.numRows)) * sizeof(uint32_t);
+    TLLM_CHECK_WITH_INFO(sharedBytes <= 48 * 1024,
+        "launchSparseHistoryAdvance: %d rows need more shared memory than one CTA has by default", args.numRows);
     // An error left by an earlier call is reported before the launch, so the check after it
     // speaks for this launch alone: the caller takes a throw there as an advance not queued.
     TLLM_CUDA_CHECK(cudaGetLastError());
     // Without a launch dependency of its own: it starts once everything ahead of it on the
     // stream has finished, which is what the watermark it moves needs, and the scan that
     // follows waits for it before reading the ranges.
-    dim3 const grid(static_cast<unsigned>((args.numInputs + kThreads - 1) / kThreads));
-    sparseHistoryAdvanceKernel<<<grid, kThreads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(args);
+    int32_t const warp = static_cast<int32_t>(kWarpSize);
+    int32_t const threads = std::min(kAdvanceThreads, (args.numInputs + warp - 1) / warp * warp);
+    sparseHistoryAdvanceKernel<<<1, threads, sharedBytes, reinterpret_cast<cudaStream_t>(stream)>>>(args);
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 

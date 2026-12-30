@@ -65,10 +65,6 @@ if TYPE_CHECKING:
 else:
     _OffloadBase = object
 
-# Attention metadata holding a SparseOffloadState: the eager one, and the CUDA
-# graph metadata, which share theirs through the graph buffer pool.
-SPARSE_OFFLOAD_STATE_COPIES = 2
-
 # With TLLM_SPARSE_OFFLOAD_DEBUG_ASSERT=1, every merge of fetched arena rows asserts on
 # the device that each live selection of a history or in-flight unit got a row. Read
 # at import, before any graph capture. A failed assertion makes the CUDA context
@@ -563,10 +559,19 @@ class SparseOffloadCacheMixin(_OffloadBase):
             max_resolvable_entries=sparse_resolve_max_cache_entries,
         )
 
+    def _sparse_offload_state_copies(self) -> int:
+        """Return how many attention metadata hold a SparseOffloadState.
+
+        The eager metadata holds one. With decode CUDA graphs, the graph metadata
+        holds one more, which every graph shares through the graph buffer pool.
+        """
+        return 2 if self.enable_cuda_graph else 1
+
     def get_sparse_offload_scratch_bytes(self, config: KVCacheManagerConfig) -> int:
         """Return the device bytes of the attention metadata's sparse offload state.
 
-        Counts a copy for the CUDA graph metadata even when graphs are off.
+        Counts one copy for each metadata that holds the state; see
+        ``_sparse_offload_state_copies``.
         """
         buffer_counts = {
             sum(buffer.is_sparse for buffer in layer.buffers)
@@ -575,7 +580,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
         }
         if not buffer_counts:
             return 0
-        return SPARSE_OFFLOAD_STATE_COPIES * SparseOffloadState.device_bytes(
+        return self._sparse_offload_state_copies() * SparseOffloadState.device_bytes(
             max_batch_size=self.max_batch_size,
             topk=self._sparse_offload_topk,
             max_in_flight_units=self._sparse_offload_max_in_flight_units(config),

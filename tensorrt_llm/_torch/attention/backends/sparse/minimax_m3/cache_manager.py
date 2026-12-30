@@ -72,11 +72,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     PageIndexMode,
 )
 
-from ..offload import (
-    SPARSE_OFFLOAD_STATE_COPIES,
-    SparseOffloadCacheMixin,
-    SparseOffloadLayerDescriptor,
-)
+from ..offload import SparseOffloadCacheMixin, SparseOffloadLayerDescriptor
 from .common import get_sparse_layer_ids
 
 if TYPE_CHECKING:
@@ -517,11 +513,11 @@ class MiniMaxM3SparseOffloadMixin(SparseOffloadCacheMixin):
         if not shared:
             return 0
         # Deduplicated per-head selections, write slots, request IDs, unit lengths,
-        # and the logical-block to arena-page table, for eager and graph metadata.
+        # and the logical-block to arena-page table, for each metadata holding the state.
         entries = self.max_batch_size * (
             self._sparse_offload_topk + 3 + self._get_max_blocks_per_seq(self.max_seq_len)
         )
-        return shared + SPARSE_OFFLOAD_STATE_COPIES * entries * torch.int32.itemsize
+        return shared + self._sparse_offload_state_copies() * entries * torch.int32.itemsize
 
 
 class MiniMaxM3KVCacheManagerV2(MiniMaxM3SparseOffloadMixin, KVCacheManagerV2):

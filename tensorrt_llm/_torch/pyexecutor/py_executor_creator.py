@@ -1933,6 +1933,7 @@ def _create_py_executor(
                                         0),
         skip_est=skip_est,
         profile_sparse_decode=profile_sparse_decode,
+        enable_cuda_graph=llm_args.cuda_graph_config is not None,
         is_disagg=is_disagg,
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)

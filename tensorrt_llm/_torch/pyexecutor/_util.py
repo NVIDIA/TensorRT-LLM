@@ -1364,6 +1364,9 @@ class KvCacheCreator:
     _encoder_profile_output: Optional[torch.Tensor] = None
     _encoder_transient_bytes: int = 0
     _profile_sparse_decode = False
+    # Whether the model runs decode CUDA graphs; the managers size the graph
+    # metadata's buffers only then.
+    _enable_cuda_graph = True
     # The model's standalone-drafter KV-cache opt-ins (``_draft_kv_opt_ins``);
     # none without a drafter.
     _draft_kv_opt_ins: types.MappingProxyType = types.MappingProxyType({})
@@ -1398,6 +1401,7 @@ class KvCacheCreator:
         skip_est: bool = False,
         profile_sparse_decode: bool = False,
         gen_preemption_headroom: int = 0,
+        enable_cuda_graph: bool = True,
     ):
         self._model_engine = model_engine
         # Per-creator, applied to the draft manager it builds only; only a
@@ -1425,6 +1429,7 @@ class KvCacheCreator:
         self._gen_preemption_headroom = gen_preemption_headroom
         self._net_max_seq_len = net_max_seq_len
         self._profile_sparse_decode = profile_sparse_decode
+        self._enable_cuda_graph = enable_cuda_graph
         # The decoder warmup builds its own generation dummies.
         self._dummy_reqs = [] if profile_sparse_decode else None
         self._mla_chunked_profile_length: int | None = None
@@ -2541,6 +2546,12 @@ class KvCacheCreator:
         if profiled and self._profile_sparse_decode:
             # The profiling executor has already autotuned and captured the decode
             # graphs against its temporary cache. A context request cannot run here.
+            # Its manager is a sparse offload subclass of KVCacheManagerV2, which
+            # can_reuse_kv_cache_manager_after_estimation never keeps for an
+            # in-place expansion, so the branch always releases it.
+            assert not preserve_kv_cache_managers, (
+                "a sparse-decode profiling run cannot keep its KV cache manager"
+            )
             torch_peak_memory = torch.cuda.max_memory_allocated()
             torch_used_bytes = model_bytes
             manager = py_executor.kv_cache_manager
@@ -3019,6 +3030,7 @@ class KvCacheCreator:
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
+            enable_cuda_graph=self._enable_cuda_graph,
             guaranteed_no_evict=(issubclass(kv_cache_manager_cls,
                                             KVCacheManagerV2)
                                  and not estimating_kv_cache
@@ -5512,6 +5524,7 @@ def _create_kv_cache_manager(
         kv_events_config: Optional[KVEventsConfig] = None,
         joint_kv_cache_reuse: bool = False,
         max_cuda_graph_batch_size: Optional[int] = None,
+        enable_cuda_graph: bool = True,
         layer_specs: Optional[Sequence[KVCacheLayerSpec]] = None,
         shared_draft_block_width: Optional[int] = None,
         remote_donor: Optional["RemoteMemDonor"] = None,
@@ -5522,6 +5535,9 @@ def _create_kv_cache_manager(
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
+        enable_cuda_graph: Whether the model runs decode CUDA graphs. A V2
+            manager counts the buffers of the graphs' attention metadata only
+            when it is True.
         draft_cache_kwargs: ``draft_*`` keyword arguments a manager class
             declares for a unified standalone draft cache
             (``unified_draft_cache_kwargs``); empty otherwise.
@@ -5676,6 +5692,7 @@ def _create_kv_cache_manager(
         manager_extra_kwargs["max_cuda_graph_batch_size"] = (
             model_engine.max_cuda_graph_batch_size
             if model_engine is not None else max_cuda_graph_batch_size)
+        manager_extra_kwargs["enable_cuda_graph"] = enable_cuda_graph
         manager_extra_kwargs[
             "gen_preemption_headroom"] = gen_preemption_headroom
         manager_extra_kwargs["enable_stats"] = enable_kv_cache_stats

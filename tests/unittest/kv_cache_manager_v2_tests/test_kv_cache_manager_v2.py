@@ -6511,6 +6511,8 @@ class TestSparseHistoryAdvance(unittest.TestCase):
     # host page at either unit size.
     HISTORY = TPB - 4
     CAPACITY = HISTORY + IN_FLIGHT_TOKENS
+    # More members than the advance's CTA has threads, so some threads take two of them.
+    WIDE_ROWS = 1100
 
     def setUp(self) -> None:
         init_cuda_once()
@@ -6683,6 +6685,27 @@ class TestSparseHistoryAdvance(unittest.TestCase):
             for cache in caches:
                 for unit in in_flight:
                     self.assertEqual(rig.landed(cache, unit), rig.untouched)
+
+    def test_a_map_wider_than_the_advance_threads_moves_every_row_once(self):
+        """Each row moves by its own count, also where a thread takes several members."""
+        rows = self.WIDE_ROWS
+        room = self.CAPACITY - self.HISTORY
+        with self._rig(rows=rows) as rig:
+            for _ in range(rows):
+                rig.seat(self.HISTORY, self.CAPACITY)
+            rig.publish()
+            # In reverse, so no member's position in the map is its row.
+            order = list(reversed(range(rows)))
+            batch_rows = rig.torch.tensor(order, dtype=rig.torch.int32, device="cuda")
+            counts = rig.torch.tensor(
+                [row % (room + 1) for row in order], dtype=rig.torch.int32, device="cuda"
+            )
+            rig.torch.cuda.synchronize()
+            rig.batch.advance_sparse_history(counts, batch_rows)
+            rig.torch.cuda.synchronize()
+            self.assertEqual(
+                rig.histories(), [self.HISTORY + row % (room + 1) for row in range(rows)]
+            )
 
     def test_a_publish_leaves_a_history_the_device_advanced(self):
         """A row is published from its member's count when it is seated, and not again.
@@ -6956,6 +6979,10 @@ class TestSparseHistoryAdvance(unittest.TestCase):
         """Two entries for one row would race on its history and leave another member out."""
         self._assert_the_advance_stops_its_process("_advance_naming_a_row_twice")
 
+    def test_an_advance_naming_a_row_twice_far_apart_stops_the_process(self):
+        """The repeat is caught where one thread takes the first entry and another the last."""
+        self._assert_the_advance_stops_its_process("_advance_naming_a_row_twice_far_apart")
+
     def test_an_advance_naming_a_free_row_stops_the_process(self):
         """A map names members only, so a free row in it stands where a member should."""
         self._assert_the_advance_stops_its_process("_advance_naming_a_free_row")
@@ -7028,6 +7055,36 @@ def _advance_naming_a_row_twice() -> None:
         rig.torch.cuda.synchronize()
         try:
             rig.batch.advance_sparse_history(counts, rows)
+            rig.torch.cuda.synchronize()
+        except RuntimeError as error:
+            print(f"{_ADVANCE_STOPPED}: {error}", flush=True)
+        else:
+            print(f"{_ADVANCE_RETURNED}: {rig.histories()}", flush=True)
+        os._exit(0)
+
+
+def _advance_naming_a_row_twice_far_apart() -> None:
+    """Advance a wide map whose last entry repeats its first row, and say what happened.
+
+    The map has more entries than the advance's CTA has threads, so the two entries naming
+    the row are taken in different passes. The entry point of a process of its own, like
+    ``_advance_a_row_past_its_capacity``.
+    """
+    init_cuda_once()
+    cls = TestSparseHistoryAdvance
+    rows = cls.WIDE_ROWS
+    with cls._rig(rows=rows) as rig:
+        for _ in range(rows):
+            rig.seat(cls.HISTORY, cls.CAPACITY)
+        rig.publish()
+        order = list(range(rows))
+        order[-1] = order[0]
+        batch_rows = rig.torch.tensor(order, dtype=rig.torch.int32, device="cuda")
+        counts = rig.torch.ones(rows, dtype=rig.torch.int32, device="cuda")
+        # The inputs are filled on torch's stream, which the Batch's stream does not follow.
+        rig.torch.cuda.synchronize()
+        try:
+            rig.batch.advance_sparse_history(counts, batch_rows)
             rig.torch.cuda.synchronize()
         except RuntimeError as error:
             print(f"{_ADVANCE_STOPPED}: {error}", flush=True)

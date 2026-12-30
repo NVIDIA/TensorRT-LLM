@@ -13,7 +13,6 @@ from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmA
 from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import DSAtrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.sparse.dsa.module import forward_sparse_attn_custom_op
 from tensorrt_llm._torch.attention.backends.sparse.offload import (
-    SPARSE_OFFLOAD_STATE_COPIES,
     SparseOffloadState,
     allocate_sparse_offload_state,
 )
@@ -208,12 +207,13 @@ def test_nvfp4_offload_puts_block_scales_in_host_memory_beside_the_latent(draft_
             rows = descriptor.arena_row_counts[data]
             assert data_rows.shape == (rows, 1, NVFP4_DATA_BYTES)
             assert scale_rows.shape == (rows, 1, NVFP4_SCALE_BYTES)
-        # Attention reads the dequantized FP8 rows of each selection from offload scratch.
+        # Attention reads the dequantized FP8 rows of each selection from offload scratch:
+        # one copy for the eager metadata and one for the CUDA graph metadata.
         assert manager._sparse_offload_nvfp4_head_dim() == HEAD_DIM
         state_bytes = super(DSACacheManagerV2, manager).get_sparse_offload_scratch_bytes(
             manager.kv_cache_manager_py_config
         )
-        assert state_bytes == SPARSE_OFFLOAD_STATE_COPIES * SparseOffloadState.device_bytes(
+        assert state_bytes == 2 * SparseOffloadState.device_bytes(
             max_batch_size=MAX_BATCH_SIZE,
             topk=TOPK,
             max_in_flight_units=3 * draft_len + 1,
