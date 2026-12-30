@@ -339,6 +339,18 @@ def test_select_non_mla_fmha_uses_context_only_phased_implementation() -> None:
     ]
 
 
+def test_mixed_batch_keeps_first_whole_backup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Later backups for both phases cannot displace an earlier whole-batch backup."""
+    attn, manager = _make_manager()
+    whole = FakeFmha(attn, "whole", [])
+    context = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "context", [])
+    generation = FakePhasedFmha(attn, {None, FmhaPhase.GENERATION}, "generation", [])
+    manager.fmha_libs = [whole, context, generation]
+    monkeypatch.setattr(fmha_manager.Fmha, "_is_perf_favorable", lambda *args, phase: False)
+
+    assert _select_mixed(manager, attn) is whole
+
+
 def test_first_supported_library_wins_when_all_are_backups(monkeypatch: pytest.MonkeyPatch) -> None:
     attn, manager = _make_manager()
     first = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "first", [])
@@ -400,10 +412,9 @@ def _select_mixed(manager, attn, *, num_contexts=1, num_generations=2):
 @pytest.mark.parametrize("phase", [FmhaPhase.CONTEXT, FmhaPhase.GENERATION])
 def test_select_non_mla_fmha_preserves_phase_priority(phase: FmhaPhase) -> None:
     """A later library that supports the whole batch fills only the remaining phase."""
-    events: list[tuple] = []
     attn, manager = _make_manager()
-    preferred = FakePhasedFmha(attn, {phase}, "preferred", events)
-    fallback = _whole_batch_fake(attn, events)
+    preferred = FakePhasedFmha(attn, {phase}, "preferred", [])
+    fallback = _whole_batch_fake(attn, [])
     manager.fmha_libs = [preferred, fallback]
 
     selected = _select_mixed(manager, attn)
@@ -419,13 +430,12 @@ def test_select_non_mla_fmha_preserves_phase_priority(phase: FmhaPhase) -> None:
 @pytest.mark.parametrize("phased", [False, True])
 def test_select_non_mla_fmha_requires_support_for_the_remaining_phase(phased: bool) -> None:
     """A library that can only serve the whole batch must run both phases together."""
-    events: list[tuple] = []
     attn, manager = _make_manager()
-    generation = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
+    generation = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", [])
     fallback = (
-        _whole_batch_fake(attn, events, supported_phases={None})
+        _whole_batch_fake(attn, [], supported_phases={None})
         if phased
-        else FakeFmha(attn, "fallback", events)
+        else FakeFmha(attn, "fallback", [])
     )
     manager.fmha_libs = [generation, fallback]
 
@@ -438,9 +448,8 @@ def test_mixed_batch_prefers_another_library_for_one_phase(
 ) -> None:
     """A whole-batch library can yield one phase and keep the other."""
     attn, manager = _make_manager()
-    events: list[tuple] = []
-    first = _whole_batch_fake(attn, events)
-    second = _whole_batch_fake(attn, events)
+    first = _whole_batch_fake(attn, [])
+    second = _whole_batch_fake(attn, [])
     monkeypatch.setattr(first, "_is_perf_favorable", lambda *args, phase: phase != deferred)
     manager.fmha_libs = [first, second]
 
@@ -453,9 +462,9 @@ def test_mixed_batch_prefers_another_library_for_one_phase(
     )
 
 
-@pytest.mark.parametrize("with_xqa", [True, False], ids=["xqa", "fa4-only"])
+@pytest.mark.parametrize("partner", ["xqa", "context-only", "separate-phases"])
 def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
-    with_xqa: bool, monkeypatch: pytest.MonkeyPatch
+    partner: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_generation import (
         MIXED_MIN_KV_ENV,
@@ -463,13 +472,16 @@ def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
     )
 
     monkeypatch.delenv(MIXED_MIN_KV_ENV, raising=False)
-    events: list[tuple] = []
     attn, manager = _make_manager()
     fa4 = FlashAttn4GenerationFmha(attn)
     monkeypatch.setattr(fa4, "_is_supported", lambda *args, phase: phase == FmhaPhase.GENERATION)
-    fmha_v2 = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "fmha_v2", events)
-    xqa = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "xqa", events)
-    manager.fmha_libs = [fa4, fmha_v2, *([xqa] if with_xqa else [])]
+    phases: set[FmhaPhase | None] = {FmhaPhase.CONTEXT}
+    if partner == "separate-phases":
+        # This library rejects the whole batch. FA4 must remain available for generation.
+        phases.add(FmhaPhase.GENERATION)
+    context = FakePhasedFmha(attn, phases, "context", [])
+    xqa = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "xqa", [])
+    manager.fmha_libs = [fa4, context, *([xqa] if partner == "xqa" else [])]
 
     selected = []
     with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
@@ -489,10 +501,35 @@ def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
 
     assert all(isinstance(fmha, CombinedFmha) for fmha in selected)
     combined = cast(list[CombinedFmha], selected)
-    assert all(fmha._get_context_impl() is fmha_v2 for fmha in combined)
-    short_kv = xqa if with_xqa else fa4
+    assert all(fmha._get_context_impl() is context for fmha in combined)
+    short_kv = xqa if partner == "xqa" else fa4
     assert [fmha._get_generation_impl() for fmha in combined] == [short_kv, fa4, short_kv]
     assert selected[2] is selected[0]
+
+
+def test_legacy_generation_preference_changes_cached_pair() -> None:
+    """A legacy library can change its preference without changing the batch shape."""
+
+    class LegacyGeneration(FakePhasedFmha):
+        pairs_with_whole_batch_context = True
+
+        def serves_mixed_generation_rows(self, metadata: TrtllmAttentionMetadata) -> bool:
+            return bool(metadata.fmha_plan_caches.get("legacy"))
+
+    attn, manager = _make_manager()
+    legacy = LegacyGeneration(attn, {FmhaPhase.GENERATION}, "legacy", [])
+    whole = _whole_batch_fake(attn, [])
+    manager.fmha_libs = [legacy, whole]
+    metadata = _make_metadata(num_contexts=1, num_generations=1, num_ctx_tokens=1)
+    args = AttentionForwardArgs(attention_input_type=AttentionInputType.mixed)
+    q = torch.empty((2, 4))
+
+    assert manager.select(attn, q, None, None, metadata, args) is whole
+    metadata.fmha_plan_caches["legacy"] = True
+    selected = manager.select(attn, q, None, None, metadata, args)
+    assert isinstance(selected, CombinedFmha)
+    assert selected._get_context_impl() is whole
+    assert selected._get_generation_impl() is legacy
 
 
 def test_select_non_mla_fmha_pairing_leaves_pure_batches_alone() -> None:

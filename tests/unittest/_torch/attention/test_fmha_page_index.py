@@ -280,8 +280,8 @@ def _cute_dsl_mla_helix_support(
 
 
 @pytest.mark.cpu_only
-def test_cute_dsl_mla_rejects_h96_mixed_batch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The generation slice of a mixed H96 batch must decline CuTe DSL."""
+def test_cute_dsl_mla_supports_h96_mixed_batch_as_backup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CuTe DSL can serve the H96 generation slice when no preferred library can."""
     q = torch.empty((1, 96 * 576), dtype=torch.bfloat16)
     attn = SimpleNamespace(
         num_heads=96,
@@ -305,16 +305,13 @@ def test_cute_dsl_mla_rejects_h96_mixed_batch(monkeypatch: pytest.MonkeyPatch) -
         attention_input_type=AttentionInputType.generation_only,
     )
     monkeypatch.setattr(
-        AutoTuner, "get", classmethod(lambda _cls: SimpleNamespace(is_tuning_mode=False))
-    )
-    monkeypatch.setattr(
         CuteDslMlaFmha, "_kernel_can_implement", staticmethod(lambda *_args: (True, ""))
     )
     fmha = object.__new__(CuteDslMlaFmha)
-    supported, reason = fmha._is_supported_with_reason(q, attn, metadata, forward_args)
+    fmha._attn_ref = lambda: attn
 
-    assert not supported
-    assert reason == "CuTe DSL MLA FMHA only supports decode-only batches."
+    assert fmha.is_supported(q, None, None, metadata, forward_args)
+    assert not fmha.is_perf_favorable(q, None, None, metadata, forward_args)
 
 
 @pytest.mark.cpu_only

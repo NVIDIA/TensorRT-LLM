@@ -21,7 +21,8 @@ import bisect
 import functools
 import inspect
 import os
-from dataclasses import dataclass, fields, is_dataclass
+from collections.abc import Callable, Hashable
+from dataclasses import fields, is_dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple, Sequence
 
@@ -39,7 +40,7 @@ from tensorrt_llm.logger import logger
 from . import registry
 from .combined import CombinedFmha, generation_rows_uniform
 from .interface import Fmha, FmhaPhase
-from .phased import PhasedFmha
+from .phased import PhasedFmha, active_phases
 from .registry import get_enabled_fmha_lib_classes
 
 if TYPE_CHECKING:
@@ -362,30 +363,19 @@ def generation_cell_bound(num_generations: int, q_len: int) -> tuple[int, int]:
     )
 
 
-@dataclass(slots=True)
-class _PhaseChoice:
-    """Keep the first supported library until a preferred library can serve the phase."""
+class _PhaseChoice(NamedTuple):
+    library: PhasedFmha
+    preferred: bool
+    index: int
 
-    phase: FmhaPhase
-    library: PhasedFmha | None = None
-    preferred: bool = False
+    def replaces(self, previous: _PhaseChoice | None) -> bool:
+        return previous is None or (self.preferred and not previous.preferred)
 
-    def consider(
-        self,
-        fmha: PhasedFmha,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        metadata: TrtllmAttentionMetadata,
-        forward_args: AttentionForwardArgs,
-    ) -> bool:
-        """Return whether the library can serve this phase, including as a backup."""
-        if not fmha.is_supported(q, k, v, metadata, forward_args, phase=self.phase):
-            return False
-        self.preferred = fmha.is_perf_favorable(q, k, v, metadata, forward_args, phase=self.phase)
-        if self.preferred or self.library is None:
-            self.library = fmha
-        return True
+
+def _combine(attn: TrtllmAttention, context: PhasedFmha, generation: PhasedFmha) -> CombinedFmha:
+    combined = CombinedFmha(attn)
+    combined.set_fmha_impls(context, generation)
+    return combined
 
 
 class FmhaManager:
@@ -423,7 +413,7 @@ class FmhaManager:
                 self.fmha_libs.append(fmha_cls(attn))
         available = tuple(type(fmha) for fmha in self.fmha_libs)
         self._key_libs_src: list[Fmha] | None = None
-        self._key_libs: tuple[type[Fmha], ...] = ()
+        self._key_readers: list[Callable[[TrtllmAttentionMetadata], Hashable]] = []
         self._request_key_libs: tuple[Fmha, ...] = ()
         self._layer_idx = getattr(attn, "layer_idx", None)
         # Only a library that serves uniform generation rows alone makes the key check them.
@@ -530,15 +520,16 @@ class FmhaManager:
                 has_pool_pointers=metadata.host_kv_cache_pool_pointers is not None,
                 has_pool_mapping=metadata.host_kv_cache_pool_mapping is not None,
             )
-        # Models can replace the library list during setup. Cache only the classes
-        # that contribute a key, including libraries that do no step planning.
+        # Models can replace the library list during setup. Keep only the key readers
+        # that contribute to selection, including instance-specific legacy preferences.
         if self._key_libs_src is not self.fmha_libs:
             self._key_libs_src = self.fmha_libs
-            self._key_libs = tuple(
-                type(fmha)
-                for fmha in self.fmha_libs
-                if type(fmha).selection_cache_key.__func__ is not Fmha.selection_cache_key.__func__
-            )
+            self._key_readers = []
+            for fmha in self.fmha_libs:
+                if type(fmha).selection_cache_key.__func__ is not Fmha.selection_cache_key.__func__:
+                    self._key_readers.append(fmha.selection_cache_key)
+                if isinstance(fmha, PhasedFmha) and fmha.pairs_with_whole_batch_context:
+                    self._key_readers.append(fmha._legacy_generation_preference)
             self._request_key_libs = tuple(
                 lib
                 for lib in self.fmha_libs
@@ -569,9 +560,7 @@ class FmhaManager:
                 forward_args.kv_append is not None and forward_args.kv_append.fold is not None
             ),
             library_keys=(
-                tuple(cls.selection_cache_key(metadata) for cls in self._key_libs)
-                if self._key_libs
-                else ()
+                tuple(read(metadata) for read in self._key_readers) if self._key_readers else ()
             ),
         )
 
@@ -640,10 +629,7 @@ class FmhaManager:
         input_type = forward_args.attention_input_type
         if attn.is_mla_enable and input_type == AttentionInputType.mixed:
             return None
-        has_context = metadata.num_contexts > 0 and input_type != AttentionInputType.generation_only
-        has_generation = (
-            metadata.num_generations > 0 and input_type != AttentionInputType.context_only
-        )
+        has_context, has_generation = active_phases(metadata, input_type)
         if has_context and has_generation:
             return self._select_mixed(attn, q, k, v, metadata, forward_args)
         if not has_context and not has_generation:
@@ -666,6 +652,9 @@ class FmhaManager:
                 return fmha
             if backup is None:
                 backup = fmha
+                logger.debug(f"Keeping {type(fmha).__name__} as the {phase.value} backup.")
+        if backup is not None:
+            logger.debug(f"Selected {type(backup).__name__} as the {phase.value} backup.")
         return backup
 
     def _select_mixed(
@@ -677,51 +666,84 @@ class FmhaManager:
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
     ) -> Fmha | None:
-        context = _PhaseChoice(FmhaPhase.CONTEXT)
-        generation = _PhaseChoice(FmhaPhase.GENERATION)
-        whole_backup = None
-        for fmha in self.fmha_libs:
-            # Preserve an earlier preferred phase, even if this library can run both.
-            if isinstance(fmha, PhasedFmha) and (context.preferred or generation.preferred):
-                remaining = generation if context.preferred else context
-                if remaining.consider(fmha, q, k, v, metadata, forward_args):
-                    if remaining.preferred:
-                        break
-                    continue
+        """Prefer complete selections with more preferred phases. Keep the first on ties."""
+        context: _PhaseChoice | None = None
+        generation: _PhaseChoice | None = None
+        backup: Fmha | tuple[PhasedFmha, PhasedFmha] | None = None
+        backup_rank: tuple[int, int, int] | None = None
 
+        def candidate(lib: PhasedFmha, phase: FmhaPhase, index: int) -> _PhaseChoice | None:
+            if not lib.is_supported(q, k, v, metadata, forward_args, phase=phase):
+                return None
+            preferred = lib.is_perf_favorable(q, k, v, metadata, forward_args, phase=phase)
+            if not preferred:
+                logger.debug(f"{type(lib).__name__} is a backup for mixed-batch {phase.value}.")
+            return _PhaseChoice(lib, preferred, index)
+
+        for index, fmha in enumerate(self.fmha_libs):
+            # Try the remaining phase first. A whole-batch-only library can still serve both.
+            new_context = new_generation = None
+            need_generation = context is not None and context.preferred
+            need_context = generation is not None and generation.preferred
+            if isinstance(fmha, PhasedFmha):
+                if need_generation:
+                    new_generation = candidate(fmha, FmhaPhase.GENERATION, index)
+                    if new_generation is not None and new_generation.preferred:
+                        return _combine(attn, context.library, fmha)
+                if need_context:
+                    new_context = candidate(fmha, FmhaPhase.CONTEXT, index)
+                    if new_context is not None and new_context.preferred:
+                        return _combine(attn, fmha, generation.library)
+
+            whole_score = -1
             if fmha.is_supported(q, k, v, metadata, forward_args):
                 if isinstance(fmha, PhasedFmha):
-                    preferred = fmha.is_perf_favorable(
+                    whole_score = fmha.is_perf_favorable(
                         q, k, v, metadata, forward_args, phase=FmhaPhase.CONTEXT
-                    ) and fmha.is_perf_favorable(
+                    ) + fmha.is_perf_favorable(
                         q, k, v, metadata, forward_args, phase=FmhaPhase.GENERATION
                     )
                 else:
-                    preferred = fmha.is_perf_favorable(q, k, v, metadata, forward_args)
-                if preferred:
+                    whole_score = (
+                        2 if fmha.is_perf_favorable(q, k, v, metadata, forward_args) else 0
+                    )
+                if whole_score == 2:
                     return fmha
-                if whole_backup is None:
-                    whole_backup = fmha
 
-            if not isinstance(fmha, PhasedFmha) or context.preferred or generation.preferred:
-                continue
+            if isinstance(fmha, PhasedFmha):
+                # A library can contribute a second option when both earlier choices
+                # came from the same library and cannot run together.
+                if not need_context and (generation is not None or not need_generation):
+                    new_context = candidate(fmha, FmhaPhase.CONTEXT, index)
+                if not need_generation and (context is not None or not need_context):
+                    new_generation = candidate(fmha, FmhaPhase.GENERATION, index)
 
-            context.consider(fmha, q, k, v, metadata, forward_args)
-            generation.consider(fmha, q, k, v, metadata, forward_args)
-            if context.preferred and generation.preferred:
-                # Both phases chose a library that rejected the whole batch.
-                context = _PhaseChoice(FmhaPhase.CONTEXT)
-                generation = _PhaseChoice(FmhaPhase.GENERATION)
+                # Rank complete choices by backup count, then the last and first library indices.
+                # Pair only with earlier libraries, even if this library supports both phases.
+                for ctx, gen in ((context, new_generation), (new_context, generation)):
+                    if ctx is None or gen is None or ctx.library is gen.library:
+                        continue
+                    rank = (2 - ctx.preferred - gen.preferred, index, min(ctx.index, gen.index))
+                    if backup_rank is None or rank < backup_rank:
+                        backup = (ctx.library, gen.library)
+                        backup_rank = rank
 
-        if (
-            context.library is None
-            or generation.library is None
-            or context.library is generation.library
-        ):
-            return whole_backup
-        combined = CombinedFmha(attn)
-        combined.set_fmha_impls(context.library, generation.library)
-        return combined
+                if new_context is not None and new_context.replaces(context):
+                    context = new_context
+                if new_generation is not None and new_generation.replaces(generation):
+                    generation = new_generation
+
+            if whole_score >= 0:
+                rank = (2 - whole_score, index, index)
+                if backup_rank is None or rank < backup_rank:
+                    backup = fmha
+                    backup_rank = rank
+
+        if isinstance(backup, tuple):
+            backup = _combine(attn, *backup)
+        if backup is not None and logger.is_debug_enabled():
+            logger.debug(f"Selected mixed-batch backup {_describe_fmha_cache_value(backup)}.")
+        return backup
 
 
 __all__ = ["FmhaManager", "generation_selection_cell"]

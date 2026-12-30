@@ -794,6 +794,8 @@ All three hooks default to `True`. To reuse a parent hook, call it through
 
 Availability must remain constant throughout the lifetime of the manager.
 The selection cache key must distinguish all changes to support or preference.
+Size-based checks must give the same result throughout each cache grid cell.
+Add a grid boundary wherever a support or preference decision changes.
 On a cache hit, the manager reuses the selected library without repeating either check.
 
 Override `Fmha.request_selection_key(q, k, v, metadata, forward_args)` for
@@ -819,20 +821,26 @@ paged-context kernel serves the call instead of corrupting the cached prefix.
 
 ##### 3.2.2.3 Mixed batches and phased libraries
 
-For mixed non-MLA batches, the manager selects context and generation
-independently. Each phase uses the first preferred library in the configured
-order, or the first supported library if none has a performance advantage.
+For mixed non-MLA batches, the manager checks libraries in priority order.
+A valid selection uses one library that supports the whole batch or two
+distinct libraries that each support their assigned phase.
+`CombinedFmha` runs the second kind of selection.
 
-A library can run both phases directly if it supports the whole batch and
-both phases prefer it. Once a phase has a preferred library, the manager
-checks later phased libraries for the remaining phase first.
-`CombinedFmha` pairs distinct libraries that explicitly support their phases.
-A library that accepts only the whole batch must run both phases together.
-The manager never pairs a library with itself after it rejects the whole batch.
+The manager prefers the selection with the fewest phases that need a backup.
+It stops as soon as both phases have preferred providers.
+If a library accepts each phase but rejects the whole batch, it can still
+pair with a different library in either order.
+
+For equal preferences, the first complete selection in priority order wins.
+If one library completes several selections, the manager prefers the earliest
+partner. A whole-batch library that cannot serve the remaining phase alone
+can still run both phases.
 
 For example, FlashAttention-4 can serve uniform generation rows in a mixed
-batch. Below the configured mean KV length, it gives other libraries priority.
-It still serves generation when no other library can do so.
+batch. Below the configured mean KV length, FA4 is a backup for the entire
+generation phase. Legacy libraries that set `pairs_with_whole_batch_context`
+can still use `serves_mixed_generation_rows(metadata)` to express this preference.
+New phased libraries need no pairing flag. They use `_is_perf_favorable()`.
 
 Libraries that require equal query lengths for all generation rows set
 `requires_uniform_generation_rows`. The manager then includes
@@ -914,8 +922,10 @@ The FMHA package is split by role:
   (`_aligned_kernel_input`) while aligned ones launch in place. The kernel must pass
   `can_implement()` for every selection. Its batch and head-count thresholds
   express performance preferences. In mixed batches, CuTe DSL normally serves
-  generation as a backup. It keeps priority for exclusive page sizes and
-  specific Helix configurations.
+  generation as a backup. The manager prefers it for certain Helix configurations
+  and for 128-token FP4 MLA pages that `_page_size_exclusive_to_cute_dsl()`
+  identifies as exclusive. Native `trtllm_gen` ships precompiled MLA generation
+  kernels for 32-token pages. It can also generate kernels through NVRTC.
 - `fmha/prims_ts_sparse_mla.py` runs DeepSeek-V4 generation on the vendored
   PrimTS two-source sparse MLA kernel (SM100 only; SM103 stays on TRTLLM-Gen);
   it is in the default library set and `TLLM_FMHA_LIBS=-prims_ts_sparse_mla`

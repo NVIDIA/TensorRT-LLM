@@ -249,6 +249,8 @@ class Fmha(ABC):
         A False result keeps this library as a backup. The manager checks both
         phase preferences before it selects a phased library for a mixed batch.
         The selection cache key must cover all inputs that can change this decision.
+        A size-based preference must stay constant within each cache grid cell.
+        Add a grid boundary wherever the preference changes.
         """
         return self._is_perf_favorable(q, k, v, metadata, forward_args, phase=phase)
 
@@ -262,7 +264,7 @@ class Fmha(ABC):
         *,
         phase: Optional[FmhaPhase] = None,
     ) -> bool:
-        """Override this hook to give other supported libraries priority."""
+        """Return False to keep this supported library as a backup."""
         return True
 
     @abstractmethod

@@ -435,7 +435,10 @@ class CuteDslMlaFmha(PhasedFmha):
 
         num_heads = self.attn.num_heads
         seq_len_q = q.shape[0] // metadata.num_generations
-        # Prefer CuTe DSL for exclusive pages and Helix shapes with limited kernel coverage.
+        # Native trtllm_gen ships precompiled MLA generation kernels for 32-token pages.
+        # Prefer CuTe DSL for exclusive 128-token pages, Helix verification groups and
+        # Helix decode with 33 to 63 heads on other page sizes. Native coverage also
+        # depends on which kernels NVRTC can generate.
         if self._page_size_exclusive_to_cute_dsl(metadata):
             return True
         if metadata.helix_position_offsets is not None and (
@@ -456,9 +459,16 @@ class CuteDslMlaFmha(PhasedFmha):
             return True
 
         min_batch = _PERF_MIN_BATCH_FP8.get((num_heads, seq_len_q))
-        return min_batch is not None and (
-            AutoTuner.get().is_tuning_mode or metadata.num_generations >= min_batch
-        )
+        if min_batch is None or (
+            not AutoTuner.get().is_tuning_mode and metadata.num_generations < min_batch
+        ):
+            logger.debug(
+                f"CuTe DSL MLA is a backup for FP8 decode with {num_heads} heads, "
+                f"query length {seq_len_q}, batch size {metadata.num_generations} "
+                f"and minimum preferred batch size {min_batch}."
+            )
+            return False
+        return True
 
     def _is_supported_with_reason(
         self,
@@ -470,7 +480,7 @@ class CuteDslMlaFmha(PhasedFmha):
         if fwd.attention_input_type != AttentionInputType.generation_only:
             return False, "CuTe DSL MLA FMHA only supports generation-only attention."
         if meta.num_generations <= 0:
-            return False, "CuTe DSL MLA FMHA only supports decode-only batches."
+            return False, "CuTe DSL MLA FMHA requires at least one generation row."
         seq_len_q = q.shape[0] // meta.num_generations
         if meta.beam_width != 1:
             return False, f"Beam search is not supported, got beam_width={meta.beam_width}."

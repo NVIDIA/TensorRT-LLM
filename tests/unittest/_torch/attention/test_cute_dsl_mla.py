@@ -213,7 +213,7 @@ def _select_mla_generation_fmha(
         # (Kimi K3's FP8-KV layers under attention DP: H=96, MTP5 = 6 tokens).
         (107, 96, 8, True, False, "cute_dsl_mla"),
         (107, 96, 6, True, False, "cute_dsl_mla"),
-        # SM107 head counts outside the group keep the perf gate.
+        # CuTe DSL remains a backup for these SM107 head counts.
         (107, 128, 8, True, False, "trtllm_gen"),
         # Helix H=96 verify groups are unchanged.
         (103, 96, 4, True, True, "cute_dsl_mla"),
@@ -225,7 +225,7 @@ def _select_mla_generation_fmha(
         (103, 24, 6, True, True, "cute_dsl_mla"),
         (100, 24, 6, True, True, "cute_dsl_mla"),
         (103, 24, 6, False, True, "cute_dsl_mla"),
-        # The same verify shape without Helix keeps the perf gate.
+        # Without Helix, CuTe DSL is a backup for the same shape.
         (103, 48, 6, True, False, "trtllm_gen"),
         # Single-token Helix decode at 48 heads on 64-token pages has no
         # fallback kernel on either architecture.
@@ -233,7 +233,7 @@ def _select_mla_generation_fmha(
         (100, 48, 1, True, True, "cute_dsl_mla"),
         # Single-token H=96 is unchanged (measured perf-table entry).
         (103, 96, 1, True, False, "cute_dsl_mla"),
-        # Head counts TRTLLM-Gen serves keep the perf gate.
+        # TRTLLM-Gen is preferred for these head counts.
         (103, 128, 8, True, False, "trtllm_gen"),
         (103, 64, 8, True, False, "trtllm_gen"),
         # BF16 KV is unchanged (H=96 is already admitted for any seq_len_q).
@@ -243,7 +243,7 @@ def _select_mla_generation_fmha(
 def test_mla_generation_routes_verify_groups_to_supported_fmha(
     monkeypatch, sm, num_heads, seq_len_q, fp8_kv, helix, expected
 ) -> None:
-    # The perf gate admits single-token H=96 FP8 decode only from batch_size 8.
+    # CuTe DSL is preferred for single-token H=96 FP8 decode from batch size 8.
     # The multi-token routes must not depend on the batch size, so they stay
     # below that floor.
     batch_size = 8 if seq_len_q == 1 else 4
@@ -299,7 +299,7 @@ def test_mla_generation_below_perf_floor(
         (64, False, True, 103, 48, True, "cute_dsl_mla"),
         (128, True, True, 103, 48, True, "cute_dsl_mla"),
         (64, True, True, 103, 40, True, "cute_dsl_mla"),
-        # The fallback serves these, so the perf gate still decides.
+        # CuTe DSL is a backup for these shapes.
         (32, True, True, 103, 48, True, "trtllm_gen"),
         (64, True, True, 103, 24, True, "trtllm_gen"),
         (64, True, True, 103, 64, True, "trtllm_gen"),
@@ -511,20 +511,14 @@ def test_decode_kv_lengths_keep_one_pointer_per_step(num_contexts: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "page_size,batch_size,with_alternative,expected",
-    [
-        (128, 1, True, "cute_dsl_mla"),
-        (32, 1, True, "trtllm_gen"),
-        (32, 1, False, "cute_dsl_mla"),
-        (128, 0, False, None),
-    ],
+    "page_size,with_alternative,expected",
+    [(128, True, "cute_dsl_mla"), (32, True, "trtllm_gen"), (32, False, "cute_dsl_mla")],
 )
 def test_mixed_mla_generation_preference(
     monkeypatch: pytest.MonkeyPatch,
     page_size: int,
-    batch_size: int,
     with_alternative: bool,
-    expected: str | None,
+    expected: str,
 ) -> None:
     """Shared page sizes let another library take generation in a mixed batch."""
     assert (
@@ -535,13 +529,24 @@ def test_mixed_mla_generation_preference(
             seq_len_q=1,
             fp8_kv=False,
             helix=False,
-            batch_size=batch_size,
+            batch_size=1,
             tokens_per_block=page_size,
             num_contexts=1,
             with_alternative=with_alternative,
         )
         == expected
     )
+
+
+def test_cute_dsl_mla_requires_generation_rows() -> None:
+    attn = FakeAttention()
+    fmha = CuteDslMlaFmha(attn)
+    args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+    supported, reason = fmha._is_supported_with_reason(
+        torch.empty(0, 1), attn, SimpleNamespace(num_generations=0), args
+    )
+    assert not supported
+    assert "at least one generation row" in reason
 
 
 @pytest.mark.parametrize(

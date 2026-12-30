@@ -30,8 +30,8 @@ The page table is derived on the device from the attention op's block offsets on
 shared by the layers of a forward (``fmha_step_caches``), and every
 launch reads only fixed-address tensors, so the layer can be captured in a CUDA graph.
 Draft layers (they run on a draft KV-cache manager) are served too unless ``TLLM_FLASH_ATTN4_GENERATION_DRAFT=0``.
-In a mixed batch, ``CombinedFmha`` can pair FA4 generation with the first supported context library.
-FA4 defers short generation rows to another library when one is available.
+In a mixed batch, ``CombinedFmha`` can pair FA4 generation with the first preferred context library.
+FA4 is a backup for the entire generation phase when its mean KV length falls below the threshold.
 The kernels are in ``flash_attn4_kernels``, shared with the shared-prefix libraries.
 
 Opt in with ``TLLM_FMHA_LIBS=+flash_attn4_generation``.
@@ -102,8 +102,8 @@ SPLIT_TABLE_CACHE_KEY = f"{LIB_NAME}.split_tables"
 
 MIXED_MIN_KV_ENV = "TLLM_FLASH_ATTN4_GENERATION_MIXED_MIN_KV"
 """Mixed context+generation steps run eagerly, where each FA4 layer call issues several launches
-(RoPE and KV write, page table, FA4). To offset that host cost, FA4 defers generation to another
-supported library below this mean KV length (default 2048 tokens). Set it to 0 to disable deferral."""
+(RoPE and KV write, page table, FA4). FA4 is a backup below this mean generation KV length
+(default 2048 tokens). Set the threshold to 0 to prefer FA4 regardless of length."""
 
 
 @functools.lru_cache(maxsize=4)

@@ -33,7 +33,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings import DataType
 
-from .interface import Fmha
+from .interface import Fmha, FmhaPhase
 from .utils import (
     MAX_KV_POOL_INDEX,
     get_current_kv_pool_growth_bound_bytes,
@@ -240,6 +240,16 @@ def _kv_rows(t: torch.Tensor, num_ctx_tokens: int, kv_row_total: int | None) -> 
     return _leading_rows(t, num_ctx_tokens)
 
 
+def active_phases(
+    metadata: "TrtllmAttentionMetadata", input_type: AttentionInputType
+) -> tuple[bool, bool]:
+    """Return the context and generation phases present in the input tensor."""
+    return (
+        metadata.num_contexts > 0 and input_type != AttentionInputType.generation_only,
+        metadata.num_generations > 0 and input_type != AttentionInputType.context_only,
+    )
+
+
 class PhasedFmha(Fmha):
     """FMHA helper for paged-KV libraries that split work by request phase."""
 
@@ -249,6 +259,37 @@ class PhasedFmha(Fmha):
     # Set this flag when generation requires the same query length for each row.
     # The manager then includes row uniformity in the selection cache key.
     requires_uniform_generation_rows: ClassVar[bool] = False
+
+    # Legacy libraries use this flag and hook to express a mixed generation preference.
+    # New libraries can pair with any supported partner without setting the flag.
+    pairs_with_whole_batch_context: ClassVar[bool] = False
+
+    def serves_mixed_generation_rows(self, metadata: "TrtllmAttentionMetadata") -> bool:
+        """Legacy hook for mixed batches. New libraries should override _is_perf_favorable."""
+        return True
+
+    def _legacy_generation_preference(self, metadata: "TrtllmAttentionMetadata") -> bool:
+        if not metadata.num_contexts or not metadata.num_generations:
+            return True
+        return self.serves_mixed_generation_rows(metadata)
+
+    def _is_perf_favorable(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        metadata: "TrtllmAttentionMetadata",
+        forward_args: AttentionForwardArgs,
+        *,
+        phase: Optional[FmhaPhase] = None,
+    ) -> bool:
+        if (
+            self.pairs_with_whole_batch_context
+            and phase == FmhaPhase.GENERATION
+            and forward_args.attention_input_type == AttentionInputType.mixed
+        ):
+            return self._legacy_generation_preference(metadata)
+        return super()._is_perf_favorable(q, k, v, metadata, forward_args, phase=phase)
 
     def __init__(self, attn: "TrtllmAttention"):
         super().__init__(attn)
@@ -597,13 +638,8 @@ class PhasedFmha(Fmha):
         attention_input_type = forward_args.attention_input_type
         is_gen_only = attention_input_type == AttentionInputType.generation_only
 
-        num_contexts = metadata.num_contexts
         num_ctx_tokens = metadata.num_ctx_tokens
-        num_generations = metadata.num_generations
-        has_context = num_contexts > 0 and not is_gen_only
-        has_generation = (
-            num_generations > 0 and attention_input_type != AttentionInputType.context_only
-        )
+        has_context, has_generation = active_phases(metadata, attention_input_type)
         fused_epilogue = forward_args.enable_dsv4_epilogue_fusion
         if fused_epilogue and has_context and has_generation:
             raise ValueError("DSv4 fused epilogue requires separate context and generation calls.")
