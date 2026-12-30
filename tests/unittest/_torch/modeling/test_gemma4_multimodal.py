@@ -3368,15 +3368,19 @@ def test_dense_mask_int32_guard_applies_to_flashinfer_only() -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "context_lens, supported, expected",
+    "context_lens, cached_lens, supported, expected",
     [
-        ([2048], True, False),  # Short context: the dense mask is cheap.
-        ([16384], True, True),  # Long context: use per-query bounds.
-        ([46341], True, True),  # The dense mask would overflow int32.
-        ([46341], False, False),  # Unsupported layer: keep the dense mask.
+        ([2048], None, True, False),  # Short context: the dense mask is cheap.
+        ([16384], None, True, True),  # Long context: use per-query bounds.
+        ([46341], None, True, True),  # The dense mask would overflow int32.
+        ([46341], None, False, False),  # Unsupported layer: keep the dense mask.
+        # Only the overflow rule selects bounds: the compact-mask rule sees 4096 tokens.
+        ([4096, 4096], [258048, 258048], True, True),
     ],
 )
-def test_gemma4_flashinfer_variable_window_selection(context_lens, supported, expected) -> None:
+def test_gemma4_flashinfer_variable_window_selection(
+    context_lens, cached_lens, supported, expected
+) -> None:
     from tensorrt_llm._torch.attention.backends import FlashInferAttentionMetadata
     from tensorrt_llm._torch.models import modeling_gemma4
     from tensorrt_llm._torch.models.modeling_gemma4 import Gemma4ForCausalLM
@@ -3395,7 +3399,9 @@ def test_gemma4_flashinfer_variable_window_selection(context_lens, supported, ex
     metadata.is_cuda_graph = False
     metadata.num_contexts = len(context_lens)
     metadata.context_lens = torch.tensor(context_lens, dtype=torch.int32)
-    metadata.kv_cache_params = None
+    metadata.kv_cache_params = (
+        None if cached_lens is None else SimpleNamespace(num_cached_tokens_per_seq=cached_lens)
+    )
     with mock.patch.object(modeling_gemma4, "is_torch_compiling", return_value=False):
         assert Gemma4ForCausalLM._use_variable_window_attention(model, metadata) is expected
 
@@ -3416,7 +3422,12 @@ def test_gemma4_trtllm_backend_warning(backend, sm100f, head_dim, warns) -> None
 
     model_config = SimpleNamespace(
         attn_backend=backend,
-        pretrained_config=SimpleNamespace(head_dim=head_dim, global_head_dim=head_dim),
+        pretrained_config=SimpleNamespace(
+            head_dim=head_dim,
+            global_head_dim=head_dim,
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+        ),
     )
     with (
         mock.patch.object(modeling_gemma4, "is_sm_100f", return_value=sm100f),

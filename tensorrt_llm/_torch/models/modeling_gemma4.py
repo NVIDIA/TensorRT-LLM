@@ -1678,8 +1678,8 @@ class Gemma4ForCausalLM(SpecDecOneEngineForCausalLM[Gemma4TextModel, Gemma4TextC
             return
         config = model_config.pretrained_config
         max_head_dim = max(
-            getattr(config, "head_dim", 0) or 0,
-            getattr(config, "global_head_dim", 0) or 0,
+            _get_gemma4_layer_head_dim(config, layer_idx)
+            for layer_idx in range(config.num_hidden_layers)
         )
         if max_head_dim > 256:
             logger.warning(

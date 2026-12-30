@@ -1030,6 +1030,37 @@ def test_paged_cache_tile_cast(
         torch.testing.assert_close(output, ref, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize(
+    "extend_lens, expected_indptr",
+    [
+        ([46340, 1], [0, 46340 * 46340, 46340 * 46340 + 1]),
+        ([46341, 1], [0, 2147488281, 2147488282]),
+    ],
+)
+def test_mask_indptr_is_int64(extend_lens, expected_indptr) -> None:
+    """Mask offsets must not wrap when the dense mask exceeds int32."""
+    qo_indptr = torch.tensor([0, extend_lens[0], sum(extend_lens)], dtype=torch.int32)
+    num_contexts = len(extend_lens)
+    with mock.patch.object(triton_prefill, "_extend_attention_fwd") as launch:
+        triton_prefill_with_custom_mask(
+            q=torch.zeros(1, 1, 8),
+            k=torch.zeros(1, 1, 8),
+            v=torch.zeros(1, 1, 8),
+            output=torch.zeros(1, 1, 8),
+            qo_indptr=qo_indptr,
+            kv_cache=None,
+            prefix_lens=torch.zeros(num_contexts, dtype=torch.int32),
+            page_table_indptr=torch.zeros(num_contexts + 1, dtype=torch.int32),
+            page_table_indices=torch.empty(0, dtype=torch.int32),
+            page_size=16,
+            custom_mask=torch.ones(1, dtype=torch.bool),  # The launch is mocked.
+            sm_scale=0.125,
+        )
+    mask_indptr = launch.call_args.kwargs["mask_indptr"]
+    assert mask_indptr.dtype == torch.int64
+    assert mask_indptr.tolist() == expected_indptr
+
+
 def test_fp8_output_saturates() -> None:
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
         pytest.skip("FP8 output requires SM89 or newer")
