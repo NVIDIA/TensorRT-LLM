@@ -17,9 +17,9 @@ order) arms the worker's drafter hooks and sets up:
   through the engine's ancestral block override (`_draw_block`): on the vocab shard (`dspark_sharded_draw`), else
   by the family's replicated block draw;
 * the verify: both LM heads on pinned cuBLASLt configs (`ops/gemm/m31_head_pin`), the verify logits' all-gather +
-  cast in one multicast launch, the strict acceptance and the next-step input tokens in one launch each, and the
-  post-verify bookkeeping (the forced acceptance and the draft-forward KV rewind) in one launch
-  (`ops/m3_verify_bookkeep`);
+  cast in one multicast launch, the strict acceptance and the next-step input tokens in one launch each, the
+  padding requests' verify rows zeroed in place in one launch, and the post-verify bookkeeping (the forced
+  acceptance and the draft-forward KV rewind) in one launch (`ops/m3_verify_bookkeep`);
 * in a captured step, the layer captures as a copy kernel.
 
 Every other item computes the bits of the engine's lines it stands in for, except the MXFP8 drafter projections
@@ -42,6 +42,7 @@ from torch import nn
 
 from tensorrt_llm._torch.distributed import allgather
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.native import family_ops
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import gumbel_draft
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.comm import (
     allgather_cast as _allgather_cast,
@@ -71,6 +72,7 @@ from tensorrt_llm._torch.models.modeling_speculative import (
     external_drafter_config_kwargs,
     get_draft_model,
 )
+from tensorrt_llm._torch.speculative import interface as _spec_interface
 from tensorrt_llm._torch.speculative.dspark import DSparkWorker, set_ancestral_block_override
 from tensorrt_llm._torch.speculative.interface import (
     _FORCE_ACCEPT_RNG_COUNTER_STRIDE,
@@ -299,6 +301,8 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
     _n3a_kv_buf: Optional[torch.Tensor] = None
     _vbk_ready = False
     _overlap_side: Optional[torch.cuda.Stream] = None
+    # Set up by prebuild: the family's in-place zeroing of the verify padding rows, or None without the op.
+    _zero_rows = None
     # One step's state (cleared at its start and end): the deferred forced acceptance (num_contexts, draft length,
     # spec_metadata), the step's PrepOverlap until the drafter inputs, and (projected, (kv_flat, k)) of the joined
     # PrepOverlap for the store of that projected.
@@ -427,6 +431,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         self.enable_fused_kv_rewind(self._n3a_kv_rewind)
         _vbk.warm_up(device)
         self._vbk_ready = True
+        self._zero_rows = getattr(family_ops(), "minimax_m31_zero_padding_rows", None)
         m31_head_pin.install(m31_head_pin.HeadPin.build(lm_head, self.mapping.tp_rank))
         # The drafter prep: the fc shard and its gather; the context store.
         self._prebuild_fc_shard(draft_model)
@@ -627,6 +632,58 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         if self._overlap is not None:
             self._overlap.finish()
         return out
+
+    def _zero_padding_rows(
+        self,
+        logits,
+        spec_metadata,
+        num_contexts,
+        batch_size,
+        rows_per_request,
+        *,
+        packed_verify=False,
+    ):
+        """The engine's zeroing of the CUDA-graph padding requests' rows.
+
+        For the verify rows of a decode-only, uniform step, where this method's checks pass, the family's one-launch
+        op zeroes them in `logits` itself.
+        The engine builds the padding mask (a compare and a repeat), copies every row and fills the copy's padding rows.
+        The op reads the slot ids and writes the padding rows only. The result holds the same bits: live rows untouched,
+        padding rows +0.0. This method changes the caller's `logits` in the padding requests' rows only, whose outputs
+        are discarded. This path takes only contiguous logits at a 256-byte aligned address, as the engine's fresh copy
+        is. So the target probs see the layout the copy would have. Host state, shapes and the address only, so the
+        choice is fixed per captured graph."""
+        op = self._zero_rows if packed_verify else None
+        slot_ids = getattr(spec_metadata, "batch_slot_ids", None)
+        dummy = getattr(spec_metadata, "dummy_slot_row", 0)
+        if (
+            op is not None
+            and num_contexts == 0
+            and batch_size > 0
+            and dummy > 0
+            and slot_ids is not None
+            and slot_ids.shape[0] >= batch_size
+            and slot_ids.dtype == torch.int64
+            and slot_ids.device == logits.device
+            and not spec_metadata.is_ragged_verify
+            and not _spec_interface._CHEAP_PADDING_ROWS
+            and logits.dim() == 2
+            and logits.dtype == torch.float32
+            and logits.is_contiguous()
+            and logits.data_ptr() % 256 == 0
+            and logits.shape[0] == batch_size * rows_per_request
+            and logits.shape[0] <= 65535
+        ):
+            op(logits, slot_ids[:batch_size], int(dummy), int(rows_per_request))
+            return logits
+        return super()._zero_padding_rows(
+            logits,
+            spec_metadata,
+            num_contexts,
+            batch_size,
+            rows_per_request,
+            packed_verify=packed_verify,
+        )
 
     def _project_target_rows(self, draft_model, rows):
         """The drafter's `project_target_hidden(rows)` from this step's PrepOverlap when it computed exactly these
