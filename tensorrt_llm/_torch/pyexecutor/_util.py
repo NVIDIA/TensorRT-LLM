@@ -4870,10 +4870,9 @@ class KvCacheCreator:
         decoder generation step. It uses ``CacheType.CROSS`` with decoder
         layer count but encoder-side KV geometry.
 
-        The manager class mirrors the self pool (``KVCacheManager`` for V1,
-        ``KVCacheManagerV2`` for V2) so that both pools share the same
-        runtime ABI and scheduler integration. V1 is the default and the
-        production target for encoder-decoder models.
+        The self-attention and cross-attention pools use the same manager
+        class to share the runtime ABI and scheduler integration. Both use
+        ``KVCacheManagerV2`` by default.
 
         CrossAttention writes model-dtype K/V, regardless of the self-attention
         KV quantization. Use the same unquantized config as the cost estimate.
@@ -5063,10 +5062,21 @@ class KvCacheCreator:
                                and self._needs_gpu_kv_cache_budget_split(
                                    original_max_seq_len, self_kv_cache_config))
             if needs_gpu_split:
-                self_kv_cache_config, draft_kv_cache_config = (
-                    self._split_kv_cache_budget_for_draft(
-                        "max_gpu_total_bytes", self_kv_cache_config,
-                        draft_kv_cache_config))
+                from .kv_cache.kv_cache_manager_v2 import _raise_on_every_rank
+
+                split_error: Optional[Exception] = None
+                try:
+                    self_kv_cache_config, draft_kv_cache_config = (
+                        self._split_kv_cache_budget_for_draft(
+                            "max_gpu_total_bytes", self_kv_cache_config,
+                            draft_kv_cache_config))
+                except Exception as error:
+                    split_error = error
+                _raise_on_every_rank(
+                    split_error,
+                    self._mapping,
+                    "Splitting KV cache GPU budget between target and draft",
+                )
             for budget_attr in self._OFFLOAD_TIER_BUDGET_ATTRS:
                 self_kv_cache_config, draft_kv_cache_config = (
                     self._split_kv_cache_budget_for_draft(

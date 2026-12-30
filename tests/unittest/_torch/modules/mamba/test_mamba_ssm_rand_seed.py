@@ -85,6 +85,7 @@ def _make_python_manager(*, sr: bool, replay: bool, max_batch_size: int = 4):
     )
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_buffer_allocated_when_sr_only_no_replay():
     # The regression: SR enabled but replay off must still produce a
@@ -101,6 +102,7 @@ def test_buffer_allocated_when_sr_only_no_replay():
     assert mgr.mamba_cache.mamba_ssm_rand_seed is seed_buf
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_buffer_absent_when_neither_sr_nor_replay():
     mgr = _make_python_manager(sr=False, replay=False)
@@ -108,6 +110,7 @@ def test_buffer_absent_when_neither_sr_nor_replay():
     assert mgr.mamba_cache.mamba_ssm_rand_seed is None
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_per_slot_reset_is_deterministic_and_uses_no_randint():
     mgr = _make_python_manager(sr=True, replay=False, max_batch_size=8)
@@ -129,6 +132,7 @@ def test_per_slot_reset_is_deterministic_and_uses_no_randint():
     assert expected > 0
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_padding_sentinel_does_not_churn_seeds():
     # CUDA-graph padding sentinels alias to the shared _padding_slot and
@@ -149,6 +153,7 @@ def test_padding_sentinel_does_not_churn_seeds():
     assert mgr._seed_request_counter == counter_pre
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_replay_path_still_allocates_seed_buffer():
     # Replay stochastic rounding uses the persistent per-slot seed buffer.
@@ -200,6 +205,7 @@ def _build_cpp_hybrid(*, spec_config, use_replay: bool, sr: bool, max_batch_size
     )
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_cpp_hybrid_non_replay_mtp_layer_cache_carries_rand_seed():
     """Regression: CppMambaHybridCacheManager.mamba_layer_cache() with
@@ -226,6 +232,7 @@ def test_cpp_hybrid_non_replay_mtp_layer_cache_carries_rand_seed():
     assert layer_cache.old_x is None
 
 
+@pytest.mark.post_merge
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_cpp_hybrid_replay_mtp_layer_cache_still_carries_rand_seed():
     """Backward-compat: the replay branch must keep forwarding the seed

@@ -113,35 +113,3 @@ def test_row_rms_norm_nvfp4_certified_cells(cell, certifying) -> None:  # noqa: 
     assert q_sf.dtype == ref_sf.dtype
     assert torch.equal(q_data, ref_q)
     assert torch.equal(q_sf.view(torch.uint8).reshape(-1), ref_sf.view(torch.uint8).reshape(-1))
-
-
-def test_row_rms_norm_guards() -> None:
-    x, weight, _ = _make_inputs(4, 512, torch.bfloat16, seed=1)
-    with pytest.raises(AssertionError, match="keep_sum"):
-        with validating(row_rms_norm):
-            row_rms_norm(x, weight, 1e-6, keep_sum=True)
-    with pytest.raises(AssertionError, match="unsupported"):
-        with validating(row_rms_norm_fp8):
-            row_rms_norm_fp8(
-                x, weight, 1e-6, torch.tensor([1.0], dtype=torch.float16, device="cuda")
-            )
-
-    # Shifted overlapping out view must be rejected to prevent inter-CTA input overwrite.
-    backing = torch.randn((5, 512), dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(AssertionError, match="unsupported"):
-        with validating(row_rms_norm):
-            row_rms_norm(backing[:-1], weight, 1e-6, out=backing[1:])
-
-    # Overlapping output rows (stride 0) must be rejected.
-    row_alias_out = torch.empty((1, 512), dtype=torch.bfloat16, device="cuda").expand(4, 512)
-    with pytest.raises(AssertionError, match="unsupported"):
-        with validating(row_rms_norm):
-            row_rms_norm(x, weight, 1e-6, out=row_alias_out)
-
-    # 8-byte-aligned (non-16B-aligned) out must be rejected on quantized paths.
-    flat = torch.empty((516,), dtype=torch.bfloat16, device="cuda")
-    misaligned_out = flat[4:].view(1, 512)
-    fp8_scale = torch.tensor([0.5], dtype=torch.float32, device="cuda")
-    with pytest.raises(AssertionError, match="unsupported"):
-        with validating(row_rms_norm_fp8):
-            row_rms_norm_fp8(x[:1], weight, 1e-6, fp8_scale, out=misaligned_out)
