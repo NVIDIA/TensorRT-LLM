@@ -1250,3 +1250,30 @@ def test_cli_passes_media_defaults_to_openengine(monkeypatch, tmp_path):
     )
     assert isinstance(result.exception, _StopLaunch), result.output or result.exception
     assert server.call_args.kwargs["media_io_kwargs"] == {"video": {"num_frames": 6}}
+
+
+@pytest.mark.parametrize("with_options", [False, True])
+def test_cli_warns_once_for_unused_smg_media_options(monkeypatch, tmp_path, with_options) -> None:
+    from click.testing import CliRunner
+
+    import tensorrt_llm.commands.serve as serve_mod
+
+    pytest.importorskip("smg_grpc_proto")
+    import tensorrt_llm.grpc.smg.server as smg_server
+
+    monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    monkeypatch.setattr(smg_server, "launch_smg_server", Mock(side_effect=_StopLaunch))
+    warning = Mock()
+    monkeypatch.setattr(serve_mod.logger, "warning", warning)
+    args = [str(tmp_path), "--grpc", "--gpus_per_node", "1", "--port", "0"]
+    if with_options:
+        args.extend(["--media_io_kwargs", '{"video":{"num_frames":6}}'])
+    result = CliRunner().invoke(serve_mod.serve, args)
+    assert isinstance(result.exception, _StopLaunch), result.output or result.exception
+    messages = [
+        call.args[0] for call in warning.call_args_list if "--media_io_kwargs" in call.args[0]
+    ]
+    assert len(messages) == int(with_options)
+    if with_options:
+        assert "--grpc-protocol smg" in messages[0] and "has no effect" in messages[0]
