@@ -167,8 +167,7 @@ std::optional<std::uint64_t> CreditScheduler::allocForRemoteGrant(std::size_t by
     {
         return std::nullopt;
     }
-    if (mActiveLocalSends > 0 && mLocalHeld.empty() && mLocalReserveBytes > 0
-        && mArena.maxAllocBytes() < mLocalReserveBytes)
+    if (mActiveLocalSends > 0 && mLocalReserveBytes > 0 && mArena.maxAllocBytes() < mLocalReserveBytes)
     {
         mArena.free(*off);
         return std::nullopt;
@@ -534,11 +533,11 @@ std::optional<std::uint64_t> CreditScheduler::acquireLocal(std::size_t bytes, bo
     }
     if (eager)
     {
-        // Cap all eager (credit-less) staging at half the arena and preserve one reserved block for
-        // credited local gathers so eager staging cannot starve a credited chunk.
+        // Cap eager (credit-less) staging at half the arena and keep two reserve-sized blocks free
+        // (one for an incoming remote grant and one for the credited local reserve).
         std::size_t const rounded = mArena.blockBytes(*off);
         if (mEagerHeldBytes + rounded > mEagerBudgetBytes
-            || (mLocalReserveBytes > 0 && mArena.maxAllocBytes() < mLocalReserveBytes))
+            || (mLocalReserveBytes > 0 && mArena.freeBlocksOfSize(mLocalReserveBytes) < 2))
         {
             mArena.free(*off);
             return std::nullopt; // over the eager budget -> caller parks; credit path unaffected

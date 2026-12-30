@@ -162,4 +162,23 @@ std::size_t BuddyAllocator::maxAllocBytes() const noexcept
     return 0;
 }
 
+std::size_t BuddyAllocator::freeBlocksOfSize(std::size_t bytes) const noexcept
+{
+    if (bytes == 0 || bytes > mUsable)
+    {
+        return 0;
+    }
+    std::size_t const want = orderForBytes(bytes);
+    if (want > mMaxOrder)
+    {
+        return 0;
+    }
+    std::size_t count = 0;
+    for (std::size_t o = want; o <= mMaxOrder; ++o)
+    {
+        count += mFree[o].size() << (o - want);
+    }
+    return count;
+}
+
 } // namespace tensorrt_llm::executor::kv_cache::bounce

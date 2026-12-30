@@ -185,9 +185,9 @@ public:
     }
 
     /// Reserve one buddy block of at least `bytes` for credited local gather staging while this node
-    /// has active outbound sends. Remote grants preserve a free block of this size whenever
-    /// beginLocalSend() is active, and eager (credit-less) local gathers always preserve it so
-    /// reciprocal multi-grant traffic or eager staging cannot starve a credited local gather.
+    /// has active outbound sends. Remote grants keep one block of this size free whenever
+    /// beginLocalSend() is active. Eager (credit-less) local gathers keep two blocks of this size
+    /// free so one remains for an incoming remote grant and one remains for credited local gathers.
     void setLocalReserveBytes(std::size_t bytes);
 
     /// Track active outbound sender requests on this node. While > 0, remote grants preserve

@@ -119,6 +119,9 @@ public:
     /// order with a free block). Lets callers detect temporary allocation backpressure.
     [[nodiscard]] std::size_t maxAllocBytes() const noexcept;
 
+    /// Number of disjoint blocks of at least `bytes` that can be allocated right now (0 if none).
+    [[nodiscard]] std::size_t freeBlocksOfSize(std::size_t bytes) const noexcept;
+
     /// Number of currently-allocated blocks (for tests / metrics / leak checks).
     [[nodiscard]] std::size_t liveBlocks() const noexcept
     {
