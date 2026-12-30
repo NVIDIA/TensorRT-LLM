@@ -501,13 +501,13 @@ async def test_submit_many_input_too_long_enqueues_nothing():
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["single", "group"])
-async def test_cancelled_inputs_free_capacity_before_the_worker_drains(grouped):
+async def test_cancelled_inputs_free_capacity_before_the_worker_drains(grouped: bool) -> None:
     """A replacement fits between cancellation and the next dequeue."""
     import asyncio
 
     calls = []
 
-    def encode_fn(batch):
+    def encode_fn(batch: list[list[int]]) -> list[int]:
         calls.extend(batch)
         return [tokens[0] for tokens in batch]
 
@@ -538,7 +538,32 @@ async def test_cancelled_inputs_free_capacity_before_the_worker_drains(grouped):
         await batcher.shutdown()
 
 
-async def test_submit_many_failure_cancels_queued_inputs():
+async def test_worker_skips_input_cancelled_before_discard() -> None:
+    """A cancelled input dequeued before discard must not take a batch slot."""
+    import asyncio
+
+    calls = []
+
+    def encode_fn(batch: list[list[int]]) -> list[int]:
+        calls.append(batch)
+        return [tokens[0] for tokens in batch]
+
+    batcher = EncodeBatcher(encode_fn, max_batch_size=2, max_queue_delay=0.1, max_queue_size=3)
+    await batcher.start()
+    try:
+        cancelled = asyncio.create_task(batcher.submit([1]))
+        await asyncio.sleep(0)  # The queued input wakes the worker.
+        cancelled.cancel()  # The worker runs before submit() can discard the input.
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+
+        assert await asyncio.wait_for(batcher.submit_many([[2], [3]]), timeout=3.0) == [2, 3]
+        assert calls == [[[2], [3]]]
+    finally:
+        await batcher.shutdown()
+
+
+async def test_submit_many_failure_cancels_queued_inputs() -> None:
     """A failed group frees its queued slots before the worker can drain them."""
     import asyncio
     import threading
@@ -546,7 +571,7 @@ async def test_submit_many_failure_cancels_queued_inputs():
     calls = []
     release = threading.Event()
 
-    def encode_fn(batch):
+    def encode_fn(batch: list[list[int]]) -> list[int]:
         calls.append(batch)
         if len(calls) == 1:
             raise RuntimeError("encode failed")

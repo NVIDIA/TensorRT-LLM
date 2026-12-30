@@ -60,8 +60,7 @@ class _RequestQueue(asyncio.Queue[_QueuedRequest]):
 
     def discard(self, future: asyncio.Future) -> None:
         # The worker may already hold this input. Producers never wait on put().
-        if self._queue.pop(future, None) is not None:
-            self.task_done()
+        self._queue.pop(future, None)
 
 
 class EncodeBatcher:
