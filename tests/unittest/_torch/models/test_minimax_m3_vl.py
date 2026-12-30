@@ -49,6 +49,7 @@ from tensorrt_llm._torch.models.modeling_minimaxm3_vl import (
     merge_multimodal_embeddings,
     merge_multimodal_embeddings_inclusive,
     pad_multimodal_input_tokens,
+    prepare_multimodal_inputs_embeds,
     reanchor_multimodal_checkpoint_keys,
     split_multimodal_weights,
 )
@@ -3331,3 +3332,97 @@ def test_video_without_timing_passes_no_metadata(monkeypatch, metadata):
         {"prompt": "watch", "multi_modal_data": {"video": [video]}}, SimpleNamespace()
     )
     assert recorder.call_kwargs[0] == {"videos_kwargs": {"do_resize": True}}
+
+
+class _StubVisionTower:
+    spatial_merge_size = 1
+    dtype = torch.float32
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, pixel_values, grid_thw):
+        self.calls += 1
+        total = sum(t * h * w for t, h, w in grid_thw)
+        return torch.arange(1, total + 1, dtype=torch.float32).unsqueeze(1).repeat(1, 2)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "bad_indices, match",
+    [
+        ([0, 2, 2], "strictly increasing"),
+        ([1, 1, 2], "strictly increasing"),
+        ([2, 1, 0], "strictly increasing"),
+        ([0, 2, 1], "strictly increasing"),
+        ([0, 1, 3], "contiguous"),
+    ],
+    ids=["duplicate_tail", "duplicate_head", "reversed", "unsorted", "gapped"],
+)
+def test_prepare_multimodal_inputs_embeds_rejects_invalid_mm_token_indices(bad_indices, match):
+    embedding = torch.nn.Embedding(8, 2)
+    embedding.weight.data.zero_()
+    tower = _StubVisionTower()
+
+    with pytest.raises(ValueError, match=match):
+        prepare_multimodal_inputs_embeds(
+            input_ids=torch.zeros(6, dtype=torch.long),
+            embed_tokens=embedding,
+            vision_tower=tower,
+            image_token_id=1,
+            video_token_id=2,
+            image_pixel_values=torch.ones(1),
+            image_grid_thws=[(1, 1, 3)],
+            mm_token_indices=torch.tensor(bad_indices, dtype=torch.long),
+        )
+    assert tower.calls == 0
+
+
+@pytest.mark.cpu_only
+def test_prepare_multimodal_inputs_embeds_rejects_gapped_item_with_modality_order():
+    embedding = torch.nn.Embedding(8, 2)
+    embedding.weight.data.zero_()
+    tower = _StubVisionTower()
+
+    with pytest.raises(ValueError, match="contiguous"):
+        prepare_multimodal_inputs_embeds(
+            input_ids=torch.zeros(8, dtype=torch.long),
+            embed_tokens=embedding,
+            vision_tower=tower,
+            image_token_id=1,
+            video_token_id=2,
+            image_pixel_values=torch.ones(1),
+            image_grid_thws=[(1, 1, 2)],
+            video_pixel_values=torch.ones(1),
+            video_grid_thws=[(1, 1, 3)],
+            mm_token_indices=torch.tensor([0, 1, 3, 4, 6], dtype=torch.long),
+            mm_modality_order=["image", "video"],
+        )
+    assert tower.calls == 0
+
+
+@pytest.mark.cpu_only
+def test_prepare_multimodal_inputs_embeds_accepts_separated_contiguous_items():
+    embedding = torch.nn.Embedding(8, 2)
+    embedding.weight.data.zero_()
+    tower = _StubVisionTower()
+
+    out = prepare_multimodal_inputs_embeds(
+        input_ids=torch.zeros(8, dtype=torch.long),
+        embed_tokens=embedding,
+        vision_tower=tower,
+        image_token_id=1,
+        video_token_id=2,
+        image_pixel_values=torch.ones(1),
+        image_grid_thws=[(1, 1, 2)],
+        video_pixel_values=torch.ones(1),
+        video_grid_thws=[(1, 1, 3)],
+        mm_token_indices=torch.tensor([1, 2, 4, 5, 6], dtype=torch.long),
+        mm_modality_order=["image", "video"],
+    )
+    assert tower.calls == 2
+    assert out[0].tolist() == [0.0, 0.0]
+    assert out[1:3].tolist() == [[1.0, 1.0], [2.0, 2.0]]
+    assert out[3].tolist() == [0.0, 0.0]
+    assert out[4:7].tolist() == [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]]
+    assert out[7].tolist() == [0.0, 0.0]
