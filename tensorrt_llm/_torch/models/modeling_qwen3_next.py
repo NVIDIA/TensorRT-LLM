@@ -56,10 +56,12 @@ from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding, LMHead
 from ..modules.expert_l2_prefetch import ExpertL2Prefetch
 from ..modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
-from ..modules.fp8_block_fusion import (OUTPUT_GATE_SHAPE, can_fuse_output_gate,
+from ..modules.fp8_block_fusion import (HIDDEN_SIZE, INTERMEDIATE_SIZE,
+                                        OUTPUT_GATE_SHAPE, can_fuse_output_gate,
                                         can_fuse_residual_norm,
                                         qwen_eager_fusion_disabled,
                                         single_rank_projection)
+from ..modules.fp8_block_gate_up import Fp8BlockGateUp
 from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import (FP8QDQLinearMethod, FP8RowwiseLinearMethod,
                               Linear, TensorParallelMode,
@@ -1375,18 +1377,20 @@ def _create_mlp(model_config, aux_stream, layer_idx, shared_gate_stream=None):
             layer_idx=layer_idx,
             shared_gate_stream=shared_gate_stream,
             moe_input_dual_quant=_uses_prefill_kernels(model_config))
-    return _DenseMlpAdapter(
-        GatedMLP(
-            hidden_size=config.hidden_size,
-            intermediate_size=config.intermediate_size,
-            bias=getattr(config, "mlp_bias", False),
-            dtype=config.torch_dtype,
-            overridden_tp_size=1
-            if model_config.mapping.enable_attention_dp else None,
-            config=model_config,
-        ),
-        model_config.mapping,
+    mlp = GatedMLP(
+        hidden_size=config.hidden_size,
+        intermediate_size=config.intermediate_size,
+        bias=getattr(config, "mlp_bias", False),
+        dtype=config.torch_dtype,
+        overridden_tp_size=1
+        if model_config.mapping.enable_attention_dp else None,
+        config=model_config,
     )
+    if (_is_qwen3_5(model_config) and config.hidden_size == HIDDEN_SIZE
+            and config.intermediate_size == INTERMEDIATE_SIZE
+            and single_rank_projection(model_config.mapping)):
+        mlp.fp8_block_gate_up = Fp8BlockGateUp()
+    return _DenseMlpAdapter(mlp, model_config.mapping)
 
 
 class _Qwen3NextDecoderLayerBase(DecoderLayer):

@@ -20,7 +20,7 @@ from torch import nn
 
 from tensorrt_llm.logger import logger
 
-from .fp8_block_fusion import HIDDEN_SIZE, INTERMEDIATE_SIZE
+from .fp8_block_fusion import HIDDEN_SIZE, INTERMEDIATE_SIZE, qwen_eager_fusion_disabled
 from .linear import Linear
 
 
@@ -71,6 +71,7 @@ class Fp8BlockGateUp(nn.Module):
             or x.shape[1] != HIDDEN_SIZE
             or not x.is_contiguous()
             or torch.cuda.is_current_stream_capturing()
+            or qwen_eager_fusion_disabled()
             or not self._supports_device(projection.weight.device)
             or x.device != projection.weight.device
             or projection.lora is not None

@@ -19,7 +19,7 @@ Sharing an implementation does not make their deployment configurations intercha
 
 For dense 27B checkpoints with block-scaled FP8 weights, see
 [block-FP8 prefill on B300](b300-qwen-block-fp8.md) for activation fusion
-requirements, memory costs and fallback settings.
+requirements and fallback settings.
 
 ## Architecture and Checkpoint Differences
 
@@ -166,6 +166,12 @@ Tiling can change Q/K rounding. Changing batch size across a dispatch boundary c
 ### Disabling Eager Fusions
 
 `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1` turns off the fused all-reduce and RMSNorm kernels and the FP8 copies that RMSNorm writes for static FP8 layers, which can help when bisecting a numerics issue.
+
+For dense Qwen3.5 and Qwen3.8 27B block-FP8 models on one GPU, the same switch disables four automatic activation quantization fusions.
+On SM 10.x, eligible projections fuse quantization with the attention output gate, residual RMSNorm or GDN gated RMSNorm.
+The fourth fusion combines Gate/Up GEMM, SwiGLU and quantization on SM103 with 148 SMs (B300) or 152 SMs (GB300).
+The switch leaves QKVZ quantization and GDN convolution unchanged.
+See [block-FP8 prefill on B300](b300-qwen-block-fp8.md#select-the-execution-path) for kernel, layout and row count requirements.
 
 ### Launch the TensorRT LLM Server
 

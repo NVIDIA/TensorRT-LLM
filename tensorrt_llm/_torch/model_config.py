@@ -189,35 +189,6 @@ _MINIMAX_M3_ARCHITECTURES = {
 }
 
 
-def _normalize_gate_up_override(config: transformers.PretrainedConfig,
-                                overrides: Dict[str, Any]) -> Dict[str, Any]:
-    """Resolve explicit Gate/Up options onto the checkpoint's text config."""
-    key = "use_fp8_block_gate_up"
-    text = overrides.get("text_config")
-    nested = isinstance(text, dict) and key in text
-    if key not in overrides and not nested:
-        return overrides
-    values = [
-        o[key] for o in (overrides, text) if isinstance(o, dict) and key in o
-    ]
-    if any(type(value) is not bool for value in values):
-        raise ValueError(f"{key} must be a bool")
-    if len(values) == 2 and values[0] != values[1]:
-        raise ValueError(
-            f"Conflicting {key} values in model_kwargs and text_config")
-    if not isinstance(getattr(config, "text_config", None),
-                      transformers.PretrainedConfig):
-        if nested:
-            raise ValueError(f"Set {key} directly for text-only checkpoints")
-        return overrides
-    if text is not None and not isinstance(text, dict):
-        raise ValueError(f"Set text_config to a dict when overriding {key}")
-    normalized = dict(overrides)
-    normalized.pop(key, None)
-    normalized["text_config"] = {**(text or {}), key: values[0]}
-    return normalized
-
-
 def _is_lock_infra_error(exc: BaseException) -> bool:
     """Whether exc indicates broken lock infrastructure (not mere contention)."""
     if isinstance(exc, PermissionError):
@@ -2489,9 +2460,7 @@ class ModelConfig(Generic[TConfig]):
                             f"Applied model_kwargs: {key}={value_new} (previous value: {target_value})"
                         )
 
-            _recursive_update_config(
-                pretrained_config,
-                _normalize_gate_up_override(pretrained_config, model_kwargs))
+            _recursive_update_config(pretrained_config, model_kwargs)
 
         quant_config = QuantConfig()
         layer_quant_config = None

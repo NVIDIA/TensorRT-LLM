@@ -40,7 +40,8 @@ def test_sm103_gate_up_build_support() -> None:
 
 
 @pytest.fixture
-def sm103_gate_up() -> None:
+def sm103_gate_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", raising=False)
     if not torch.cuda.is_available():
         pytest.skip("Requires CUDA")
     device = torch.cuda.get_device_properties(torch.cuda.current_device())
@@ -128,7 +129,7 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, row
     mlp.gate_up_proj = projection
     mlp.down_proj = _RecordedDownProjection()
     mlp.layer_idx = 0
-    mlp._fp8_block_gate_up = component
+    mlp.fp8_block_gate_up = component
     marker = object()
     padded_sfa = torch.zeros((10, ld), device="cuda", dtype=torch.int32).T
     padded_sfa[:rows].copy_(sfa)
@@ -198,6 +199,7 @@ def test_missing_specialization_preserves_standard_mlp(
     from tensorrt_llm._torch.modules import gated_mlp
     from tensorrt_llm.logger import logger
 
+    monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", raising=False)
     monkeypatch.setattr(logger, "_appeared_keys", set())
     log = Mock()
     monkeypatch.setattr(logger, "log", log)
@@ -219,7 +221,7 @@ def test_missing_specialization_preserves_standard_mlp(
     mlp.activation = F.silu
     mlp.swiglu_limit = mlp.swiglu_alpha = mlp.swiglu_beta = None
     mlp.layer_idx = 0
-    mlp._fp8_block_gate_up = component = Fp8BlockGateUp()
+    mlp.fp8_block_gate_up = component = Fp8BlockGateUp()
     projection = nn.Module()
     projection.weight = SimpleNamespace(device=torch.device("cuda"))
     device = SimpleNamespace(major=10, minor=3, multi_processor_count=148)
@@ -250,31 +252,63 @@ def test_missing_specialization_preserves_standard_mlp(
     launch.assert_not_called()
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "model_type,hidden,tp,expected",
+    [
+        ("qwen3_5_text", 5120, 1, True),
+        ("qwen3_5_text", 5120, 2, False),
+        ("qwen3_5_text", 4096, 1, False),
+        ("qwen3_next", 5120, 1, False),
+    ],
+)
+def test_gate_up_selection_is_limited_to_dense_qwen(
+    monkeypatch: pytest.MonkeyPatch, model_type: str, hidden: int, tp: int, expected: bool
+) -> None:
+    from tensorrt_llm._torch.models import modeling_qwen3_next as qwen
+    from tensorrt_llm.mapping import Mapping
+
+    text = SimpleNamespace(
+        model_type=model_type,
+        hidden_size=hidden,
+        intermediate_size=17408,
+        torch_dtype=torch.bfloat16,
+    )
+    config = SimpleNamespace(pretrained_config=text, mapping=Mapping(world_size=tp, tp_size=tp))
+    # Exercise the model factory without allocating checkpoint weights.
+    monkeypatch.setattr(
+        qwen, "GatedMLP", Mock(return_value=SimpleNamespace(fp8_block_gate_up=None))
+    )
+    mlp = qwen._create_mlp(config, aux_stream=None, layer_idx=0).mlp
+    assert isinstance(mlp.fp8_block_gate_up, Fp8BlockGateUp) is expected
+
+
 @torch.inference_mode()
 def test_missing_specialization_on_sm103_uses_standard_mlp(
     sm103_gate_up: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A missing build specialization must keep the standard CUDA MLP for eligible prefill rows."""
-    from transformers import PretrainedConfig
+    """Check automatic dispatch, the live eager switch and the missing-kernel fallback."""
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.models.modeling_qwen3_next import _create_mlp
     from tensorrt_llm.models.modeling_utils import QuantConfig
     from tensorrt_llm.quantization.mode import QuantAlgo
 
     config = ModelConfig(
-        pretrained_config=PretrainedConfig(use_fp8_block_gate_up=True),
+        pretrained_config=Qwen3_5TextConfig(
+            hidden_size=5120, intermediate_size=17408, dtype=torch.bfloat16
+        ),
         quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128),
     )
-    mlp = GatedMLP(
-        hidden_size=5120, intermediate_size=17408, bias=False, dtype=torch.bfloat16, config=config
-    ).cuda()
+    mlp = _create_mlp(config, aux_stream=None, layer_idx=0).mlp.cuda()
     for linear in (mlp.gate_up_proj, mlp.down_proj):
         linear.weight.copy_(torch.randn_like(linear.weight, dtype=torch.bfloat16))
         linear.weight_scale.fill_(1 / 64)
         linear.post_load_weights()
 
     x = torch.randn((1025, 5120), device="cuda", dtype=torch.bfloat16)
-    component = mlp._fp8_block_gate_up
+    component = mlp.fp8_block_gate_up
     assert component is not None
     mlp.post_load_weights()
     assert not list(component.buffers())
@@ -284,6 +318,12 @@ def test_missing_specialization_on_sm103_uses_standard_mlp(
     with mlp.gate_up_proj.register_forward_pre_hook(lambda _, args: calls.append(args[0])):
         fused = mlp(x)
         assert not calls
+        monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
+        expected = mlp(x)
+        assert len(calls) == 1 and calls.pop() is x
+        monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED")
+        torch.testing.assert_close(mlp(x), fused, rtol=0, atol=0)
+        assert not calls
         monkeypatch.setattr(torch.ops.trtllm, "fp8_block_gate_up_available", lambda _: False)
         mlp.post_load_weights()
         assert not list(component.buffers())
@@ -291,8 +331,6 @@ def test_missing_specialization_on_sm103_uses_standard_mlp(
         assert len(calls) == 1 and calls[0] is x
         assert not list(component.buffers())
 
-    mlp._fp8_block_gate_up = None
-    expected = mlp(x)
     assert torch.isfinite(expected).all() and torch.count_nonzero(expected) > 0
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(fused, expected, rtol=0.02, atol=0.02)
@@ -338,12 +376,11 @@ def test_capture_rejected_before_scale_padding(projection: Linear) -> None:
 def test_projection_reload_and_fallback(
     projection: Linear, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
     mlp = object.__new__(GatedMLP)
     nn.Module.__init__(mlp)
     mlp.split_gate_up = False
     mlp.gate_up_proj = projection
-    mlp._fp8_block_gate_up = component = Fp8BlockGateUp()
+    mlp.fp8_block_gate_up = component = Fp8BlockGateUp()
     mlp.activation = F.silu
     mlp.swiglu_alpha = mlp.swiglu_beta = None
     mlp.down_proj = _RecordedDownProjection()
@@ -357,6 +394,9 @@ def test_projection_reload_and_fallback(
 
     x = torch.randn((1025, 5120), device="cuda", dtype=torch.bfloat16)
     original, _ = component(projection, x)
+    monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
+    assert component(projection, x) is None
+    monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED")
     # Both in-place updates and parameter replacement must be visible without a refresh hook.
     projection.weight.zero_()
     updated, _ = component(projection, x)

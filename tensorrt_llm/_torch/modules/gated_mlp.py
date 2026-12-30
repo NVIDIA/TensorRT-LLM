@@ -16,6 +16,7 @@ from ..distributed import AllReduceParams
 from ..model_config import ModelConfig
 from ..peft.lora.layer import LoraLayer, LoraModuleType
 from ..utils import Fp4QuantizedTensor
+from .fp8_block_gate_up import Fp8BlockGateUp
 from .linear import (Linear, TensorParallelMode, WeightMode,
                      WeightsLoadingConfig, is_static_nvfp4_input_eligible)
 from .swiglu import swiglu, swiglu_2in
@@ -70,18 +71,7 @@ class GatedMLP(nn.Module):
             swiglu_beta) if swiglu_beta is not None else None
 
         config = config or ModelConfig()
-        self._fp8_block_gate_up = None
-        enable_fp8_block_gate_up = getattr(config.pretrained_config,
-                                           "use_fp8_block_gate_up", False)
-        if type(enable_fp8_block_gate_up) is not bool:
-            raise ValueError("use_fp8_block_gate_up must be a bool")
-        if enable_fp8_block_gate_up:
-            from .fp8_block_fusion import single_rank_projection
-            from .fp8_block_gate_up import Fp8BlockGateUp, log_gate_up_fallback
-            if single_rank_projection(config.mapping):
-                self._fp8_block_gate_up = Fp8BlockGateUp()
-            else:
-                log_gate_up_fallback("the parallel mapping is unsupported")
+        self.fp8_block_gate_up: Optional[Fp8BlockGateUp] = None
         locality_domain_policy = getattr(config, "locality_domain_policy", None)
         use_cute_dsl_bf16_gemm = getattr(config, "use_cute_dsl_bf16_gemm",
                                          False)
@@ -495,9 +485,9 @@ class GatedMLP(nn.Module):
 
         fused_output_shape = None
         block_fp8 = None
-        if (self._fp8_block_gate_up is not None
+        if (self.fp8_block_gate_up is not None
                 and self._can_fuse_fp8_block_gate_up()):
-            block_fp8 = self._fp8_block_gate_up(self.gate_up_proj, x)
+            block_fp8 = self.fp8_block_gate_up(self.gate_up_proj, x)
         if block_fp8 is not None:
             h2 = block_fp8
         elif self._can_fuse_gate_up_swiglu_fp4out():

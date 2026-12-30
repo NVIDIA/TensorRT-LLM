@@ -9,24 +9,12 @@ packed UE8M0 scales. The kernel rounds the GEMM accumulators to BF16 before
 SwiGLU and the product to BF16 before quantization. It preserves the existing
 weight, attention and LM head precision.
 
-## Opt in
+## Automatic selection
 
-The option lives in the text checkpoint configuration. Use the existing
-`LLM(model_kwargs=...)` override. This example configures a composite Qwen3.5
-vision-language model.
-
-```python
-llm = LLM(
-    model=model_path,
-    model_kwargs={"text_config": {"use_fp8_block_gate_up": True}},
-    # Other workload settings.
-)
-```
-
-For a text-only checkpoint, put `use_fp8_block_gate_up` directly in
-`model_kwargs`. The value must be a Boolean and defaults to `False`. Preserve
-any other required model overrides when adding this key. This option does not
-enable or change QKVZ quantization.
+The dense Qwen3.5 and Qwen3.8 text backbone selects this kernel for eligible
+prefill inputs. Set `TRTLLM_QWEN3_EAGER_FUSION_DISABLED=1` before you start
+the workers to disable this kernel and the other Qwen eager fusions.
+The switch does not change QKVZ quantization.
 
 The kernel uses the original Linear weights and packed scales. Both tensors
 contain all 17408 gate rows followed by the 17408 up rows. Each two-CTA cluster
