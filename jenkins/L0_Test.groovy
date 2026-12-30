@@ -165,7 +165,7 @@ MODEL_EXPRESS_REDIS_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/redis:7-al
 UBUNTU_24_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:24.04"
 UBUNTU_26_04_IMAGE = "artifactory.pdx.nvidia.com/docker-remote/ubuntu:26.04"
 SANITY_CUDA_TOOLKIT_PKG = "cuda-toolkit-13-5"
-SANITY_EXTRA_TORCH_ARGS = "torch==2.16.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple"
+SANITY_EXTRA_TORCH_ARGS = "torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple"
 
 POD_TIMEOUT_SECONDS_TEST = env.podTimeoutSeconds ? env.podTimeoutSeconds : "21600"
 POD_TIMEOUT_SECONDS_BUILD = env.podTimeoutSeconds ? env.podTimeoutSeconds : "43200"

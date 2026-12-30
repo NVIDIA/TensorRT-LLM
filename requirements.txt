@@ -29,15 +29,15 @@ StrEnum
 # sentencepiece>=0.2.3 bundles protobuf 7.36.1 gencode that fails to import on the protobuf<7
 # runtime below; it does not declare this, so pip cannot resolve around it. Lift with the protobuf pin.
 sentencepiece>=0.1.99,<0.2.3
-# Admit the public PyTorch release and preinstalled NGC PyTorch alpha builds.
+# Admit public PyTorch 2.15.0 and the PyTorch alpha in NGC 26.12.
 # Both paths use the pinned Triton series; exclude later PyTorch releases.
-torch>=2.16.0a0,<=2.16.0
+torch>=2.15.0,<=2.16.0a0
 torchvision
 # The floor matches the exact pin of public torch above. The ceiling matches the
 # NCCL version in the NGC PyTorch container
 # (https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/)
 # so pip resolves to the container NCCL version instead of an older release.
-nvidia-nccl-cu13>=2.32.3,<=2.32.7
+nvidia-nccl-cu13>=2.30.7,<=2.32.7
 # NCCL-EP uses nccl4py's nccl.ep package. The nccl-extensions wheel is built
 # from pinned source by CMake so it links against the container's NCCL.
 nccl4py>=0.4,<=0.5
