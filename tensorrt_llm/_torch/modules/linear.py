@@ -4862,6 +4862,7 @@ _FP8_ROWWISE_GEMM_ALLREDUCE_MIN_ROWS = 128
 class Linear(nn.Module):
 
     shared_expert_refit: Optional[SharedExpertRefit] = None
+    v41_shared_unquantized: bool = False
 
     # Rows from which an E4M3 input runs the resident-weight FP8 GEMM (0: never); the model sets it on projections
     # fed by an all-reduce that releases its dependents early.
@@ -5259,6 +5260,12 @@ class Linear(nn.Module):
         self.rebuild_tensor_metadata = {}
 
         self.quant_method = self.get_quant_method(self.quant_config)
+        if self.shared_expert_refit is not None and not isinstance(
+                self.quant_method, FP8BlockScalesLinearMethod):
+            # Deferred construction resolves exclusion rules after the model factory.
+            self.shared_expert_refit = None
+            self.v41_shared_unquantized = type(
+                self.quant_method) is UnquantizedLinearMethod
         self.quant_method.create_weights(self, self.in_features,
                                          self.out_features, self.has_bias,
                                          self.dtype)
@@ -5599,13 +5606,25 @@ class Linear(nn.Module):
             assert allow_partial_loading is False, (
                 f"{type(self.quant_method).__name__} does not support "
                 "allow_partial_loading")
+        if self.v41_shared_unquantized:
+            for group in weights:
+                weight = group.get("weight")
+                if weight is not None and not isinstance(weight, torch.Tensor):
+                    weight = weight[:1]  # inspect just one row of a lazy slice
+                if ("weight_scale" in group or "weight_scale_inv" in group
+                        or (weight is not None and weight.element_size() == 1)):
+                    raise ValueError(
+                        "Scaled weights cannot load into a BF16 shared expert projection"
+                    )
         refit = self.shared_expert_refit
-        if refit is not None and (allow_partial_loading
-                                  or self._weights_transformed or refit.loaded
-                                  or self.weight_scale.dtype != torch.float32):
-            # Full reload resets the transform flag, but a captured projection
-            # still owns its packed storage. Do not load raw FP32 into it.
-            refit.stage(self, weights)
+        if refit is not None:
+            if (allow_partial_loading or self._weights_transformed
+                    or refit.loaded
+                    or self.weight_scale.dtype != torch.float32):
+                # A full reload may have reset the transform flag on packed storage.
+                refit.stage(self, weights)
+            else:
+                refit.load_initial(self, weights)
             return
         self._weights_transformed = False
         self._output_slice_cache = None
@@ -5614,11 +5633,6 @@ class Linear(nn.Module):
             weights,
             weight_mode,
             allow_partial_loading=allow_partial_loading)
-        if refit is not None:
-            refit.loaded = len(weights) == len(refit.names) and all(
-                "weight" in w and
-                ("weight_scale" in w or "weight_scale_inv" in w)
-                for w in weights)
 
     def process_weights_after_loading(self):
         self.quant_method.process_weights_after_loading(self)

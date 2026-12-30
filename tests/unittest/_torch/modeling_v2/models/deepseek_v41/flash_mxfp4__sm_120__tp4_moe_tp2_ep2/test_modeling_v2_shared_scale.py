@@ -120,26 +120,27 @@ def test_shared_decode_extreme_product() -> None:
                 )
                 assert (out.view(torch.int16) == bits).all()
                 assert not counters.any()
-        out.fill_(float("nan"))
-        kernels._down_kernel[(1,)](
-            g,
-            w,
-            sw,
-            out,
-            m,
-            2 * k,
-            k,
-            2,
-            n,
-            448.0,
-            -448.0,
-            INTER=k,
-            TM=m,
-            BN=n,
-            HAS_LIMIT=False,
-            LIMIT=0.0,
-            NUM_STAGES=2,
-            num_warps=4,
-            launch_pdl=True,
-        )
-        assert (out.view(torch.int16) == bits).all()
+        for limit in (0.0, 16.0, 2.0**54, 2.0**55):
+            out.fill_(float("nan"))
+            kernels._down_kernel[(1,)](
+                g,
+                w,
+                sw,
+                out,
+                m,
+                2 * k,
+                k,
+                2,
+                n,
+                448.0,
+                -448.0,
+                INTER=k,
+                TM=m,
+                BN=n,
+                HAS_LIMIT=limit > 0,
+                LIMIT=limit,
+                NUM_STAGES=2,
+                num_warps=4,
+                launch_pdl=True,
+            )
+            assert (out.view(torch.int16) == bits).all()

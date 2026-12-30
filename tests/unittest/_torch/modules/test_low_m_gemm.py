@@ -1729,6 +1729,9 @@ def test_shared_projection_refit(scale_first: bool) -> None:
         proj = Linear.__new__(Linear)
         torch.nn.Module.__init__(proj)
         proj.tp_mode = None
+        proj.use_cute_dsl_blockscaling_mm = True
+        proj.disable_deep_gemm = False
+        proj.round_block_scales_to_ue8m0 = True
         proj._weights_created = proj._weights_transformed = True
         proj.quant_method = FP8BlockScalesLinearMethod()
         mode = WeightMode.FUSED_GATE_UP_LINEAR if fused else WeightMode.VANILLA
@@ -1778,6 +1781,15 @@ def test_shared_projection_refit(scale_first: bool) -> None:
     model = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     torch.nn.Module.__init__(model)
     model.model = mlp
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41WeightLoader
+
+    loader = DeepseekV41WeightLoader.__new__(DeepseekV41WeightLoader)
+    loader.model, loader.is_draft_model, loader._forwarded = model, False, None
+    with patch.object(loader, "_load_weights_impl"):
+        loader.load_weights({"model.norm.weight": torch.ones(128)}, allow_partial_loading=True)
+    with pytest.raises(ValueError, match="first shared expert refit"):
+        model.post_load_weights()
+    assert "_v41_target_update" not in model.__dict__
     stage(1.5, 2.0, 4.0)
     model._v41_partial_raw_staging = {"leftover": {}}
     with patch.object(DeepseekV4ForCausalLM, "_clear_partial_staging") as clear:
@@ -1814,7 +1826,7 @@ def test_shared_projection_refit(scale_first: bool) -> None:
     assert getattr(down, "weight_scale_block128", None) is None
     assert [t.data_ptr() for p in (gu, down) for t in (p.weight, p.weight_scale)] == ptrs
     stage(4.0, None, 3.0)
-    down.load_weights([{"weight_scale": torch.ones(2, 1)}], allow_partial_loading=True)
+    down.load_weights([{"weight_scale_inv": torch.ones(2, 1)}], allow_partial_loading=True)
     with pytest.raises(ValueError, match="one shared expert scale"):
         finish_shared_refit(mlp)
     assert gu.weight[0, 0].float() * cache[0, 0] == 3.0
@@ -1868,6 +1880,8 @@ def _check_packed_reload(device: str) -> None:
     gu = mlp.shared_experts.gate_up_proj = Linear.__new__(Linear)
     torch.nn.Module.__init__(gu)
     gu.tp_mode = None
+    gu.use_cute_dsl_blockscaling_mm = False
+    gu.disable_deep_gemm = False
     gu._weights_created = gu._weights_transformed = True
     gu.quant_method = FP8BlockScalesLinearMethod()
     gu.weights_loading_config = SimpleNamespace(weight_mode=WeightMode.FUSED_GATE_UP_LINEAR)
@@ -1921,3 +1935,223 @@ def test_shared_fp16_default_dequant() -> None:
         assert (w.float() == 2).all() and s.item() == 2.0**-127
     finally:
         torch.set_default_dtype(saved)
+
+
+def _shared_projection_mlp(*, deferred=False, exclude=None, tp=1, rank=0, intermediate=128):
+    from tensorrt_llm._torch.configs.deepseekv4 import DeepseekV4Config
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import (
+        DeepseekV4MoE,
+        _make_shared_expert_mlp,
+    )
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import _configure_shared_expert_scales
+    from tensorrt_llm._torch.models.modeling_utils import apply_quant_config_exclude_modules
+    from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    config = ModelConfig(
+        pretrained_config=DeepseekV4Config(),
+        mapping=Mapping(world_size=tp, rank=rank, tp_size=tp),
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=128, exclude_modules=exclude
+        ),
+        skip_create_weights_in_init=deferred,
+    )
+    policies = DeepseekV4MoE._get_shared_expert_projection_quant_configs(config, 0)
+    moe = torch.nn.Module()
+    moe.shared_experts = _make_shared_expert_mlp(
+        GatedMLP,
+        config,
+        *policies,
+        hidden_size=128,
+        intermediate_size=intermediate,
+        bias=False,
+        dtype=torch.bfloat16,
+        use_cute_dsl_blockscaling_mm=True,
+        reduce_output=False,
+    )
+    _configure_shared_expert_scales(moe)
+    if deferred:
+        apply_quant_config_exclude_modules(config, moe.named_modules(prefix="model.layers.0.mlp"))
+        for projection in (moe.shared_experts.gate_up_proj, moe.shared_experts.down_proj):
+            projection.create_weights()
+    return moe.shared_experts
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("inverse_first", [False, True])
+def test_shared_projection_mixed_load(deferred, inverse_first, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.models.modeling_deepseekv41 import DeepseekV41WeightLoader
+    from tensorrt_llm._torch.modules import linear
+    from tensorrt_llm._torch.modules.shared_expert_scales import finish_shared_refit
+
+    for attr, value in (("get_sm_version", 103), ("is_sm_100f", True), ("is_sm_120f", False)):
+        monkeypatch.setattr(linear, attr, lambda value=value: value)
+    shared = _shared_projection_mlp(deferred=deferred, exclude=["*shared_experts.down_proj"])
+    gu, down = shared.gate_up_proj, shared.down_proj
+    assert gu.shared_expert_refit is not None and down.shared_expert_refit is None
+    assert down.weight.dtype == torch.bfloat16 and not hasattr(down, "weight_scale")
+    raw = {"layers.0.ffn.shared_experts.w2.weight": torch.ones_like(down.weight)}
+    layer = SimpleNamespace(mlp=SimpleNamespace(shared_experts=shared))
+    loader = DeepseekV41WeightLoader.__new__(DeepseekV41WeightLoader)
+    loader.model = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
+    loader.config = SimpleNamespace(num_hidden_layers=1)
+    loader.model_config = SimpleNamespace(pretrained_config=loader.config)
+    assert loader._stage_partial_raw_pairs(raw) == raw
+    with pytest.raises(ValueError, match="BF16"):
+        loader._stage_partial_raw_pairs({"layers.0.ffn.shared_experts.w2.scale": torch.ones(1, 1)})
+    down.load_weights([{"weight": next(iter(raw.values()))}])
+    assert (down.weight == 1).all()
+    weight = torch.full((128, 128), 1.125).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="BF16"):
+        down.load_weights([{"weight": weight, "weight_scale": torch.ones(1, 1)}])
+    assert (down.weight == 1).all()
+    gu.weight_scale.fill_(42)
+    keys = ["weight_scale", "weight_scale_inv"]
+    if inverse_first:
+        keys.reverse()
+    gate = {"weight": weight, keys[0]: torch.full((1, 1, 1, 1), 1.25)}
+    up = {"weight": weight, keys[1]: torch.ones(1, 1)}
+    with pytest.raises(ValueError, match="Incomplete"):
+        gu.load_weights([gate, {"weight": weight}])
+    assert not gu.shared_expert_refit.loaded and (gu.weight_scale == 42).all()
+    gu.load_weights([gate, up])
+    gu.transform_weights()
+    assert gu.weight_scale.flatten().tolist() == [1.25, 1.0]
+    ptrs = (gu.weight.data_ptr(), gu.weight_scale.data_ptr())
+    gu.load_weights([gate, up])
+    finish_shared_refit(shared)
+    assert gu.weight[0, 0].float() * gu.weight_scale[0, 0] == 1.40625
+    # Alias precedence is independent of checkpoint bucket order.
+    for key in keys:
+        gu.load_weights([{key: torch.full((1, 1), 2.0 if key.endswith("inv") else 3.0)}, {}], True)
+    gu.load_weights([{"weight": weight}, {}], True)
+    finish_shared_refit(shared)
+    assert gu.weight_scale.flatten().tolist() == [2.0, 1.0]
+    for scale in (torch.zeros(1, 1), -torch.zeros(1, 1), torch.zeros(1, 1, dtype=torch.uint8)):
+        gu.load_weights([{"weight": weight, "weight_scale": scale}, {}], True)
+        finish_shared_refit(shared)
+        assert gu.weight_scale[0, 0] == (2**-127 if scale.dtype == torch.uint8 else 0)
+    gu.load_weights(
+        [
+            {"weight": weight, "weight_scale": torch.full((1, 1), torch.finfo(torch.float32).max)},
+            {},
+        ],
+        True,
+    )
+    with pytest.raises(ValueError, match="Nonfinite"):
+        finish_shared_refit(shared)
+    assert ptrs == (gu.weight.data_ptr(), gu.weight_scale.data_ptr())
+
+
+@pytest.mark.cpu_only
+def test_shared_projection_scalar_and_first_update() -> None:
+    from tensorrt_llm._torch.modules.shared_expert_scales import finish_shared_refit
+
+    shared = _shared_projection_mlp(exclude=["*shared_experts.gate_up_proj"])
+    down = shared.down_proj
+    assert shared.gate_up_proj.shared_expert_refit is None
+    finish_shared_refit(shared)  # dummy warm-up
+    with pytest.raises(ValueError, match="first shared expert refit"):
+        finish_shared_refit(shared, require_loaded=True)
+    pair = {
+        "weight": torch.ones_like(down.weight, dtype=torch.float32).to(down.weight.dtype),
+        "weight_scale_inv": torch.ones(1, 1),
+    }
+    down.load_weights([{**pair, "input_scale": torch.tensor(4.0)}])
+    ptrs = down.input_scale.data_ptr(), down.inv_input_scale.data_ptr()
+    for update, expected in (
+        ({}, 4.0),
+        ({"input_scale": torch.tensor(2.0)}, 2.0),
+        (pair, 2.0),
+        ({**pair, "input_scale": torch.tensor(8.0)}, 8.0),
+    ):
+        down.load_weights([update], allow_partial_loading=not bool("weight" in update))
+        finish_shared_refit(shared, require_loaded=True)
+        assert (down.input_scale.item(), down.inv_input_scale.item()) == (expected, 1 / expected)
+        assert ptrs == (down.input_scale.data_ptr(), down.inv_input_scale.data_ptr())
+    down.load_weights([{"input_scale": torch.ones(2)}], True)
+    with pytest.raises(ValueError, match="layout"):
+        finish_shared_refit(shared)
+    assert down.input_scale.item() == 8.0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("rank", [0, 1])
+def test_shared_projection_global_grid(rank: int) -> None:
+    shared = _shared_projection_mlp(tp=2, rank=rank, intermediate=2304)
+    gu = shared.gate_up_proj
+    gu.weight_scale.fill_(42)
+    for partial in (False, True):
+        for bad in ({"weight_scale": torch.ones(10, 1)}, {"weight": torch.ones(1152, 128)}):
+            with pytest.raises(ValueError, match="global shared expert"):
+                gu.load_weights([bad, {}], allow_partial_loading=partial)
+    assert (gu.weight_scale == 42).all()
+    lazy = MagicMock()
+    lazy.get_shape.return_value = [10, 1, 1, 1]
+    with pytest.raises(ValueError, match="global shared expert"):
+        gu.load_weights([{"weight_scale_inv": lazy}, {}], allow_partial_loading=True)
+    lazy.__getitem__.assert_not_called()
+    good = {
+        "weight": torch.ones(2304, 128).to(torch.float8_e4m3fn),
+        "weight_scale_inv": torch.ones(18, 1, 1, 1),
+    }
+    gu.load_weights([good, good])
+    assert (gu.weight_scale == 1).all()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "target_scale,draft_scale,fuse",
+    [(1.5, 2**-127, False), (1.0, 1.5, False), (1.0, 2**-127, True)],
+)
+def test_shared_projection_draft_fusion(target_scale, draft_scale, fuse) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import (
+        draft_shared_expert_constraints,
+        fuse_megamoe_shared_experts,
+    )
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import build_shared_expert_weights
+
+    def layer(fmt, scale):
+        def projection(cols):
+            return SimpleNamespace(
+                weight=torch.zeros(512, cols, dtype=torch.float8_e4m3fn),
+                weight_scale=torch.full((4, cols // 128), scale, dtype=torch.float32),
+            )
+
+        shared = SimpleNamespace(
+            activation=torch.nn.functional.silu,
+            gate_up_proj=projection(512),
+            down_proj=projection(256),
+        )
+        backend = MagicMock(spec=MegaMoECuteDsl, combine_format=fmt)
+        backend.can_fuse_shared_expert.side_effect = (
+            lambda mlp: build_shared_expert_weights(mlp, 512) is not None
+        )
+        experts = SimpleNamespace(
+            backend=backend, num_fused_shared_expert=1, layer_idx=0, fuse_shared_expert=MagicMock()
+        )
+        return SimpleNamespace(mlp=SimpleNamespace(experts=experts, shared_experts=shared))
+
+    draft = layer("bf16", draft_scale)
+    required = draft_shared_expert_constraints([draft])
+    # A subsequent draft transform may round the scales. It cannot undo a raw veto.
+    draft.mlp.shared_experts.gate_up_proj.weight_scale.fill_(1)
+    draft.mlp.shared_experts.down_proj.weight_scale.fill_(1)
+    target = layer("bf16", target_scale)
+    other = layer("16e2m1xbf16", 1.0)
+    decisions = fuse_megamoe_shared_experts([target, draft, other], required=required)
+    assert decisions == {"bf16": fuse, "16e2m1xbf16": True}
+    for item in (target, draft):
+        assert (item.mlp.shared_experts is None) == fuse
+        assert item.mlp.experts.fuse_shared_expert.called == fuse
+        assert item.mlp.experts.backend.decline_shared_expert.called != fuse
+    assert other.mlp.shared_experts is None

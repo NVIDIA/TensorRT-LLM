@@ -63,10 +63,15 @@ def _accumulate(acc, dot, sw, sx):
     half = biased >> 1
     a = (half << 23).to(tl.float32, bitcast=True)
     b = ((biased - half) << 23).to(tl.float32, bitcast=True)
+    return _scaled_fma(dot * a, b, acc)
+
+
+@triton.jit
+def _scaled_fma(partial, scale, acc):
     return tl.inline_asm_elementwise(
         "fma.rn.f32 $0, $1, $2, $3;",
         constraints="=f,f,f,f",
-        args=[dot * a, b, acc],
+        args=[partial, scale, acc],
         dtype=tl.float32,
         is_pure=True,
         pack=1,
@@ -224,7 +229,13 @@ def _down_kernel(
         q, s = _quant_rows_128(hv, fp8_max, fp8_min)
         sw = tl.load(ws_ptr + offs_n * stride_wsn + kb)
         p = tl.dot(w, tl.trans(q))
-        acc = _accumulate(acc, p, sw, s)
+        # A bounded SwiGLU gives a scale <= 2**100. The K128 dot is below
+        # 2**25 and the activation quantizer floors its peak at 1e-10, so
+        # scaling the dot first cannot overflow or flush a nonzero partial.
+        if HAS_LIMIT and 0.0 < LIMIT and LIMIT <= 18014398509481984.0:
+            acc = _scaled_fma(p * s[None, :], sw[:, None], acc)
+        else:
+            acc = _accumulate(acc, p, sw, s)
     tl.store(
         out_ptr + offs_m[None, :] * stride_om + offs_n[:, None],
         acc.to(tl.bfloat16),

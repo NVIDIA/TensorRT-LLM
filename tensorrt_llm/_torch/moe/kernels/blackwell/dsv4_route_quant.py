@@ -1077,7 +1077,12 @@ class DSv4RouteNvfp4QuantKernel:
             exponent = bits >> 23
             if (bits & Int32(0x7FFFFF)) != Int32(0):
                 exponent = exponent + Int32(1)
-            if exponent > Int32(254):
+            # 448 * 2**-127 is the largest group peak encodable at UE8M0 code zero.
+            if _bits(amax) <= Int32(0x04600000):
+                exponent = Int32(0)
+            elif exponent < Int32(1):
+                exponent = Int32(1)
+            elif exponent > Int32(254):
                 exponent = Int32(254)
             # 2**(127 - exponent): the exact reciprocal of the decode scale.
             encode = _from_bits((Int32(254) - exponent) << 23)
