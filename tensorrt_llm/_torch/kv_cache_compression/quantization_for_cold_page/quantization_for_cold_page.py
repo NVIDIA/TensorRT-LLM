@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 from tensorrt_llm.logger import logger
 
 from ...pyexecutor.resource_manager import DataType, KVCacheCompressionManager
+from ..buffers import KVCCBuffers
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -80,6 +81,7 @@ class _ColdPageCodecState:
     layer_ids: tuple[int, ...]
     runtime_type: int
     lifecycle_metadata: tuple = field(init=False)
+    buffers: KVCCBuffers = field(init=False, repr=False)
 
 
 class ColdPageQuantizationCompression(KVCacheCompressionManager):
@@ -180,15 +182,20 @@ class ColdPageQuantizationCompression(KVCacheCompressionManager):
 
         from tensorrt_llm.bindings.internal import kv_cache_compression as native
 
-        codec_state.lifecycle_metadata = tuple(
-            self.build_lifecycle_metadata(codec_state, lifecycle) for lifecycle in lifecycles
+        # A KVCM can create a codec before the iteration policy binds. Its retry
+        # and draft codecs have independent lifetimes and page addresses.
+        buffers = KVCCBuffers()
+        metadata = (
+            self.build_lifecycle_metadata(buffers, codec_state, lifecycles) if lifecycles else ()
         )
         properties = []
-        for metadata in codec_state.lifecycle_metadata:
+        for entry in metadata:
             lifecycle = native.ColdPageLifecycleProperties()
-            lifecycle.cold_page_bytes = metadata.cold_page_bytes
+            lifecycle.cold_page_bytes = entry.cold_page_bytes
             lifecycle.page_index_location = self._page_index_location(native)
             properties.append(lifecycle)
+        codec_state.buffers = buffers
+        codec_state.lifecycle_metadata = metadata
         return properties
 
     def _page_index_location(self, native: Any) -> object:
@@ -208,8 +215,10 @@ class ColdPageQuantizationCompression(KVCacheCompressionManager):
         """Build the format-specific state owned by one native codec."""
         raise NotImplementedError
 
-    def build_lifecycle_metadata(self, codec_state: object, lifecycle: object) -> object:
-        """Resolve one KVCM lifecycle into format-specific launch metadata."""
+    def build_lifecycle_metadata(
+        self, buffers: KVCCBuffers, codec_state: _ColdPageCodecState, lifecycles: Sequence[object]
+    ) -> tuple:
+        """Build launch metadata for all lifecycles in a single codec allocation."""
         raise NotImplementedError
 
     def _calculate_quantized_range(

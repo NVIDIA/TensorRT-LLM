@@ -536,6 +536,9 @@ class TestEvictionLifecycle:
     @pytest.mark.parametrize("appended", [0, 1, 2])
     def test_shared_manager_scores_only_full_target_layers(self, appended):
         from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
+        from tensorrt_llm._torch.kv_cache_compression.triattention import (
+            triattention_cute_score_fused as fused,
+        )
 
         target = _make_fake_v2(num_layers=2 + appended)
         target._legacy_draft_layer_ids = set(target.pp_layers[2:])
@@ -548,12 +551,19 @@ class TestEvictionLifecycle:
         with (
             mock.patch.object(triattention, "DenseKVCompaction") as copy,
             mock.patch.object(
+                fused,
+                "_encode_tma_descriptors",
+                return_value=torch.zeros(1, fused.TMA_DESCRIPTOR_QWORDS, dtype=torch.int64),
+            ) as descriptors,
+            mock.patch.object(
                 triattention, "build_score_pipeline", return_value=(None, None)
             ) as score,
             mock.patch.object(method, "_warmup_eviction"),
         ):
             method.bind_kv_cache_managers(target)
-        moved = copy.call_args.args[2]
+        ((cache, moved),) = copy.call_args.args[1]
+        assert descriptors.call_args.args[1] == [0]
+        assert cache is target
         assert moved.global_layer_ids == tuple(target.pp_layers)
         assert moved.sliding_layers == {4: (0,)}
         assert score.call_args.args[0].global_layer_ids == (1,)

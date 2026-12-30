@@ -126,6 +126,7 @@ class _Codec:
                 if layer_id in self.state.layer_ids
             }
         )
+        self.layers = lifecycle.layers
         (properties,) = provider.configure(self.state, [lifecycle])
         self.cold_page_bytes = int(properties.cold_page_bytes)
         self.location = properties.page_index_location
@@ -135,11 +136,11 @@ class _Codec:
     def _pairs(self, dst, src):
         return torch.tensor(list(zip(dst, src)), dtype=torch.int32, device="cuda")
 
-    def encode(self, pages, slots):
+    def encode(self, pages, slots, lifecycle=0):
         pairs = self._pairs(pages, slots)
         self.provider.encode_cold_pages(
             self.state,
-            0,
+            lifecycle,
             self.cold.data_ptr(),
             pairs.data_ptr(),
             len(pairs),
@@ -147,11 +148,11 @@ class _Codec:
         )
         self.stream.synchronize()
 
-    def decode(self, slots, pages):
+    def decode(self, slots, pages, lifecycle=0):
         pairs = self._pairs(slots, pages)
         self.provider.decode_cold_pages(
             self.state,
-            0,
+            lifecycle,
             self.cold.data_ptr(),
             pairs.data_ptr(),
             len(pairs),
@@ -661,6 +662,33 @@ def test_encoding_is_deterministic_and_seeded(bits):
 
 
 @requires_cuda
+def test_turboquant_lifecycles_share_device_storage_with_distinct_launch_tables():
+    layers = {i: {"key": (1, 32, 576), "index_key": (1, 32, 132)} for i in range(3)}
+    codec = _Codec(_provider(4), layers, num_kv_heads=(1,) * 3, head_dim=(576,) * 3)
+    lifecycles = [
+        SimpleNamespace(layers={i: codec.layers[i] for i in indices}) for indices in ((0,), (1, 2))
+    ]
+    codec.provider.configure(codec.state, lifecycles)
+    first, second = codec.state.lifecycle_metadata
+    assert second.cold_page_bytes == 2 * first.cold_page_bytes
+    tables = [launch.table for m in (first, second) for launch in m.launches]
+    assert [table.shape[0] for table in tables] == [1, 1, 2, 2]
+    assert all(table.is_cuda for table in tables)
+    assert len({table.untyped_storage().data_ptr() for table in tables}) == 1
+    assert len({table.data_ptr() for table in tables}) == 4
+
+    for layer in range(3):
+        codec.hot[layer, "index_key"][0].fill_(layer + 1)
+    torch.cuda.current_stream().synchronize()
+    codec.encode([0], [0], lifecycle=1)
+    codec.decode([1], [0], lifecycle=1)
+    assert not codec.hot[0, "index_key"][1].any()
+    for layer in (1, 2):
+        index = codec.hot[layer, "index_key"]
+        assert torch.equal(index[1], index[0])
+
+
+@requires_cuda
 @pytest.mark.parametrize("tokens", (32, 64))
 @pytest.mark.parametrize("bits", (4, 3, 3.5, 2.5))
 def test_mla_latent_with_a_lossless_auxiliary_buffer(bits, tokens):
@@ -668,6 +696,15 @@ def test_mla_latent_with_a_lossless_auxiliary_buffer(bits, tokens):
 
     layers = {layer: {"key": (1, tokens, 576), "index_key": (1, tokens, 132)} for layer in range(3)}
     codec = _Codec(_provider(bits), layers, num_kv_heads=(1,) * 3, head_dim=(576,) * 3)
+    launches = codec.state.lifecycle_metadata[0].launches
+    views = [launch.table for launch in launches]
+    for launch in launches:
+        if not launch.copy:
+            views.append(launch.encode_args[2])
+        if launch.fractional:
+            views.extend((launch.split, launch.chosen))
+    assert len({v.untyped_storage().data_ptr() for v in views}) == 1
+    assert views[0].untyped_storage().nbytes() == codec.state.buffers.nbytes
     generator = torch.Generator(device="cuda").manual_seed(7)
     values = {
         key: _vectors("outlier_channels", (4, *codec.hot[key].shape[1:]), generator)

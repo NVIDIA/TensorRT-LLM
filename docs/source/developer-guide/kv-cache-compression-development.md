@@ -176,6 +176,34 @@ compression manager and invokes the corresponding hooks. Developers only need
 to subclass `KVCacheCompressionManager` and implement the hooks their method
 uses; the framework handles registration and callback wiring.
 
+### Fixed buffers
+
+In `bind_kv_cache_managers()`, call `super()` first, then use `self.buffers` for fixed, worker-local state.
+Each binding gets a fresh layout. Before binding and after unbinding, `self.buffers` is `None`.
+Declare storage by name. Each binding owns one device allocation and, if needed, one persistent host allocation.
+
+```python
+buffers = self.buffers
+buffers.reserve("scores", (capacity, width), torch.float32)
+buffers.reserve("indices", (capacity,), host=True)
+buffers.constant("layer_ids", layer_ids, torch.int32)
+buffers.allocate(device)
+self.scores = buffers["scores"]
+self.indices = buffers["indices"]
+self.layer_ids = buffers["layer_ids"]
+```
+
+Use `reserve` for scratch space and `constant` for known values. `allocate` uploads host constants in one batch and releases the temporary host storage. GPU inputs stay on the device.
+
+Keep the typed views for runtime use. Initialize the rows that kernels can read before their first write.
+Use the bound views for kernel compilation and graph capture. Do not resize them.
+`buffers.nbytes` and `buffers.host_bytes` include alignment padding.
+Wait for outstanding work and drop local views before calling the base unbind method.
+
+TriAttention keeps one resident scoring workspace. Extra batch scores use temporary storage and can fall back to serial scoring.
+Cold-page codecs use the same layout mechanism with a separate lifetime for each target, draft or retry.
+KVCM owns the KV pages. Do not reserve them here.
+
 ### Token eviction
 
 Declare verified layouts and deployments in `EvictionCapabilities` and list supported speculative modes.
@@ -226,7 +254,7 @@ defines its compressed format and implements the relevant APIs below.
 |---|---|
 | `create_cold_page_codec()` | Create the cold-page codec |
 | `build_codec_state()` | Define the format state and the layers it handles |
-| `build_lifecycle_metadata()` | Define and validate the cold-page layout |
+| `build_lifecycle_metadata()` | Build all launch tables in one allocation per codec |
 | `encode_cold_pages()` | Encode a batch of KV Pages into the cold-page representation |
 | `decode_cold_pages()` | Decode a batch of cold Pages back into the hot KV representation |
 | `cold_page_format_version` | Version of the encoded page format, required with a cold-page codec. Bump this version when a change to the codec would cause existing pages to decode incorrectly with the same settings; changing a setting such as the TurboQuant seed already changes the Mooncake lookup key, so it does not need a version bump |

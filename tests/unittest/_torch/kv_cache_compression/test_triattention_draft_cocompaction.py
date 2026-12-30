@@ -32,7 +32,10 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     request = _make_request(7, py_prompt_len=1, py_num_compressed_tokens=2)
     with (
         _mocked_eviction_internals(tri) as upload,
-        mock.patch.object(torch.cuda, "current_stream", return_value=stream),
+        mock.patch(
+            "tensorrt_llm._torch.kv_cache_compression.buffers.current_cuda_stream",
+            return_value=stream,
+        ),
     ):
         tri.compaction.last_use = event
         upload.side_effect = RuntimeError("Metadata upload failed")

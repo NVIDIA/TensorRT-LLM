@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.kv_cache_compression.buffers import KVCCBuffers
 from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
     TriAttentionCompressionManager,
 )
@@ -57,7 +58,10 @@ def _make_selection_buffers(
     tri.compaction = SimpleNamespace(
         prefix_lengths=torch.zeros(max_requests, dtype=torch.int32, device=device)
     )
-    tri._allocate_selection_buffers(device, tp_size=1)
+    buffers = KVCCBuffers()
+    tri._reserve_selection(buffers, tp_size=1)
+    buffers.allocate(device)
+    tri._bind_selection(buffers)
     return tri
 
 

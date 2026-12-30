@@ -13,6 +13,7 @@ from unittest import mock
 
 import torch
 
+from tensorrt_llm._torch.kv_cache_compression.buffers import KVCCBuffers
 from tensorrt_llm.mapping import Mapping
 
 
@@ -117,6 +118,7 @@ def build_compaction(**overrides):
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import KVLayout
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.dense_kv_kernels import (
         build_compaction_params,
+        reserve_move_buffers,
     )
 
     args = dict(
@@ -152,40 +154,51 @@ def build_compaction(**overrides):
     args.setdefault("swa_move_offsets", capacity_offsets(swa_window + tail) if has_swa else None)
     if has_draft:
         args.setdefault("draft_move_offsets", capacity_offsets(keep_count + draft_tail))
-    params_list = [
-        build_compaction_params(
-            KVLayout(
-                tuple(args["layer_pools"]),
-                tuple(args["layer_pool_ids"]),
-                tuple(args["dense_layers"]),
-                {swa_window: tuple(args["swa_layers"])} if has_swa else {},
-            ),
-            selected_counts=torch.full_like(args["valid_sequence_lengths"], keep_count),
-            block_offsets=args["kv_block_offsets"],
-            kept_ordinals=kept.reshape(-1, keep_count),
-            source_lengths=args["valid_sequence_lengths"],
-            dense_destination_bases=args["prompt_offsets"],
-            dense_move_offsets=args["dense_move_offsets"],
-            protected_tail_capacity=tail,
-            swa_move_offsets=args["swa_move_offsets"][None] if has_swa else None,
-            swa_destination_bases=swa_destination_bases[None] if has_swa else None,
+    buffers = KVCCBuffers()
+    layouts = [
+        KVLayout(
+            tuple(args["layer_pools"]),
+            tuple(args["layer_pool_ids"]),
+            tuple(args["dense_layers"]),
+            {swa_window: tuple(args["swa_layers"])} if has_swa else {},
         )
     ]
     if has_draft:
+        layouts.append(
+            KVLayout(
+                tuple(args["draft_layer_pools"]),
+                tuple(args["draft_layer_pool_ids"]),
+                tuple(args["draft_layers"]),
+            )
+        )
+    ordinals = kept.reshape(-1, keep_count)
+    for i, (layout, protected) in enumerate(zip(layouts, (tail, draft_tail))):
+        reserve_move_buffers(
+            buffers,
+            layout,
+            request_count,
+            keep_count,
+            ordinals.size(0) // request_count,
+            protected,
+            i,
+        )
+    buffers.allocate(device)
+    params_list = []
+    for i, layout in enumerate(layouts):
         params_list.append(
             build_compaction_params(
-                KVLayout(
-                    tuple(args["draft_layer_pools"]),
-                    tuple(args["draft_layer_pool_ids"]),
-                    tuple(args["draft_layers"]),
-                ),
+                layout,
+                buffers=buffers,
+                cache_index=i,
                 selected_counts=torch.full_like(args["valid_sequence_lengths"], keep_count),
-                block_offsets=args["draft_kv_block_offsets"],
-                kept_ordinals=kept.reshape(-1, keep_count),
+                block_offsets=args["draft_kv_block_offsets" if i else "kv_block_offsets"],
+                kept_ordinals=ordinals,
                 source_lengths=args["valid_sequence_lengths"],
                 dense_destination_bases=args["prompt_offsets"],
-                dense_move_offsets=args["draft_move_offsets"],
-                protected_tail_capacity=draft_tail,
+                dense_move_offsets=args["draft_move_offsets" if i else "dense_move_offsets"],
+                protected_tail_capacity=draft_tail if i else tail,
+                swa_move_offsets=args["swa_move_offsets"][None] if has_swa and not i else None,
+                swa_destination_bases=swa_destination_bases[None] if has_swa and not i else None,
             )
         )
     params = tuple(params_list)
@@ -515,16 +528,31 @@ def make_cute_buffers(
         max_requests, q_real.shape[2], dtype=torch.float32, device=device
     )
     manager._mean_sin = torch.empty_like(manager._mean_cos)
-    manager._allocate_selection_buffers(device, tp_size=1)
-    manager.compaction = DenseKVCompaction(
-        target,
-        None,
+    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_cute_score_fused import (
+        reserve_score_buffers,
+    )
+
+    buffers = manager.buffers = KVCCBuffers()
+    manager._reserve_selection(buffers, tp_size=1)
+    caches = [(target, layout)]
+    DenseKVCompaction.reserve(
+        buffers, caches, keep_count, manager._selection_rows_per_request, max_requests
+    )
+    reserve_score_buffers(
+        buffers,
         layout,
-        kept_positions=manager._kept_ordinal_rows,
+        max_requests,
+        num_q_heads,
+        q_real.shape[2],
+        seq_len,
+        eviction_mode == "union",
+        max_requests,
     )
-    manager._build_score_runtime(
-        score_token_capacity=seq_len, score_layout=layout, resident_requests=max_requests
-    )
+    buffers.allocate(device)
+    manager._bind_selection(buffers)
+    manager._score_freq_scale_sq = freq_scale_sq
+    manager.compaction = DenseKVCompaction(buffers, caches, manager._kept_ordinal_rows)
+    manager._build_score_runtime(score_token_capacity=seq_len, score_layout=layout, buffers=buffers)
     return manager
 
 

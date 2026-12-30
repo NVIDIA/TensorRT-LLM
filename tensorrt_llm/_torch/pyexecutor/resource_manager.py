@@ -51,6 +51,7 @@ from tensorrt_llm.sampling_params import SamplingParams
 from ..._utils import binding_to_torch_dtype, mpi_rank, nvtx_range
 from ...logger import logger
 from ...mapping import Mapping
+from ..kv_cache_compression.buffers import KVCCBuffers
 from .config_utils import (kv_cache_head_widths, kv_cache_tp_size,
                            uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
@@ -3116,6 +3117,7 @@ class KVCacheCompressionManager(BaseResourceManager):
         self.pretrained_config = pretrained_config
         self.kv_cache_manager: Optional["KVCacheManagerV2"] = None
         self.draft_kv_cache_manager: Optional["KVCacheManagerV2"] = None
+        self.buffers: Optional[KVCCBuffers] = None
 
     def bind_kv_cache_managers(
         self,
@@ -3134,6 +3136,7 @@ class KVCacheCompressionManager(BaseResourceManager):
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
         if self._binding_state != "binding":
+            self.buffers = KVCCBuffers()
             self._set_history_ownership(self.config.changes_physical_kv_length)
 
     # A plugin can bind private buffers without retaining a KVCM reference.
@@ -3148,6 +3151,7 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     def unbind_kv_cache_managers(self) -> None:
         """Release this phase's pools without closing a caller-owned observer."""
+        self.buffers = None
         self._pending_prefills = None
         if self._binding_state != "binding":
             self._set_history_ownership(False)

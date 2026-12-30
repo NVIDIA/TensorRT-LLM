@@ -35,6 +35,36 @@ class _Positions(TokenEvictionManager):
         return source_length > 4
 
 
+def test_fixed_views_share_storage_only_within_a_binding():
+    policy = _Positions(SimpleNamespace(changes_physical_kv_length=False))
+    cache = make_fake_v2()
+    assert policy.buffers is None
+    policy.bind_kv_cache_managers(cache)
+    buffers = policy.buffers
+    buffers.reserve("scores", (3, 17), torch.float32)
+    buffers.reserve("host_rows", (3, 4), host=True)
+    buffers.constant("layer_ids", [2, 0, 1], torch.int32)
+    buffers.constant("addresses", [256, 512], torch.int64)
+    buffers.allocate()
+
+    scores, layers = buffers["scores"], buffers["layer_ids"]
+    assert buffers["host_rows"].device.type == "cpu"
+    assert layers.data_ptr() % 128 == 0
+    assert (
+        len({v.untyped_storage().data_ptr() for v in (scores, layers, buffers["addresses"])}) == 1
+    )
+    scores.fill_(1)
+    assert layers.tolist() == [2, 0, 1]
+    assert buffers["addresses"].tolist() == [256, 512]
+    with pytest.raises(RuntimeError, match="already bound"):
+        buffers.reserve("late", (1,))
+    policy.unbind_kv_cache_managers()
+    assert policy.buffers is None
+    policy.bind_kv_cache_managers(cache)
+    assert policy.buffers is not buffers
+    policy.unbind_kv_cache_managers()
+
+
 @pytest.mark.parametrize("device_staging", [False, True])
 def test_direct_positions_use_prompt_page_snapshot(device_staging):
     if not device_staging and not prefer_pinned():
@@ -60,7 +90,11 @@ def test_direct_positions_use_prompt_page_snapshot(device_staging):
     requests = [make_request(i, py_prompt_len=4) for i in (0, 1)]
     batch = policy.collect_eviction_requests(requests, reserved_ids={0, 1})
     positions = torch.tensor([[4, 6, 8], [5, 7, -1]], dtype=torch.int32, device="cuda")
-    moves = DenseKVCompaction(cache, None, build_dense_kv_layout(cache), kept_positions=positions)
+    layout = build_dense_kv_layout(cache)
+    caches = [(cache, layout)]
+    DenseKVCompaction.reserve(policy.buffers, caches, positions.size(1), 1, cache.max_batch_size)
+    policy.buffers.allocate(positions.device)
+    moves = DenseKVCompaction(policy.buffers, caches, positions)
     assert moves.page_tables[0].base_rows.is_cuda is device_staging
     destinations = [range(4, 7), range(4, 6)]
     before = [pool.clone() for pool in pools]

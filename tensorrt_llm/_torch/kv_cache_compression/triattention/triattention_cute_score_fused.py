@@ -13,11 +13,14 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
+import numpy as np
 import torch
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack, make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from ..buffers import KVCCBuffers
 
 if TYPE_CHECKING:
     from ..token_eviction.compaction import KVLayout
@@ -1323,15 +1326,9 @@ def _encode_tma_descriptors(
             ]
         )
 
-    descriptors = torch.tensor(
-        descriptor_rows,
-        dtype=torch.int64,
-        device=anchor.device,
-    )
+    descriptors = torch.tensor(descriptor_rows, dtype=torch.int64, device="cpu")
     if descriptors.shape != (len(layer_pools), TMA_DESCRIPTOR_QWORDS):
         raise AssertionError("each TriAttention TMA descriptor must occupy 128 bytes")
-    if descriptors.data_ptr() % 128 or descriptors.stride(0) != TMA_DESCRIPTOR_QWORDS:
-        raise AssertionError("TriAttention TMA descriptor rows must be 128-byte aligned")
     return descriptors
 
 
@@ -1358,6 +1355,45 @@ def _get_or_compile(cache_key: tuple, build: Callable[[], object]) -> object:
     return compiled
 
 
+def reserve_score_buffers(
+    buffers: KVCCBuffers,
+    layout: KVLayout,
+    capacity: int,
+    q_heads: int,
+    num_freqs: int,
+    token_capacity: int,
+    union: bool,
+    resident_requests: int,
+) -> None:
+    """Size the persistent scorer. Larger scoring rounds borrow a temporary workspace."""
+    layers = len(layout.dense_layers)
+    heads = layout.layer_pools[layout.dense_layers[0]].shape[2]
+    segments = capacity * layers
+    if (segments - 1) * token_capacity >= 2**31:
+        raise ValueError("score bucket overflows the int32 segment offsets")
+    if not 1 <= resident_requests <= capacity:
+        raise ValueError("resident request count must fit the compiled request capacity")
+    scratch = resident_requests * heads * PADDED_HEAD_COLUMNS * layers * token_capacity
+    stats = segments * q_heads * SMALL_WORKLOAD_PAGE_SHARDS * STATS_FIELDS if union else 1
+    # The contiguous snapshot has shape [pool, request, K/V, block].
+    request_ids = np.repeat(np.arange(capacity, dtype=np.int32), layers)
+    pool_slots = np.tile([layout.layer_pool_ids[layer] for layer in layout.dense_layers], capacity)
+    offsets = (pool_slots * capacity + request_ids) * (2 * layout.blocks_per_request)
+    tokens_per_block = layout.layer_pools[layout.dense_layers[0]].shape[3]
+    buffers.constant("segment_requests", request_ids)
+    buffers.constant("segment_layers", np.tile(layout.dense_layers, capacity), torch.int32)
+    buffers.constant("segment_pages", offsets, torch.int64)
+    buffers.constant("segment_outputs", np.arange(segments, dtype=np.int32) * token_capacity)
+    buffers.constant(
+        "tma_descriptors",
+        _encode_tma_descriptors(
+            list(layout.layer_pools), list(layout.dense_layers), num_freqs, tokens_per_block
+        ),
+    )
+    buffers.reserve("score_scratch", (scratch,), torch.float32)
+    buffers.reserve("partial_stats", (stats,), torch.float32)
+
+
 def build_score_pipeline(
     layout: KVLayout,
     *,
@@ -1373,12 +1409,11 @@ def build_score_pipeline(
     score_token_capacity: int,
     union_scores: Optional[torch.Tensor] = None,
     compact_scores: bool = False,
-    resident_requests: Optional[int] = None,
+    buffers: KVCCBuffers,
 ) -> Tuple[torch.Tensor, Callable[[int, Optional[torch.Tensor]], None]]:
     """Compile a capacity-specific score pipeline and return its scratch and launcher."""
     layer_pools = layout.layer_pools
     scored_layers = layout.dense_layers
-    layer_pool_ids = layout.layer_pool_ids
     anchor_pool = layer_pools[scored_layers[0]]
     device = anchor_pool.device
     request_capacity = int(source_lengths.numel())
@@ -1390,63 +1425,19 @@ def build_score_pipeline(
     _, _, num_kv_heads, tokens_per_block, _ = anchor_pool.shape
     num_kv_heads = int(num_kv_heads)
     tokens_per_block = int(tokens_per_block)
-    max_segments = request_capacity * num_layers
-    max_segment_offset = (max_segments - 1) * score_token_capacity
-    if max_segment_offset >= 2**31:
-        raise ValueError(f"score bucket overflows the int32 segment offsets: {max_segment_offset}")
-
-    segment_request_ids = torch.arange(
-        request_capacity, dtype=torch.int32, device=device
-    ).repeat_interleave(num_layers)
-    segment_layer_ids = torch.tensor(scored_layers, dtype=torch.int32, device=device).repeat(
-        request_capacity
-    )
-    segment_pool_slots = torch.tensor(
-        tuple(layer_pool_ids[layer] for layer in scored_layers),
-        dtype=torch.int64,
-        device=device,
-    ).repeat(request_capacity)
-    segment_page_offsets = segment_pool_slots * block_offsets.stride(0) + segment_request_ids.to(
-        torch.int64
-    ) * block_offsets.stride(1)
-    segment_output_offsets = (
-        torch.arange(max_segments, dtype=torch.int64, device=device) * score_token_capacity
-    ).to(torch.int32)
-
-    resident_requests = request_capacity if resident_requests is None else resident_requests
-    if not 1 <= resident_requests <= request_capacity:
-        raise ValueError("resident request count must fit the compiled request capacity")
+    score_scratch = buffers["score_scratch"]
+    partial_stats = buffers["partial_stats"]
     scratch_per_request = num_kv_heads * PADDED_HEAD_COLUMNS * num_layers * score_token_capacity
-    score_scratch = torch.empty(
-        scratch_per_request * resident_requests,
-        dtype=torch.float32,
-        device=device,
-    )
-    partial_stats = torch.empty(
-        (
-            request_capacity * num_layers * num_q_heads * SMALL_WORKLOAD_PAGE_SHARDS * STATS_FIELDS
-            if union_scores is not None
-            else 1
-        ),
-        dtype=torch.float32,
-        device=device,
-    )
-    tma_descriptors = _encode_tma_descriptors(
-        list(layer_pools),
-        list(scored_layers),
-        num_freqs,
-        tokens_per_block,
-    )
 
     scratch_operand_index = 13
     normalize_scratch_operand_index = 1
     score_operands = (
         (block_offsets.view(-1), 16),
-        (segment_page_offsets, 16),
-        (segment_request_ids, 16),
-        (segment_layer_ids, 16),
+        (buffers["segment_pages"], 16),
+        (buffers["segment_requests"], 16),
+        (buffers["segment_layers"], 16),
         (source_lengths, 4),
-        (segment_output_offsets, 16),
+        (buffers["segment_outputs"], 16),
         (prompt_lengths, 4),
         (q_real.view(-1), 16),
         (q_imag.view(-1), 16),
@@ -1457,7 +1448,7 @@ def build_score_pipeline(
         (score_scratch, 16),
         (partial_stats, 16),
         (anchor_pool, 16),
-        (tma_descriptors, 128),
+        (buffers["tma_descriptors"], 128),
     )
     assert score_operands[scratch_operand_index][0] is score_scratch
     score_args = tuple(
@@ -1548,7 +1539,7 @@ def build_score_pipeline(
             (partial_stats, 16),
             (score_scratch, 16),
             (source_lengths, 4),
-            (segment_output_offsets, 16),
+            (buffers["segment_outputs"], 16),
             (prompt_lengths, 4),
             (union_scores, 16),
         )

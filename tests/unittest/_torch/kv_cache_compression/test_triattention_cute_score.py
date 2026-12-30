@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_dense_kv_layout
-from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
+from tensorrt_llm._torch.memory_buffer_utils import Buffers
 
 from .conftest import encode_block_offsets as _encode_block_offsets
 from .conftest import launch_split_scores as _launch_split_scores
@@ -238,6 +238,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
 
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_cute_score_fused import (
         build_score_pipeline,
+        reserve_score_buffers,
     )
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_kernels import (
         compute_mean_phase,
@@ -285,9 +286,24 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
 
     outputs = []
     scratch_sizes = []
+    from tensorrt_llm._torch.kv_cache_compression.buffers import KVCCBuffers
+
+    layout = build_dense_kv_layout(tri.kv_cache_manager)
     for compact, capacity in ((False, 8192), (True, 384)):
+        buffers = KVCCBuffers()
+        reserve_score_buffers(
+            buffers,
+            layout,
+            lengths.numel(),
+            tri._num_q_heads,
+            tri._score_q_real.shape[2],
+            capacity,
+            False,
+            1 if compact else lengths.numel(),
+        )
+        buffers.allocate(lengths.device)
         scratch, launch = build_score_pipeline(
-            build_dense_kv_layout(tri.kv_cache_manager),
+            layout,
             block_offsets=tri.compaction.block_offsets,
             source_lengths=lengths,
             prompt_lengths=prompts,
@@ -299,7 +315,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             freq_scale_sq=tri._freq_scale_sq,
             score_token_capacity=capacity,
             compact_scores=compact,
-            resident_requests=1 if compact else None,
+            buffers=buffers,
         )
         resident_scratch = scratch
         if compact:
@@ -390,7 +406,20 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             tri._selection_width_capacity = 256
             for pool, original in zip(layout.layer_pools, original_pools):
                 pool.copy_(original)
+            tri.buffers = KVCCBuffers()
             tri._initialize_dense_kv(layout)
+            base = tri._score_scratch.untyped_storage().data_ptr()
+            for view in (
+                tri._score_scratch,
+                tri._mean_cos,
+                tri._score_q_real,
+                tri._provisional_rows,
+                tri._kept_ordinal_rows,
+                tri.compaction.block_offsets,
+                tri.compaction.metadata_device,
+                tri.compaction._params[0].pack_args[3],
+            ):
+                assert view.untyped_storage().data_ptr() == base
             # Initialization launches the fallback kernels with no KV reads or
             # moves: the entire nonzero pool must remain unchanged.
             for pool, original in zip(layout.layer_pools, original_pools):
@@ -414,8 +443,8 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                 mock.patch.object(
                     torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")
                 ),
-                mock.patch.object(triattention.Buffers, "_allocate_raw", allocate),
-                mock.patch.object(triattention.Buffers, "_evict_unreserved", return_value=0),
+                mock.patch.object(Buffers, "_allocate_raw", allocate),
+                mock.patch.object(Buffers, "_evict_unreserved", return_value=0),
                 mock.patch.object(
                     tri.compaction, "prepare_inputs", wraps=tri.compaction.prepare_inputs
                 ) as execute,
