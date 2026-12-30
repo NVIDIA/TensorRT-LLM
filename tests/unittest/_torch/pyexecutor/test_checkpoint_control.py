@@ -557,6 +557,7 @@ def native_control(protected_engine):
         ("unused_tail", None),
         ("missing_backing", "backing"),
         ("orphan_row", "owners"),
+        ("swapped_rows", "resident storage"),
         ("wrong_owner", "owner"),
         ("suspended", "owner"),
         ("committed_prefix", "owner"),
@@ -569,6 +570,9 @@ def native_control(protected_engine):
         ("wrong_guard", "guard"),
         ("moved_page", "resident storage"),
         ("leaked_page", "resident storage"),
+        ("validation_end", "Validation left stale owners"),
+        ("activation_prepare", "Activation lacks current protected runtime evidence"),
+        ("unchanged", None),
     ],
 )
 def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, change, error) -> None:
@@ -599,7 +603,7 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
         cuda_graph_runner=runner, _buffers=make_dataclass("Buffers", [])()
     )
     manager = engine.kv_cache_manager = MagicMock(spec=KVCacheManagerV2)
-    manager.layer_offsets = {0: 0} if guard else {}
+    manager.layer_offsets = {3: 0} if guard else {}
     manager.guard_page_index.return_value = 6
     manager.get_batch_cache_indices.return_value = [[6]]
     manager.get_buffers.return_value = SimpleNamespace(
@@ -616,7 +620,8 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
     manager.impl.get_storage_statistics.return_value = [pool]
     manager.index_mapper = MagicMock()
     manager.index_mapper.size.return_value = 1
-    manager.index_mapper.get_index.return_value = 0
+    rows = {owner: 0}
+    manager.index_mapper.get_index.side_effect = rows.__getitem__
     manager.index_mapper.num_free_slots.return_value = 3
     slot = -1 if change in ("missing_live_page", "expired_window_page") else 3
     manager._stale_block_range.return_value = (0, int(change == "expired_window_page"))
@@ -634,6 +639,18 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
         get_base_page_indices=lambda group, beam: table,
     )
     manager.kv_cache_map = {owner: cache}
+    if change == "swapped_rows":
+        rows[43] = 1
+        runner.retiring_padding_ids.return_value = set(rows)
+        manager.index_mapper.size.return_value = 2
+        manager.index_mapper.num_free_slots.return_value = 2
+        other = SimpleNamespace(**vars(cache))
+        other.id = 43
+        other.get_aggregated_page_indices = lambda group, beam: [4]
+        other.get_base_page_indices = lambda group, beam: [4, -1]
+        manager.kv_cache_map[other.id] = other
+        manager.host_kv_cache_block_offsets[0, 1, 0] = array("i", [4, -1])
+        pool.free -= 1
     control.profile = CheckpointProfile(profile_digest="a" * 64, cohort_digest="b" * 64, ranks=[0])
     if change == "missing_live_page":
         # Agreement between three invalid tables must not establish a capture baseline.
@@ -650,6 +667,11 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
         manager.impl.is_memory_ready.return_value = False
     elif change == "orphan_row":
         manager.index_mapper.size.return_value += 1
+    elif change == "swapped_rows":
+        # Keep both page tables valid. Only the retained owner-to-row mapping changes.
+        rows[owner], rows[43] = rows[43], rows[owner]
+        offsets = manager.host_kv_cache_block_offsets
+        offsets[0, 0, 0], offsets[0, 1, 0] = offsets[0, 1, 0], offsets[0, 0, 0]
     elif change == "wrong_owner":
         cache.id = 41
     elif change == "suspended":
@@ -685,8 +707,22 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
         "remaining_seconds": 1,
         "source_session_id": "source",
     }
+    if change == "scaled_guard":
+        manager.get_batch_cache_indices.reset_mock()
     reply = control._run_message(message)
     assert not queue.can_enqueue_request()
+    if change == "scaled_guard":
+        manager.get_batch_cache_indices.assert_called_once_with(
+            [_GUARD_PAGE_REQUEST_ID], layer_idx=3
+        )
+    if change in ("validation_end", "activation_prepare", "unchanged"):
+        assert reply["error"] is None
+        assert control._phase is CheckpointStep.RESTORE
+        reply = _validate_resident_tp1(control, ctx, pool, change, monkeypatch)
+        if change == "unchanged":
+            assert reply["error"] is None
+            assert queue.can_enqueue_request()
+            return
     if error is None:
         assert reply["error"] is None
         assert control._phase is CheckpointStep.RESTORE
@@ -696,6 +732,34 @@ def test_resident_tp1_restore_gates_admission(native_control, monkeypatch, chang
         with pytest.raises(RuntimeError):
             queue.open_checkpoint_admission("destination")
         assert not queue.can_enqueue_request()
+
+
+def _validate_resident_tp1(control, ctx, pool, change, monkeypatch):
+    """Change only pool occupancy at the selected boundary after a successful restore."""
+    engine = control.engine
+    queue = engine.executor_request_queue
+    engine.control_action = MagicMock()
+    monkeypatch.setattr("torch.cuda.synchronize", lambda: None)
+
+    def run(step, **kwargs):
+        assert not queue.can_enqueue_request()
+        return control._run_message(
+            {
+                "step": step.value,
+                "context": dict(ctx.model_dump(), operation_id=step.value),
+                "remaining_seconds": 1,
+                **kwargs,
+            }
+        )
+
+    assert run(CheckpointStep.VALIDATION_START, validation_token="probe")["error"] is None
+    control._observe_replay("probe", 1, {}, {})
+    for step in (CheckpointStep.VALIDATION_END, CheckpointStep.ACTIVATION_PREPARE):
+        if change == step.value:
+            pool.free -= 1
+            return run(step)
+        assert run(step)["error"] is None
+    return run(CheckpointStep.ACTIVATION_COMMIT)
 
 
 def test_shutdown_retains_resources_while_command_is_active(native_control) -> None:
