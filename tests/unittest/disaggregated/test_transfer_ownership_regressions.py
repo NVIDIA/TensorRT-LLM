@@ -6344,10 +6344,12 @@ def test_interrupted_request_fan_out_stops_awaiting_only_unasked_writers(failure
         if not first:
             receiver._get_or_connect_dealer = receiver._dealers.__getitem__
             writer = receiver._dealers["ctx0"]
-            writer.send.reset_mock()
+            writer.try_send.reset_mock()
             for _ in range(2):
                 session.notify_cancel({"ctx0"})
-            writer.send.assert_called_once_with([MessageType.CANCEL_SESSION, b"152", b"gen", b"0"])
+            writer.try_send.assert_called_once_with(
+                [MessageType.CANCEL_SESSION, b"152", b"gen", b"0"], wait_for_lock=True
+            )
         session.cancel_local()
         assert session.resources_drained() == first
         assert session.failed_receive_awaits_writers() == (not first)

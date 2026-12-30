@@ -610,7 +610,7 @@ def test_refresh_fences_stale_publications_and_queued_writes(worker, task):
     sender._messenger = Mock()
     for writer in (("old", 0), ("ctx", 1), ("ctx", 0)):
         receiver._request_sender_data("ctx0", info.to_bytes(), token, writer=writer)
-        message = receiver._get_or_connect_dealer.return_value.send.call_args.args[0]
+        message = receiver._get_or_connect_dealer.return_value.try_send.call_args.args[0]
         sender._respond_with_kv(b"route", message)
         if writer != ("ctx", 0):
             rejection = transfer._make_kv_result_msg(
@@ -2335,8 +2335,9 @@ def test_direct_cancel_retries_after_lost_quiescence_ack(
     receiver = rx._receiver
     _, sender, queue = _make_sleep_worker()
     dealer = Mock()
-    dealer.send.side_effect = sender._handle_cancel_session
-    dealer.try_send.side_effect = lambda frames: dealer.send(frames) or True
+    dealer.try_send.side_effect = (
+        lambda frames, **kwargs: sender._handle_cancel_session(frames) or True
+    )
     receiver._dealers = {"ctx0": dealer}
     receiver._get_or_connect_dealer = receiver._dealers.__getitem__
     reply = Mock()

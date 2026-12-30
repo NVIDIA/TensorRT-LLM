@@ -628,8 +628,8 @@ def test_nonblocking_gen_progress_notifies_unsettled_senders_once(terminal: str)
     transceiver = _gen_transceiver(session)
     for _ in range(2):
         assert transceiver.check_gen_transfer_status(0) == ([], [], [])
-    session._receiver._get_or_connect_dealer.return_value.send.assert_called_once_with(
-        _cancel(routing=True)
+    session._receiver._get_or_connect_dealer.return_value.try_send.assert_called_once_with(
+        _cancel(routing=True), wait_for_lock=True
     )
     assert transceiver._recv_sessions == {401: session}
     assert not session.resources_drained()

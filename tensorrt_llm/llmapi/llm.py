@@ -2411,7 +2411,13 @@ class BaseLLM:
         # Retrieve the instance if it still exists
         instance = self_ref()
         if instance is not None:
-            instance.shutdown()
+            instance._finalize()
+
+    def _finalize(self) -> None:
+        # A refused drain leaves the executor attached for an explicit retry.
+        executor = getattr(self, "_executor", None)
+        if not getattr(executor, "_retry_engine_shutdown", False):
+            self.shutdown()
 
     def __enter__(self):
         return self
@@ -2428,7 +2434,7 @@ class BaseLLM:
         raise RuntimeError("LLM object can not be pickled.")
 
     def __del__(self):
-        self.shutdown()
+        self._finalize()
 
 
 @append_docstring(TORCH_LLM_DOCSTRING)

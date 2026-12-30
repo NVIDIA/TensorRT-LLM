@@ -2157,9 +2157,9 @@ class BaseWorker(GenerationExecutor):
         return exc_type is None or exc_type == self.WorkerExit
 
     def __del__(self):
-        # Finalizers run at a different time on each rank, so they must not
-        # retry a failed collective shutdown.
-        if getattr(self, "_collective_shutdown_failed", False):
+        # A late retry can enter collectives or destroy a newer worker's process group.
+        if (getattr(self, "_collective_shutdown_failed", False)
+                or getattr(self, "_retry_engine_shutdown", False)):
             return
         self.shutdown()
 

@@ -1032,6 +1032,10 @@ class Sender(SenderBase):
         self._peer_requests: dict = {}
         self._peer_requests_timestamps: dict[int, float] = {}  # unique_rid -> insert time
         self._peer_requests_lock = threading.Lock()
+        # The executor's lock-free idle check can race the listener's first publication.
+        self._peer_timeouts = {}
+        self._extended_deadlines = {}
+        self._deadline_heap = []
         self._messenger = ZMQMessenger(mode="ROUTER")
         self._dealers = {}  # used by listener thread only (single-threaded path)
         self._thread_local = threading.local()  # per-thread DEALER cache for worker threads
@@ -2396,7 +2400,9 @@ class Sender(SenderBase):
         retries: dict[str, OrderedDict[tuple[bytes, ...], float]] = {}
         retry_at = 0.0
         retry_delay = 0.01
-        pending_count = 0
+        # Reserve capacity for cancellation ACKs even when a different peer has
+        # filled the result backlog. Older receivers only send one cancel.
+        pending_counts = {True: 0, False: 0}
         try:
             while True:
                 if retries and (now := time.monotonic()) >= retry_at:
@@ -2404,14 +2410,14 @@ class Sender(SenderBase):
                     for endpoint, pending in list(retries.items()):
                         for _ in range(min(len(pending), 32)):
                             frames, expiry = next(iter(pending.items()))
-                            if now >= expiry:
+                            if not self._try_send_refusal(endpoint, list(frames)):
+                                if now < expiry:
+                                    break
                                 logger.error(
                                     f"KV refusal expired for {endpoint}. Writer proof remains unconfirmed."
                                 )
-                            elif not self._try_send_refusal(endpoint, list(frames)):
-                                break
                             pending.popitem(last=False)
-                            pending_count -= 1
+                            pending_counts[frames[0] == MessageType.SESSION_QUIESCED] -= 1
                             progressed = True
                         if not pending:
                             del retries[endpoint]
@@ -2459,7 +2465,8 @@ class Sender(SenderBase):
                         frames = tuple(message)
                         if endpoint in retries and frames in retries[endpoint]:
                             continue
-                        if pending_count >= self._MAX_DEFERRED_RESULTS:
+                        is_ack = frames[0] == MessageType.SESSION_QUIESCED
+                        if pending_counts[is_ack] >= self._MAX_DEFERRED_RESULTS:
                             logger.error(
                                 f"KV refusal backlog full for {endpoint}. Writer proof remains unconfirmed."
                             )
@@ -2467,7 +2474,7 @@ class Sender(SenderBase):
                         retries.setdefault(endpoint, OrderedDict())[frames] = (
                             time.monotonic() + self._retirement_ttl_s
                         )
-                        pending_count += 1
+                        pending_counts[is_ack] += 1
                     continue
                 if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
                     self._emit_kv_transfer_event(
@@ -3914,8 +3921,7 @@ class Sender(SenderBase):
         if not sent:
             if self.ownership_enabled(context_first=True):
                 return False
-            # No local access remains. Retry delivery in the bounded result queue.
-            # A repeated cancel can regenerate the ACK from the admission fence.
+            # No local access remains. Retry on the same worker and socket.
             self._send_task_queues[thread_idx].put((marker.endpoint, message))
         with self._sessions_lock:
             self._pending_session_quiescence.discard(marker)
@@ -6399,7 +6405,7 @@ class Receiver(ReceiverBase):
         Args:
             unique_rid: Immutable receive identity.
             sender_endpoints: Writers that still need cancellation notification.
-            nonblocking: Leave backpressured endpoints unsent for later progress.
+            nonblocking: Skip even a busy local send lock. Never wait for socket capacity.
             receiver_identity: Original receive rank for cancellation after session retirement.
             writer: Original context instance and publication token after retirement.
             live_session: Session holding the per-rank tokens during cancellation.
@@ -6433,11 +6439,8 @@ class Receiver(ReceiverBase):
                         continue
                 else:
                     dealer = self._get_or_connect_dealer(endpoint)
-                    if nonblocking or getattr(live_session, "_uses_legacy_bounce", False) is True:
-                        if not dealer.try_send(message):
-                            continue
-                    else:
-                        dealer.send(message)
+                    if not dealer.try_send(message, wait_for_lock=not nonblocking):
+                        continue
                 sent.add(endpoint)
             except Exception as e:
                 logger.warning(f"send_cancel_to_senders: failed for rid={unique_rid}: {e}")
@@ -6694,21 +6697,12 @@ class Receiver(ReceiverBase):
             messenger = self._get_or_connect_dealer(endpoint)
         except Exception as error:
             raise _RequestNotSent(f"no connection to sender endpoint {endpoint!r}") from error
-        try:
-            message = [MessageType.REQUEST_DATA, receiver_info_bytes, kv_result_report_token]
-            if writer is not None:
-                message.append(msgpack.packb(writer))
-            # Sleep and bounce retries can fill the same DEALER used for publication.
-            if (
-                self._sleep_tracker is not None
-                or getattr(getattr(self, "_agent", None), "bounce_enabled", False) is True
-            ):
-                if not messenger.try_send(message, wait_for_lock=True):
-                    raise _RequestNotSent(f"KV sender queue full or busy at {endpoint!r}")
-            else:
-                messenger.send(message)
-        except zmq.Again as error:
-            raise _RequestNotSent(f"KV sender queue full at {endpoint!r}") from error
+        message = [MessageType.REQUEST_DATA, receiver_info_bytes, kv_result_report_token]
+        if writer is not None:
+            message.append(msgpack.packb(writer))
+        # Cancels share this DEALER. A stalled writer must not block the scheduler.
+        if not messenger.try_send(message, wait_for_lock=True):
+            raise _RequestNotSent(f"KV sender queue full or busy at {endpoint!r}")
 
     def __del__(self):
         try:
@@ -7622,13 +7616,14 @@ class RxSession(RxSessionBase):
         tracker.cancels.update_live(rid, targets, sent)
 
     _CANCEL_BACKOFF_MS = 10
+    _cancel_retry_interval_s = 0.25
     _next_cancel_retry = 0.0
     _next_unsent_retry = math.inf
 
     def _record_cancel_send(self, targets: set[str], sent: set[str]) -> None:
         if sent:
             self._cancelled_sender_endpoints.update(sent)
-        if targets == sent:
+        if targets <= self._cancelled_sender_endpoints:
             self._next_unsent_retry = math.inf
         elif self._next_unsent_retry == math.inf:
             # Retry once on the next poll before backing off a full socket.
@@ -7640,28 +7635,33 @@ class RxSession(RxSessionBase):
             delay_ms = 1 + (self.disagg_request_id - now_ms) % self._CANCEL_BACKOFF_MS
             self._next_unsent_retry = (now_ms + delay_ms) / 1000
 
-    def _retry_unsettled_writers_locked(self) -> None:
-        """A queued cancel can lose its quiescence ACK or terminal bounce result."""
+    def _retry_unsettled_writers_locked(self) -> bool:
+        """Select pending writers and return whether to rebroadcast an untagged cancel."""
         now = time.monotonic()
         if now < self._next_cancel_retry:
-            return
-        self._next_cancel_retry = now + 0.25
+            return False
+        if (
+            self._cancelled_sender_endpoints
+            and not self._uses_legacy_bounce
+            and self._sleep_sender_info is None
+        ):
+            # Direct writers retry their own ACKs. Back off after the first replay.
+            self._cancel_retry_interval_s = min(4.0, 2 * self._cancel_retry_interval_s)
+        self._next_cancel_retry = now + self._cancel_retry_interval_s
         if not self._cancelled_sender_endpoints:
-            return
+            return False
         pending = set()
         for task in self._kv_tasks:
             if task._legacy_published:
                 pending.update(self._legacy_outstanding_writers(task))
         if self._terminal_aux_awaits_writers():
             pending.update(self._outstanding_aux_writers(self._kv_tasks[0]))
-        if not pending:
-            return
         if self._sleep_sender_info is None:
-            # Untagged sessions retain only the set of published endpoints.
-            self._cancelled_sender_endpoints.clear()
-        else:
-            routes = self._sleep_sender_info[1]
-            self._cancelled_sender_endpoints.difference_update(routes[r] for r in pending)
+            # A failed replay must not put an already queued cancel on the fast retry path.
+            return bool(pending)
+        routes = self._sleep_sender_info[1]
+        self._cancelled_sender_endpoints.difference_update(routes[r] for r in pending)
+        return False
 
     def notify_cancel(
         self, sender_endpoints: Optional[set[str]] = None, *, nonblocking: bool = False
@@ -7685,15 +7685,17 @@ class RxSession(RxSessionBase):
                 sender_endpoints = self.capture_cancel_targets()
             with self.lock:
                 self._cancel_notification_started = True
-                if not self._enforce_physical_ownership:
-                    self._retry_unsettled_writers_locked()
+                rebroadcast = (
+                    not self._enforce_physical_ownership and self._retry_unsettled_writers_locked()
+                )
                 if (
                     isinstance(self._receiver, Receiver)
                     and self._receiver._sleep_tracker is not None
                 ):
                     self.notify_sleep_cancel_locked(sender_endpoints, self._receiver._sleep_tracker)
                     return
-            sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
+            if not rebroadcast:
+                sender_endpoints = sender_endpoints - self._cancelled_sender_endpoints
             if nonblocking:
                 if not sender_endpoints:
                     return

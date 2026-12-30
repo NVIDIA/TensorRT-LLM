@@ -365,7 +365,7 @@ def test_only_result_sends_retry_interruptibly() -> None:
             with pytest.raises(transfer._RequestNotSent, match="queue full"):
                 receiver._request_sender_data(dealer.endpoint, b"request", b"token")
             socket.send_multipart.assert_called_once_with(
-                [transfer.MessageType.REQUEST_DATA, b"request", b"token"]
+                [transfer.MessageType.REQUEST_DATA, b"request", b"token"], flags=zmq.DONTWAIT
             )
             socket.send_multipart.side_effect = [zmq.Again(), None]
             dealer.send_interruptible([b"failed"], should_retry=lambda: True)
