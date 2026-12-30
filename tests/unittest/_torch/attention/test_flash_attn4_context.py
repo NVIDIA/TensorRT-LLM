@@ -105,6 +105,12 @@ def _case(
         (False, 1.7, None, True),
         (True, 1.0, [8, 8], True),
         (True, 1.0, [8, 8, 13], False),
+        pytest.param(True, 1.0, [1024, 1024], True, id="dense-long"),
+        # With one query head per KV head on SM103, FA4 b19 changes Q stages
+        # when the longest segment exceeds the 128-row tile.
+        pytest.param(False, 1.0, [64, 128], True, id="varlen-max-128"),
+        pytest.param(False, 1.0, [64, 129], True, id="varlen-max-129"),
+        pytest.param(True, 1.0, [64] * 15 + [1024], True, id="varlen-skewed"),
     ],
 )
 def test_context_segments_match_reference(
@@ -129,10 +135,13 @@ def test_context_segments_match_reference(
     assert metadata.seq_lens is not None
     segments = metadata.seq_lens.tolist()
     if offsets and len(set(segments)) > 1:
+        assert first["out"].shape == (sum(segments), 16, 72)
         assert first["cu_seqlens_q"] is first["cu_seqlens_k"] is metadata.cu_q_seqlens
         assert first["max_seqlen_q"] == first["max_seqlen_k"] == max(segments)
     else:
         assert "cu_seqlens_q" not in first
+        if len(set(segments)) == 1:
+            assert first["out"].shape == (len(segments), segments[0], 16, 72)
     offset = 0
     for length in segments:
         if not length:
