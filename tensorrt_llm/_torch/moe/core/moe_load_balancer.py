@@ -79,7 +79,7 @@ per_layer_dynamic_only_moe_model_arch_list = [
 ]
 
 # Architectures whose targets move their own replicas under online standard EPLB, so the
-# engine creates no balancer for them in that mode (the Ergo TP8 generation target).
+# engine creates no balancer for them in that mode (the Ergo TP8 and TP16 generation targets).
 target_online_moe_model_arch_list = [
     "ErgoForCausalLM",
 ]
