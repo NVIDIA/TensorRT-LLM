@@ -31,7 +31,13 @@ from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (
 )
 from tensorrt_llm.tensorrt_llm_transfer_agent_binding import TransferStatus as CppTransferStatus
 
-from ..base.agent import BaseTransferAgent, RegMemoryDescs, TransferRequest, TransferStatus
+from ..base.agent import (
+    BaseTransferAgent,
+    RegMemoryDescs,
+    TransferRequest,
+    TransferRequestCreationError,
+    TransferStatus,
+)
 from .bounce_knobs import effective_agent_bounce_params
 
 # NIXL's UCX progress thread (nixlUcxSharedThread) casts pthrDelay to int before poll(), so
@@ -378,9 +384,14 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
 
         request should be a C++ TransferRequest (from tensorrt_llm_transfer_agent_binding).
         """
-        cpp_status = self._cpp_agent.submit_transfer_requests(request)
+        try:
+            cpp_status = self._cpp_agent.submit_transfer_requests(request)
+        except RuntimeError as error:
+            if "createXferReq failed" in str(error):
+                raise TransferRequestCreationError(str(error)) from error
+            raise
         if cpp_status is None:
-            raise RuntimeError("NIXL could not create a transfer request")
+            raise TransferRequestCreationError("NIXL could not create a transfer request")
         return BindingsNixlTransferStatus(cpp_status, agent_name=self.name)
 
     def _convert_reg_memory_descs(self, descs: RegMemoryDescs) -> "MemoryDescs":

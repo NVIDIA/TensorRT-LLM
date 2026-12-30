@@ -82,6 +82,10 @@ class RegMemoryDescs:
     descs: List[Tuple[int, int, int, str]]
 
 
+class TransferRequestCreationError(RuntimeError):
+    """Raised when a native transfer agent certifies request creation failed before posting."""
+
+
 class TransferStatus(ABC):
     @abstractmethod
     def is_completed(self) -> bool: ...

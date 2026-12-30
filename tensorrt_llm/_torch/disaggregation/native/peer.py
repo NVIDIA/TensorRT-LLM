@@ -345,11 +345,6 @@ class PeerRegistrar:
             )
         return layout
 
-    def publish_peer_layout(self, layout: _PeerLayout) -> None:
-        """Publish a validated peer layout after handshake acknowledgement."""
-        key = self._peer_key(layout.info.instance_name, layout.info.instance_rank)
-        self._layouts[key] = layout
-
     def _check_peer_compatible(
         self, peer_ri: RankInfo, *, layout: Optional[_PeerLayout] = None
     ) -> bool:
@@ -609,20 +604,17 @@ class PeerRegistrar:
                 else ((0, gen_index), (0, ctx_index))
             )
             pairs.add(pair)
-        is_one_to_one = len({a for a, _ in pairs}) == len(pairs) == len(
-            local.layer_groups[0].pool_views
-        ) and len({b for _, b in pairs}) == len(pairs) == len(peer.layer_groups[0].pool_views)
-        if not is_one_to_one:
+        matched_local = {a for a, _ in pairs}
+        matched_peer = {b for _, b in pairs}
+        is_true_split = len(matched_local) != len(pairs) or len(matched_peer) != len(pairs)
+        has_unmatched_views = len(matched_local) != len(local.layer_groups[0].pool_views) or len(
+            matched_peer
+        ) != len(peer.layer_groups[0].pool_views)
+        if is_true_split:
             if ctx_owners.keys() != gen_owners.keys():
                 raise ValueError(
                     "Host MLA split requires exact role/layer coverage: "
                     f"{ctx_owners.keys() ^ gen_owners.keys()}"
-                )
-            ctx_group = ctx_table.layer_groups[0]
-            if getattr(ctx_group, "sliding_window_size", None) is not None:
-                raise ValueError(
-                    "Host MLA split requires full KV retention on context "
-                    f"(sliding_window_size={ctx_group.sliding_window_size})"
                 )
         else:
             gen_layers = {gid for _, gid in gen_owners}
@@ -631,6 +623,13 @@ class PeerRegistrar:
             if any(gid in gen_layers or role not in gen_roles for role, gid in surplus):
                 raise ValueError(
                     f"Host MLA role coverage differs between context and generation: {surplus}"
+                )
+        if is_true_split or has_unmatched_views:
+            ctx_group = ctx_table.layer_groups[0]
+            if getattr(ctx_group, "sliding_window_size", None) is not None:
+                raise ValueError(
+                    "Host MLA split requires full KV retention on context "
+                    f"(sliding_window_size={ctx_group.sliding_window_size})"
                 )
         return tuple(sorted(pairs))
 

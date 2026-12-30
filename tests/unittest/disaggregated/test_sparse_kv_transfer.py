@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 
 from tensorrt_llm._torch.disaggregation.base import TokenRange
-from tensorrt_llm._torch.disaggregation.base.agent import MemoryType
+from tensorrt_llm._torch.disaggregation.base.agent import MemoryType, TransferRequestCreationError
 from tensorrt_llm._torch.disaggregation.base.backend import CacheKind
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
 from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
@@ -735,6 +735,65 @@ def test_unowned_grouped_submission_stays_serial_and_stops_on_first_failure(
         assert sender._agent.submit_transfer_requests.call_count == 1
         assert meta.task._native_inflight == 0
 
+    # Partial-group member 1: certified refusal delivers 0-byte FAILED_QUIESCED and retires
+    # writer; ambiguous RuntimeError re-raises without sending a result or retiring writer.
+    sender._device_id, sender._instance_rank, sender._fabric = 3, 0, None
+    sender.setup_session, sender._get_req_info = Mock(), Mock(return_value={})
+    for second_err, certified in (
+        (TransferRequestCreationError("createXferReq"), True),
+        (RuntimeError("ambiguous post failure"), False),
+    ):
+        _, meta_p = _sender_and_meta(
+            build_page_table_from_manager(_manager(False)),
+            build_page_table_from_manager(_manager(True)),
+        )
+        meta_p.requires_destination_drain, meta_p.kv_result_report_token = True, b"tok"
+        dealer = Mock()
+        sender._get_result_dealer = Mock(return_value=dealer)
+        params = DisaggregatedParams(disagg_request_id=meta_p.unique_rid)
+        sess = transfer_mod.TxSession(meta_p.unique_rid, params, sender, prompt_embeds_digest=None)
+        sess.kv_tasks.append(meta_p.task)
+        sender._sessions = {meta_p.unique_rid: sess}
+        sender._agent = Mock(
+            submit_transfer_requests=Mock(side_effect=[make_status("vram", True), second_err]),
+            bounce_enabled=bounce_enabled,
+        )
+        sender._agent.check_remote_descs.return_value = True
+        if certified:
+            sender._deliver_kv_to_agent(meta_p)
+            _, _, _, _, code, xfer_size = transfer_mod._KV_RESULT_FRAME.unpack(
+                dealer.send.call_args.args[0][1]
+            )
+            assert (code, xfer_size) == (
+                transfer_mod._AGENT_RESULT_CODE[transfer_mod.AgentResult.FAILED_QUIESCED],
+                0,
+            )
+            assert sess._kv_writing_peer_ranks == set() and sess._kv_settled_peer_ranks == {0}
+        else:
+            with pytest.raises(RuntimeError, match="ambiguous post failure"):
+                sender._deliver_kv_to_agent(meta_p)
+            dealer.send.assert_not_called()
+            assert sess._kv_writing_peer_ranks == {0} and sess._kv_settled_peer_ranks == set()
+        assert meta_p.task._native_inflight == 0
+
+    if bounce_enabled:
+        from tensorrt_llm._torch.disaggregation.nixl import _agent_cpp as agent_cpp_mod
+
+        na = object.__new__(agent_cpp_mod.BindingsNixlTransferAgent)
+        na.name, na._cpp_agent = "ctx0", Mock()
+        for err, cert in (
+            (RuntimeError("createXferReq failed"), True),
+            (None, True),
+            (RuntimeError("x"), False),
+        ):
+            (
+                na._cpp_agent.submit_transfer_requests.side_effect,
+                na._cpp_agent.submit_transfer_requests.return_value,
+            ) = err, None
+            with pytest.raises(TransferRequestCreationError if cert else RuntimeError) as exc:
+                na.submit_transfer_requests(Mock())
+            assert isinstance(exc.value, TransferRequestCreationError) is cert
+
 
 def _dep_rank_info(
     name: str,
@@ -1162,7 +1221,8 @@ def test_direct_transfer_group_shares_single_retirement_deadline(
     assert observed_timeouts == [9750, 625]
     assert sender._peer_disconnect_failures == {}
 
-    # Exhausting the 10s budget during member 1 submission skips wait() and retains status for retirement.
+    # Exhausting the 10s budget during member 1 submission polls once at timeout_ms=0 without
+    # stop_requested; a still-active handle is retained and triggers agent teardown.
     now[0] = 150.0
     observed_timeouts.clear()
 
@@ -1172,7 +1232,12 @@ def test_direct_transfer_group_shares_single_retirement_deadline(
         return True
 
     posted_member0 = Mock(in_progress=False, wait=wait_9s, release=Mock(return_value=True))
-    posted_member1 = Mock(in_progress=True, wait=Mock(), release=Mock(return_value=True))
+    posted_member1 = Mock(
+        in_progress=True,
+        wait=Mock(return_value=False),
+        release=Mock(return_value=True),
+        last_status_str=Mock(return_value="NIXL_IN_PROG"),
+    )
     submit_count[0] = 0
 
     def submit_overrunning_deadline(_member: Any) -> Mock:
@@ -1187,14 +1252,14 @@ def test_direct_transfer_group_shares_single_retirement_deadline(
     sender_overrun._agent.submit_transfer_requests.side_effect = submit_overrunning_deadline
     retired_handles: list[tuple[Any, int]] = []
 
-    def retire_unreleased(gen: int) -> None:
+    def retire_unreleased(gen: int, target: transfer_mod.Sender = sender_overrun) -> None:
         assert gen == 0
-        for handle, queued_task, event in list(sender_overrun._unreleased_statuses):
+        for handle, queued_task, event in list(target._unreleased_statuses):
             retired_handles.append((handle, queued_task._native_inflight))
             with queued_task.lock:
                 queued_task._native_inflight -= 1
             event.set()
-        sender_overrun._unreleased_statuses.clear()
+        target._unreleased_statuses.clear()
 
     recover_agent = Mock(side_effect=retire_unreleased)
     sender_overrun._recover_agent = recover_agent
@@ -1205,7 +1270,7 @@ def test_direct_transfer_group_shares_single_retirement_deadline(
     )
     assert observed_timeouts == [10000]
     assert sender_overrun._agent.submit_transfer_requests.call_count == 2
-    posted_member1.wait.assert_not_called()
+    posted_member1.wait.assert_called_once_with(timeout_ms=0)
     posted_member1.release.assert_not_called()
     recover_agent.assert_called_once_with(0)
     assert retired_handles == [(posted_member1, 1)]
@@ -1234,6 +1299,106 @@ def test_direct_transfer_group_shares_single_retirement_deadline(
     assert sender2._agent.submit_transfer_requests.call_count == 1
     assert observed_timeouts == [10000]
     assert sender2._peer_disconnect_failures == {"gen0": 1}
+
+    def _arm_probe(target: transfer_mod.Sender) -> None:
+        target._peer_instance_names = {"gen0": "gen", "other0": "other"}
+        target._instance_disconnect_failures = {"gen": 1}
+        target._deferred_remote_agents = {"gen0": (b"peer", 0.0)}
+        target._loaded_remote_agents, target._remote_agent_descriptors["other0"] = {"other0"}, b"o"
+        target._agent.load_remote_agent = Mock()
+        target._recover_agent = Mock(side_effect=lambda gen, _t=target: retire_unreleased(gen, _t))
+
+    def _timed_wait(dt: float, rv: bool):
+        def _w(*, timeout_ms: int, stop_requested: Any) -> bool:
+            now[0] += dt
+            return rv
+
+        return _w
+
+    # Overdue member 0 zero-timeout poll: terminal disconnect, completed write, release failure.
+    for kind, expect_detail, expect_rebuild, expect_fail in (
+        ("disconnect", "NIXL_ERR_REMOTE_DISCONNECT", 0, {"gen0": 1}),
+        ("ok", "timed out", 0, {}),
+        ("bad_release", "NIXL request awaits agent teardown", 1, {"gen0": 1}),
+    ):
+        now[0] += 10.0
+        st = Mock(
+            in_progress=(kind == "disconnect"),
+            release=Mock(return_value=(kind != "bad_release")),
+            last_status_str=Mock(return_value="NIXL_ERR_REMOTE_DISCONNECT"),
+        )
+        st.wait.side_effect = lambda *, timeout_ms, _s=st, _k=kind: (
+            (setattr(_s, "in_progress", False), False)[1] if _k == "disconnect" else True
+        )
+        s = _make_sender(10.0)
+        _arm_probe(s) if kind == "bad_release" else setattr(s, "_peer_disconnect_failures", {})
+        rec = Mock(side_effect=lambda gen, _t=s: retire_unreleased(gen, _t))
+        s._recover_agent = rec
+        s._agent.submit_transfer_requests.side_effect = lambda _m, _s=st: (
+            now.__setitem__(0, now[0] + 11.0) or _s
+        )
+        t_od = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=713))
+        ok, d = s._submit_transfer(t_od, 0, group, agent_generation=0)
+        assert not ok and d is not None and expect_detail in d
+        assert s._agent.submit_transfer_requests.call_count == 1
+        assert rec.call_count == expect_rebuild
+        st.wait.assert_called_once_with(timeout_ms=0)
+        st.release.assert_called_once()
+        assert s._peer_disconnect_failures == expect_fail and not getattr(
+            s, "_instance_probe_hold_until", {}
+        )
+
+    # Member 0 deadline expired during _admission_lock delay posts nothing and withdraws KV write.
+    class _SlowLock:
+        n = 0
+
+        def __enter__(self) -> None:
+            self.n += 1
+            now[0] += 0.002 if self.n == 2 else 0.0
+
+        def __exit__(self, *_exc: Any) -> None:
+            pass
+
+    for rid, mk_task in (
+        (716, lambda p: transfer_mod.KVSendTask(Chunk([], [], TokenRange(0, 32), True), p, 0, 32)),
+        (717, lambda p: transfer_mod.AuxSendTask(p, slot=0)),
+    ):
+        now[0] += 10.0
+        s_late = _make_sender(0.001)
+        rec_late = Mock()
+        s_late._admission_lock, s_late.setup_session, s_late._recover_agent = (
+            _SlowLock(),
+            Mock(),
+            rec_late,
+        )
+        params = DisaggregatedParams(disagg_request_id=rid)
+        sess = transfer_mod.TxSession(rid, params, s_late, prompt_embeds_digest=None)
+        t_late = mk_task(params)
+        with pytest.raises(transfer_mod._TransferNotSubmittedError):
+            s_late._submit_transfer(t_late, 0, group, agent_generation=0, session=sess)
+        s_late._agent.submit_transfer_requests.assert_not_called()
+        rec_late.assert_not_called()
+        assert sess._kv_writing_peer_ranks == set() and t_late._native_inflight == 0
+
+    # Multi-member probe (59s + 1s) charges full 60s (540s hold) for timeout and disconnect.
+    for mode in ("timeout", "disconnect"):
+        now[0] = 400.0
+        sp = _make_sender(60.0)
+        _arm_probe(sp)
+        st_str = "NIXL_IN_PROG" if mode == "timeout" else "NIXL_ERR_REMOTE_DISCONNECT"
+        sp._agent.submit_transfer_requests.side_effect = [
+            Mock(in_progress=False, wait=_timed_wait(59.0, True), release=Mock(return_value=True)),
+            Mock(
+                in_progress=(mode == "timeout"),
+                wait=_timed_wait(1.0, False),
+                release=Mock(return_value=True),
+                last_status_str=Mock(return_value=st_str),
+            ),
+        ]
+        t_pr = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=718))
+        assert not sp._submit_transfer(t_pr, 0, group, agent_generation=0)[0]
+        assert sp._instance_probe_hold_until["gen"] == pytest.approx(460.0 + 9.0 * 60.0)
+        assert "other" not in sp._instance_probe_hold_until
 
 
 def _host_mla_table(
@@ -1421,6 +1586,26 @@ def test_host_mla_folded_mtp_surplus_context_layers_directional_both_endpoints()
             ctx_ri
         )
 
+    # Separate-view surplus layer: admitted with full CTX retention, rejected with finite CTX SWA.
+    for sw in (None, 64):
+        t = _host_mla_table(num_layers=3, split_host_layers=(2,), sliding_window_size=sw)
+        t.pool_groups[0].pools[1].memory_type = "VRAM"
+        ri_sep = _mla_rank("ctx", t)
+        reg_c = PeerRegistrar(ri_sep, KVRegionExtractorV1(t))
+        reg_g = PeerRegistrar(gen_ri, KVRegionExtractorV1(gen_2_1to1))
+        if sw is None:
+            reg_c.register("gen", 0, gen_ri)
+            assert reg_c.get_pool_pairs(gen_ri) == (((0, 0), (0, 0)), ((0, 2), (0, 1)))
+            assert reg_g.validate_peer_preflight(ri_sep).pairs == (
+                ((0, 0), (0, 0)),
+                ((0, 1), (0, 2)),
+            )
+        else:
+            with pytest.raises(ValueError, match="full KV retention"):
+                reg_c.register("gen", 0, gen_ri)
+            with pytest.raises(ValueError, match="full KV retention"):
+                reg_g.validate_peer_preflight(ri_sep)
+
 
 def test_host_mla_split_requires_full_context_retention_both_endpoints() -> None:
     ctx_swa = _host_mla_table(num_layers=2, sliding_window_size=64)
@@ -1458,15 +1643,21 @@ def test_host_mla_split_requires_full_context_retention_both_endpoints() -> None
 def test_receiver_preflight_does_not_leak_rejected_layout_and_refreshes_on_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ctx_table = _host_mla_table(num_layers=2)
-    gen_table = _host_mla_table(num_layers=2, split_host_layers=(1,))
+    ctx_table = _host_mla_table(num_layers=3)
+    gen_table = _host_mla_table(num_layers=2, all_host_key=True)
     ctx_ri_v1 = _mla_rank("ctx", ctx_table)
-    ctx_ri_v1.sender_endpoints = ["tcp://ctx-sender"]
+    ctx_ri_v1.sender_endpoints = ["tcp://ctx-sender", "tcp://ctx-sender-1"]
     ctx_ri_v2 = _mla_rank("ctx", ctx_table)
-    ctx_ri_v2.sender_endpoints = ["tcp://ctx-sender"]
+    ctx_ri_v2.sender_endpoints = ["tcp://ctx-sender", "tcp://ctx-sender-1"]
+    ctx_ri_v3 = _mla_rank("ctx", ctx_table)
+    ctx_ri_v3.sender_endpoints = ["tcp://ctx-sender", "tcp://ctx-sender-1"]
+    for ri in (ctx_ri_v1, ctx_ri_v2, ctx_ri_v3):
+        ri.dp_size, ri.tp_size, ri.attention.enable_attention_dp = 2, 2, True
     gen_ri = _mla_rank("gen", gen_table)
 
     registrar = PeerRegistrar(gen_ri, KVRegionExtractorV1(gen_table))
+    registrar.register("ctx", 0, _mla_rank("ctx", _host_mla_table(num_layers=2)))
+    sender_layout = registrar._layouts[("ctx", 0)]
     receiver = object.__new__(transfer_mod.Receiver)
     receiver._registrar = registrar
     receiver._incompatible_peers = {}
@@ -1479,15 +1670,26 @@ def test_receiver_preflight_does_not_leak_rejected_layout_and_refreshes_on_recov
     receiver._local_agent_generation = lambda: 0
     receiver._ensure_fabric_export = lambda: None
     receiver._get_or_connect_dealer = Mock()
+    receiver.__dict__.update(
+        _sender_ep_layouts={},
+        _sessions={},
+        _request_sender_data=Mock(),
+        _context_first_ownership=False,
+        _context_first_incompatible_peers={},
+        _enforce_physical_ownership=False,
+    )
 
     replies = iter(
         [
             [transfer_mod.MessageType.REGISTER_RANK_INFO_ERROR],
             [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
             [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
+            [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
         ]
     )
-    info_payloads = iter([ctx_ri_v1.to_bytes(), ctx_ri_v1.to_bytes(), ctx_ri_v2.to_bytes()])
+    info_payloads = iter(
+        [ctx_ri_v1.to_bytes(), ctx_ri_v1.to_bytes(), ctx_ri_v2.to_bytes(), ctx_ri_v3.to_bytes()]
+    )
 
     class _FakeMessenger:
         def __init__(self, mode: str, endpoint: str) -> None:
@@ -1514,22 +1716,41 @@ def test_receiver_preflight_does_not_leak_rejected_layout_and_refreshes_on_recov
     # Sender rejects handshake: no stale candidate layout is leaked into registrar._layouts.
     with pytest.raises(transfer_mod.PeerIncompatibleError):
         receiver._get_sender_info(params)
-    assert registrar._layouts == {}
+    assert receiver._sender_ep_layouts == {} and registrar._layouts[("ctx", 0)] is sender_layout
 
-    # Handshake succeeds: layout is published after ACK.
+    # Handshake succeeds: two aliases alternate dispatch_task (incl. ADP) without replacing sender state.
     receiver._incompatible_peers.clear()
-    first = receiver._get_sender_info(params)
-    assert registrar._layouts[("ctx", 0)].info is first
+    params_alias = DisaggregatedParams(ctx_info_endpoint="tcp://ctx-alias", ctx_dp_rank=0)
+    params_adp = DisaggregatedParams(ctx_info_endpoint="tcp://ctx-info", ctx_dp_rank=None)
+    first, alias = receiver._get_sender_info(params), receiver._get_sender_info(params_alias)
+    fl, al = (
+        receiver._sender_ep_layouts["tcp://ctx-info"],
+        receiver._sender_ep_layouts["tcp://ctx-alias"],
+    )
+    assert fl.info is first and al.info is alias
+    chunk = Chunk([np.array([0], dtype=np.int64)], [CacheKind.PAGED], TokenRange(0, 32), True)
+    for rid, p in enumerate((params, params_alias, params, params_adp), start=800):
+        receiver._sessions[rid] = SimpleNamespace(
+            _enforce_physical_ownership=False,
+            _publication_lock=threading.Lock(),
+            mark_transferring=lambda _s: True,
+            _sender_endpoints=set(),
+        )
+        dp = DisaggregatedParams(
+            disagg_request_id=rid, ctx_info_endpoint=p.ctx_info_endpoint, ctx_dp_rank=p.ctx_dp_rank
+        )
+        t = transfer_mod.KVRecvTask(rid, chunk, 0, dp, aux_slot=None)
+        receiver.dispatch_task(t)
+        assert t.expected_transfers == 1
+    assert set(fl.overlaps) == {0, 1} and set(al.overlaps) == {0}
 
-    # Simulated recovery clears _sender_ep_instance_map and re-registers with fresh RankInfo:
-    # _layouts[("ctx", 0)] refreshes so get_peer_overlap hits the published cache.
+    # Simulated recovery clears endpoint maps: held snapshot stays valid; next lookup re-handshakes.
     receiver._sender_ep_instance_map.clear()
+    receiver._sender_ep_layouts.clear()
+    assert registrar.get_peer_overlap(fl.info, 0, layout=fl).ranks == [0]
     second = receiver._get_sender_info(params)
-    assert second is not first
-    assert registrar._layouts[("ctx", 0)].info is second
-    overlap_a = registrar.get_peer_overlap(second, 0)
-    overlap_b = registrar.get_peer_overlap(second, 0)
-    assert overlap_a is overlap_b
+    assert second is not first and receiver._sender_ep_layouts["tcp://ctx-info"].info is second
+    assert registrar._layouts[("ctx", 0)] is sender_layout
 
 
 def test_split_host_mla_build_kv_write_meta_reuses_paged_projection(
@@ -1591,3 +1812,38 @@ def test_split_host_mla_build_kv_write_meta_reuses_paged_projection(
     )
     with pytest.raises(ValueError, match="outside registered pool bounds"):
         sender._build_kv_write_meta(task, req_oob_dram)
+
+    # Empty projection reuse, mixed-write VRAM OOB, and uncached resident-only (.max() skipped).
+    def _req(rid: int, name: str, ids: np.ndarray) -> transfer_mod.RecvReqInfo:
+        return transfer_mod.RecvReqInfo(rid, name, 0, [ids], rid, 0)
+
+    calls = max_calls = 0
+    assert (
+        sender._build_kv_write_meta(task, _req(9010, "gen", np.array([-1, -1]))).src_ptrs.size == 0
+    )
+    assert calls == 1
+    vt = _host_mla_table(num_layers=2, split_host_layers=(1,), num_slots=4, host_num_slots=8)
+    registrar.register("gen_vram", 0, _mla_rank("gen_vram", vt))
+    with pytest.raises(ValueError, match="outside registered pool bounds"):
+        sender._build_kv_write_meta(task, _req(903, "gen_vram", np.array([1, 5])))
+    registrar.register(
+        "gen_res", 0, _mla_rank("gen_res", _host_mla_table(num_layers=2, num_slots=8))
+    )
+    calls = 0
+
+    class _NoMax(np.ndarray):
+        def max(self, *a, **k):
+            nonlocal max_calls
+            max_calls += 1
+            return super().max(*a, **k)
+
+    src_nm = np.array([0, 2], dtype=np.int64).view(_NoMax)
+    dst_nm = np.array([1, 3], dtype=np.int64).view(_NoMax)
+    task_res = transfer_mod.KVSendTask(
+        Chunk([src_nm], [CacheKind.PAGED], TokenRange(0, 64), True),
+        DisaggregatedParams(disagg_request_id=904),
+        slice_id=0,
+        prompt_len=64,
+    )
+    assert sender._build_kv_write_meta(task_res, _req(904, "gen_res", dst_nm)).src_ptrs.size > 0
+    assert calls == 2 and max_calls == 0
