@@ -10287,12 +10287,15 @@ class PyExecutor:
         self._finish_inflight_batch(scheduled_next=scheduled_next)
 
     def _finish_inflight_batch(
-            self,
-            merge_transfer_responses: bool = False,
-            current_batch: Optional[ScheduledRequests] = None,
-            scheduled_next: Optional[ScheduledRequests] = None) -> None:
+        self,
+        merge_transfer_responses: bool = False,
+        current_batch: Optional[ScheduledRequests] = None,
+        scheduled_next: Optional[ScheduledRequests] = None,
+        launched: Sequence[LlmRequest] = ()
+    ) -> None:
         """Process the overlap loop's in-flight batch where every rank calls it; a rank
-        without a batch joins every gather with an empty payload."""
+        without a batch joins every gather with an empty payload. ``launched``: active
+        requests of the running batch that the caller kept out of the response pass."""
         batch = self.previous_batch
         if batch is not None:
             self._commit_overlap_samples(batch)
@@ -10314,7 +10317,13 @@ class PyExecutor:
             self._commit_kv_cache_stats(batch.scheduled_requests)
             self._wait_for_model_engine_input_copy()
             self._process_previous_batch(current_batch,
-                                         scheduled_next=scheduled_next)
+                                         scheduled_next=scheduled_next,
+                                         launched=launched)
+            if launched:
+                token_time = self.perf_manager.get_timestamp()
+                for request in launched:
+                    self.perf_manager.append_step_metrics(
+                        request, self.iter_counter, batch_token_time=token_time)
             self.perf_manager.compute_batch_gpu_times(
                 batch.scheduled_requests.all_requests())
             self.previous_batch = None
@@ -10360,21 +10369,27 @@ class PyExecutor:
     def _finish_inflight_batch_late(
             self, scheduled_batch: ScheduledRequests,
             current_batch: Optional[ScheduledRequests]) -> None:
-        """Finish the in-flight batch on the late context schedule, with the scheduled
-        requests out of its response pass; ``current_batch`` is the launched batch."""
+        """Finish the in-flight batch on the late context schedule. The requests of the launched
+        batch ``current_batch`` stay out of its response pass; a reverted batch's take part."""
+        if current_batch is None:
+            self._finish_inflight_batch(merge_transfer_responses=True)
+            self._fold_inflight_marks()
+            return
         scheduled = scheduled_batch.all_requests()
         pending = {id(request) for request in scheduled}
-        pending_ids = {
-            request.parent_request_id
-            if request.is_child else request.py_request_id
-            for request in scheduled
-        }
+        pending_ids = {logical_request_id(request) for request in scheduled}
         cancels = [i for i in self.canceled_req_ids if i in pending_ids]
         order = list(self.active_requests)
         self.active_requests[:] = [r for r in order if id(r) not in pending]
+        # The launched requests still count in the iteration stats and step metrics.
+        launched = [
+            r for r in order if id(r) in pending and not r.is_dummy
+            and logical_request_id(r) not in cancels
+        ]
         try:
             self._finish_inflight_batch(merge_transfer_responses=True,
-                                        current_batch=current_batch)
+                                        current_batch=current_batch,
+                                        launched=launched)
             self._fold_inflight_marks()
         finally:
             kept = {id(r) for r in self.active_requests}
@@ -11873,11 +11888,12 @@ class PyExecutor:
                                                kv_cache_dtype_byte_size)
 
     def _process_previous_batch(
-        self,
-        current_batch: Optional[ScheduledRequests] = None,
-        *,
-        scheduled_next: Optional[ScheduledRequests] = None,
-        protected: Optional[Set[int]] = None,
+            self,
+            current_batch: Optional[ScheduledRequests] = None,
+            *,
+            scheduled_next: Optional[ScheduledRequests] = None,
+            protected: Optional[Set[int]] = None,
+            launched: Sequence[LlmRequest] = (),
     ) -> None:
         scheduled_requests = self.previous_batch.scheduled_requests
         # A request that finishes here may still be in the in-flight next
@@ -11925,7 +11941,8 @@ class PyExecutor:
         if self.enable_iter_perf_stats:
             self._process_iter_stats(
                 finished_requests,
-                self.active_requests,
+                [*self.active_requests, *launched]
+                if launched else self.active_requests,
                 self.previous_batch,
                 current_batch=(current_batch if current_batch is not None else
                                scheduled_next),
