@@ -719,11 +719,16 @@ class GenerationWorker(PagedModel):
             self.spec_worker.enable_fused_ancestral_sampling(self.draft_model)
         )
         if processor is not None:
+            config = self.model.model_config
             # Every rank has the same kind of processor, so every rank takes part in the vote.
+            # Routing records whether the deployment lets temperature-only steps run on shards.
             self.spec_worker.enable_tray_sampling(
                 self.draft_model,
                 processor,
-                markov and processor.uses_peer_memory and self.model.model_config.use_cuda_graph,
+                markov
+                and processor.uses_peer_memory
+                and config.use_cuda_graph
+                and config.extra_attrs.get("ergo_sharded_sampling") is True,
             )
 
     @property

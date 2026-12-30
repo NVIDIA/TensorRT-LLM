@@ -921,6 +921,7 @@ def route(
         model_config.extra_attrs["ergo_chunked_prefill"] = llm_args.enable_chunked_prefill
         # Only the overlap loop calls the executor events that move experts between steps.
         model_config.extra_attrs["ergo_overlap_scheduler"] = not llm_args.disable_overlap_scheduler
+        model_config.extra_attrs["ergo_sharded_sampling"] = _shards_temperature_only_steps(llm_args)
         return Dep32Generation
 
     if layout == _DEP16:
@@ -933,6 +934,9 @@ def route(
             # Only the overlap loop calls the executor events that move experts between steps.
             overlap = not llm_args.disable_overlap_scheduler
             model_config.extra_attrs["ergo_overlap_scheduler"] = overlap
+            model_config.extra_attrs["ergo_sharded_sampling"] = _shards_temperature_only_steps(
+                llm_args
+            )
             return Dep16Generation
         from .ergo_mxfp4__sm_103__dep16.modeling import ModelingV2ErgoDep16
 
