@@ -31,7 +31,9 @@ from __future__ import annotations
 import ast
 import fnmatch
 import importlib.util
+import posixpath
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -371,18 +373,41 @@ def _at_or_under(path: str, where: str) -> bool:
 
 def _runs(entry: str, path: str) -> bool:
     """Whether a test-db entry runs the test file ``path``, both in test-db form."""
-    where, *options = entry.split()
-    if not _at_or_under(path, where.split("::")[0]):
+    parts = entry.split(maxsplit=1)
+    if not parts:
         return False
-    for token in options:
-        if token.startswith("--ignore=") and _at_or_under(path, token[len("--ignore=") :]):
-            return False
-        # pytest matches --ignore-glob with fnmatch, where ``*`` also matches ``/``.
-        elif token.startswith("--ignore-glob=") and fnmatch.fnmatch(
-            path, token[len("--ignore-glob=") :]
-        ):
-            return False
+    root = parts[0].partition("::")[0].removeprefix("./").rstrip("/")
+    if not _at_or_under(path, root):
+        return False
+    if path == root or len(parts) == 1 or "--ignore" not in parts[1]:
+        return True
+    # Pytest checks each descendant during collection, but not the explicit starting path.
+    args = iter(shlex.split(parts[1]))
+    for token in args:
+        flag, sep, value = token.partition("=")
+        if flag not in ("--ignore", "--ignore-glob"):
+            continue
+        pattern = posixpath.normpath(value if sep else next(args, ""))
+        child = path
+        while child and child != root:
+            if flag == "--ignore" and child == pattern:
+                return False
+            if flag == "--ignore-glob" and fnmatch.fnmatchcase(child, pattern):
+                return False
+            child = posixpath.dirname(child)
     return True
+
+
+def test_exclusions_apply_below_the_explicit_pytest_path():
+    root = "unittest/_torch/modeling_v2/models/example"
+    path = f"{root}/comm/test_op.py"
+    assert not _runs(f"{root} --ignore-glob=**/comm", path)
+    assert not _runs(f"{root} --ignore ./{root}/comm", path)
+    assert _runs(f"./{root} --ignore ./{root}/other", path)
+    assert not _runs(f"{root} --ignore-glob './unittest/**/comm/*'", path)
+    assert _runs(f"{root} --ignore-glob=**/comm", f"{root}/common/test_op.py")
+    assert _runs(f"{root}/comm --ignore-glob=**/comm", path)
+    assert _runs(f"{path} --ignore={path}", path)
 
 
 def _qa_case(line: str) -> str:
