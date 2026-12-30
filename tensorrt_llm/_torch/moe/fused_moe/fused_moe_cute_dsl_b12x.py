@@ -14,8 +14,7 @@
 # limitations under the License.
 
 import inspect
-from dataclasses import replace
-from typing import TypeAlias
+from dataclasses import dataclass, field, replace
 from weakref import WeakValueDictionary
 
 import torch
@@ -66,10 +65,9 @@ _B12X_CAPABILITIES = MoEStaticCapability(
 )
 
 # Pinned rather than inherited, so a change in the CUTLASS parent cannot
-# retarget these leaves. ``B12xMoEWrapper`` keeps one workspace across calls
-# (FlashInfer caches it by shape even without CUDA graphs) and, with CUDA
-# graphs, returns a view of its output buffer, which ``b12x_moe_output_pool``
-# also shares across the layers of one model.
+# retarget these leaves. With CUDA graphs, ``B12xMoEWrapper`` pre-allocates
+# workspace and output buffers per instance; ``B12xSharedBuffers`` shares them
+# across the layers of one model.
 _B12X_INPUT_REQUIREMENT = MoEInputRequirement(
     routing_scales_dtype=torch.float32, run_moe_reuses_buffers=True
 )
@@ -86,8 +84,8 @@ def _b12x_descriptor(quant: str, doc: str) -> MoEImplDescriptor:
     )
 
 
-# Shared MoE output buffer pool, keyed by (max_num_tokens, hidden_size, dtype,
-# device), one pool per model. ``B12xMoEWrapper.__init__`` allocates a private
+# ``B12xSharedBuffers.outputs`` is keyed by (max_num_tokens, hidden_size, dtype,
+# device). ``B12xMoEWrapper.__init__`` allocates a private
 # ``(max_num_tokens, hidden_size)`` output tensor per instance; with one
 # wrapper per MoE layer that is ``num_layers * max_num_tokens * hidden_size``
 # bytes of GPU memory holding identical-shape buffers that are written
@@ -100,27 +98,54 @@ def _b12x_descriptor(quant: str, doc: str) -> MoEImplDescriptor:
 # Weak values let live wrappers and any retained output views keep each shared
 # tensor alive, so the pool drops an entry automatically once all strong
 # references are gone.
-# Each model owns one pool, because engines in one process run on different
-# streams. ``extra_attrs`` is one dict per model. The drafters that run on the
-# stream of the model share this dict.
-_OutputPool: TypeAlias = WeakValueDictionary[tuple[int, int, torch.dtype, str], torch.Tensor]
-_OUTPUT_POOL_ATTR = "b12x_moe_output_pool"
+#
+# The CUDA-graph workspace pools are keyed by
+# (num_local_experts, num_experts, top_k, hidden_size, intermediate_size,
+# max_num_tokens, quant_mode, activation, device). MoE layers execute
+# sequentially on one CUDA stream, so matching layers reuse one static
+# workspace and one dynamic workspace. Weak values release each entry when
+# every owning wrapper is collected.
+_B12xWorkspaceKey = tuple[int, int, int, int, int, int, str, str, str]
+_B12xOutputKey = tuple[int, int, torch.dtype, str]
+_SHARED_BUFFERS_ATTR = "b12x_shared_buffers"
 
 
-def b12x_moe_output_pool(model_config: object | None) -> _OutputPool:
-    """Return the output buffer pool of one model.
+@dataclass(eq=False)
+class B12xSharedBuffers:
+    """The CUDA-graph buffers that the B12x layers of one model share.
+
+    Each model owns its buffers, because engines in one process run on different
+    streams.
+    """
+
+    static_workspaces: WeakValueDictionary[_B12xWorkspaceKey, object] = field(
+        default_factory=WeakValueDictionary
+    )
+    dynamic_workspaces: WeakValueDictionary[_B12xWorkspaceKey, object] = field(
+        default_factory=WeakValueDictionary
+    )
+    outputs: WeakValueDictionary[_B12xOutputKey, torch.Tensor] = field(
+        default_factory=WeakValueDictionary
+    )
+
+
+def b12x_shared_buffers(model_config: object | None) -> B12xSharedBuffers:
+    """Return the shared buffers of one model.
+
+    ``extra_attrs`` is one dict per model. The drafters that run on the stream of
+    the model share this dict, so they also share the buffers.
 
     Args:
         model_config: The config of the model. A config without ``extra_attrs``
-            gets a new, private pool.
+            gets new, private pools.
 
     Returns:
-        The pool that all layers of the model share.
+        The pools that all layers of the model share.
     """
     extra_attrs = getattr(model_config, "extra_attrs", None)
     if extra_attrs is None:
-        return WeakValueDictionary()
-    return extra_attrs.setdefault(_OUTPUT_POOL_ATTR, WeakValueDictionary())
+        return B12xSharedBuffers()
+    return extra_attrs.setdefault(_SHARED_BUFFERS_ATTR, B12xSharedBuffers())
 
 
 # ActivationType -> b12x activation string. b12x currently exposes "relu2"
@@ -250,6 +275,7 @@ class CuteDslB12xFusedMoEBase:
     """
 
     layer_idx: int | None
+    moe_max_num_tokens: int
 
     #: ``None`` on this family class, which no layer runs on. Each leaf
     #: declares its own; one that did not would get this ``None`` rather than
@@ -375,13 +401,18 @@ class CuteDslB12xFusedMoEBase:
         # before delegating.
         model_config = kwargs.get("model_config", None)
         self._b12x_use_cuda_graph = bool(getattr(model_config, "use_cuda_graph", False))
-        output_pool = b12x_moe_output_pool(model_config)
+        shared_buffers = b12x_shared_buffers(model_config)
 
         super().__init__(*args, **kwargs)
 
-        self._b12x_output_pool = output_pool
+        self._b12x_shared_buffers = shared_buffers
         self._b12x_weights: dict | None = None
         self.b12x_wrapper = None
+
+    @property
+    def _b12x_max_num_tokens(self) -> int:
+        """Return the maximum token count that the b12x wrapper must support."""
+        return self.moe_max_num_tokens
 
     def _get_quant_method(self) -> object:
         """The b12x-aware NVFP4 quant method; its ``transform_weights`` attaches
@@ -528,6 +559,11 @@ class FlashinferCutedslNvfp4Impl(CuteDslB12xFusedMoEBase, TrtllmCutlassNvfp4Impl
     # decode (m=1) and stays robust against future chunked-prefill splits
     # that might shrink prefill chunk size.
     _PREFILL_VIA_CUTLASS_THRESHOLD = 64
+
+    @property
+    def _b12x_max_num_tokens(self) -> int:
+        """Cap the b12x wrapper capacity below the CUTLASS prefill threshold."""
+        return max(1, min(self.moe_max_num_tokens, self._PREFILL_VIA_CUTLASS_THRESHOLD - 1))
 
     def _route_to_cutlass(self, x) -> bool:
         """Return ``True`` iff this call should take the inherited CUTLASS path.
