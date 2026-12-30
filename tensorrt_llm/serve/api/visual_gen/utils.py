@@ -197,10 +197,7 @@ def _reference_transport(
 
 
 def request_reads_files(
-    request: ImageGenerationRequest
-    | ImageEditRequest
-    | VideoGenerationRequest
-    | SessionOpenRequest,
+    request: ImageGenerationRequest | ImageEditRequest | VideoGenerationRequest,
 ) -> bool:
     """Whether `parse_visual_gen_params` reads a file for ``request``.
 

@@ -53,9 +53,17 @@ def _encode_step(inputs: dict, values: dict) -> tuple[str, list[bytes]]:
     for name, value in values.items():
         spec = inputs[name]
         if spec["type"] == "tensor" and value is not None:
-            array = np.asarray(value, dtype=_dtype(spec["dtype"]))
-            if array.shape != tuple(spec["shape"]):
-                raise ValueError(f"{name} must have shape {spec['shape']}, got {array.shape}")
+            source = np.asarray(value)
+            if source.shape != tuple(spec["shape"]):
+                raise ValueError(f"{name} must have shape {spec['shape']}, got {source.shape}")
+            dtype = _dtype(spec["dtype"])
+            try:
+                with np.errstate(invalid="raise", over="raise"):
+                    array = source.astype(dtype, copy=False)
+            except (FloatingPointError, OverflowError, TypeError) as exc:
+                raise ValueError(f"Cannot represent {name} as {dtype}") from exc
+            if dtype.kind in "biu" and not np.array_equal(array, source):
+                raise ValueError(f"Cannot represent {name} exactly as {dtype}")
             value = array.tobytes(order="C")
         if isinstance(value, bytes):
             entries.append({"name": name, "bytes": len(value)})
@@ -126,11 +134,15 @@ async def run_session(
                     # The reader must still validate the final application message.
                     pass
 
-            sender = asyncio.create_task(asyncio.wait_for(send(), timeout))
-            try:
-                return await expect(*replies)
-            finally:
-                await sender
+            # Preserve the server's error if the socket closes during the send.
+            reply, sent = await asyncio.gather(
+                expect(*replies), asyncio.wait_for(send(), timeout), return_exceptions=True
+            )
+            if isinstance(reply, BaseException):
+                raise reply
+            if isinstance(sent, BaseException):
+                raise sent
+            return reply
 
         started = time.perf_counter()
         await asyncio.wait_for(
@@ -157,9 +169,8 @@ async def run_session(
         positions = dict.fromkeys(streams, 0)
         sequence = 0
 
-        async def read_result(index: int | None, sent: float) -> float:
+        async def read_result(header: dict, index: int | None, sent: float) -> float:
             nonlocal sequence
-            header = await expect("result")
             if header["sequence"] != sequence or header["advance_index"] != index:
                 raise ValueError(f"Expected result sequence {sequence} for advance {index}")
             outputs = {}
@@ -193,7 +204,9 @@ async def run_session(
             sequence += 1
             return elapsed_ms
 
-        initial_ms = await read_result(None, started) if caps["initial_result"] else None
+        initial_ms = None
+        if caps["initial_result"]:
+            initial_ms = await read_result(await expect("result"), None, started)
         step_ms = []
         for index, values in enumerate(steps):
             submit, payloads = _encode_step(inputs, values)
@@ -201,12 +214,21 @@ async def run_session(
             admitted = await exchange(submit, payloads, "admitted")
             if admitted["advance_index"] != index:
                 raise ValueError(f"Expected admission for advance {index}")
-            step_ms.append(await read_result(index, sent))
-
-        if length == len(steps):
-            terminal = await expect("done")
+            if index == len(steps) - 1:
+                header = await expect("result", "done")
+                if header["type"] == "done":
+                    # A final advance can finish without producing media.
+                    step_ms.append((time.perf_counter() - sent) * 1000)
+                    terminal = header
+                    break
+            else:
+                header = await expect("result")
+            step_ms.append(await read_result(header, index, sent))
         else:
-            terminal = await exchange(json.dumps({"type": "close"}), [], "closed", "done")
+            if length == len(steps):
+                terminal = await expect("done")
+            else:
+                terminal = await exchange(json.dumps({"type": "close"}), [], "closed", "done")
         if terminal["type"] == "done" and terminal["sequence"] != sequence:
             raise ValueError(f"Expected terminal sequence {sequence}")
         await asyncio.wait_for(ws.wait_closed(), timeout)

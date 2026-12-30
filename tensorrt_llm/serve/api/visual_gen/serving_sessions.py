@@ -14,12 +14,9 @@
 # limitations under the License.
 """WebSocket streaming session route (``/v1/sessions``) for VisualGen serving.
 
-One WebSocket connection owns at most one streaming session on the loaded
-:class:`StreamingVisualGen` engine. Control messages are JSON text frames;
-binary payloads (input tensors/bytes and output stream tensors) follow the
-describing JSON frame as raw little-endian C-order bytes with no framing
-header. The handler keeps no queue of its own: it requests the next engine
-result only after the current result's bytes have been handed to the socket.
+Each connection owns at most one session. JSON messages describe the binary
+frames that follow them. Send tensor data in little-endian C order.
+The handler finishes each result before it requests the next one.
 """
 
 from __future__ import annotations
@@ -60,6 +57,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.visual_gen import (
         SessionCapabilities,
         SessionInputSpec,
+        SessionInputValue,
         SessionResult,
         StreamingVisualGen,
         VisualGenParams,
@@ -76,7 +74,6 @@ WS_CLOSE_TRY_AGAIN_LATER = 1013
 SESSION_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 _DEFAULT_OPEN_TIMEOUT_S = 30.0
 _DEFAULT_SEND_TIMEOUT_S = 30.0
-_DEFAULT_LEASE_WATCH_INTERVAL_S = 0.02
 
 
 class _ProtocolError(Exception):
@@ -87,7 +84,7 @@ class _InvalidSubmit(Exception):
     """Semantically invalid submit (answered with ``rejected``, connection stays open)."""
 
 
-def _dtype_to_wire(dtype: Any) -> str:
+def _dtype_to_wire(dtype: torch.dtype) -> str:
     """Format a ``torch.dtype`` without its ``torch.`` prefix."""
     text = str(dtype)
     return text[len("torch.") :] if text.startswith("torch.") else text
@@ -108,9 +105,9 @@ def _is_json_expressible(value: Any) -> bool:
     return False
 
 
-def serialize_capabilities(capabilities: "SessionCapabilities") -> Dict[str, Any]:
-    """Serialize engine :class:`SessionCapabilities` to the wire ``opened`` dict."""
-    wire_inputs: List[Dict[str, Any]] = []
+def _capability_payload(capabilities: SessionCapabilities) -> SessionCapabilitiesPayload:
+    """Build the capability payload for the opening reply."""
+    wire_inputs: list[SessionCapabilityInput] = []
     for spec in capabilities.inputs:
         entry: Dict[str, Any] = {
             "name": spec.name,
@@ -118,6 +115,7 @@ def serialize_capabilities(capabilities: "SessionCapabilities") -> Dict[str, Any
             "policy": spec.policy,
         }
         if spec.type == "tensor":
+            assert spec.dtype is not None
             entry["dtype"] = _dtype_to_wire(spec.dtype)
             entry["shape"] = list(spec.shape or ())
         if _is_json_expressible(spec.default):
@@ -125,8 +123,7 @@ def serialize_capabilities(capabilities: "SessionCapabilities") -> Dict[str, Any
         description = getattr(spec, "description", None)
         if description is not None:
             entry["description"] = description
-        SessionCapabilityInput.model_validate(entry)
-        wire_inputs.append(entry)
+        wire_inputs.append(SessionCapabilityInput.model_validate(entry))
 
     wire_streams = [
         SessionCapabilityStream(
@@ -139,50 +136,44 @@ def serialize_capabilities(capabilities: "SessionCapabilities") -> Dict[str, Any
         )
         for stream in capabilities.streams
     ]
-    payload = SessionCapabilitiesPayload(
-        inputs=[SessionCapabilityInput.model_validate(entry) for entry in wire_inputs],
+    return SessionCapabilitiesPayload(
+        inputs=wire_inputs,
         streams=wire_streams,
         initial_result=capabilities.initial_result,
         length=capabilities.length,
         lockstep=capabilities.lockstep,
         queue_depth=capabilities.queue_depth,
     )
-    # Use the explicit wire_inputs list so non-JSON defaults and absent optional
-    # fields stay omitted rather than turning into ``null``.
-    result = payload.model_dump()
-    result["inputs"] = wire_inputs
-    return result
+
+
+def _tensor_size(spec: SessionInputSpec) -> int:
+    if spec.dtype is None or spec.shape is None:
+        raise _InvalidSubmit(f"input {spec.name!r} is missing tensor dtype or shape")
+    return math.prod(spec.shape) * spec.dtype.itemsize
 
 
 def _bytes_to_host_tensor(raw: bytes, spec: "SessionInputSpec") -> "torch.Tensor":
     """Reinterpret little-endian C-order bytes as a CPU tensor of ``spec``."""
     import torch
 
-    if spec.dtype is None or spec.shape is None:
-        raise _InvalidSubmit(f"input {spec.name!r} is missing tensor dtype or shape")
-    expected_bytes = math.prod(spec.shape) * spec.dtype.itemsize
-    if len(raw) != expected_bytes:
-        raise _InvalidSubmit(
-            f"input {spec.name!r}: expected {expected_bytes} bytes for "
-            f"{_dtype_to_wire(spec.dtype)} shape {list(spec.shape)}, got {len(raw)}"
-        )
-    if expected_bytes == 0:
+    # Metadata and the received frame length have both been checked.
+    assert spec.dtype is not None and spec.shape is not None
+    if spec.dtype == torch.bool and raw.count(0) + raw.count(1) != len(raw):
+        raise _InvalidSubmit(f"input {spec.name!r}: bool bytes must be 0 or 1")
+    if not raw:
         return torch.empty(spec.shape, dtype=spec.dtype)
     return torch.frombuffer(bytearray(raw), dtype=spec.dtype).reshape(spec.shape)
 
 
-def _tensor_to_wire_bytes(tensor: Any) -> bytes:
-    """Return raw C-order bytes of a host tensor without re-encoding."""
-    if getattr(getattr(tensor, "device", None), "type", "cpu") != "cpu":
-        raise ValueError(f"session output stream must be host-placed, got device {tensor.device}")
-    if hasattr(tensor, "contiguous") and hasattr(tensor, "view"):
-        import torch
+def _tensor_to_wire_bytes(tensor: torch.Tensor) -> bytes:
+    """Copy a host tensor into independent C-order bytes."""
+    import torch
 
-        contiguous = tensor.contiguous()
-        if contiguous.numel() == 0:
-            return b""
-        return contiguous.reshape(-1).view(torch.uint8).numpy().tobytes()
-    return memoryview(tensor).tobytes()
+    if tensor.device.type != "cpu":
+        raise ValueError(f"session output stream must be host-placed, got device {tensor.device}")
+    if tensor.numel() == 0:
+        return b""
+    return tensor.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
 
 def _input_accepts_bytes(spec: "SessionInputSpec") -> bool:
@@ -244,8 +235,8 @@ def _parse_json_object(raw_text: str) -> Dict[str, Any]:
             parse_constant=_reject_non_standard_json_constant,
             parse_float=_parse_finite_json_float,
         )
-    except json.JSONDecodeError as exc:
-        raise _ProtocolError(f"malformed JSON: {exc.msg}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise _ProtocolError(f"malformed JSON: {exc}") from exc
     if not isinstance(payload, dict):
         raise _ProtocolError("message must be a JSON object")
     if not isinstance(payload.get("type"), str):
@@ -256,7 +247,7 @@ def _parse_json_object(raw_text: str) -> Dict[str, Any]:
 def _prevalidate_submit_metadata(
     submit_req: SessionSubmitRequest,
     capabilities: "SessionCapabilities",
-    max_submit_binary_bytes: int,
+    max_variable_input_bytes: int,
 ) -> tuple[Optional[str], List[Optional["SessionInputSpec"]], bool]:
     """Validate submit metadata before buffering binary payloads.
 
@@ -287,9 +278,7 @@ def _prevalidate_submit_metadata(
 
         if entry.bytes is not None:
             if spec.type == "tensor":
-                if spec.dtype is None or spec.shape is None:
-                    return f"input {spec.name!r} is missing tensor dtype or shape", [], False
-                expected_bytes = math.prod(spec.shape) * spec.dtype.itemsize
+                expected_bytes = _tensor_size(spec)
                 if entry.bytes != expected_bytes:
                     return (
                         f"input {spec.name!r}: expected {expected_bytes} bytes for "
@@ -308,10 +297,10 @@ def _prevalidate_submit_metadata(
                 # A fixed tensor has an exact size and can occur only once.
                 # All variable-length byte inputs share one message budget.
                 variable_bytes += entry.bytes
-                if variable_bytes > max_submit_binary_bytes:
+                if variable_bytes > max_variable_input_bytes:
                     return (
                         f"submit variable-length payload ({variable_bytes} bytes) "
-                        f"exceeds maximum allowed ({max_submit_binary_bytes} bytes)",
+                        f"exceeds maximum allowed ({max_variable_input_bytes} bytes)",
                         [],
                         False,
                     )
@@ -340,19 +329,27 @@ class VisualGenSessionHandler:
         parse_params: Optional[
             Callable[[SessionOpenRequest, "StreamingVisualGen"], "VisualGenParams"]
         ] = None,
-        max_submit_binary_bytes: int = SESSION_MAX_MESSAGE_BYTES,
+        max_variable_input_bytes: int = SESSION_MAX_MESSAGE_BYTES,
         send_timeout_s: float = _DEFAULT_SEND_TIMEOUT_S,
-        lease_watch_interval_s: float = _DEFAULT_LEASE_WATCH_INTERVAL_S,
         open_timeout_s: float = _DEFAULT_OPEN_TIMEOUT_S,
     ) -> None:
+        """Set the engine and the limits for one WebSocket connection.
+
+        Args:
+            generator: Streaming engine that owns the model.
+            parse_params: Optional converter for the initial request.
+            max_variable_input_bytes: Total size limit for variable-length inputs per submit.
+            send_timeout_s: Deadline for each socket write in seconds.
+            open_timeout_s: Deadline for the first message in seconds.
+        """
         self._open_timeout_s = open_timeout_s
         self._send_timeout_s = send_timeout_s
         self._generator = generator
         self._parse_params = parse_params or parse_visual_gen_params
-        self._max_submit_binary_bytes = max_submit_binary_bytes
-        self._lease_watch_interval_s = lease_watch_interval_s
+        self._max_variable_input_bytes = max_variable_input_bytes
 
     async def handle(self, websocket: WebSocket) -> None:
+        """Serve one connection. Clients wait for opened and for each submit reply."""
         from tensorrt_llm.visual_gen.session import SessionInput
         from tensorrt_llm.visual_gen.session_errors import (
             EngineBusy,
@@ -389,7 +386,7 @@ class VisualGenSessionHandler:
                         await target.close_async()
                     except Exception:
                         logger.error(
-                            "Failed while closing VisualGen streaming session:\n"
+                            f"Failed while closing VisualGen streaming session {target.request_id}:\n"
                             f"{traceback.format_exc()}"
                         )
 
@@ -426,23 +423,26 @@ class VisualGenSessionHandler:
         async def _send_json(payload: Dict[str, Any]) -> None:
             await _write(websocket.send_text(json.dumps(payload, allow_nan=False)))
 
+        async def _write_terminal(payload: dict[str, Any], close_code: int) -> None:
+            nonlocal ws_closing, ws_close_sent
+            async with send_lock:
+                if ws_closing:
+                    return
+                ws_closing = True
+                try:
+                    await _send_json(payload)
+                    await _close_socket(close_code)
+                except (WebSocketDisconnect, OSError, RuntimeError):
+                    # The peer can disconnect before it reads the terminal message.
+                    pass
+                finally:
+                    ws_close_sent = True
+
         async def _write_error_and_close(
             code: SessionErrorCode, message: str, close_code: int
         ) -> None:
-            nonlocal ws_closing, ws_close_sent
-            err = SessionErrorResponse(code=code, message=message).model_dump()
-            try:
-                async with send_lock:
-                    if ws_closing:
-                        return
-                    ws_closing = True
-                    try:
-                        await _send_json(err)
-                        await _close_socket(close_code)
-                    finally:
-                        ws_close_sent = True
-            except Exception:
-                pass
+            error = SessionErrorResponse(code=code, message=message)
+            await _write_terminal(error.model_dump(), close_code)
 
         # ---- Stage 1: wait for the initial ``open`` message
         try:
@@ -466,14 +466,12 @@ class VisualGenSessionHandler:
         except WebSocketDisconnect:
             return
         except ValidationError as exc:
-            if _claim_terminal("open_invalid"):
-                await _write_error_and_close(
-                    "invalid_request", _format_validation_error(exc), WS_CLOSE_POLICY_VIOLATION
-                )
+            await _write_error_and_close(
+                "invalid_request", _format_validation_error(exc), WS_CLOSE_POLICY_VIOLATION
+            )
             return
         except (_ProtocolError, ValueError) as exc:
-            if _claim_terminal("open_invalid"):
-                await _write_error_and_close("invalid_request", str(exc), WS_CLOSE_POLICY_VIOLATION)
+            await _write_error_and_close("invalid_request", str(exc), WS_CLOSE_POLICY_VIOLATION)
             return
 
         # ---- Stage 2: open the engine session (cancel open if client disconnects)
@@ -481,71 +479,57 @@ class VisualGenSessionHandler:
             frame = await websocket.receive()
             if frame.get("type") == "websocket.disconnect":
                 raise WebSocketDisconnect(code=frame.get("code", WS_CLOSE_NORMAL))
+            if frame.get("text") is not None:
+                message = _parse_json_object(frame["text"])
+                if message["type"] == "close":
+                    SessionCloseRequest.model_validate(message)
+                    return
             raise _ProtocolError("unexpected message received before session opened")
 
         try:
             open_task = asyncio.create_task(self._generator.open_session_async(open_prompt, params))
             pre_open_watch = asyncio.create_task(_watch_pre_open_socket())
-            open_consumed = False
             try:
                 done_set, _ = await asyncio.wait(
                     {open_task, pre_open_watch}, return_when=asyncio.FIRST_COMPLETED
                 )
-                if pre_open_watch in done_set:
-                    if open_task.done():
-                        if not open_task.cancelled() and open_task.exception() is None:
-                            session = open_task.result()
-                            open_consumed = True
-                    else:
-                        open_task.cancel()
-                        await asyncio.gather(open_task, return_exceptions=True)
-                    pre_open_watch.result()
-                else:
-                    pre_open_watch.cancel()
-                    await asyncio.gather(pre_open_watch, return_exceptions=True)
-                    session = open_task.result()
-                    open_consumed = True
             finally:
-                if not pre_open_watch.done():
-                    pre_open_watch.cancel()
-                    await asyncio.gather(pre_open_watch, return_exceptions=True)
-                if not open_consumed:
-                    if not open_task.done():
-                        open_task.cancel()
-                        await asyncio.gather(open_task, return_exceptions=True)
-                    if (
-                        open_task.done()
-                        and not open_task.cancelled()
-                        and open_task.exception() is None
-                    ):
-                        session = open_task.result()
-                        open_consumed = True
+                for task in (open_task, pre_open_watch):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(open_task, pre_open_watch, return_exceptions=True)
+                if not open_task.cancelled() and open_task.exception() is None:
+                    session = open_task.result()
                 del params
 
+            if pre_open_watch in done_set:
+                pre_open_watch.result()
+                await _await_engine_close()
+                await _write_terminal(SessionClosedResponse().model_dump(), WS_CLOSE_NORMAL)
+                return
+            session = open_task.result()
             assert session is not None
             capabilities = session.capabilities
             device_streams = [
                 stream.name for stream in capabilities.streams if stream.placement != "host"
             ]
             if device_streams:
-                await _await_engine_close()
-                if _claim_terminal("open_invalid"):
-                    await _write_error_and_close(
-                        "invalid_request",
-                        f"streams {device_streams} use non-host placement; "
-                        "/v1/sessions only serves host-placed streams",
-                        WS_CLOSE_POLICY_VIOLATION,
-                    )
-                return
+                raise _ProtocolError(
+                    f"streams {device_streams} use non-host placement; "
+                    "/v1/sessions only serves host-placed streams"
+                )
+            for spec in capabilities.inputs:
+                if spec.type == "tensor" and _tensor_size(spec) > SESSION_MAX_MESSAGE_BYTES:
+                    raise _ProtocolError(f"input {spec.name!r} exceeds the WebSocket message limit")
+                if spec.policy == "live" and not _is_json_expressible(spec.default):
+                    raise _ProtocolError(f"live input {spec.name!r} requires a JSON default")
 
             try:
-                serialized_caps = serialize_capabilities(capabilities)
                 opened_payload = SessionOpenedResponse(
+                    type="opened",
                     session_id=session.request_id,
-                    capabilities=SessionCapabilitiesPayload.model_validate(serialized_caps),
-                ).model_dump()
-                # Keep omission rules for non-JSON input defaults.
-                opened_payload["capabilities"] = serialized_caps
+                    capabilities=_capability_payload(capabilities),
+                ).model_dump(exclude_unset=True)
                 async with send_lock:
                     await _send_json(opened_payload)
             except (WebSocketDisconnect, asyncio.CancelledError):
@@ -556,44 +540,38 @@ class VisualGenSessionHandler:
                     f"{traceback.format_exc()}"
                 )
                 await _await_engine_close()
-                if _claim_terminal("open_internal"):
-                    await _write_error_and_close("internal", str(exc), WS_CLOSE_INTERNAL_ERROR)
+                await _write_error_and_close("internal", str(exc), WS_CLOSE_INTERNAL_ERROR)
                 return
         except WebSocketDisconnect:
-            _claim_terminal("client_disconnect")
             await _await_engine_close()
             return
         except EngineBusy as exc:
             await _await_engine_close()
-            if _claim_terminal("open_busy"):
-                await _write_error_and_close(
-                    "unavailable",
-                    str(exc) or "a session is already open",
-                    WS_CLOSE_TRY_AGAIN_LATER,
-                )
+            await _write_error_and_close(
+                "unavailable",
+                str(exc) or "a session is already open",
+                WS_CLOSE_TRY_AGAIN_LATER,
+            )
             return
         except SessionEnded as exc:
             await _await_engine_close()
-            if _claim_terminal("open_ended"):
-                await _write_error_and_close(
-                    "unavailable",
-                    str(exc) or "engine is shutting down",
-                    WS_CLOSE_GOING_AWAY,
-                )
+            await _write_error_and_close(
+                "unavailable",
+                str(exc) or "engine is shutting down",
+                WS_CLOSE_GOING_AWAY,
+            )
             return
         except MemoryError as exc:
             await _await_engine_close()
-            if _claim_terminal("open_capacity"):
-                await _write_error_and_close(
-                    "capacity",
-                    str(exc) or "session exceeds deployment capacity",
-                    WS_CLOSE_POLICY_VIOLATION,
-                )
+            await _write_error_and_close(
+                "capacity",
+                str(exc) or "session exceeds deployment capacity",
+                WS_CLOSE_TRY_AGAIN_LATER,
+            )
             return
         except (_ProtocolError, ValueError) as exc:
             await _await_engine_close()
-            if _claim_terminal("open_invalid"):
-                await _write_error_and_close("invalid_request", str(exc), WS_CLOSE_POLICY_VIOLATION)
+            await _write_error_and_close("invalid_request", str(exc), WS_CLOSE_POLICY_VIOLATION)
             return
         except asyncio.CancelledError:
             if session is not None:
@@ -604,8 +582,7 @@ class VisualGenSessionHandler:
                 f"Unexpected error opening VisualGen streaming session:\n{traceback.format_exc()}"
             )
             await _await_engine_close()
-            if _claim_terminal("open_internal"):
-                await _write_error_and_close("internal", str(exc), WS_CLOSE_INTERNAL_ERROR)
+            await _write_error_and_close("internal", str(exc), WS_CLOSE_INTERNAL_ERROR)
             return
 
         # ---- Stage 3: dual-task pump (recv/submit + send/results)
@@ -656,49 +633,9 @@ class VisualGenSessionHandler:
             async def _send_rejected(reason: SessionRejectedReason, message: str) -> None:
                 payload = SessionRejectedResponse(reason=reason, message=message).model_dump()
                 async with send_lock:
-                    if ws_closing or terminal_owner == "lease_expired":
+                    if ws_closing:
                         return
                     await _send_json(payload)
-
-            async def _send_watching_lease(result: Any, send_fn: Callable[[], Any]) -> None:
-                send_coro = asyncio.create_task(send_fn())
-                lease_expired_before_send_done = False
-
-                async def _watch_lease() -> None:
-                    nonlocal lease_expired_before_send_done
-                    while not send_coro.done():
-                        if ws_closing:
-                            await send_coro
-                            return
-                        try:
-                            _ = result.outputs
-                        except SessionLeaseExpired:
-                            if not send_coro.done():
-                                lease_expired_before_send_done = True
-                                raise
-                            return
-                        await asyncio.sleep(self._lease_watch_interval_s)
-
-                watch_task = asyncio.create_task(_watch_lease())
-                try:
-                    done_set, _ = await asyncio.wait(
-                        {send_coro, watch_task}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if lease_expired_before_send_done:
-                        send_coro.cancel()
-                        await asyncio.gather(send_coro, return_exceptions=True)
-                        watch_task.result()
-                    if send_coro in done_set:
-                        await send_coro
-                        return
-                    send_coro.cancel()
-                    await asyncio.gather(send_coro, return_exceptions=True)
-                    watch_task.result()
-                finally:
-                    for task in (watch_task, send_coro):
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(watch_task, send_coro, return_exceptions=True)
 
             def _decode_inputs(
                 submit_req: SessionSubmitRequest,
@@ -712,7 +649,7 @@ class VisualGenSessionHandler:
                     if entry.bytes is not None:
                         raw = binary_payloads.pop(idx)
                         if spec.type == "tensor":
-                            value: Any = _bytes_to_host_tensor(raw, spec)
+                            value: SessionInputValue = _bytes_to_host_tensor(raw, spec)
                         else:
                             value = raw
                     else:
@@ -724,7 +661,7 @@ class VisualGenSessionHandler:
                 return session_inputs
 
             async def _recv_loop() -> None:
-                nonlocal queued_admitted, ws_closing, ws_close_sent
+                nonlocal queued_admitted
                 try:
                     while not stop_reading.is_set():
                         try:
@@ -755,21 +692,10 @@ class VisualGenSessionHandler:
                                 stop_sending.set()
                                 await _wake_admitted()
                                 await result_send_idle.wait()
-                                if terminal_owner != "client_close":
-                                    return
                                 await _await_engine_close()
-                                try:
-                                    async with send_lock:
-                                        if ws_closing:
-                                            return
-                                        ws_closing = True
-                                        try:
-                                            await _send_json(SessionClosedResponse().model_dump())
-                                            await _close_socket(WS_CLOSE_NORMAL)
-                                        finally:
-                                            ws_close_sent = True
-                                except Exception:
-                                    pass
+                                await _write_terminal(
+                                    SessionClosedResponse().model_dump(), WS_CLOSE_NORMAL
+                                )
                                 return
 
                             if msg_type != "submit":
@@ -784,7 +710,7 @@ class VisualGenSessionHandler:
                                 _prevalidate_submit_metadata(
                                     submit_req,
                                     capabilities,
-                                    self._max_submit_binary_bytes,
+                                    self._max_variable_input_bytes,
                                 )
                             )
                         except BaseException:
@@ -835,34 +761,24 @@ class VisualGenSessionHandler:
                                 raise
                         try:
                             if frame_error is not None:
-                                if terminal_owner == "lease_expired":
-                                    return
                                 await _send_rejected("invalid", frame_error)
                                 continue
 
                             try:
                                 session_inputs = _decode_inputs(submit_req, specs, binary_payloads)
                             except _InvalidSubmit as exc:
-                                if terminal_owner == "lease_expired":
-                                    return
                                 await _send_rejected("invalid", str(exc))
                                 continue
 
                             try:
                                 advance_index = await session.submit_async(*session_inputs)
                             except SessionQueueFull as exc:
-                                if terminal_owner == "lease_expired":
-                                    return
                                 await _send_rejected("queue_full", str(exc) or "input queue full")
                                 continue
                             except ValueError as exc:
-                                if terminal_owner == "lease_expired":
-                                    return
                                 await _send_rejected("invalid", str(exc))
                                 continue
                             except SessionEnded as exc:
-                                if terminal_owner == "lease_expired":
-                                    return
                                 await _send_rejected("ended", str(exc) or "session has ended")
                                 if stop_reading.is_set():
                                     return
@@ -870,14 +786,11 @@ class VisualGenSessionHandler:
                             finally:
                                 del session_inputs
 
-                            if terminal_owner == "lease_expired":
-                                return
-
                             admitted_payload = SessionAdmittedResponse(
                                 advance_index=advance_index
                             ).model_dump()
                             async with send_lock:
-                                if ws_closing or terminal_owner == "lease_expired":
+                                if ws_closing:
                                     return
                                 await _send_json(admitted_payload)
                             if has_queued_in_submit:
@@ -904,8 +817,6 @@ class VisualGenSessionHandler:
                         stop_sending.set()
                         await _wake_admitted()
                         await result_send_idle.wait()
-                        if terminal_owner != "client_error":
-                            return
                         await _await_engine_close()
                         await _write_error_and_close(
                             "invalid_request", message, WS_CLOSE_POLICY_VIOLATION
@@ -918,14 +829,12 @@ class VisualGenSessionHandler:
                     if stop_reading.is_set() or ws_closing:
                         return
                     logger.error(
-                        f"Unexpected error in /v1/sessions receive task:\n{traceback.format_exc()}"
+                        f"Session {session.request_id}: unexpected error in receive task:\n{traceback.format_exc()}"
                     )
                     if _claim_terminal("internal_error"):
                         stop_sending.set()
                         await _wake_admitted()
                         await result_send_idle.wait()
-                        if terminal_owner != "internal_error":
-                            return
                         await _await_engine_close()
                         await _write_error_and_close("internal", str(exc), WS_CLOSE_INTERNAL_ERROR)
                 finally:
@@ -939,7 +848,7 @@ class VisualGenSessionHandler:
                     if stream_spec.name not in outputs:
                         continue
                     tensor = outputs[stream_spec.name]
-                    start, count = result.position.get(stream_spec.name, (0, 0))
+                    start, count = result.position[stream_spec.name]
                     stream_metas.append(
                         SessionResultStreamMeta(
                             name=stream_spec.name,
@@ -961,32 +870,30 @@ class VisualGenSessionHandler:
                 ).model_dump()
                 return header, binary_frames
 
+            async def _send_result(header: dict[str, Any], frames: list[bytes]) -> None:
+                async with send_lock:
+                    if ws_closing:
+                        return
+                    await _send_json(header)
+                    for frame in frames:
+                        await _write(websocket.send_bytes(frame))
+
             async def _send_loop() -> None:
-                nonlocal terminal_owner, ws_closing, ws_close_sent
                 last_sequence = -1
+                first_lost: int | None = None
 
                 async def _finish_with_done(sequence: int, error: Optional[str]) -> None:
-                    nonlocal ws_closing, ws_close_sent
                     if not _claim_terminal("worker_done"):
                         return
                     stop_reading.set()
                     _cancel_active_read()
                     await submit_reply_idle.wait()
                     await _await_engine_close()
-                    try:
-                        async with send_lock:
-                            if ws_closing:
-                                return
-                            ws_closing = True
-                            try:
-                                await _send_json(
-                                    SessionDoneResponse(sequence=sequence, error=error).model_dump()
-                                )
-                                await _close_socket(WS_CLOSE_NORMAL)
-                            finally:
-                                ws_close_sent = True
-                    except Exception:
-                        pass
+                    if first_lost is not None:
+                        lost = f"result sequence {first_lost} expired before delivery"
+                        error = f"{error}. {lost}" if error else lost
+                    terminal = SessionDoneResponse(sequence=sequence, error=error)
+                    await _write_terminal(terminal.model_dump(), WS_CLOSE_NORMAL)
 
                 try:
                     async with session.results() as results_iter:
@@ -1003,6 +910,15 @@ class VisualGenSessionHandler:
 
                             if stop_sending.is_set():
                                 return
+
+                            last_sequence = result.sequence
+                            try:
+                                header, binary_frames = _copy_result(result)
+                            except SessionLeaseExpired:
+                                # The engine reports its reason in the terminal result.
+                                if first_lost is None:
+                                    first_lost = result.sequence
+                                continue
 
                             # Ordering invariant: ``admitted(N)`` precedes ``result(N)``
                             # on the wire for queued-input sessions. Initial results carry
@@ -1022,80 +938,25 @@ class VisualGenSessionHandler:
                                 if stop_sending.is_set():
                                     return
 
-                            last_sequence = result.sequence
                             result_send_idle.clear()
                             try:
-                                header, binary_frames = _copy_result(result)
-                                async with send_lock:
-                                    if ws_closing:
-                                        return
-                                    try:
-                                        result.outputs
-                                        await _send_watching_lease(
-                                            result, lambda: _send_json(header)
-                                        )
-                                        for frame_bytes in binary_frames:
-                                            result.outputs
-                                            await _send_watching_lease(
-                                                result,
-                                                lambda data=frame_bytes: _write(
-                                                    websocket.send_bytes(data)
-                                                ),
-                                            )
-                                            del frame_bytes
-                                        del binary_frames
-                                    except SessionLeaseExpired:
-                                        # Keep send_lock held through close(1011) so no
-                                        # queued admitted/rejected reply can slip between
-                                        # an incomplete result and the 1011 close frame.
-                                        terminal_owner = "lease_expired"
-                                        ws_closing = True
-                                        stop_reading.set()
-                                        stop_sending.set()
-                                        _cancel_active_read()
-                                        _start_engine_close()
-                                        try:
-                                            await _close_socket(WS_CLOSE_INTERNAL_ERROR)
-                                        except Exception:
-                                            pass
-                                        finally:
-                                            ws_close_sent = True
-                                        return
-                            except SessionLeaseExpired:
-                                # Lease lost before acquiring send_lock (e.g. reading or
-                                # copying result.outputs): abandon and close 1011 with no
-                                # terminal JSON message.
-                                terminal_owner = "lease_expired"
-                                stop_reading.set()
-                                stop_sending.set()
-                                _cancel_active_read()
-                                _start_engine_close()
-                                try:
-                                    async with send_lock:
-                                        if not ws_closing:
-                                            ws_closing = True
-                                            try:
-                                                await _close_socket(WS_CLOSE_INTERNAL_ERROR)
-                                            finally:
-                                                ws_close_sent = True
-                                except Exception:
-                                    pass
-                                return
+                                await _send_result(header, binary_frames)
                             finally:
+                                del binary_frames
                                 result_send_idle.set()
                 except WebSocketDisconnect:
                     if _claim_terminal("client_disconnect"):
                         stop_reading.set()
                         _cancel_active_read()
                         _start_engine_close()
-                except SessionEnded:
+                except SessionEnded as exc:
                     if _claim_terminal("worker_ended"):
                         stop_reading.set()
                         _cancel_active_read()
                         await submit_reply_idle.wait()
                         await _await_engine_close()
                         await _write_error_and_close(
-                            "unavailable", "session ended", WS_CLOSE_GOING_AWAY
+                            "unavailable", str(exc) or "session ended", WS_CLOSE_GOING_AWAY
                         )
                 except asyncio.CancelledError:
                     if stop_sending.is_set():
@@ -1103,7 +964,7 @@ class VisualGenSessionHandler:
                     raise
                 except Exception as exc:
                     logger.error(
-                        f"Unexpected error in /v1/sessions send task:\n{traceback.format_exc()}"
+                        f"Session {session.request_id}: unexpected error in send task:\n{traceback.format_exc()}"
                     )
                     if _claim_terminal("worker_error"):
                         stop_reading.set()

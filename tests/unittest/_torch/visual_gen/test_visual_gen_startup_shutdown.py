@@ -211,3 +211,72 @@ def test_http_only_middleware_rejected_before_streaming_model_load(monkeypatch):
             middleware=[f"{BaseHTTPMiddleware.__module__}.{BaseHTTPMiddleware.__name__}"],
         )
     engine.assert_not_called()
+
+
+def test_streaming_flag_alone_uses_engine_defaults(monkeypatch):
+    launch = MagicMock()
+    monkeypatch.setattr(serve, "get_is_diffusion_only_model", lambda model: False)
+    monkeypatch.setattr(serve, "launch_visual_gen_server", launch)
+    serve.main(args=["serve", "test-model", "--visual_gen_streaming"], standalone_mode=False)
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["enable_streaming"]
+    assert launch.call_args.kwargs["visual_gen_args"] is None
+
+
+def test_session_config_typo_preserves_yaml_validation_error(tmp_path, monkeypatch):
+    from pydantic import ValidationError
+
+    monkeypatch.setattr(serve, "get_is_diffusion_only_model", lambda model: False)
+    path = tmp_path / "session.yaml"
+    path.write_text("session_configs: {}\n")
+    with pytest.raises(ValidationError, match="session_configs"):
+        serve.main(
+            args=["serve", "test-model", "--visual_gen_args", str(path)], standalone_mode=False
+        )
+
+
+def test_worker_rank_does_not_import_serving_middleware(monkeypatch):
+    engine = MagicMock()
+    monkeypatch.setattr(visual_gen, "StreamingVisualGen", engine)
+    monkeypatch.setattr(executor_module, "_detect_external_launch", lambda: (1, 2))
+
+    serve.launch_visual_gen_server(
+        "127.0.0.1",
+        0,
+        "test-model",
+        enable_streaming=True,
+        middleware=["missing_frontend_module.Middleware"],
+    )
+
+    engine.assert_called_once_with(model="test-model", args=None)
+
+
+def test_unsupported_streaming_pipeline_shuts_down_before_serving(monkeypatch):
+    model = MagicMock()
+    model.args = visual_gen.StreamingVisualGenArgs()
+    model.executor.supports_sessions = False
+    monkeypatch.setattr(visual_gen, "StreamingVisualGen", lambda **_: model)
+
+    with pytest.raises(ValueError, match="does not support streaming sessions"):
+        serve.launch_visual_gen_server("127.0.0.1", 0, "test-model", enable_streaming=True)
+    model.shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("collector", "dynamic", "warn"),
+    [(None, True, False), (object(), False, False), (object(), True, True)],
+)
+def test_streaming_warns_when_batch_collection_is_bypassed(monkeypatch, collector, dynamic, warn):
+    from tensorrt_llm._torch.visual_gen import streaming_executor
+
+    def init_client(self, args):
+        self._ce_batch_collector = collector
+        self.supports_dynamic_batching = dynamic
+
+    monkeypatch.setattr(executor_module.DiffusionRemoteClient, "__init__", init_client)
+    warning = MagicMock()
+    monkeypatch.setattr(streaming_executor.logger, "warning", warning)
+    streaming_executor.StreamingDiffusionRemoteClient(visual_gen.StreamingVisualGenArgs())
+    assert warning.called is warn
+    if warn:
+        assert "batching_config.max_batch_size" in warning.call_args.args[0]

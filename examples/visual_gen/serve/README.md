@@ -287,7 +287,9 @@ python delete_video.py http://your-server:8000/v1
 
 [`streaming_session.py`](streaming_session.py) replays a short sequence of
 inputs against a **session-capable, lockstep pipeline with host outputs**.
-Check that your pipeline supports sessions. Start the server with
+The server requires a pipeline that declares session support. This example
+requires a pipeline that returns one result per action. The standard
+full-clip pipelines do not provide this interface. Start the server with
 `--visual_gen_streaming`. This flag enables VisualGen and registers
 `/v1/sessions` on the same port as the HTTP API. A YAML file with
 `session_config` also requires this flag.
@@ -324,6 +326,12 @@ python streaming_session.py session.json --url ws://localhost:8000/v1/sessions
   can use more memory in total. Use `--timeout` to change the client's default
   120-second I/O timeout.
 
+Wait for `opened` before submitting inputs. Send the complete `submit` message
+and its binary inputs. Wait for `admitted` or `rejected` before sending the
+next command. You can read results while you wait. The `queue_depth` setting
+counts admitted input sets. It does not allow multiple unanswered submits.
+Sending ahead can prevent the server from reading keepalive replies.
+
 ### Session access and timeouts
 
 Protect both HTTP requests and WebSocket upgrades at your gateway or in an
@@ -331,11 +339,22 @@ ASGI middleware class. A class passed with `--middleware` must check both
 `http` and `websocket` scopes. With `--visual_gen_streaming`, the server
 rejects HTTP-only async middleware functions and `BaseHTTPMiddleware`
 subclasses at startup. Enabling streaming does not authenticate clients.
+The route refuses WebSocket handshakes with an `Origin` header (HTTP 403).
+To support browsers, configure a trusted gateway to validate each origin
+against its allowlist before it removes that header. Authenticate the client
+separately. Configure the gateway to close stalled connections.
 
 Send the complete `open` message within 30 seconds after the WebSocket
 handshake. Otherwise the server sends an `invalid_request` error and closes
 the connection with code 1008. This deadline applies only to the first
-message. The engine has its own idle timeout after the session opens.
+message. During initialization, send `close` to cancel a pending open.
+In the YAML file, `session_config.idle_timeout` sets the engine idle limit
+(default 10 seconds). When only the client can make progress, an idle
+timeout can end the session during a slow transfer. The
+`session_config.delivery_slots` setting limits outstanding results (default 2).
+With `parallel_config.ulysses_head_plan`, the streaming engine sends generation
+requests one at a time. Set `batching_config.max_batch_size` to 1 to avoid
+waiting for batch partners.
 
 ### Session limits and recovery
 
@@ -347,11 +366,20 @@ message. The engine has its own idle timeout after the session opens.
   over-budget submit and returns `rejected`. You can correct it and retry.
 - An active session reserves its model instance. Other generation requests
   to that instance receive HTTP 503. Close the session when you finish.
-- Read all streams in each result before you use it. A session can end with
-  `done.error` after a complete result. If the engine reclaims a result
-  during a write, the connection can close with code 1011 without `done`.
-  The server also aborts a write that stalls for 30 seconds. Discard an
-  incomplete result and open a new session after a disconnect.
+- The server requires host output streams and JSON-compatible live defaults.
+  It rejects a session if a declared input tensor exceeds the message limit.
+  Send only 0 or 1 for each byte of a boolean tensor.
+- A busy engine or capacity limit closes the connection with code 1013.
+  Engine shutdown can return 1001. On a `rejected` reply, check `reason`.
+  Correct `invalid` inputs, retry `queue_full` after the next advance, and
+  stop submitting on `ended`.
+- Read all streams in each result before you use it. The server finishes a
+  copied result even if the engine releases the original slot. If a result
+  expires before the copy finishes, `done.error` identifies the lost sequence.
+  Check this field even after a normal close.
+- The server aborts a write that stalls for 30 seconds and attempts a 1011
+  close. A stalled client might receive neither a terminal message nor the
+  close frame. Discard incomplete results and reconnect.
 
 ### Process results in Python
 
@@ -377,13 +405,15 @@ timings = asyncio.run(run_session(
 ```
 
 The final JSON line reports `opened_ms` and `initial_ms` from sending the open
-request, plus one `step_ms` value per submit through receipt of all its media.
+request. Each `step_ms` covers the submit through receipt of all its media.
+For a final advance without media, the timer stops at `done`.
 The initial time is null if the pipeline declares no initial observation.
 The client checks admission indices, result positions, payload sizes and
 terminal errors. A failed step can end with `done.error` and WebSocket close
 code 1000. In that case the script exits with an error and omits the timing
-summary. A finite session ends with `done`. The client requests `close` after a
-short replay and accepts `closed` or a concurrent `done`.
+summary. A finite session ends with `done`. After a short replay the client
+requests `close` unless it already received `done`. It accepts `closed` or a
+concurrent `done`.
 
 ## Cosmos3 (T2V / I2V / V2V / Transfer / Action / T2AV / T2I)
 

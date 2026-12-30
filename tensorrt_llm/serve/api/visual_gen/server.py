@@ -202,17 +202,19 @@ class VisualGenServer:
         *,
         metadata_server_cfg: Optional[object] = None,
         media_load_workers: int = 8,
+        enable_sessions: bool = False,
         runtime_control_api_key: Optional[str] = None,
         graceful_shutdown_timeout: Optional[int] = None,
     ) -> None:
         """Initialize the standalone VisualGen FastAPI server.
 
         Args:
-            generator: Initialized ``VisualGen`` engine instance.
+            generator: Initialized ``VisualGen`` or ``StreamingVisualGen`` engine.
             model: Served model name or local checkpoint directory path.
             metadata_server_cfg: Unsupported for standalone VisualGen serving;
                 must be ``None`` or ``ValueError`` is raised.
             media_load_workers: Thread pool size for loading uploaded and local media.
+            enable_sessions: Expose the WebSocket endpoint for a session-capable pipeline.
             runtime_control_api_key: Optional HMAC key enabling ``GET /memory_report``.
             graceful_shutdown_timeout: Optional positive Uvicorn graceful shutdown timeout
                 in seconds.
@@ -224,6 +226,8 @@ class VisualGenServer:
                 "graceful_shutdown_timeout must be a positive number of "
                 f"seconds, got {graceful_shutdown_timeout}"
             )
+        if enable_sessions and not getattr(generator.executor, "supports_sessions", False):
+            raise ValueError("The loaded VisualGen pipeline does not support streaming sessions.")
         # Validate path-response policy before creating worker pools.
         check_path_response_policy()
 
@@ -288,6 +292,7 @@ class VisualGenServer:
                 model=self.model,
                 adjusted_clock=self._adjusted_steady_clock,
                 media_load_executor=self._media_load_executor,
+                enable_sessions=enable_sessions,
             )
             logger.info(f"VisualGen media storage path: {self.media_storage_path}")
 
@@ -420,6 +425,7 @@ class VisualGenServer:
                 f"still running after {self.graceful_shutdown_timeout}s"
             )
         if self.app.state.visual_gen_serving_sessions is not None:
+            # The legacy websockets backend also supports a bounded receive queue.
             config_kwargs.update(
                 ws_per_message_deflate=False, ws_max_size=SESSION_MAX_MESSAGE_BYTES, ws_max_queue=1
             )

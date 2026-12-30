@@ -20,23 +20,26 @@ attaching the routers to its app.
 
 from __future__ import annotations
 
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, TypeVar, cast
 
 from fastapi import APIRouter, FastAPI, Request, Response, WebSocket
 
 from tensorrt_llm.serve.api.visual_gen.media import _resolve_media_dir
 from tensorrt_llm.serve.api.visual_gen.protocol import ImageGenerationRequest
 from tensorrt_llm.serve.api.visual_gen.serving_images import ImageServing
-from tensorrt_llm.serve.api.visual_gen.serving_sessions import VisualGenSessionHandler
+from tensorrt_llm.serve.api.visual_gen.serving_sessions import (
+    WS_CLOSE_POLICY_VIOLATION,
+    VisualGenSessionHandler,
+)
 from tensorrt_llm.serve.api.visual_gen.serving_videos import VideoServing
 
 if TYPE_CHECKING:
     from starlette.datastructures import State
 
     from tensorrt_llm._utils import AdjustedSteadyClock
+    from tensorrt_llm.visual_gen.streaming import StreamingVisualGen
     from tensorrt_llm.visual_gen.visual_gen import VisualGen
 
 __all__ = [
@@ -151,6 +154,10 @@ _session_router = APIRouter()
 
 @_session_router.websocket("/v1/sessions")
 async def visual_gen_session(websocket: WebSocket) -> None:
+    # Browsers send Origin even for cross-origin WebSocket upgrades.
+    if "origin" in websocket.headers:
+        await websocket.close(code=WS_CLOSE_POLICY_VIOLATION)
+        return
     handler: VisualGenSessionHandler = websocket.app.state.visual_gen_serving_sessions
     await handler.handle(websocket)
 
@@ -175,11 +182,13 @@ def init_serving_state(
     model: str,
     adjusted_clock: AdjustedSteadyClock,
     media_load_executor: ThreadPoolExecutor,
+    enable_sessions: bool = False,
 ) -> Path:
     """Build the VisualGen serving objects of one server and put them on ``state``.
 
     Resolves the media directory once and gives the same directory to the
-    image and the video serving object. Returns that directory.
+    image and the video serving object. Returns that directory. Only build the
+    session handler when the server enables streaming for this generator.
     """
     media_storage_path = _resolve_media_dir()
     state.visual_gen_serving_images = ImageServing(
@@ -196,11 +205,7 @@ def init_serving_state(
         adjusted_clock=adjusted_clock,
         media_load_executor=media_load_executor,
     )
-    # A regular VisualGen server does not need the streaming executor.
-    streaming = sys.modules.get("tensorrt_llm.visual_gen.streaming")
     state.visual_gen_serving_sessions = (
-        VisualGenSessionHandler(generator)
-        if streaming is not None and isinstance(generator, streaming.StreamingVisualGen)
-        else None
+        VisualGenSessionHandler(cast("StreamingVisualGen", generator)) if enable_sessions else None
     )
     return media_storage_path

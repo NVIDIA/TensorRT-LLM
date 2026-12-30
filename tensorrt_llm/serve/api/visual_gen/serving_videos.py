@@ -50,8 +50,7 @@ from tensorrt_llm.serve.api.visual_gen.utils import VIDEO_STORE
 from tensorrt_llm.visual_gen.session_errors import EngineBusy
 
 if TYPE_CHECKING:
-    # Type-only: importing tensorrt_llm.visual_gen at runtime would pull the
-    # whole visual_gen tree into every LLM serving process.
+    # Keep the engine and media dependencies out of the protocol import path.
     from tensorrt_llm.visual_gen.output import VisualGenOutput
     from tensorrt_llm.visual_gen.params import VisualGenParams
     from tensorrt_llm.visual_gen.visual_gen import VisualGenResult

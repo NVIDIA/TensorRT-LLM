@@ -17,14 +17,16 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
 from websockets import serve
+from websockets.exceptions import ConnectionClosedError
 
 __extra_import_path__ = ["~/examples/visual_gen/serve"]
 
-from streaming_session import run_session
+from streaming_session import _encode_step, run_session
 
 pytestmark = pytest.mark.cpu_only
 
@@ -143,6 +145,40 @@ def test_lockstep_client_receives_large_initial_then_multiple_streams():
     asyncio.run(asyncio.wait_for(run(), 10))
 
 
+@pytest.mark.parametrize("length", [1, None])
+def test_final_advance_without_media(length: int | None) -> None:
+    async def run() -> None:
+        async with _session([_STEP]) as (ws, client, received):
+            await ws.send(_opened(length=length))
+            assert json.loads(await ws.recv())["type"] == "submit"
+            assert isinstance(await ws.recv(), bytes)
+            await ws.send('{"type":"admitted","advance_index":0}')
+            await ws.send('{"type":"done","sequence":0,"error":null}')
+            await ws.close()
+            timing = await client
+            assert len(timing["step_ms"]) == 1 and timing["step_ms"][0] >= 0
+            assert not received
+            assert [message async for message in ws] == []
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_server_error_survives_concurrent_send_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = AsyncMock()
+    ws.send.side_effect = [None, ConnectionClosedError(None, None)]
+    ws.recv.side_effect = [_opened(), '{"type":"error","code":"unavailable","message":"busy"}']
+    monkeypatch.setattr("streaming_session.connect", AsyncMock(return_value=ws))
+    with pytest.raises(RuntimeError, match="unavailable.*busy"):
+        asyncio.run(run_session("ws://localhost/v1/sessions", {"prompt": "test"}, [_STEP]))
+
+
+@pytest.mark.parametrize("dtype, value", [("int32", 0.5), ("bool", 2), ("uint8", 256)])
+def test_refuse_lossy_tensor_input(dtype: str, value: float) -> None:
+    spec = {"policy": "queued", "type": "tensor", "dtype": dtype, "shape": [1]}
+    with pytest.raises(ValueError, match="action"):
+        _encode_step({"action": spec}, {"action": [value]})
+
+
 def test_lockstep_client_checks_maximum_before_submitting():
     async def run():
         async with _session([_STEP], max_message_bytes=1024**2) as (ws, client, received):
@@ -159,6 +195,8 @@ def test_lockstep_client_checks_maximum_before_submitting():
     "case, error",
     [
         ("worker_failure", "worker failed"),
+        ("bad_terminal", "Expected terminal sequence"),
+        ("early_terminal", "Expected result"),
         ("wrong_advance", "Expected result sequence"),
         ("bad_position", "Inconsistent metadata"),
         ("partial_result", "Invalid binary payload"),
@@ -167,8 +205,9 @@ def test_lockstep_client_checks_maximum_before_submitting():
 )
 def test_lockstep_client_never_delivers_failed_or_partial_results(case, error):
     async def run():
-        async with _session([_STEP]) as (ws, client, received):
-            await ws.send(_opened())
+        steps = [_STEP, _STEP] if case == "early_terminal" else [_STEP]
+        async with _session(steps) as (ws, client, received):
+            await ws.send(_opened(length=len(steps)))
             assert json.loads(await ws.recv())["type"] == "submit"
             assert isinstance(await ws.recv(), bytes)
             if case == "rejected":
@@ -178,6 +217,10 @@ def test_lockstep_client_never_delivers_failed_or_partial_results(case, error):
                 if case == "worker_failure":
                     await ws.send('{"type":"done","sequence":0,"error":"worker failed"}')
                     await ws.close(code=1000)
+                elif case in ("bad_terminal", "early_terminal"):
+                    sequence = 1 if case == "bad_terminal" else 0
+                    await ws.send(json.dumps({"type": "done", "sequence": sequence, "error": None}))
+                    await ws.close()
                 elif case == "wrong_advance":
                     await ws.send(_result(0, 1, [_SCORE]))
                 elif case == "bad_position":

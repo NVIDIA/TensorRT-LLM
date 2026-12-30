@@ -156,6 +156,7 @@ class VisualGenConfig:
     memory_report: bool = False
     runtime_control_api_key: Optional[str] = None
     media_load_workers: int = 8
+    enable_sessions: bool = False
     env: tuple = ()
 
 
@@ -316,10 +317,13 @@ class ServeTestEnv:
             api_key = "test-key"
 
         generator = FakeVisualGen(model=config.model_name)
+        if config.enable_sessions:
+            generator.executor = SimpleNamespace(supports_sessions=True)
         server = VisualGenServer(
             generator=generator,
             model=config.model_name,
             media_load_workers=config.media_load_workers,
+            enable_sessions=config.enable_sessions,
             runtime_control_api_key=api_key,
         )
         self._servers.append(server)

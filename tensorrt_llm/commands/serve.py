@@ -1309,6 +1309,8 @@ def launch_visual_gen_server(
         visual_gen_args: Optional validated VisualGenArgs for model configuration.
         metadata_server_cfg: Unsupported for standalone VisualGen serving;
             passing a non-``None`` value raises ``ValueError``.
+        middleware: Import paths for HTTP middleware. Streaming requires
+            ASGI classes that handle both HTTP and WebSocket scopes.
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
         enable_streaming: Enable the WebSocket session endpoint.
@@ -1327,11 +1329,6 @@ def launch_visual_gen_server(
     check_path_response_policy()
     _x264_preset()
 
-    if enable_streaming and middleware:
-        from tensorrt_llm.serve.api.visual_gen.server import \
-            validate_streaming_middlewares
-        validate_streaming_middlewares(middleware)
-
     # Only global rank 0 serves HTTP; in external multi-rank launch ranks > 0
     # must become workers before binding, else every rank on a multi-GPU node
     # races the same port and all but one die EADDRINUSE. VisualGen() on a
@@ -1346,6 +1343,11 @@ def launch_visual_gen_server(
     if ext is not None and ext[0] != 0:
         engine_cls(model=model, args=visual_gen_args)
         return
+
+    if enable_streaming and middleware:
+        from tensorrt_llm.serve.api.visual_gen.server import \
+            validate_streaming_middlewares
+        validate_streaming_middlewares(middleware)
 
     # Reserve the listening (host, port) by binding the socket *before*
     # constructing the VisualGen pipeline, then hand the bound socket to
@@ -1377,10 +1379,16 @@ def launch_visual_gen_server(
             from tensorrt_llm.serve.api.visual_gen.server import (
                 VisualGenServer, apply_user_middlewares)
 
-            server = VisualGenServer(generator=visual_gen_model,
-                                     model=model,
-                                     metadata_server_cfg=metadata_server_cfg,
-                                     media_load_workers=media_load_workers)
+            try:
+                server = VisualGenServer(
+                    generator=visual_gen_model,
+                    model=model,
+                    metadata_server_cfg=metadata_server_cfg,
+                    media_load_workers=media_load_workers,
+                    enable_sessions=enable_streaming)
+            except ValueError:
+                visual_gen_model.shutdown()
+                raise
             apply_user_middlewares(server.app, middleware)
             uvloop.run(server(host, port, sockets=[s]))
         except _VisualGenStartupTermination as e:
@@ -2524,7 +2532,7 @@ def serve(
 
             parsed_visual_gen_args = (
                 StreamingVisualGenArgs.from_yaml(visual_gen_args)
-                if visual_gen_args is not None else StreamingVisualGenArgs())
+                if visual_gen_args is not None else None)
         else:
             from pydantic import ValidationError
 
@@ -2535,7 +2543,9 @@ def serve(
                     VisualGenArgs.from_yaml(visual_gen_args)
                     if visual_gen_args is not None else None)
             except ValidationError as exc:
-                if any("session_config" in str(err.get("loc", ()))
+                session_loc = ("session_config", )
+                if any(err["loc"] == session_loc
+                       and err["type"] == "extra_forbidden"
                        for err in exc.errors()):
                     raise click.UsageError(
                         "YAML file contains 'session_config', which requires "

@@ -17,7 +17,8 @@
 A route record is one string: ``"<METHODS> <path> <class>"``:
 
 - ``<METHODS>``: the route's methods, sorted and comma-joined (``GET,HEAD`` for
-  FastAPI's documentation routes); ``MOUNT`` for a ``Mount``.
+  FastAPI's documentation routes); ``WEBSOCKET`` for a WebSocket route,
+  ``MOUNT`` for a ``Mount``.
 - ``<path>``: the effective path from :func:`effective_routes`.
 - ``<class>``: the route's bare class name, on purpose: moving the route class
   to another module must not change the snapshot.
@@ -43,6 +44,7 @@ from typing import Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import yaml
 from fastapi import FastAPI
+from starlette.routing import WebSocketRoute
 
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from test_common.serve.app_factory import (
@@ -125,6 +127,8 @@ def route_record(path: str, route) -> str:
     """``"<METHODS> <path> <class>"`` for one route, without the ``#<name>`` suffix."""
     methods = getattr(route, "methods", None)
     methods_text = ",".join(sorted(methods)) if methods else "MOUNT"
+    if isinstance(route, WebSocketRoute):
+        methods_text = "WEBSOCKET"
     return f"{methods_text} {path} {type(route).__name__}"
 
 
@@ -243,6 +247,11 @@ VISUAL_GEN_CONFIGS: Tuple[SnapshotConfig, ...] = (
         "visual_gen",
         "visual_gen_server",
         VisualGenConfig(model_name="fake-visual-gen"),
+    ),
+    SnapshotConfig(
+        "visual_gen_streaming",
+        "visual_gen_server",
+        VisualGenConfig(enable_sessions=True),
     ),
 )
 

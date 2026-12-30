@@ -448,6 +448,10 @@ Visual Generation Serving
 
 For checkpoints that support both LLM and Visual Generation, such as Cosmos3, pass ``--enable_visual_gen`` to select the VisualGen runtime when ``--visual_gen_args`` is not specified. The ``--visual_gen_args`` flag accepts a YAML file that configures quantization, parallelism, and TeaCache. Available visual generation endpoints include ``/v1/images/generations``, ``/v1/videos``, ``/v1/videos/sync`` (with ``/v1/videos/generations`` kept as a deprecated alias), and video management APIs.
 
+Use ``--visual_gen_streaming`` to enable the prototype WebSocket endpoint ``/v1/sessions``.
+The pipeline must support sessions and return host tensors.
+Other generation requests on the same instance receive HTTP 503 while the session is active.
+
 For full details, see the :doc:`../../models/visual-generation.md` feature documentation. Example client scripts are available in the `examples/visual_gen/serve/ <https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve>`_ directory.
 
 Render Endpoints

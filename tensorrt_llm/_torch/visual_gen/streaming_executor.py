@@ -346,6 +346,12 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
         # Populated from the READY signal.
         self.supports_sessions: bool = False
         super().__init__(args)
+        if self._ce_batch_collector is not None and self.supports_dynamic_batching:
+            logger.warning(
+                "With parallel_config.ulysses_head_plan, the streaming engine sends generation "
+                "requests one at a time. Set batching_config.max_batch_size to 1 to avoid "
+                "waiting max_queue_delay_ms per request."
+            )
 
     def _control_endpoint(self) -> Tuple[str, str]:
         """The control socket's bind address and the address a worker connects
