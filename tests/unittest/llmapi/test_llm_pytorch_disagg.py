@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import contextlib
 import random
 import time
 
@@ -202,6 +203,39 @@ _DISAGG_CANCEL_REQUEST_TIMEOUT_SECONDS = 120.0
 _DISAGG_CANCEL_TEST_ITERATIONS = 2
 
 
+async def _wait_for_active_decode(llm_gen, gen_output, timeout_seconds: float):
+    """Wait until the generation worker reports active decode with live KV blocks.
+
+    Returns the task awaiting ``gen_output.aresult()``. Surfaces a request error
+    or unexpected completion immediately instead of waiting for the full timeout.
+    """
+    gen_task = asyncio.create_task(gen_output.aresult())
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while time.monotonic() < deadline:
+            if gen_task.done():
+                gen_task.result()
+                pytest.fail("Generation request completed before cancellation")
+            if any(
+                r["inflightBatchingStats"]["numGenRequests"] > 0
+                and r["kvCacheStats"]["usedNumBlocks"] > 0
+                for r in llm_gen.get_stats(timeout=0.1)
+            ):
+                return gen_task
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        if gen_task.done():
+            gen_task.result()
+            pytest.fail("Generation request completed before cancellation")
+        pytest.fail("Generation worker never reported active decode with allocated KV blocks")
+    except BaseException:
+        if not gen_task.done():
+            gen_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await gen_task
+        raise
+
+
 @pytest.mark.threadleak(enabled=False)
 @skip_ray
 # https://nvbugs/6608382: isolate the test from reused MPI worker state while
@@ -231,7 +265,7 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
         kv_cache_config=global_kvcache_config_no_reuse,
         tensor_parallel_size=tp_size,
         cache_transceiver_config=CacheTransceiverConfig(
-            backend=backend, kv_transfer_timeout_ms=1000, transceiver_runtime=transceiver_runtime
+            backend=backend, transceiver_runtime=transceiver_runtime
         ),
         **llm_args_extra,
     )
@@ -241,7 +275,7 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
         kv_cache_config=global_kvcache_config_no_reuse,
         tensor_parallel_size=tp_size,
         cache_transceiver_config=CacheTransceiverConfig(
-            backend=backend, kv_transfer_timeout_ms=1000, transceiver_runtime=transceiver_runtime
+            backend=backend, transceiver_runtime=transceiver_runtime
         ),
         **llm_args_extra,
     )
@@ -277,24 +311,21 @@ async def test_llm_disagg_gen_cancelled(transceiver_runtime):
                 disaggregated_params=disaggregated_params,
             )
 
-            # The gen worker must have decoded with live KV blocks for this
+            # The generation worker must decode with live KV blocks for this
             # request before cancellation can exercise their release.
-            deadline = time.monotonic() + _DISAGG_CANCEL_REQUEST_TIMEOUT_SECONDS
-            while time.monotonic() < deadline:
-                if any(
-                    r["inflightBatchingStats"]["numGenRequests"] > 0
-                    and r["kvCacheStats"]["usedNumBlocks"] > 0
-                    for r in llm_gen.get_stats(timeout=0.1)
-                ):
-                    break
-            else:
-                pytest.fail(
-                    "Generation worker never reported active decode with allocated KV blocks"
-                )
-            gen_output.abort()
-            result = await asyncio.wait_for(
-                gen_output.aresult(), timeout=_DISAGG_CANCEL_REQUEST_TIMEOUT_SECONDS
+            gen_task = await _wait_for_active_decode(
+                llm_gen, gen_output, _DISAGG_CANCEL_REQUEST_TIMEOUT_SECONDS
             )
+            try:
+                gen_output.abort()
+                result = await asyncio.wait_for(
+                    gen_task, timeout=_DISAGG_CANCEL_REQUEST_TIMEOUT_SECONDS
+                )
+            finally:
+                if not gen_task.done():
+                    gen_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await gen_task
             num_output_tokens = len(result.outputs[0].token_ids)
             print(f"num output tokens: {num_output_tokens}")
             assert result.outputs[0].finish_reason == "cancelled"
@@ -354,7 +385,7 @@ async def test_llm_disagg_streaming_gen_cancelled(transceiver_runtime):
         kv_cache_config=global_kvcache_config_no_reuse,
         tensor_parallel_size=tp_size,
         cache_transceiver_config=CacheTransceiverConfig(
-            backend=backend, kv_transfer_timeout_ms=1000, transceiver_runtime=transceiver_runtime
+            backend=backend, transceiver_runtime=transceiver_runtime
         ),
         **llm_args_extra,
     )
@@ -364,7 +395,7 @@ async def test_llm_disagg_streaming_gen_cancelled(transceiver_runtime):
         kv_cache_config=global_kvcache_config_no_reuse,
         tensor_parallel_size=tp_size,
         cache_transceiver_config=CacheTransceiverConfig(
-            backend=backend, kv_transfer_timeout_ms=1000, transceiver_runtime=transceiver_runtime
+            backend=backend, transceiver_runtime=transceiver_runtime
         ),
         **llm_args_extra,
     )
