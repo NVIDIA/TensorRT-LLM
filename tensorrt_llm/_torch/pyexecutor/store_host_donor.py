@@ -139,6 +139,7 @@ __all__ = [
     "adopt_store_segment",
     "cgroup_memory",
     "egm_lending_stopped",
+    "egm_segment_bytes",
     "egm_setup_config",
     "egm_wheel_check",
     "close_active_donor",
@@ -907,6 +908,11 @@ _EGM_ENV_POP = (
 #: Mooncake clients opened in this process over NVLink.
 _EGM_STATE = {"clients": 0}
 _EGM_STATE_LOCK = threading.Lock()
+
+
+def egm_segment_bytes(size: int) -> int:
+    """The bytes an EGM segment of ``size`` holds: whole `EGM_ALIGN` units, rounded down."""
+    return max(0, size) // EGM_ALIGN * EGM_ALIGN
 
 
 class EgmSetupError(RuntimeError):
@@ -1724,7 +1730,7 @@ class StoreHostDonor:
         """
         node = reg.share.numa_node
         requested = reg.bytes
-        reg.bytes = reg.bytes // EGM_ALIGN * EGM_ALIGN
+        reg.bytes = egm_segment_bytes(reg.bytes)
         if self._egm_stop is not None:
             # Lending stops for good on this rank; the server keeps what it has.
             logger.warning(
