@@ -31,9 +31,7 @@ import pytest
 
 pytestmark = pytest.mark.cpu_only
 
-_KERNELS = (
-    Path(__file__).resolve().parents[7] / "tensorrt_llm" / "_torch" / "kernels" / "blackwell"
-)
+_KERNELS = Path(__file__).resolve().parents[7] / "tensorrt_llm" / "_torch" / "kernels" / "blackwell"
 _ROUTE_FRONT = "moe_route_front.py"
 _ROUTER_GEMM = "moe_router_gemm.py"
 
@@ -192,10 +190,12 @@ def test_bulk_push_receive_wait_orders_peer_loads(
         [c for c in calls if _callee(c) == "_cluster_arrive_relaxed"],
         "_cluster_arrive_relaxed",
     )
+    receive_base = "srbuf" if filename == _ROUTE_FRONT else "base"
     recv_loads = [
         c
         for c in calls
-        if _callee(c) == load_callee and c.lineno > wait.lineno and c.lineno > commit.lineno
+        if _callee(c) == load_callee
+        and any(isinstance(n, ast.Name) and n.id == receive_base for n in ast.walk(c.args[0]))
     ]
     assert recv_loads, f"expected {load_callee} loads after {barrier} wait in {filename}"
     assert push.lineno < commit.lineno < wait.lineno < arrive.lineno < recv_loads[0].lineno
