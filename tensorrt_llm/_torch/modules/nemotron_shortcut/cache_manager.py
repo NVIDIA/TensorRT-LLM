@@ -213,8 +213,12 @@ def _resolve_replay_spec_with_fp16_promotion(
     state_size: int,
     is_draft: bool,
     is_disagg: bool,
+    quant_config: Any = None,
 ) -> tuple[GdpReplaySpec | None, str | None, torch.dtype, bool]:
-    """Resolve GDP replay spec and auto-promote eligible FP32 states to FP16."""
+    """Resolve GDP replay spec and auto-promote eligible FP32 states to FP16.
+
+    ``quant_config`` is the checkpoint's, for the sm_90 admission in ``resolve_gdp_replay_spec``.
+    """
     spec, off_reason = resolve_gdp_replay_spec(
         text_cfg,
         mapping=mapping,
@@ -227,6 +231,7 @@ def _resolve_replay_spec_with_fp16_promotion(
         state_size=state_size,
         is_draft=is_draft,
         is_disagg=is_disagg,
+        quant_config=quant_config,
     )
     if not _should_auto_promote_fp16_gdp_state(
         spec, ssm_dtype, kv_cache_config, is_disagg=is_disagg
@@ -245,6 +250,7 @@ def _resolve_replay_spec_with_fp16_promotion(
         state_size=state_size,
         is_draft=is_draft,
         is_disagg=is_disagg,
+        quant_config=quant_config,
     )
     return spec, off_reason, promoted_dtype, True
 
@@ -280,6 +286,8 @@ def _resolve_replay_state_for_estimate(
     conv_dtype, declared_ssm_dtype, conv_kernel, head_dim, state_size = extracted
     config = model_config.pretrained_config
     text_cfg = getattr(config, "text_config", None) or config
+    # The same inputs as the manager's own resolution, quant config included: the estimate prices
+    # the replay planes the manager then allocates.
     spec, _, resolved_ssm_dtype, _ = _resolve_replay_spec_with_fp16_promotion(
         text_cfg,
         mapping=mapping,
@@ -292,6 +300,7 @@ def _resolve_replay_state_for_estimate(
         state_size=state_size,
         is_draft=is_draft,
         is_disagg=is_disagg,
+        quant_config=model_config.quant_config,
     )
     return spec, layers, declared_ssm_dtype, resolved_ssm_dtype
 
@@ -356,6 +365,7 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
                 state_size=state_size,
                 is_draft=is_draft,
                 is_disagg=is_disagg,
+                quant_config=model_config.quant_config,
             )
             if promoted:
                 if state_layout is not None:

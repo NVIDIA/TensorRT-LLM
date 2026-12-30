@@ -60,6 +60,13 @@ _ALL_SSM_OPS = (
     gdp_replay_decode_op,
 )
 
+# sm_100 / sm_103 / sm_107 run the CuTe replay kernels and sm_90 the Triton package _gdp_replay_sm90,
+# which folds an FP32 checkpoint only (no stochastic rounding) and has no fused conv + GDP kernel.
+_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+_REPLAY_GPU = torch.cuda.is_available() and (
+    _SM90 or torch.cuda.get_device_capability() in ((10, 0), (10, 3), (10, 7))
+)
+
 
 @pytest.mark.cpu_only
 def test_gdp_ops_cells_and_cpu_contracts():
@@ -829,14 +836,10 @@ def test_gdp_replay_bookkeeping_kernels():
     assert torch.equal(trackers, snap)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-    reason="Requires sm_100 or sm_103 GPU",
-)
+@pytest.mark.skipif(not _REPLAY_GPU, reason="Requires sm_90, sm_100, sm_103, or sm_107 GPU")
 @pytest.mark.parametrize("cell", gdp_replay_decode_op.CELLS, ids=lambda c: c.why)
 def test_gdp_replay_decode_zeroes_inactive_nan_padding(cell):
-    """Verify gdp_conv_replay zeroes slot=-1 padding rows on FP16 checkpoints."""
+    """Verify gdp_conv_replay zeroes slot=-1 padding rows on FP16 checkpoints (FP32 on sm_90)."""
     from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_state import (
         get_gdp_replay_kernels,
     )
@@ -859,7 +862,8 @@ def test_gdp_replay_decode_zeroes_inactive_nan_padding(cell):
     conv_w = torch.randn((conv_ch, 4), dtype=torch.bfloat16, device=dev) * 0.2
     conv_ring = torch.randn((2, conv_rows, conv_ch), dtype=torch.bfloat16, device=dev) * 0.2
     gate_params = torch.zeros((2, heads), dtype=torch.float32, device=dev)
-    checkpoint = torch.randn((2, heads, dv, dk), dtype=torch.float16, device=dev) * 0.1
+    ckpt_dtype = torch.float32 if _SM90 else torch.float16
+    checkpoint = torch.randn((2, heads, dv, dk), dtype=ckpt_dtype, device=dev) * 0.1
     k_ring = torch.zeros((2, heads, 2, ring_s, m, dk), dtype=torch.float16, device=dev)
     u_ring = torch.zeros((2, heads, 2, ring_s, m, dv), dtype=torch.float16, device=dev)
     g_ring = torch.zeros((2, heads, 2, ring_s), dtype=torch.float32, device=dev)
@@ -1016,11 +1020,7 @@ def test_gdp_replay_decode_zeroes_inactive_nan_padding(cell):
     torch.testing.assert_close(out_none_ws[0], out_ref[0], atol=5e-2, rtol=5e-2)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-    reason="Requires sm_100 or sm_103 GPU",
-)
+@pytest.mark.skipif(not _REPLAY_GPU, reason="Requires sm_90, sm_100, sm_103, or sm_107 GPU")
 def test_gdp_replay_decode_partial_accept_and_flush():
     """Verify multi-step partial acceptance and flush against an independent PyTorch reference."""
     dev = torch.device("cuda")
@@ -1144,11 +1144,7 @@ def test_gdp_replay_decode_partial_accept_and_flush():
     assert flushed_once and bank_val == 1
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-    reason="Requires sm_100, sm_103, or sm_107 GPU",
-)
+@pytest.mark.skipif(not _REPLAY_GPU, reason="Requires sm_90, sm_100, sm_103, or sm_107 GPU")
 def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
     """Verify T=3 <-> T=1 switching, flush boundaries, T=1 warmup, and CUDA Graph capture."""
     dev = torch.device("cuda")
@@ -1345,21 +1341,31 @@ def test_gdp_replay_variable_width_t3_to_t1_and_cuda_graph():
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="Requires sm_100 or sm_103 GPU",
+    not torch.cuda.is_available()
+    or not (_SM90 or torch.cuda.get_device_capability() in ((10, 0), (10, 3))),
+    reason="Requires sm_90, sm_100 or sm_103 GPU",
 )
 @pytest.mark.parametrize("mode", ["fused", "separate_vec", "separate_scalar"])
 def test_gdp_replay_extreme_negative_softplus_and_fp16_t1_padding(mode: str):
     """Verify B-07 stable softplus on all bundled replay gate paths and P-09 T=1 [0, -1] padding."""
     import math
 
-    from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay import (
-        gdp_conv_replay_kernels as bundled_gdp_op,
-    )
-
+    if _SM90 and mode == "fused":
+        pytest.skip("sm_90 has no fused conv + GDP kernel")
     dev = torch.device("cuda")
-    gdp_op, geom = gdp_replay_state.get_gdp_replay_kernels()
-    assert gdp_op is bundled_gdp_op
+    if _SM90:
+        from tensorrt_llm._torch.modules.nemotron_shortcut import (
+            _gdp_replay_sm90 as expected_gdp_op,
+        )
+
+        gdp_op, geom = gdp_replay_state.get_gdp_replay_kernels((9, 0))
+    else:
+        from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay import (
+            gdp_conv_replay_kernels as expected_gdp_op,
+        )
+
+        gdp_op, geom = gdp_replay_state.get_gdp_replay_kernels()
+    assert gdp_op is expected_gdp_op
     heads, dv, dk, m = 4, geom.DV, geom.DK, geom.NU
     conv_ch = geom.C_HEAD * heads
     tokens = 1
@@ -1369,7 +1375,9 @@ def test_gdp_replay_extreme_negative_softplus_and_fp16_t1_padding(mode: str):
 
     # 1. B-07: a_raw=-20, dt_bias=0, A_log=20, g_clamp=5 with zero K/V update decays prior state
     #    by analytic exp(-exp(20) * log1p(exp(-20))) ~= 0.367879 across fused/vec/scalar gates.
-    checkpoint = torch.zeros((pool, heads, dv, dk), dtype=torch.float16, device=dev)
+    checkpoint = torch.zeros(
+        (pool, heads, dv, dk), dtype=torch.float32 if _SM90 else torch.float16, device=dev
+    )
     checkpoint[0, :, :, 0] = 1.0
     checkpoint[1] = 3.5
     ckpt_slot1_orig = checkpoint[1].clone()

@@ -34,12 +34,14 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
 )
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
+from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
 from . import gdp_replay_kernels
 
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
 
 
 class GdpReplayCopySite(device_copy.CopySiteEnum):
@@ -84,12 +86,43 @@ TRACKER_BYTES = 4 * torch.int32.itemsize
 #   replay checkpoint bandwidth with stochastic rounding.
 REPLAY_ENV = "TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY"
 CHECKPOINT_ENV = "TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY_CHECKPOINT"
+# - TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY_SM90: exists because the sm_90 replay kernels (the Triton
+#   package _gdp_replay_sm90) are admitted only for deployments with same-version accuracy evidence;
+#   default "0" (sm_90 keeps the per-candidate decode); set "1", with TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY
+#   on, to verify drafts by replay on sm_90 (FP32 checkpoint only) in the deployments of
+#   _SM90_REPLAY_ADMITTED.
+SM90_REPLAY_ENV = "TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY_SM90"
+# The deployments SM90_REPLAY_ENV=1 takes effect in, those with model-level accuracy evidence for
+# the sm_90 replay kernels: (layout, tokens per step) pairs per checkpoint quant algo. The quant algo
+# is the one the family routing selects the target by (routing.route reads
+# model_config.quant_config.quant_algo; QuantAlgo.MIXED_PRECISION is the NVFP4 checkpoint), and the
+# layout is routing's (world size, attention DP, MoE TP, MoE EP). The evidence has no acceptance-rate
+# gate, which can switch drafting off and run steps of 1 token, so a deployment with one is not
+# admitted either. Anywhere else, or without a quant config, the switch has no effect: the
+# per-candidate decode runs and load logs a warning.
+_SM90_REPLAY_ADMITTED: dict[QuantAlgo, frozenset[tuple[tuple[int, bool, int, int], int]]] = {
+    QuantAlgo.MIXED_PRECISION: frozenset(
+        {
+            ((4, False, 4, 1), 5),  # attention TP4, MoE TP4 x EP1, 4 draft tokens
+            ((4, True, 1, 4), 6),  # attention DP4, MoE EP4, 5 draft tokens
+        }
+    ),
+}
+SM90_REPLAY_NOT_ADMITTED = "the sm_90 replay kernels are not admitted for this deployment"
 _CHECKPOINT_DTYPES = {"fp32": torch.float32, "fp16": torch.float16}
 
 
 @functools.cache
-def get_gdp_replay_kernels():
-    """Return ``(replay_module, GDP_REPLAY_GEOMETRY)`` from the bundled replay kernels."""
+def get_gdp_replay_kernels(capability: tuple[int, int] | None = None):
+    """Return ``(replay_module, GDP_REPLAY_GEOMETRY)`` for a GPU of ``capability``.
+
+    (9, 0) selects the Triton package ``_gdp_replay_sm90``. Any other value, or None, returns the
+    bundled replay kernels.
+    """
+    if capability is not None and tuple(capability) == (9, 0):
+        from . import _gdp_replay_sm90 as gdp_op
+
+        return gdp_op, GDP_REPLAY_GEOMETRY
     from ._gdp_conv_replay import gdp_conv_replay_kernels as gdp_op
 
     return gdp_op, GDP_REPLAY_GEOMETRY
@@ -204,8 +237,15 @@ def resolve_gdp_replay_spec(
     is_draft: bool,
     is_disagg: bool = False,
     device: torch.device | int | None = None,
+    quant_config: QuantConfig | None = None,
 ) -> tuple[GdpReplaySpec | None, str | None]:
-    """Return ``(spec, off_reason)`` for GDP replay without logging."""
+    """Return ``(spec, off_reason)`` for GDP replay.
+
+    ``quant_config`` is the checkpoint's (``model_config.quant_config``); the sm_90 admission reads
+    its ``quant_algo``, and None admits nothing. Nothing is logged, except one warning per reason
+    when ``TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY_SM90=1`` meets a deployment outside
+    ``_SM90_REPLAY_ADMITTED`` or with an acceptance-rate gate.
+    """
     if spec_config is None or is_draft:
         return None, None
     if _is_disagg_context_server(is_disagg):
@@ -247,10 +287,39 @@ def resolve_gdp_replay_spec(
     if not torch.cuda.is_available():
         return None, "the kernels need an sm_100, sm_103, or sm_107 GPU"
     dev = torch.cuda.current_device() if device is None else device
-    if torch.cuda.get_device_capability(dev) not in ((10, 0), (10, 3), (10, 7)):
+    capability = torch.cuda.get_device_capability(dev)
+    sm90 = capability == (9, 0) and os.environ.get(SM90_REPLAY_ENV, "0") == "1"
+    if capability not in ((10, 0), (10, 3), (10, 7)) and not sm90:
         return None, "the kernels need an sm_100, sm_103, or sm_107 GPU"
+    if sm90:
+        layout = (
+            mapping.world_size,
+            mapping.enable_attention_dp,
+            mapping.moe_tp_size,
+            mapping.moe_ep_size,
+        )
+        quant_algo = getattr(quant_config, "quant_algo", None)
+        gate = ", an acceptance-rate gate (steps of 1 token)" if warm_single_token else ""
+        if gate or (layout, tokens) not in _SM90_REPLAY_ADMITTED.get(quant_algo, frozenset()):
+            admitted = "; ".join(
+                f"{algo}: " + ", ".join(f"{lay} with {t} tokens" for lay, t in sorted(pairs))
+                for algo, pairs in _SM90_REPLAY_ADMITTED.items()
+            )
+            reason = (
+                f"{SM90_REPLAY_NOT_ADMITTED} (quant_algo={quant_algo}, (world size, attention DP, "
+                f"MoE TP, MoE EP)={layout}, {tokens} tokens per step{gate}; admitted, without an "
+                f"acceptance-rate gate: {admitted})"
+            )
+            logger.warning_once(
+                f"{SM90_REPLAY_ENV}=1 has no effect, the GDP decode verifies drafts per candidate: "
+                f"{reason}",
+                key=f"nemotron_shortcut_gdp_replay_sm90:{reason}",
+            )
+            return None, reason
+    if sm90 and checkpoint_dtype != torch.float32:
+        return None, "the sm_90 replay kernels fold an FP32 checkpoint only"
     try:
-        gdp_nc, geom = get_gdp_replay_kernels()
+        gdp_nc, geom = get_gdp_replay_kernels((9, 0)) if sm90 else get_gdp_replay_kernels()
     except ModuleNotFoundError as error:
         if is_missing_replay_backend(error):
             return None, f"the replay kernels cannot be imported ({error})"
