@@ -116,3 +116,76 @@ def test_fp8_in_cells(cell, certifying):  # noqa: F811
     assert got.shape == ref.shape == (m, s["n"]) and got.dtype == torch.bfloat16
     print(f"csa2_o_projection_fp8_in rel RMS {cell.why}: {_rel(got, ref):.4f}")
     assert _rel(got, ref) < 3e-2, _rel(got, ref)
+
+
+def test_sm103_o_projection_tuning(monkeypatch):
+    """Only a tuned decode pair may select two tiles. Capture reuses the winner."""
+    from _torch.helpers import isolate_autotuner_cache
+
+    from tensorrt_llm._torch.autotuner import autotune
+    from tensorrt_llm._torch.modules import low_m_gemm
+
+    if not low_m_gemm.sm103_mhc_build_available(torch.device("cuda", torch.cuda.current_device())):
+        pytest.skip("requires an SM103 build and device")
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    gen = torch.Generator(device=DEV).manual_seed(45)
+    args, scales = _inputs(dict(m=6, g=1, r=1024, d=4096, n=5120), gen)
+    tiles = []
+    project = low_m_gemm.fp8_grouped_lowm
+
+    def record(*args, **kwargs):
+        tiles.append(kwargs.get("n_tiles", 1))
+        return project(*args, **kwargs)
+
+    def run():
+        return csa2_o_projection(*args, wo_b_scale=scales)
+
+    monkeypatch.setattr(low_m_gemm, "fp8_grouped_lowm", record)
+    tuner = isolate_autotuner_cache(monkeypatch)
+    with flashinfer_mxfp8_decode_graph_capture():
+        ref = run()
+        assert tiles == [1]
+    # The engine profiles with the decode flag off, then warms the graph without tuning.
+    import importlib
+
+    tune_module = importlib.import_module(mxfp8_row_scales.__module__)
+    monkeypatch.setattr(tune_module, "_tune_rows", (6,))
+    monkeypatch.setattr(tune_module, "_tuned", set())
+    tiles.clear()
+    # Tuning can still be active during a cold graph capture. No profiling is safe there.
+    cold_graph = torch.cuda.CUDAGraph()
+    with flashinfer_mxfp8_decode_graph_capture(), autotune(), torch.cuda.graph(cold_graph):
+        cold = run()
+    cold_graph.replay()
+    assert torch.equal(cold, ref)
+    assert tiles == [1]
+    tiles.clear()
+    choose = tuner.choose_one
+    choices = []
+
+    def observe(custom_op, *args, **kwargs):
+        result = choose(custom_op, *args, **kwargs)
+        if custom_op == "trtllm::dsv41_sm103_o_projection":
+            choices.append(result[1])
+        return result
+
+    monkeypatch.setattr(tuner, "choose_one", observe)
+    with autotune():
+        csa2_o_projection(args[0][:3], args[1][:3], *args[2:], wo_b_scale=scales)
+    assert set(tiles) == {1, 2}
+    assert choices[0] in (1, 2)
+    with flashinfer_mxfp8_decode_graph_capture():
+        assert torch.equal(run(), ref)
+        assert choices == [choices[0]] * 2
+        winner = tiles[-1]
+        tiles.clear()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = run()
+        assert tiles == [winner]
+        assert choices == [winner] * 3
+        args[0].normal_(generator=gen)
+        graph.replay()
+        monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
+        assert torch.equal(out, run())
+        assert tiles[-1] == 1

@@ -213,11 +213,11 @@ l0_gb300_multi_nodes_perf_sanity_ctx1_node1_gpu2_gen4_node2_gpu8_deepseek_v41_fl
 l0_gb300_multi_nodes_perf_sanity_ctx7_node1_gpu2_gen1_node8_gpu32_deepseek_v41_flash_agentx:
 - condition:
     ranges:
-      # 7 ctx workers each with 1 node and 2 GPUs (7x DEP2)
+      # 7 ctx workers with 2 GPUs each (7x DEP2), up to two on each ctx node (4 nodes)
       # 1 gen worker with 8 nodes and 32 GPUs (DEP32)
       system_gpu_count:
-        gte: 60
-        lte: 60
+        gte: 48
+        lte: 48
     wildcards:
       gpu:
       - '*gb300*'
@@ -230,11 +230,11 @@ l0_gb300_multi_nodes_perf_sanity_ctx7_node1_gpu2_gen1_node8_gpu32_deepseek_v41_f
 l0_gb300_multi_nodes_perf_sanity_ctx5_node1_gpu2_gen1_node2_gpu8_deepseek_v41_flash_agentx:
 - condition:
     ranges:
-      # 5 ctx workers each with 1 node and 2 GPUs (5x DEP2)
+      # 5 ctx workers with 2 GPUs each (5x DEP2), up to two on each ctx node (3 nodes)
       # 1 gen worker with 2 nodes and 8 GPUs (DEP8)
       system_gpu_count:
-        gte: 28
-        lte: 28
+        gte: 20
+        lte: 20
     wildcards:
       gpu:
       - '*gb300*'

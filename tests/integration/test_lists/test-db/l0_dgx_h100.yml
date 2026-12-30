@@ -261,6 +261,9 @@ l0_dgx_h100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_4gpus[tp4-mtp_nextn=0-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-sampler_async_worker=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_4gpus[tp4-mtp_nextn=0-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=True-sampler_async_worker=True]
   - unittest/_torch/visual_gen/test_executor_lifecycle_multi_gpu.py::test_sigkill_one_worker_contains_real_multi_gpu_group
+  # Nemotron Shortcut SM90: the 4-rank cells of the alltoallv_tokens op, in one mpirun launch.
+  # The 8-rank cells run in l0_dgx_h200. The other tests of the family run in l0_h100 and l0_cpu.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/comm/test_alltoallv_tokens.py -m "gpu4" TIMEOUT (10)
 
 - condition:
     ranges:

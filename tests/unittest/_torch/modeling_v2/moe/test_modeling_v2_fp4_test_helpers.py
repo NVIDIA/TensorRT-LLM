@@ -11,6 +11,7 @@ import sys
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 from importlib.machinery import PathFinder
 from pathlib import Path
 from types import ModuleType
@@ -162,12 +163,18 @@ def test_shared_geometry_caches_are_released_at_module_teardown(failure: bool) -
     class Layer:
         pass
 
+    @lru_cache(maxsize=1)
+    def ml4_layer() -> Layer:
+        return Layer()
+
     namespace = {
+        "_ml4_layer": ml4_layer,
         "_DSV3": Layer(),
         "_DSR1": Layer(),
         "_DSV41_SLICE": {2304: Layer()},
     }
     references = [
+        weakref.ref(ml4_layer()),
         weakref.ref(namespace["_DSV3"]),
         weakref.ref(namespace["_DSR1"]),
         weakref.ref(namespace["_DSV41_SLICE"][2304]),

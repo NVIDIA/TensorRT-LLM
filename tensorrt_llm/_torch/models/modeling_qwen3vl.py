@@ -5,8 +5,21 @@ import copy
 import dataclasses
 import math
 import re
+import weakref
+from collections import OrderedDict
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    overload,
+)
 from typing import Mapping as TypingMapping
 
 import numpy as np
@@ -15,7 +28,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from PIL import Image
 from transformers import AutoTokenizer, PretrainedConfig, PreTrainedModel
 from transformers.activations import ACT2FN as HF_ACT2FN
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
@@ -45,10 +57,10 @@ from ...inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalItemPartition,
     MultimodalParams,
+    _call_hf_processor,
     _compute_mm_masks,
-    _find_mm_token_runs_from_mask,
-    _find_mm_token_start_pos_from_masks,
 )
+from ...inputs.tokenization import _tokenize_text
 from ...logger import logger
 from ..attention.backends import AttentionMetadata
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
@@ -144,9 +156,6 @@ def _expand_prompt_token_ids_for_mm_handoff(
     mm_token_offsets: List[int] = []
     item_refs: list[tuple[str, int]] = []
     local_counts = {"image": 0, "video": 0}
-    item_run_cu_offsets: List[int] = [0]
-    run_positions: List[int] = []
-    run_lengths: List[int] = []
     multimodal_embedding_lengths: List[int] = []
     special_token_offsets: List[int] = []
 
@@ -173,9 +182,6 @@ def _expand_prompt_token_ids_for_mm_handoff(
         modality = "image" if token_id == image_token_id else "video"
         item_refs.append((modality, local_counts[modality]))
         local_counts[modality] += 1
-        run_positions.append(run_start)
-        run_lengths.append(prompt_mm_length)
-        item_run_cu_offsets.append(len(run_positions))
 
         if has_leading_special:
             special_token_offsets.append(flat_mm_offset)
@@ -193,9 +199,6 @@ def _expand_prompt_token_ids_for_mm_handoff(
         multimodal_hashes=mm_hashes,
         multimodal_lengths=mm_token_lengths,
         multimodal_positions=mm_token_offsets,
-        multimodal_item_run_cu_offsets=item_run_cu_offsets,
-        multimodal_run_positions=run_positions,
-        multimodal_run_lengths=run_lengths,
         special_token_offsets=special_token_offsets,
     )
     return expanded_ids.to(torch.int32).tolist(), params
@@ -438,7 +441,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             processor_kwargs["text"] = [text]
         if normalization:
             processor_kwargs.update(do_rescale=False, do_normalize=False)
-        processed = processor(**processor_kwargs)
+        processed = _call_hf_processor(processor, processor_kwargs)
         if normalization:
             if any(
                 modality in normalization and processed[pixel_key].dtype != torch.uint8
@@ -451,7 +454,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 # the device lookup table cannot be applied. Rerun it with the host settings.
                 processor_kwargs["do_rescale"] = proc_kwargs["do_rescale"]
                 processor_kwargs.pop("do_normalize")
-                return self.processor(**processor_kwargs)
+                return _call_hf_processor(self.processor, processor_kwargs)
             processed["vision_normalization"] = normalization
         return processed
 
@@ -477,32 +480,6 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             normalization[modality] = params
         return normalization
 
-    def get_num_tokens_per_video(
-        self,
-        *,
-        video: List[Image.Image],
-        video_grid_thw: Optional[torch.Tensor] = None,
-        **kwargs,
-    ) -> int:
-        if video_grid_thw is not None:
-            return super().get_num_tokens_per_video(video=video, video_grid_thw=video_grid_thw)
-
-        # Qwen3 bounds the aggregate pixels of the complete clip when resizing.
-        # A gridless recount needs the video processor's actual output geometry.
-        kwargs.pop("video_audio", None)
-        processed = self._preprocess(
-            "<|vision_start|><|video_pad|><|vision_end|>",
-            {"video": [video]},
-            kwargs,
-        )
-        vgt = processed.get("video_grid_thw")
-        if vgt is None or len(vgt) == 0:
-            raise RuntimeError(
-                "get_num_tokens_per_video: HF processor returned no "
-                "video_grid_thw for the provided video."
-            )
-        return self.get_num_tokens_per_video(video=video, video_grid_thw=vgt)
-
     def get_disagg_prefill_inputs(
         self, prompt_token_ids: List[int], multimodal_params: MultimodalParams
     ) -> Optional[MultimodalInputLayout]:
@@ -520,16 +497,14 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         """
         mm_data = multimodal_params.multimodal_data or {}
         item_metadata = multimodal_params.item_metadata
-        embedding_lengths = (
-            item_metadata.output_embedding_lengths if item_metadata is not None else None
-        )
-        if not embedding_lengths:
+        if item_metadata is None or not item_metadata.output_embedding_lengths:
             return None
+        embedding_lengths = item_metadata.output_embedding_lengths
         if any(length <= 0 for length in embedding_lengths):
             raise ValueError("Encoder embedding lengths must be positive")
 
         mm_input = multimodal_params.multimodal_input
-        if mm_input is not None and item_metadata is not None:
+        if mm_input is not None:
             return MultimodalInputLayout(
                 prompt_token_ids=list(prompt_token_ids),
                 multimodal_lengths=list(mm_input.multimodal_lengths),
@@ -542,36 +517,30 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 ],
             )
 
-        # Layout is still required when content hashing is unavailable.
-        input_ids = torch.tensor(prompt_token_ids, dtype=torch.int32)
-        mm_mask, embed_mask, special_mask = _compute_mm_masks(
-            input_ids,
-            self.get_vocab_size(),
-            self.get_mm_token_ids(),
-            self.get_mm_special_token_ids(),
+        spans = self.find_mm_item_positions(
+            prompt_token_ids, item_metadata.item_refs, item_metadata
         )
-        if int(embed_mask.sum().item()) != sum(embedding_lengths):
-            raise ValueError("Encoder prompt embedding slots do not match embedding lengths")
-        mm_positions = torch.where(mm_mask)[0]
-        embedding_ends = torch.tensor(embedding_lengths).cumsum(0)
-        mm_ends = torch.searchsorted(embed_mask[mm_positions].cumsum(0), embedding_ends) + 1
-        lengths = torch.diff(mm_ends, prepend=mm_ends.new_zeros(1)).tolist()
-        positions, special_offsets = _find_mm_token_start_pos_from_masks(
-            mm_mask, special_mask, lengths
-        )
-        run_offsets, run_positions, run_lengths = _find_mm_token_runs_from_mask(mm_mask, lengths)
-        embedding_starts = torch.cat((embedding_ends.new_zeros(1), embedding_ends[:-1]))
-        first_tokens = input_ids[torch.where(embed_mask)[0][embedding_starts]].tolist()
+        if spans is None:
+            cumsum = mm_data.get("multimodal_embed_mask_cumsum")
+            if not isinstance(cumsum, torch.Tensor):
+                _, mask, _ = _compute_mm_masks(
+                    torch.as_tensor(prompt_token_ids),
+                    self.get_vocab_size(),
+                    self.get_mm_token_ids(),
+                    self.get_mm_special_token_ids(),
+                )
+                slots = int(mask.sum())
+            else:
+                slots = int(cumsum[-1]) if len(cumsum) else 0
+            raise ValueError(
+                f"Cannot match {slots} encoder prompt embedding slots to "
+                f"per-item embedding lengths {list(embedding_lengths)}"
+            )
+        refs, item_spans = spans
         return MultimodalInputLayout(
-            prompt_token_ids=list(prompt_token_ids),
-            multimodal_lengths=lengths,
-            multimodal_positions=positions,
-            multimodal_embedding_lengths=list(embedding_lengths),
-            multimodal_item_run_cu_offsets=run_offsets,
-            multimodal_run_positions=run_positions,
-            multimodal_run_lengths=run_lengths,
-            special_token_offsets=special_offsets or None,
-            item_types=[0 if token == self.config.image_token_id else 1 for token in first_tokens],
+            prompt_token_ids=torch.as_tensor(prompt_token_ids).tolist(),
+            **item_spans._asdict(),
+            item_types=[0 if modality == "image" else 1 for modality, _ in refs],
         )
 
     def build_disagg_prefill_multimodal_inputs(
@@ -643,7 +612,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             )
             return layout.prompt_token_ids, params
 
-        input_ids = self.tokenizer(text_prompt, return_tensors="pt").input_ids[0]
+        input_ids = _tokenize_text(self.tokenizer, text_prompt, return_tensors="pt").input_ids[0]
 
         return _expand_prompt_token_ids_for_mm_handoff(
             input_ids,
@@ -932,6 +901,103 @@ def _triton_pos_embed_interpolate(
     return output
 
 
+class _CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int
+    currsize: int
+
+
+class _BoundedRotaryPosEmbCache:
+    """Instance-scoped, stream-keyed, byte-bounded LRU cache for ``_rotary_pos_emb_thw``.
+
+    Stored per ``Qwen3VisionModel`` instance via a weakref-backed descriptor so
+    cached tensors do not keep the vision tower alive while preserving
+    ``cache_clear()`` and ``cache_info()``. Keying by the producing CUDA stream
+    prevents cross-stream read-before-write races and eviction hazards when
+    encoder side-stream prefetch runs concurrently with the execution stream.
+    """
+
+    def __init__(
+        self, owner: "Qwen3VisionModel", *, maxsize: int = 1024, max_bytes: int = 64 << 20
+    ) -> None:
+        self._owner = weakref.ref(owner)
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+        self._entries: OrderedDict[
+            Tuple[int, int, int, Optional[int]], Tuple[torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
+        self._total_bytes = 0
+        self._hits = 0
+        self._misses = 0
+
+    @staticmethod
+    def _pair_bytes(pair: Tuple[torch.Tensor, torch.Tensor]) -> int:
+        return pair[0].numel() * pair[0].element_size() + pair[1].numel() * pair[1].element_size()
+
+    def __call__(self, t: int, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        owner = self._owner()
+        if owner is None:
+            raise RuntimeError("Qwen3VisionModel has been garbage-collected")
+        device = owner.device
+        stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+        key = (int(t), int(h), int(w), stream)
+        cached = self._entries.get(key)
+        if cached is not None:
+            self._hits += 1
+            self._entries.move_to_end(key)
+            return cached
+        self._misses += 1
+        result = owner._compute_rotary_pos_emb_thw(key[0], key[1], key[2])
+        entry_bytes = self._pair_bytes(result)
+        if entry_bytes <= self._max_bytes:
+            while self._entries and (
+                len(self._entries) >= self._maxsize
+                or self._total_bytes + entry_bytes > self._max_bytes
+            ):
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes -= self._pair_bytes(evicted)
+            self._entries[key] = result
+            self._total_bytes += entry_bytes
+        return result
+
+    def cache_clear(self) -> None:
+        self._entries.clear()
+        self._total_bytes = 0
+        self._hits = 0
+        self._misses = 0
+
+    def cache_info(self) -> _CacheInfo:
+        return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._entries))
+
+
+class _RotaryPosEmbCacheDescriptor:
+    """Descriptor exposing a per-instance :class:`_BoundedRotaryPosEmbCache`."""
+
+    def __init__(self, *, maxsize: int = 1024, max_bytes: int = 64 << 20) -> None:
+        self._maxsize = maxsize
+        self._max_bytes = max_bytes
+
+    @overload
+    def __get__(self, instance: None, owner: type) -> "_RotaryPosEmbCacheDescriptor": ...
+
+    @overload
+    def __get__(self, instance: "Qwen3VisionModel", owner: type) -> "_BoundedRotaryPosEmbCache": ...
+
+    def __get__(
+        self, instance: Optional["Qwen3VisionModel"], owner: type
+    ) -> "_RotaryPosEmbCacheDescriptor | _BoundedRotaryPosEmbCache":
+        if instance is None:
+            return self
+        cache = instance.__dict__.get("_rotary_pos_emb_thw_cache")
+        if cache is None:
+            cache = _BoundedRotaryPosEmbCache(
+                instance, maxsize=self._maxsize, max_bytes=self._max_bytes
+            )
+            instance.__dict__["_rotary_pos_emb_thw_cache"] = cache
+        return cache
+
+
 class Qwen3VisionModel(torch.nn.Module, MultimodalEncoderMixin):
     encoder_cuda_graph_modality = "vision"
 
@@ -1107,37 +1173,27 @@ class Qwen3VisionModel(torch.nn.Module, MultimodalEncoderMixin):
 
         return torch.from_numpy(np.stack([hpos_ids, wpos_ids], axis=-1))
 
-    @lru_cache(maxsize=1024)  # noqa: B019
-    def _rotary_pos_emb_thw(self, t: int, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Per-(t, h, w) rotary (cos, sin) pair, cached as device tensors.
+    _rotary_pos_emb_thw = _RotaryPosEmbCacheDescriptor(maxsize=1024, max_bytes=64 << 20)
+
+    def clear_blocks_cuda_graph(self, *, release_nccl_window_owners: bool = True) -> None:
+        super().clear_blocks_cuda_graph(release_nccl_window_owners=release_nccl_window_owners)
+        cache = self.__dict__.get("_rotary_pos_emb_thw_cache")
+        if cache is not None:
+            cache.cache_clear()
+
+    def _compute_rotary_pos_emb_thw(
+        self, t: int, h: int, w: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute one per-(t, h, w) rotary (cos, sin) pair on device.
 
         Gathers from `self.rotary_pos_emb.rotary_cos_sin` (sized to the
         text config's `max_position_embeddings`) -- so no `.cos()` /
-        `.sin()` kernels fire in forward. pos_ids are built CPU-side via
-        `rot_pos_ids` (also lru_cached), the H->D copy happens here on
-        the first miss, and subsequent calls return the cached on-device
-        cos/sin tuple. `rot_pos_emb` over a multi-image grid becomes a
-        list lookup + per-half `torch.cat` -- no transfer, no elementwise
-        trig.
-
-        GPU memory cost (measured on H200, head_dim=72 -> freq_dim=18,
-        cos and sin each cached as (t*h*w, 36) after gather+flatten;
-        per-token = 2 * 36 floats * 4 bytes = 288 B, fp32):
-
-          ============================  =======  =========
-          tile (t, h, w)                tokens   per entry
-          ============================  =======  =========
-          (1, 16, 16)  -- 224**2          256       72 KB
-          (1, 32, 32)  -- 448**2         1024      288 KB
-          (1, 48, 48)  -- 672**2         2304      648 KB
-          (1, 64, 64)  -- 1024**2        4096     1.13 MB
-          (8, 32, 32)  -- 8-frame 448    8192     2.25 MB
-          ============================  =======  =========
-
-        Typical production VLM serving has 10-30 unique tile shapes, so
-        the cache settles around 4-10 MB. `maxsize=1024` is a safety
-        cap; reaching it would require >1024 distinct (t, h, w) and
-        even then LRU evicts.
+        `.sin()` kernels fire in forward. `pos_ids` are built CPU-side via
+        `rot_pos_ids` (also lru_cached), and `_rotary_pos_emb_thw` caches
+        the returned device tensors per instance and producing stream under
+        entry-count and 64 MiB byte caps. `rot_pos_emb` over a multi-image
+        grid becomes a list lookup + per-half `torch.cat` -- no transfer,
+        no elementwise trig.
         """
         pos_ids = self.rot_pos_ids(h, w, self.spatial_merge_size)
         if t > 1:

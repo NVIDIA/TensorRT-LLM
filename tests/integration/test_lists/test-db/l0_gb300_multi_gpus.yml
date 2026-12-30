@@ -157,6 +157,9 @@ l0_gb300_multi_gpus:
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Dep::test_accuracy[dep4-quick]
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tp::test_accuracy[tp4-quick]
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tp::test_llguidance
+  # The default target covers TP4 and the DEP4 fallback without a second DEP4 model load.
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_10x__default/test_e2e.py::TestModelingV2MistralLarge4Nvfp4Sm10xDefault::test_e2e[core-e2e-tp4]
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_10x__default/test_e2e.py::TestModelingV2MistralLarge4Nvfp4Sm10xDefault::test_e2e[core-fallback_dep4_lm_head_tp-dep4]
   # DeepSeek-V4.1-Flash MegaMoE entries: the 4-rank EP4 matrix (cute_dsl_megamoe_nvfp4, megamoe_workspace and the
   # megamoe_* entries as the composition a target runs). It launches its own mpirun, so it runs alone.
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_cute_dsl_megamoe_nvfp4.py TIMEOUT (60)
