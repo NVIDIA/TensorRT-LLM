@@ -11,6 +11,12 @@ import pytest
 __extra_import_path__ = ["../_torch/disaggregation"]
 
 from fake_dist import FakeDistGroup, FakeDistRank
+from profiler_test_utils import (
+    decode_profiler_metadata,
+    mock_kv_transport,
+    mock_profiler,
+    select_kv,
+)
 from test_context_first_ownership import _KV_RESULT_REPORT_TOKEN, _native_pair, _request, _worker
 from test_transfer_ownership_regressions import _sole_piece
 
@@ -21,6 +27,7 @@ from tensorrt_llm._torch.disaggregation.native.handle import TaskHandle
 from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_mod
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
+from tensorrt_llm._torch.disaggregation.profiler import KvTransferProfiler
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     ExecutorRequestQueue,
@@ -58,6 +65,7 @@ def _harness(
     """Run real coordinator/transfer-manager/reaper code with controlled engine effects."""
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._init_receive_cancellation_state()
+    transceiver._enable_pipelined_transfer = False
     transceiver._context_first_ownership = True
     transceiver._pending_rank_info_admissions = None
     transceiver._send_sessions = {} if session is None else {401: session}
@@ -342,6 +350,30 @@ def _assert_transfer_only_progress(
     return executor
 
 
+def _profile_context_sends(
+    monkeypatch: pytest.MonkeyPatch, ranks: list[SimpleNamespace], requests: list[SimpleNamespace]
+) -> list[list[str]]:
+    """Observe the already-submitted sends across the fake ranks' polling threads."""
+    events: list[list[str]] = [[] for _ in ranks]
+
+    def record(name: str, args: str) -> None:
+        if name.startswith("trtllm::kv_transfer_"):
+            _, fields = decode_profiler_metadata(args)
+            rank = fields["kv.rank"]
+            assert isinstance(rank, int)
+            events[rank].append(name)
+
+    select_kv(monkeypatch)
+    mock_profiler(monkeypatch, record)
+    for rank, (harness, request) in enumerate(zip(ranks, requests)):
+        request.request_id = request.py_request_id
+        owner = harness.transceiver
+        mock_kv_transport(monkeypatch, owner, "respond_and_send_async", lambda req: None)
+        owner._kv_profiler = KvTransferProfiler(owner, "NIXL", rank)
+        owner.respond_and_send_async(request)
+    return events
+
+
 @pytest.mark.parametrize("connector_pending", [False, True], ids=["send-only", "connector-save"])
 def test_send_poll_counts_one_rank_observed_deadline_on_every_rank(
     monkeypatch: pytest.MonkeyPatch, connector_pending: bool
@@ -388,8 +420,10 @@ def test_send_poll_counts_one_rank_observed_deadline_on_every_rank(
     assert [request.py_kv_transfer_timed_out for request in requests] == [False, True]
     assert [harness.coordinator.transfer_outcomes for harness in ranks] == [(0, 0, 0), (0, 0, 1)]
 
+    events = _profile_context_sends(monkeypatch, ranks, requests)
     for _ in range(2):
         group.run(lambda rank: ranks[rank].coordinator.reap_context_sends())
+        assert events == [["trtllm::kv_transfer_submit", "trtllm::kv_transfer_complete"]] * 2
         for rank, (harness, request) in enumerate(zip(ranks, requests)):
             assert harness.coordinator.transfer_outcomes == (0, 0, 1)
             assert request.py_kv_transfer_committed_cause == "timeout"
@@ -523,6 +557,7 @@ def test_context_timeout_skew_retains_claims_until_tp_retirement(
         ranks.append(harness)
         requests.append(request)
 
+    events = _profile_context_sends(monkeypatch, ranks, requests)
     group.run(lambda rank: ranks[rank].coordinator.check_transfer_timeouts())
     assert [request.py_kv_transfer_timed_out for request in requests] == [True, False]
     group.run(lambda rank: ranks[rank].coordinator.reap_context_sends())
@@ -543,6 +578,7 @@ def test_context_timeout_skew_retains_claims_until_tp_retirement(
     group.run(lambda rank: ranks[rank].coordinator.check_transfer_timeouts())
     group.run(lambda rank: ranks[rank].coordinator.reap_context_sends())
     assert all(harness.transfers.requests_in_transfer() for harness in ranks)
+    assert events == [["trtllm::kv_transfer_submit"]] * 2
     if pending is not None:
         group.run(lambda rank: ranks[rank].coordinator.reap_context_sends())
         worker, tx, rx, backend_request, status = pending
@@ -552,6 +588,7 @@ def test_context_timeout_skew_retains_claims_until_tp_retirement(
             assert 401 in harness.transceiver._send_sessions
             assert harness.transfers.requests_in_transfer()
             harness.manager.unpin_blocks_by_id.assert_not_called()
+        assert events == [["trtllm::kv_transfer_submit"]] * 2
         status.is_completed.return_value = True
         worker._sender._poll_in_doubt_transfers(0)
     group.run(lambda rank: ranks[rank].coordinator.reap_context_sends())
@@ -578,6 +615,7 @@ def test_context_timeout_skew_retains_claims_until_tp_retirement(
             )
             harness.effects.terminate_request.assert_not_called()
 
+    assert events == [["trtllm::kv_transfer_submit", "trtllm::kv_transfer_failed"]] * 2
     for executor in executors:
         assert not executor._has_pending_context_retirement()
         executor.is_shutdown = True

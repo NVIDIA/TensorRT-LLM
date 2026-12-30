@@ -15,7 +15,7 @@
 """The uvicorn settings each server hands to ``serve_uvicorn`` when it is called.
 
 The two servers differ on purpose: the aggregated server logs at ``"info"``, keeps
-connections alive for ``TIMEOUT_KEEP_ALIVE`` seconds and schedules the worker
+connections alive for ``TIMEOUT_KEEP_ALIVE`` seconds by default and schedules the worker
 registration next to the server; the disaggregated frontend logs at the TRT-LLM
 logger's level, uses its configured keep-alive and schedules nothing. Both servers are
 built through the real constructors; ``create_uvicorn_server`` is replaced where
@@ -80,7 +80,15 @@ class _FakeUvicorn:
             await asyncio.wait_for(asyncio.gather(*self._tasks), timeout=5)
 
 
-def test_aggregated_server_uvicorn_settings(serve_env, monkeypatch):
+@pytest.mark.parametrize("keep_alive", [None, 900])
+def test_aggregated_server_uvicorn_settings(
+    serve_env, monkeypatch: pytest.MonkeyPatch, keep_alive: int | None
+) -> None:
+    name = "TRTLLM_SERVER_KEEP_ALIVE_TIMEOUT"
+    if keep_alive is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, str(keep_alive))
     server = serve_env.build_openai_server(AggConfig())
     fake = _FakeUvicorn(monkeypatch)
     with socket.socket() as sock:
@@ -90,9 +98,8 @@ def test_aggregated_server_uvicorn_settings(serve_env, monkeypatch):
     assert config.app is server.app
     assert (config.host, config.port) == ("127.0.0.1", 8123)
     assert config.log_level == "info", "the aggregated server runs uvicorn at log level info"
-    assert config.timeout_keep_alive == TIMEOUT_KEEP_ALIVE, (
-        "the aggregated server keeps connections alive for TIMEOUT_KEEP_ALIVE seconds"
-    )
+    expected = TIMEOUT_KEEP_ALIVE if keep_alive is None else keep_alive
+    assert config.timeout_keep_alive == expected
     assert fake.task_names == ["_register_after_serving"], (
         "the aggregated server schedules _register_after_serving next to the uvicorn server"
     )

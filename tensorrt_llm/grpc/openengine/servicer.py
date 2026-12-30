@@ -58,6 +58,7 @@ from .metrics import OpenEngineMetrics, RequestMetrics
 from .preparation import _decode_preparation, _prepared_decode_from_request
 from .request_mapping import (
     _load_prepared_input,
+    _media_options,
     _metadata_from_context,
     _prepare_input_from_request,
     _validate_media_placeholders,
@@ -331,12 +332,14 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
         input_executor: Executor | None = None,
         media_executor: Executor | None = None,
         max_media_preparations: int = 4,
+        media_io_kwargs: dict[str, Any] | None = None,
     ) -> None:
         if type(max_media_preparations) is not int or max_media_preparations < 1:
             raise ValueError("max_media_preparations must be a positive integer")
         self._frontend = frontend
         self._input_executor = input_executor
         self._media_executor = media_executor
+        self._media_defaults = _media_options(media_io_kwargs, from_server=True)
         self._media_admission = asyncio.Semaphore(max_media_preparations)
         self._llm = llm
         cache_directory = os.environ.get("TRTLLM_OPENENGINE_ENCODER_CACHE_DIR")
@@ -577,7 +580,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
 
             encoder_action = validate_encoder(request, self.encoder_role)
             prepared_input = _prepare_input_from_request(
-                request, self._llm, self._media_capabilities
+                request, self._llm, self._media_capabilities, self._media_defaults
             )
             facts = resolve_engine_facts(self._llm)
             sampling_params = sampling_params_from_request(
@@ -590,6 +593,15 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
             disaggregated_params = disaggregated_params_from_request(
                 request, is_remote=facts.remote is not None
             )
+            if (
+                disaggregated_params is not None
+                and disaggregated_params.request_type == "context_only"
+                and any(handler.name == "video" for _, handler in prepared_input.media)
+                and (prepared_input.media_kwargs or {}).get("video")
+            ):
+                raise UnsupportedFeatureError(
+                    "Video prefill requires server defaults. Remove media_io_kwargs.video."
+                )
             if facts.remote is not None:
                 if disaggregated_params is None:
                     if not facts.supports_disagg_request_type("context_and_generation"):

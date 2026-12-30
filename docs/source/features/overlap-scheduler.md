@@ -22,6 +22,11 @@ if self.previous_batch is not None:
     self._process_previous_batch()
 ```
 
+Single-rank deployments without a cache transceiver, KV connector, or attention DP use one exception on back-to-back prefills.
+When a completed context-only previous batch can emit first tokens and the next batch schedules prefills, the executor retires it before the next forward.
+This delivers first tokens earlier, at the cost of running that step's CPU post-processing ahead of the next forward instead of overlapping it.
+Multi-rank, attention-DP, and disaggregated setups keep the overlapped order.
+
 ## Tradeoff
 
 The optimization introduces one extra decoding step but significantly improves throughput.
