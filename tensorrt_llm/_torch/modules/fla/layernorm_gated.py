@@ -148,6 +148,7 @@ def _layer_norm_fwd_1pass_kernel(
     HAS_Z: tl.constexpr,
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
+    STORE_STATS: tl.constexpr = True,
 ):
     # Map the program id to the row of X and Y it should compute.
     row = tl.program_id(0)
@@ -156,9 +157,10 @@ def _layer_norm_fwd_1pass_kernel(
     Y += row * stride_y_row + group * N
     if HAS_Z:
         Z += row * stride_z_row + group * N
-    if not IS_RMS_NORM:
-        Mean += group * M
-    Rstd += group * M
+    if STORE_STATS:
+        if not IS_RMS_NORM:
+            Mean += group * M
+        Rstd += group * M
     W += group * N
     if HAS_BIAS:
         B += group * N
@@ -170,14 +172,16 @@ def _layer_norm_fwd_1pass_kernel(
         x *= z * tl.sigmoid(z)
     if not IS_RMS_NORM:
         mean = tl.sum(x, axis=0) / N
-        tl.store(Mean + row, mean)
+        if STORE_STATS:
+            tl.store(Mean + row, mean)
         xbar = tl.where(cols < N, x - mean, 0.0)
         var = tl.sum(xbar * xbar, axis=0) / N
     else:
         xbar = tl.where(cols < N, x, 0.0)
         var = tl.sum(xbar * xbar, axis=0) / N
     rstd = 1 / tl.sqrt(var + eps)
-    tl.store(Rstd + row, rstd)
+    if STORE_STATS:
+        tl.store(Rstd + row, rstd)
     # Normalize and apply linear transformation
     mask = cols < N
     w = tl.load(W + cols, mask=mask).to(tl.float32)
@@ -268,8 +272,9 @@ def _layer_norm_fwd(
             )
         return out, mean, rstd
     mean = (torch.empty((ngroups * M, ), dtype=torch.float32, device=x.device)
-            if not is_rms_norm else None)
-    rstd = torch.empty((ngroups * M, ), dtype=torch.float32, device=x.device)
+            if store_stats and not is_rms_norm else None)
+    rstd = (torch.empty((ngroups * M, ), dtype=torch.float32, device=x.device)
+            if store_stats else None)
     # heuristics for number of warps
     num_warps = min(max(BLOCK_N // 256, 1), 8)
     grid = (M, ngroups)
@@ -291,6 +296,7 @@ def _layer_norm_fwd(
             BLOCK_N=BLOCK_N,
             NORM_BEFORE_GATE=norm_before_gate,
             IS_RMS_NORM=is_rms_norm,
+            STORE_STATS=store_stats,
             num_warps=num_warps,
         )
     return out, mean, rstd
