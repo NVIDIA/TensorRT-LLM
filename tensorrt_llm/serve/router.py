@@ -640,7 +640,10 @@ class Router(ABC):
             (token is None or (server, token) not in self._active_prepares)):
             self._unstage_server(server)
 
-    async def add_server(self, server: str) -> bool:
+    async def add_server(self,
+                         server: str,
+                         *,
+                         expected_profile: Optional[dict] = None) -> bool:
         if server in self._servers:
             logger.warning(f"Server {server} already exists")
             return True
@@ -655,6 +658,12 @@ class Router(ABC):
             async with self._lock:
                 self._unstage_if_idle(server)
             raise
+        if expected_profile is not None:
+            actual = self._server_info.get(server,
+                                           {}).get("worker_profiles", {})
+            if any(actual.get(k) != v for k, v in expected_profile.items()):
+                self._prepared_ready_servers.discard(server)
+                self._server_info.pop(server, None)
         if server not in self._prepared_ready_servers:
             async with self._lock:
                 self._unstage_if_idle(server)

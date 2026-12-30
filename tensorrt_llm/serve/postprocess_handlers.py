@@ -14,6 +14,7 @@
 # limitations under the License.
 import json
 import time
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import (Any, Awaitable, Callable, List, Literal, Optional, Set,
@@ -258,10 +259,10 @@ def _has_stable_output_ranks(rsp: Any) -> bool:
     return not sp.use_beam_search and sp.n == sp.best_of
 
 
-def _ensure_stream_metadata(args: Any, rsp: GenerationResultBase,
-                            prefix: str) -> Tuple[str, int]:
+def _ensure_stream_metadata(args: Any, prefix: str) -> Tuple[str, int]:
     if args.stream_response_id is None:
-        args.stream_response_id = f"{prefix}-{rsp.id}"
+        # Executor request IDs can repeat across workers.
+        args.stream_response_id = f"{prefix}-{uuid.uuid4().hex}"
     if args.stream_created is None:
         args.stream_created = int(time.time())
     return args.stream_response_id, args.stream_created
@@ -494,7 +495,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
         prompt_tokens -= args.num_prompt_tokens_offset
     ctx_usage = _ctx_usage_for_postproc(args, rsp.outputs)
     stream_response_id, stream_created = _ensure_stream_metadata(
-        args, rsp, "chatcmpl")
+        args, "chatcmpl")
     if stream_option := args.stream_options:
         include_usage = stream_option.include_usage
         include_continuous_usage = include_usage and stream_option.continuous_usage_stats
@@ -1057,8 +1058,7 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
     finish_reason_sent = args.finish_reason_sent if ranks_stable else {}
     prompt_tokens = args.num_prompt_tokens
     ctx_usage = _ctx_usage_for_postproc(args, rsp.outputs)
-    stream_response_id, stream_created = _ensure_stream_metadata(
-        args, rsp, "cmpl")
+    stream_response_id, stream_created = _ensure_stream_metadata(args, "cmpl")
     if stream_option := args.stream_options:
         include_usage = stream_option.include_usage
         include_continuous_usage = include_usage and stream_option.continuous_usage_stats
@@ -1273,7 +1273,7 @@ def chat_harmony_streaming_post_processor(
         prompt_tokens = ctx_prompt_tokens
         cached_tokens = ctx_cached_tokens
     stream_response_id, stream_created = _ensure_stream_metadata(
-        args, rsp, "chatcmpl")
+        args, "chatcmpl")
     response = handle_streaming_response(
         tools=args.tools,
         tool_choice=args.tool_choice,

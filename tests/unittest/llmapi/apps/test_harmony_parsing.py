@@ -667,11 +667,12 @@ class TestStreamMetadata:
         assert mock_handle.call_count == 2
         call_kwargs = mock_handle.call_args_list[0].kwargs
         second_call_kwargs = mock_handle.call_args_list[1].kwargs
-        assert call_kwargs["stream_response_id"] == "chatcmpl-456"
-        assert call_kwargs["stream_created"] == first_created
-        assert second_call_kwargs["stream_response_id"] == "chatcmpl-456"
-        assert second_call_kwargs["stream_created"] == first_created
-        assert args.stream_response_id == "chatcmpl-456"
+        assert args.stream_response_id.startswith("chatcmpl-")
+        assert args.stream_response_id != "chatcmpl-456"
+        for kwargs in (call_kwargs, second_call_kwargs):
+            assert kwargs["request_id"] == "456"
+            assert kwargs["stream_response_id"] == args.stream_response_id
+            assert kwargs["stream_created"] == first_created
         assert isinstance(args.stream_created, int)
 
     def test_adapter_streaming_chunks_use_supplied_metadata(self):

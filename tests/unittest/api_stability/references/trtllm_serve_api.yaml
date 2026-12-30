@@ -54,6 +54,12 @@
 # default change or a rename, both of which the gate does catch.
 
 models:
+  tensorrt_llm.serve.openai_protocol.control.SwitchProfile:
+    fields:
+      operation_id: {kind: extension, type: str, default: null, status: prototype, required: true}
+      worker_id: {kind: extension, type: str, default: null, status: prototype, required: true}
+      target_profile: {kind: extension, type: str, default: null, status: prototype, required: true}
+      expected_epoch: {kind: extension, type: int, default: null, status: prototype, required: true}
   StartProfileRequest:
     fields:
       output_dir:

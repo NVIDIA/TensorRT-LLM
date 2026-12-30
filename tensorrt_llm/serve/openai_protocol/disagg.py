@@ -23,6 +23,7 @@ import torch
 
 from tensorrt_llm.llmapi import ConversationParams as LlmConversationParams
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
+from tensorrt_llm.llmapi.worker_profiles import worker_assignment
 from tensorrt_llm.serve.openai_protocol.chat import (ChatCompletionRequest,
                                                      ChatCompletionResponse)
 from tensorrt_llm.serve.openai_protocol.common import (ConversationParams,
@@ -185,6 +186,7 @@ def to_llm_disaggregated_params(
         return None
     ctx_usage = disaggregated_params.ctx_usage
     return LlmDisaggregatedParams(
+        worker_assignment=worker_assignment.get(),
         request_type=disaggregated_params.request_type,
         first_gen_tokens=disaggregated_params.first_gen_tokens,
         first_gen_log_probs=_deserialize_first_gen_log_probs(

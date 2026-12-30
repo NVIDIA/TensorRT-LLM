@@ -441,7 +441,9 @@ def test_launch_disaggregated_server_sets_worker_role(
     monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, raising=False)
 
     llm_args = {"model": "dummy/model"}
-    server_config = SimpleNamespace(type=server_type, hostname="127.0.0.1", port=8000)
+    server_config = SimpleNamespace(
+        type=server_type, hostname="127.0.0.1", port=8000, profiles=None
+    )
     disagg_config = SimpleNamespace(
         server_configs=[server_config],
         allow_request_chat_template=False,
@@ -474,6 +476,12 @@ def test_rank_info_key_is_carried_by_transceiver_config():
     assert pickle.loads(pickle.dumps(config))._rank_info_auth_key == b"shared-key"
     assert "_rank_info_auth_key" not in args
     assert "_rank_info_auth_key" not in config.model_dump()
+    assert not config._track_profile_writers
+    serve._set_rank_info_auth_key(args, None, worker_profiles=True)
+    profile = pickle.loads(pickle.dumps(args["cache_transceiver_config"]))
+    assert profile._track_profile_writers and not profile.enable_kv_sleep
+    assert profile._rank_info_auth_key == b"shared-key"
+    assert "_track_profile_writers" not in profile.model_dump()
 
 
 @pytest.mark.parametrize("protocol", ["openengine", "smg"])

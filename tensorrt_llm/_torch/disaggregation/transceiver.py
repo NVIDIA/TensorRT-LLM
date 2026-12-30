@@ -576,6 +576,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 device_id=self._device_id,
                 instance_name=self._instance_name,
                 enable_kv_sleep=cache_transceiver_config.enable_kv_sleep,
+                track_profile_writers=cache_transceiver_config._track_profile_writers,
                 # Context-only requests are released after KV transfer completes, so many batches
                 # can be in-flight simultaneously. AuxBuffer holds only small CPU metadata, so a
                 # large multiplier is cheap.
@@ -846,6 +847,36 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         if m.pp_size > 1:
             gathered = [x for part in self._dist.pp_allgather(gathered) for x in part]
         return gathered
+
+    def prepare_profile_switch(self) -> None:
+        """Fence the resident transport without changing its registrations."""
+        with self._get_shutdown_lock():
+            if self.has_pending_agent_recovery or self.has_pending_sleep_sessions():
+                raise RuntimeError("Outstanding KV transfers during profile switch")
+            self._transfer_worker.fence_transfers(for_sleep=False)
+
+    def finish_profile_switch(self) -> None:
+        with self._get_shutdown_lock():
+            self._transfer_worker.resume_transfers()
+
+    def change_attention_layout(self, mapping: Mapping, epoch: int) -> str | None:
+        """Called on the executor thread after all physical ranks have voted idle."""
+        if not self.is_forward_hot_reload_idle() or self.has_pending_agent_recovery:
+            raise RuntimeError("Cannot change layout with outstanding transfers")
+        worker = self._transfer_worker
+        endpoint = worker.change_attention_layout(mapping.enable_attention_dp, epoch)
+        self._mapping = mapping
+        self._dp_rank = mapping.tp_rank if mapping.enable_attention_dp else 0
+        self._kv_size_rank_factor = self._kv_size_rank_factor_for(mapping)
+        self._init_sync_policy()
+        self._pending_rank_info_admissions = (
+            {} if worker._rank_info_auth_key is not None and self._gen_need_sync else None
+        )
+        self._ever_had_send_session = self._ever_had_recv_session = False
+        return endpoint
+
+    def publish_attention_endpoint(self, endpoint: str) -> None:
+        self._context_info_endpoint = endpoint
 
     def _exchange_rank_info(self):
         endpoints = cast(list, self._dist.allgather(self._transfer_worker.sender_endpoint))

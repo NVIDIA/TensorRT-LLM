@@ -327,7 +327,7 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     receiver._rank_info_auth_key = sender._rank_info_auth_key
     receiver._dealers = {}
     receiver._sessions = {}
-    info = SimpleNamespace(instance_name="ctx", sender_endpoints=["ctx0"])
+    info = SimpleNamespace(instance_name="ctx", layout_epoch=0, sender_endpoints=["ctx0"])
     sender._registrar.self_rank_info = SimpleNamespace(instance_name="ctx", instance_rank=0)
 
     def fetch(*args):
@@ -410,7 +410,10 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
 
         receiver._refresh_registrations = set()
         receiver._sender_ep_instance_map["healthy"] = SimpleNamespace(
-            shared_ucx_progress=True, sender_endpoints=["healthy0"]
+            instance_name="healthy",
+            layout_epoch=0,
+            shared_ucx_progress=True,
+            sender_endpoints=["healthy0"],
         )
         assert receiver.begin_rank_info(params) is None
         with receiver._sessions_lock, pytest.raises(RuntimeError, match="ctx-info"):
@@ -423,7 +426,7 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
         patch.setattr(sender, "_shared_ucx_progress", True)
         patch.setattr(sender._registrar.self_rank_info, "instance_name", "upgraded")
         original = info
-        info = SimpleNamespace(instance_name="upgraded", sender_endpoints=["ctx0"])
+        info = SimpleNamespace(instance_name="upgraded", layout_epoch=0, sender_endpoints=["ctx0"])
         if late:
             attempt = receiver.begin_rank_info(upgraded)
             assert attempt is not None
@@ -490,7 +493,7 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     local.instance_name = "replacement"
     with pytest.raises(transfer.PeerRegistrationError, match="writer identity"):
         receiver._get_sender_info(params)
-    info = SimpleNamespace(instance_name="replacement", sender_endpoints=["ctx0"])
+    info = SimpleNamespace(instance_name="replacement", layout_epoch=0, sender_endpoints=["ctx0"])
     local.instance_rank = 1
     with pytest.raises(transfer.PeerRegistrationError, match="writer identity"):
         receiver._get_sender_info(params)
@@ -498,7 +501,21 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     assert receiver._get_sender_info(params) is info
     assert info.shared_ucx_progress
 
-    receiver._refresh_registrations = {"ctx-info"}
+    # Layout rotation after a remap must reject delayed discovery, including epoch zero.
+    old_info = info
+    info = SimpleNamespace(instance_name="replacement", layout_epoch=1, sender_endpoints=["ctx0"])
+    rotated = transfer.DisaggregatedParams(ctx_info_endpoint="ctx-rotated")
+    assert receiver._get_sender_info(rotated) is info
+    assert receiver._cached_sender_info("ctx-info") is None
+    current = info
+    info = old_info
+    with pytest.raises(transfer.PeerRegistrationError, match="Stale context attention layout"):
+        receiver._get_sender_info(params)
+    assert receiver._cached_sender_info("ctx-rotated") is current
+    assert receiver._kv_binding_version == 2
+    info = current
+    params = rotated
+    receiver._refresh_registrations = {"ctx-rotated"}
     old_route = Mock()
     receiver._dealers["ctx0"] = old_route
     old_ack = deliver(frames[-1])
@@ -518,8 +535,10 @@ def test_wake_registration_survives_lost_ack_and_reordered_delivery(worker, monk
     tracker = receiver._sleep_tracker
     tracker.track({(74, 0): {(transfer.WriteMetaType.KV, b"token")}}, ("decode", 11), {"ctx0"})
     for endpoint in ("ctx-new", "ctx-next"):
-        receiver._refresh_registrations = {"ctx-info"}
-        info = SimpleNamespace(instance_name="replacement", sender_endpoints=[endpoint])
+        receiver._refresh_registrations = {"ctx-rotated"}
+        info = SimpleNamespace(
+            instance_name="replacement", layout_epoch=1, sender_endpoints=[endpoint]
+        )
         sender._messenger.endpoint = endpoint
         assert receiver._get_sender_info(params) is info
         connect.assert_called_with(mode="DEALER", endpoint=endpoint)
@@ -2175,6 +2194,23 @@ def _publish(sender: transfer.Sender, info: transfer.RecvReqInfo) -> None:
         b"peer", [b"REQUEST_DATA", info.to_bytes(), info.kv_result_report_token]
     )
     assert not sender._peer_requests
+
+
+def test_profile_fence_waits_for_writers_without_requiring_sleep_progress() -> None:
+    worker, sender, barriers = _make_sleep_worker()
+    receiver = worker._receiver
+    tracker = receiver._sleep_tracker
+    tracker.track({(42, 0): {(transfer.WriteMetaType.KV, b"token")}}, ("gen", 0), {"ctx"})
+    with pytest.raises(RuntimeError, match="writer retirement unconfirmed"):
+        worker.fence_transfers(for_sleep=False)
+    assert not sender._sleep_fenced and not receiver._sleep_fenced
+    tracker.quiesced(42, 0)
+    worker.fence_transfers(for_sleep=False)
+    receiver.require_shared_progress_locked.assert_not_called()
+    assert sender._sleep_fenced and receiver._sleep_fenced
+    assert len(barriers) == 1 and barriers[0].is_set()
+    worker.resume_transfers()
+    assert not sender._sleep_fenced and not receiver._sleep_fenced
 
 
 def test_prepare_sleep_rollback_preserves_unclaimed_publication() -> None:

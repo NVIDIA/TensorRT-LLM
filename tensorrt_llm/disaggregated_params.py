@@ -71,6 +71,7 @@ class DisaggregatedParams:
     """
 
     request_type: Optional[str] = None
+    worker_assignment: Optional[str] = field(default=None, repr=False)
     # P-D Disaggregated Params
     first_gen_tokens: Optional[List[int]] = None
     first_gen_log_probs: Optional[List] = None

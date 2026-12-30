@@ -34,7 +34,7 @@ from tensorrt_llm.serve.api.anthropic.protocol import (
     AnthropicCountTokensResponse,
 )
 from tensorrt_llm.serve.disagg_coordinator import CoordinatorClient, DisaggCoordinator
-from tensorrt_llm.serve.openai_client import OpenAIClient
+from tensorrt_llm.serve.openai_client import OpenAIClient, bind_worker_profile
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -378,9 +378,10 @@ class OpenAIDisaggregatedService(OpenAIService):
                         hooks.on_ctx_dispatch(request)
                     ctx_req = self._get_ctx_request(request, disagg_request_id)
                     # ctx generator is empty
-                    ctx_server, _ = await self._ctx_router.get_next_server(
+                    ctx_server, ctx_info = await self._ctx_router.get_next_server(
                         ctx_req, exclude_server=gen_server, req_id=disagg_request_id
                     )
+                    bind_worker_profile(ctx_req, ctx_info)
                     ctx_response = await self._ctx_client.send_request(
                         ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
                     )
@@ -447,6 +448,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                         gen_server, gen_route_info = await self._gen_router.get_next_server(
                             gen_req, exclude_server=ctx_server, req_id=disagg_request_id
                         )
+                        bind_worker_profile(gen_req, gen_route_info)
                         gen_reservation_id = disagg_request_id
                         gen_reservation_req = gen_req
                         gen_reservation_owned = True
@@ -646,6 +648,7 @@ class OpenAIDisaggregatedService(OpenAIService):
             # Query kv cache status and select a best gen_server.
             # The server is reserved for generation request
             gen_server, info = await self._gen_router.get_next_server(request, req_id=req_id)
+            bind_worker_profile(request, info)
             match_length = info["match_length"]
             total_length = info["num_tokens"]
             # V4.1 remote-tail deployments can safely prefill a short cold
@@ -764,6 +767,8 @@ class OpenAIDisaggregatedService(OpenAIService):
                 ctx_req, req_id=disagg_request_id
             )
         try:
+            if ctx_req is not None:
+                bind_worker_profile(ctx_req, ctx_server_info)
             # Routing can tokenize the prompt. Forward only the prompt fields,
             # keeping GEN streaming, affinity and disaggregation settings separate.
             if isinstance(ctx_req, CompletionRequest):

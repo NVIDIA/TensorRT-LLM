@@ -27,6 +27,7 @@ alone.
 import contextlib
 import threading
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -147,10 +148,13 @@ class _PendingLoadsConnector:
 class _ControlExecutor:
     """Stand-in for PyExecutor around _handle_control_request."""
 
+    model_engine: SimpleNamespace
+    kv_cache_transceiver = None
     _handle_control_request = PyExecutor._handle_control_request
     _flush_staged_responses = PyExecutor._flush_staged_responses
     _staged_responses = None
     _control_drain_ready = PyExecutor._control_drain_ready
+    _progress_role_switch = PyExecutor._progress_role_switch
     _has_pending_connector_transfers = PyExecutor._has_pending_connector_transfers
     _has_pending_context_retirement = PyExecutor._has_pending_context_retirement
     _pop_sleep_wakeup_abort = PyExecutor._pop_sleep_wakeup_abort
@@ -210,6 +214,85 @@ class TestHandleControlRequest:
         assert ex.order == [] and cuda_sync == []
         assert len(ex.control_requests) == 1
         assert ex._control_drain_transfer_deadline is None
+
+    def test_role_switch_never_bypasses_a_transfer(self, cuda_sync):
+        ex = _ControlExecutor(drain=True, transfers=1)
+        ex.control_requests[0].role_switch = ("GENERATION", 1, False)
+        ex._role_switch_result = Future()
+        ex._role_switch_deadline = time.monotonic() + 60
+        ex._control_drain_transfer_deadline = time.monotonic() - 1
+        ex._has_scheduler_transfer_holds = lambda: False
+        ex.dist = SimpleNamespace(rank=0, tp_allgather=lambda vote: [vote, (True, False)])
+        ex._handle_control_request()
+        assert not ex._role_switch_result.done()
+        ex._transfers = 0
+        ex.dist.tp_allgather = lambda vote: [vote, (False, False)]
+        ex._handle_control_request()
+        assert not ex._role_switch_result.done()
+        ex._role_switch_deadline = time.monotonic() - 1
+        ex._handle_control_request()
+        assert ex._role_switch_result.result(timeout=0) is None
+        assert not ex.control_requests and not ex.order and not cuda_sync
+
+    @pytest.mark.parametrize("matching", [False, True])
+    def test_profile_switch_requires_matching_rank_receipts(self, monkeypatch, cuda_sync, matching):
+        from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+        from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+        from tensorrt_llm.llmapi.worker_profiles import ExecutionProfile
+
+        ex = _ControlExecutor(drain=True)
+        transport = MagicMock(spec=KvCacheTransceiverV2)
+        ex.kv_cache_transceiver = transport
+        ex._has_scheduler_transfer_holds = lambda: False
+        ex._role_switch_deadline = time.monotonic() + 60
+        ex.scheduler = object.__new__(KVCacheV2Scheduler)
+        ex.scheduler.max_num_requests = 64
+        ex.enable_attention_dp = True
+        dummy = SimpleNamespace(py_request_id=(1 << 64) - 1)
+        history = {dummy.py_request_id}
+
+        def prepare_role_switch():
+            assert not history
+            return {}
+
+        ex.model_engine = SimpleNamespace(
+            model=SimpleNamespace(
+                prepare_role_switch=prepare_role_switch, release_request_state=history.remove
+            ),
+            cuda_graph_runner=SimpleNamespace(padding_dummy_requests={0: dummy}),
+            _layout_runners={True: object(), False: object()},
+        )
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            torch.cuda, "get_device_properties", lambda _: SimpleNamespace(uuid="gpu")
+        )
+
+        def gather(item):
+            if isinstance(item, dict):
+                return [item, dict(item, rank=1, profile_name="gen" if matching else "wrong")]
+            return [item, item]
+
+        ex.dist = SimpleNamespace(rank=0, world_size=2, tp_allgather=gather)
+        ex._role_switch_result = Future()
+        target = ExecutionProfile("gen", "GENERATION", True, 32, 1024)
+        ex.control_requests[0].role_switch = (target, 1, True)
+        # The final batch can publish a write after the first idle vote.
+        transport.is_forward_hot_reload_idle.side_effect = [True, False, True, True]
+        ex._handle_control_request()
+        assert not ex._role_switch_result.done()
+        transport.prepare_profile_switch.assert_not_called()
+        assert ex.scheduler.max_num_requests == 64
+        ex._handle_control_request()
+        transport.prepare_profile_switch.assert_called_once()
+        if matching:
+            transport.finish_profile_switch.assert_called_once()
+            assert len(ex._role_switch_result.result(timeout=0)) == 2
+            assert ex.scheduler.max_num_requests == 32
+        else:
+            transport.finish_profile_switch.assert_not_called()
+            with pytest.raises(RuntimeError, match="Admission closed"):
+                ex._role_switch_result.result(timeout=0)
+        assert ex.order == ["retire", "retire"]
 
     def test_drain_transfer_deadline_arms_once_then_fires(self):
         ex = _ControlExecutor(drain=True, transfers=1)

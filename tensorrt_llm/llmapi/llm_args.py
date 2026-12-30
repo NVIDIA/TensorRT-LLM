@@ -8433,6 +8433,7 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
     """Configuration for the cache transceiver."""
 
     _rank_info_auth_key: Optional[bytes] = PrivateAttr(default=None)
+    _track_profile_writers: bool = PrivateAttr(default=False)
 
     backend: Optional[Literal[
         "DEFAULT", "UCX", "NIXL", "MOONCAKE", "MPI"]] = Field(

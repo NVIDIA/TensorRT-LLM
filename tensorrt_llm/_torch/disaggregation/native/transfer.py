@@ -5465,6 +5465,7 @@ class Receiver(ReceiverBase):
     _kv_binding_version = 0
     _rank_info_timeout_s = _FALLBACK_TX_OVERALL_TIMEOUT_S
     _sleep_tracker: SleepWriterTracker | None = None
+    _check_sleep_progress = True
     _reap_at: float | None = None
     _sleep_fenced = False
 
@@ -6148,7 +6149,9 @@ class Receiver(ReceiverBase):
                 if self._sleep_tracker is not None:
                     challenge = secrets.token_bytes(_RANK_INFO_NONCE_BYTES)
                     local_info = replace(
-                        local_info, shared_ucx_progress=True, writer_challenge=challenge
+                        local_info,
+                        shared_ucx_progress=True if self._check_sleep_progress else None,
+                        writer_challenge=challenge,
                     )
                 registration = local_info.to_bytes()
             # Other requests may have consumed headroom since sleep was prepared.
@@ -6268,8 +6271,18 @@ class Receiver(ReceiverBase):
                     raise PeerRegistrationError(
                         f"{registration_error} Retry the request and see context worker logs."
                     )
+                for endpoint, old in list(self._sender_ep_instance_map.items()):
+                    if old.instance_name != sender_info.instance_name:
+                        continue
+                    if old.layout_epoch > sender_info.layout_epoch:
+                        raise PeerRegistrationError("Stale context attention layout")
+                    if old.layout_epoch < sender_info.layout_epoch:
+                        del self._sender_ep_instance_map[endpoint]
+                        self._refresh_registrations.discard(endpoint)
+                        if self._sleep_tracker is not None:
+                            self._reap_at = 0.0
                 self._incompatible_peers.pop(info_endpoint, None)
-                if self._sleep_tracker is not None:
+                if self._sleep_tracker is not None and self._check_sleep_progress:
                     if missing_progress is not None:
                         reason = (
                             f"KV sleep requires shared UCX progress. Context endpoint "
@@ -8201,6 +8214,7 @@ class TransferWorkerConfig:
     rank_info_auth_key: Optional[bytes] = field(default=None, repr=False)
     recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
     enable_kv_sleep: bool = False
+    track_profile_writers: bool = False
     agent_num_threads: int = field(default_factory=_nixl_num_threads, init=False)
 
     def __post_init__(self) -> None:
@@ -8311,6 +8325,11 @@ class TransferWorker:
         self._require_no_fabric_export(latch=False)
         if tracker:
             tracker.retry(self._receiver, force=True)
+        self.fence_transfers(for_sleep=True)
+
+    def fence_transfers(self, *, for_sleep: bool) -> None:
+        """Close both directions and retire queued writes before changing KV ownership."""
+        tracker = self._receiver._sleep_tracker
         sender = self._sender
         with sender._loaded_remote_agents_lock, sender._sessions_lock:
             if (
@@ -8323,21 +8342,23 @@ class TransferWorker:
                 raise RuntimeError("KV transfer worker has unretired sends or peer publications")
         deadline = time.monotonic() + _SLEEP_DRAIN_TIMEOUT_S
         try:
-            if tracker:
+            if for_sleep and tracker:
                 tracker.wait_for_retirement(self._receiver, deadline)
                 self._receiver.reap_dealers(force=True)
             with self._receiver._sessions_lock:
                 if tracker:
-                    raise RuntimeError("KV writer retirement unconfirmed during sleep preparation")
+                    raise RuntimeError("KV writer retirement unconfirmed during transfer drain")
                 if getattr(self._receiver, "_registrations", None):
                     raise RuntimeError("KV transfer worker has unretired rank registrations")
-                self._receiver.require_shared_progress_locked()
+                if for_sleep:
+                    self._receiver.require_shared_progress_locked()
                 if self._receiver._sessions or self._receiver._ownership_poisoned is not None:
                     raise RuntimeError("KV transfer worker has unretired receives")
                 self._receiver._sleep_fenced = True
             if self._retirement_watchdog is not None:
                 self._retirement_watchdog.require_retired()
-            self._require_no_fabric_export(latch=True)
+            if for_sleep:
+                self._require_no_fabric_export(latch=True)
             with sender._loaded_remote_agents_lock, sender._sessions_lock:
                 if (
                     sender._shutdown_requested
@@ -8358,7 +8379,7 @@ class TransferWorker:
                 task_queue.put(barrier)
                 barriers.append(barrier)
             if not all(barrier.wait(max(0.0, deadline - time.monotonic())) for barrier in barriers):
-                raise RuntimeError("KV transfer workers did not drain before sleep")
+                raise RuntimeError("KV transfer workers did not drain before transition")
             if (
                 any(sender._pending_settlements)
                 or sender._unreleased_statuses
@@ -8466,6 +8487,47 @@ class TransferWorker:
         watchdog = getattr(self, "_retirement_watchdog", None)
         if watchdog is not None:
             watchdog.request_shutdown()
+
+    def change_attention_layout(self, adp: bool, epoch: int) -> str | None:
+        """Change only logical CSA2 ownership. Keep agent, page table and registrations."""
+        sender, receiver = self._sender, self._receiver
+        previous = self._rank_info_server
+        with sender._loaded_remote_agents_lock, sender._agent_operation_gate.metadata():
+            with receiver._sessions_lock:
+                if (
+                    receiver._sessions
+                    or receiver._registrations
+                    or sender._sessions
+                    or sender._pending_session_quiescence
+                    or sender._unreleased_statuses
+                    or sender._agent_failed
+                ):
+                    raise RuntimeError("Native transfer worker has not drained")
+                old = self._rank_info
+                if old.attention is None or epoch <= old.layout_epoch:
+                    raise ValueError("Invalid attention layout epoch")
+                info = replace(
+                    old,
+                    attention=replace(old.attention, enable_attention_dp=adp),
+                    dp_size=old.tp_size if adp else 1,
+                    dp_rank=old.tp_rank if adp else 0,
+                    layout_epoch=epoch,
+                )
+                # Receivers cache by discovery endpoint. Rotate that small server
+                # so a future context request always triggers a fresh handshake.
+                if previous is not None:
+                    self._rank_info_server = RankInfoServer(
+                        info, rank_info_auth_key=self._rank_info_auth_key
+                    )
+                self._rank_info = info
+                self._peer_registrar.change_local_layout(info)
+                receiver._sender_ep_instance_map.clear()
+                receiver._refresh_registrations.clear()
+                if receiver._sleep_tracker is not None:
+                    receiver._reap_at = 0.0
+        if previous is not None:
+            previous.shutdown()
+        return self.rank_info_server_endpoint
 
     def populate_instance_and_rank_info(self, endpoints: list[str], layer_num_per_pp: list[int]):
         assert self._rank_info is not None
@@ -8654,8 +8716,9 @@ class TransferWorker:
                 rank_info_auth_key=self._rank_info_auth_key,
                 rank_info_timeout_s=self._config.rx_timeout_s or _FALLBACK_TX_OVERALL_TIMEOUT_S,
             )
-            if self.kv_sleep_enabled:
+            if self.kv_sleep_enabled or self._config.track_profile_writers:
                 self._receiver._sleep_tracker = SleepWriterTracker()
+                self._receiver._check_sleep_progress = self.kv_sleep_enabled
             self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
             self._rank_info.self_endpoint = self._receiver.endpoint
             self._agent_recovery_lock = threading.Lock()
@@ -8981,8 +9044,8 @@ class TransferWorker:
             return
         self.request_shutdown()
         receiver = getattr(self, "_receiver", None)
-        if receiver is not None and getattr(self, "kv_sleep_enabled", False):
-            tracker = receiver._sleep_tracker
+        if receiver is not None:
+            tracker = getattr(receiver, "_sleep_tracker", None)
             if tracker:
                 # Keep the listeners and pools alive until closed receives retire.
                 tracker.wait_for_retirement(receiver, time.monotonic() + _SLEEP_DRAIN_TIMEOUT_S)
