@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+import functools
 import os
+from collections.abc import Callable
 from typing import Any
 
 import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import class_runtime_hooks
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import LoadFormat, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -72,6 +75,16 @@ _ONLINE_EPLB_LAYOUTS: dict[
     ((10, 0), QuantAlgo.MXFP8): frozenset({(4, False, 1, 4)}),
     ((10, 3), QuantAlgo.MXFP8): frozenset({(4, False, 1, 4), (2, False, 1, 2)}),
 }
+# Validated SM90 MTP rejection sampling: (rejection_sample_method, attention DP, draft length
+# schedule). Attention DP keeps a fixed draft length (see `route`).
+_SM90_REJECTION_SAMPLING = frozenset(
+    {
+        ("standard", False, False),
+        ("standard", True, False),
+        ("block", False, False),
+        ("block", False, True),
+    }
+)
 
 
 def _fits_full_layouts(capability: tuple[int, int]) -> bool:
@@ -96,17 +109,20 @@ def _allreduce_strategy_name(raw: Any) -> str:
     return str(raw).upper()
 
 
-def _draft_len_schedule_can_diverge(spec: Any, max_batch_size: int | None) -> bool:
-    """Return True if reachable batch sizes 1..max_batch_size map to multiple draft lengths."""
+def _reachable_draft_lens(spec: Any, max_batch_size: int | None) -> set[int] | None:
+    """Return the draft lengths that `draft_len_schedule` sets for batch sizes 1..max_batch_size.
+
+    Return None if the spec has no schedule. A batch size above the largest key gets draft
+    length 0, and so does every batch size of an empty schedule. A max_batch_size of None or 0
+    sets no limit. When max_draft_len is set, validation turns `max_concurrency` into the
+    schedule {max_concurrency: max_draft_len}.
+    """
     schedule = getattr(spec, "draft_len_schedule", None)
-    max_concurrency = getattr(spec, "max_concurrency", None)
-    limit = max_batch_size if (max_batch_size is not None and max_batch_size > 0) else None
     if schedule is None:
-        if max_concurrency is None:
-            return False
-        return limit is None or int(max_concurrency) < limit
+        return None
     if not schedule:
-        return False
+        return {0}
+    limit = max_batch_size if (max_batch_size is not None and max_batch_size > 0) else None
     keys = sorted(schedule)
     reachable: set[int] = set()
     prev = 0
@@ -118,10 +134,126 @@ def _draft_len_schedule_can_diverge(spec: Any, max_batch_size: int | None) -> bo
             prev = key
     if limit is None or keys[-1] < limit:
         reachable.add(0)
-    return len(reachable) > 1
+    return reachable
+
+
+def _draft_len_schedule_can_diverge(spec: Any, max_batch_size: int | None) -> bool:
+    """Return True if reachable batch sizes 1..max_batch_size map to multiple draft lengths."""
+    reachable = _reachable_draft_lens(spec, max_batch_size)
+    if reachable is not None:
+        return len(reachable) > 1
+    max_concurrency = getattr(spec, "max_concurrency", None)
+    if max_concurrency is None:
+        return False
+    limit = max_batch_size if (max_batch_size is not None and max_batch_size > 0) else None
+    return limit is None or int(max_concurrency) < limit
+
+
+def _rejection_sampling_refusal(
+    spec: Any, llm_args: Any, mapping: Any, compute_capability: tuple[int, int]
+) -> str | None:
+    """Return why MTP rejection sampling cannot serve the deployment, or None if it can.
+
+    The sampler pads the rejected suffix of each request with -1. The draft layer embeds those
+    rows as zeros (`DraftLayer.sanitize_rejected_rows`).
+    """
+    if compute_capability != archs.SM_90:
+        return "MTP rejection sampling (use_rejection_sampling=True) runs on SM90 only."
+    from tensorrt_llm._torch.pyexecutor._util import is_disagg_enabled
+
+    if is_disagg_enabled(llm_args.cache_transceiver_config):
+        # The generation server receives the drafts of the context server without their
+        # proposal distribution.
+        return "SM90 MTP rejection sampling does not support disaggregated serving."
+    schedule = spec.draft_len_schedule is not None
+    cell = (spec.rejection_sample_method, mapping.enable_attention_dp, schedule)
+    if cell not in _SM90_REJECTION_SAMPLING:
+        layout = "attention DP" if mapping.enable_attention_dp else "attention TP"
+        detail = " and a draft length schedule" if schedule else ""
+        return (
+            "SM90 MTP rejection sampling does not support "
+            f"rejection_sample_method={spec.rejection_sample_method!r} with {layout}{detail}."
+        )
+    # `_SM90_REJECTION_SAMPLING` admits a schedule only under attention TP.
+    reachable = _reachable_draft_lens(spec, llm_args.max_batch_size)
+    if reachable is not None and 0 in reachable:
+        return (
+            "SM90 attention-TP MTP rejection sampling requires a draft length schedule "
+            "(draft_len_schedule or max_concurrency) that keeps drafting up to "
+            f"max_batch_size={llm_args.max_batch_size}: a step without drafts leaves the MTP "
+            "layer's KV and index keys unwritten."
+        )
+    # The proposal buffers hold max_draft_len positions. Validation compares a schedule with
+    # max_draft_len only when max_draft_len is set. An unset max_draft_len becomes 1 after the
+    # preference routing pass.
+    if reachable is not None and (
+        spec.max_draft_len is None or max(reachable) > spec.max_draft_len
+    ):
+        return (
+            "SM90 MTP rejection sampling with a draft length schedule requires max_draft_len to "
+            "cover the largest reachable draft length. Got "
+            f"max_draft_len={spec.max_draft_len} and a largest reachable draft length of "
+            f"{max(reachable)}."
+        )
+    if spec.use_relaxed_acceptance_for_thinking:
+        return "SM90 MTP rejection sampling does not support use_relaxed_acceptance_for_thinking."
+    if llm_args.guided_decoding_backend is not None:
+        return "SM90 MTP rejection sampling does not support guided decoding."
+    # Only the fused sampler verifies a greedy request against the one-hot of its argmax. The
+    # other modes take a softmax at the greedy temperature, so a tie can accept a draft that is
+    # not the argmax.
+    if not spec.advanced_sampling_mode.is_fused:
+        return (
+            "SM90 MTP rejection sampling requires advanced_sampling_mode='full'; got "
+            f"advanced_sampling_mode={spec.advanced_sampling_mode.value!r}."
+        )
+    if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+        return "FORCE_DETERMINISTIC=1 does not support MTP rejection sampling."
+    return None
+
+
+def _check_rejection_proposals(
+    route_target: Callable[[Any, Any, tuple[int, int]], type],
+) -> Callable[[Any, Any, tuple[int, int]], type]:
+    """Check that the target `route_target` selects serves MTP rejection sampling.
+
+    A target can refuse rejection sampling: `mtp_rejection_sampling_refusal` holds the reason.
+    With rejection sampling and a draft length schedule, a step can draft more tokens than the
+    step before. The engine verifies the added drafts against a one-hot proposal only on a model
+    whose hooks declare `rejection_fixed_proposals`. A composite runs the hooks of its
+    `llm_class` and takes its refusal. A decorator keeps the returns in `route`: CI test
+    selection and the native loader read the targets from the returns of the `@routes` function.
+    """
+
+    @functools.wraps(route_target)
+    def route_checked(
+        model_config: Any, llm_args: Any, compute_capability: tuple[int, int]
+    ) -> type:
+        target = route_target(model_config, llm_args, compute_capability)
+        spec = model_config.spec_config
+        decoder = getattr(target, "llm_class", target)
+        if spec is not None and spec.use_rejection_sampling:
+            refusal = decoder.mtp_rejection_sampling_refusal
+            if refusal is not None:
+                raise NoTarget(refusal)
+        hooks = class_runtime_hooks(decoder)
+        if (
+            spec is not None
+            and spec.use_rejection_sampling
+            and spec.draft_len_schedule is not None
+            and not hooks.rejection_fixed_proposals
+        ):
+            raise NoTarget(
+                f"{target.__name__} does not declare RuntimeHooks.rejection_fixed_proposals, "
+                "which MTP rejection sampling with a draft length schedule requires."
+            )
+        return target
+
+    return route_checked
 
 
 @routes(NemotronShortcutTextConfig.causal_lm_architecture, has_builtin=False)
+@_check_rejection_proposals
 def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int]) -> type:
     from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
 
@@ -162,8 +294,9 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         if spec.moe_backend not in (None, "AUTO"):
             raise NoTarget("MTP uses the decoder's expert backend.")
         if spec.use_rejection_sampling:
-            # The sampler pads the rejected suffix with -1; the draft embeds every input row.
-            raise NoTarget("The repeated prediction layer requires token IDs in every draft row.")
+            refusal = _rejection_sampling_refusal(spec, llm_args, mapping, compute_capability)
+            if refusal is not None:
+                raise NoTarget(refusal)
     if model_config.torch_dtype != torch.bfloat16:
         raise NoTarget("The text decoder requires BF16 activations.")
     quant = model_config.quant_config.quant_algo

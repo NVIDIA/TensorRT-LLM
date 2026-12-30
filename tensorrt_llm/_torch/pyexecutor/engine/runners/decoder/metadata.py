@@ -29,7 +29,10 @@ from tensorrt_llm._torch.pyexecutor.runtime_hooks import (
     runtime_hooks_of,
 )
 from tensorrt_llm._torch.speculative import SpecMetadata, get_spec_metadata
-from tensorrt_llm._torch.speculative.interface import supports_sharded_target_sampling
+from tensorrt_llm._torch.speculative.interface import (
+    supports_sharded_target_sampling,
+    tracks_draft_prob_lens,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -286,6 +289,10 @@ class DecoderMetadata:
         self.spec_metadata.tail_bookkeep = self.runtime_hooks.spec_tail_bookkeep
         # Per-model opt-ins: set on this model's metadata and spec worker, never process-wide.
         self.spec_metadata.context_onehot_index_fill = self.runtime_hooks.context_onehot_index_fill
+        if self.runtime_hooks.rejection_fixed_proposals:
+            self.spec_metadata.track_draft_prob_lens = tracks_draft_prob_lens(
+                self._config.spec_config
+            )
         if self.runtime_hooks.dspark_ancestral_override:
             enable = getattr(
                 getattr(self.model, "spec_worker", None), "enable_ancestral_override", None

@@ -46,6 +46,7 @@ def _alloc_meta(**over: object) -> types.SimpleNamespace:
         batch_slot_ids=None,
         full_draft_probs=None,
         draft_probs_vocab_size=0,
+        track_draft_prob_lens=False,
     )
     base.update(over)
     return types.SimpleNamespace(**base)
@@ -136,6 +137,40 @@ def test_cuda_graph_views_share_slot_buffers(enable_penalty: bool) -> None:
     if enable_penalty:
         assert graph_small.penalty_state is meta.penalty_state
         assert graph_large.penalty_state is meta.penalty_state
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
+def test_draft_prob_lens_are_shared_by_the_graph_views_only_when_tracked(tracked: bool) -> None:
+    # Acceptance reads draft_prob_lens in captured graphs. With recorded draft widths
+    # (track_draft_prob_lens) the buffer exists before the first view is copied, so every view
+    # reads the widths of the step that wrote them. Without them it stays None and acceptance
+    # reads the slot rows as before.
+    meta = SpecMetadata(
+        max_num_requests=R,
+        max_draft_len=K,
+        max_total_draft_tokens=K,
+        use_rejection_sampling=True,
+        vocab_size=V,
+        draft_vocab_size=V,
+        track_draft_prob_lens=tracked,
+    )
+    graph_small = meta.create_cuda_graph_metadata(2)
+    graph_large = meta.create_cuda_graph_metadata(4)
+    for view in (graph_small, graph_large, meta):
+        view.prepare_rejection_sampling_buffers()
+    if not tracked:
+        for view in (graph_small, graph_large, meta):
+            assert view.draft_prob_lens is None
+        return
+    assert meta.draft_prob_lens.dtype == torch.int32
+    assert meta.draft_prob_lens.tolist() == [0] * R
+    assert graph_small.draft_prob_lens is meta.draft_prob_lens
+    assert graph_large.draft_prob_lens is meta.draft_prob_lens
+    graph_small.write_draft_prob_lens([3, 1])
+    assert meta.draft_prob_lens[:3].tolist() == [3, 1, 0]
+    # A pass that records no width keeps the values.
+    graph_large.write_draft_prob_lens([])
+    assert meta.draft_prob_lens[:3].tolist() == [3, 1, 0]
 
 
 def test_prepare_buffers_noop_when_disabled():

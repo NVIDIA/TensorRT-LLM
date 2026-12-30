@@ -27,8 +27,14 @@ def _embed_eh_norm_q(
     hnorm: torch.Tensor,
     plan: Any,
     fused: bool,
+    sanitize: bool = False,
 ) -> tuple[torch.Tensor, Any]:
-    """Fuse embedding lookup, dual RMSNorm, concatenation, and optional input quantization."""
+    """Fuse embedding lookup, dual RMSNorm, concatenation, and optional input quantization.
+
+    With ``sanitize``, a row whose ID is outside the table embeds as zeros. The fused kernels
+    zero the embedding half of such a row themselves (`kernels/dense/mtp_eh_norm.py`), so only
+    the unfused lookup masks the IDs.
+    """
     eps = core.eps
     if fused and supports_mtp_embed_eh_norm(ids, embed_tokens, hidden_states, enorm, hnorm):
         rows = hidden_states.shape[0]
@@ -43,7 +49,12 @@ def _embed_eh_norm_q(
                 )
                 return joined, (q_data, q_sf)
         return mtp_embed_eh_norm(ids, embed_tokens, hidden_states, enorm, hnorm, eps), None
-    embedding = F.embedding(ids, embed_tokens)
+    if sanitize:
+        valid = (ids >= 0) & (ids < embed_tokens.shape[0])
+        embedding = F.embedding(ids.clamp(0, embed_tokens.shape[0] - 1), embed_tokens)
+        embedding.masked_fill_(~valid.unsqueeze(-1), 0)
+    else:
+        embedding = F.embedding(ids, embed_tokens)
     if fused:
         width = embedding.shape[1]
         joined = embedding.new_empty((embedding.shape[0], 2 * width))
@@ -61,9 +72,17 @@ class DraftLayer:
     # forward takes `pick_rows`: attention runs on every row, MoE + final norm on `pick_rows` only.
     supports_pick_rows = True
 
-    def __init__(self, core: Any, logits_processor: Any) -> None:
+    def __init__(
+        self, core: Any, logits_processor: Any, *, sanitize_rejected_rows: bool = False
+    ) -> None:
         self.core = core
         self.shared_head = logits_processor
+        # Rejection sampling pads the rejected suffix of each request with -1, and draft step 0
+        # embeds every verify row. A -1 row is a placeholder: nothing reads its output, the MTP
+        # KV and index keys it writes lie past the committed length and are overwritten before
+        # any read, and the accepted count comes only from the sampler's num_accepted. When set
+        # (fixed at load), such a row embeds as zeros instead of indexing the table.
+        self.sanitize_rejected_rows = sanitize_rejected_rows
 
     def __call__(
         self,
@@ -139,6 +158,7 @@ class DraftLayer:
             weights["hnorm"],
             weights.get("plan_eh"),
             fused,
+            sanitize=self.sanitize_rejected_rows,
         )
         x = core.mm(joined, weights["eh"], quantized=joined_q)
 
@@ -278,10 +298,19 @@ class DraftLayer:
 class DraftModel:
     """Expose the repeated layer and the target's embedding and head to MTPEagleWorker."""
 
-    def __init__(self, core: Any, lm_head: Any, logits_processor: Any) -> None:
+    def __init__(
+        self,
+        core: Any,
+        lm_head: Any,
+        logits_processor: Any,
+        *,
+        sanitize_rejected_rows: bool = False,
+    ) -> None:
         self.core = core
         self.lm_head = lm_head
-        self.mtp_layers = [DraftLayer(core, logits_processor)]
+        self.mtp_layers = [
+            DraftLayer(core, logits_processor, sanitize_rejected_rows=sanitize_rejected_rows)
+        ]
 
     @property
     def embed_tokens(self) -> torch.Tensor:

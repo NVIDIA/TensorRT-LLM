@@ -427,6 +427,12 @@ ModelingV2NemotronShortcutNvfp4::dep4_mtp2_gsm8k:
   ref_al: 2.8570
   min_al: 2.7142
 
+# Nemotron Shortcut NVFP4 on four H200 GPUs (SM90), TP4 / MoE TP4, MTP4 with standard rejection
+# sampling, full GSM8K (1319 questions). Minimum is 95% of the measured reference.
+ModelingV2NemotronShortcutNvfp4Sm90::tp4_mtp4_rejection_gsm8k:
+  ref_al: 4.2961
+  min_al: 4.0813
+
 # Read by the DSpark rows of the deepseek_v41 modeling_v2 gates (TestModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2
 # and TestModelingV2DeepseekV41FlashNvfp4Sm103Dep::test_gsm8k), in the same run as their GSM8K. Keyed by target and
 # variant for the same reason as the ModelingV2DeepseekR10528Nvfp4Sm10xDefault::mtp3 entry above.

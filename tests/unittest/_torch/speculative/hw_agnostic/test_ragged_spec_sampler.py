@@ -594,6 +594,92 @@ def test_rejection_uses_submitted_ids_for_missing_proposals(
         spec.draft_prob_lens.copy_(spec.draft_prob_lens.flip(0))
 
 
+@pytest.mark.parametrize("reduced_vocab", [False, True])
+def test_rejection_without_forced_acceptance_centers_fixed_proposals_on_submitted_ids(
+    monkeypatch: pytest.MonkeyPatch, reduced_vocab: bool
+) -> None:
+    """Rejection with recorded draft widths (``SpecMetadata.track_draft_prob_lens``): a draft past
+    the row's width is verified against a one-hot at the submitted id, not at id 0."""
+    worker = _make_worker()
+    worker._compute_probs_from_logits = lambda mode, scores, *params: scores.softmax(-1)
+    worker._rng_state_per_request = lambda *args, slot: (None, None)
+    vocab = 8
+    stored = 2 if reduced_vocab else vocab
+    # Stale proposal rows: no mass on the submitted ids 0 and 5.
+    slots = torch.zeros(3, 3, stored)
+    slots[..., 1] = 0.75
+    slots[..., 0 if reduced_vocab else 7] = 0.25
+    if reduced_vocab:
+        # The draft vocabulary maps to target IDs 7 and 1. It cannot encode 0 or 5.
+        worker._d2t = torch.tensor([7, 0])
+    stale = torch.zeros(3, 3, vocab)
+    stale[..., 1] = 0.75
+    stale[..., 7] = 0.25
+    scratch = torch.zeros(2, 3, vocab)
+    before = slots.clone()
+    attn = types.SimpleNamespace(num_contexts=0, num_seqs=2)
+    spec = SpecMetadata(
+        max_num_requests=2,
+        max_draft_len=3,
+        max_total_draft_tokens=3,
+        runtime_draft_len=3,
+        # Each row drafted one token in its previous step. Row 1 carries a nonzero id after it,
+        # as a received draft or a store that is not zero-filled can.
+        draft_tokens=torch.tensor([[7, 0, 0], [7, 5, 0]], dtype=torch.int32),
+        batch_slot_ids=torch.tensor([1, 0]),
+        use_rejection_sampling=True,
+        is_all_greedy_sample=False,
+        track_draft_prob_lens=True,
+        draft_prob_lens=torch.tensor([1, 1], dtype=torch.int32),
+        draft_probs=slots,
+        draft_probs_vocab_size=stored,
+        draft_probs_last_dim=stored,
+        full_draft_probs=scratch,
+        temperatures=torch.ones(8),
+        top_ks=torch.full((8,), vocab, dtype=torch.int32),
+        top_ps=torch.ones(8),
+        min_ps=torch.zeros(8),
+    )
+    target = torch.zeros(2, 4, vocab)
+    target[..., 2] = 0.8
+    target[:, 0, 7] = 0.2
+    target[0, 1:, 0] = 0.2
+    # At draw 0.5 a one-hot at 5 rejects 5 (p = 0.3). A one-hot at 0 or the stale row has no
+    # mass on 5, so either accepts it.
+    target[1, 1, 2] = 0.7
+    target[1, 1, 5] = 0.3
+    target[1, 2:, 0] = 0.2
+    logits = target.reshape(8, vocab).log()
+    seen = {}
+
+    def rejection(**kwargs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        seen.update(kwargs)
+        draws = torch.full((2,), 0.5)
+        return _reference_rejection(
+            kwargs["draft_probs"], kwargs["draft_token_ids"], kwargs["target_probs"], draws, draws
+        )
+
+    monkeypatch.setattr(interface_ops, "rejection_sampling_one_model", rejection)
+    tokens, counts = worker.sample_and_accept_draft_tokens(logits, attn, spec)
+    assert counts.tolist() == [2, 2]
+    assert tokens[:, :2].tolist() == [[7, 2], [7, 2]]
+    proposals = seen["draft_probs"]
+    assert torch.equal(proposals[:, 0], stale[[1, 0], 0])
+    assert proposals[0, 1:].argmax(-1).tolist() == [0, 0]
+    assert proposals[1, 1:].argmax(-1).tolist() == [5, 0]
+    assert torch.equal(proposals[:, 1:].sum(-1), torch.ones(2, 2))
+    assert torch.equal(slots, before)
+    assert not scratch[..., [0, 5]].any()
+
+    # Without recorded widths every position reads the slot rows as they are, and the stale row
+    # accepts the submitted 5.
+    spec.draft_prob_lens = None
+    tokens, counts = worker.sample_and_accept_draft_tokens(logits, attn, spec)
+    assert torch.equal(seen["draft_probs"], stale[[1, 0]])
+    assert tokens[1, :2].tolist() == [7, 5] and counts[1] > 2
+    assert torch.equal(slots, before)
+
+
 @pytest.mark.parametrize(
     "windows, vocab_mode, preallocated, ragged",
     [

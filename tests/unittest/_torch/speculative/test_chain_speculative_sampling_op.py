@@ -252,6 +252,66 @@ def test_empty_residual_falls_back_to_the_target() -> None:
     assert _tv(corrections, target_probs[0, 0]) < 0.03
 
 
+@pytest.mark.parametrize("pad_mass", [0.3, 0.0], ids=["pad_allowed", "pad_ruled_out"])
+def test_padding_draft_with_a_one_hot_proposal_follows_the_target(pad_mass: float) -> None:
+    """A step that drafts more tokens than the step before pads the added drafts with id 0 and
+    verifies them against a one-hot at 0: the emitted token is distributed as the target."""
+    rows, vocab = 32768, 32
+    target_probs = _probs(2, vocab, seed=21)
+    target_probs[0, 0] = 0.0
+    target_probs[0] *= (1.0 - pad_mass) / target_probs[0].sum()
+    target_probs[0, 0] = pad_mass
+    draft_probs = torch.zeros(1, vocab, device=DEV)
+    draft_probs[0, 0] = 1.0
+    draft_tokens = torch.zeros(1, dtype=torch.int32, device=DEV)
+    draft_probs, draft_tokens, target_probs = _repeat(rows, draft_probs, draft_tokens, target_probs)
+    tokens, _ = rejection_sampling_one_model(
+        draft_probs, draft_tokens, target_probs, *_independent_trials(rows)
+    )
+    tv = _tv(tokens[:, 0], target_probs[0, 0])
+    assert tv < 0.02, f"total-variation distance {tv:.4f} from the target"
+
+
+def test_padding_draft_with_a_stale_proposal_is_accepted_whatever_the_target() -> None:
+    """Guard for the test above: a stale proposal row with no mass on the padding id accepts the
+    padding whenever the target allows it, so id 0 is emitted far more often than p(0)."""
+    rows, vocab = 32768, 32
+    target_probs = _probs(2, vocab, seed=22)
+    target_probs[0] *= 0.9 / (target_probs[0].sum() - target_probs[0, 0])
+    target_probs[0, 0] = 0.1
+    stale = _probs(1, vocab, seed=23)
+    stale[0, 0] = 0.0
+    stale /= stale.sum()
+    draft_tokens = torch.zeros(1, dtype=torch.int32, device=DEV)
+    stale, draft_tokens, target_probs = _repeat(rows, stale, draft_tokens, target_probs)
+    tokens, _ = rejection_sampling_one_model(
+        stale, draft_tokens, target_probs, *_independent_trials(rows)
+    )
+    assert (tokens[:, 0] == 0).float().mean().item() > 0.99
+
+
+def test_widened_draft_after_an_accepted_real_draft_follows_the_target() -> None:
+    """A real draft from its proposal, then a padding draft with a one-hot at it: once the real
+    draft is accepted, the token at the padding position is distributed as that target row."""
+    rows, vocab = 65536, 16
+    target_probs = _probs(3, vocab, seed=25)
+    # Overlaps the target row by at least 0.5, so at least half of the rows accept the real draft.
+    proposal = 0.5 * target_probs[:1] + 0.5 / vocab
+    gen = torch.Generator(device=DEV).manual_seed(26)
+    real_drafts = torch.multinomial(proposal[0], rows, replacement=True, generator=gen)
+    draft_tokens = torch.stack([real_drafts, torch.zeros_like(real_drafts)], dim=-1).int()
+    pad_row = torch.zeros(1, vocab, device=DEV)
+    pad_row[0, 0] = 1.0
+    draft_probs, target_probs = _repeat(rows, torch.cat([proposal, pad_row]), target_probs)
+    tokens, num_tokens = rejection_sampling_one_model(
+        draft_probs, draft_tokens, target_probs, *_independent_trials(rows)
+    )
+    reached = num_tokens >= 2
+    assert reached.float().mean().item() > 0.45
+    tv = _tv(tokens[reached, 1], target_probs[0, 1])
+    assert tv < 0.03, f"total-variation distance {tv:.4f} from the target"
+
+
 def test_long_drafts_run() -> None:
     """Drafts longer than one RNG slot (32 draws) are supported."""
     num_draft, vocab, rows = 40, 128, 8

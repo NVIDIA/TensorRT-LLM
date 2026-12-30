@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
 from dataclasses import replace
 
 import pytest
@@ -16,9 +17,11 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
     build_manifest,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.routing import route
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks, class_runtime_hooks
 from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import (
+    CacheTransceiverConfig,
     KvCacheConfig,
     LoadFormat,
     LoraConfig,
@@ -87,6 +90,8 @@ def _route(
     load_format=None,
     checkpoint_format=None,
     max_batch_size: int | None = None,
+    guided_decoding_backend: str | None = None,
+    cache_transceiver_config: CacheTransceiverConfig | None = None,
     **recipe,
 ):
     text_settings = dict(
@@ -157,6 +162,8 @@ def _route(
         enable_return_routed_experts=enable_return_routed_experts,
         lm_head_output_dtype=lm_head_output_dtype,
         force_dynamic_quantization=force_dynamic_quantization,
+        guided_decoding_backend=guided_decoding_backend,
+        cache_transceiver_config=cache_transceiver_config,
         kv_cache_config=KvCacheConfig(
             tokens_per_block=tokens_per_block,
             mamba_ssm_cache_dtype=state,
@@ -559,8 +566,326 @@ def test_rejects_explicit_incompatible_mxfp8_scale_block():
 
 def test_rejects_mtp_sampler_with_negative_padding_ids():
     spec = MTPDecodingConfig(max_draft_len=2, use_rejection_sampling=True)
-    with pytest.raises(NoTarget, match="token IDs in every draft row"):
+    with pytest.raises(NoTarget, match="runs on SM90 only"):
         _route(None, 4, 2, spec=spec)
+
+
+_NVFP4_KV = {"state": "float32", "kv_cache_quant_algo": QuantAlgo.NVFP4}
+_SM90_TEXT_TARGETS = {
+    None: "ShortcutBf16Sm90ForCausalLM",
+    QuantAlgo.MXFP8: "ShortcutMxfp8Sm90ForCausalLM",
+    QuantAlgo.MIXED_PRECISION: "ShortcutNvfp4Sm90ForCausalLM",
+}
+_SCHEDULE = {1: 6, 2: 5, 4: 5, 16: 4}
+_DISAGG = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
+
+
+def _rejection(k=2, s=None, c=None, method="standard", **kw):
+    return _mtp(k, s, c, use_rejection_sampling=True, rejection_sample_method=method, **kw)
+
+
+def _unresolve_max_draft_len(model: ModelConfig) -> None:
+    """Restore an omitted max_draft_len that `_route` has resolved."""
+    model.spec_config.max_draft_len = None
+
+
+@pytest.mark.parametrize(
+    "quant,world,moe_tp,attn_dp,spec,options",
+    [
+        (QuantAlgo.MXFP8, 4, 4, False, _rejection(method="block"), {}),
+        (QuantAlgo.MIXED_PRECISION, 4, 2, False, _rejection(), _NVFP4_KV),
+        (QuantAlgo.MXFP8, 8, 2, True, _rejection(), {}),
+        (
+            QuantAlgo.MXFP8,
+            4,
+            4,
+            False,
+            _rejection(6, {1: 6, 16: 4, 32: 0}, method="block"),
+            {"max_batch_size": 16},
+        ),
+        (QuantAlgo.MXFP8, 4, 4, False, _rejection(2, c=4, method="block"), {"max_batch_size": 4}),
+        # Model-level runs validated these deployments.
+        (
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            4,
+            False,
+            _rejection(4),
+            {**_NVFP4_KV, "max_batch_size": 64},
+        ),
+        (
+            QuantAlgo.MXFP8,
+            4,
+            4,
+            False,
+            _rejection(6, method="block"),
+            {"state": "float32", "max_batch_size": 16},
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            1,
+            True,
+            _rejection(4),
+            {**_NVFP4_KV, "max_batch_size": 64},
+        ),
+        (
+            QuantAlgo.MXFP8,
+            4,
+            4,
+            False,
+            _rejection(6, _SCHEDULE, method="block"),
+            {"state": "float32", "max_batch_size": 16},
+        ),
+    ],
+    ids=[
+        "mxfp8-tp4-block",
+        "nvfp4-tp4",
+        "mxfp8-dp8",
+        "mxfp8-tp4-block-schedule-unreached_zero",
+        "mxfp8-tp4-block-max_concurrency",
+        "nvfp4-tp4-mtp4",
+        "mxfp8-tp4-block-mtp6",
+        "nvfp4-dp4-mtp4",
+        "mxfp8-tp4-block-schedule",
+    ],
+)
+def test_sm90_admits_mtp_rejection_sampling(
+    quant: QuantAlgo | None,
+    world: int,
+    moe_tp: int,
+    attn_dp: bool,
+    spec: MTPDecodingConfig,
+    options: dict[str, object],
+) -> None:
+    cls = _route(
+        quant,
+        world,
+        moe_tp,
+        attn_dp=attn_dp,
+        capability=(9, 0),
+        spec=spec.model_copy(deep=True),
+        **options,
+    )
+    assert cls.__name__ == _SM90_TEXT_TARGETS[quant]
+
+
+@pytest.mark.parametrize(
+    "attn_dp,spec,options,match",
+    [
+        (False, _rejection(), {"cache_transceiver_config": _DISAGG}, "disaggregated serving"),
+        (
+            False,
+            _rejection(6, _SCHEDULE, method="block"),
+            {"cache_transceiver_config": _DISAGG},
+            "disaggregated serving",
+        ),
+        (True, _rejection(), {"cache_transceiver_config": _DISAGG}, "disaggregated serving"),
+        (True, _rejection(6, _SCHEDULE), {}, "with attention DP and a draft length schedule"),
+        (True, _rejection(2, c=4, method="block"), {}, "'block' with attention DP and a draft"),
+        (True, _rejection(method="block"), {}, r"method='block' with attention DP\.$"),
+        (
+            False,
+            _rejection(6, _SCHEDULE),
+            {"max_batch_size": 16},
+            r"method='standard' with attention TP and a draft length schedule\.$",
+        ),
+        (
+            False,
+            _rejection(6, _SCHEDULE, method="block"),
+            {"max_batch_size": 17},
+            "keeps drafting up to max_batch_size=17",
+        ),
+        (
+            False,
+            _rejection(6, {1: 6, 4: 5, 16: 0}, method="block"),
+            {"max_batch_size": 16},
+            "keeps drafting up to max_batch_size=16",
+        ),
+        (
+            False,
+            _rejection(2, c=4, method="block"),
+            {"max_batch_size": 5},
+            "keeps drafting up to max_batch_size=5",
+        ),
+        # `_route` resolves the omitted max_draft_len to 1, as the final routing pass sees it.
+        (
+            False,
+            _rejection(None, {4: 2}, method="block"),
+            {"max_batch_size": 4},
+            r"Got max_draft_len=1 and a largest reachable draft length of 2\.$",
+        ),
+        # The preference routing pass sees max_draft_len before it resolves.
+        (
+            False,
+            _rejection(None, {4: 2}, method="block"),
+            {"max_batch_size": 4, "mutate": _unresolve_max_draft_len},
+            r"Got max_draft_len=None and a largest reachable draft length of 2\.$",
+        ),
+        (
+            False,
+            _rejection(
+                1, use_relaxed_acceptance_for_thinking=True, relaxed_topk=2, relaxed_delta=0.5
+            ),
+            {},
+            "use_relaxed_acceptance_for_thinking",
+        ),
+        (False, _rejection(), {"guided_decoding_backend": "xgrammar"}, "guided decoding"),
+        (
+            False,
+            _rejection(advanced_sampling_mode="no_topk_no_topp"),
+            {},
+            r"requires advanced_sampling_mode='full'; got advanced_sampling_mode='no_topk_no_topp'\.$",
+        ),
+    ],
+    ids=[
+        "disagg-tp",
+        "disagg-tp-schedule-block",
+        "disagg-dp",
+        "dp-schedule",
+        "dp-max_concurrency-block",
+        "dp-block",
+        "tp-schedule",
+        "tp-schedule-block-above_largest_key",
+        "tp-schedule-block-zero",
+        "tp-max_concurrency-block",
+        "tp-schedule-block-omitted_max_draft_len",
+        "tp-schedule-block-unresolved_max_draft_len",
+        "relaxed_acceptance",
+        "guided_decoding",
+        "no_topk_no_topp",
+    ],
+)
+def test_sm90_refuses_unvalidated_mtp_rejection_sampling(
+    attn_dp: bool, spec: MTPDecodingConfig, options: dict[str, object], match: str
+) -> None:
+    with pytest.raises(NoTarget, match=match):
+        _route(
+            QuantAlgo.MXFP8,
+            8 if attn_dp else 4,
+            2 if attn_dp else 4,
+            attn_dp=attn_dp,
+            capability=(9, 0),
+            spec=spec.model_copy(deep=True),
+            **options,
+        )
+
+
+def test_sm90_refuses_mtp_rejection_sampling_with_force_deterministic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    with pytest.raises(NoTarget, match="FORCE_DETERMINISTIC=1 does not support MTP rejection"):
+        _route(QuantAlgo.MXFP8, 4, 4, capability=(9, 0), spec=_rejection())
+
+
+_MEDIA = {"media_config": {"vision_config": {}, "image_token_id": 1}}
+
+
+def _engine_hooks(target: type) -> RuntimeHooks:
+    """The step-loop hooks the engine reads from a model of ``target``.
+
+    A composite forwards the hooks of its decoder (`MultimodalModelMixin.runtime_hooks`), and a
+    checkpoint with a vision config routes to a composite.
+    """
+    if hasattr(target, "llm_class"):
+        assert isinstance(inspect.getattr_static(target, "runtime_hooks"), property)
+        target = target.llm_class
+    return class_runtime_hooks(target)
+
+
+@pytest.mark.parametrize("media", [False, True], ids=["text", "vlm"])
+@pytest.mark.parametrize(
+    "quant,world,moe_tp,capability,options,declared",
+    [
+        (None, 8, 8, (9, 0), {}, True),
+        (QuantAlgo.MXFP8, 4, 4, (9, 0), {}, True),
+        (QuantAlgo.MIXED_PRECISION, 4, 2, (9, 0), _NVFP4_KV, True),
+        (None, 4, 2, (10, 3), {}, False),
+        (QuantAlgo.MIXED_PRECISION, 4, 2, (10, 3), _NVFP4_KV, False),
+    ],
+    ids=["bf16-sm90", "mxfp8-sm90", "nvfp4-sm90", "bf16-sm103", "nvfp4-sm103"],
+)
+def test_only_sm90_targets_declare_rejection_fixed_proposals(
+    media: bool,
+    quant: QuantAlgo | None,
+    world: int,
+    moe_tp: int,
+    capability: tuple[int, int],
+    options: dict[str, object],
+    declared: bool,
+) -> None:
+    """The SM90 targets, and the composites that run them, declare the hook; SM10x ones do not."""
+    cls = _route(
+        quant,
+        world,
+        moe_tp,
+        capability=capability,
+        settings=_MEDIA if media else None,
+        disable_mm_encoder=media,
+        **options,
+    )
+    assert cls.__name__.endswith("ForConditionalGenerationV2") == media
+    assert _engine_hooks(cls).rejection_fixed_proposals == declared
+
+
+@pytest.mark.parametrize("media", [False, True], ids=["text", "vlm"])
+def test_sm90_schedule_rejection_requires_fixed_proposals(
+    monkeypatch: pytest.MonkeyPatch, media: bool
+) -> None:
+    """A draft length schedule needs the routed decoder to declare rejection_fixed_proposals;
+    without one, acceptance reads only the proposal rows of the drafts."""
+
+    def route_with(spec: MTPDecodingConfig) -> type:
+        return _route(
+            QuantAlgo.MXFP8,
+            4,
+            4,
+            capability=(9, 0),
+            spec=spec,
+            settings=_MEDIA if media else None,
+            disable_mm_encoder=media,
+            max_batch_size=16,
+        )
+
+    cls = route_with(_rejection(6, _SCHEDULE, method="block"))
+    assert cls.__name__.endswith("ForConditionalGenerationV2" if media else "ForCausalLM")
+    # A composite runs the hooks of its decoder class.
+    monkeypatch.setattr(getattr(cls, "llm_class", cls), "runtime_hooks", RuntimeHooks())
+    with pytest.raises(NoTarget, match="does not declare RuntimeHooks.rejection_fixed_proposals"):
+        route_with(_rejection(6, _SCHEDULE, method="block"))
+    # A fixed draft length writes a proposal row for every draft.
+    assert route_with(_rejection(6)) is cls
+
+
+@pytest.mark.parametrize(
+    "spec,options,media",
+    [
+        (_rejection(), {}, False),
+        (_rejection(method="block"), {}, False),
+        (_rejection(2, c=4, method="block"), {"max_batch_size": 4}, False),
+        (_rejection(), {}, True),
+    ],
+    ids=["bf16-tp8", "bf16-tp8-block", "bf16-tp8-block-max_concurrency", "bf16-tp8-vlm"],
+)
+def test_sm90_bf16_refuses_mtp_rejection_sampling(
+    spec: MTPDecodingConfig, options: dict[str, object], media: bool
+) -> None:
+    """The BF16 target refuses rejection sampling in combinations that the other SM90 targets admit.
+
+    A composite takes the refusal of its decoder class.
+    """
+    with pytest.raises(NoTarget, match=r"does not support the BF16 checkpoint\.$"):
+        _route(
+            None,
+            8,
+            8,
+            capability=(9, 0),
+            spec=spec.model_copy(deep=True),
+            settings=_MEDIA if media else None,
+            disable_mm_encoder=media,
+            **options,
+        )
 
 
 @pytest.mark.parametrize("state,stochastic", [("bfloat16", False), ("float32", True)])

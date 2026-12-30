@@ -48,6 +48,8 @@ from ..pyexecutor.resource_manager import (ResourceManagerType,
                                            SpeculativeAcceptancePhase)
 
 if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
+
     from ..pyexecutor.guided_decoder import CapturableGuidedDecoder
     from ..pyexecutor.llm_request import LlmRequest
 
@@ -537,6 +539,23 @@ def get_force_num_accepted_tokens_float() -> float:
         return 0.0
 
 
+def tracks_draft_prob_lens(spec_config: Optional["DecodingBaseConfig"]) -> bool:
+    """Whether a model that opts in (``RuntimeHooks.rejection_fixed_proposals``)
+    records the proposal width of each generation row in this deployment.
+
+    True for one-model rejection sampling with a draft length schedule
+    (max_concurrency becomes one) when forced acceptance is off. Forced
+    acceptance records the widths on its own. The width is the draft length of
+    the row's previous step (``SpecMetadata.draft_prob_lens``). Acceptance
+    verifies each draft past it against a one-hot proposal at the submitted
+    token. Read once, at load.
+    """
+    return bool(spec_config is not None
+                and getattr(spec_config, "use_rejection_sampling", False)
+                and getattr(spec_config, "draft_len_schedule", None) is not None
+                and get_force_num_accepted_tokens_float() == 0.0)
+
+
 DISABLE_DRAFT_ROW_PICK_ENV_VAR = "TLLM_SPEC_DISABLE_DRAFT_ROW_PICK"
 
 
@@ -990,6 +1009,10 @@ class SpecMetadata:
     real_draft_rows: Optional[torch.Tensor] = None
     # Number of positions with a local proposal distribution per generation row.
     draft_prob_lens: Optional[torch.Tensor] = None
+    # Deploy-time (tracks_draft_prob_lens): the input preparation writes
+    # draft_prob_lens on every step without forced acceptance. The buffer is
+    # allocated with the slot buffers, before the first CUDA graph capture.
+    track_draft_prob_lens: bool = False
     # Immediate prompt token following each context request's current chunk.
     # Shape: [max_num_requests]. Final-chunk rows contain
     # INVALID_PROMPT_LOOKAHEAD_TOKEN.
@@ -1467,7 +1490,11 @@ class SpecMetadata:
 
         if self.draft_probs is None and self.vocab_size > 0:
             # [slot, draft_step, vocab]: scatter/gather by stable slot id.
-            self.draft_probs = torch.empty(
+            # Zero-filled: an all-greedy batch writes no row, so a greedy
+            # request of a later mixed batch can read a row that the draft
+            # sampler never wrote. With the one-hot target of a greedy request,
+            # a zero row accepts no draft other than the argmax.
+            self.draft_probs = torch.zeros(
                 (num_slot_rows, self.max_draft_len, self.vocab_size),
                 dtype=torch.float32,
                 device='cuda')
@@ -1491,6 +1518,13 @@ class SpecMetadata:
                 (self.max_num_requests, self.max_draft_len, self.vocab_size),
                 dtype=torch.float32,
                 device='cuda')
+        # Acceptance reads it in captured graphs, so it is allocated here,
+        # before the CUDA graph views are copied, and every view shares it.
+        if (self.track_draft_prob_lens and self.draft_prob_lens is None
+                and self.max_num_requests > 0):
+            self.draft_prob_lens = torch.zeros((self.max_num_requests, ),
+                                               dtype=torch.int32,
+                                               device='cuda')
 
     @property
     def has_logprob_request(self) -> bool:
@@ -1866,6 +1900,30 @@ class SpecMetadata:
             _upload_host_values(self.draft_prob_lens,
                                 np.asarray(draft_prob_lens, dtype=np.int32),
                                 site=CopySite.SPEC_DRAFT_PROB_LENS)
+
+    def write_draft_prob_lens(self, draft_prob_lens: List[int]) -> None:
+        """Write, per generation row in batch order, how many leading drafts
+        have a proposal row from the row's previous step.
+
+        Used without forced acceptance when ``track_draft_prob_lens`` is set.
+        Acceptance verifies each later draft against a one-hot proposal at the
+        submitted token. The buffer exists before any CUDA graph capture, and
+        the copy is issued before the forward that reads it. An empty list
+        writes nothing, so the rows keep the widths of the last write.
+        """
+        if not draft_prob_lens:
+            return
+        if self.draft_prob_lens is None:
+            if self.use_rejection_sampling:
+                # Acceptance would read the stale slot rows of the drafts past
+                # each width, which is not lossless; fail loudly instead.
+                raise RuntimeError(
+                    "rejection sampling: draft widths are recorded, but the "
+                    "metadata does not track them (track_draft_prob_lens)")
+            return
+        _upload_host_values(self.draft_prob_lens,
+                            np.asarray(draft_prob_lens, dtype=np.int32),
+                            site=CopySite.SPEC_DRAFT_PROB_LENS)
 
     def dp_num_tokens(self) -> int:
         """Return the attention-DP token count for the current batch.

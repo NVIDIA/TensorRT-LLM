@@ -39,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.utils import get_moe_graph_padding
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
@@ -2579,6 +2580,10 @@ class FixedRowsLogitsProcessor(LogitsProcessor):
 class ShortcutForCausalLM(DecoderModelForCausalLM):
     step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
+    #: The reason why routing refuses MTP rejection sampling for this target, or None. Routing
+    #: raises it before any weights load (`routing._check_rejection_proposals`). A composite
+    #: takes the value of its `llm_class`.
+    mtp_rejection_sampling_refusal: ClassVar[str | None] = None
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> str:
@@ -2697,7 +2702,12 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             from .mtp import DraftModel
 
             spec = model_config.spec_config
-            self.draft_model = DraftModel(self.model, self.lm_head, self.logits_processor)
+            self.draft_model = DraftModel(
+                self.model,
+                self.lm_head,
+                self.logits_processor,
+                sanitize_rejected_rows=getattr(spec, "use_rejection_sampling", False),
+            )
             self.spec_worker = get_spec_worker(
                 spec,
                 model_config,
@@ -2936,6 +2946,12 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
 
 class ShortcutSm90ForCausalLM(ShortcutForCausalLM):
     """Shared Hopper (SM90) CausalLM base reserving HBM headroom for scratch and CUDA graphs."""
+
+    # With MTP rejection sampling and a draft length schedule, a step can draft more tokens than
+    # the step before. Acceptance then verifies the added draft positions against a one-hot
+    # proposal at the submitted token, not against stale proposal rows (rejection_fixed_proposals).
+    # Routing refuses rejection sampling with a draft length schedule on a target without it.
+    runtime_hooks = RuntimeHooks(rejection_fixed_proposals=True)
 
     def _bind_lm_head_linear(
         self,

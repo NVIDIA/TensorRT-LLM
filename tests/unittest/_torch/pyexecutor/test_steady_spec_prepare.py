@@ -29,6 +29,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import SteadyMtpPrepare, stage_steady_inputs
@@ -662,6 +663,7 @@ def _sample_stores(sampler, stored, requests):
         ("dynamic", 1),
         ("dynamic", 8),
         ("pageable", 3),
+        ("tracked", 3),
     ],
 )
 def test_prepare_inputs_steady_steps_match_forced_full_passes(
@@ -669,7 +671,8 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
 ) -> None:
     """Steady decode steps of DecoderInputPreparer on real TrtllmAttentionMetadata hand the model
     what forced full passes hand it; with steady_decode_prepare also with attention DP padding and
-    at new requests' first steps."""
+    at new requests' first steps. ``tracked``: rejection with a draft length schedule records the
+    draft widths without forced acceptance (RuntimeHooks.rejection_fixed_proposals)."""
     tokens_per_block = 16
     t = draft_len + 1
     pinned = mode != "pageable" and steady_spec_prepare.prefer_pinned()
@@ -677,17 +680,23 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
         pytest.skip("Mixed staging requires pinned slabs")
     attention_dp = mode == "attention_dp_padded"
     opted_in = mode != "plain"
-    rejection = mode == "tp" or attention_dp or mode == "dynamic"
+    tracked = mode == "tracked"
+    rejection = mode == "tp" or attention_dp or mode == "dynamic" or tracked
     # Exercise both one-hot writes and forced acceptance on mixed batches.
-    force_accept = opted_in and draft_len > 1
-    first_mask = [False, True, False] if force_accept else None
-    monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2" if first_mask else "0")
+    force_accept = opted_in and draft_len > 1 and not tracked
+    first_mask = [False, True, False] if force_accept or tracked else None
+    monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "2" if force_accept else "0")
 
     class SteadyMetadata(SpecMetadata):
         supports_steady_prepare = not attention_dp
 
     config = decoder_config(
-        spec_config=MTPDecodingConfig(max_draft_len=draft_len, use_rejection_sampling=rejection),
+        spec_config=MTPDecodingConfig(
+            max_draft_len=draft_len,
+            use_rejection_sampling=rejection,
+            # The steps below pass their draft length; the schedule only enables the tracking.
+            draft_len_schedule={1: draft_len} if tracked else None,
+        ),
         spec_decode_fast_paths=not attention_dp,
         enable_attention_dp=attention_dp,
         steady_decode_prepare=opted_in,
@@ -699,6 +708,8 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
         return np.asarray([values], dtype=np.int64)
 
     model = DummyModel(config.dtype)
+    if tracked:
+        model.runtime_hooks = RuntimeHooks(rejection_fixed_proposals=True)
     manager = KVCacheManagerV2(
         KvCacheConfig(max_tokens=2048, enable_block_reuse=False),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
@@ -764,6 +775,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
                 shared_static_tensors={},
                 fusible_engram_hook=None,
                 take_agreed_replay_key=lambda _: None,
+                dynamic_draft_len_mapping={},
             )
             with patch.object(steady_spec_prepare, "prefer_pinned", return_value=pinned):
                 preparer.attach_cuda_graph_runners(enabled_graph_runner, None)
@@ -790,6 +802,7 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
                 runtime_draft_len=draft_len,
                 use_rejection_sampling=rejection,
                 vocab_size=16 if mode == "dynamic" else 0,
+                track_draft_prob_lens=tracked,
             )
             if spec_metadata.vocab_size:
                 spec_metadata.prepare_rejection_sampling_buffers()
@@ -935,13 +948,17 @@ def test_prepare_inputs_steady_steps_match_forced_full_passes(
                         assert spec_metadata.draft_prob_lens.tolist() == [
                             draft_len if real else 0 for real in expected
                         ] + [0] * (len(rows) - len(requests)), (arm, step)
-                    assert spec_metadata.real_draft_rows is not None
-                    # Every alias of the graph padding request must use the same count.
-                    expected = expected + [True] * (len(rows) - len(requests))
-                    assert spec_metadata.real_draft_rows[: len(rows)].tolist() == expected, (
-                        arm,
-                        step,
-                    )
+                    if tracked:
+                        # Without forced acceptance no row mask is written.
+                        assert spec_metadata.real_draft_rows is None
+                    else:
+                        assert spec_metadata.real_draft_rows is not None
+                        # Every alias of the graph padding request must use the same count.
+                        expected = expected + [True] * (len(rows) - len(requests))
+                        assert spec_metadata.real_draft_rows[: len(rows)].tolist() == expected, (
+                            arm,
+                            step,
+                        )
                 assert steady.called == (arm == "steady" and step in steady_steps), (arm, step)
                 if steady.called:
                     copied.append(copy.called)
