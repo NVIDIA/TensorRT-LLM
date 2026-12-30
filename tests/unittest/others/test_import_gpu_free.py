@@ -125,12 +125,14 @@ def test_vision_fa4_loader_and_device_switch() -> None:
         with (
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "current_device", side_effect=[0, 1, 1, 0]),
-            patch.object(torch.cuda, "get_device_capability", side_effect=[(10, 0), (10, 3)]),
+            patch.object(torch.cuda, "get_device_capability", side_effect=[(10, 0), (10, 3), (9, 0), (10, 7)]),
         ):
             assert fa4.fa4_arch_supported()
             assert fa4.fa4_arch_supported(supported_sms=(103,))
-            assert not fa4.fa4_arch_supported()
+            assert fa4.fa4_arch_supported()
             assert not fa4.fa4_arch_supported(supported_sms=(103,))
+            assert fa4.fa4_arch_supported("cuda:2")
+            assert not fa4.fa4_arch_supported("cuda:3")
         """)
     assert result.returncode == 0, result.stdout + result.stderr
     assert _SENTINEL in result.stdout

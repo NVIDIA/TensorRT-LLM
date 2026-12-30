@@ -718,8 +718,8 @@ The default candidate list places dense PrimTS ahead of CuTe DSL MLA. Its
 default performance policy considers only supported MLA generation on SM107.
 `TLLM_FMHA_LIBS=+flash_attn4_context` prioritizes BF16 FlashAttention-4
 for eager full vision attention on SM103. It requires 16 query and KV heads,
-head dimension 72 and no KV cache. Generation and shared-prefix FA4 keep
-their own SM90 and SM100 architecture checks.
+head dimension 72 and no KV cache. Generation and shared-prefix FA4 support
+SM90, SM100 and SM103.
 
 On SM100 and SM103, MLA decode requires an explicit `TLLM_FMHA_LIBS` opt-in
 because compiling decode kernels for a new configuration can take minutes on a
@@ -1075,7 +1075,7 @@ batches.
 ##### 3.2.2.8 Opt-in generation libraries
 
 Two libraries are off by default. `TLLM_FMHA_LIBS=+sampling_shared_prefix` enables shared-prefix
-attention on every supported GPU; on SM90 and SM100, add `+flash_attn4_generation` to run the
+attention on every supported GPU. On SM90, SM100 and SM103, add `+flash_attn4_generation` to run the
 remaining decode batches through FlashAttention-4 as well
 (`TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation`). See
 [Shared-Prefix Attention for n-Sample Requests](../../../docs/source/features/sampling-shared-prefix-attention.md).
@@ -1086,7 +1086,7 @@ remaining decode batches through FlashAttention-4 as well
 - `sampling_shared_prefix` (`fmha/sampling_shared_prefix.py`): plans each step (`plan_step`)
   by grouping rows that share leading KV pages, and attends each group's shared pages once.
   `_kernel_backend` picks the kernels from the GPU, head size and data type:
-  `fmha/shared_prefix_fa4.py` (FlashAttention-4, SM90 and SM100) where they run, otherwise
+  `fmha/shared_prefix_fa4.py` (FlashAttention-4, SM90, SM100 and SM103) where they run, otherwise
   `fmha/shared_prefix_triton.py` (Triton paged attention for GPUs with bf16 tensor cores,
   validated on SM120; split-KV for the shared prefix and none for a sample's own tokens). Only the Triton kernels
   plan the one-model EAGLE-3 draft layer (`_plan_draft_buffers`, from the draft KV cache

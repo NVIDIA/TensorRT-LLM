@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Tests for the opt-in sampling_shared_prefix FMHA library (n-sample requests with a linear draft,
-KV cache manager V2, SM90 or SM100).
+KV cache manager V2).
 
-The grouping and the cost model run on the host; the planner and the FlashAttention-4 kernels need
-an SM90 or SM100 GPU and are checked against float64 references; the end-to-end tests run EAGLE-3 n-sampling
+The grouping and the cost model run on the host; the planner and the shared-prefix kernels need
+a supported GPU and are checked against float64 references. The end-to-end tests run EAGLE-3 n-sampling
 with and without the library on Qwen3-8B and on Qwen2.5-7B-Instruct, each with an EAGLE-3 draft
 trained for it, loaded from ``llm_models_root()`` (a test fails when its checkpoints are not staged
 there).
@@ -52,12 +52,10 @@ def _triton_available():
     return triton_supported(128, torch.bfloat16)
 
 
-needs_fa4 = pytest.mark.skipif(
-    not _fa4_available(), reason="needs SM90 or SM100 and FlashAttention-4"
-)
+needs_fa4 = pytest.mark.skipif(not _fa4_available(), reason="needs FA4 prefix support on this GPU")
 needs_kernel = pytest.mark.skipif(
     not (_fa4_available() or _triton_available()),
-    reason="needs a GPU with FlashAttention-4 (SM90, SM100) or Triton bf16 tensor cores",
+    reason="needs FA4 prefix support or Triton with bf16 tensor cores",
 )
 
 
@@ -71,7 +69,7 @@ def _e2e_gpu_available():
 
 needs_e2e_gpu = pytest.mark.skipif(
     not _e2e_gpu_available(),
-    reason="needs a GPU with FlashAttention-4 (SM90, SM100) or SM120",
+    reason="needs FA4 prefix support or SM120",
 )
 BACKENDS = ["fa4", "triton"]
 
@@ -79,7 +77,7 @@ BACKENDS = ["fa4", "triton"]
 def _require_backend(backend):
     """Skip a case of a backend the GPU cannot run."""
     if backend == "fa4" and not _fa4_available():
-        pytest.skip("needs SM90 or SM100 and FlashAttention-4")
+        pytest.skip("needs FA4 prefix support on this GPU")
     if backend == "triton" and not _triton_available():
         pytest.skip("needs a GPU Triton supports with bf16 tensor cores")
 
@@ -441,12 +439,13 @@ def test_kernel_backend_is_detected_from_the_gpu():
         ((8, 9), "triton"),
         ((9, 0), "fa4"),
         ((10, 0), "fa4"),
+        ((10, 3), "fa4"),
         ((12, 0), "triton"),  # RTX PRO 6000: the FlashAttention-4 forward has no paged KV here
         ((12, 1), "triton"),
     ],
 )
 def test_kernel_backend_per_compute_capability(capability, expected, monkeypatch):
-    """FlashAttention-4 on SM90 and SM100, Triton on the other GPUs with bf16 tensor cores."""
+    """FlashAttention-4 on SM90, SM100 and SM103, Triton on the other GPUs with bf16 tensor cores."""
     from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_kernels as fa4_kernels
     from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_fa4
 
@@ -501,7 +500,7 @@ def test_per_layer_page_tables_are_declined():
 
 
 # --------------------------------------------------------------------------- #
-# Planner (SM90, SM100)
+# Planner
 # --------------------------------------------------------------------------- #
 class _Manager(SimpleNamespace):  # weak-referenceable, like the real managers
     pass
@@ -1052,7 +1051,7 @@ def test_library_cuda_graph_replay_matches_eager_across_steps(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# Shared-prefix kernels: FlashAttention-4 (SM90, SM100) and Triton (any bf16 tensor-core GPU)
+# Shared-prefix kernels: FlashAttention-4 and Triton
 # --------------------------------------------------------------------------- #
 def _spec_case(num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows, seed,
                overshoot, massive=False, prefix_pages=4, max_cached=90):  # fmt: skip
