@@ -45,7 +45,7 @@ TARGET_REPO = "NVIDIA/TensorRT-LLM"
 // nested: count the entries of every top-level value (the stage file's tests of all families).
 // shrinkOnly: gate only on a drop in item count; growth of any size is accepted.
 def sanityCheckItemCount(String oldPath, String newPath, boolean requireOld = true, boolean nested = false,
-                         boolean shrinkOnly = false) {
+                         boolean shrinkOnly = false, Integer freshCount = null) {
     if (!requireOld && !fileExists(oldPath)) {
         echo "No existing duration file at ${oldPath}; treating as a new file, skipping sanity gate."
         return true
@@ -56,7 +56,7 @@ def sanityCheckItemCount(String oldPath, String newPath, boolean requireOld = tr
            returnStdout: true).trim() as Integer
     }
     def oldCount = countItems(oldPath)
-    def newCount = countItems(newPath)
+    def newCount = freshCount != null ? freshCount : countItems(newPath)
     echo "Duration-file item counts -> old: ${oldCount}, new: ${newCount}"
     if (oldCount == 0) {
         unstable("WARNING: existing duration file ${oldPath} is empty or missing; " +
@@ -206,7 +206,8 @@ pipeline {
         stage('Generate Duration File') {
             steps {
                 container('trt-llm') {
-                    sh """
+                    script {
+                        def generationLog = sh(returnStdout: true, script: """
                         cd ${LLM_ROOT}
                         ${GENERATE_DURATION_CMD} \
                             --days ${params.DAYS} \
@@ -217,7 +218,16 @@ pipeline {
                         head -5 new_test_durations.json
                         echo "Generated stage file size: \$(wc -l < new_stage_test_durations.json) lines"
 
-                    """
+                        """)
+                        echo generationLog
+                        def counts = generationLog.readLines().findAll {
+                            it.startsWith('  Fresh duration entries : ')
+                        }
+                        if (counts.size() != 1 || !(counts[0].split(':', 2)[1].trim() ==~ /\d+/)) {
+                            error('Missing or invalid fresh duration count')
+                        }
+                        env.FRESH_DURATION_COUNT = counts[0].split(':', 2)[1].trim()
+                    }
 
                     // Always archive the freshly generated file so the user can download
                     // it and upload manually if the job later refuses to auto-commit.
@@ -243,7 +253,8 @@ pipeline {
                             """
                             sanityCheckItemCount(
                                 "${LLM_ROOT}/target_test_durations.json",
-                                "${LLM_ROOT}/new_test_durations.json")
+                                "${LLM_ROOT}/new_test_durations.json",
+                                true, false, false, env.FRESH_DURATION_COUNT.toInteger())
                             def stageBaseline = sh(
                                 script: """curl -sSf "https://raw.githubusercontent.com/${TARGET_REPO}/${params.TARGET_BRANCH}/${STAGE_DURATION_FILE_PATH}" \
                                     -o ${LLM_ROOT}/target_stage_test_durations.json""",
@@ -342,7 +353,8 @@ pipeline {
                                 // (post-reset workspace, not SOURCE_REPO or a separate HTTP fetch).
                                 if (sanityCheckItemCount(
                                         "${LLM_ROOT}/${DURATION_FILE_PATH}",
-                                        "${LLM_ROOT}/new_test_durations.json")) {
+                                        "${LLM_ROOT}/new_test_durations.json",
+                                        true, false, false, env.FRESH_DURATION_COUNT.toInteger())) {
                                     sh "mkdir -p \$(dirname ${LLM_ROOT}/${DURATION_FILE_PATH}) && cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${DURATION_FILE_PATH}"
                                     sh "mkdir -p \$(dirname ${LLM_ROOT}/${GENERAL_DURATION_FILE_PATH}) && cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${GENERAL_DURATION_FILE_PATH}"
                                     trackedPaths << DURATION_FILE_PATH
