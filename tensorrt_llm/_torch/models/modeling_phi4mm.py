@@ -33,6 +33,7 @@ from transformers.utils import TensorType
 
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.tokenization import _tokenize_text
 
 from ...executor.request import LoRARequest
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -40,6 +41,8 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        ExtraProcessedInputs, MultimodalPlaceholderMetadata,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
+from ...inputs.multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+                                  MultimodalItemMetadata)
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -849,30 +852,6 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
                             dtype=torch.int32,
                             device=self.device)
 
-    def get_num_tokens_per_image(
-        self,
-        *,
-        image: torch.Tensor,
-        **kwargs,
-    ):
-        images = [image]
-        # Dynamic HD
-        base_resolution = _BASE_RESOLUTION
-        mask_resolution = _MASK_RESOLUTION
-        image_attention_masks = []
-        for im in images:
-            _, attention_mask = self.processor.image_processor.dynamic_preprocess(
-                image=im,
-                max_num=self.processor.image_processor.dynamic_hd,
-                image_size=base_resolution,
-                mask_size=mask_resolution,
-                return_image=False,
-            )
-            image_attention_masks.append(attention_mask)
-        _, num_img_tokens = _reshape_attention_masks(image_attention_masks,
-                                                     mask_resolution)
-        return num_img_tokens[0]
-
     def _post_process(self, image_inputs: BatchFeature,
                       audio_inputs: BatchFeature,
                       text_prompt: str) -> Dict[str, torch.Tensor]:
@@ -933,9 +912,10 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
 
         # Return ahead of time if no multimodal data.
         if images is None and audios is None:
-            input_ids = self.tokenizer.encode(text_prompt,
-                                              add_special_tokens=False,
-                                              return_tensors="pt")
+            input_ids = _tokenize_text(self.tokenizer.encode,
+                                       text_prompt,
+                                       add_special_tokens=False,
+                                       return_tensors="pt")
             return input_ids[0].to(torch.int32).tolist(), {}
 
         # Processing for multimodal data.
@@ -961,6 +941,28 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         multimodal_data['audio_attention_mask'] = inputs['audio_attention_mask']
         multimodal_data['audio_projection_mode'] = inputs[
             'audio_projection_mode']
+        # Images and clips fill the runs of their own token in prompt order.
+        sources = []
+        if images is not None:
+            sources.append(("image", _IMAGE_SPECIAL_TOKEN_ID,
+                            image_inputs["num_img_tokens"]))
+        if audios is not None:
+            sources.append(("audio", _AUDIO_SPECIAL_TOKEN_ID,
+                            audio_inputs["audio_embed_sizes"]))
+        items = []
+        for modality, token, counts in sources:
+            counts = torch.as_tensor(counts).tolist()
+            slots = (inputs['input_ids'][0] == token).nonzero().flatten()
+            if len(slots) == sum(counts) and min(counts) > 0:
+                start = 0
+                for i, count in enumerate(counts):
+                    items.append((int(slots[start]), (modality, i), count))
+                    start += count
+        items.sort()
+        multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = (
+            MultimodalItemMetadata(
+                [ref for _, ref, _ in items],
+                output_embedding_lengths=[count for _, _, count in items]))
         return inputs['input_ids'][0].to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,
         }
