@@ -1430,7 +1430,11 @@ class CSA2FlashMLA(CSA2ComputeCapabilities):
             raise ValueError("CSA2 FlashMLA supports up to 128 query heads")
         if tokens == 0:
             return torch.empty_like(q)
-        if get_sm_version() == 90 and heads in (8, 16, 32):
+        sm_version = get_sm_version()
+        sm100_etap_max_tokens = 32 if heads in (8, 16) else 16
+        if heads in (8, 16, 32) and (
+            sm_version == 90 or (100 <= sm_version < 110 and tokens <= sm100_etap_max_tokens)
+        ):
             padded_heads = heads
         else:
             padded_heads = 64 if heads <= 64 else 128

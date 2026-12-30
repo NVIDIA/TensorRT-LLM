@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for SM90 small-head native ETAP, ETAP split-KV, and SM100 sparse FlashMLA."""
+"""Tests for SM90 and SM100 small-head native ETAP and split-KV in sparse FlashMLA."""
 
 from typing import Optional
 
@@ -33,6 +33,11 @@ pytestmark = pytest.mark.skipif(
     not HAS_FLASH_MLA or not torch.cuda.is_available(),
     reason="Requires FlashMLA CUDA build",
 )
+
+
+def _is_supported_etap_arch() -> bool:
+    sm = get_sm_version()
+    return sm == 90 or (100 <= sm < 110)
 
 
 def _ref_sparse_mla_bf16(
@@ -83,12 +88,12 @@ def _ref_sparse_mla_bf16(
 @pytest.mark.parametrize("d_qk", [512, 576])
 @pytest.mark.parametrize("topk", [64, 192, 640, 2048])
 @torch.inference_mode()
-def test_flash_mla_sparse_sm90_small_heads_etap(
+def test_flash_mla_sparse_small_heads_etap(
     heads: int, d_qk: int, topk: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """SM90 native 8/16/32-head ETAP matches FP32 reference and padded 64-head FlashMLA."""
-    if get_sm_version() != 90:
-        pytest.skip("SM90 ETAP small-head kernel test")
+    """SM90/SM100 native 8/16/32-head ETAP matches FP32 reference and padded 64-head FlashMLA."""
+    if not _is_supported_etap_arch():
+        pytest.skip("SM90/SM100 ETAP small-head kernel test")
     monkeypatch.delenv("FLASH_MLA_ETAP_SPLITS", raising=False)
     torch.manual_seed(heads * 100 + d_qk + topk)
     s_q, s_kv = 165, 4096
@@ -128,15 +133,17 @@ def test_flash_mla_sparse_sm90_small_heads_etap(
     torch.testing.assert_close(actual[2], padded[2][:, :heads], atol=2e-4, rtol=2e-4)
 
 
-@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize("heads", [8, 16, 32])
 @pytest.mark.parametrize("d_qk", [512, 576])
 @torch.inference_mode()
-def test_flash_mla_sparse_sm90_etap_split_kv(
+def test_flash_mla_sparse_etap_split_kv(
     heads: int, d_qk: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """SM90 ETAP split-KV matches FP32 reference across explicit splits and CUDA graph auto-split."""
-    if get_sm_version() != 90:
-        pytest.skip("SM90 ETAP split-KV kernel test")
+    """SM90/SM100 ETAP split-KV matches FP32 reference across explicit splits and CUDA graph auto-split."""
+    if not _is_supported_etap_arch():
+        pytest.skip("SM90/SM100 ETAP split-KV kernel test")
+    if get_sm_version() == 90 and heads == 32:
+        pytest.skip("SM90 ETAP split-KV targets 8 and 16 heads")
     torch.manual_seed(heads * 31 + d_qk)
     s_q, s_kv, topk = 4, 4096, 2048
     q = torch.randn((s_q, heads, d_qk), device="cuda", dtype=torch.bfloat16) * 0.2
@@ -175,10 +182,10 @@ def test_flash_mla_sparse_sm90_etap_split_kv(
 @pytest.mark.parametrize("heads", [64, 128])
 @pytest.mark.parametrize("d_qk", [512, 576])
 @torch.inference_mode()
-def test_flash_mla_sparse_sm100_regression(heads: int, d_qk: int) -> None:
-    """Blackwell SM100 keeps native 64/128-head sparse prefill and rejects SM90-only small heads."""
-    if get_sm_version() < 100 or get_sm_version() >= 110:
-        pytest.skip("SM100 Blackwell regression test")
+def test_flash_mla_sparse_head64_128_regression(heads: int, d_qk: int) -> None:
+    """Both Hopper SM90 and Blackwell SM100 preserve native 64/128-head sparse prefill."""
+    if not _is_supported_etap_arch():
+        pytest.skip("SM90/SM100 sparse FlashMLA regression test")
     torch.manual_seed(heads * 17 + d_qk)
     s_q, s_kv, topk = 8, 2048, 512
     q = torch.randn((s_q, heads, d_qk), device="cuda", dtype=torch.bfloat16) * 0.2
@@ -191,8 +198,3 @@ def test_flash_mla_sparse_sm100_regression(heads: int, d_qk: int) -> None:
     torch.testing.assert_close(got[0], ref[0], atol=2e-2, rtol=3e-2)
     torch.testing.assert_close(got[1], ref[1], atol=2e-4, rtol=2e-4)
     torch.testing.assert_close(got[2], ref[2], atol=2e-4, rtol=2e-4)
-
-    q_small = torch.randn((2, 16, d_qk), device="cuda", dtype=torch.bfloat16)
-    idx_small = torch.randint(0, s_kv, (2, 1, topk), device="cuda", dtype=torch.int32)
-    with pytest.raises(RuntimeError, match="Unsupported h_q"):
-        flash_mla_sparse_fwd(q_small, kv, idx_small, sm_scale, d_v=512)

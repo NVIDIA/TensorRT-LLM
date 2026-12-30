@@ -688,9 +688,12 @@ class GlmKpoolSparseAttention(TrtllmAttention):
         if pad:
             topk_rows = torch.nn.functional.pad(topk_rows, (0, pad), value=INDEX_SENTINEL)
         local_heads = q_latent.shape[1]
-        head_counts = (
-            self._SM90_KERNEL_HEAD_COUNTS if get_sm_version() == 90 else self._KERNEL_HEAD_COUNTS
+        sm_version = get_sm_version()
+        sm100_etap_max_tokens = 32 if local_heads <= 16 else 16
+        use_small_heads = sm_version == 90 or (
+            100 <= sm_version < 110 and q_latent.shape[0] <= sm100_etap_max_tokens
         )
+        head_counts = self._SM90_KERNEL_HEAD_COUNTS if use_small_heads else self._KERNEL_HEAD_COUNTS
         kernel_heads = next((h for h in head_counts if h >= local_heads), None)
         if kernel_heads is None:
             raise ValueError(
