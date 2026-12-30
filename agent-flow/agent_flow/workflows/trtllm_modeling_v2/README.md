@@ -78,8 +78,15 @@ When a family already routes the architecture, start from its closest ModelCore:
 5. Add a branch to the `route` of the family that returns the new ModelCore. Add mirrored unit
    tests.
 
-For a new family, add `models/<family>/routing.py` with `@routes("<Architecture>")`. Copy patterns
-from ModelCores of other families that have similar parts.
+For a new family, add `models/<family>/routing.py` with `@routes("<Architecture>")`.
+Set `has_builtin=False` on `@routes` if the architecture has no built-in implementation.
+Import the routing module in `models/__init__.py` so the decorator registers the route:
+
+```python
+from .gpt_oss import routing as gpt_oss_routing  # noqa: F401
+```
+
+Replace `gpt_oss` with the new family name in both places.
 
 ### 3. Generate the e2e test
 
@@ -87,9 +94,13 @@ from ModelCores of other families that have similar parts.
 trtllm-modeling-v2 intake e2e --task "$TASK"
 ```
 
-This writes `test_e2e.py` and `e2e_cases.yaml` into
+If the task runs a dataset check, this writes `test_e2e.py` and `e2e_cases.yaml` into
 `tests/integration/defs/accuracy/modeling_v2/<family>/<model_core>/`. Do not edit them by hand.
 Run the command again after each change to the task.
+
+If the task runs no dataset checks, the command writes neither file. For a task that
+requires a CI test, specify existing pytest nodes in `verification.<feature>.e2e.pytest`
+instead. Check that a test list selects at least one node per feature.
 
 ### 4. Test on GPUs before you commit
 
@@ -115,9 +126,10 @@ Repeat until the checks that you need pass. A `gate` result is for debugging onl
 
 ### 5. Commit and accept
 
-Add the cases to a test list in `tests/integration/test_lists/test-db/`, by case ID
-(`.../test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`). Commit the code, the tests and the
-generated files with `git commit -s`. Then run `accept` on the clean checkout:
+Register generated cases by case ID (`.../test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`)
+in `tests/integration/test_lists/test-db/`. For accuracy cases that run on the QA schedule
+instead, use an explicit test selector in `tests/integration/test_lists/qa/`.
+Commit the code, tests and any generated files with `git commit -s`. Then run `accept` on the clean checkout:
 
 ```bash
 trtllm-modeling-v2 accept --task "$TASK" --workspace "$RUN/accept-1"

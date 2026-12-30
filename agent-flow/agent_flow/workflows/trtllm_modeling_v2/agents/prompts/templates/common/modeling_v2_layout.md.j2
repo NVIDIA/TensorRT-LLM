@@ -39,10 +39,10 @@ stale. Follow the guide's rebuild/install procedure and verify the loaded
 library. Add the relevant owners and tests for new code, including native
 ops, their PyTorch references and fakes.
 
-Only static metadata and routing checks are source-level checks that need no
-GPU. The tests under `{{ CATALOG_TESTS_DIR }}/test_modeling_v2_*.py` also include
-kernel and model tests that require a GPU; do not treat that glob as a CPU-only
-test suite.
+For static metadata and routing checks, inspect the `cpu_only` markers and the
+CI lists in this checkout. `{{ CATALOG_TESTS_DIR }}/test_modeling_v2_*.py` names
+top-level tests by filename, not by hardware. Use the appropriate stage for
+tests that require a GPU; do not treat that glob as a CPU-only test suite.
 
 Group a target's tests by domain under
 `{{ CATALOG_TESTS_DIR }}/models/<family>/<target>/`. Extend an existing

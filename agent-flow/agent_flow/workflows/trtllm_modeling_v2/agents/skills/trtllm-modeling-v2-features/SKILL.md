@@ -30,7 +30,7 @@ disagrees with this skill, the tree wins.
 
 ## Where a target sits
 
-A request runs LLM API -> executor -> resource managers -> model engine ->
+The usual request path is LLM API -> executor -> resource managers -> model engine ->
 **the forward** -> sampler. A target owns model construction, weight loading,
 post-load preparation and forward execution through the existing interfaces;
 these methods may be inherited, overridden or delegated. Helpers and modules
@@ -47,12 +47,15 @@ scope that uses it; family sharing is allowed, sibling-target imports are not.
 | **the target** | model lifecycle; its forward reads metadata and writes into the pools it is handed | `_torch/modeling_v2/` |
 | sampler, speculative | tokens, draft verification, acceptance | `_torch/pyexecutor/sampler/`, `_torch/speculative/` |
 
-The target never schedules, allocates per-request storage, samples or
-transfers. One rule explains most feature bugs: **per-sequence state the
-target keeps outside manager-owned pools is invisible to block reuse, eviction,
-partial-reuse copies, CUDA-graph replay and the disaggregated transfer.** Such
-a target passes every single-engine, single-request measurement and fails the
-first time a feature crosses that state.
+The executor schedules requests and the resource managers own per-request
+storage and transfers. Some targets sample and verify drafts inside `forward`.
+Check where the selected target uses the request's sampling parameters before
+assuming that the engine sampler handles them. See the `spec_step` call in
+the NVFP4 TP4 ModelCore selected by `_torch/modeling_v2/models/glm5_next/routing.py`.
+
+**Per-sequence state outside manager-owned pools is invisible to block reuse,
+eviction, partial-reuse copies, CUDA-graph replay and disaggregated transfer.**
+A single-request test can pass even if one of these features loses that state.
 
 ## Testing ladder
 
@@ -157,3 +160,4 @@ with a by-hand check; how the flow proves it; blind spots):
 6. Multimodal inputs
 7. Speculative decoding
 8. Attention DP, TP and EP where they meet the features above
+9. Expert-parallel load balancing (EPLB)
