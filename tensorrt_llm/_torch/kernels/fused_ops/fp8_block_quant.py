@@ -125,7 +125,7 @@ def _fake_gate(input: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, t
     return allocate_packed_fp8(input, input.shape[1])
 
 
-@triton.jit(do_not_specialize=["M", "LD", "ZS"])
+@triton.jit(do_not_specialize=["M", "LD"])
 def _gdn_norm_quant_kernel(X, Z, W, Q, SF, M, LD, ZS, EPS: tl.constexpr, R: tl.constexpr) -> None:
     row = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
     group = tl.program_id(1)
