@@ -1926,7 +1926,13 @@ class BaseLLM:
         sampling_params: Optional[SamplingParams] = None,
         disaggregated_params: Optional[DisaggregatedParams] = None,
     ) -> PreprocessedInputs:
-        """Preprocess raw prompts into token IDs, multimodal params and placed prompt_embeds rows.
+        """Preprocess raw prompts into token IDs, multimodal parameters and prompt embeddings.
+
+        For generation-only requests, pass the same ``disaggregated_params`` to
+        this method and :meth:`generate_async`, as ``trtllm-serve`` and OpenEngine do.
+        Without these parameters, generation treats state prepared from an
+        empty media map as local input. This state can contain text positions
+        even when prefill used image positions.
 
         Args:
             inputs (tensorrt_llm.inputs.data.GenerationInputs): The prompt text, token ids or prompt embeddings; it must be single prompt.

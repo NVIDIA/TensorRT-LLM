@@ -330,8 +330,9 @@ The router signs these fields when you configure `internal_request_auth_key`.
 
 For the Python LLM API, set `request_type="generation_only"` on the context result's `disaggregated_params`.
 Pass these parameters and the expanded token IDs to `generate_async()`.
-You can preprocess the IDs before submission.
-Empty media maps and matching prompt embeddings also permit restoration from the context reply.
+If you call `preprocess()` first, you must pass the same `disaggregated_params` to both calls.
+`trtllm-serve` and OpenEngine pass these parameters when they preprocess generation-only requests.
+With these parameters, you can send empty media maps or resend matching prompt embeddings.
 Generation checks the item runs against the prompt and checks the supplied mRoPE tensors before it uses them.
 It rejects inconsistent metadata.
 
@@ -343,6 +344,8 @@ An older reply without this marker can cause a literal placeholder to get a priv
 Upgrade the router and generation workers before the context workers.
 
 If generation receives media, attached embeddings or prepared multimodal state, it uses that local input.
+This includes state that `preprocess()` creates from an empty media map without `disaggregated_params`.
+That state can contain text positions even when prefill used image positions.
 Generation compares local item hashes and token runs with the context identity before it permits KV reuse.
 A missing or different identity gives the request a private salt.
 This also applies to `generation_first`, where no context reply is available at submission.
