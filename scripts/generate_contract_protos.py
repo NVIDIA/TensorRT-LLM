@@ -491,7 +491,7 @@ DISAGG_SURFACE_ALLOWLIST: Mapping[str, _FileSurfaceSpec] = {
         },
     ),
     "engine/v1/request.proto": _FileSurfaceSpec(
-        messages=("DisaggParams",),
+        messages=("DisaggParams", "PromptEmbedsInput"),
         message_field_subsets={
             "MultimodalInput": _MessageFieldSubset(
                 fields=(
@@ -507,7 +507,7 @@ DISAGG_SURFACE_ALLOWLIST: Mapping[str, _FileSurfaceSpec] = {
                 )
             ),
             "Request": _MessageFieldSubset(
-                fields=("phase", "disagg", "encoder_handoff"),
+                fields=("phase", "disagg", "prompt_embeds", "encoder_handoff"),
                 reserved_ranges=((75, 79),),
             ),
         },
@@ -526,6 +526,9 @@ DISAGG_SURFACE_ALLOWLIST: Mapping[str, _FileSurfaceSpec] = {
             "Capabilities": _MessageFieldSubset(
                 fields=("disagg", "ext"),
                 reserved_ranges=((22, 29),),
+            ),
+            "ModelCapabilities": _MessageFieldSubset(
+                fields=("prompt_embeds",),
             ),
         },
     ),

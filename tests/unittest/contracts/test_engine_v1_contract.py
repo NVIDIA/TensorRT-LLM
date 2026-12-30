@@ -3625,14 +3625,35 @@ def test_disagg_surface_golden_allowlist_sensitivity_and_isolation() -> None:
     ho_invalid.number = 149
     assert gen.render_disagg_surface_json(fds_err) != baseline
 
-    # Negative control: adding non-disagg fields to Request and RequestTiming leaves the
-    # disagg surface golden completely untouched.
+    # Positive control 7: renumbering Request.prompt_embeds, PromptEmbedsInput.positions,
+    # or ModelCapabilities.prompt_embeds triggers disagg surface drift.
+    for proto_file, msg_name, field_name in (
+        ("engine/v1/request.proto", "Request", "prompt_embeds"),
+        ("engine/v1/request.proto", "PromptEmbedsInput", "positions"),
+        ("engine/v1/capabilities.proto", "ModelCapabilities", "prompt_embeds"),
+    ):
+        fds_pe = _clone_fds()
+        msg_pe = next(m for m in fds_pe[proto_file].message_type if m.name == msg_name)
+        fld_pe = next(f for f in msg_pe.field if f.name == field_name)
+        fld_pe.number = 84
+        assert gen.render_disagg_surface_json(fds_pe) != baseline
+
+    # Negative control: adding non-disagg fields to Request, ModelCapabilities, and RequestTiming
+    # leaves the disagg surface golden completely untouched.
     fds_non = _clone_fds()
     _add_optional_field(
         fds_non,
         "engine/v1/request.proto",
         "Request",
         "synthetic_general_option",
+        88,
+        descriptor_pb2.FieldDescriptorProto.TYPE_BOOL,
+    )
+    _add_optional_field(
+        fds_non,
+        "engine/v1/capabilities.proto",
+        "ModelCapabilities",
+        "synthetic_general_model_flag",
         88,
         descriptor_pb2.FieldDescriptorProto.TYPE_BOOL,
     )

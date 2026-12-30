@@ -411,13 +411,25 @@ def test_v1_5_fields_minor_gating_and_capabilities_filtering(svc_mod: ModuleType
     assert pb.common_pb2.PHASE_ENCODER_ONLY not in list(caps_v14.disagg.phases)
     assert caps_v15.disagg.encoder_disagg is True
     assert caps_v14.disagg.encoder_disagg is False
+    assert caps_v15.disagg.min_prompt_tail_tokens == caps.disagg.min_prompt_tail_tokens
     assert caps_v14.disagg.min_prompt_tail_tokens == 0
+    assert caps_v15.disagg.prompt_embeds_handoff is True
     assert not caps_v14.disagg.prompt_embeds_handoff
+    assert caps_v15.disagg.encoder_only is True
     assert not caps_v14.disagg.encoder_only
+    assert caps_v15.disagg.encoder_handoff_consumer is True
     assert not caps_v14.disagg.encoder_handoff_consumer
+    assert caps_v15.disagg.encoder_external_tensor_handles is True
     assert not caps_v14.disagg.encoder_external_tensor_handles
+    assert caps_v15.disagg.encoder_encoded_media_ref is True
     assert not caps_v14.disagg.encoder_encoded_media_ref
+    assert caps_v15.disagg.mrope_handoff is True
     assert not caps_v14.disagg.mrope_handoff
+    assert caps_v15.disagg.HasField("extra")
+    assert caps_v15.disagg.extra.ext_namespace == "disagg.vendor"
+    assert len(caps_v15.disagg.extra.entries) == 1
+    assert caps_v15.disagg.extra.entries[0].key == "flag"
+    assert caps_v15.disagg.extra.entries[0].value.bool_value is True
     assert not caps_v14.disagg.HasField("extra")
     assert [ns.ext_namespace for ns in caps_v14.ext.namespaces] == ["mm.io"]
     assert [ns.ext_namespace for ns in caps_v15.ext.namespaces] == ["mm.io", "disagg.vendor"]
@@ -573,14 +585,16 @@ def test_v1_5_fields_minor_gating_and_capabilities_filtering(svc_mod: ModuleType
     caps_unk_scheme.disagg.integrity.ParseFromString(b"\x08\x63")
     v_unk_scheme = svc_mod.ProtocolValidator(caps_unk_scheme.SerializeToString())
     acc_us, ack_us_bytes = v_unk_scheme.validate_submit_batch_detailed(
-        pb.session_pb2.SubmitBatch(requests=[req_eh]).SerializeToString(),
+        pb.session_pb2.SubmitBatch(requests=[req_epd_ok, req_eh]).SerializeToString(),
         batch_seq=6,
         effective_minor=5,
     )
     assert acc_us == []
-    rej_us = pb.common_pb2.SubmitAck.FromString(ack_us_bytes).rejected[0].error
-    assert rej_us.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
-    assert rej_us.field == "encoder_handoff"
+    by_us = {r.handle: r.error for r in pb.common_pb2.SubmitAck.FromString(ack_us_bytes).rejected}
+    assert set(by_us) == {30, 23}
+    for h in (30, 23):
+        assert by_us[h].code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+        assert by_us[h].field == "encoder_handoff"
 
     # PromptEmbeds on CONTEXT_ONLY requires prompt_embeds_handoff capability.
     caps_no_pe_ho = pb.capabilities_pb2.Capabilities()

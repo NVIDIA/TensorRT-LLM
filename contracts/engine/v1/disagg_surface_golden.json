@@ -412,6 +412,17 @@
           ],
           "reserved_names": [],
           "reserved_ranges": []
+        },
+        "ModelCapabilities": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "prompt_embeds",
+              "number": 18,
+              "proto3_optional": false,
+              "type": "BOOL"
+            }
+          ]
         }
       }
     },
@@ -2440,6 +2451,80 @@
             }
           ]
         },
+        "PromptEmbedsInput": {
+          "fields": [
+            {
+              "label": "OPTIONAL",
+              "name": "embeds",
+              "number": 1,
+              "oneof": "tensor",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.TensorRef"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "external_embeds",
+              "number": 2,
+              "oneof": "tensor",
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.ExternalTensorHandle"
+            },
+            {
+              "label": "REPEATED",
+              "name": "positions",
+              "number": 3,
+              "proto3_optional": false,
+              "type": "UINT64"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "hidden_size",
+              "number": 4,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "dtype",
+              "number": 5,
+              "proto3_optional": false,
+              "type": "ENUM",
+              "type_name": ".trtllm.engine.v1.DType"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "row_digests",
+              "number": 6,
+              "proto3_optional": false,
+              "type": "BYTES"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "digest",
+              "number": 7,
+              "proto3_optional": false,
+              "type": "STRING"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "identity_version",
+              "number": 8,
+              "proto3_optional": false,
+              "type": "UINT32"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "prefillable",
+              "number": 9,
+              "proto3_optional": false,
+              "type": "BOOL"
+            }
+          ],
+          "reserved_names": [],
+          "reserved_ranges": []
+        },
         "Request": {
           "fields": [
             {
@@ -2457,6 +2542,14 @@
               "proto3_optional": false,
               "type": "MESSAGE",
               "type_name": ".trtllm.engine.v1.DisaggParams"
+            },
+            {
+              "label": "OPTIONAL",
+              "name": "prompt_embeds",
+              "number": 72,
+              "proto3_optional": false,
+              "type": "MESSAGE",
+              "type_name": ".trtllm.engine.v1.PromptEmbedsInput"
             },
             {
               "label": "OPTIONAL",
