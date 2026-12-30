@@ -7,10 +7,11 @@
 `flashinfer_mxfp8_decode_graph_capture`, as the engine gates its small-M projections) run the engine's
 low-M warp-MMA kernel (`low_m_gemm.mxfp8_lowm_linear`: BF16 activations times the FP8 weights dequantized exactly in
 registers, FP32 accumulation; it can also split the output, rotate the RoPE channels of every head in its epilogue and
-RMS-normalise its input rows; on SM107, and on SM103 up to 8 rows, in `csa2_lowm_launch`'s form). Larger steps,
-context chunks and eager steps quantize the activation to MXFP8 (`trtllm::mxfp8_quantize`) and run the CUTLASS MXFP8
-GEMM (`trtllm::mxfp8_mxfp8_gemm`) on the CUTLASS-swizzled weight scales `scale_sw`. On SM103 a six-row q_a | kv
-decode step can read a load-time copy of the weight in the low-M kernel's load order (`csa2_mxfp8_packs_n16_k64`).
+RMS-normalise its input rows; on SM107, and in the SM103 one-request decode (`sm103_ll`) up to 8 rows, in
+`csa2_lowm_launch`'s form). Larger steps, context chunks and eager steps quantize the activation to MXFP8
+(`trtllm::mxfp8_quantize`) and run the CUTLASS MXFP8 GEMM (`trtllm::mxfp8_mxfp8_gemm`) on the CUTLASS-swizzled
+weight scales `scale_sw`. On SM103 a six-row q_a | kv decode step can read a load-time copy of the weight in the
+low-M kernel's load order (`csa2_mxfp8_packs_n16_k64`).
 """
 
 from __future__ import annotations
@@ -102,16 +103,21 @@ def _sm107(device_index: int) -> bool:
 
 
 def csa2_lowm_launch(
-    m: int, n: int, device: torch.device, group_n: int = 0, epilogue_rope: bool = False
+    m: int,
+    n: int,
+    device: torch.device,
+    group_n: int = 0,
+    epilogue_rope: bool = False,
+    sm103_ll: bool = False,
 ) -> Tuple[int, Optional[Tuple[bool, bool]]]:
     """`(n_tiles, mma_options)` of a low-M launch of `m` rows over `n` columns (`group_n`: the grouped O-A's group
-    width): on SM107 up to `SMALL_M_ROWS` rows the form above, on SM103 its swapped two-tile form up to 8 rows, else
-    `(1, None)` (the engine's own launch)."""
+    width): on SM107 up to `SMALL_M_ROWS` rows the form above, in the SM103 one-request decode (`sm103_ll`, fixed at
+    load) its swapped two-tile form up to 8 rows, else `(1, None)` (the engine's own launch)."""
     index = device.index if device.index is not None else torch.cuda.current_device()
     if not (0 < m <= SMALL_M_ROWS and n % 16 == 0 and group_n % 16 == 0):
         return 1, None
     swap = m <= _SM107_SWAP_MAX_ROWS
-    if not (_sm107(index) or (swap and _sm103(index))):
+    if not (_sm107(index) or (sm103_ll and swap and _sm103(index))):
         return 1, None
     return (1 if epilogue_rope and not swap else 2), (True, swap)
 
@@ -439,10 +445,11 @@ class Csa2Mxfp8Linear(OpWrapper):
     `rope = (pos int32 [M], table fp32 [P, 2, 32], head_dim)` rotates (interleaved pairs, the engine's table) the last
     64 columns of every `head_dim`-wide head of the output (`rope_pdl`: a separate rotation runs as a PDL dependent).
     Any M works; the kernel is chosen by M (see the module docstring). `sm107_ll` (fixed at load): tep8 one-request
-    decode on `lowm_decode_sm107` parts (another FP32 order); `release_at_exit` / `rope_ready` change launch timing
-    only. `weight_n16_k64` (fixed at load, `csa2_mxfp8_packs_n16_k64`): `weight`'s packed copy, which the six-row
-    low-M launch reads instead (the same bits); `early_qkv` (with it and PDL): that launch converts its first weight
-    chunks before its dependency wait.
+    decode on `lowm_decode_sm107` parts (another FP32 order); `sm103_ll` (fixed at load): the tep8 one-request decode
+    on SM103, its launches of up to 8 rows in the swapped two-tile form (the same bits); `release_at_exit` /
+    `rope_ready` change launch timing only. `weight_n16_k64` (fixed at load, `csa2_mxfp8_packs_n16_k64`): `weight`'s
+    packed copy, which the six-row low-M launch reads instead (the same bits); `early_qkv` (with it and PDL): that
+    launch converts its first weight chunks before its dependency wait.
     """
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
@@ -453,7 +460,7 @@ class Csa2Mxfp8Linear(OpWrapper):
         ),
         Cell(
             why="tep8 decode, one row: q_a | kv, split output (SM103/SM107: the swapped two-tile launch, first row)",
-            spec=dict(m=1, n=1792, k=5120, split_n=1280, graph=True),
+            spec=dict(m=1, n=1792, k=5120, split_n=1280, graph=True, sm103_ll=True),
         ),
         Cell(
             why="tep8 SM103 LL decode: q_a | kv of six rows from the packed weight copy (`weight_n16_k64`)",
@@ -474,7 +481,7 @@ class Csa2Mxfp8Linear(OpWrapper):
         ),
         Cell(
             why="tep8 decode, eight rows: q_b with the norm folded in (SM103/SM107: the last swapped row count)",
-            spec=dict(m=8, n=4096, k=1280, rms=True, graph=True),
+            spec=dict(m=8, n=4096, k=1280, rms=True, graph=True, sm103_ll=True),
         ),
         Cell(
             why="tep8 LL decode: an index source's late q_b of six rows, norm folded in, launched with release_at_exit",
@@ -494,15 +501,15 @@ class Csa2Mxfp8Linear(OpWrapper):
         ),
         Cell(
             why="tep8 decode: q_b of 8 heads with the q_norm folded in and the RoPE in the epilogue",
-            spec=dict(m=6, n=4096, k=1280, rope=512, rms=True, graph=True),
+            spec=dict(m=6, n=4096, k=1280, rope=512, rms=True, graph=True, sm103_ll=True),
         ),
         Cell(
             why="tep8 decode: index q_b (32 heads of 128) with RoPE, norm folded in",
-            spec=dict(m=6, n=4096, k=1280, rope=128, rms=True, graph=True),
+            spec=dict(m=6, n=4096, k=1280, rope=128, rms=True, graph=True, sm103_ll=True),
         ),
         Cell(
             why="tep8 LL decode on SM107 (`sm107_ll`), index q_b: an index source's six rows, RoPE in the epilogue",
-            spec=dict(m=6, n=4096, k=1280, rope=128, graph=True, ll=True),
+            spec=dict(m=6, n=4096, k=1280, rope=128, graph=True, ll=True, sm103_ll=True),
         ),
         Cell(
             why="tep8 LL decode on SM107 (`sm107_ll`), index q_b over the raw latent: norm and RoPE both folded in",
@@ -645,6 +652,7 @@ class Csa2Mxfp8Linear(OpWrapper):
         rope_ready: bool = False,
         weight_n16_k64: Optional[torch.Tensor] = None,
         early_qkv: bool = False,
+        sm103_ll: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         m, k = x.shape
         n = weight.shape[0]
@@ -677,7 +685,9 @@ class Csa2Mxfp8Linear(OpWrapper):
                 rms_norm is None
                 or (not split_n and csa2_mxfp8_folds_norm_and_rope(m, weight, rope[2], sm107_ll))
             )
-            n_tiles, mma_options = csa2_lowm_launch(m, n, weight.device, epilogue_rope=fold_rope)
+            n_tiles, mma_options = csa2_lowm_launch(
+                m, n, weight.device, epilogue_rope=fold_rope, sm103_ll=sm103_ll
+            )
             if rope is None or fold_rope:
                 return mxfp8_lowm_linear(
                     x,
@@ -753,10 +763,11 @@ class Csa2Mxfp8Linear(OpWrapper):
         rope_ready: bool = False,
         weight_n16_k64: Optional[torch.Tensor] = None,
         early_qkv: bool = False,
+        sm103_ll: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """fp32 product with the dequantized weight, then `csa2_rope_tail.reference`'s RoPE; `release_at_exit`,
-        `sm107_ll`, `lowm_max_weight_bytes`, `rope_ready`, `weight_n16_k64` and `early_qkv` pick launches only: ignored
-        here."""
+        `sm107_ll`, `sm103_ll`, `lowm_max_weight_bytes`, `rope_ready`, `weight_n16_k64` and `early_qkv` pick launches
+        only: ignored here."""
         m, k = x.shape
         a = x.float()
         if rms_norm is not None:
@@ -791,6 +802,7 @@ class Csa2Mxfp8Linear(OpWrapper):
         rope_ready: bool = False,
         weight_n16_k64: Optional[torch.Tensor] = None,
         early_qkv: bool = False,
+        sm103_ll: bool = False,
     ) -> None:
         m, k = x.shape
         n = weight.shape[0]

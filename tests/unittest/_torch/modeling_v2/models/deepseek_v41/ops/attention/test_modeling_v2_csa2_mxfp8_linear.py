@@ -102,7 +102,11 @@ def test_cells(cell, certifying):  # noqa: F811
         kw["rms_norm"] = (torch.randn(k, generator=gen, device=DEV).bfloat16(), 1e-6)
     args = (x, w, scale, sw, alpha, kw.get("split_n", 0), kw.get("rope"), kw.get("rms_norm"))
     timing_kw = {f: True for f in ("release_at_exit", "rope_ready", "rope_pdl") if s.get(f)}
-    call_kw = dict(native_eager=s.get("native", False), sm107_ll=s.get("ll", False))
+    call_kw = dict(
+        native_eager=s.get("native", False),
+        sm107_ll=s.get("ll", False),
+        sm103_ll=s.get("sm103_ll", False),
+    )
     if s.get("x_mxfp8"):
         call_kw["x_mxfp8"] = torch.ops.trtllm.mxfp8_quantize(x, True)  # as its producer wrote it
     cap = s.get("lowm_max_weight_bytes", 16 << 20)

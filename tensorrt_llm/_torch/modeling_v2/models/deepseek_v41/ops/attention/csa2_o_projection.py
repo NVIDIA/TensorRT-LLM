@@ -8,9 +8,8 @@ forward). The engine's decode path (`csa2/projection.py`) is reproduced here:
 * at most 16 rows of a decode-graph step (`flashinfer_mxfp8_decode_graph_capture`, the engine's `_lowm_o_a` gate),
   given O-B's per-row scales (`wo_b_scale`) and weights the low-M kernel streams well (a target with one or two groups
   per rank), run two low-M warp-MMA launches: the grouped O-A rotating the tails back as it loads
-  (`fp8_grouped_lowm`, bf16 latent) and O-B (`mxfp8_lowm_linear`); exact FP8 weights, no quantized latent. On SM107,
-  and on SM103 up to 8 rows, both take `csa2_lowm_launch`'s form, the O-A with its rows' inverse-RoPE table staged in
-  shared memory;
+  (`fp8_grouped_lowm`, bf16 latent) and O-B (`mxfp8_lowm_linear`); exact FP8 weights, no quantized latent. On SM107
+  both take `csa2_lowm_launch`'s form, the O-A with its rows' inverse-RoPE table staged in shared memory;
 * other small steps use the low-M O-A with K32 codes or the block-128 Triton kernel.
   Both paths quantize the latent to MXFP8 for O-B;
 * more rows quantize the rotated output to MXFP8 in one launch (`inverse_rope_mxfp8`) and run the grouped CuTe-DSL MXFP8
@@ -201,17 +200,22 @@ def _o_a_lowm(
     sm107_ll: bool = False,
     early_oa: bool = False,
     oa_default_occupancy: bool = False,
+    sm103_ll: bool = False,
 ) -> torch.Tensor:
     """Grouped low-M O-A (`fp8_grouped_lowm`, inverse RoPE on load) -> bf16 latent `[M, G * R]`; `pair`: in
-    `csa2_lowm_launch`'s form (SM107, and SM103 up to 8 rows); `rotated_back`: `att` already carries the inverse RoPE,
-    so on SM107 one K32 group runs as the plain low-M GEMM; `early_oa` / `oa_default_occupancy`: the SM103 grouped
-    launch's forms of that step (`fp8_grouped_lowm`)."""
+    `csa2_lowm_launch`'s form (SM107, and SM103 up to 8 rows with `sm103_ll`); `rotated_back`: `att` already carries
+    the inverse RoPE, so on SM107 one K32 group runs as the plain low-M GEMM; `early_oa` / `oa_default_occupancy`: the
+    SM103 grouped launch's forms of that step (`fp8_grouped_lowm`)."""
     from tensorrt_llm._torch.modules.low_m_gemm import fp8_grouped_lowm, mxfp8_lowm_linear
 
     g, r, d = wo_a.shape
     m = att.shape[0]
     att = att if att.is_contiguous() else att.contiguous()
-    a_tiles, a_options = csa2_lowm_launch(m, g * r, wo_a.device, group_n=r) if pair else (1, None)
+    a_tiles, a_options = (
+        csa2_lowm_launch(m, g * r, wo_a.device, group_n=r, sm103_ll=sm103_ll or early_oa)
+        if pair
+        else (1, None)
+    )
     if rotated_back and g == 1 and wo_a_scale.dtype == torch.uint8 and _sm107(wo_a.device.index):
         return mxfp8_lowm_linear(
             att,
@@ -521,9 +525,10 @@ class Csa2OProjection(OpWrapper):
 class Csa2OALowm(OpWrapper):
     """`(att, pos, cos_sin, wo_a, wo_a_scale) -> latent [M, G * R]` bf16: the low-M pair's grouped O-A launch alone;
     `rotated_back`: `att` carries the inverse RoPE; `sm107_ll` (load-time): one group of 5-6 rows runs on NVRTC;
-    `early_oa` (SM103, fixed at load, with `rotated_back`): six rows of one group convert their first weight chunks
-    before the dependency wait; `oa_default_occupancy` (with it): the compiler picks the register allocation. Both give
-    the plain launch's bits."""
+    `sm103_ll` (SM103, fixed at load): the tep8 one-request decode, up to 8 rows in `csa2_lowm_launch`'s swapped
+    two-tile form; `early_oa` (SM103, fixed at load, with `rotated_back`): six rows of one group, in that swapped form,
+    convert their first weight chunks before the dependency wait; `oa_default_occupancy` (with it): the compiler picks
+    the register allocation. These three give the plain launch's bits."""
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
@@ -554,6 +559,7 @@ class Csa2OALowm(OpWrapper):
                 k32=True,
                 rotated_back=True,
                 early_oa=True,
+                sm103_ll=True,
                 arch=Arch.SM_103,
             ),
         ),
@@ -597,22 +603,23 @@ class Csa2OALowm(OpWrapper):
         sm107_ll: bool = False,
         early_oa: bool = False,
         oa_default_occupancy: bool = False,
+        sm103_ll: bool = False,
     ) -> torch.Tensor:
         return _o_a_lowm(
             att, pos, cos_sin, wo_a, wo_a_scale, True, rotated_back, sm107_ll, early_oa,
-            oa_default_occupancy,
+            oa_default_occupancy, sm103_ll,
         )  # fmt: skip
 
     def reference(
         self, att, pos, cos_sin, wo_a, wo_a_scale, rotated_back=False, sm107_ll=False,
-        early_oa=False, oa_default_occupancy=False,
+        early_oa=False, oa_default_occupancy=False, sm103_ll=False,
     ) -> torch.Tensor:  # fmt: skip
-        """`sm107_ll`, `early_oa` and `oa_default_occupancy` pick a kernel form: ignored here."""
+        """`sm107_ll`, `sm103_ll`, `early_oa` and `oa_default_occupancy` pick a kernel form: ignored here."""
         return _o_a_reference(att, pos, cos_sin, wo_a, wo_a_scale, rotated_back).to(torch.bfloat16)
 
     def is_valid(
         self, att, pos, cos_sin, wo_a, wo_a_scale, rotated_back=False, sm107_ll=False,
-        early_oa=False, oa_default_occupancy=False,
+        early_oa=False, oa_default_occupancy=False, sm103_ll=False,
     ) -> None:  # fmt: skip
         assert not early_oa or rotated_back, "the early O-A reads an input already rotated back"
         g, r, d = wo_a.shape

@@ -1311,6 +1311,7 @@ class _Attention(nn.Module):
             x_mxfp8=x_mxfp8,
             native_eager=True,
             sm107_ll=self._sm107_ll,
+            sm103_ll=self._sm103_single_request,
             weight_n16_k64=self.w_qkv_n16_k64,
             early_qkv=self._sm103_early_qkv,
         )
@@ -1412,6 +1413,7 @@ class _Attention(nn.Module):
                     q_norm,
                     release_at_exit=ready_rows and not idxq_pack,
                     sm107_ll=self._sm107_ll,
+                    sm103_ll=self._sm103_single_request,
                 ).view(n, self.hl, self.hd)
             if side_q:
                 done.record()
@@ -1469,6 +1471,7 @@ class _Attention(nn.Module):
                 (pos, rope_c.view(-1, 2, self.rd // 2), self.index_hd),
                 idx_norm,
                 sm107_ll=self._sm107_ll,
+                sm103_ll=self._sm103_single_request,
                 rope_ready=self._positions_final(ctx),
             ).view(n, self.index_heads, self.index_hd)
         if side is not None and full:
@@ -1642,6 +1645,7 @@ class _Attention(nn.Module):
                 att.view(n, -1), pos, rope_q, self.o_a_w, self.o_a_sf, rotated_back=o_rope,
                 sm107_ll=self._sm107_ll, early_oa=rotate_oa and self._sm103_early_oa,
                 oa_default_occupancy=rotate_oa and self._oa_default_occupancy,
+                sm103_ll=self._sm103_single_request,
             )  # fmt: skip
             return hc_ob_unprojected(latent, self.wo_b, self.wo_b_s)
         # inverse RoPE + grouped o_a + o_b: the low-M pair over a bf16 latent at decode sizes, else over an MXFP8 latent

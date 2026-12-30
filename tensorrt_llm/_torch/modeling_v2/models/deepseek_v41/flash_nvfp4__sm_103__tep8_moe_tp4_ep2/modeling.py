@@ -413,6 +413,8 @@ class _Engram(nn.Module):
         self.hash_index = hash_index
         # the decode WKV shard as one low-M launch (`_WKV_WHOLE_LOWM_BYTES`)
         self.whole_wkv = whole_wkv
+        # the SM103 one-request decode: its low-M launches take the swapped two-tile form (set at load)
+        self.sm103_ll = False
         self.hc = cfg.hc_mult
         self.dim = cfg.hidden_size
         self.head_dim = cfg.engram_head_dim
@@ -559,12 +561,19 @@ class _Engram(nn.Module):
         with torch.cuda.stream(stream):
             if self.whole_wkv:
                 kv = csa2_mxfp8_linear(
-                    emb, *self.wkv_q[0], self.alpha, lowm_max_weight_bytes=_WKV_WHOLE_LOWM_BYTES
+                    emb,
+                    *self.wkv_q[0],
+                    self.alpha,
+                    lowm_max_weight_bytes=_WKV_WHOLE_LOWM_BYTES,
+                    sm103_ll=self.sm103_ll,
                 )
             else:
                 # the shard in two parts: each fits the low-M kernel's weight cap (exact bf16-activation products)
                 kv = torch.cat(
-                    [csa2_mxfp8_linear(emb, w, ws, wsw, self.alpha) for w, ws, wsw in self.wkv_q],
+                    [
+                        csa2_mxfp8_linear(emb, w, ws, wsw, self.alpha, sm103_ll=self.sm103_ll)
+                        for w, ws, wsw in self.wkv_q
+                    ],
                     dim=1,
                 )
             done.record()
@@ -584,7 +593,11 @@ class _Engram(nn.Module):
     def project_whole(self, emb: torch.Tensor) -> torch.Tensor:
         """This rank's WKV columns `[n, out / tp]` of the gathered lookup `emb` in one launch, on the current stream."""
         return csa2_mxfp8_linear(
-            emb, *self.wkv_whole, self.alpha, lowm_max_weight_bytes=_WKV_WHOLE_LOWM_BYTES
+            emb,
+            *self.wkv_whole,
+            self.alpha,
+            lowm_max_weight_bytes=_WKV_WHOLE_LOWM_BYTES,
+            sm103_ll=self.sm103_ll,
         )
 
     def forward_precomputed(
@@ -625,7 +638,14 @@ class _Engram(nn.Module):
         """x [n, hc, d]; ids [n, cols] -> x + gate * value. Every rank holds the same tokens (attention TP): the
         shards' partial lookups are summed over the group."""
         emb = engine_allreduce(self.allreduce, self._lookup(ids))
-        kv = csa2_mxfp8_linear(emb.flatten(-2), self.wkv, self.wkv_s, self.wkv_sw, self.wkv_alpha)
+        kv = csa2_mxfp8_linear(
+            emb.flatten(-2),
+            self.wkv,
+            self.wkv_s,
+            self.wkv_sw,
+            self.wkv_alpha,
+            sm103_ll=self.sm103_ll,
+        )
         # stock's gate at every step size (`engram_gate` with the cached norm product, the residual added in fp32), as
         # the precomputed path: the family's two-norm Triton gate reduces in another order (bf16 ulps on a few rows)
         return engram_gate_fused(
@@ -1162,6 +1182,8 @@ class _Layer(nn.Module):
         if self._engram_entry:
             engram_gate_collapse_norm.prepare(self.moe.gate_bias.device)
         self.moe.post_load(sm103, tp16_ll_decode)
+        if self.engram is not None:
+            self.engram.sm103_ll = sm103 and single_request_generation
         self.attn.post_load(
             dd_cluster16,
             sm103,

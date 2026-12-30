@@ -243,6 +243,7 @@ def test_o_a_lowm_cells(cell, certifying):  # noqa: F811
             wo_a_scale,
             rotated_back=rotated_back,
             sm107_ll=s.get("ll", False),
+            sm103_ll=s.get("sm103_ll", False),
             **forms,
         )
         if forms["early_oa"]:
