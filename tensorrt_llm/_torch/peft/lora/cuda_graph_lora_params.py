@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 from collections import namedtuple
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -240,10 +242,6 @@ class CudaGraphLoraParams:
             token_sorted_ids = sorted_indices
 
         num_tokens = actual_batch_size * tokens_per_seq
-        self.sorted_ids = self.persistent_sorted_ids
-        sorted_ids_host = self.sorted_ids_host[:num_tokens]
-        sorted_ids_host.copy_(token_sorted_ids)
-        self.sorted_ids[:num_tokens].copy_(sorted_ids_host, non_blocking=True)
 
         # Populate token_to_slot for the routed-expert MoE LoRA path. Each
         # sequence contributes tokens_per_seq tokens carrying its slot id.
@@ -253,10 +251,18 @@ class CudaGraphLoraParams:
             token_slots = slot_ids_t.repeat_interleave(tokens_per_seq)
         else:
             token_slots = slot_ids_t
-        self.token_to_slot_host[:num_tokens].copy_(token_slots)
+        token_to_slot_view = self.token_to_slot_host[:num_tokens]
+        if not torch.equal(token_to_slot_view, token_slots):
+            self._wait_for_moe_slot_reads()
+            token_to_slot_view.copy_(token_slots)
         # Padding region is zeroed once at construction; leave it untouched so
         # the address arithmetic in the C++ op never reads stale slot ids past
         # the active num_tokens.
+
+        self.sorted_ids = self.persistent_sorted_ids
+        sorted_ids_host = self.sorted_ids_host[:num_tokens]
+        sorted_ids_host.copy_(token_sorted_ids)
+        self.sorted_ids[:num_tokens].copy_(sorted_ids_host, non_blocking=True)
 
     def update_weight_pointers(
         self,
@@ -284,6 +290,9 @@ class CudaGraphLoraParams:
             for layer_param in self.layer_params.values():
                 layer_param.h_b_ptrs[:, slot_id] = 0
                 layer_param.h_b_prime_ptrs[:, slot_id] = 0
+
+        if self._moe_slot_cache:
+            self._wait_for_moe_slot_reads()
 
         for slot_id in range(self.max_lora_size):
             task_id = slot_to_task_mapping[slot_id]
@@ -331,14 +340,29 @@ class CudaGraphLoraParams:
             layer_param.d_b_ptrs.copy_(layer_param.h_b_ptrs, non_blocking=True)
             layer_param.d_b_prime_ptrs.copy_(layer_param.h_b_prime_ptrs, non_blocking=True)
 
-        # The routed-expert MoE LoRA path reads its slot rank and weight-pointer
-        # tables from pinned buffers that get_moe_slot_inputs caches for stable
-        # addresses but only refreshes during graph capture. The captured H2D
-        # copy reads them by address at replay, so refresh them in place here;
-        # otherwise the ranks update but the pointers stay stale and an active
-        # (rank>0) slot dereferences a stale/null pointer at replay.
+        # Captured H2D copies read the cached pinned MoE slot tables by fixed
+        # host address during graph replay. Refresh them in place after the
+        # stream fence above completes.
         for layer_idx, module_id in list(self._moe_slot_cache):
             self._refresh_moe_slot_cache(layer_idx, module_id)
+
+    def _wait_for_moe_slot_reads(self) -> None:
+        """Wait for in-flight CUDA stream work before updating pinned MoE tables.
+
+        Captured CUDA graphs read `token_to_slot_host` and cached MoE slot
+        tables by fixed host address during replay. Synchronize the current
+        CUDA stream on this instance's device before modifying those buffers in
+        place.
+        """
+        if not self._moe_slot_cache or not torch.cuda.is_available():
+            return
+        device = torch.device(self.device)
+        if device.type != "cuda":
+            return
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                return
+            torch.cuda.current_stream(device).synchronize()
 
     def _moe_slot_entry(
         self, layer_idx: int, module_id: int

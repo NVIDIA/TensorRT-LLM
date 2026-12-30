@@ -404,3 +404,279 @@ def test_extract_rejects_a_layer_with_only_one_of_fc1_fc2():
         CutlassMoELoraMixin._extract_moe_lora_tensors_cuda_graph(
             _ExtractStub(0), {"cuda_graph_params": fc1_only, "num_seqs": 1}
         )
+
+
+def _make_moe_task_configs(
+    layer_idx: int,
+    module_ids: tuple[int, ...],
+    rank: int,
+    slot: int,
+    ptr_bias: int = 0,
+) -> list[SimpleNamespace]:
+    return [
+        SimpleNamespace(
+            layer_id=layer_idx,
+            module_id=module_id,
+            adapter_size=rank,
+            weights_in_pointer=_fake_ptr(module_id, slot, 0) + ptr_bias,
+            weights_out_pointer=_fake_ptr(module_id, slot, 1) + ptr_bias,
+        )
+        for module_id in module_ids
+    ]
+
+
+@requires_cuda
+@pytest.mark.parametrize("use_side_stream", [False, True])
+def test_update_weight_pointers_waits_for_in_flight_cuda_graph_replay(
+    use_side_stream: bool,
+):
+    """Overlapped `update_weight_pointers` must wait for in-flight replay reads.
+
+    Captured MoE LoRA H2D copies read pinned `_moe_slot_cache` tables after
+    `record_input_copy()`. Step t+1 mutating them immediately after an input-copy
+    event must not corrupt step t's replay.
+    """
+    device = torch.device("cuda:0")
+    params, _, module_ids = _make_params(max_lora_size=2, max_rank=16, max_batch_size=4)
+    mid = int(LoraModuleType.MOE_H_TO_4H)
+
+    task_a, task_b = 101, 202
+    peft_a = {task_a: _make_moe_task_configs(0, module_ids, rank=16, slot=0, ptr_bias=0x10)}
+    peft_b = {task_b: _make_moe_task_configs(0, module_ids, rank=8, slot=0, ptr_bias=0x20)}
+    expected_a = (16, _fake_ptr(mid, 0, 0) + 0x10, _fake_ptr(mid, 0, 1) + 0x10)
+    expected_b = (8, _fake_ptr(mid, 0, 0) + 0x20, _fake_ptr(mid, 0, 1) + 0x20)
+
+    params.update_weight_pointers(peft_a, (task_a, None))
+    out = params.get_moe_slot_inputs(layer_idx=0, module_id=mid)
+    assert out is not None
+    ranks_host, packed_host = out
+    assert ranks_host.is_pinned() and packed_host.is_pinned()
+
+    a = torch.randn((2048, 2048), device=device, dtype=torch.float16)
+    b = torch.randn((2048, 2048), device=device, dtype=torch.float16)
+    c = torch.empty((2048, 2048), device=device, dtype=torch.float16)
+    d_ranks = torch.zeros_like(ranks_host, device=device)
+    d_packed = torch.zeros_like(packed_host, device=device)
+
+    cap_stream = torch.cuda.Stream(device=device)
+    cap_stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(cap_stream):
+        for _ in range(3):
+            torch.matmul(a, b, out=c)
+            d_ranks.copy_(ranks_host, non_blocking=True)
+            d_packed.copy_(packed_host, non_blocking=True)
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=cap_stream):
+        for _ in range(16):
+            torch.matmul(a, b, out=c)
+        d_ranks.copy_(ranks_host, non_blocking=True)
+        d_packed.copy_(packed_host, non_blocking=True)
+    torch.cuda.synchronize(device)
+
+    exec_stream = (
+        torch.cuda.Stream(device=device) if use_side_stream else torch.cuda.current_stream(device)
+    )
+    input_copy_event = torch.cuda.Event()
+
+    with torch.cuda.stream(exec_stream):
+        for trial in range(6):
+            # Step t prepares Adapter A, records input_copy_event, and launches replay.
+            params.update_weight_pointers(peft_a, (task_a, None))
+            input_copy_event.record(exec_stream)
+            graph.replay()
+
+            # Step t+1 waits only on input_copy_event and immediately updates slots.
+            input_copy_event.synchronize()
+            if trial % 2 == 0:
+                params.update_weight_pointers(peft_b, (task_b, None))
+                expected_next = expected_b
+            else:
+                params.update_weight_pointers({}, (None, None))
+                expected_next = (0, 0, 0)
+
+            exec_stream.synchronize()
+            got_t = (
+                int(d_ranks[0].item()),
+                int(d_packed[0, 0].item()),
+                int(d_packed[0, 1].item()),
+            )
+            assert got_t == expected_a, f"trial {trial}: step t saw {got_t}, expected {expected_a}"
+
+            # Step t+1 replay must observe step t+1's updated table.
+            graph.replay()
+            exec_stream.synchronize()
+            got_next = (
+                int(d_ranks[0].item()),
+                int(d_packed[0, 0].item()),
+                int(d_packed[0, 1].item()),
+            )
+            assert got_next == expected_next, (
+                f"trial {trial}: step t+1 saw {got_next}, expected {expected_next}"
+            )
+
+
+@requires_cuda
+def test_update_sorted_indices_waits_for_in_flight_cuda_graph_replay():
+    """Overlapped `update_sorted_indices` must wait before mutating `token_to_slot_host`."""
+    device = torch.device("cuda:0")
+    params, key, module_ids = _make_params(max_lora_size=2, max_rank=8, max_batch_size=4)
+    _populate_pointers(params, key, module_ids, rank=8)
+    assert params.get_moe_slot_inputs(layer_idx=0, module_id=module_ids[0]) is not None
+
+    slots_a = [0, 1, 0, 1]
+    slots_b = [1, 0, 1, 0]
+    params.update_sorted_indices(slots_a)
+    token_to_slot_host = params.token_to_slot_host[:4]
+    assert token_to_slot_host.is_pinned()
+
+    a = torch.randn((2048, 2048), device=device, dtype=torch.float16)
+    b = torch.randn((2048, 2048), device=device, dtype=torch.float16)
+    c = torch.empty((2048, 2048), device=device, dtype=torch.float16)
+    d_t2s = torch.zeros_like(token_to_slot_host, device=device)
+
+    cap_stream = torch.cuda.Stream(device=device)
+    cap_stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(cap_stream):
+        for _ in range(3):
+            torch.matmul(a, b, out=c)
+            d_t2s.copy_(token_to_slot_host, non_blocking=True)
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=cap_stream):
+        for _ in range(16):
+            torch.matmul(a, b, out=c)
+        d_t2s.copy_(token_to_slot_host, non_blocking=True)
+    torch.cuda.synchronize(device)
+
+    input_copy_event = torch.cuda.Event()
+    for trial in range(6):
+        params.update_sorted_indices(slots_a)
+        input_copy_event.record(torch.cuda.current_stream(device))
+        graph.replay()
+
+        input_copy_event.synchronize()
+        params.update_sorted_indices(slots_b)
+
+        torch.cuda.synchronize(device)
+        assert d_t2s.cpu().tolist() == slots_a, f"trial {trial}: step t token_to_slot corrupted"
+
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert d_t2s.cpu().tolist() == slots_b, f"trial {trial}: step t+1 token_to_slot mismatch"
+
+    # Steady-state calls with unchanged slot routing must not synchronize the stream.
+    with patch.object(
+        torch.cuda.Stream,
+        "synchronize",
+        side_effect=AssertionError("unexpected stream sync on unchanged token_to_slot"),
+    ):
+        params.update_sorted_indices(slots_b)
+
+
+@requires_cuda
+def test_refresh_moe_slot_cache_masks_partial_null_pointers_without_allocations():
+    """Slots with either null A or null B pointer mask rank to zero without CUDA allocations."""
+    rank = 8
+    mid = int(LoraModuleType.MOE_H_TO_4H)
+    params, _, _ = _make_params(max_lora_size=4, max_rank=rank, max_batch_size=4)
+    out = params.get_moe_slot_inputs(layer_idx=0, module_id=mid)
+    assert out is not None
+    ranks, packed = out
+    ranks_ptr, packed_ptr = ranks.data_ptr(), packed.data_ptr()
+
+    peft_table = {
+        1: [
+            SimpleNamespace(
+                layer_id=0,
+                module_id=mid,
+                adapter_size=rank,
+                weights_in_pointer=_fake_ptr(mid, 0, 0),
+                weights_out_pointer=_fake_ptr(mid, 0, 1),
+            )
+        ],
+        2: [
+            SimpleNamespace(
+                layer_id=0,
+                module_id=mid,
+                adapter_size=rank,
+                weights_in_pointer=_fake_ptr(mid, 1, 0),
+                weights_out_pointer=0,
+            )
+        ],
+        3: [
+            SimpleNamespace(
+                layer_id=0,
+                module_id=mid,
+                adapter_size=rank,
+                weights_in_pointer=0,
+                weights_out_pointer=_fake_ptr(mid, 2, 1),
+            )
+        ],
+    }
+    mapping = (1, 2, 3, None)
+
+    # Warm up once before measuring steady-state CUDA allocations.
+    params.update_weight_pointers(peft_table, mapping)
+    torch.cuda.synchronize()
+    allocs_before = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+    mem_before = torch.cuda.memory_allocated()
+
+    for _ in range(5):
+        params.update_weight_pointers(peft_table, mapping)
+
+    torch.cuda.synchronize()
+    assert ranks.data_ptr() == ranks_ptr
+    assert packed.data_ptr() == packed_ptr
+    assert ranks.tolist() == [rank, 0, 0, 0]
+    assert packed[0, 0].item() == _fake_ptr(mid, 0, 0)
+    assert packed[0, 1].item() == _fake_ptr(mid, 0, 1)
+    assert packed[1, 0].item() == _fake_ptr(mid, 1, 0)
+    assert packed[1, 1].item() == 0
+    assert packed[2, 0].item() == 0
+    assert packed[2, 1].item() == _fake_ptr(mid, 2, 1)
+    assert packed[3].tolist() == [0, 0, 0]
+    assert torch.cuda.memory_allocated() == mem_before
+    assert torch.cuda.memory_stats().get("allocation.all.allocated", 0) == allocs_before
+
+
+@requires_cuda
+def test_non_moe_lora_updates_skip_stream_sync():
+    """Dense LoRA instances without MoE slot caches must not synchronize the stream."""
+    params, _, module_ids = _make_params(max_lora_size=2, max_rank=8, max_batch_size=2)
+    peft_table = {1: _make_moe_task_configs(0, module_ids, rank=8, slot=0)}
+
+    with patch.object(
+        torch.cuda.Stream,
+        "synchronize",
+        side_effect=AssertionError("unexpected stream sync without MoE slot cache"),
+    ):
+        params.update_sorted_indices([0, 1])
+        params.update_weight_pointers(peft_table, (1, None))
+
+
+@requires_cuda
+def test_wait_for_moe_slot_reads_is_noop_during_graph_capture():
+    """Calling `_wait_for_moe_slot_reads` during active capture must not error."""
+    device = torch.device("cuda:0")
+    params, key, module_ids = _make_params(max_lora_size=2, max_rank=8, max_batch_size=2)
+    _populate_pointers(params, key, module_ids, rank=8)
+    assert params.get_moe_slot_inputs(layer_idx=0, module_id=module_ids[0]) is not None
+
+    cap_stream = torch.cuda.Stream(device=device)
+    cap_stream.wait_stream(torch.cuda.current_stream(device))
+    buf = torch.zeros(4, device=device)
+    with torch.cuda.stream(cap_stream):
+        buf.add_(1)
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=cap_stream):
+        buf.add_(1)
+        params._wait_for_moe_slot_reads()
+    torch.cuda.synchronize(device)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert buf.tolist() == [2.0, 2.0, 2.0, 2.0]
