@@ -69,9 +69,19 @@ slurm_setup_runtime_env() {
         containerLDLibPath="$containerPipLLMLibPath:$containerLDLibPath"
         containerLDLibPath="${containerLDLibPath%:}"
     fi
-    if [[ -d "${containerPipLLMLibPath}/ucx" && ":$containerLDLibPath:" != *":${containerPipLLMLibPath}/ucx:"* ]]; then
-        containerLDLibPath="${containerPipLLMLibPath}/ucx:$containerLDLibPath"
-        containerLDLibPath="${containerLDLibPath%:}"
+    local imageUcxLibPath="/usr/local/ucx/lib"
+    local imageNixlPluginDir="/opt/nvidia/nvda_nixl/lib/$(uname -m)-linux-gnu/plugins"
+    local imageUcxModuleDir="$imageUcxLibPath/ucx"
+    local wheelUcxLibPath="${containerPipLLMLibPath}/ucx"
+    # Use the UCX installation that the image builds NIXL against.
+    if [[ -d "$imageNixlPluginDir" && -d "$imageUcxModuleDir" ]]; then
+        if [[ ":$containerLDLibPath:" != ":$imageUcxLibPath:"* ]]; then
+            containerLDLibPath="$imageUcxLibPath${containerLDLibPath:+:$containerLDLibPath}"
+        fi
+        export UCX_MODULE_DIR="$imageUcxModuleDir"
+        echo "Using image UCX for NIXL: $imageUcxLibPath"
+    elif [[ -d "$wheelUcxLibPath" && ":$containerLDLibPath:" != *":$wheelUcxLibPath:"* ]]; then
+        containerLDLibPath="$wheelUcxLibPath${containerLDLibPath:+:$containerLDLibPath}"
     fi
     export LD_LIBRARY_PATH=$containerLDLibPath
 
