@@ -315,6 +315,16 @@ public:
         TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> const& pages,
         std::optional<LocalityDomainId> dstLocalityDomainId = std::nullopt);
 
+    //! Update the disk tier's host reserve fraction (must be in [0.0, 0.5]) for subsequent
+    //! maintainHostReserve() calls. No-op when no disk tier is configured or lock-step disk I/O
+    //! is active.
+    void setDiskHostReserveFraction(float fraction);
+
+    //! Update the disk tier's pending-write byte cap (must be >= 1 GiB) for subsequent
+    //! maintainHostReserve() calls. No-op when no disk tier is configured or lock-step disk I/O
+    //! is active.
+    void setDiskMaxPendingWriteBytes(size_t maxPendingBytes);
+
     // ---- Query helpers -----------------------------------------------------
 
     LifeCycleRegistry const& lifeCycles() const noexcept

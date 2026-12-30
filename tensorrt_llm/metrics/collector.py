@@ -409,6 +409,36 @@ class PrometheusExposure:
                 "to host by the prefetch mechanism. "
                 "Resets only when the serving process restarts."),
             labelnames=iteration_labelnames)
+        # V2 disk host-reserve calibration gauges, from iteration stats' iterDiskCalib.
+        self.kv_disk_host_reserve_fraction = Gauge(
+            name=self.metric_prefix + "kv_disk_host_reserve_fraction",
+            documentation=(
+                "Effective fraction of host KV cache slots reserved for "
+                "background eviction to the disk tier; refreshes on records "
+                "that fetch KV iteration stats "
+                "(kv_cache_config.iteration_stats_interval)"),
+            labelnames=iteration_labelnames)
+        self.kv_disk_onboard_reserve_share = Gauge(
+            name=self.metric_prefix + "kv_disk_onboard_reserve_share",
+            documentation=(
+                "Fraction of host reserve headroom budgeted for concurrent "
+                "disk-to-host context onboarding; refreshes on records that "
+                "fetch KV iteration stats "
+                "(kv_cache_config.iteration_stats_interval)"),
+            labelnames=iteration_labelnames)
+        self.kv_disk_host_immediate_free_bytes = Gauge(
+            name=self.metric_prefix + "kv_disk_host_immediate_free_bytes",
+            documentation=(
+                "Immediately free (unallocated) host KV cache bytes sampled "
+                "for disk-reserve calibration; refreshes on records that fetch "
+                "KV iteration stats "
+                "(kv_cache_config.iteration_stats_interval)"),
+            labelnames=iteration_labelnames)
+        self._disk_calib_gauges = (
+            ("hostReserveFraction", self.kv_disk_host_reserve_fraction),
+            ("onboardReserveShare", self.kv_disk_onboard_reserve_share),
+            ("hostImmediateFreeBytes", self.kv_disk_host_immediate_free_bytes),
+        )
         self.kv_cache_alignment_forfeited_connector_tokens_total = Counter(
             name=self.metric_prefix +
             "kv_cache_alignment_forfeited_connector_tokens_total",
@@ -1663,6 +1693,13 @@ class PrometheusExposure:
                             ifb_stats["numDeferredGenReceives"],
                             labels=rank_labels)
 
+    def _log_disk_calib_stats(self, disk_calib: Mapping,
+                              rank_labels: Dict[str, str]) -> None:
+        """Log one rank's KV cache disk-reserve calibration gauges."""
+        for key, gauge in self._disk_calib_gauges:
+            if key in disk_calib:
+                self._log_gauge(gauge, disk_calib[key], labels=rank_labels)
+
     def _log_kv_movement_window(self, iteration_stats: Mapping,
                                 rank_labels: dict) -> None:
         if not isinstance(
@@ -1881,6 +1918,8 @@ class PrometheusExposure:
         if disk_prefetch_blocks > 0:
             self._log_counter(self.kv_cache_disk_prefetch_blocks_total,
                               rank_labels, disk_prefetch_blocks)
+        if disk_calib := iteration_stats.get("iterDiskCalib"):
+            self._log_disk_calib_stats(disk_calib, rank_labels)
 
         self._log_cached_tokens_by_level(
             iteration_stats.get("iterCachedTokensByLevel"),

@@ -4771,6 +4771,41 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
     return diskBlocksMigrated;
 }
 
+void StorageManager::setDiskHostReserveFraction(float fraction)
+{
+    TLLM_CHECK_WITH_INFO(fraction >= 0.0F && fraction <= 0.5F,
+        "Disk host reserve fraction must be in [0.0, 0.5], got %f", static_cast<double>(fraction));
+    if (!mHasDiskLevel || mLockStepDiskIo)
+    {
+        return;
+    }
+    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+    {
+        if (cacheTier(level) == CacheTier::DISK)
+        {
+            mHostReserveFractionAt.at(level) = fraction;
+        }
+    }
+}
+
+void StorageManager::setDiskMaxPendingWriteBytes(size_t maxPendingBytes)
+{
+    constexpr size_t kMinDiskMaxPendingWriteBytes = size_t{1} << 30;
+    TLLM_CHECK_WITH_INFO(maxPendingBytes >= kMinDiskMaxPendingWriteBytes,
+        "Disk max pending write bytes must be >= %zu (1 GiB), got %zu", kMinDiskMaxPendingWriteBytes, maxPendingBytes);
+    if (!mHasDiskLevel || mLockStepDiskIo)
+    {
+        return;
+    }
+    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+    {
+        if (cacheTier(level) == CacheTier::DISK)
+        {
+            mMaxPendingWriteBytesAt.at(level) = maxPendingBytes;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Query helpers
 // ---------------------------------------------------------------------------

@@ -22,7 +22,10 @@ import pytest
 from prometheus_client import REGISTRY
 
 from tensorrt_llm._torch.pyexecutor.iteration_stats import IterationStatsRecord
-from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
+from tensorrt_llm._torch.pyexecutor.kv_cache_stats import (
+    DiskCalibIterationStats,
+    KVCacheV2IterationStatsReport,
+)
 from tensorrt_llm.bindings.executor import IterationStats
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.collector import MAX_SPEC_DECODE_POSITION_LABELS, MetricsCollector
@@ -2184,3 +2187,31 @@ def test_worker_conversation_overflow_preserves_refresh_and_recovers(collector, 
         assert scrape(
             "conversation_tracking_overflow_total", dp_rank=2, window="10m", reason=limit
         ) == [1]
+
+
+def test_kv_disk_calib_gauges(collector, scrape):
+    """Disk-reserve calibration gauges round-trip through iteration stats and omit when absent."""
+    empty_report = KVCacheV2IterationStatsReport(by_window_size={}, by_pool_group={})
+    empty_record = IterationStatsRecord(
+        IterationStats(), kv_iteration_stats=empty_report, attention_dp_rank=0
+    )
+    assert "iterDiskCalib" not in empty_record.to_dict()
+    collector.log_iteration_stats(empty_record.to_dict())
+    assert not scrape("kv_disk_host_reserve_fraction")
+    assert not scrape("kv_disk_onboard_reserve_share")
+    assert not scrape("kv_disk_host_immediate_free_bytes")
+
+    report = KVCacheV2IterationStatsReport(
+        by_window_size={},
+        by_pool_group={},
+        disk_calib_stats=DiskCalibIterationStats(
+            host_reserve_fraction=0.14,
+            onboard_reserve_share=0.42,
+            host_immediate_free_bytes=12 << 30,
+        ),
+    )
+    record = IterationStatsRecord(IterationStats(), kv_iteration_stats=report, attention_dp_rank=1)
+    collector.log_iteration_stats(record.to_dict())
+    assert scrape("kv_disk_host_reserve_fraction", dp_rank=1) == [pytest.approx(0.14)]
+    assert scrape("kv_disk_onboard_reserve_share", dp_rank=1) == [pytest.approx(0.42)]
+    assert scrape("kv_disk_host_immediate_free_bytes", dp_rank=1) == [float(12 << 30)]

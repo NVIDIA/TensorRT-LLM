@@ -1684,6 +1684,20 @@ int64_t KvCacheManager::getAndResetIterationDiskPrefetchBlocks()
     return numBlocks;
 }
 
+void KvCacheManager::setDiskHostReserveFraction(float fraction)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    mStorage->setDiskHostReserveFraction(fraction);
+}
+
+void KvCacheManager::setDiskMaxPendingWriteBytes(size_t maxPendingBytes)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    mStorage->setDiskMaxPendingWriteBytes(maxPendingBytes);
+}
+
 void KvCacheManager::commitCachedTokensByLevel(CountsByLevel const& counts)
 {
     TLLM_CHECK_DEBUG(std::all_of(counts.begin(), counts.end(), [](int64_t count) { return count >= 0; }));

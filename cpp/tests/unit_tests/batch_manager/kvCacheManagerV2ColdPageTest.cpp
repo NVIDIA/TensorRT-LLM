@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -2218,6 +2219,142 @@ TEST(KvCacheManagerV2ColdPageTest, BestEffortsExpandClampsToMaxQuota)
         // Repeating once capped makes no further progress and returns false without throwing.
         EXPECT_FALSE(manager->resize(kHotLevel, size_t{256} << 20, /*bestEfforts=*/true));
         EXPECT_EQ(storage.getStatistics(kHotLevel, hotPg).total, expandedSlots);
+    }
+}
+
+TEST(KvCacheManagerV2ColdPageTest, SetHostReserveFractionRuntimeUpdate)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    FuncGuard streamGuard([&] { cudaStreamDestroy(stream); });
+
+    constexpr CacheLevel kHostLevel{1};
+    RequestIdType nextCacheId{1};
+
+    auto commitAndEvictToHost = [&](std::shared_ptr<KvCacheManager> const& manager, LifeCycleId lifeCycle,
+                                    int numBlocks, int firstToken, std::vector<TokenIdExt>& tokens)
+    {
+        tokens.clear();
+        int const numTokens = numBlocks * 4;
+        for (int i = 0; i < numTokens; ++i)
+        {
+            tokens.emplace_back(TokenId{firstToken + i});
+        }
+        TokenSpan const tokenSpan{tokens.data(), numTokens};
+
+        auto source = manager->createKvCache({}, {}, nextCacheId++);
+        ASSERT_TRUE(source->resume(reinterpret_cast<CUstream>(stream)));
+        ASSERT_TRUE(source->resize(numTokens));
+        source->commit(tokenSpan);
+        source->close();
+
+        auto const apiLock = manager->lockExclusive();
+        auto& storage = manager->storage();
+        auto const hotGroup = storage.getPoolGroupIndex(kHotLevel, lifeCycle);
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage.numPoolGroups(kHotLevel), SlotCount{0});
+        goals[hotGroup] = storage.getStatistics(kHotLevel, hotGroup).total;
+        storage.prepareFreeSlots(kHotLevel, goals);
+    };
+
+    // 1. Dynamic runtime updates take effect on maintainHostReserve() and validate argument ranges.
+    {
+        auto config = makeConfig();
+        config.cacheTiers.emplace_back(HostCacheTierConfig{4 << 20});
+        DiskCacheTierConfig disk{4 << 20, "/tmp"};
+        disk.numIoThreads = 4;
+        disk.hostReserveFraction = 0.0F;
+        config.cacheTiers.emplace_back(std::move(disk));
+
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        FuncGuard shutdownGuard([&] { manager->shutdown(); });
+
+        // Range validation on host reserve fraction [0.0, 0.5] and max pending write bytes >= 1 GiB.
+        EXPECT_THROW(manager->setDiskHostReserveFraction(-0.01F), TllmException);
+        EXPECT_THROW(manager->setDiskHostReserveFraction(0.51F), TllmException);
+        EXPECT_THROW(manager->setDiskHostReserveFraction(std::numeric_limits<float>::quiet_NaN()), TllmException);
+        EXPECT_THROW(manager->setDiskHostReserveFraction(std::numeric_limits<float>::infinity()), TllmException);
+        EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.0F));
+        EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.5F));
+        EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.0F));
+
+        EXPECT_THROW(manager->setDiskMaxPendingWriteBytes(0), TllmException);
+        EXPECT_THROW(manager->setDiskMaxPendingWriteBytes((size_t{1} << 30) - 1), TllmException);
+        EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{1} << 30));
+        EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{16} << 30));
+
+        auto const lifeCycle = manager->getLayerGroupId(LayerId{0});
+        auto& storage = manager->storage();
+        auto const hostGroup = storage.getPoolGroupIndex(kHostLevel, lifeCycle);
+        auto const hostSlots = storage.getStatistics(kHostLevel, hostGroup).total;
+        auto const targetReserve = static_cast<SlotCount>(std::ceil(static_cast<double>(hostSlots) * 0.5));
+        int const numBlocks = static_cast<int>(hostSlots * 3 / 4);
+        ASSERT_GT(numBlocks, 0);
+
+        std::vector<TokenIdExt> tokens;
+        commitAndEvictToHost(manager, lifeCycle, numBlocks, /*firstToken=*/0, tokens);
+        ASSERT_LT(storage.getStatistics(kHostLevel, hostGroup).free, targetReserve);
+
+        // With reserve fraction at 0.0, maintainHostReserve() is a no-op.
+        EXPECT_EQ(manager->maintainHostReserve(), 0U);
+
+        // Raising reserve fraction at runtime takes effect on the next maintainHostReserve().
+        manager->setDiskHostReserveFraction(0.5F);
+        manager->setDiskMaxPendingWriteBytes(size_t{2} << 30);
+        size_t totalMoved = 0;
+        for (SlotCount i = 0; i < hostSlots && storage.getStatistics(kHostLevel, hostGroup).free < targetReserve; ++i)
+        {
+            totalMoved += manager->maintainHostReserve();
+            auto const apiLock = manager->lockExclusive();
+            storage.flushDiskIo();
+        }
+        EXPECT_GT(totalMoved, 0U);
+        EXPECT_GE(storage.getStatistics(kHostLevel, hostGroup).free, targetReserve);
+        EXPECT_EQ(manager->radixTree().match({}, TokenSpan{tokens.data(), numBlocks * 4}).numTokens, numBlocks * 4);
+
+        // Lowering back to 0.0 disables further reserve eviction.
+        manager->setDiskHostReserveFraction(0.0F);
+        EXPECT_EQ(manager->maintainHostReserve(), 0U);
+    }
+
+    // 2. Lock-step disk I/O keeps runtime setters as no-ops while still enforcing range checks.
+    {
+        auto config = makeConfig();
+        config.cacheTiers.emplace_back(HostCacheTierConfig{4 << 20});
+        DiskCacheTierConfig disk{4 << 20, "/tmp"};
+        disk.numIoThreads = 4;
+        disk.lockStepDiskIo = true;
+        config.cacheTiers.emplace_back(std::move(disk));
+
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        FuncGuard shutdownGuard([&] { manager->shutdown(); });
+
+        EXPECT_THROW(manager->setDiskHostReserveFraction(0.6F), TllmException);
+        EXPECT_THROW(manager->setDiskMaxPendingWriteBytes(size_t{512} << 20), TllmException);
+        EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.5F));
+        EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{2} << 30));
+
+        auto const lifeCycle = manager->getLayerGroupId(LayerId{0});
+        auto const hostGroup = manager->storage().getPoolGroupIndex(kHostLevel, lifeCycle);
+        auto const hostSlots = manager->storage().getStatistics(kHostLevel, hostGroup).total;
+        int const numBlocks = static_cast<int>(hostSlots * 3 / 4);
+        std::vector<TokenIdExt> tokens;
+        commitAndEvictToHost(manager, lifeCycle, numBlocks, /*firstToken=*/10000, tokens);
+
+        EXPECT_EQ(manager->maintainHostReserve(), 0U);
+    }
+
+    // 3. Without a disk tier, valid runtime updates are no-ops and invalid ranges still throw.
+    {
+        auto config = makeConfig();
+        config.cacheTiers.emplace_back(HostCacheTierConfig{4 << 20});
+        auto manager = std::make_shared<KvCacheManager>(std::move(config));
+        FuncGuard shutdownGuard([&] { manager->shutdown(); });
+
+        EXPECT_THROW(manager->setDiskHostReserveFraction(-0.1F), TllmException);
+        EXPECT_THROW(manager->setDiskMaxPendingWriteBytes(1024), TllmException);
+        EXPECT_NO_THROW(manager->setDiskHostReserveFraction(0.25F));
+        EXPECT_NO_THROW(manager->setDiskMaxPendingWriteBytes(size_t{2} << 30));
     }
 }
 

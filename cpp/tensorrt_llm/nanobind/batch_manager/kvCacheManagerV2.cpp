@@ -4027,6 +4027,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("set_gil_fast_path", &kv::KvCacheManager::setGilFastPath, nb::arg("enabled"),
             "Run short calls with the GIL held when the API lock is free (off by default).")
         .def_prop_ro("gil_fast_path", &kv::KvCacheManager::gilFastPath)
+        .def("set_disk_host_reserve_fraction", &kv::KvCacheManager::setDiskHostReserveFraction, nb::arg("fraction"),
+            nb::call_guard<nb::gil_scoped_release>(),
+            "Update the disk tier's host reserve fraction in [0.0, 0.5] for subsequent maintain_host_reserve() calls.")
+        .def("set_disk_max_pending_write_bytes", &kv::KvCacheManager::setDiskMaxPendingWriteBytes,
+            nb::arg("max_pending_bytes"), nb::call_guard<nb::gil_scoped_release>(),
+            "Update the disk tier's pending-write byte cap (>= 1 GiB) for subsequent maintain_host_reserve() calls.")
         .def("get_and_reset_iteration_disk_prefetch_blocks",
             &kv::KvCacheManager::getAndResetIterationDiskPrefetchBlocks, nb::call_guard<nb::gil_scoped_release>())
         .def(
