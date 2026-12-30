@@ -661,6 +661,45 @@ def _build_sparse_attention_config(kind: Optional[str]) -> Any:
     raise ValueError(f"Unknown sparse_attention_kind: {kind}")
 
 
+def _build_llm_args_kwargs(
+    spec: ModelSpec,
+    *,
+    model_path: Path,
+    tp_size: int,
+    ep_size: int,
+    cuda_graph_batch_sizes: list[int],
+    kv_max_tokens: int,
+) -> dict[str, Any]:
+    kv_cfg: dict[str, Any] = {
+        "enable_block_reuse": False,
+        "dtype": spec.kv_cache_dtype,
+        "tokens_per_block": spec.tokens_per_block,
+        "max_tokens": kv_max_tokens,
+    }
+    for k, v in spec.extra_kv_cfg:
+        kv_cfg[k] = v
+
+    llm_args_kwargs: dict[str, Any] = {
+        "model": str(model_path),
+        "trust_remote_code": True,
+        "tensor_parallel_size": tp_size,
+        "moe_expert_parallel_size": ep_size,
+        "max_batch_size": spec.max_batch_size,
+        "max_num_tokens": spec.max_num_tokens,
+        "max_seq_len": spec.max_seq_len,
+        "enable_chunked_prefill": spec.enable_chunked_prefill,
+        "kv_cache_config": kv_cfg,
+        "cuda_graph_config": {"batch_sizes": cuda_graph_batch_sizes}
+        if spec.enable_cuda_graph
+        else None,
+    }
+    if spec.sparse_attention_kind is not None:
+        llm_args_kwargs["sparse_attention_config"] = _build_sparse_attention_config(
+            spec.sparse_attention_kind
+        )
+    return llm_args_kwargs
+
+
 def _deterministic_prompt(seed_idx: int, length: int, vocab_size: int) -> list[int]:
     """Generate a deterministic, non-trivial prompt token sequence."""
     limit = max(100, min(vocab_size - 1, 50_000))
@@ -906,31 +945,14 @@ def run_pareto_sweep(
     cg_batches = pareto_cuda_graph_batch_sizes(workloads, spec.max_batch_size)
     eff_kv_tokens = kv_max_tokens or spec.default_kv_max_tokens
 
-    kv_cfg: dict[str, Any] = {
-        "enable_block_reuse": False,
-        "dtype": spec.kv_cache_dtype,
-        "tokens_per_block": spec.tokens_per_block,
-        "max_tokens": eff_kv_tokens,
-    }
-    for k, v in spec.extra_kv_cfg:
-        kv_cfg[k] = v
-
-    llm_args_kwargs: dict[str, Any] = {
-        "model": str(resolved_path),
-        "trust_remote_code": True,
-        "tensor_parallel_size": eff_tp,
-        "moe_expert_parallel_size": eff_ep,
-        "max_batch_size": spec.max_batch_size,
-        "max_num_tokens": spec.max_num_tokens,
-        "max_seq_len": spec.max_seq_len,
-        "enable_chunked_prefill": spec.enable_chunked_prefill,
-        "kv_cache_config": kv_cfg,
-        "cuda_graph_config": {"batch_sizes": cg_batches} if spec.enable_cuda_graph else None,
-    }
-    if spec.sparse_attention_kind is not None:
-        llm_args_kwargs["sparse_attention_config"] = _build_sparse_attention_config(
-            spec.sparse_attention_kind
-        )
+    llm_args_kwargs = _build_llm_args_kwargs(
+        spec,
+        model_path=resolved_path,
+        tp_size=eff_tp,
+        ep_size=eff_ep,
+        cuda_graph_batch_sizes=cg_batches,
+        kv_max_tokens=eff_kv_tokens,
+    )
     sig = inspect.signature(TorchLlmArgs)
     if "modeling_v2" in sig.parameters:
         llm_args_kwargs["modeling_v2"] = spec.modeling_v2
