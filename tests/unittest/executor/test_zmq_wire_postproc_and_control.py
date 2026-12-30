@@ -3661,12 +3661,15 @@ def test_proxy_stats_finite_snapshot_pagination_and_timeouts(
                 raise TimeoutError("Control RPC GET_ITERATION_STATS timed out")
             if self._fail_on_call == 1 and self._n == 2:
                 return control_pb2.GetIterationStatsResponse(
-                    stats=[stats_pb2.IterationStats(iter=0), stats_pb2.IterationStats(iter=1)],
+                    stats=[
+                        control.iteration_stats_from_native({"iter": 0}),
+                        control.iteration_stats_from_native({"iter": 1}),
+                    ],
                     remaining_count=0,
                 )
             if self._fail_on_call == 2 and self._n == 1:
                 return control_pb2.GetIterationStatsResponse(
-                    stats=[stats_pb2.IterationStats(iter=0)],
+                    stats=[control.iteration_stats_from_native({"iter": 0})],
                     remaining_count=10,
                 )
             return control_pb2.GetIterationStatsResponse(stats=[], remaining_count=0)
