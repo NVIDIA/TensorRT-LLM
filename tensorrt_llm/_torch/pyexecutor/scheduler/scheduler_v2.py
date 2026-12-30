@@ -445,6 +445,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             landed_generation_last: Schedule the running decodes before generation requests
                 whose KV transfer has completed but that have not run a step, in arrival order
                 within each group. With KV prefetch, a late landing then waits for a free slot.
+                ``TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN=1`` takes precedence over this order.
         """
         self.remote_tail_phase: RemoteTailPhase | None = None
         self._remote_tail_context_ids: frozenset[int] = frozenset()
