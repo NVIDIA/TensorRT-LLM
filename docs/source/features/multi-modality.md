@@ -24,7 +24,9 @@ For aggregated OpenEngine requests, encode that object as a JSON string in
 `extra["mm_processor_kwargs"]`.
 For example, `{"images_kwargs": {"do_normalize": false}}` disables image
 normalization if the model supports it. These options affect cache keys.
-For video, the processor selects frames within the limits in `media_io_kwargs`.
+For models with a frame selector, the processor selects video frames within
+the limits in `media_io_kwargs`. These limits do not bound processor memory use.
+Limit or remove `mm_processor_kwargs` from untrusted requests before they reach the server.
 See [OpenEngine media preparation](source:tensorrt_llm/grpc/openengine/README.md#media-preparation)
 for an example and restrictions on separate prefill and decode workers.
 

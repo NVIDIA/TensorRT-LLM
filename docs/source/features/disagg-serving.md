@@ -706,7 +706,7 @@ For every schedule style, set the same video options, including
 Upgrade both roles together because earlier releases ignore
 `--media_io_kwargs` on the OpenEngine route.
 
-OpenEngine rejects nonempty processor options in `extra["mm_processor_kwargs"]` on media prefill.
+OpenEngine rejects nonempty processor options in `extra["mm_processor_kwargs"]` on prefill, including text-only requests.
 Decode with `kv.session` ignores these options even if it reloads the media.
 
 The SMG gRPC route decodes images without options and does not load video or audio.
