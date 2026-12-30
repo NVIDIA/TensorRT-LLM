@@ -1,7 +1,7 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Dense Qwen3.5 and Qwen3.8 block-FP8 prefill on NVIDIA B300
+# Deployment Guide for Qwen3.5-27B and Qwen3.8-27B Block-FP8 Prefill on TensorRT LLM - Blackwell Hardware (B300)
 
 Use this guide for dense 27B checkpoints with 5120 hidden channels, 17408
 intermediate channels and block-scaled FP8 weights. The dense Qwen3.5 model
@@ -10,8 +10,9 @@ uses one B300, tensor parallelism 1, BF16 activations and DeepGEMM.
 
 ## Select the execution path
 
-The reference video workload ran on a 148-SM B300. The table describes runtime
-eligibility. The 152-SM Gate/Up kernel still needs validation on GB300 hardware.
+The reference video workload used Qwen3.8-27B on a 148-SM B300. The table
+describes runtime eligibility. The 152-SM Gate/Up kernel still needs validation
+on GB300 hardware.
 
 | Operation | Runtime requirements for the fused path | Default and control |
 | --- | --- | --- |
