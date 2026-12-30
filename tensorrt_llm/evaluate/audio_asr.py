@@ -30,6 +30,7 @@ from tensorrt_llm.inputs import (
     add_multimodal_placeholders,
 )
 from tensorrt_llm.inputs.content_format import ContentFormat
+from tensorrt_llm.inputs.media_io import _AUDIO_DTYPE
 from tensorrt_llm.inputs.utils import _resolve_content_format, load_audio, resolve_hf_chat_template
 from tensorrt_llm.inputs.utils import apply_chat_template as trtllm_apply_chat_template
 from tensorrt_llm.llmapi import RequestOutput
@@ -346,7 +347,7 @@ def _get_audio_data(audio_value: Any, dataset_path: str) -> Any:
             if Path(resolved_path).exists():
                 return resolved_path
         if audio_value.get("bytes") is not None:
-            return soundfile.read(BytesIO(audio_value["bytes"]), dtype="float32")
+            return soundfile.read(BytesIO(audio_value["bytes"]), dtype=_AUDIO_DTYPE.name)
         if "array" in audio_value and "sampling_rate" in audio_value:
             return audio_value["array"], audio_value["sampling_rate"]
         if path:

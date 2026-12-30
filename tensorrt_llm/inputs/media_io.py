@@ -1956,7 +1956,7 @@ class _BoundedAudioSoundFile(soundfile.SoundFile):
 
 
 def _read_audio_with_limit(source: Any) -> Tuple[np.ndarray, int]:
-    """Decode audio like ``soundfile.read`` with a cap on decoded samples.
+    """Decode audio to float32 with a cap on the number of samples.
 
     A file whose header reports more than ``_MAX_AUDIO_SAMPLES`` samples is
     rejected before any samples are read. For a file of unknown length, the
