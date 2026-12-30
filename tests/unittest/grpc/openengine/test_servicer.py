@@ -381,7 +381,8 @@ def test_disaggregated_params_session_id_must_be_int() -> None:
         oe_disagg.disaggregated_params_from_request(request)
 
 
-def test_prefill_ready_round_trip() -> None:
+@pytest.mark.parametrize("input_kind", ["token_ids", "prompt"])
+def test_prefill_ready_round_trip(input_kind: str) -> None:
     """A context handoff packs into PrefillReady and decodes back identically."""
     params = oe_disagg.DisaggregatedParams(
         request_type="context_only",
@@ -405,7 +406,10 @@ def test_prefill_ready_round_trip() -> None:
     assert session.endpoints[0].port == 5555
 
     follow_up = generation_pb2.GenerateRequest()
-    follow_up.token_ids.ids.extend([10, 20])
+    if input_kind == "prompt":
+        follow_up.prompt = "hello"
+    else:
+        follow_up.token_ids.ids.extend([10, 20])
     follow_up.kv.session.CopyFrom(session)
     decoded = oe_disagg.disaggregated_params_from_request(follow_up)
     assert decoded.request_type == "generation_only"
@@ -414,6 +418,16 @@ def test_prefill_ready_round_trip() -> None:
     assert decoded.ctx_dp_rank == 2
     assert decoded.opaque_state == b"state-bytes"
     assert decoded.first_gen_tokens == [11, 12]
+
+
+def test_text_only_prompt_rejects_media_positions() -> None:
+    request = generation_pb2.GenerateRequest(prompt="hello")
+    request.kv.session.session_id = "99"
+    request.kv.session.attributes_struct.update(
+        {"opaque_state": "c3RhdGU=", "trtllm_text_only": True, "multimodal_positions": "[1]"}
+    )
+    with pytest.raises(ValueError, match="text-only"):
+        oe_disagg.disaggregated_params_from_request(request)
 
 
 def test_prefill_ready_round_trip_multimodal() -> None:
