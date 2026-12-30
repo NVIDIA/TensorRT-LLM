@@ -530,7 +530,7 @@ def _build_tool_strict_guided_decoding_params(
         return None
 
     parser = tool_parser_cls()
-    if (tool_parser_cls.strict_grammar_needs_xgrammar
+    if (tool_parser_cls.tool_grammars_need_xgrammar
             and guided_decoding_backend not in (None, "xgrammar")):
         # This parser's strict grammar is an xgrammar structural tag; other
         # backends reject it in the engine.
@@ -2982,9 +2982,6 @@ class OpenAIServer:
                         # Forced-call path: build the begin-prefix + JSON-schema
                         # guided decoding. The prefix is injected into the
                         # prompt after ``apply_chat_template`` below.
-                        # Grammar parsers compile the tool's schema, which
-                        # can take seconds for nested schemas; keep it off the
-                        # event loop.
                         build_forced = functools.partial(
                             _build_forced_tool_call_decoding,
                             request.tools,
@@ -2992,11 +2989,23 @@ class OpenAIServer:
                             forced_tool_name,
                             guided_decoding_backend=self.generator.args.
                             guided_decoding_backend)
+                        forced_parser_cls = ToolParserFactory.parsers.get(
+                            self.tool_parser.lower())
                         try:
-                            forced_tool_begin_prefix, forced_guided = (
-                                await
-                                asyncio.get_running_loop().run_in_executor(
-                                    self._input_proc_executor, build_forced))
+                            if (forced_parser_cls is not None
+                                    and forced_parser_cls.
+                                    tool_grammars_need_xgrammar):
+                                # The parser compiles the tool's schema, which
+                                # can take seconds for nested schemas; keep it
+                                # off the event loop.
+                                forced_tool_begin_prefix, forced_guided = (
+                                    await
+                                    asyncio.get_running_loop().run_in_executor(
+                                        self._input_proc_executor,
+                                        build_forced))
+                            else:
+                                forced_tool_begin_prefix, forced_guided = (
+                                    build_forced())
                         except ValueError as e:
                             raise InvalidRequestError(message=str(e)) from e
                         sampling_params.guided_decoding = forced_guided
@@ -3024,7 +3033,7 @@ class OpenAIServer:
                              and any(t.function.strict is None
                                      and t.function.parameters
                                      for t in all_tools)) or
-                            (parser_cls.strict_grammar_needs_xgrammar
+                            (parser_cls.tool_grammars_need_xgrammar
                              and any(t.function.strict for t in all_tools))):
                             # Pre-compiling server-default client schemas, or
                             # a parser's own grammar of strict schemas, can

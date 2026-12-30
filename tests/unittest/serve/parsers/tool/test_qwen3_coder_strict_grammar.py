@@ -191,8 +191,8 @@ def test_strict_tools_are_not_constrained_on_llguidance():
 
 def test_only_xml_grammar_parsers_need_xgrammar_for_strict_tools():
     parsers = ToolParserFactory.parsers
-    assert parsers["qwen3_coder"].strict_grammar_needs_xgrammar
-    assert not parsers["kimi_k3"].strict_grammar_needs_xgrammar
+    assert parsers["qwen3_coder"].tool_grammars_need_xgrammar
+    assert not parsers["kimi_k3"].tool_grammars_need_xgrammar
 
 
 def test_constrained_tool_names():

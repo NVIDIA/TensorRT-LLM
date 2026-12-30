@@ -880,7 +880,7 @@ class Qwen3CoderToolParser(BaseToolParser):
         return values
 
     # The XML grammars are xgrammar structural tags.
-    strict_grammar_needs_xgrammar = True
+    tool_grammars_need_xgrammar = True
 
     def supports_structural_tag(self) -> bool:
         return False
