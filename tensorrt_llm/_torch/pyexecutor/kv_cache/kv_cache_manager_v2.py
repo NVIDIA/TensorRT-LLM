@@ -11531,26 +11531,6 @@ class KVCacheManagerV2(BaseResourceManager):
         """Whether this manager admits under GUARANTEED_NO_EVICT."""
         return self._reserves_completion
 
-    def validate_gen_handoff_seat(self) -> None:
-        """Check whether a running decode can safely take priority over a receive."""
-        # Sizing uses a temporary pool. Only the serving pool has the final
-        # reservation policy. A remote-only tier can retire with its donor.
-        if (
-            self.is_estimating_kv_cache
-            or self._reserves_completion
-            or self._reserves_disagg_completion
-            or self._has_durable_tier_below_gpu
-        ):
-            return
-        raise ValueError(
-            "scheduler_config.gen_handoff_seat requires a host or disk KV tier "
-            "or an active generation completion reservation. Otherwise decodes "
-            "and receives can block each other waiting for KV pages. Disable "
-            "gen_handoff_seat or, on supported GPU-only configurations, set "
-            "kv_cache_config.enable_disagg_completion_reservation=true or "
-            "explicitly select GUARANTEED_NO_EVICT."
-        )
-
     def _completion_reservation_blocker(self) -> str | None:
         """Why this layout cannot reserve completion capacity, or None when it can."""
         if self.max_beam_width != 1:

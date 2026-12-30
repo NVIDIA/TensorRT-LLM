@@ -6761,20 +6761,6 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "disables it."),
         status="prototype")
 
-    gen_handoff_seat: bool = Field(
-        default=False,
-        description=(
-            "On a disaggregated generation server (KV cache manager V2, no "
-            "pipeline parallelism, no attention DP, max_batch_size >= 2): a "
-            "forward runs at most max_batch_size - 1 requests, so the last "
-            "seat only takes the next request's KV transfer, which then runs "
-            "beside the decoding requests instead of holding one of their "
-            "places. Decoding requests are scheduled ahead of received ones. "
-            "Requires a host or disk KV tier or an active generation completion "
-            "reservation. Context servers and workers without an explicit "
-            "generation role ignore this option and keep all forward slots."),
-        status="prototype")
-
     gen_init_pause_after_release: bool = Field(
         default=False,
         description=

@@ -6559,19 +6559,6 @@ def create_py_executor_resources(
         logger.warning(
             "scheduler_config.max_gen_init_admissions_per_pass is ignored: it "
             "needs the KV cache manager V2 scheduler")
-    gen_handoff_seat = (scheduler_config is not None
-                        and scheduler_config.gen_handoff_seat)
-    if gen_handoff_seat and not (
-            isinstance(kv_cache_manager, KVCacheManagerV2) and is_disagg
-            and config_utils.configured_disagg_role(llm_args) == "generation"
-            and not mapping.has_pp() and not mapping.enable_attention_dp):
-        logger.warning(
-            "scheduler_config.gen_handoff_seat is ignored: it needs a "
-            "disaggregated server with an explicit generation role "
-            "(--server_role GENERATION), the KV cache manager V2 scheduler, "
-            "no pipeline parallelism and no attention DP. All forward slots "
-            "remain available.")
-        gen_handoff_seat = False
     gen_init_pause_after_release = (
         scheduler_config is not None
         and scheduler_config.gen_init_pause_after_release)
@@ -6683,7 +6670,6 @@ def create_py_executor_resources(
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
             context_chunk_cost_policy=ctx_cost_policy,
-            gen_handoff_seat=gen_handoff_seat,
             gen_init_pause_after_release=gen_init_pause_after_release,
             context_prefetch_hold=context_prefetch_hold,
             context_demote_no_walk=context_demote_no_walk,

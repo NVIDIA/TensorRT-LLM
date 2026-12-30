@@ -1940,7 +1940,6 @@ class PyExecutor:
         self._enable_remote_tail_adp = False
         self._remote_tail_phase = RemoteTailPhase.NONE
         self.active_requests: List[LlmRequest] = []
-        self._configure_decode_drafts(v2)
         self.expected_num_active_requests = 0
         # Buffer for responses staged by rank-divergent paths (disagg transfer
         # completion, ADP error handling). With ADP, _enqueue_responses does a
@@ -2295,9 +2294,7 @@ class PyExecutor:
         # GEN slot preemption (scheduler_config.gen_preemption).
         self._gen_preemption = create_gen_preemption(
             self, getattr(self, "_gen_preemption_settings", None))
-        if v2 is not None and (self._gen_preemption is not None or
-                               (v2.reserves_handoff_seat
-                                and not v2.recover_lost_kv_per_rank)):
+        if v2 is not None and self._gen_preemption is not None:
             self._note_decode_forward = v2.note_decode_forward
         else:
             self._note_decode_forward = None
@@ -2408,6 +2405,7 @@ class PyExecutor:
         if model_hooks.disagg_gen_overlap_prefetch is not None:
             self._configure_overlap_prefetch(
                 model_hooks.disagg_gen_overlap_prefetch)
+        self._configure_decode_drafts(v2)
         # True while the benchmark disagg fill phase is in progress (waiting
         # for all benchmark requests to complete KV transfer before the first
         # forward pass).  Cleared by _check_benchmark_disagg_gate when the
@@ -14387,9 +14385,7 @@ class PyExecutor:
         if (v2 is not None and spec is not None and
             (spec.spec_dec_mode.is_dflash() or spec.spec_dec_mode.is_dspark())):
             self._draft_owner = v2
-            self._retain_displaced_drafts = (
-                v2.reserves_handoff_seat
-                or self.disagg_gen_prefetch_requests > 0)
+            self._retain_displaced_drafts = self.disagg_gen_prefetch_requests > 0
         self._kv_blocked_drafts: dict[int, object] = {}
 
     def _retained_decode_ids(self, output: "SchedulerOutput",

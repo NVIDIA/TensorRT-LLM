@@ -18,7 +18,6 @@ Managers are mocked. Native-prefix tests use real nanobind requests.
 No GPU required.
 """
 
-import random
 from collections import deque
 from collections.abc import Callable, Hashable
 from types import SimpleNamespace
@@ -5610,13 +5609,11 @@ class TestDisagg:
         assert prepare_count[0] == 4  # <-- proves the overflow
 
 
-class TestGenHandoffSeat:
-    """scheduler_config.gen_handoff_seat: a forward runs at most max_batch_size - 1
-    requests; the last seat only takes the next request's KV handoff."""
+class TestGenDecodeProgress:
+    """Check decode progress when transfers or paused requests hold KV pages."""
 
     @pytest.fixture(autouse=True)
     def _no_first_token_priority(self, monkeypatch):
-        # First-token priority turns the seat off: only the test that is about it sets it.
         monkeypatch.delenv("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", raising=False)
 
     @staticmethod
@@ -5625,154 +5622,8 @@ class TestGenHandoffSeat:
         req.state_value = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
         return req
 
-    @pytest.mark.parametrize(
-        ("seats", "options", "first_token_priority"),
-        [
-            (3, {}, False),
-            (1, {"gen_handoff_seat": True}, False),
-            (3, {"gen_handoff_seat": True}, True),
-        ],
-    )
-    def test_no_reserved_seat(self, monkeypatch, seats, options, first_token_priority):
-        if first_token_priority:
-            monkeypatch.setenv("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "1")
-        sched = make_scheduler(make_kv_cache_manager(), max_batch_size=seats, **options)
-        out = sched.schedule_request([make_gen_request(i) for i in range(seats)], set())
-        assert ids(out.generation_requests) == list(range(seats))
-
-    @pytest.mark.parametrize(("role", "limit"), [(None, 5), ("GENERATION", 4)])
-    def test_launcher_role_controls_worker_forward_limit(self, monkeypatch, role, limit):
-        import os
-
-        import tensorrt_llm.commands.serve as serve
-        from tensorrt_llm._torch.pyexecutor import _util
-        from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig, SchedulerConfig
-        from tensorrt_llm.mapping import Mapping
-
-        # A pre-existing MPI worker only gets the launcher's explicit overrides.
-        monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
-        with (
-            patch.dict(os.environ),
-            patch.object(serve, "_init_multi_frontend_mode", side_effect=StopIteration) as launch,
-            pytest.raises(StopIteration),
-        ):
-            serve.launch_server(
-                "localhost",
-                8000,
-                {
-                    "model": "test",
-                    "backend": "pytorch",
-                    "max_batch_size": 5,
-                    "scheduler_config": SchedulerConfig(
-                        use_python_scheduler=True, gen_handoff_seat=True
-                    ),
-                },
-                server_role=serve.ServerRole[role] if role else None,
-            )
-        args = launch.call_args.args[0]
-        manager = make_kv_cache_manager()
-        manager.__class__ = KVCacheManagerV2
-        manager.keeps_recurrent_state = False
-        manager.reserves_completion = False
-        warning = Mock()
-        monkeypatch.setattr(_util.logger, "warning", warning)
-        monkeypatch.setattr(_util, "set_low_latency_dispatch", lambda enabled: None)
-        monkeypatch.setattr(_util, "create_kv_cache_transceiver", Mock(return_value=object()))
-        config = SimpleNamespace(
-            pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
-        )
-        resources = _util.create_py_executor_resources(
-            dist=SimpleNamespace(),
-            resources={_util.ResourceManagerType.KV_CACHE_MANAGER: manager},
-            mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
-            llm_args=SimpleNamespace(
-                extra_resource_managers={},
-                env_overrides=args.get("env_overrides"),
-                cache_transceiver_config=None,
-            ),
-            ctx_chunk_config=(None, 64),
-            model_engine=SimpleNamespace(
-                mm_encoder_item_scheduling_enabled=False, model=SimpleNamespace(model_config=config)
-            ),
-            max_batch_size=args["max_batch_size"],
-            max_num_tokens=128,
-            max_num_sequences=10,
-            scheduler_config=args["scheduler_config"],
-            cache_transceiver_config=CacheTransceiverConfig(backend="NIXL"),
-        )
-        warned = any("gen_handoff_seat is ignored" in str(c) for c in warning.call_args_list)
-        assert warned == (role is None)
-        scheduler = resources.scheduler
-        assert isinstance(scheduler, _util.KVCacheV2Scheduler)
-        assert scheduler.max_num_requests == limit
-        out = scheduler.schedule_request([make_gen_request(i) for i in range(5)], set())
-        assert ids(out.generation_requests) == list(range(limit))
-
-    def test_gpu_only_handoff_checks_the_final_generation_reservation(self):
-        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=False)
-        mgr.validate_gen_handoff_seat.side_effect = (
-            lambda: KVCacheManagerV2.validate_gen_handoff_seat(mgr)
-        )
-        mgr._has_durable_tier_below_gpu = False
-        mgr._reserves_completion = mgr._reserves_disagg_completion = False
-
-        def create():
-            return make_scheduler(mgr, gen_handoff_seat=True, max_batch_size=3)
-
-        # The sizing pool does not yet have the serving pool's completion ledger.
-        mgr.is_estimating_kv_cache = True
-        assert create().max_num_requests == 2
-        mgr.is_estimating_kv_cache = False
-        with pytest.raises(ValueError, match="enable_disagg_completion_reservation"):
-            create()
-        assert make_scheduler(mgr, max_batch_size=3).max_num_requests == 3
-
-        mgr._reserves_disagg_completion = True
-        assert create().max_num_requests == 2
-        mgr._reserves_disagg_completion = False
-        mgr._reserves_completion = True
-        assert create().max_num_requests == 2
-        mgr._reserves_completion = False
-        mgr._has_durable_tier_below_gpu = True
-        assert create().max_num_requests == 2
-
-    def test_last_seat_takes_only_the_handoff(self):
-        sched = make_scheduler(make_kv_cache_manager(), max_batch_size=3, gen_handoff_seat=True)
-        out = sched.schedule_request([make_gen_request(i) for i in range(3)], set())
-        assert ids(out.generation_requests) == [0, 1]
-        out = sched.schedule_request(
-            [make_gen_request(0), make_gen_request(1), make_disagg_request(2)], set()
-        )
-        assert ids(out.generation_requests) == [0, 1]
-        assert ids(out.fitting_disagg_gen_init_requests) == [2]
-
-    @pytest.mark.parametrize("beam_width", [1, 2])
-    def test_handoff_seat_bypasses_only_token_pressure(self, beam_width):
-        mgr = make_kv_cache_manager(can_evict=True, try_allocate_generation_fn=lambda req: False)
-        mgr.kv_cache_map[0].is_active = False
-        sched = make_scheduler(
-            mgr,
-            max_batch_size=3,
-            max_num_tokens=1,
-            gen_handoff_seat=True,
-            enable_recompute_pause=False,
-        )
-        out = sched.schedule_request(
-            [make_gen_request(0, beam_width=beam_width), make_disagg_request(1)], set()
-        )
-        if beam_width == 1:
-            mgr.try_allocate_generation.assert_called()
-            mgr.prepare_disagg_gen_init.assert_not_called()
-        else:
-            mgr.try_allocate_generation.assert_not_called()
-            assert ids(out.fitting_disagg_gen_init_requests) == [1]
-
-    @pytest.mark.parametrize(
-        "received_first, handoff_seat", [(True, True), (False, True), (False, False)]
-    )
-    def test_gpu_only_blocked_decode_leaves_received_request_runnable(
-        self, received_first, handoff_seat
-    ):
+    @pytest.mark.parametrize("received_first", [True, False])
+    def test_gpu_only_blocked_decode_leaves_received_request_runnable(self, received_first):
         # Four GPU pages are occupied. Only the receiver can decode without a new page.
         decode, received = make_gen_request(0), self._received(1)
         lengths = {0: 128, 1: 80}
@@ -5787,9 +5638,7 @@ class TestGenHandoffSeat:
         mgr = make_kv_cache_manager(
             tokens_per_block=64, has_cache_tier_below_gpu=False, try_allocate_generation_fn=allocate
         )
-        sched = make_scheduler(
-            mgr, max_batch_size=2, gen_handoff_seat=handoff_seat, enable_recompute_pause=False
-        )
+        sched = make_scheduler(mgr, max_batch_size=2, enable_recompute_pause=False)
         requests = [received, decode] if received_first else [decode, received]
         decode.py_batch_idx = 7
         out = sched.schedule_request(requests, set())
@@ -5840,9 +5689,7 @@ class TestGenHandoffSeat:
             try_allocate_generation_fn=lambda req: fits,
             prepare_disagg_gen_init_fn=lambda req: False,
         )
-        sched = make_scheduler(
-            mgr, max_batch_size=2, gen_handoff_seat=True, enable_recompute_pause=False
-        )
+        sched = make_scheduler(mgr, max_batch_size=1, enable_recompute_pause=False)
         sched._DEADLOCK_STALL_ITERS = 1
         holder = make_gen_request(0)
         holder.state = LlmRequestState.GENERATION_IN_PROGRESS
@@ -5855,7 +5702,7 @@ class TestGenHandoffSeat:
         for req in requests[1:]:
             req.state = LlmRequestState.DISAGG_GENERATION_INIT
             req.get_num_tokens.return_value = req.prompt_len
-        policy = GenPreemption(GenPreemptionConfig(tpot_budget=0.1), 2, forward_capacity=1)
+        policy = GenPreemption(GenPreemptionConfig(tpot_budget=0.1), 1)
         policy.observe(requests, 0.0)
         policy._pause(holder)
         assert policy.step(requests, 0.01, 2, 3, None) == 2
@@ -5940,19 +5787,18 @@ class TestGenHandoffSeat:
             sched.schedule_request(decodes, {decodes[0].request_id})
             assert not sched._decode_turns
 
-    @pytest.mark.parametrize("received_first", [False, True])
-    def test_lockstep_retry_can_use_the_received_requests_last_page(self, received_first):
+    def test_lockstep_retry_can_use_the_received_requests_last_page(self) -> None:
         mgr = make_kv_cache_manager(can_evict=True)
         mgr.has_remote_cache_level = False
         sched = make_scheduler(
             mgr,
             max_batch_size=2,
-            gen_handoff_seat=True,
             recover_lost_kv_per_rank=False,
             enable_recompute_pause=False,
         )
-        running, received = make_gen_request(0), self._received(1)
-        requests = [received, running] if received_first else [running, received]
+        sched.set_gen_paused_ids(frozenset())
+        received = self._received(1)
+        requests = [make_gen_request(0), received]
 
         def allocate(req):
             mgr.kv_cache_map[req.py_request_id].is_active = True
@@ -5999,21 +5845,19 @@ class TestGenHandoffSeat:
             assert sched.schedule_request(requests, set()).generation_requests == [holder]
 
     @pytest.mark.parametrize(
-        "tiered, fits, pending_init, pauses, handoff",
+        "tiered, fits, pending_init, pauses",
         [
-            (False, True, False, 1, True),
-            (False, True, True, 1, True),
-            (False, False, False, 1, True),
-            (True, True, False, 1, True),
-            (True, True, True, 2, True),
-            (True, False, False, 1, True),
-            (True, False, True, 2, True),
-            (True, True, False, 1, False),
-            (True, False, True, 2, False),
+            (False, True, False, 1),
+            (False, True, True, 1),
+            (False, False, False, 1),
+            (True, True, False, 1),
+            (True, True, True, 2),
+            (True, False, False, 1),
+            (True, False, True, 2),
         ],
     )
     def test_retry_paused_holder_before_failing_blocked_decode(
-        self, tiered, fits, pending_init, pauses, handoff
+        self, tiered, fits, pending_init, pauses
     ):
         from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
             GenPreemption,
@@ -6039,15 +5883,9 @@ class TestGenHandoffSeat:
         )
         for req in requests:
             mgr.kv_cache_map[req.py_request_id].is_active = True
-        # Prefetch adds an admission slot without reserving a handoff seat.
-        batch_size = capacity if handoff else forward
-        sched = make_scheduler(
-            mgr, max_batch_size=batch_size, gen_handoff_seat=handoff, enable_recompute_pause=False
-        )
+        sched = make_scheduler(mgr, max_batch_size=forward, enable_recompute_pause=False)
         sched._DEADLOCK_STALL_ITERS = 1
-        policy = GenPreemption(
-            GenPreemptionConfig(tpot_budget=0.1), batch_size, forward_capacity=forward
-        )
+        policy = GenPreemption(GenPreemptionConfig(tpot_budget=0.1), forward)
         policy.observe(requests, 0.0)
         for req in requests[forward:]:
             policy._pause(req)
@@ -6090,8 +5928,8 @@ class TestGenHandoffSeat:
             assert out.failed_requests and not out.generation_requests
         assert not sched.retry_paused_decode
 
-    @pytest.mark.parametrize("received, handoff", [(True, True), (False, True), (False, False)])
-    def test_suspension_without_page_reclaim_cannot_mask_a_stall(self, received, handoff):
+    @pytest.mark.parametrize("received", [True, False])
+    def test_suspension_without_page_reclaim_cannot_mask_a_stall(self, received):
         mgr = make_kv_cache_manager(can_evict=True)
         requests = [make_gen_request(11)]
         if received:
@@ -6101,12 +5939,10 @@ class TestGenHandoffSeat:
         sched = make_scheduler(
             mgr,
             max_batch_size=len(requests),
-            gen_handoff_seat=handoff,
             enable_recompute_pause=False,
         )
-        if not handoff:
-            # The policy is active even on a pass with no paused residents.
-            sched.set_gen_paused_ids(frozenset())
+        # The policy is active even on a pass with no paused residents.
+        sched.set_gen_paused_ids(frozenset())
         sched._DEADLOCK_STALL_ITERS = 1
         lengths = {req.py_request_id: 128 for req in requests}
         lengths[33] = 80
@@ -6129,22 +5965,21 @@ class TestGenHandoffSeat:
         assert not out.failed_requests
         assert sched._stalled_schedules == 0
 
-        # Progress restores decode-first ordering even when the receiver arrived first.
+        # Progress restores the original request order.
         mgr.try_allocate_generation.side_effect = lambda req: True
-        out = sched.schedule_request(list(reversed(requests)) if received else requests, set())
-        assert 11 in ids(out.generation_requests)
+        out = sched.schedule_request(requests, set())
+        assert out.generation_requests == requests
 
     @pytest.mark.parametrize("received", [True, False])
-    def test_handoff_rotation_fails_newest_holder_when_no_decode_can_run(self, received):
+    def test_decode_rotation_fails_newest_holder_when_no_decode_can_run(self, received):
         mgr = make_kv_cache_manager(can_evict=True)
         requests = [make_gen_request(11)]
         if received:
             requests.extend([self._received(22), self._received(33)])
         else:
             requests.append(make_gen_request(33))
-        sched = make_scheduler(
-            mgr, max_batch_size=len(requests), gen_handoff_seat=True, enable_recompute_pause=False
-        )
+        sched = make_scheduler(mgr, max_batch_size=len(requests), enable_recompute_pause=False)
+        sched.set_gen_paused_ids(frozenset())
         sched._DEADLOCK_STALL_ITERS = 2
 
         def allocate(req):
@@ -6171,21 +6006,20 @@ class TestGenHandoffSeat:
             assert mgr.try_allocate_generation.call_args.args[0] is requests[-1]
         assert sched._stalled_schedules == 0
 
-    def test_non_stop_empty_pass_does_not_reset_handoff_rotation(self):
+    def test_token_limit_does_not_reset_decode_rotation(self):
         mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False, can_evict=True)
         sched = make_scheduler(
             mgr,
             max_batch_size=3,
             max_num_tokens=1,
-            gen_handoff_seat=True,
             enable_recompute_pause=False,
         )
+        sched.set_gen_paused_ids(frozenset())
         sched._DEADLOCK_STALL_ITERS = 2
         reqs = [make_gen_request(11, beam_width=1), make_gen_request(22, beam_width=2)]
         assert not sched.schedule_request(reqs, set()).failed_requests
         assert sched._stalled_schedules == 0
-        # Request 22 hits INSUFFICIENT_TOKENS (stalled_gen_id is None). Keeping
-        # _decode_last_attempt prevents req 11 from repeating fresh passes.
+        # Request 22 exceeds the token budget. This must not restart the retry for request 11.
         assert not sched.schedule_request(reqs, set()).failed_requests
         assert sched._stalled_schedules == 1
         out = sched.schedule_request(reqs, set())
@@ -6326,69 +6160,15 @@ class TestGenHandoffSeat:
             mgr.resize_context.side_effect = lambda req, n: True
             assert sched.schedule_request([ordinary], set()).context_requests == [ordinary]
 
-    def test_stall_victim_follows_arrival_order(self):
+    def test_prefetch_preserves_arrival_order_for_stall_victims(self) -> None:
         mgr = make_kv_cache_manager(
             has_cache_tier_below_gpu=False, try_allocate_generation_fn=lambda req: False
         )
-        sched = make_scheduler(
-            mgr, gen_handoff_seat=True, max_batch_size=2, enable_recompute_pause=False
-        )
+        sched = make_scheduler(mgr, max_batch_size=1, enable_recompute_pause=False)
+        sched.set_prefetch_batch_size(1)
         sched._DEADLOCK_STALL_ITERS = 1
         out = sched.schedule_request([self._received(1), make_gen_request(2)], set())
         assert ids(out.failed_requests) == [2]
-
-    def test_decoding_requests_go_first(self):
-        """A request whose transfer landed first does not take a decoding one's place."""
-        sched = make_scheduler(make_kv_cache_manager(), max_batch_size=3, gen_handoff_seat=True)
-        reqs = [self._received(0), make_gen_request(1), make_gen_request(2)]
-        assert ids(sched.schedule_request(reqs, set()).generation_requests) == [1, 2]
-
-    @pytest.mark.parametrize("seats", [2, 3, 5])
-    def test_generation_server_loop_never_exceeds_the_cap(self, seats):
-        """A model of the generation server loop: the executor fetches requests in
-        arrival order into free seats, each KV transfer takes 1-6 passes, so
-        transfers land out of order, and each request decodes 1-8 steps. No forward
-        holds more than seats - 1 requests, a decoding request is never left out,
-        the handoff seat is used, and every request finishes once."""
-        # This sequence lets newer transfers finish first at every batch size.
-        rng = random.Random(19)
-        cap = seats - 1
-        sched = make_scheduler(make_kv_cache_manager(), max_batch_size=seats, gen_handoff_seat=True)
-        requests = range(16)
-        queue, active, finished = deque(requests), [], []
-        transfer, steps = {}, {}
-        used_handoff = False
-        for _ in range(200):
-            while queue and len(active) < seats:
-                req = make_gen_request(queue.popleft())
-                req.state_value = DISAGG_GEN_INIT
-                active.append(req)
-            out = sched.schedule_request(list(active), set())
-            forward = out.generation_requests
-            assert len(forward) <= cap
-            decoding = {r.py_request_id for r in active if r.state_value == GEN_IN_PROGRESS}
-            assert decoding <= set(ids(forward))
-            for req in out.fitting_disagg_gen_init_requests:
-                req.state_value = DISAGG_GEN_TRANS_IN_PROGRESS
-                transfer[req.py_request_id] = rng.randint(1, 6)
-                steps[req.py_request_id] = rng.randint(1, 8)
-            in_transfer = [r for r in active if r.state_value == DISAGG_GEN_TRANS_IN_PROGRESS]
-            if len(forward) == cap and in_transfer:
-                used_handoff = True
-            for req in forward:
-                req.state_value = GEN_IN_PROGRESS
-                steps[req.py_request_id] -= 1
-                if steps[req.py_request_id] == 0:
-                    active.remove(req)
-                    finished.append(req.py_request_id)
-            for req in in_transfer:
-                transfer[req.py_request_id] -= 1
-                if transfer[req.py_request_id] == 0:
-                    req.state_value = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
-            if not queue and not active:
-                break
-        assert sorted(finished) == list(requests)
-        assert used_handoff
 
 
 # ===========================================================================

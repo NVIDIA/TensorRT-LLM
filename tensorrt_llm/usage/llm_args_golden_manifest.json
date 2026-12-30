@@ -2017,11 +2017,6 @@
     {
       "capture_policy": "bool",
       "kind": "value",
-      "path": "scheduler_config.gen_handoff_seat"
-    },
-    {
-      "capture_policy": "bool",
-      "kind": "value",
       "path": "scheduler_config.gen_init_pause_after_release"
     },
     {

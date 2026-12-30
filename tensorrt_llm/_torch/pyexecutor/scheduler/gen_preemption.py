@@ -193,7 +193,7 @@ class GenPreemption:
         gen_queue = isinstance(waiting_queue, GenAdmissionWaitingQueue)
         self.observe(active_requests, now, gen_queue and waiting_queue.target_s is not None)
         num_active -= len(self._paused)
-        # Handoff and prefetch slots can admit transfers but cannot run a decode.
+        # Prefetch slots can admit transfers but cannot run a decode.
         free_slots = capacity - num_active
         if self._paused and free_slots > 0 and capacity > self._forward_capacity:
             receiving = sum(

@@ -868,23 +868,6 @@ Generation servers support these prototype options.
   in later passes, in order. A bound trades the start latency of a burst of
   requests for shorter passes, which every attention-DP rank waits for. Unset,
   the default, admits all that fit; KV cache manager V1 ignores it with a warning.
-* With `scheduler_config.gen_handoff_seat: true`, the V2 scheduler reserves one slot for the next KV transfer.
-  It schedules decoding before newly received requests. Set `--server_role GENERATION`
-  on the generation server or set `TRTLLM_DISAGG_ROLE=generation` on its workers.
-  A missing or unrecognized role leaves all forward slots available, even when
-  the launcher defaults to generation for other settings.
-  When migrating a launcher with `max_batch_size=5` and CUDA graphs captured
-  through batch size 4, specify the role to keep the forward limit at 4.
-  Otherwise a fifth request can run outside the captured range.
-  The option requires `max_batch_size >= 2`, no pipeline parallelism, no attention DP
-  and `TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN` unset or set to `0`.
-  Without a host or disk KV tier, every generation worker must reserve enough
-  GPU KV capacity for admitted requests to finish. A remote tier alone can
-  disappear if its donor fails. On supported GPU-only configurations, set
-  `kv_cache_config.enable_disagg_completion_reservation: true` or explicitly
-  select `GUARANTEED_NO_EVICT`. The worker checks the active reservation
-  after cache sizing and rejects the handoff seat if neither policy applies.
-  Reserving capacity can reduce concurrency.
 * With `scheduler_config.gen_init_pause_after_release: true`, V2 skips new generation admissions for one pass after terminal cleanup detaches a primary KV cache.
   Ranks must schedule independently. Pipeline parallelism, context parallelism and tensor parallelism without attention DP disable this option.
   Consecutive releases skip at most one admission pass in a row. The admission limit does not cap releases.

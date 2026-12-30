@@ -196,10 +196,10 @@ def test_admission_pause_and_resume(settings):
 
 
 @pytest.mark.parametrize("receiving", [False, True])
-def test_resume_uses_forward_capacity_with_a_handoff_seat(receiving):
+def test_resume_uses_forward_capacity_with_prefetch(receiving):
     executor = SimpleNamespace(
         scheduler=SimpleNamespace(set_gen_paused_ids=Mock(), max_num_requests=1),
-        max_num_active_requests=2,
+        max_num_active_requests=1,
         _gen_admission=AUTO,
         dist=SimpleNamespace(rank=0),
         resource_manager=SimpleNamespace(resource_managers={}),
@@ -217,7 +217,7 @@ def test_resume_uses_forward_capacity_with_a_handoff_seat(receiving):
         assert p.resumed_ids == {0} and not p.forced_resumed_ids
         return
 
-    # Cancelling the transfer frees only the handoff seat.
+    # Cancelling the transfer frees only the prefetch slot.
     assert p.step([paused, decoding], 100.1, 2, 2, queue()) == 1
     assert p.paused_ids == {0}
     # At the deadline the resume must count as forced so the executor tracks displacement.
@@ -625,8 +625,8 @@ def test_kv_block_keeps_draft_state_without_charging_a_policy_pause(preemption):
     assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
 
 
-@pytest.mark.parametrize("preemption, handoff", [(False, True), (True, True), (False, False)])
-def test_kv_block_recovered_decode_takes_the_only_forward_seat(preemption, handoff):
+@pytest.mark.parametrize("preemption", [False, True])
+def test_kv_block_recovered_decode_takes_the_only_forward_seat(preemption):
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
 
@@ -635,8 +635,8 @@ def test_kv_block_recovered_decode_takes_the_only_forward_seat(preemption, hando
     scheduler = Mock()
     ex = executor_for_preemption(p, reqs, scheduler)
     ex.model_engine.spec_config = SimpleNamespace(spec_dec_mode=SpeculativeDecodingMode.DFLASH)
-    ex.disagg_gen_prefetch_requests = 0 if handoff else 1
-    v2 = SimpleNamespace(reserves_handoff_seat=handoff, max_num_requests=1)
+    ex.disagg_gen_prefetch_requests = 0 if preemption else 1
+    v2 = SimpleNamespace(max_num_requests=1)
     PyExecutor._configure_decode_drafts(ex, v2)
     ex.inflight_req_ids = {3}
     ex.canceled_req_ids = [4]
@@ -658,9 +658,8 @@ def test_kv_block_recovered_decode_takes_the_only_forward_seat(preemption, hando
         assert p.paused_ids == {2}
         assert reqs[1].py_batch_idx is None
     else:
-        # Without either source of extra admissions, don't retain stale slots.
+        # Without prefetch, the executor can release the unused slots.
         ex.disagg_gen_prefetch_requests = 0
-        v2.reserves_handoff_seat = False
         PyExecutor._configure_decode_drafts(ex, v2)
         assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
 
@@ -678,7 +677,7 @@ def test_nonforced_resume_protects_only_live_parallel_drafts() -> None:
     p.step(reqs, 100.02, 1, 2, None)
     assert not p.resumed_ids
     ex = executor_for_preemption(p, reqs, Mock())
-    v2 = SimpleNamespace(reserves_handoff_seat=False, max_num_requests=1, has_decode_turns=False)
+    v2 = SimpleNamespace(max_num_requests=1, has_decode_turns=False)
     out = SchedulerOutput([], [], reqs[1:], [], [], 1)
     for mode in (SpeculativeDecodingMode.DFLASH, SpeculativeDecodingMode.DSPARK):
         ex.model_engine.spec_config = SimpleNamespace(spec_dec_mode=mode)
