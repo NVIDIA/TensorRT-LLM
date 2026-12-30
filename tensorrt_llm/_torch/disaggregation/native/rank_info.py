@@ -53,6 +53,8 @@ def validate_protocol_version(peer_ri: "RankInfo") -> None:
 
 
 def _check_protocol_version(peer_version) -> None:
+    if type(peer_version) is not int:
+        raise ValueError("RankInfo field protocol_version must be an integer")
     if peer_version != NATIVE_TRANSFER_PROTOCOL_VERSION:
         raise ValueError(
             "PeerRegistrar: native transfer protocol version mismatch "
@@ -248,25 +250,90 @@ class RankInfo:
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "RankInfo":
-        unpacked = msgpack.unpackb(data, strict_map_key=False)
-        # A peer that predates the versioned frames sends no version field.
-        # Check the version before building the dataclass: a peer on another
-        # version may send fields this release does not define.
-        _check_protocol_version(unpacked.get("protocol_version", _LEGACY_PROTOCOL_VERSION))
-        if unpacked.get("attention") is not None:
-            unpacked["attention"] = AttentionInfo.from_dict(unpacked["attention"])
-        if unpacked.get("page_table") is not None:
-            unpacked["page_table"] = KVCachePageTable.from_dict(unpacked["page_table"])
-        if unpacked.get("aux_meta") is not None:
-            unpacked["aux_meta"] = AuxBufferMeta.from_dict(unpacked["aux_meta"])
-        # A peer built with a newer RankInfo on the same protocol version can
-        # send fields this build does not define; reject it as incompatible.
-        unknown = sorted(set(unpacked) - {f.name for f in fields(cls)})
-        if unknown:
+        try:
+            unpacked = msgpack.unpackb(data, strict_map_key=False)
+            if not isinstance(unpacked, dict):
+                raise ValueError("RankInfo must contain a mapping")
+            # A peer that predates the versioned frames sends no version field.
+            # Check the version before building the dataclass: a peer on another
+            # version may send fields this release does not define.
+            _check_protocol_version(unpacked.get("protocol_version", _LEGACY_PROTOCOL_VERSION))
+            if unpacked.get("attention") is not None:
+                unpacked["attention"] = AttentionInfo.from_dict(unpacked["attention"])
+            if unpacked.get("page_table") is not None:
+                unpacked["page_table"] = KVCachePageTable.from_dict(unpacked["page_table"])
+            if unpacked.get("aux_meta") is not None:
+                unpacked["aux_meta"] = AuxBufferMeta.from_dict(unpacked["aux_meta"])
+            # A peer built with a newer RankInfo on the same protocol version can
+            # send fields this build does not define; reject it as incompatible.
+            unknown = sorted(set(unpacked) - {f.name for f in fields(cls)})
+            if unknown:
+                raise ValueError(
+                    f"RankInfo from peer has fields this build does not define: {unknown}; "
+                    "run the same TensorRT-LLM build on every worker."
+                )
+            if unpacked.get("head_tp") is not None:
+                unpacked["head_tp"] = tuple(unpacked["head_tp"])
+            rank_info = cls(**unpacked)
+        except (
+            KeyError,
+            IndexError,
+            TypeError,
+            AttributeError,
+            OverflowError,
+            RecursionError,
+            msgpack.exceptions.UnpackException,
+        ) as error:
             raise ValueError(
-                f"RankInfo from peer has fields this build does not define: {unknown}; "
-                "run the same TensorRT-LLM build on every worker."
-            )
-        if unpacked.get("head_tp") is not None:
-            unpacked["head_tp"] = tuple(unpacked["head_tp"])
-        return cls(**unpacked)
+                f"Invalid RankInfo metadata ({type(error).__name__}: {error})"
+            ) from error
+        validate_rank_info_layout(rank_info)
+        return rank_info
+
+
+# The dataclass fields a peer must encode as msgpack integers; bool is not int.
+_INTEGER_FIELDS = tuple(field.name for field in fields(RankInfo) if field.type is int)
+
+
+def validate_rank_info_layout(rank_info: RankInfo) -> None:
+    """Raise ValueError when a peer's RankInfo fields have invalid types or inconsistent bounds."""
+    for name in _INTEGER_FIELDS:
+        if type(getattr(rank_info, name)) is not int:
+            raise ValueError(f"RankInfo field {name} must be an integer")
+    for rank_name, size_name in (
+        ("tp_rank", "tp_size"),
+        ("pp_rank", "pp_size"),
+        ("cp_rank", "cp_size"),
+        ("dp_rank", "dp_size"),
+    ):
+        rank = getattr(rank_info, rank_name)
+        size = getattr(rank_info, size_name)
+        if size < 1:
+            raise ValueError(f"RankInfo field {size_name} must be at least 1")
+        if not 0 <= rank < size:
+            raise ValueError(f"RankInfo {rank_name}={rank} is outside {size_name}={size}")
+    if rank_info.tp_size % rank_info.dp_size:
+        raise ValueError(
+            f"RankInfo dp_size={rank_info.dp_size} does not divide tp_size={rank_info.tp_size}"
+        )
+    layers = rank_info.layer_num_per_pp
+    if (
+        not isinstance(layers, (list, tuple))
+        or len(layers) != rank_info.pp_size
+        or any(type(count) is not int or count < 0 for count in layers)
+    ):
+        raise ValueError(
+            "RankInfo layer_num_per_pp must give one non-negative layer count for each of "
+            f"pp_size={rank_info.pp_size} PP ranks"
+        )
+    if type(rank_info.instance_name) is not str:
+        raise ValueError("RankInfo field instance_name must be a string")
+    if type(rank_info.transfer_engine_info) is not bytes:
+        raise ValueError("RankInfo field transfer_engine_info must be bytes")
+    if (
+        rank_info.swa_fp8_scale_exponent is not None
+        and type(rank_info.swa_fp8_scale_exponent) is not int
+    ):
+        raise ValueError("RankInfo field swa_fp8_scale_exponent must be an integer")
+    if rank_info.fabric_export is not None and type(rank_info.fabric_export) is not bytes:
+        raise ValueError("RankInfo field fabric_export must be bytes")

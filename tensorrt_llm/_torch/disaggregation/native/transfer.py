@@ -23,6 +23,7 @@ import secrets
 import struct
 import threading
 import time
+import traceback
 import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Generator
@@ -45,6 +46,7 @@ from typing import (
 import msgpack
 import numpy as np
 import torch
+import zmq
 
 try:
     from cuda.bindings import runtime as cudart
@@ -455,7 +457,9 @@ class PeerIncompatibleError(ValueError):
     Subclasses ValueError so existing ``except ValueError`` handlers still
     match, while letting dispatch_task catch peer incompatibility narrowly and
     fail only the requests targeting that peer instead of crashing the
-    executor loop.
+    executor loop. Inside dispatch_task it also distinguishes peer
+    incompatibility from per-request handoff and ZMQ failures, which are
+    logged and cached differently.
     """
 
 
@@ -3840,8 +3844,18 @@ class Sender(SenderBase):
 
     def _save_peer_req_info(self, peer_transfer_req_info: RecvReqInfo):
         req_info = peer_transfer_req_info
+        # Readiness polls on the executor thread look the peer up, so a request
+        # from a peer this rank has not registered is not kept.
+        try:
+            peer_ri = self._registrar.get_peer_rank_info(
+                req_info.instance_name, req_info.instance_rank
+            )
+        except KeyError as error:
+            raise ValueError(
+                f"REQUEST_DATA for request {req_info.unique_rid} comes from generation server "
+                f"{req_info.instance_name} rank {req_info.instance_rank}, which is not registered"
+            ) from error
         self._add_req_info(req_info.unique_rid, req_info.instance_rank, req_info)
-        peer_ri = self._registrar.get_peer_rank_info(req_info.instance_name, req_info.instance_rank)
         expected_transfers = len(self._registrar.get_peer_overlap(peer_ri, peer_ri.dp_rank).ranks)
         if self._is_req_ready(req_info.unique_rid, expected_transfers):
             session = self._get_session(req_info.unique_rid)
@@ -5194,7 +5208,6 @@ class Receiver(ReceiverBase):
         logger.debug(
             f"Receiver.dispatch_task: unique_rid={task._unique_rid}, ctx_dp_rank={params.ctx_dp_rank}"
         )
-        receiver_req = self._build_recv_req_info(task)
         sender_dp_rank = params.ctx_dp_rank
         protected_context_first = (
             task._enforce_physical_ownership
@@ -5202,6 +5215,7 @@ class Receiver(ReceiverBase):
             and params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
         )
         try:
+            receiver_req = self._build_recv_req_info(task)
             info_endpoint = self._extract_info_endpoint(params) if protected_context_first else None
             if info_endpoint is not None:
                 cached_error = self._context_first_incompatible_peers.get(info_endpoint)
@@ -5214,12 +5228,12 @@ class Receiver(ReceiverBase):
                 except ValueError as error:
                     message = (
                         f"context peer at '{info_endpoint}' cannot provide requested KV "
-                        f"lifecycle enforcement: {error}; restart this generation worker "
-                        "to re-validate after correcting the peer configuration"
+                        f"lifecycle enforcement: {error}; restart this generation "
+                        "worker to re-validate after correcting the peer configuration"
                     )
                     self._context_first_incompatible_peers[info_endpoint] = message
                     raise PeerIncompatibleError(message) from error
-        except (PeerIncompatibleError, PeerRegistrationError, RankInfoAuthenticationError) as e:
+        except (ValueError, PeerRegistrationError, RankInfoAuthenticationError, zmq.ZMQError) as e:
             # Fail only this request via the normal transfer-error path
             # (task ERROR -> session ERROR -> WaitResult.FAILED ->
             # DISAGG_TRANS_ERROR), so one incompatible context peer does not
@@ -5229,9 +5243,16 @@ class Receiver(ReceiverBase):
             # only after the request reaches the completion-processing set.
             # The task is already in the session's _kv_tasks, and session._sender_endpoints is still
             # empty, so the unpublished owner can close locally.
+            reason = (
+                "context peer rejected"
+                if isinstance(
+                    e, (PeerIncompatibleError, PeerRegistrationError, RankInfoAuthenticationError)
+                )
+                else "request cannot be handed off"
+            )
             logger.error(
-                "dispatch_task: context peer rejected, failing request "
-                f"unique_rid={task._unique_rid}: {e}"
+                f"dispatch_task: {reason}, failing request "
+                f"unique_rid={task._unique_rid}: {type(e).__name__}: {e}"
             )
             session = self._get_session(task._unique_rid)
             if session is None:
@@ -5394,6 +5415,8 @@ class Receiver(ReceiverBase):
             ep = ep[0] if ep else None
         if ep is None:
             raise ValueError("ctx_info_endpoint is required")
+        if not isinstance(ep, str) or not ep:
+            raise ValueError("ctx_info_endpoint must be a non-empty string")
         return ep  # str (backward compat)
 
     def _live_recovery_sender(self) -> Optional[Sender]:
@@ -5533,14 +5556,63 @@ class Receiver(ReceiverBase):
             return PeerIncompatibleError(msg)
 
         try:
-            # from_bytes rejects a peer on another protocol version.
+            # from_bytes rejects a peer on another protocol version or invalid layout.
+            if len(message) != 1 or not isinstance(message[0], bytes):
+                raise ValueError("Invalid RankInfo reply")
             sender_info = RankInfo.from_bytes(message[0])
             validate_protocol_version(sender_info)
             self._registrar.validate_dkv_topology(sender_info)
             self._registrar.validate_bounded_replay_compatible(sender_info)
             self._registrar.validate_swa_scale_compatible(sender_info)
-            self._registrar.validate_cache_layout(sender_info)
-        except ValueError as e:
+            pool_mapping = self._registrar.validate_cache_layout(sender_info)
+            # dispatch_task computes the overlap with each DP group of the
+            # peer and looks up the sender endpoints of the overlapping
+            # ranks; reject a peer whose metadata breaks either lookup.
+            endpoints = sender_info.sender_endpoints
+            num_ranks = sender_info.tp_size * sender_info.pp_size * sender_info.cp_size
+            expected_rank = (
+                sender_info.pp_rank * sender_info.tp_size * sender_info.cp_size
+                + sender_info.tp_rank * sender_info.cp_size
+                + sender_info.cp_rank
+            )
+            if sender_info.instance_rank != expected_rank:
+                raise ValueError(
+                    f"RankInfo instance_rank={sender_info.instance_rank} does not "
+                    f"match its coordinates pp_rank={sender_info.pp_rank}, "
+                    f"tp_rank={sender_info.tp_rank}, cp_rank={sender_info.cp_rank}"
+                )
+            if (
+                not isinstance(endpoints, (list, tuple))
+                or len(endpoints) != num_ranks
+                or not all(isinstance(endpoint, str) and endpoint for endpoint in endpoints)
+                or len(set(endpoints)) != num_ranks
+            ):
+                raise ValueError(
+                    f"RankInfo must list one distinct non-empty sender endpoint "
+                    f"for each of its {num_ranks} ranks"
+                )
+            for dp_rank in range(sender_info.dp_size):
+                ranks = self._registrar.compute_peer_overlap(
+                    sender_info, dp_rank, pool_mapping
+                ).ranks
+                if not all(0 <= rank < num_ranks for rank in ranks):
+                    raise ValueError(
+                        f"RankInfo overlap for DP rank {dp_rank} names ranks outside "
+                        f"its {num_ranks} ranks"
+                    )
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+            ArithmeticError,
+        ) as e:
+            if not isinstance(e, ValueError):
+                logger.warning(
+                    f"Unexpected error validating context peer at '{info_endpoint}': "
+                    f"{e}\n{traceback.format_exc()}"
+                )
             raise _record_incompatible(e) from e
 
         self._ensure_fabric_export()
