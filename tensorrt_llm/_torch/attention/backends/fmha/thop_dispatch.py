@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Modeling V2 dispatcher bridging stateless ``thop_attention`` calls to ``FmhaManager``."""
+"""Dispatcher bridging stateless ``thop_attention`` calls to ``FmhaManager``."""
 
 from __future__ import annotations
 
@@ -26,26 +26,62 @@ from typing import Any, Optional
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.fmha.global_selector import FMHA_GLOBAL_SELECTOR_ENV
-from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
-from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
-from tensorrt_llm._torch.attention.backends.fmha.selection import FmhaSelector
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
     PredefinedAttentionMask,
     RopeParams,
 )
-from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
+from tensorrt_llm._torch.attention.backends.sparse.params import SparseParams, SparseRuntimeParams
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.functional import AttentionMaskType, PositionEmbeddingType
 from tensorrt_llm.quantization.mode import QuantMode
+
+from .global_selector import FMHA_GLOBAL_SELECTOR_ENV
+from .interface import Fmha
+from .manager import FmhaManager
+from .selection import FmhaSelector
 
 _MAX_THOP_DISPATCHER_ENTRIES = 512
 _THOP_DISPATCHER_LOCK = threading.Lock()
 _THOP_DISPATCHER_CACHE: OrderedDict[tuple[Any, ...], tuple[_FlatLayerAdapter, FmhaManager]] = (
     OrderedDict()
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class _InferredSparseParams(SparseParams):
+    """Minimal layer-level ``SparseParams`` inferred from ``metadata.sparse_metadata_params``."""
+
+    algorithm: str
+
+
+# Check DeepSeekV4MetadataParams before DSAMetadataParams since it inherits from it.
+_SPARSE_METADATA_PARAMS_TO_ALGORITHM: tuple[tuple[str, str], ...] = (
+    ("DeepSeekV4MetadataParams", "deepseek_v4"),
+    ("DSAMetadataParams", "dsa"),
+    ("CSA2MetadataParams", "csa2"),
+    ("QSASparseMetadataParams", "qsa"),
+    ("MiniMaxM3SparseMetadataParams", "minimax_m3"),
+    ("RocketKVMetadataParams", "rocket"),
+)
+
+
+def _resolve_sparse_params(attn_metadata: Any) -> Any:
+    """Resolve layer-level sparse params from ``attn_metadata``."""
+    sparse_params = getattr(attn_metadata, "sparse_params", None)
+    if sparse_params is not None:
+        return sparse_params
+    meta_params = getattr(attn_metadata, "sparse_metadata_params", None)
+    if meta_params is None:
+        return None
+    if getattr(meta_params, "algorithm", None) is not None:
+        return meta_params
+    mro_names = {base.__name__ for base in type(meta_params).__mro__}
+    for cls_name, algorithm in _SPARSE_METADATA_PARAMS_TO_ALGORITHM:
+        if cls_name in mro_names:
+            return _InferredSparseParams(algorithm=algorithm)
+    return None
 
 
 def _env_flag_enabled(env_name: str) -> bool:
@@ -179,7 +215,10 @@ class _FlatLayerAdapter:
 
     @property
     def uses_fp4_mla_attention(self) -> bool:
-        return self.is_mla_enable and self.has_fp4_kv_cache and self.sparse_params is None
+        # Fp4MlaFmha requires V1 TrtllmAttention-managed fp4_mla_state and compact side-pool
+        # layer indexing (get_fp4_mla_local_layer_idx), which stateless thop_attention does
+        # not supply.
+        return False
 
     @property
     def has_fp8_context_mla(self) -> bool:
@@ -219,14 +258,11 @@ class _FlatLayerAdapter:
             if self.rotary_cos_sin is not None
             else 0
         )
-        self.rope_params.max_positions = max(
-            self.rope_params.max_positions,
-            table_max_positions,
-            required_max_positions,
-        )
         if required_max_positions > table_max_positions:
-            self.rotary_inv_freq, self.rotary_cos_sin = self.rope_params.create_rope_const_params(
-                device=self._device
+            raise RuntimeError(
+                f"Caller rotary_cos_sin table covers {table_max_positions} positions, "
+                f"below required {required_max_positions}; cannot safely rebuild without "
+                "YaRN/identity table parameters."
             )
 
 
@@ -416,6 +452,8 @@ def dispatch_thop_attention(
     host_past_key_value_lengths: Optional[torch.Tensor] = None,
     host_total_kv_lens: Optional[torch.Tensor] = None,
     kv_cache_block_offsets: Optional[torch.Tensor] = None,
+    host_kv_cache_pool_pointers: Optional[torch.Tensor] = None,
+    host_kv_cache_pool_mapping: Optional[torch.Tensor] = None,
     max_num_requests: Optional[int] = None,
     num_sparse_topk: Optional[int] = None,
 ) -> bool:
@@ -455,6 +493,12 @@ def dispatch_thop_attention(
         and kv_cache_block_offsets is not md_block_offsets
     ):
         return False
+    md_pool_pointers = getattr(attn_metadata, "host_kv_cache_pool_pointers", None)
+    if host_kv_cache_pool_pointers is not md_pool_pointers:
+        return False
+    md_pool_mapping = getattr(attn_metadata, "host_kv_cache_pool_mapping", None)
+    if host_kv_cache_pool_mapping is not md_pool_mapping:
+        return False
     md_max_num_requests = getattr(attn_metadata, "max_num_requests", None)
     if (
         max_num_requests is not None
@@ -467,9 +511,10 @@ def dispatch_thop_attention(
     ):
         return False
 
-    # Sparse calls require sparse_params on the layer adapter so dense MLA kernels never accept
-    # a call carrying sparse index buffers.
-    sparse_params = getattr(attn_metadata, "sparse_params", None)
+    # Resolve layer-level sparse params from metadata.sparse_metadata_params so dense MLA
+    # kernels decline sparse requests while DSA-aware backends recognize the sparse algorithm.
+    sparse_params = _resolve_sparse_params(attn_metadata)
+    sparse_algorithm = getattr(sparse_params, "algorithm", None)
     has_sparse_inputs = (
         sparse_attn_indices is not None
         or sparse_kv_indices is not None
@@ -478,6 +523,12 @@ def dispatch_thop_attention(
         or (num_sparse_topk is not None and int(num_sparse_topk) > 0)
     )
     if has_sparse_inputs and sparse_params is None:
+        return False
+    # PrimTS DeepSeek-V4 and NVFP4-record DSA sparse MLA adapters require V1 layer-owned
+    # attributes or cache-layout invariants that flat thop_attention calls do not carry.
+    if sparse_algorithm == "deepseek_v4":
+        return False
+    if sparse_algorithm == "dsa" and QuantMode(int(quant_mode)).has_fp4_kv_cache():
         return False
 
     resolved_mask_type = AttentionMaskType(mask_type)
@@ -494,6 +545,17 @@ def dispatch_thop_attention(
         else AttentionInputType(attention_input_type)
     )
 
+    # MLA context kernels (e.g. PrimsTSFmha) index the caller's duplicated rotary_cos_sin
+    # table (2 * rope_dim floats/pos) up to metadata.max_seq_len. The flat thop_attention
+    # signature does not carry YaRN or identity-table parameters needed to rebuild it safely,
+    # so fall back to FallbackFmha.attention when the caller's table is undersized.
+    if is_mla_enable and rope_dim > 0 and resolved_input_type != AttentionInputType.generation_only:
+        required_positions = int(getattr(attn_metadata, "max_seq_len", 0) or 0)
+        if required_positions > 0 and (
+            rotary_cos_sin is None or rotary_cos_sin.numel() < required_positions * rope_dim * 2
+        ):
+            return False
+
     resolved_libs: tuple[str | type[Fmha], ...] | None = (
         tuple(fmha_libs) if fmha_libs is not None else None
     )
@@ -507,6 +569,7 @@ def dispatch_thop_attention(
         long_m_scale=rope_long_m_scale,
         max_positions=rope_max_positions,
         original_max_positions=rope_original_max_positions,
+        duplicate_data=is_mla_enable,
     )
     model_layer_idx = _resolve_model_layer_idx(local_layer_idx, attn_metadata)
     adapter, manager = _get_or_create_thop_dispatcher(

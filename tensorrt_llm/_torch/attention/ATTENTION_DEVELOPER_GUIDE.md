@@ -759,7 +759,7 @@ In addition to a static `fmha_libs` list, callers can pass `fmha_selector` to
     `TRTLLM_FMHA_GLOBAL_SELECTOR=1`.
   - Targets calling `catalog.attention.thop_attention(...)` forward
     `attn_metadata=md` so `thop_attention` can dispatch through `FmhaManager`
-    (via `tensorrt_llm/_torch/modeling_v2/_fmha_selection.py`) when
+    (via `tensorrt_llm/_torch/attention/backends/fmha/thop_dispatch.py`) when
     `TRTLLM_FMHA_GLOBAL_SELECTOR=1` (resolved once at module load) or an
     explicit `fmha_selector` / `fmha_libs` is supplied. Dispatch automatically
     falls back directly to `FallbackFmha.attention` without consulting the
@@ -767,8 +767,11 @@ In addition to a static `fmha_libs` list, callers can pass `fmha_selector` to
     other than causal/padding, when per-call arguments override fields on
     `attn_metadata` (such as `use_paged_context_fmha`, `is_cross`,
     `sequence_length`, `host_past_key_value_lengths`, `host_total_kv_lens`,
-    `kv_cache_block_offsets`, `max_num_requests`, or `num_sparse_topk`), or
-    when sparse index inputs are supplied without `attn_metadata.sparse_params`.
+    `kv_cache_block_offsets`, `host_kv_cache_pool_pointers`,
+    `host_kv_cache_pool_mapping`, `max_num_requests`, or `num_sparse_topk`),
+    when an MLA context caller supplies an undersized `rotary_cos_sin` table,
+    or when sparse index inputs are supplied without recognizable sparse
+    metadata (`attn_metadata.sparse_metadata_params`).
 
 ##### 3.2.2.2 Library contract
 

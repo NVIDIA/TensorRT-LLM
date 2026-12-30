@@ -668,7 +668,10 @@ class FmhaManager:
             is_fused_qkv=forward_args.is_fused_qkv,
             update_kv_cache=forward_args.update_kv_cache,
             read_only_kv_inputs=read_only_kv_inputs,
-            has_variable_window=forward_args.variable_window_token_starts is not None,
+            has_variable_window=(
+                forward_args.variable_window_token_starts is not None
+                or forward_args.variable_window_token_ends is not None
+            ),
             use_spec_decoding=metadata.use_spec_decoding,
             has_block_sparse_inputs=block_sparse_inputs is not None,
             has_skip_softmax_prefill=bool(sparse_runtime_params.threshold_scale_factor_prefill),

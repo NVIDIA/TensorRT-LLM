@@ -16,7 +16,7 @@ from typing import Any, Optional, Sequence
 import torch
 
 from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
-from tensorrt_llm._torch.modeling_v2._fmha_selection import (
+from tensorrt_llm._torch.attention.backends.fmha.thop_dispatch import (
     dispatch_thop_attention,
     should_dispatch_thop_fmha,
 )
@@ -586,6 +586,8 @@ class ThopAttention(OpWrapper):
                 host_past_key_value_lengths=host_past_key_value_lengths,
                 host_total_kv_lens=host_total_kv_lens,
                 kv_cache_block_offsets=kv_cache_block_offsets,
+                host_kv_cache_pool_pointers=host_kv_cache_pool_pointers,
+                host_kv_cache_pool_mapping=host_kv_cache_pool_mapping,
                 max_num_requests=max_num_requests,
                 num_sparse_topk=num_sparse_topk,
             ):

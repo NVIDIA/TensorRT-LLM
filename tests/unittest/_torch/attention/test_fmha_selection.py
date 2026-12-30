@@ -500,35 +500,32 @@ def test_cute_dsl_mla_perf_gate_bypass_skips_perf_table_but_keeps_can_implement(
         assert "unsupported head_dim" in reason_bad
 
 
-def test_cute_dsl_mla_sm103_vs_sm100_perf_thresholds() -> None:
+def test_cute_dsl_mla_default_perf_gate_and_sparse_prims_ts_compile_cost() -> None:
     from tensorrt_llm._torch.attention.backends.fmha import CuteDslMlaFmha
+    from tensorrt_llm._torch.attention.backends.fmha.prims_ts_dsa_sparse_mla import (
+        PrimsTSDsaSparseMlaFmha,
+    )
+    from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import PrimsTSSparseMlaFmha
 
-    with patch(
-        "tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla.get_sm_version",
-        return_value=103,
-    ):
-        for seq_len_q in (1, 2, 4):
-            ok, _ = CuteDslMlaFmha._is_perf_favorable(128, 1, seq_len_q, torch.float8_e4m3fn)
-            assert ok is True
-        ok_16_64, _ = CuteDslMlaFmha._is_perf_favorable(16, 64, 1, torch.float8_e4m3fn)
-        assert ok_16_64 is True
-        ok_16_32, _ = CuteDslMlaFmha._is_perf_favorable(16, 32, 1, torch.float8_e4m3fn)
-        assert ok_16_32 is False
-        ok_128_8, _ = CuteDslMlaFmha._is_perf_favorable(128, 4, 8, torch.float8_e4m3fn)
-        assert ok_128_8 is False
+    # Without the global selector, CuteDslMlaFmha keeps its default _PERF_MIN_BATCH_FP8 gate
+    # on both SM100 and SM103 (avoiding small-batch regressions on SM103 where fallback wins).
+    for sm in (100, 103):
+        with patch(
+            "tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla.get_sm_version",
+            return_value=sm,
+        ):
+            ok_b16, _ = CuteDslMlaFmha._is_perf_favorable(128, 16, 1, torch.float8_e4m3fn)
+            assert ok_b16 is False
+            ok_b64, _ = CuteDslMlaFmha._is_perf_favorable(128, 64, 1, torch.float8_e4m3fn)
+            assert ok_b64 is True
+            ok_q4, _ = CuteDslMlaFmha._is_perf_favorable(128, 16, 4, torch.float8_e4m3fn)
+            assert ok_q4 is False
+            ok_16_q1, _ = CuteDslMlaFmha._is_perf_favorable(16, 64, 1, torch.float8_e4m3fn)
+            assert ok_16_q1 is False
 
-    with patch(
-        "tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla.get_sm_version",
-        return_value=100,
-    ):
-        ok_sm100_b16, _ = CuteDslMlaFmha._is_perf_favorable(128, 16, 1, torch.float8_e4m3fn)
-        assert ok_sm100_b16 is False
-        ok_sm100_b64, _ = CuteDslMlaFmha._is_perf_favorable(128, 64, 1, torch.float8_e4m3fn)
-        assert ok_sm100_b64 is True
-        ok_sm100_q4, _ = CuteDslMlaFmha._is_perf_favorable(128, 16, 4, torch.float8_e4m3fn)
-        assert ok_sm100_q4 is False
-        ok_sm100_16_q1, _ = CuteDslMlaFmha._is_perf_favorable(16, 64, 1, torch.float8_e4m3fn)
-        assert ok_sm100_16_q1 is False
+    # Sparse PrimTS MLA adapters inherit directly from Fmha and must declare SLOW_JIT compile cost.
+    assert PrimsTSDsaSparseMlaFmha.compile_cost == FmhaCompileCost.SLOW_JIT
+    assert PrimsTSSparseMlaFmha.compile_cost == FmhaCompileCost.SLOW_JIT
 
 
 def _make_perf_gated_phased_cls(
@@ -2674,7 +2671,9 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
     """thop_attention preserves FallbackFmha fast path by default and dispatches via FmhaManager when configured."""
     from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
     from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaCompileCost
-    from tensorrt_llm._torch.modeling_v2._fmha_selection import clear_thop_fmha_dispatcher_cache
+    from tensorrt_llm._torch.attention.backends.fmha.thop_dispatch import (
+        clear_thop_fmha_dispatcher_cache,
+    )
     from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
     from tensorrt_llm.quantization.mode import QuantMode
 
@@ -2852,7 +2851,7 @@ def test_modeling_v2_thop_attention_dispatch_and_fast_path(
 
     monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 103)
     monkeypatch.setattr(
-        "tensorrt_llm._torch.modeling_v2._fmha_selection.get_sm_version", lambda: 103
+        "tensorrt_llm._torch.attention.backends.fmha.thop_dispatch.get_sm_version", lambda: 103
     )
     monkeypatch.setitem(fmha_registry.FMHA_LIBS, "cute_dsl_mla", _StubCuteDslMla)
     monkeypatch.setitem(fmha_registry.FMHA_LIBS, "fallback", _StubFallback)
@@ -2928,7 +2927,7 @@ def test_modeling_v2_thop_attention_targets_forward_attn_metadata() -> None:
     thop_targets = (
         models_root / "beam" / "_attention.py",
         models_root / "deepseek_v3" / "r1_0528_nvfp4__sm_10x__default" / "modeling.py",
-        models_root / "ergo" / "ergo_mxfp4__sm_103__default" / "modeling.py",
+        models_root / "ergo" / "core.py",
         models_root / "gpt_oss" / "gpt_oss_120b__sm_10x__default" / "modeling.py",
         models_root / "kimi_k31" / "kimi_k31_pro_mxfp4__sm_103__dep" / "modeling.py",
         models_root / "kimi_k31" / "kimi_k31_pro_nvfp4__sm_103__dep" / "modeling.py",
@@ -2958,9 +2957,9 @@ def test_modeling_v2_thop_attention_targets_forward_attn_metadata() -> None:
         thop_names: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
-                if (node.module or "").endswith("_fmha_selection"):
+                if (node.module or "").endswith(("_fmha_selection", "thop_dispatch")):
                     raise AssertionError(
-                        f"Unexpected _fmha_selection import in {path}; thop_attention dispatches automatically"
+                        f"Unexpected FMHA dispatcher import in {path}; thop_attention dispatches automatically"
                     )
                 for alias in node.names:
                     if alias.name == "thop_attention":
@@ -3100,7 +3099,7 @@ def test_perf_table_fallback_group_resolution_and_exact_spike_suppression(
     attn.head_dim = 576
     attn.v_head_dim = 512
     attn.has_fp8_kv_cache = True
-    attn.kv_cache_dtype = "fp8"
+    setattr(attn, "kv_cache_dtype", "fp8")
     mgr = FmhaManager(
         attn,
         fmha_libs=("cute_dsl_mla", "trtllm_gen"),
@@ -3284,6 +3283,8 @@ def test_selection_context_mask_enum_name_and_cache_key_selector_fields(
     lib_b = _make_perf_gated_phased_cls(
         "KeyLibB", {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, events
     )
+    lib_a.supports_variable_window = True
+    lib_b.supports_variable_window = True
     _patch_registry(monkeypatch, {"lib_a": lib_a, "lib_b": lib_b})
 
     class _FieldSensitiveSelector:
@@ -3293,6 +3294,7 @@ def test_selection_context_mask_enum_name_and_cache_key_selector_fields(
                 or context.attention_input_type == "context_only"
                 or context.is_chunked_prefill
                 or not context.generation_rows_uniform
+                or context.has_variable_window
             )
             return list(reversed(candidates)) if prefer_b else list(candidates)
 
@@ -3306,6 +3308,28 @@ def test_selection_context_mask_enum_name_and_cache_key_selector_fields(
     # q.dtype: BF16 -> lib_a, FP16 -> lib_b (same shape).
     fwd_mixed = AttentionForwardArgs(attention_input_type=AttentionInputType.mixed)
     assert isinstance(mgr.select(attn, q_bf16, None, None, meta_ctx, fwd_mixed), lib_a)
+    # End-only variable window must not alias with the normal entry in FmhaManager._cache
+    # (both with a selector and on the default no-selector path).
+    fwd_var_end = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.mixed,
+        variable_window_token_ends=torch.tensor([1, 2], dtype=torch.int32),
+    )
+    assert isinstance(mgr.select(attn, q_bf16, None, None, meta_ctx, fwd_var_end), lib_b)
+    lib_no_vw = _make_perf_gated_phased_cls(
+        "KeyLibNoVw", {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, events
+    )
+    lib_vw = _make_perf_gated_phased_cls(
+        "KeyLibVw", {FmhaPhase.CONTEXT, FmhaPhase.GENERATION}, events
+    )
+    lib_vw.supports_variable_window = True
+    mgr_default = FmhaManager(
+        attn,
+        fmha_libs=(lib_no_vw, lib_vw),
+        use_fmha_libs_env=False,
+        fmha_selector=None,
+    )
+    assert isinstance(mgr_default.select(attn, q_bf16, None, None, meta_ctx, fwd_mixed), lib_no_vw)
+    assert isinstance(mgr_default.select(attn, q_bf16, None, None, meta_ctx, fwd_var_end), lib_vw)
     q_fp16 = torch.empty((4, 128), dtype=torch.float16)
     assert isinstance(mgr.select(attn, q_fp16, None, None, meta_ctx, fwd_mixed), lib_b)
 
@@ -3462,9 +3486,10 @@ def test_modeling_v2_dispatch_guards_rope_table_and_no_hotpath_env_reads(
     """#18/#19/#22/#23/#24/#25: Sparse DSA, override bypass, rope resize, and no hot-path env reads."""
     import os
 
+    from tensorrt_llm._torch.attention.backends.fmha import thop_dispatch as mv2_fmha
     from tensorrt_llm._torch.attention.backends.fmha.fallback import FallbackFmha
+    from tensorrt_llm._torch.attention.backends.fmha.fp4_mla import Fp4MlaFmha
     from tensorrt_llm._torch.attention.backends.interface import RopeParams
-    from tensorrt_llm._torch.modeling_v2 import _fmha_selection as mv2_fmha
     from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
     from tensorrt_llm.quantization.mode import QuantMode
 
@@ -3606,25 +3631,82 @@ def test_modeling_v2_dispatch_guards_rope_table_and_no_hotpath_env_reads(
             sparse_attn_indices_block_size=1,
         )
 
-    # #18: Sparse DSA call without sparse_params declines dispatch -> FallbackFmha.attention; dense stub never runs.
+    # #18: Sparse DSA call without sparse_metadata_params declines dispatch -> FallbackFmha.attention.
     dsa_kw = _call_kwargs()
     dsa_kw["sparse_attn_indices"] = torch.zeros((32, 2048), dtype=torch.int32)
     thop_attention(**dsa_kw, attn_metadata=base_md, fmha_libs=(_DenseOnlyMlaStub,))
     assert dense_calls == []
     assert len(fallback_calls) == 1
 
-    # #18b: With sparse_params tagged on metadata, real adapter propagates sparse_params so dense MLA declines.
-    dsa_md = SimpleNamespace(**vars(base_md), sparse_params=SimpleNamespace(algorithm="dsa"))
-    thop_attention(**dsa_kw, attn_metadata=dsa_md, fmha_libs=(_DenseOnlyMlaStub,))
+    # #18b: Real DSA metadata carries sparse_metadata_params (DSAMetadataParams):
+    # adapter resolves algorithm="dsa" and uses_dsa_sparse_mla=True, dense MLA declines,
+    # and a DSA-aware backend handles the call.
+    dsa_calls: list[tuple[str | None, bool]] = []
+
+    class _DsaAwareMlaStub(Fmha):
+        compile_cost = FmhaCompileCost.PREBUILT
+
+        def is_supported(self, q, k, v, metadata, forward_args, *, phase=None) -> bool:
+            return getattr(self.attn.sparse_params, "algorithm", None) == "dsa"
+
+        def forward(self, q, k, v, metadata, forward_args) -> None:
+            dsa_calls.append(
+                (
+                    getattr(self.attn.sparse_params, "algorithm", None),
+                    bool(self.attn.uses_dsa_sparse_mla),
+                )
+            )
+
+    class DSAMetadataParams:
+        pass
+
+    class DeepSeekV4MetadataParams(DSAMetadataParams):
+        pass
+
+    dsa_meta_params = DSAMetadataParams()
+    pool_ptrs = torch.zeros((1, 2, 2), dtype=torch.int64)
+    dsa_md = SimpleNamespace(
+        **{
+            **vars(base_md),
+            "host_kv_cache_pool_pointers": pool_ptrs,
+            "sparse_metadata_params": dsa_meta_params,
+        }
+    )
+    dsa_kw_ok = _call_kwargs()
+    dsa_kw_ok["sparse_attn_indices"] = torch.zeros((32, 2048), dtype=torch.int32)
+    dsa_kw_ok["host_kv_cache_pool_pointers"] = pool_ptrs
+    thop_attention(
+        **dsa_kw_ok, attn_metadata=dsa_md, fmha_libs=(_DenseOnlyMlaStub, _DsaAwareMlaStub)
+    )
     assert dense_calls == []
+    assert dsa_calls == [("dsa", True)]
+    assert len(fallback_calls) == 1
+
+    # DeepSeekV4MetadataParams subclasses DSAMetadataParams and must resolve to deepseek_v4 -> fallback.
+    dsv4_md = SimpleNamespace(
+        **{
+            **vars(base_md),
+            "host_kv_cache_pool_pointers": pool_ptrs,
+            "sparse_metadata_params": DeepSeekV4MetadataParams(),
+        }
+    )
+    thop_attention(**dsa_kw_ok, attn_metadata=dsv4_md, fmha_libs=(_DsaAwareMlaStub,))
+    assert len(dsa_calls) == 1
     assert len(fallback_calls) == 2
+
+    # Overridden host_kv_cache_pool_pointers (e.g. kimi_k31 _k31_pool_pointers()) bypasses dispatch.
+    dsa_kw_pool_override = dict(dsa_kw_ok)
+    dsa_kw_pool_override["host_kv_cache_pool_pointers"] = torch.zeros((1, 2, 2), dtype=torch.int64)
+    thop_attention(**dsa_kw_pool_override, attn_metadata=dsa_md, fmha_libs=(_DsaAwareMlaStub,))
+    assert len(dsa_calls) == 1
+    assert len(fallback_calls) == 3
 
     # #23: Per-call num_sparse_topk=2048 override vs md.num_sparse_topk=0 bypasses selection cleanly.
     topk_kw = _call_kwargs()
     topk_kw["num_sparse_topk"] = 2048
     thop_attention(**topk_kw, attn_metadata=base_md, fmha_libs=(_DenseOnlyMlaStub,))
     assert dense_calls == []
-    assert len(fallback_calls) == 3
+    assert len(fallback_calls) == 4
     assert fallback_calls[-1]["num_sparse_topk"] == 2048
     assert base_md.num_sparse_topk == 0
 
@@ -3633,16 +3715,47 @@ def test_modeling_v2_dispatch_guards_rope_table_and_no_hotpath_env_reads(
     chunk_kw["sequence_length"] = torch.full((32,), 512, dtype=torch.int32)
     thop_attention(**chunk_kw, attn_metadata=base_md, fmha_libs=(_DenseOnlyMlaStub,))
     assert dense_calls == []
-    assert len(fallback_calls) == 4
+    assert len(fallback_calls) == 5
 
     helix_kw = _call_kwargs()
     helix_kw["max_num_requests"] = 8
     thop_attention(**helix_kw, attn_metadata=base_md, fmha_libs=(_DenseOnlyMlaStub,))
     assert dense_calls == []
-    assert len(fallback_calls) == 5
+    assert len(fallback_calls) == 6
 
-    # #24: _FlatLayerAdapter._ensure_rope_table_size validates caller rotary table, expands on adapter device,
-    # and preserves _THOP_DISPATCHER_CACHE key identity after growth.
+    # Undersized MLA context rotary_cos_sin table (e.g. 1x layout or < max_seq_len * 2 * rope_dim)
+    # falls back cleanly to FallbackFmha.attention instead of rebuilding/corrupting identity/YaRN tables.
+    ctx_md = SimpleNamespace(
+        **{
+            **vars(base_md),
+            "num_contexts": 1,
+            "num_ctx_tokens": 32,
+            "num_generations": 0,
+            "max_seq_len": 1024,
+        }
+    )
+    ctx_kw_1x = _call_kwargs()
+    ctx_kw_1x["attention_input_type"] = 1
+    ctx_kw_1x["max_seq_len"] = 1024
+    ctx_kw_1x["rotary_cos_sin"] = torch.ones(
+        1024 * 64, dtype=torch.float32
+    )  # 1x, half of duplicated MLA size
+    thop_attention(**ctx_kw_1x, attn_metadata=ctx_md, fmha_libs=(_DenseOnlyMlaStub,))
+    assert dense_calls == []
+    assert len(fallback_calls) == 7
+
+    ctx_kw_2x = _call_kwargs()
+    ctx_kw_2x["attention_input_type"] = 1
+    ctx_kw_2x["max_seq_len"] = 1024
+    ctx_kw_2x["rotary_cos_sin"] = torch.ones(
+        1024 * 64 * 2, dtype=torch.float32
+    )  # duplicated MLA layout
+    thop_attention(**ctx_kw_2x, attn_metadata=ctx_md, fmha_libs=(_DenseOnlyMlaStub,))
+    assert dense_calls == ["dense"]
+    assert len(fallback_calls) == 7
+
+    # _FlatLayerAdapter._ensure_rope_table_size accounts for duplicate_data=True on MLA, never mutates
+    # RopeParams, and raises if reached with an undersized table instead of silently rebuilding.
     dispatcher_kwargs = dict(
         layer_idx=0,
         local_layer_idx=0,
@@ -3668,28 +3781,28 @@ def test_modeling_v2_dispatch_guards_rope_table_and_no_hotpath_env_reads(
         fmha_selector=None,
         use_fmha_libs_env=False,
     )
-    rope_params = RopeParams(dim=64, max_positions=512)
+    rope_params = RopeParams(dim=64, max_positions=512, duplicate_data=True)
     adapter, manager = mv2_fmha._get_or_create_thop_dispatcher(
         rope_params=rope_params, **dispatcher_kwargs
     )
-    caller_cos_sin = torch.ones(1024 * 64, dtype=torch.float32)
+    caller_cos_sin = torch.ones(1024 * 64 * 2, dtype=torch.float32)
     adapter.rotary_cos_sin = caller_cos_sin
     adapter._ensure_rope_table_size(1024)
     assert adapter.rotary_cos_sin is caller_cos_sin
-    assert adapter.rope_params.max_positions == 1024
-    assert rope_params.max_positions == 512
+    assert adapter.rope_params.max_positions == 512
+    with pytest.raises(RuntimeError, match="below required 2048"):
+        adapter._ensure_rope_table_size(2048)
 
-    adapter._ensure_rope_table_size(2048)
-    assert adapter.rope_params.max_positions == 2048
-    assert rope_params.max_positions == 512
-    assert adapter.rotary_inv_freq is not None
-    assert adapter.rotary_inv_freq.device == torch.device("cpu")
-    assert adapter.rotary_cos_sin is not None
-    assert adapter.rotary_cos_sin.device == torch.device("cpu")
-    assert adapter.rotary_cos_sin.numel() >= 2048 * 64
+    # _FlatLayerAdapter never admits Fp4MlaFmha (which needs V1 fp4_mla_state & get_fp4_mla_local_layer_idx).
+    fp4_adapter, _ = mv2_fmha._get_or_create_thop_dispatcher(
+        rope_params=rope_params,
+        **{**dispatcher_kwargs, "quant_mode": int(QuantMode.NVFP4_KV_CACHE)},
+    )
+    assert fp4_adapter.uses_fp4_mla_attention is False
+    assert Fp4MlaFmha.is_available(fp4_adapter) is False  # type: ignore[arg-type]
 
     adapter_again, manager_again = mv2_fmha._get_or_create_thop_dispatcher(
-        rope_params=RopeParams(dim=64, max_positions=512), **dispatcher_kwargs
+        rope_params=RopeParams(dim=64, max_positions=512, duplicate_data=True), **dispatcher_kwargs
     )
     assert adapter_again is adapter
     assert manager_again is manager
