@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Handle bot help and skip commands without starting Jenkins.
+# Handle bot help, skip and reuse commands without starting Jenkins.
 name: Bot-Command
 on:
   issue_comment:
@@ -48,7 +48,7 @@ jobs:
             "<details>\n\n" +
             "`run  [--ok-to-test-commit FULL_SHA --reuse-test (optional)pipeline-id --disable-fail-fast --skip-test --stage-list \"A10-PyTorch-1, xxx\" --gpu-type \"A30, H100_PCIe\" --test-backend \"pytorch, cpp\" --add-multi-gpu-test --only-multi-gpu-test --disable-multi-gpu-test --post-merge --extra-stage \"H100_PCIe-TensorRT-Post-Merge-1, xxx\" --detailed-log --debug(experimental) --high-priority]`\n\n" +
             "Launch build/test pipelines. All previously running jobs will be killed.\n\n" +
-            "`--ok-to-test-commit FULL_SHA ` *(OPTIONAL for pull requests authored by NVIDIA GitHub organization members, REQUIRED otherwise)* : Full 40-character SHA of the latest commit of the pull request. The command is rejected if the latest commit is another one. It does not run an older commit. Pull requests from outside the NVIDIA GitHub organization also cannot use `--only-qa-verify` or `--with-qa-verify`. Also accepted by `reuse-pipeline`; see `skip` for its author rules.\n\n" +
+            "`--ok-to-test-commit FULL_SHA ` *(OPTIONAL for pull requests authored by NVIDIA GitHub organization members, REQUIRED otherwise)* : Full 40-character SHA of the latest commit of the pull request. The command is rejected if the latest commit is another one. It does not run an older commit. Pull requests from outside the NVIDIA GitHub organization also cannot use `--only-qa-verify` or `--with-qa-verify`. See `skip` and `reuse-pipeline` for their author rules.\n\n" +
             "`--reuse-test (optional)pipeline-id ` *(OPTIONAL)* : Allow the new pipeline to reuse build artifacts and skip successful test stages from a specified pipeline or the last pipeline if no pipeline-id is indicated. If the Git commit ID has changed, this option will be always ignored. The DEFAULT behavior of the bot is to reuse build artifacts and successful test results from the last pipeline.\n\n" +
             "`--disable-reuse-test ` *(OPTIONAL)* : Explicitly prevent the pipeline from reusing build artifacts and skipping successful test stages from a previous pipeline. Ensure that all builds and tests are run regardless of previous successes.\n\n" +
             "`--disable-fail-fast ` *(OPTIONAL)* : Disable fail fast on build/tests/infra failures.\n\n" +
@@ -72,7 +72,7 @@ jobs:
             "Skip Jenkins checks for the latest commit without starting Jenkins. IMPORTANT NOTE: This is dangerous since lack of user care and validation can cause top of tree to break. Provide `--comment \"Reason for skipping build/test\"`. GitHub Actions checks run independently. This command does not stop running Jenkins jobs. A running Jenkins job for this commit posts its comment without replacing this status. Provide `--ok-to-test-commit FULL_SHA` unless the PR author is a public NVIDIA organization member or is on the Blossom CI allowlist. Workflow re-runs do nothing; post the command again.\n\n" +
             "### reuse-pipeline\n\n" +
             "`reuse-pipeline [--ok-to-test-commit FULL_SHA]`\n\n" +
-            "Reuse a previous pipeline to validate current commit. This action will also kill all currently running builds associated with the pull request. IMPORTANT NOTE: This is dangerous since lack of user care and validation can cause top of tree to break. `--ok-to-test-commit FULL_SHA` is required for pull requests from outside the NVIDIA GitHub organization.\n\n" +
+            "Reuse the latest unedited `tensorrt-cicd` CI result comment when both the wrapper job and L0 pipeline report full `SUCCESS`. IMPORTANT NOTE: This is dangerous since lack of user care and validation can cause top of tree to break. This command rejects partial results and older passes behind a newer failure, force-killed build, or edited `tensorrt-cicd` comment. Reuse does not detect a deleted result comment. This command does not start or stop Jenkins jobs. A running Jenkins job for this commit posts its comment without replacing this status. Provide `--ok-to-test-commit FULL_SHA` unless the PR author is a public NVIDIA organization member or is on the Blossom CI allowlist. Workflow re-runs do nothing; post the command again.\n\n" +
             "</details>";
 
             await github.rest.issues.createComment({
@@ -83,7 +83,7 @@ jobs:
             });
 
   Bot-command-ci:
-    name: Skip Jenkins checks
+    name: Skip or reuse Jenkins checks
     concurrency:
       group: bot-command-ci-${{ github.event.issue.number }}
       cancel-in-progress: false
@@ -93,7 +93,8 @@ jobs:
       github.run_attempt == 1 &&
       github.event.issue.pull_request != null &&
       github.event.sender.type != 'Bot' &&
-      startsWith(github.event.comment.body, '/bot skip --comment')
+      (startsWith(github.event.comment.body, '/bot skip --comment') ||
+       startsWith(github.event.comment.body, '/bot reuse-pipeline'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -106,7 +107,7 @@ jobs:
           ref: ${{ github.sha }}
           sparse-checkout: .github
           persist-credentials: false
-      - name: Handle skip command
+      - name: Handle skip or reuse command
         uses: actions/github-script@v8
         with:
           script: |
