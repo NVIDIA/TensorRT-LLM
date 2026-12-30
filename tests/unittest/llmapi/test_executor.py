@@ -440,34 +440,37 @@ def test_decode_requires_context_identity_for_reuse(
     local = MultimodalInput([[9] * 8], [1], [2])
     conversation = ConversationParams(conversation_id="session")
     scheduling = SchedulingParams(subagent_affinity_id="agent")
+    different = MultimodalInput([[8] * 8], [1], [2])
+    prepared = PreprocessedInputs(ids, MultimodalParams(local))
+    unkeyed = MultimodalParams(multimodal_data={"image": {}})
     salts = set()
-    for bare in (ids, PreprocessedInputs(ids)):
-        for inputs in (bare, PreprocessedInputs(ids, MultimodalParams(local))):
-            with patch.object(RequestOutput, "_from_generation_result"):
-                llm.generate_async(inputs,
-                                   disaggregated_params=reply,
-                                   conversation_params=conversation,
-                                   scheduling_params=scheduling,
-                                   cache_salt="tenant")
-            submitted = llm._executor.generate_async.call_args.kwargs
-            if generation_first and inputs is bare:
-                assert submitted["cache_salt"] == "tenant"
-                assert submitted["conversation_params"] == conversation
-                assert submitted[
-                    "scheduling_params"].subagent_affinity_id == "agent"
-            else:
-                assert submitted["conversation_params"] is None
-                assert submitted[
-                    "scheduling_params"].subagent_affinity_id is None
-                salts.add(submitted["cache_salt"])
-    assert len(salts) == (2 if generation_first else 4)
-    assert None not in salts and "tenant" not in salts
-    if not generation_first:
-        reply.multimodal_input = local
-        _decode_keys(llm, PreprocessedInputs(ids, MultimodalParams(local)),
-                     reply)
-        assert llm._executor.generate_async.call_args.kwargs[
-            "cache_salt"] is None
+    for inputs, context, reuse in (
+        (ids, None, generation_first),
+        (PreprocessedInputs(ids), None, generation_first),
+        (prepared, None, generation_first),
+        (prepared, local, True),
+        (prepared, different, False),
+        (PreprocessedInputs(ids, unkeyed), None, False),
+    ):
+        reply.multimodal_input = context
+        with patch.object(RequestOutput, "_from_generation_result"):
+            llm.generate_async(inputs,
+                               disaggregated_params=reply,
+                               conversation_params=conversation,
+                               scheduling_params=scheduling,
+                               cache_salt="tenant")
+        submitted = llm._executor.generate_async.call_args.kwargs
+        affinity = submitted["scheduling_params"].subagent_affinity_id
+        if reuse:
+            assert submitted["cache_salt"] == "tenant"
+            assert submitted["conversation_params"] == conversation
+            assert affinity == "agent"
+        else:
+            assert submitted["conversation_params"] is None
+            assert affinity is None
+            salt = submitted["cache_salt"]
+            assert salt and salt != "tenant" and salt not in salts
+            salts.add(salt)
 
 
 def test_decode_keeps_prepared_image_identity() -> None:

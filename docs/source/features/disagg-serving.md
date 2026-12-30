@@ -346,12 +346,13 @@ Upgrade the router and generation workers before the context workers.
 If generation receives media, attached embeddings or prepared multimodal state, it uses that local input.
 This includes state that `preprocess()` creates from an empty media map without `disaggregated_params`.
 That state can contain text positions even when prefill used image positions.
-Generation compares local item hashes and token runs with the context identity before it permits KV reuse.
-A missing or different identity gives the request a private salt.
-This also applies to `generation_first`, where no context reply is available at submission.
+With `context_first` or a supplied `multimodal_input`, generation compares local item hashes and token runs with the context identity.
+A missing or different identity gives the request a private salt and clears conversation and subagent affinity.
+With `generation_first` and no context identity, generation uses the local media identity and keeps the caller's cache salt and affinity.
+Media without a local identity get a private salt.
 With `generation_first`, token IDs alone cannot distinguish media slots from literal text.
 Generation retains the caller's cache salt and affinity for these requests, including preprocessed IDs.
-Send the media or prepared multimodal state to isolate requests with unverified media.
+Send the media or prepared multimodal state to identify the items.
 Callers must keep these inputs consistent with the transferred KV.
 In ZeroMQ `auto` and `strict` modes, the worker rejects requests with separate context and local mRoPE handles.
 Send only the expanded token IDs with the context reply to use the context positions.
@@ -713,8 +714,8 @@ Enable fast seek only for trusted inputs: a crafted file can make each seek
 decode most of the file again.
 
 With `schedule_style: generation_first`, the generation server decodes the
-video itself and stores the KV it receives from the context server under its
-own key. The context and generation servers of such a deployment must decode
+video itself. When it can identify the video, it caches the transferred KV
+under its own key. The context and generation servers of such a deployment must decode
 videos alike:
 
 - the same `enable_fast_seek`,

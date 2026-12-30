@@ -362,7 +362,7 @@ def _context_mrope(params: DisaggregatedParams, prompt_len: int) -> dict:
 
 def _matches_context(local: MultimodalInput | None, params: DisaggregatedParams,
                      prompt_len: int) -> bool:
-    """Local hashes alone cannot identify the transferred KV."""
+    """Check local media against a required or supplied context identity."""
     context = params.multimodal_input
     return (local is not None and context is not None
             and bool(context.multimodal_hashes)
@@ -1370,8 +1370,12 @@ class BaseLLM:
                                      for key in ("multi_modal_data",
                                                  "multi_modal_embeddings")))
                 if has_media:
-                    private = not _matches_context(local, params,
-                                                   len(prompt_token_ids))
+                    if (_context_first_decode(params)
+                            or params.multimodal_input is not None):
+                        private = not _matches_context(local, params,
+                                                       len(prompt_token_ids))
+                    else:
+                        private = local is None
                 elif (is_text_only_handoff(params)
                       and params.mrope_position_ids_handle is None
                       and params.mrope_position_deltas_handle is None):
