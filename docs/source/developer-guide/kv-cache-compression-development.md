@@ -197,10 +197,11 @@ Use `reserve` for scratch space and `constant` for known values. `allocate` uplo
 
 Keep the typed views for runtime use. Initialize the rows that kernels can read before their first write.
 Use the bound views for kernel compilation and graph capture. Do not resize them.
-`buffers.nbytes` and `buffers.host_bytes` include alignment padding.
+Each view uses its dtype's natural alignment. Specify `alignment` only when a kernel requires a stricter address, such as 128 bytes for a TriAttention TMA descriptor.
+`buffers.nbytes` and `buffers.host_bytes` include any gaps needed between views.
 Wait for outstanding work and drop local views before calling the base unbind method.
 
-TriAttention keeps one resident scoring workspace. Extra batch scores use temporary storage and can fall back to serial scoring.
+TriAttention reserves score, selection and move buffers for one round at bind time. It targets 64 MiB of FP32 score storage per worker and always fits at least one request. Larger batches reuse these buffers in consecutive rounds. TP union keeps one request per collective.
 Cold-page codecs use the same layout mechanism with a separate lifetime for each target, draft or retry.
 KVCM owns the KV pages. Do not reserve them here.
 

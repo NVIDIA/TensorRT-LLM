@@ -49,7 +49,6 @@ def _make_selection_buffers(
     """Allocate the production selection buffers without score or compaction."""
     tri = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
     tri.eviction_mode = eviction_mode
-    tri._request_capacity = max_requests
     tri._selection_width_capacity = width
     tri.budget = keep_count
     tri._num_layers = num_layers
@@ -59,7 +58,7 @@ def _make_selection_buffers(
         prefix_lengths=torch.zeros(max_requests, dtype=torch.int32, device=device)
     )
     buffers = KVCCBuffers()
-    tri._reserve_selection(buffers, tp_size=1)
+    tri._reserve_selection(buffers, tp_size=1, request_capacity=max_requests)
     buffers.allocate(device)
     tri._bind_selection(buffers)
     return tri

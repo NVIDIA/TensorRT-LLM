@@ -49,7 +49,8 @@ def test_fixed_views_share_storage_only_within_a_binding():
 
     scores, layers = buffers["scores"], buffers["layer_ids"]
     assert buffers["host_rows"].device.type == "cpu"
-    assert layers.data_ptr() % 128 == 0
+    assert buffers.nbytes == scores.nbytes + layers.nbytes + buffers["addresses"].nbytes
+    assert buffers.host_bytes == buffers["host_rows"].nbytes
     assert (
         len({v.untyped_storage().data_ptr() for v in (scores, layers, buffers["addresses"])}) == 1
     )
@@ -61,7 +62,12 @@ def test_fixed_views_share_storage_only_within_a_binding():
     policy.unbind_kv_cache_managers()
     assert policy.buffers is None
     policy.bind_kv_cache_managers(cache)
-    assert policy.buffers is not buffers
+    policy.buffers.reserve("scores", scores.shape, scores.dtype)
+    policy.buffers.allocate()
+    rebound = policy.buffers["scores"]
+    assert rebound.untyped_storage().data_ptr() != scores.untyped_storage().data_ptr()
+    rebound.zero_()
+    assert scores.eq(1).all()
     policy.unbind_kv_cache_managers()
 
 
@@ -96,6 +102,8 @@ def test_direct_positions_use_prompt_page_snapshot(device_staging):
     policy.buffers.allocate(positions.device)
     moves = DenseKVCompaction(policy.buffers, caches, positions)
     assert moves.page_tables[0].base_rows.is_cuda is device_staging
+    assert moves.page_tables[0].base_rows.data_ptr() % 16 == 0
+    assert moves.block_offsets.data_ptr() % 16 == 0
     destinations = [range(4, 7), range(4, 6)]
     before = [pool.clone() for pool in pools]
 

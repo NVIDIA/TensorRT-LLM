@@ -1363,35 +1363,42 @@ def reserve_score_buffers(
     num_freqs: int,
     token_capacity: int,
     union: bool,
-    resident_requests: int,
-) -> None:
-    """Size the persistent scorer. Larger scoring rounds borrow a temporary workspace."""
+    *,
+    workspace_bytes: int | None = None,
+) -> int:
+    """Size one score round and return the request count shared by selection and compaction."""
     layers = len(layout.dense_layers)
     heads = layout.layer_pools[layout.dense_layers[0]].shape[2]
+    elements = heads * PADDED_HEAD_COLUMNS * layers * token_capacity
+    if workspace_bytes is not None:
+        capacity = min(capacity, max(1, workspace_bytes // (elements * torch.float32.itemsize)))
     segments = capacity * layers
     if (segments - 1) * token_capacity >= 2**31:
         raise ValueError("score bucket overflows the int32 segment offsets")
-    if not 1 <= resident_requests <= capacity:
-        raise ValueError("resident request count must fit the compiled request capacity")
-    scratch = resident_requests * heads * PADDED_HEAD_COLUMNS * layers * token_capacity
     stats = segments * q_heads * SMALL_WORKLOAD_PAGE_SHARDS * STATS_FIELDS if union else 1
     # The contiguous snapshot has shape [pool, request, K/V, block].
     request_ids = np.repeat(np.arange(capacity, dtype=np.int32), layers)
     pool_slots = np.tile([layout.layer_pool_ids[layer] for layer in layout.dense_layers], capacity)
     offsets = (pool_slots * capacity + request_ids) * (2 * layout.blocks_per_request)
     tokens_per_block = layout.layer_pools[layout.dense_layers[0]].shape[3]
-    buffers.constant("segment_requests", request_ids)
-    buffers.constant("segment_layers", np.tile(layout.dense_layers, capacity), torch.int32)
-    buffers.constant("segment_pages", offsets, torch.int64)
-    buffers.constant("segment_outputs", np.arange(segments, dtype=np.int32) * token_capacity)
+    buffers.constant("segment_requests", request_ids, alignment=16)
+    buffers.constant(
+        "segment_layers", np.tile(layout.dense_layers, capacity), torch.int32, alignment=16
+    )
+    buffers.constant("segment_pages", offsets, torch.int64, alignment=16)
+    buffers.constant(
+        "segment_outputs", np.arange(segments, dtype=np.int32) * token_capacity, alignment=16
+    )
     buffers.constant(
         "tma_descriptors",
         _encode_tma_descriptors(
             list(layout.layer_pools), list(layout.dense_layers), num_freqs, tokens_per_block
         ),
+        alignment=128,
     )
-    buffers.reserve("score_scratch", (scratch,), torch.float32)
-    buffers.reserve("partial_stats", (stats,), torch.float32)
+    buffers.reserve("score_scratch", (capacity * elements,), torch.float32, alignment=16)
+    buffers.reserve("partial_stats", (stats,), torch.float32, alignment=16)
+    return capacity
 
 
 def build_score_pipeline(
@@ -1410,7 +1417,7 @@ def build_score_pipeline(
     union_scores: Optional[torch.Tensor] = None,
     compact_scores: bool = False,
     buffers: KVCCBuffers,
-) -> Tuple[torch.Tensor, Callable[[int, Optional[torch.Tensor]], None]]:
+) -> Tuple[torch.Tensor, Callable[[int], None]]:
     """Compile a capacity-specific score pipeline and return its scratch and launcher."""
     layer_pools = layout.layer_pools
     scored_layers = layout.dense_layers
@@ -1427,7 +1434,6 @@ def build_score_pipeline(
     tokens_per_block = int(tokens_per_block)
     score_scratch = buffers["score_scratch"]
     partial_stats = buffers["partial_stats"]
-    scratch_per_request = num_kv_heads * PADDED_HEAD_COLUMNS * num_layers * score_token_capacity
 
     scratch_operand_index = 13
     normalize_scratch_operand_index = 1
@@ -1592,50 +1598,13 @@ def build_score_pipeline(
 
             compiled_normalizers[request_count] = _get_or_compile(cache_key, build_normalizer)
 
-    def launch_score(request_count: int, workspace: Optional[torch.Tensor] = None) -> None:
-        """Validate scratch storage and enqueue scoring on the current CUDA stream."""
+    def launch_score(request_count: int) -> None:
         if not 1 <= request_count <= request_capacity:
             raise ValueError("request count exceeds compiled score capacity")
-        scratch = score_scratch if workspace is None else workspace
-        if (
-            scratch.numel() < scratch_per_request * request_count
-            or scratch.dtype != score_scratch.dtype
-            or scratch.device != device
-            or not scratch.is_contiguous()
-        ):
-            raise ValueError("score workspace does not cover this request cohort")
         current_stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
-        launch_args = score_args
-        union_args = normalize_args
-        if workspace is not None:
-            # The kernels address scratch by pointer and runtime request count.
-            # Match the compiled argument's shape; the backing allocation still
-            # covers the complete cohort, checked above.
-            scratch_arg = (
-                make_ptr(
-                    cutlass.Float32, workspace.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                )
-                if compact_scores
-                else _to_cute(workspace[: score_scratch.numel()], assumed_align=16)
-            )
-            launch_args = (
-                *score_args[:scratch_operand_index],
-                scratch_arg,
-                *score_args[scratch_operand_index + 1 :],
-            )
-            if normalize_args:
-                union_args = (
-                    *normalize_args[:normalize_scratch_operand_index],
-                    scratch_arg,
-                    *normalize_args[normalize_scratch_operand_index + 1 :],
-                )
-        compiled_scores[request_count](*launch_args, request_count, current_stream)
+        compiled_scores[request_count](*score_args, request_count, current_stream)
         if compiled_normalizers:
-            compiled_normalizers[request_count](
-                *union_args,
-                request_count,
-                current_stream,
-            )
+            compiled_normalizers[request_count](*normalize_args, request_count, current_stream)
 
     # The closure retains every DLPack-backed argument for the launcher's lifetime.
     return score_scratch, launch_score

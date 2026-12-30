@@ -10,8 +10,6 @@ from unittest import mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.memory_buffer_utils import Buffers
-
 from .conftest import make_fake_v2 as _make_fake_v2
 from .conftest import make_request as _make_request
 from .conftest import make_tri_config as _make_tri_config
@@ -227,15 +225,11 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
                 raise RuntimeError("second request failed")
         completed.append(request.py_request_id)
 
-    manager._score_scratch = torch.empty(1)
     with (
         _mocked_eviction_internals(manager) as internals,
         mock.patch.object(
             torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=42)
         ),
-        mock.patch.object(Buffers, "_allocate_raw", side_effect=torch.OutOfMemoryError),
-        mock.patch.object(Buffers, "_evict_unreserved", return_value=0),
-        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
         internals.side_effect = execute
         batch = SimpleNamespace(generation_requests=requests)
@@ -252,50 +246,22 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
 
 
 @pytest.mark.cpu_only
-def test_batch_scores_reuse_allocator_and_report_oom():
-    """Round allocations bypass driver queries. Only allocation OOM is recovered."""
-    from tensorrt_llm.logger import logger
-
-    manager = _make_triattention()
-    manager._request_capacity = 2
-    manager._score_scratch = torch.empty(16, dtype=torch.float32)
-    score_buffer = torch.empty(32, dtype=torch.float32)
-    with (
-        mock.patch.object(
-            Buffers,
-            "_allocate_raw",
-            side_effect=[
-                torch.OutOfMemoryError,
-                (score_buffer, None),
-                torch.OutOfMemoryError,
-                torch.OutOfMemoryError,
-                torch.OutOfMemoryError,
-                torch.OutOfMemoryError,
-                (score_buffer, None),
-                torch.OutOfMemoryError,
-                RuntimeError("unexpected allocation error"),
-            ],
-        ) as allocate,
-        mock.patch.object(Buffers, "_evict_unreserved", return_value=128) as reclaim,
-        mock.patch.object(
-            torch.cuda, "is_current_stream_capturing", side_effect=[False, False, False, True]
-        ),
-        mock.patch.object(logger, "warning_once") as warning,
-    ):
-        assert manager._batch_score_buffer(2).data_ptr() == score_buffer.data_ptr()
-        reclaim.assert_called_once_with(device_index=manager._score_scratch.get_device())
-        assert manager._batch_score_buffer(2) is None
-        assert allocate.call_count == 4
-        assert manager._batch_score_buffer(2) is None
-        assert reclaim.call_count == 2
-        assert allocate.call_count == 5
-        assert manager._batch_score_buffer(2).data_ptr() == score_buffer.data_ptr()
-        assert reclaim.call_count == 3
-        assert manager._batch_score_buffer(2) is None  # capture
-        assert reclaim.call_count == 3
-        assert "required bytes: 128" in warning.call_args.args[0]
-        with pytest.raises(RuntimeError, match="unexpected allocation error"):
-            manager._batch_score_buffer(2)
+def test_eviction_reuses_full_rounds_and_a_short_tail():
+    manager = _make_triattention(budget=4, beta=4)
+    requests = [_make_request(i, py_prompt_len=2) for i in range(5)]
+    manager.kv_cache_manager.kv_cache_map = {
+        i: SimpleNamespace(
+            capacity=10, history_length=2, is_active=True, resize=mock.Mock(return_value=True)
+        )
+        for i in range(5)
+    }
+    with _mocked_eviction_internals(manager, capacity=2) as prepare:
+        manager.on_generation_step_end(SimpleNamespace(generation_requests=requests))
+    rounds = [
+        [item.request.py_request_id for item in call.args[0]] for call in prepare.call_args_list
+    ]
+    assert rounds == [[0, 1], [2, 3], [4]]
+    assert all(request.py_num_compressed_tokens == 4 for request in requests)
 
 
 @pytest.mark.cpu_only

@@ -83,6 +83,10 @@ class _ColdPageCodecState:
     lifecycle_metadata: tuple = field(init=False)
     buffers: KVCCBuffers = field(init=False, repr=False)
 
+    @property
+    def element_bytes(self) -> int:
+        return 1 if self.runtime_type == 2 else 2
+
 
 class ColdPageQuantizationCompression(KVCacheCompressionManager):
     """Common codec registration, callbacks, and KV-row geometry for cold-page quantizers.
@@ -220,6 +224,27 @@ class ColdPageQuantizationCompression(KVCacheCompressionManager):
     ) -> tuple:
         """Build launch metadata for all lifecycles in a single codec allocation."""
         raise NotImplementedError
+
+    def _hot_buffers(self, layout: _ColdPageLayerLayout, hot_buffers, element_bytes: int):
+        """Resolve KVCM addresses in layout order. Only quantized rows require aligned access."""
+        if set(hot_buffers) != {buffer.role for buffer in layout.buffers}:
+            raise ValueError(
+                f"Cold-page layer {layout.layer_id} roles do not match its KVCM layout"
+            )
+        rows = layout.num_kv_heads * layout.tokens_per_page
+        for buffer in layout.buffers:
+            hot = hot_buffers[buffer.role]
+            base, stride, size = int(hot.raw_base), int(hot.raw_slot_bytes), int(hot.raw_bytes)
+            if base <= 0 or not 0 < size <= stride:
+                raise ValueError("Cold-page hot buffer has invalid address or size")
+            if buffer.quantized_range_elements:
+                if size != rows * layout.raw_row_stride_elements * element_bytes:
+                    raise ValueError(f"Hot buffer size does not match {self._FORMAT_NAME} geometry")
+                if base % 16 or stride % 16:
+                    raise ValueError(
+                        f"{self._FORMAT_NAME} hot address and Slot stride must be 16-byte aligned"
+                    )
+            yield buffer, base, stride, size
 
     def _calculate_quantized_range(
         self,

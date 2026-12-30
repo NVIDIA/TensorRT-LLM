@@ -384,12 +384,13 @@ def make_request(request_id, **overrides):
 
 
 @contextmanager
-def mocked_eviction_internals(manager):
+def mocked_eviction_internals(manager, *, capacity=1):
     """Exercise scheduling, publication and resize without running CUDA."""
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import DenseKVCompaction
 
     moves = DenseKVCompaction.__new__(DenseKVCompaction)
     moves.last_use = None
+    moves.max_requests_per_round = capacity
     moves.prepare_inputs = mock.Mock()
     moves.compact = mock.Mock()
     with (
@@ -510,7 +511,6 @@ def make_cute_buffers(
     manager.draft_kv_cache_manager = None
     manager.eviction_mode = eviction_mode
     manager.normalize_scores = normalize_scores
-    manager._request_capacity = max_requests
     manager._selection_width_capacity = decode_width
     manager._phase_omega = omega
     manager.beta = 1
@@ -533,7 +533,7 @@ def make_cute_buffers(
     )
 
     buffers = manager.buffers = KVCCBuffers()
-    manager._reserve_selection(buffers, tp_size=1)
+    manager._reserve_selection(buffers, tp_size=1, request_capacity=max_requests)
     caches = [(target, layout)]
     DenseKVCompaction.reserve(
         buffers, caches, keep_count, manager._selection_rows_per_request, max_requests
@@ -546,7 +546,6 @@ def make_cute_buffers(
         q_real.shape[2],
         seq_len,
         eviction_mode == "union",
-        max_requests,
     )
     buffers.allocate(device)
     manager._bind_selection(buffers)

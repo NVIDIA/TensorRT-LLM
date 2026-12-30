@@ -187,11 +187,10 @@ class DenseKVCompaction:
         caches: Sequence[tuple[KVCacheManagerV2, KVLayout]],
         keep_count: int,
         decision_rows: int,
-        round_size: int,
+        capacity: int,
     ) -> None:
         target, layout = caches[0]
-        capacity = target.max_batch_size
-        if not 0 < round_size <= capacity:
+        if not 0 < capacity <= target.max_batch_size:
             raise ValueError("Invalid number of requests per compaction round")
         if not 0 < capacity * decision_rows * keep_count < 2**31:
             raise ValueError("Selected position rows must fit the positive int32 range")
@@ -205,13 +204,16 @@ class DenseKVCompaction:
             if capacity * (max((keep_count, *local.sliding_layers)) + tail) >= 2**31:
                 raise ValueError("KV compaction offsets exceed the int32 range")
             width = local.blocks_per_request
-            buffers.reserve(("block_offsets", index), (cache.num_pools, capacity, 2, width))
-            shape = (cache.num_pools, round_size, 2, width)
-            buffers.reserve(("host_rows", index), shape, host=True)
+            # The native page-table copy reads and writes int4, including mapped host rows.
+            buffers.reserve(
+                ("block_offsets", index), (cache.num_pools, capacity, 2, width), alignment=16
+            )
+            shape = (cache.num_pools, capacity, 2, width)
+            buffers.reserve(("host_rows", index), shape, host=True, alignment=16)
             if cache.uses_device_page_table:
-                buffers.reserve(("device_rows", index), shape)
+                buffers.reserve(("device_rows", index), shape, alignment=16)
             host = not cache.uses_device_page_table
-            buffers.reserve(("copy_indices", index), (round_size,), host=host)
+            buffers.reserve(("copy_indices", index), (capacity,), host=host)
             buffers.constant(("index_scales", index), cache.index_scales, host=host)
             buffers.constant(("kv_offset", index), cache.kv_offset, host=host)
             reserve_move_buffers(buffers, local, capacity, keep_count, decision_rows, tail, index)
@@ -225,14 +227,14 @@ class DenseKVCompaction:
         """Build the mover once the policy and both caches have their final views."""
         target, self.layout = caches[0]
         self.swa_windows = tuple(self.layout.sliding_layers)
-        capacity = target.max_batch_size
+        capacity = len(buffers["copy_indices", 0])
         device = self.layout.layer_pools[0].device
         if kept_positions.ndim != 2 or kept_positions.device != device:
             raise ValueError("Position rows must be a matrix on the KV device")
         if kept_positions.dtype != torch.int32 or not kept_positions.is_contiguous():
             raise ValueError("Expected contiguous int32 position rows")
         self.position_capacity = kept_positions.shape[1]
-        self.max_requests_per_round = len(buffers["copy_indices", 0])
+        self.max_requests_per_round = capacity
         self.metadata_device = rows = buffers["move_metadata"].zero_()
         self.metadata_host = buffers["move_host"].zero_()
         self.metadata_host_np = self.metadata_host.numpy()

@@ -676,14 +676,20 @@ def test_turboquant_lifecycles_share_device_storage_with_distinct_launch_tables(
     assert all(table.is_cuda for table in tables)
     assert len({table.untyped_storage().data_ptr() for table in tables}) == 1
     assert len({table.data_ptr() for table in tables}) == 4
+    assert first.launches[0].encode_args[2] is second.launches[0].encode_args[2]
 
+    generator = torch.Generator(device="cuda").manual_seed(7)
     for layer in range(3):
+        codec.hot[layer, "key"][0].normal_(generator=generator)
         codec.hot[layer, "index_key"][0].fill_(layer + 1)
     torch.cuda.current_stream().synchronize()
     codec.encode([0], [0], lifecycle=1)
     codec.decode([1], [0], lifecycle=1)
     assert not codec.hot[0, "index_key"][1].any()
+    assert not codec.hot[0, "key"][1].any()
     for layer in (1, 2):
+        key = codec.hot[layer, "key"]
+        assert _nmse(key[0], key[1]) < 1.15 * PAPER_MSE[4]
         index = codec.hot[layer, "index_key"]
         assert torch.equal(index[1], index[0])
 

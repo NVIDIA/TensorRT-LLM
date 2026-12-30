@@ -399,7 +399,7 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
         buffers.reserve("integers", (*shape, _INTEGER_FIELDS), host=True)
         buffers.reserve("scales", (*shape, _SCALE_FIELDS), torch.float32, host=True)
         buffers.allocate()
-        element_bytes = 1 if codec_state.runtime_type == 2 else 2
+        element_bytes = codec_state.element_bytes
         metadata = []
         for lifecycle, wide, integers, scales in zip(
             lifecycles, buffers["wide"], buffers["integers"], buffers["scales"], strict=True
@@ -419,13 +419,8 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
             for layer_id, hot_buffers in layers.items():
                 layout = codec_state.layer_layouts[int(layer_id)]
                 layer_buffers: tuple[_Nvfp4BufferLayout, ...] = layout.buffers
-                if set(hot_buffers) != {buffer.role for buffer in layer_buffers}:
-                    raise ValueError(
-                        f"Cold-page layer {layer_id} roles do not match its KVCM layout"
-                    )
                 rows = layout.num_kv_heads * layout.tokens_per_page
                 stride = layout.raw_row_stride_elements
-                expected_raw_bytes = rows * stride * element_bytes
 
                 # Cold layer: [NVFP4 data per compressed buffer][scales then copied bytes
                 # per compressed buffer][buffers copied whole][16-byte padding].
@@ -447,25 +442,14 @@ class Nvfp4ColdPageQuantizationCompression(ColdPageQuantizationCompression):
                 scale_cursor = data_cursor + sum(packed_bytes.values())
                 cursor = scale_cursor + sum(scale_and_lossless_bytes.values())
 
-                for buffer in layer_buffers:
+                for buffer, raw_base, raw_slot_bytes, raw_bytes in self._hot_buffers(
+                    layout, hot_buffers, element_bytes
+                ):
                     is_compressed = buffer.scales is not None
-                    hot = hot_buffers[buffer.role]
-                    raw_base = int(hot.raw_base)
-                    raw_slot_bytes = int(hot.raw_slot_bytes)
-                    raw_bytes = int(hot.raw_bytes)
-                    if raw_base <= 0 or raw_bytes <= 0 or raw_bytes > raw_slot_bytes:
-                        raise ValueError("Cold-page hot buffer has invalid address or size")
-
                     if is_compressed:
                         data_offset, scale_offset = data_cursor, scale_cursor
                         data_cursor += packed_bytes[buffer.role]
                         scale_cursor += scale_and_lossless_bytes[buffer.role]
-                        if raw_bytes != expected_raw_bytes:
-                            raise ValueError("Hot buffer size does not match NVFP4 geometry")
-                        if raw_base % 16 or raw_slot_bytes % 16:
-                            raise ValueError(
-                                "NVFP4 hot address and Slot stride must be 16-byte aligned"
-                            )
                         half_groups = (
                             rows * buffer.quantized_range_elements // _ELEMENTS_PER_HALF_GROUP
                         )

@@ -651,7 +651,10 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         self, buffers: KVCCBuffers, codec_state: _ColdPageCodecState, lifecycles: Sequence[object]
     ) -> tuple[_TurboQuantColdPageMetadata, ...]:
         # Geometry determines table and mask sizes. Reserve all groups before compiling kernels.
-        element_bytes = 1 if codec_state.runtime_type == 2 else 2
+        # All launches in this codec use the same bit widths. Equal vector widths
+        # share the read-only codebook, even across different page lengths.
+        capability = torch.cuda.get_device_capability()
+        codebooks = {}
         layouts = []
         for index, lifecycle in enumerate(lifecycles):
             quantized: dict[_TurboQuantGeometry, list[tuple[int, int, int]]] = {}
@@ -659,27 +662,14 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             cursor = 0
             for layer_id, hot_buffers in lifecycle.layers.items():
                 layout = codec_state.layer_layouts[int(layer_id)]
-                if set(hot_buffers) != {buffer.role for buffer in layout.buffers}:
-                    raise ValueError(
-                        f"Cold-page layer {layer_id} roles do not match its KVCM layout"
-                    )
                 rows = layout.num_kv_heads * layout.tokens_per_page
-                for buffer in layout.buffers:
-                    hot = hot_buffers[buffer.role]
-                    raw_base, raw_slot_bytes = int(hot.raw_base), int(hot.raw_slot_bytes)
-                    raw_bytes = int(hot.raw_bytes)
-                    if raw_base <= 0 or raw_bytes <= 0 or raw_bytes > raw_slot_bytes:
-                        raise ValueError("Cold-page hot buffer has invalid address or size")
+                for buffer, raw_base, raw_slot_bytes, raw_bytes in self._hot_buffers(
+                    layout, hot_buffers, codec_state.element_bytes
+                ):
                     if not buffer.quantized_range_elements:
                         copied.append((raw_base, raw_slot_bytes, raw_bytes, cursor))
                         cursor += pad_up(raw_bytes, _ALIGNMENT)
                         continue
-                    if raw_bytes != rows * layout.raw_row_stride_elements * element_bytes:
-                        raise ValueError("Hot buffer size does not match TurboQuant geometry")
-                    if raw_base % _ALIGNMENT or raw_slot_bytes % _ALIGNMENT:
-                        raise ValueError(
-                            "TurboQuant hot address and Slot stride must be 16-byte aligned"
-                        )
                     geometry = _TurboQuantGeometry(
                         runtime_type=codec_state.runtime_type,
                         mode=self._mode,
@@ -700,13 +690,14 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
             for geometry, entries in quantized.items():
                 key = (index, geometry)
                 hot_base = min(base for base, _, _ in entries)
+                element_bytes = geometry.element_bytes
                 rows = [
                     ((base - hot_base) // element_bytes, slot_bytes // element_bytes, offset)
                     for base, slot_bytes, offset in entries
                 ]
-                constants = geometry.kernel_constants(True, torch.cuda.get_device_capability())
+                constants = geometry.kernel_constants(True, capability)
                 buffers.constant((key, "table"), rows, torch.int64)
-                buffers.constant((key, "centroids"), _centroid_table(constants))
+                codebooks[geometry.width] = constants
                 if geometry.mode == "fractional":
                     heads = geometry.rows // geometry.tokens_per_page
                     buffers.reserve(
@@ -724,11 +715,13 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
                 copy_args = word_bytes, max(row[2] for row in rows)
             layouts.append((groups, copy_args, cold_page_bytes))
 
+        for width, constants in codebooks.items():
+            buffers.constant(("centroids", width), _centroid_table(constants))
         buffers.allocate()
         metadata = []
         for index, (groups, copy_args, cold_page_bytes) in enumerate(layouts):
             launches = [
-                self._quantized_launch(buffers, index, geometry, hot_base, constants)
+                self._quantized_launch(buffers, index, geometry, hot_base, constants, capability)
                 for geometry, hot_base, constants in groups
             ]
             if copy_args is not None:
@@ -767,14 +760,14 @@ class TurboQuantColdPageQuantizationCompression(ColdPageQuantizationCompression)
         geometry: _TurboQuantGeometry,
         hot_base: int,
         encode_constants: dict[str, Any],
+        capability: tuple[int, int],
     ) -> _TurboQuantLaunch:
         from . import turboquant_kernels as kernels
 
         key = (index, geometry)
-        table, centroids = buffers[key, "table"], buffers[key, "centroids"]
+        table, centroids = buffers[key, "table"], buffers["centroids", geometry.width]
         device = table.device
         encode_w, decode_w = self._group_parameters(geometry, device)
-        capability = torch.cuda.get_device_capability(device)
         decode_constants = geometry.kernel_constants(False, capability)
         passes = geometry.decode_passes(decode_constants.pop("HALVES", False))
         encode_args = (table, encode_w, centroids)
