@@ -105,6 +105,7 @@ class Cohere2Attention(Attention):
             pos_embd_params = PositionalEmbeddingParams(
                 type=PositionEmbeddingType.rope_gptj,
                 rope=rope_params,
+                is_neox=False,
             )
             self.attention_window_size = config.sliding_window
         else:
