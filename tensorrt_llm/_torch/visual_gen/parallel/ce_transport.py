@@ -22,7 +22,7 @@ import torch.distributed as dist
 
 from tensorrt_llm.logger import logger
 
-from .symm_mem_pool import SymmMemPool, probe_symmetric_memory
+from .symm_mem_pool import DEFAULT_TIMEOUT_MS, SymmMemPool, probe_symmetric_memory
 
 
 class CeTransportUnrecoverableError(RuntimeError):
@@ -76,7 +76,12 @@ class CeTransport:
     @classmethod
     @torch.inference_mode(False)
     def create(
-        cls, group: dist.ProcessGroup, device: torch.device, min_channels: int
+        cls,
+        group: dist.ProcessGroup,
+        device: torch.device,
+        min_channels: int,
+        *,
+        timeout_ms: int = DEFAULT_TIMEOUT_MS,
     ) -> "CeTransport | None":
         """Create on group at the local CUDA device, returning None on collective rejection.
 
@@ -99,7 +104,7 @@ class CeTransport:
             transport = None
             if not error:
                 try:
-                    transport = cls(SymmMemPool(group, device, probe_fused_waits=True))
+                    transport = cls(SymmMemPool(group, device, timeout_ms, probe_fused_waits=True))
                 except RuntimeError as exc:
                     error = str(exc)
             jit_error = ""

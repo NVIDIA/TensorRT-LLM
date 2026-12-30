@@ -247,6 +247,7 @@ def _reduce_kernel() -> "JITFunction":
         base_ptr,
         out_ptr,
         bias_ptr,
+        bias_stride,
         src_stride,
         numel,
         n_cols,
@@ -267,7 +268,9 @@ def _reduce_kernel() -> "JITFunction":
         mask = offs < numel
         acc = tl.load(base_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         if HAS_BIAS:
-            b = tl.load(bias_ptr + offs % n_cols, mask=mask, other=0.0).to(tl.float32)
+            b = tl.load(bias_ptr + (offs % n_cols) * bias_stride, mask=mask, other=0.0).to(
+                tl.float32
+            )
             acc = (acc + b).to(tl.bfloat16).to(tl.float32)
         for r in tl.static_range(1, TP):
             acc += tl.load(base_ptr + r * stride + offs, mask=mask, other=0.0).to(tl.float32)
@@ -326,6 +329,7 @@ def fixed_order_reduce_bf16(
         partials,
         out,
         out if bias is None else bias,
+        1 if bias is None else bias.stride(0),
         partials.stride(0),
         numel,
         n,
@@ -595,7 +599,7 @@ class CeReduceScatter(CeWorkspace):
 # =============================================================================
 
 
-class CeReduceScatterState(CeState):
+class CeReduceScatterState(CeState[CeReduceScatter]):
     """The copy-engine reduce-scatter state of one TP group: its own pool (separate from the
     gather's: different region size, no slot aliasing hazard), transport, slot counter, probe
     verdict.
@@ -697,6 +701,20 @@ class CeReduceScatterState(CeState):
         logger.info_once(
             f"Token-sharded TP ({self.group_name}): copy-engine reduce-scatter on.",
             key=("token_sharded_ce_reduce_scatter", self.group_name),
+        )
+
+    def captured_shape_fallback(self, plan: "TokenShardPlan") -> bool:
+        """Whether the agreed shape must use NCCL with the current captured allocation."""
+        transport = self.transport
+        return bool(
+            self._available
+            and transport is not None
+            and transport._captured
+            and transport.pool.reserved
+            and self.consumer_ns
+            and not transport.covers(
+                Bf16RowsRegionLayout(min(plan.local_rows, CHUNK_ROWS), max(self.consumer_ns))
+            )
         )
 
     def begin_forward(self) -> None:

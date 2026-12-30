@@ -1199,6 +1199,9 @@ class TokenShardedTP:
                     (rs_mode, self._rs_state),
                 )
                 if mode != "nccl"
+                and not (
+                    plan is not None and state is not None and state.captured_shape_fallback(plan)
+                )
             )
             if not any(state is None or state.may_have_live_transport for state in states):
                 raise
@@ -1245,7 +1248,7 @@ class TokenShardedTP:
         state.prepare(plan)
         if state.effective:
             self._validate_ce_consumers()
-        elif self.gather_mode == "copy_engine":
+        elif self.gather_mode == "copy_engine" and not state._available:
             raise RuntimeError(
                 f"tp_gather_mode='copy_engine' cannot run: {state.reason}. "
                 "Use tp_gather_mode='auto' to allow NCCL fallback."

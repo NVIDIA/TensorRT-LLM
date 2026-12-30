@@ -17,10 +17,11 @@
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import timedelta
-from typing import Literal, NamedTuple, NoReturn, TypeVar, cast
+from typing import Generic, Literal, NamedTuple, NoReturn, TypeVar, cast
 
 import torch
 import torch.distributed as dist
+from typing_extensions import Self
 
 from tensorrt_llm.logger import logger
 
@@ -395,7 +396,10 @@ class CeWorkspace:
             dist.destroy_process_group(self._control_group)
 
 
-class CeState:
+_Workspace = TypeVar("_Workspace", bound=CeWorkspace)
+
+
+class CeState(Generic[_Workspace]):
     """Per-group lifecycle shared by every protocol: probe once (rank-agreed), ``effective`` /
     ``reason``, one warning naming the fallback, closed-state refusal, and a registry keyed by
     group name -- ONE registry per subclass, so two protocols over one group never collide.
@@ -444,7 +448,7 @@ class CeState:
         """str: Why the protocol is not effective, or "" while it is."""
         self.pool: SymmMemPool | None = None
         self.ce: CeTransport | None = None
-        self.transport: CeWorkspace | None = None
+        self.transport: _Workspace | None = None
         self._probe_status: Literal["pending", "failed", "complete"] = "pending"
         self._available = False
         self._closed = False
@@ -459,17 +463,17 @@ class CeState:
     # --- registry -----------------------------------------------------------------------------
 
     @classmethod
-    def get(cls, group_name: str) -> "CeState":
+    def get(cls, group_name: str) -> Self:
         """The registered state of ``group_name``; raises ``KeyError`` when there is none."""
         state = cls._registry.get(group_name)
         if state is None:
             raise KeyError(group_name)
-        return state
+        return cast(Self, state)
 
     @classmethod
-    def register(cls, state: "CeState") -> "CeState":
+    def register(cls, state: Self) -> Self:
         """Register ``state`` for its group name, or return the one already registered for it."""
-        return cls._registry.setdefault(state.group_name, state)
+        return cast(Self, cls._registry.setdefault(state.group_name, state))
 
     @classmethod
     def release(cls, group_name: str) -> None:
@@ -510,7 +514,9 @@ class CeState:
                 f"{what}: the first call of group {self.group_name!r} ran under CUDA-graph "
                 "capture; run an eager warm-up call first."
             )
-        self.ce = CeTransport.create(self.group, self._device, min_channels)
+        self.ce = CeTransport.create(
+            self.group, self._device, min_channels, timeout_ms=self.timeout_ms
+        )
         self.reason = ""
         if self.ce is None:
             self.reason = "CE transport unavailable"
@@ -527,7 +533,6 @@ class CeState:
                     self._warn(f"{what} unavailable for group {self.group_name!r}: {self.reason}.")
                 else:
                     self.pool = self.ce.pool
-                    self.pool.timeout_ms = self.timeout_ms
                     self._make_transport()
             except Exception as exc:
                 self._probe_status = "failed"

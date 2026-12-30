@@ -460,6 +460,17 @@ class CeAllGather(CeWorkspace):
         self.ce.wait_ready(src, self._ready_channel(slot))
         return self._local_region(slot, src)
 
+    def drain(self) -> None:
+        """Release abandoned operands after all ranks complete eager recovery."""
+        super().drain()
+        if not _is_capturing():
+            self._local = [None] * self.slots
+
+    def close(self) -> None:
+        """Release operands after the transport closes successfully."""
+        super().close()
+        self._local = [None] * self.slots
+
     def done(self, slot: int) -> None:
         """Complete the boundary on ``slot``: wait the ready flags no chunk consumed, join the
         side stream into the current stream, release the slot to the peers and note a captured
@@ -477,7 +488,7 @@ class CeAllGather(CeWorkspace):
 # =============================================================================
 
 
-class CeGatherState(CeState):
+class CeGatherState(CeState[CeAllGather]):
     """The copy-engine gather state of one TP group: pool, transport, slot counter, probe verdict.
 
     Created and registered by ``TokenShardedTP`` (two instances over one group, e.g. the two
@@ -549,6 +560,10 @@ class CeGatherState(CeState):
         if self.transport._captured and self.pool is not None and self.pool.reserved:
             self.effective = False
             self.reason = "shape exceeds captured CE gather capacity"
+            logger.info_once(
+                f"Token-sharded TP ({self.group_name}): {self.reason}; using NCCL.",
+                key=("token_sharded_ce_gather_capacity", self.group_name),
+            )
             return
         if _is_capturing():
             raise RuntimeError(
@@ -560,6 +575,18 @@ class CeGatherState(CeState):
         logger.info_once(
             f"Token-sharded TP ({self.group_name}): copy-engine all-gather on.",
             key=("token_sharded_ce_gather", self.group_name),
+        )
+
+    def captured_shape_fallback(self, plan: "TokenShardPlan") -> bool:
+        """Whether the agreed shape must use NCCL with the current captured allocation."""
+        transport = self.transport
+        return bool(
+            self._available
+            and transport is not None
+            and transport._captured
+            and transport.pool.reserved
+            and self.consumer_ks
+            and not transport.covers(RegionLayout(plan.local_rows, max(self.consumer_ks)))
         )
 
     def begin_forward(self) -> None:

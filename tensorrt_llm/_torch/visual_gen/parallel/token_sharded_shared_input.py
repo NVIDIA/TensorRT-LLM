@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit gather sharing for sibling projections of the same token-sharded activation."""
 
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 import torch.nn as nn
@@ -58,13 +58,15 @@ def share_input(
     and keep each module's own quantization and projections. For active LoRA, pass
     prequantize=False. Supply BF16 for NVFP4 users so their consumer-specific scales stay local.
     """
+    from ...modules.gated_mlp import GatedMLP
+    from ...modules.linear import Linear
     from ...modules.mlp import MLP
     from .token_sharded_modules import TokenShardedColumn, TokenShardedMLP
 
     consumers = tuple(consumers)
     if not consumers:
         raise ValueError("share_input requires at least one consumer")
-    projections = []
+    projections: list[Linear] = []
     requires_dense = False
     for index, consumer in enumerate(consumers):
         if any(consumer is previous for previous in consumers[:index]):
@@ -74,15 +76,15 @@ def share_input(
         if consumer._token_sharded_tp is not tp:
             raise ValueError("share_input consumers must belong to the same token stream")
         if isinstance(consumer, TokenShardedColumn):
-            projections.append(consumer)
+            projections.append(cast(Linear, consumer))
         elif isinstance(consumer, MLP):
             projections.append(consumer.up_proj)
-        elif consumer.split_gate_up:
+        elif cast(GatedMLP, consumer).split_gate_up:
             # A split MLP needs both projections; no single precomputed gate/up result exists.
-            projections.append(consumer.up_proj)
+            projections.append(cast(GatedMLP, consumer).up_proj)
             requires_dense = True
         else:
-            projections.append(consumer.gate_up_proj)
+            projections.append(cast(GatedMLP, consumer).gate_up_proj)
     width = projections[0].in_features
     if any(projection.in_features != width for projection in projections):
         raise ValueError("share_input consumers must have the same input width")

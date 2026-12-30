@@ -33,7 +33,7 @@ converted model are not supported.
 
 from collections.abc import Mapping
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -234,7 +234,7 @@ class TokenShardedMLP(TokenShardedAdapter):
                     final_params = (
                         args[1] if len(args) >= 2 else kwargs.get("final_all_reduce_params")
                     )
-                    partial = self._down_from_gate_up(value, final_params)
+                    partial = cast(GatedMLP, self)._down_from_gate_up(value, final_params)
                 else:
                     partial = super().forward(value, *args, **kwargs)
                 return tp.local_view(tp.reduce_scatter(partial))
@@ -253,7 +253,7 @@ class TokenShardedMLP(TokenShardedAdapter):
 
     def _down_proj_without_bias(self, x: torch.Tensor | Fp4QuantizedTensor) -> torch.Tensor:
         """Apply the local row projection before the token reduce-scatter."""
-        return self.down_proj.apply_linear(x, bias=None)
+        return cast(MLP, self).down_proj.apply_linear(x, bias=None)
 
     def _lora_active(self, args: tuple, kwargs: dict) -> bool:
         """Whether the wrapped ``forward`` takes its LoRA path for this call.
@@ -281,8 +281,8 @@ class TokenShardedMLP(TokenShardedAdapter):
         return (
             tp.effective_reduce_scatter_mode == "copy_engine"
             and not lora_params
-            and fp8_block_scale_prequant_ok(self.up_proj)
-            and fp8_block_scale_prequant_ok(self.down_proj)
+            and fp8_block_scale_prequant_ok(cast(MLP, self).up_proj)
+            and fp8_block_scale_prequant_ok(cast(MLP, self).down_proj)
         )
 
     def _ce_up_and_activation(self, x):
@@ -294,7 +294,8 @@ class TokenShardedMLP(TokenShardedAdapter):
         ``MLP.forward`` need an NVFP4 or unquantized ``up_proj`` and never apply to an FP8
         block-scale one, the only kind the fused gather takes.
         """
-        return self._act_from_up(self._token_sharded_tp.ce_gather_gemm(self.up_proj, x))
+        mlp = cast(MLP, self)
+        return mlp._act_from_up(self._token_sharded_tp.ce_gather_gemm(mlp.up_proj, x))
 
 
 _KIND_ADAPTERS = {COLUMN: TokenShardedColumn, ROW: TokenShardedRow, MLP_KIND: TokenShardedMLP}
