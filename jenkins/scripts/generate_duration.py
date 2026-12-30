@@ -540,10 +540,8 @@ def main():
         test_lists_dir = os.path.dirname(os.path.abspath(args.test_list_dir))
         qa_specs, _ = load_test_list_specs(os.path.join(test_lists_dir, "qa", "functional"))
         previous_durations = load_registered_durations(test_lists_dir, qa_specs)
-    test_durations = {
-        **previous_durations,
-        **query_opensearch_durations(args.days, cluster=args.cluster, test_names=specs),
-    }
+    fresh_durations = query_opensearch_durations(args.days, cluster=args.cluster, test_names=specs)
+    test_durations = {**previous_durations, **fresh_durations}
 
     # Callers treat an existing file as a live cluster, so a cluster with (almost)
     # nothing to schedule from gets no file instead of a near-empty one.
@@ -564,6 +562,7 @@ def main():
     print("\nSummary:")
     print(f"  OpenSearch index       : {OPENSEARCH_INDEX}")
     print(f"  Days looked back       : {args.days}")
+    print(f"  Fresh duration entries : {len(with_pytest_split_keys(fresh_durations))}")
     print(f"  Unique tests in output : {len(test_durations)}")
     print(f"  Output written to      : {NEW_TEST_DURATION}")
 
