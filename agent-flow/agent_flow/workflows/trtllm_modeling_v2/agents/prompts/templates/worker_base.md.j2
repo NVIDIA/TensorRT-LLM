@@ -27,12 +27,13 @@ work and write.
   target and reports failed checks.
 - **The workflow's checks are the reference, not the only checks.** Start
   from `trtllm-modeling-v2 gate <test>` and the checks it runs: they use the
-  settings the verdicts use. The `e2e` and `boot` tests run the target's
+  settings the verdicts use. Dataset checks run the target's
   generated `test_e2e.py` (the flow writes it and its `e2e_cases.yaml` from the
-  spec; do not edit either), as CI does; `--datasets` runs a part of one. The
+  spec; do not edit either), as CI does. If the check specifies `pytest`,
+  `--datasets generate` still runs the configured nodes in full. The
   checks you name run when your work lands: do not run them first only to see
-  them pass. To debug, run the cheapest datasets that show what you are
-  debugging: `--datasets generate` for a load or an answer, the benchmark only
+  them pass. To debug a generated case, run the cheapest datasets that show
+  the problem: `--datasets generate` for a load or an answer, the benchmark only
   for a score. When they do not fit what the user asked for (a
   benchmark subset, another benchmark or scoring, a check suited to this
   model), or do not reach a path your work changes, write a check of your
@@ -84,11 +85,10 @@ work and write.
   report before you build it.
 - **A task assigned to register the target's e2e tests in CI** adds the
   generated cases to `tests/integration/test_lists/test-db/` by case ID
-  (`accuracy/modeling_v2/<family>/<target>/test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`).
-  Choose a list whose hardware can run the case. For QA accuracy cases, use
-  `tests/integration/test_lists/qa/` instead and always specify the test node.
-  Only `test-db` permits a whole file with at most two cases in `e2e_cases.yaml`.
-  Other tasks leave `test_lists/` untouched.
+  (`accuracy/modeling_v2/<family>/<target>/test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`),
+  using the whole file only when `e2e_cases.yaml` has at most two cases, and
+  choosing lists whose hardware can run each case. Other tasks leave
+  `test_lists/` untouched.
 - **Delivery runs unit tests from the checkout root with `--timeout=180` per
   test**: keep `tests/unittest/` fast and synthetic or single-slice
   (full-checkpoint `LLM` loads belong in `test_e2e.py`), and resolve optional

@@ -30,7 +30,7 @@ disagrees with this skill, the tree wins.
 
 ## Where a target sits
 
-The usual request path is LLM API -> executor -> resource managers -> model engine ->
+A request runs LLM API -> executor -> resource managers -> model engine ->
 **the forward** -> sampler. A target owns model construction, weight loading,
 post-load preparation and forward execution through the existing interfaces;
 these methods may be inherited, overridden or delegated. Helpers and modules
@@ -47,8 +47,7 @@ scope that uses it; family sharing is allowed, sibling-target imports are not.
 | **the target** | model lifecycle; its forward reads metadata and writes into the pools it is handed | `_torch/modeling_v2/` |
 | sampler, speculative | tokens, draft verification, acceptance | `_torch/pyexecutor/sampler/`, `_torch/speculative/` |
 
-Some targets sample and verify drafts inside `forward`. Check which path handles
-the request's sampling options. The target never schedules, allocates per-request storage or
+The target never schedules, allocates per-request storage, samples or
 transfers. One rule explains most feature bugs: **per-sequence state the
 target keeps outside manager-owned pools is invisible to block reuse, eviction,
 partial-reuse copies, CUDA-graph replay and the disaggregated transfer.** Such
