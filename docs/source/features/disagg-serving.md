@@ -331,6 +331,7 @@ The router signs these fields when you configure `internal_request_auth_key`.
 For the Python LLM API, set `request_type="generation_only"` on the context result's `disaggregated_params`.
 Pass these parameters and the expanded token IDs to `generate_async()`.
 You can preprocess the IDs before submission.
+Empty media maps and matching prompt embeddings also permit restoration from the context reply.
 Generation checks the item runs against the prompt and checks the supplied mRoPE tensors before it uses them.
 It rejects inconsistent metadata.
 
@@ -342,7 +343,9 @@ An older reply without this marker can cause a literal placeholder to get a priv
 Upgrade the router and generation workers before the context workers.
 
 If generation receives media, attached embeddings or prepared multimodal state, it uses that local input.
-It does not apply the context identity or compare it with the local identity.
+Generation compares local item hashes and token runs with the context identity before it permits KV reuse.
+A missing or different identity gives the request a private salt.
+This also applies to `generation_first`, where no context reply is available at submission.
 Callers must keep these inputs consistent with the transferred KV.
 In ZeroMQ `auto` and `strict` modes, the worker rejects requests with separate context and local mRoPE handles.
 Send only the expanded token IDs with the context reply to use the context positions.

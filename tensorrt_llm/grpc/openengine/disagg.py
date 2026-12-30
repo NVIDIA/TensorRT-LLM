@@ -277,10 +277,14 @@ def disaggregated_params_from_request(
         attrs = _struct_to_dict(session.attributes_struct)
         _validate_kv_session(session, attrs, is_remote=is_remote)
         handoff = {}
-        if not request.media and request.WhichOneof("input") == "token_ids":
+        use_context = not request.media and request.WhichOneof("input") == "token_ids"
+        if use_context or "multimodal_input" in attrs:
             from tensorrt_llm._torch.shared_tensor import _SharedTensorRebuildMethodRegistry
 
             for name in (*MULTIMODAL_HANDOFF_FIELDS, *_MM_SPAN_FIELDS):
+                # Local media keep their own positions. Compare only the item identity.
+                if not use_context and name not in ("multimodal_input", "multimodal_prompt_length"):
+                    continue
                 if name not in attrs:
                     continue
                 if not isinstance(attrs[name], str):

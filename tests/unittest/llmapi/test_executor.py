@@ -422,6 +422,38 @@ def _sparse_decode_inputs(
     return PreprocessedInputs(ids, MultimodalParams(local)), handoff
 
 
+@pytest.mark.parametrize("generation_first", [False, True])
+def test_decode_requires_context_identity_for_reuse(
+        generation_first: bool) -> None:
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor()
+    reply = DisaggregatedParams(request_type="generation_only")
+    if generation_first:
+        reply.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
+    ids = [10, 101, 102, 20]
+    local = MultimodalInput([[9] * 8], [1], [2])
+    salts = set()
+    for _ in range(2):
+        for inputs in (ids, PreprocessedInputs(ids, MultimodalParams(local))):
+            with patch.object(RequestOutput, "_from_generation_result"):
+                llm.generate_async(inputs,
+                                   disaggregated_params=reply,
+                                   cache_salt="tenant")
+            salts.add(
+                llm._executor.generate_async.call_args.kwargs["cache_salt"])
+    assert len(salts) == 4 and None not in salts and "tenant" not in salts
+    if not generation_first:
+        reply.multimodal_input = local
+        _decode_keys(llm, PreprocessedInputs(ids, MultimodalParams(local)),
+                     reply)
+        assert llm._executor.generate_async.call_args.kwargs[
+            "cache_salt"] is None
+
+
 def test_decode_keeps_prepared_image_identity() -> None:
     llm = _decode_llm()
     ids = [1, 7, 2, 7, 3, 7]
@@ -432,6 +464,7 @@ def test_decode_keeps_prepared_image_identity() -> None:
         handoff.multimodal_input = MultimodalInput([[9] * 8, [8] * 8], [1, 5],
                                                    [2, 1])
         tokens = _decode_keys(llm, prepared, handoff)
+        assert llm._executor.generate_async.call_args.kwargs["cache_salt"]
         assert tokens[1].digest == value.to_bytes(4, "big") * 8
         keys.append(tokens)
     assert keys[0] != keys[1]
@@ -829,6 +862,7 @@ def test_decode_keys_attached_embeddings() -> None:
             }
         }
         tokens = _decode_keys(llm, inputs, handoff)
+        assert llm._executor.generate_async.call_args.kwargs["cache_salt"]
         assert isinstance(tokens[2], bytes) and len(tokens[2]) == 32
         keys.append(tokens[2])
     assert keys[0] != keys[1]

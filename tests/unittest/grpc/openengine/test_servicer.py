@@ -448,8 +448,8 @@ def test_prefill_ready_round_trip_multimodal() -> None:
 
     request.media.add(modality=generation_pb2.MODALITY_IMAGE, raw_bytes=b"other")
     local = oe_disagg.disaggregated_params_from_request(request)
-    assert local is not None and local.multimodal_input is None
-    assert local.multimodal_prompt_length is None
+    assert local is not None and local.multimodal_input == params.multimodal_input
+    assert local.multimodal_prompt_length == 4
     assert local.mrope_position_ids_handle is None and local.mrope_position_deltas_handle is None
 
 

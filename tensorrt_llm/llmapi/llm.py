@@ -297,6 +297,12 @@ def _context_first_decode(params: DisaggregatedParams | None) -> bool:
             and params.schedule_style != DisaggScheduleStyle.GENERATION_FIRST)
 
 
+def _empty_media(media: object) -> bool:
+    return media is None or (isinstance(media, Mapping) and all(
+        items is None or isinstance(items, (list, tuple)) and not items
+        for items in media.values()))
+
+
 def _normalize_decode_inputs(
     inputs: GenerationInputs | PreprocessedInputs,
     params: DisaggregatedParams | None,
@@ -307,12 +313,7 @@ def _normalize_decode_inputs(
             or inputs.get("prompt_token_ids") is None):
         return inputs
     for key in ("multi_modal_data", "multi_modal_embeddings"):
-        if key not in inputs:
-            continue
-        media = inputs[key]
-        if media is None or (isinstance(media, Mapping) and all(
-                items is None or isinstance(items, (list, tuple)) and not items
-                for items in media.values())):
+        if key in inputs and _empty_media(inputs[key]):
             inputs = dict(inputs)
             del inputs[key]
     return inputs
@@ -357,6 +358,19 @@ def _context_mrope(params: DisaggregatedParams, prompt_len: int) -> dict:
             "mrope_position_deltas": copy.deepcopy(delta),
         }
     }
+
+
+def _matches_context(local: MultimodalInput | None, params: DisaggregatedParams,
+                     prompt_len: int) -> bool:
+    """Local hashes alone cannot identify the transferred KV."""
+    context = params.multimodal_input
+    return (local is not None and context is not None
+            and bool(context.multimodal_hashes)
+            and local.multimodal_hashes == context.multimodal_hashes
+            and _conflicting_mm_field(local, context) is None
+            and _conflicting_mm_field(context, params,
+                                      (*_MM_SPAN_FIELDS, "multimodal_hashes"))
+            is None and params.multimodal_prompt_length in (None, prompt_len))
 
 
 def _context_identity(
@@ -1337,48 +1351,57 @@ class BaseLLM:
                     "prompt_embeds of a generation-only request must match "
                     "the context request's.")
 
-            if _context_first_decode(disaggregated_params):
-                assert disaggregated_params is not None
-                if (is_text_only_handoff(disaggregated_params) and
-                        disaggregated_params.mrope_position_ids_handle is None
-                        and disaggregated_params.mrope_position_deltas_handle
-                        is None):
-                    # An empty media map can still add a mask and block flag.
-                    # Leave local media and prepared state alone.
-                    if multimodal_params is None or (
-                            multimodal_params.multimodal_input is None and
-                        (multimodal_params.multimodal_data or {}).keys() <= {
-                            "multimodal_embed_mask_cumsum",
-                            "mm_bidirectional_blocks"
-                        }):
+            if is_gen_only and disaggregated_params is not None:
+                params = disaggregated_params
+                local = multimodal_params.multimodal_input if multimodal_params else None
+                data = (multimodal_params.multimodal_data
+                        or {}) if multimodal_params else {}
+                # An empty media map can still add a mask and block flag.
+                has_media = (local is not None or bool(
+                    data.keys() - {
+                        "multimodal_embed_mask_cumsum",
+                        "mm_bidirectional_blocks", "mrope_config"
+                    }) or isinstance(inputs, dict)
+                             and any(not _empty_media(inputs.get(key))
+                                     for key in ("multi_modal_data",
+                                                 "multi_modal_embeddings")))
+                if has_media:
+                    private = not _matches_context(local, params,
+                                                   len(prompt_token_ids))
+                elif (is_text_only_handoff(params)
+                      and params.mrope_position_ids_handle is None
+                      and params.mrope_position_deltas_handle is None):
+                    private = False
+                    if _context_first_decode(
+                            params) and "mrope_config" not in data:
                         disaggregated_params = replace(
-                            disaggregated_params,
+                            params,
                             multimodal_positions=None,
                             multimodal_lengths=None)
-                # An HTTP frontend can preprocess the expanded IDs before submission.
-                elif (multimodal_params is None and prompt is None
-                      and (prompt_embeds is None
-                           or disaggregated_params.prompt_embeds is not None)
-                      and encoder_input_token_ids is None
-                      and (not isinstance(inputs, dict) or
-                           (inputs.get("multi_modal_data") is None
-                            and inputs.get("multi_modal_embeddings") is None))):
-                    data = _context_mrope(disaggregated_params,
-                                          len(prompt_token_ids))
-                    restored_mrope = bool(data)
+                else:
                     identity, private = _context_identity(
                         getattr(self, "input_processor", None),
-                        prompt_token_ids, disaggregated_params)
-                    if data or identity is not None:
-                        multimodal_params = MultimodalParams(
-                            multimodal_input=identity, multimodal_data=data)
-                    if private:
-                        # A later turn can never reuse this request's private KV.
-                        cache_salt = secrets.token_hex(16)
-                        conversation_params = None
-                        if scheduling_params is not None and scheduling_params.subagent_affinity_id:
-                            scheduling_params = replace(
-                                scheduling_params, subagent_affinity_id=None)
+                        prompt_token_ids, params)
+                    # An HTTP frontend can preprocess the expanded IDs before submission.
+                    if (_context_first_decode(params)
+                            and multimodal_params is None and prompt is None
+                            and encoder_input_token_ids is None
+                            and (prompt_embeds is None
+                                 or params.prompt_embeds is not None)):
+                        data = _context_mrope(params, len(prompt_token_ids))
+                        restored_mrope = bool(data)
+                        if data or identity is not None:
+                            multimodal_params = MultimodalParams(
+                                multimodal_input=identity, multimodal_data=data)
+                    elif identity is not None:
+                        private = True
+                if private:
+                    # A later turn can never reuse this request's private KV.
+                    cache_salt = secrets.token_hex(16)
+                    conversation_params = None
+                    if scheduling_params is not None and scheduling_params.subagent_affinity_id:
+                        scheduling_params = replace(scheduling_params,
+                                                    subagent_affinity_id=None)
                 # Postprocessing workers relay these params with each output chunk.
                 if (restored_mrope
                         or disaggregated_params.multimodal_input is not None

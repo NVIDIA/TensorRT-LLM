@@ -2654,14 +2654,16 @@ def test_qwen_raw_float_array_batch_rescale(dark_image_first):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("case", ["resize", "null_video", "video", "float_tuple"])
 def test_qwen2_item_identity_across_requests(case: str) -> None:
-    from transformers import Qwen2VLImageProcessor, Qwen2VLVideoProcessor
+    from transformers import Qwen2VLImageProcessor
+    from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
 
     from tensorrt_llm.inputs.multimodal_data import VideoData
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 
     processor = _make_qwen_media_processor("qwen2")
-    processor.processor.image_processor = Qwen2VLImageProcessor()
-    processor.processor.video_processor = Qwen2VLVideoProcessor()
+    hf_processor: Any = processor.processor
+    hf_processor.image_processor = Qwen2VLImageProcessor()
+    hf_processor.video_processor = Qwen2VLVideoProcessor()
     process = create_input_processor_with_hash(processor)
     image = "<|vision_start|><|image_pad|><|vision_end|>"
     video = "<|vision_start|><|video_pad|><|vision_end|>"
