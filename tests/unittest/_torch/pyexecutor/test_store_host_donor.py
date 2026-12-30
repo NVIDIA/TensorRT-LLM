@@ -1889,11 +1889,64 @@ def test_the_donor_reads_the_client_config_an_external_launcher_provisioned(monk
     assert creator._donor_environ(llm_args) is None
     monkeypatch.delenv(store_config.CONFIG_PATH_ENV)
     assert creator._donor_environ(SimpleNamespace(kv_connector_config=None)) is None
-    # The connector's protocol comes from the same file; absent means rdma.
-    assert creator._connector_protocol(llm_args) == "rdma"
-    rendered.write_text('{"protocol": "nvlink"}')
-    assert creator._connector_protocol(llm_args) == "nvlink"
     assert creator._connector_protocol(SimpleNamespace(kv_connector_config=None)) is None
+
+
+@pytest.mark.parametrize(
+    "protocol, refused",
+    [(None, True), ("rdma", True), ("nvlink", False)],
+    ids=["omitted", "rdma", "nvlink"],
+)
+def test_an_nvlink_donor_refuses_its_connectors_protocol_before_registering(
+    monkeypatch, tmp_path, protocol, refused
+):
+    """The connector's protocol is resolved as the connector resolves it.
+
+    A client config in MOONCAKE_CONFIG_PATH alone, without a mooncake_store
+    block, means rdma when it names no protocol, so an NVLink donor beside it
+    is refused before it registers anything.
+    """
+    from tensorrt_llm._torch.pyexecutor.connectors import registry
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import config as store_config
+
+    creator = _creator()
+    document = {
+        "master_server_address": "10.0.0.1:8700",
+        "metadata_server": "P2PHANDSHAKE",
+        "device_name": "",
+        "global_segment_size": "1GiB",
+        "local_buffer_size": "256MiB",
+        "model_key": "m",
+    }
+    if protocol is not None:
+        document["protocol"] = protocol
+    path = tmp_path / "mooncake.json"
+    path.write_text(json.dumps(document))
+    monkeypatch.setenv(store_config.CONFIG_PATH_ENV, str(path))
+    module = registry.CONNECTOR_REGISTRY["mooncake-store"]["connector_module"]
+    llm_args = SimpleNamespace(
+        kv_connector_config=SimpleNamespace(connector_module=module, mooncake_store=None)
+    )
+    connector_protocol = creator._connector_protocol(llm_args)
+    assert connector_protocol == (protocol or "rdma")
+
+    def registered():
+        raise AssertionError("registered")
+
+    monkeypatch.setattr(shd, "_reserve_active_slot", registered)
+    config = SimpleNamespace(protocol="nvlink", late_size_per_node=0, late_auto=None)
+    expected = (
+        (ValueError, "KV connector uses 'rdma'") if refused else (AssertionError, "registered")
+    )
+    with pytest.raises(expected[0], match=expected[1]):
+        shd.start_store_host_donor(
+            config,
+            rank=0,
+            local_rank=0,
+            local_size=1,
+            environ={},
+            connector_protocol=connector_protocol,
+        )
 
 
 def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
