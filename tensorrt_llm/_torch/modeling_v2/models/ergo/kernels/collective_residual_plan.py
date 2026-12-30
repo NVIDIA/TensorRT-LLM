@@ -224,6 +224,7 @@ class CollectiveResidualPlan:
         whole_rows: bool = False,
         # With enable_pdl, short joins launch with PDL too; whole rows and TEP16 two-shot always do.
         short_pdl: bool = False,
+        # Fold the expert route reduction into joins of up to MAX_JOIN_TOKENS, not _FOLD_LIMIT.
         fold_all: bool = False,
         early_shared: bool = False,
         fold_preload: bool = False,
