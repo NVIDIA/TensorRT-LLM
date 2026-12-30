@@ -43,7 +43,9 @@ from ...ulysses_ce_context import HeadChunkedUlysses, log_ulysses_ce_fallback
 from ...utils import Modality, modality_tags
 from .cudnn import CuDNNAttention
 from .cute_dsl import CuTeDSLAttention
+from .dense_fp8 import is_per_tensor_fp8
 from .interface import AttentionBackend, AttentionTensorLayout
+from .trtllm import TrtllmAttention
 from .vanilla import VanillaAttention
 
 _flash_attn_combine_import_error = None
@@ -484,7 +486,7 @@ class UlyssesAttention(AttentionBackend):
     Exchange modes:
     - Head-chunked: on a supported single-node CUDA group, overlap the input and output
       exchanges of neighboring head groups with dense attention. The copy engines exchange
-      BF16 Q/K/V. Eligible backends then run BF16 attention or CuTe per-tensor FP8 attention.
+      BF16 Q/K/V. Eligible backends then run BF16 or per-tensor FP8 attention.
       Both eager execution and warmed VisualGen-managed CUDA graphs are supported.
       Layers share one scratch slot. Eager calls transfer slot ownership on stream changes.
     - Unfused: 3 separate all-to-all for Q/K/V + 1 for output (4 collectives).
@@ -707,6 +709,13 @@ class UlyssesAttention(AttentionBackend):
     ) -> torch.Tensor | None:
         exchange = self._ce_exchange
         assert exchange is not None
+        if type(self.inner_backend) in (CuDNNAttention, TrtllmAttention) and any(
+            kwargs.get(name) is not None
+            for name in ("static_q_scale", "static_k_scale", "static_v_scale")
+        ):
+            raise ValueError(
+                f"{type(self.inner_backend).__name__} does not consume static Q/K/V scales"
+            )
         if reason := self._head_group_ineligibility_reason(q, k, v, kwargs):
             self._ce_unavailable(reason)
             return None
@@ -721,16 +730,32 @@ class UlyssesAttention(AttentionBackend):
         if q.device != exchange.device:
             self._ce_unavailable("Q/K/V device differs from the prepared CE transport")
             return None
-        groups = plan_head_groups(
-            self.sharded_num_heads,
-            q.shape[1] * self.world_size,
-            q.shape[0],
-            exchange.sm_count,
-            exchange.plan,
-            query_tile_rows=_CE_QUERY_TILE_ROWS,
-            min_group_heads=self._min_group_heads,
+        cudnn_fp8 = (
+            type(self.inner_backend) is CuDNNAttention and self.inner_backend.quant_dtype == "fp8"
         )
-        if exchange.plan == "auto" and len(groups) == 1:
+        trtllm_fp8 = type(self.inner_backend) is TrtllmAttention and is_per_tensor_fp8(
+            self.inner_backend.quant_attention_config
+        )
+        whole_group_fp8 = cudnn_fp8 or trtllm_fp8
+        groups = (
+            (self.sharded_num_heads,)
+            if whole_group_fp8 and exchange.plan == "auto"
+            else plan_head_groups(
+                self.sharded_num_heads,
+                q.shape[1] * self.world_size,
+                q.shape[0],
+                exchange.sm_count,
+                exchange.plan,
+                query_tile_rows=_CE_QUERY_TILE_ROWS,
+                min_group_heads=self._min_group_heads,
+            )
+        )
+        if whole_group_fp8 and len(groups) != 1:
+            # Both kernels derive Q/K/V scales from the full tensor. Splitting
+            # heads changes those scales.
+            self._ce_unavailable("per-tensor FP8 requires one whole head group")
+            return None
+        if exchange.plan == "auto" and len(groups) == 1 and not whole_group_fp8:
             self._ce_unavailable("the planner selected one head group")
             return None
         if reason := self._fp8_head_group_ineligibility_reason(q, kwargs, groups):
@@ -744,13 +769,17 @@ class UlyssesAttention(AttentionBackend):
         ):
             self._ce_unavailable("CUDA graph capture requires a warmed VisualGen runner")
             return None
+        if type(self.inner_backend) is TrtllmAttention:
+            self.inner_backend.prepare_head_groups(
+                groups, q.shape[0], q.shape[1] * self.world_size, capturing=capturing
+            )
         transport = exchange.acquire(q, groups, capturing=capturing)
         if transport is None:
             self._ce_unavailable(
                 exchange.unavailable_reason or "the CE exchange declined before communication"
             )
             return None
-        # Head-group backends (Vanilla, cuDNN, CuTe) ignore modality tags.
+        # Eligible dense head-group backends ignore modality tags.
         ce_kwargs = {
             key: value
             for key, value in kwargs.items()
@@ -779,7 +808,16 @@ class UlyssesAttention(AttentionBackend):
         if type(backend) is VanillaAttention:
             return True
         if type(backend) is CuDNNAttention:
-            return backend.quant_dtype is None and backend.dtype == torch.bfloat16
+            return backend.quant_dtype in (None, "fp8") and backend.dtype == torch.bfloat16
+        if type(backend) is TrtllmAttention:
+            return (
+                (
+                    backend.quant_attention_config is None
+                    or is_per_tensor_fp8(backend.quant_attention_config)
+                )
+                and backend.sparse_params is None
+                and backend._dtype == torch.bfloat16
+            )
         if type(backend) is not CuTeDSLAttention or backend.sparse_params is not None:
             return False
         if backend.skip_softmax_threshold_scale is not None:
@@ -832,6 +870,8 @@ class UlyssesAttention(AttentionBackend):
         if type(backend) is VanillaAttention:
             return None
         if type(backend) is CuDNNAttention:
+            return None
+        if type(backend) is TrtllmAttention:
             return None
         if type(backend) is not CuTeDSLAttention:
             return f"{type(backend).__name__} has no CE head-group adapter"
