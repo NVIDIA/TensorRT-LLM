@@ -74,7 +74,6 @@ from tensorrt_llm.llmapi.thinking_budget import \
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.collector import (MetricsCollector,
                                             speculative_config_info)
-from tensorrt_llm.metrics.perf import PerfMetricsCollector
 from tensorrt_llm.metrics.perf_utils import (_record_input_processing,
                                              _start_input_processing,
                                              _time_input_processing)
@@ -2653,8 +2652,7 @@ class OpenAIServer:
             self, "_spec_decode_num_spec_tokens", None)
 
     def _record_iteration_stat(self, llm_stat: dict) -> None:
-        self.metrics_collector.emit(
-            PerfMetricsCollector.collect_iteration(llm_stat))
+        self.metrics_collector.log_iteration_stats(llm_stat)
         # Tee into the /metrics snapshot buffer so the HTTP handler can serve
         # without competing for the engine queue (nvbug 6102381).
         if self._iteration_stats_buffer is not None:
