@@ -25,6 +25,7 @@ import pytest
 
 from tensorrt_llm._torch.disaggregation.base import TokenRange
 from tensorrt_llm._torch.disaggregation.base.agent import MemoryType
+from tensorrt_llm._torch.disaggregation.base.backend import CacheKind
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
 from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
 from tensorrt_llm._torch.disaggregation.native.extent import Chunk
@@ -664,65 +665,21 @@ def test_one_logical_completion_after_all_grouped_writes(enforce_ownership: bool
     dealer.send.assert_called_once()
 
 
-@pytest.mark.parametrize("first_completes", [False, True])
-def test_grouped_submission_submits_all_members_before_waiting(first_completes: bool) -> None:
+@pytest.mark.parametrize("bounce_enabled", [False, True])
+def test_unowned_grouped_submission_stays_serial_and_stops_on_first_failure(
+    bounce_enabled: bool,
+) -> None:
     sender, meta = _sender_and_meta(
         build_page_table_from_manager(_manager(False)),
         build_page_table_from_manager(_manager(True)),
     )
     sender._enforce_physical_ownership = False
-    events: list[str] = []
-
-    def make_status(label: str, ok: bool) -> Mock:
-        def _wait() -> bool:
-            events.append(f"wait:{label}")
-            return ok
-
-        status = Mock(wait=Mock(side_effect=_wait))
-        status.last_status_str.return_value = "ERROR"
-        return status
-
-    first = make_status("vram", first_completes)
-    second = make_status("dram", True)
-
-    def submit(request):
-        idx = sender._agent.submit_transfer_requests.call_count
-        events.append(f"submit:{idx}")
-        if idx == 1:
-            return first
-        # Member 0 must not have been waited on yet so VRAM->VRAM and VRAM->DRAM overlap.
-        first.wait.assert_not_called()
-        if first_completes:
-            raise RuntimeError("second submission failed")
-        return second
-
-    sender._agent = Mock(submit_transfer_requests=Mock(side_effect=submit), bounce_enabled=False)
     request = sender._make_agent_request(meta, 3)
-    if first_completes:
-        assert sender._submit_transfer(meta.task, 0, request) == (
-            False,
-            "second submission failed",
-        )
-        # Member 0 was already submitted, so it must still be waited on before returning.
-        first.wait.assert_called_once()
-        assert events == ["submit:1", "submit:2", "wait:vram"]
-    else:
-        assert sender._submit_transfer(meta.task, 0, request) == (False, "ERROR")
-        assert sender._agent.submit_transfer_requests.call_count == 2
-        first.wait.assert_called_once()
-        second.wait.assert_called_once()
-        assert events == ["submit:1", "submit:2", "wait:vram", "wait:dram"]
 
-
-def test_bounce_grouped_submission_overlaps_and_retains_all_undrained_statuses() -> None:
-    sender, meta = _sender_and_meta(
-        build_page_table_from_manager(_manager(False)),
-        build_page_table_from_manager(_manager(True)),
-    )
-    sender._enforce_physical_ownership = False
+    # On success, members submit and wait strictly in serial order.
     events: list[str] = []
 
-    def make_bounce_status(label: str, ok: bool, drained: bool) -> Mock:
+    def make_status(label: str, ok: bool, drained: bool = True) -> Mock:
         def _wait() -> bool:
             events.append(f"wait:{label}")
             return ok
@@ -731,71 +688,52 @@ def test_bounce_grouped_submission_overlaps_and_retains_all_undrained_statuses()
             wait=Mock(side_effect=_wait),
             wait_for_bounce_scatter_drain=Mock(return_value=drained),
         )
-        status.last_status_str.return_value = f"bounce-err-{label}"
+        status.last_status_str.return_value = f"err-{label}"
         return status
 
-    vram_status = make_bounce_status("vram", ok=True, drained=True)
-    dram_status = make_bounce_status("dram", ok=False, drained=False)
+    ok_vram = make_status("vram", True)
+    ok_dram = make_status("dram", True)
 
-    def submit(request):
+    def submit_ok(_req):
         idx = sender._agent.submit_transfer_requests.call_count
         events.append(f"submit:{idx}")
-        if idx == 1:
-            return vram_status
-        vram_status.wait.assert_not_called()
-        return dram_status
-
-    sender._agent = Mock(submit_transfer_requests=Mock(side_effect=submit), bounce_enabled=True)
-    sender._agent.check_remote_descs.return_value = True
-    request = sender._make_agent_request(meta, 3)
-
-    with pytest.raises(transfer_mod._DestinationDrainUnproven, match="bounce-err-dram") as exc_info:
-        sender._submit_transfer(meta.task, 0, request)
-    assert exc_info.value.status is dram_status
-    assert events == ["submit:1", "submit:2", "wait:vram", "wait:dram"]
-    assert meta.task._native_inflight == 0
-
-    # When both members fail and remain undrained, _BounceDrainGroupStatus aggregates both.
-    events.clear()
-    vram_undrained = make_bounce_status("vram", ok=False, drained=False)
-    dram_undrained = make_bounce_status("dram", ok=False, drained=False)
-
-    def submit_both_fail(request):
-        idx = sender._agent.submit_transfer_requests.call_count
-        events.append(f"submit:{idx}")
-        if idx == 1:
-            return vram_undrained
-        vram_undrained.wait.assert_not_called()
-        return dram_undrained
+        return ok_vram if idx == 1 else ok_dram
 
     sender._agent = Mock(
-        submit_transfer_requests=Mock(side_effect=submit_both_fail), bounce_enabled=True
+        submit_transfer_requests=Mock(side_effect=submit_ok), bounce_enabled=bounce_enabled
     )
     sender._agent.check_remote_descs.return_value = True
-    with pytest.raises(
-        transfer_mod._DestinationDrainUnproven, match="bounce-err-vram"
-    ) as exc_info2:
-        sender._submit_transfer(meta.task, 0, request)
-    assert isinstance(exc_info2.value.status, transfer_mod._BounceDrainGroupStatus)
-    assert events == ["submit:1", "submit:2", "wait:vram", "wait:dram"]
+    assert sender._submit_transfer(meta.task, 0, request) == (True, None)
+    assert events == ["submit:1", "wait:vram", "submit:2", "wait:dram"]
+
+    # On a retired first-member failure, the second member must never be posted.
+    events.clear()
+    failed_vram = make_status("vram", ok=False, drained=True)
+    unposted_dram = make_status("dram", ok=True, drained=True)
+    sender._agent = Mock(
+        submit_transfer_requests=Mock(side_effect=[failed_vram, unposted_dram]),
+        bounce_enabled=bounce_enabled,
+    )
+    sender._agent.check_remote_descs.return_value = True
+    assert sender._submit_transfer(meta.task, 0, request) == (False, "err-vram")
+    assert sender._agent.submit_transfer_requests.call_count == 1
+    failed_vram.wait.assert_called_once()
+    unposted_dram.wait.assert_not_called()
     assert meta.task._native_inflight == 0
 
-    # Still undrained until both members report drained.
-    vram_undrained.wait_for_bounce_scatter_drain.reset_mock()
-    dram_undrained.wait_for_bounce_scatter_drain.reset_mock()
-    vram_undrained.wait_for_bounce_scatter_drain.return_value = True
-    dram_undrained.wait_for_bounce_scatter_drain.return_value = False
-    assert exc_info2.value.status.wait_for_bounce_scatter_drain(0) is False
-    vram_undrained.wait_for_bounce_scatter_drain.assert_called_once_with(0)
-    dram_undrained.wait_for_bounce_scatter_drain.assert_called_once_with(0)
-
-    vram_undrained.wait_for_bounce_scatter_drain.reset_mock()
-    dram_undrained.wait_for_bounce_scatter_drain.reset_mock()
-    vram_undrained.wait_for_bounce_scatter_drain.return_value = True
-    dram_undrained.wait_for_bounce_scatter_drain.return_value = True
-    assert exc_info2.value.status.wait_for_bounce_scatter_drain(0) is True
-    vram_undrained.wait_for_bounce_scatter_drain.assert_called_once_with(0)
-    dram_undrained.wait_for_bounce_scatter_drain.assert_called_once_with(0)
+    if bounce_enabled:
+        # An undrained bounce failure raises _DestinationDrainUnproven without posting member 1.
+        undrained_vram = make_status("vram", ok=False, drained=False)
+        sender._agent = Mock(
+            submit_transfer_requests=Mock(side_effect=[undrained_vram, unposted_dram]),
+            bounce_enabled=True,
+        )
+        sender._agent.check_remote_descs.return_value = True
+        with pytest.raises(transfer_mod._DestinationDrainUnproven, match="err-vram") as exc_info:
+            sender._submit_transfer(meta.task, 0, request)
+        assert exc_info.value.status is undrained_vram
+        assert sender._agent.submit_transfer_requests.call_count == 1
+        assert meta.task._native_inflight == 0
 
 
 def _dep_rank_info(
@@ -1044,50 +982,30 @@ def test_receiver_rejects_mismatched_mla_attention_before_registration(
 
 
 def test_direct_transfer_partial_group_failure_preserves_disconnect_backoff() -> None:
-    sender = object.__new__(transfer_mod.Sender)
-    sender.__dict__.update(
-        _agent=Mock(),
-        _agent_failed=False,
-        _agent_generation=0,
-        _context_first_ownership=False,
-        _enforce_physical_ownership=False,
-        _admission_lock=threading.Lock(),
-        _agent_operation_gate=transfer_mod._AgentOperationGate(),
-        _recovery_fatal_callback=Mock(),
-        _retirement_timeout_s=1.0,
-        _recover_agent=Mock(),
-        _loaded_remote_agents_lock=threading.Lock(),
-        _loaded_remote_agents={"gen0"},
-        _remote_agent_descriptors={"gen0": b"peer"},
-        _deferred_remote_agents={},
-        _peer_transfer_counts={},
-        _peer_disconnect_failures={"gen0": 2},
-        _unreleased_statuses=[],
-        _shutdown_requested=False,
-    )
-    ok_status = Mock(
-        in_progress=False,
-        wait=Mock(return_value=True),
-        release=Mock(return_value=True),
-    )
-    backend_err = Mock(
-        in_progress=False,
-        wait=Mock(return_value=False),
-        release=Mock(return_value=True),
-        last_status_str=Mock(return_value="NIXL_ERR_BACKEND"),
-    )
-    sender._agent.check_remote_descs.return_value = True
-    events: list[str] = []
-
-    def submit(request):
-        idx = sender._agent.submit_transfer_requests.call_count
-        events.append(f"submit:{idx}")
-        if idx == 1:
-            return ok_status
-        ok_status.wait.assert_not_called()
-        return backend_err
-
-    sender._agent.submit_transfer_requests.side_effect = submit
+    def _make_direct_sender(disconnect_failures: dict[str, int]) -> transfer_mod.Sender:
+        sender = object.__new__(transfer_mod.Sender)
+        sender.__dict__.update(
+            _agent=Mock(),
+            _agent_failed=False,
+            _agent_generation=0,
+            _context_first_ownership=False,
+            _enforce_physical_ownership=False,
+            _admission_lock=threading.Lock(),
+            _agent_operation_gate=transfer_mod._AgentOperationGate(),
+            _recovery_fatal_callback=Mock(),
+            _retirement_timeout_s=1.0,
+            _recover_agent=Mock(),
+            _loaded_remote_agents_lock=threading.Lock(),
+            _loaded_remote_agents={"gen0"},
+            _remote_agent_descriptors={"gen0": b"peer"},
+            _deferred_remote_agents={},
+            _peer_transfer_counts={},
+            _peer_disconnect_failures=dict(disconnect_failures),
+            _unreleased_statuses=[],
+            _shutdown_requested=False,
+        )
+        sender._agent.check_remote_descs.return_value = True
+        return sender
 
     group = transfer_mod._TransferRequestGroup(
         (
@@ -1099,78 +1017,512 @@ def test_direct_transfer_partial_group_failure_preserves_disconnect_backoff() ->
             ),
         )
     )
+
+    # Member 0 (VRAM->VRAM) succeeds, then member 1 (VRAM->DRAM) fails with a retired
+    # non-disconnect error: execution is serial and gen0's disconnect backoff is not cleared.
+    sender = _make_direct_sender({"gen0": 2})
+    events: list[str] = []
+
+    def _wait_ok(**_kwargs) -> bool:
+        events.append("wait:1")
+        return True
+
+    def _wait_err(**_kwargs) -> bool:
+        events.append("wait:2")
+        return False
+
+    ok_status = Mock(
+        in_progress=False,
+        wait=Mock(side_effect=_wait_ok),
+        release=Mock(return_value=True),
+    )
+    backend_err = Mock(
+        in_progress=False,
+        wait=Mock(side_effect=_wait_err),
+        release=Mock(return_value=True),
+        last_status_str=Mock(return_value="NIXL_ERR_BACKEND"),
+    )
+
+    def submit(_request):
+        idx = sender._agent.submit_transfer_requests.call_count
+        events.append(f"submit:{idx}")
+        if idx == 1:
+            return ok_status
+        ok_status.wait.assert_called_once()
+        return backend_err
+
+    sender._agent.submit_transfer_requests.side_effect = submit
     task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=701))
     assert sender._submit_transfer(task, 0, group, agent_generation=0) == (
         False,
         "NIXL_ERR_BACKEND",
     )
-    assert events == ["submit:1", "submit:2"]
-    ok_status.wait.assert_called_once()
-    backend_err.wait.assert_called_once()
-    # Member 0 (VRAM->VRAM) succeeded, but member 1 (VRAM->DRAM) failed with a retired
-    # non-disconnect error: gen0's disconnect failure backoff count must not be cleared.
+    assert events == ["submit:1", "wait:1", "submit:2", "wait:2"]
     assert sender._peer_disconnect_failures == {"gen0": 2}
 
-
-def test_non_recovery_member1_runtime_error_sends_failed_and_finishes_kv_write() -> None:
-    sender, meta = _sender_and_meta(
-        build_page_table_from_manager(_manager(False)),
-        build_page_table_from_manager(_manager(True)),
+    # Member 0 fails with a retired REMOTE_DISCONNECT: member 1 is never posted,
+    # agent recovery is not triggered, and disconnect backoff is recorded.
+    sender2 = _make_direct_sender({})
+    recover_agent = Mock()
+    sender2._recover_agent = recover_agent
+    disconnect_err = Mock(
+        in_progress=False,
+        wait=Mock(return_value=False),
+        release=Mock(return_value=True),
+        last_status_str=Mock(return_value="NIXL_ERR_REMOTE_DISCONNECT"),
     )
-    sender._enforce_physical_ownership = False
-    sender._context_first_ownership = False
-    sender._recover_agent = None
-    sender._sessions_lock = threading.Lock()
-    sender._device_id = 3
-    sender._instance_rank = 0
-    sender._pending_settlements = [{}]
+    sender2._agent.submit_transfer_requests.side_effect = [disconnect_err, Mock()]
+    task2 = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=702))
+    assert sender2._submit_transfer(task2, 0, group, agent_generation=0) == (
+        False,
+        "NIXL_ERR_REMOTE_DISCONNECT",
+    )
+    assert sender2._agent.submit_transfer_requests.call_count == 1
+    assert sender2._agent_failed is False
+    recover_agent.assert_not_called()
+    assert "gen0" in sender2._deferred_remote_agents
+    assert sender2._peer_disconnect_failures.get("gen0", 0) >= 1
 
-    task = meta.task
-    assert isinstance(task, transfer_mod.KVSendTask)
-    session = object.__new__(transfer_mod.TxSession)
-    session._base_args = SimpleNamespace(params=DisaggregatedParams(disagg_request_id=401))
-    session.request_id = 401
-    session._sender = sender
-    session.kv_tasks = [task]
-    session.aux_task = None
-    session.lock = threading.Lock()
-    session._closed = False
-    session._routed_cancelled = False
-    session._terminal_status = None
-    session._exception = None
-    session._has_last_slice = True
-    session._need_aux = False
-    session._enforce_physical_ownership = False
-    session._retirement = None
-    session._logical_outcomes = transfer_mod._LogicalOutcomes(None)
-    session._kv_writing_peer_ranks = set()
-    session._kv_settled_peer_ranks = set()
-    session._aux_held_peer_ranks = set()
-    session._direct_aux_started_peer_ranks = set()
-    session._reported_aux_peer_ranks = set()
-    session.receiver_ready = True
-    sender._peer_requests_lock = threading.Lock()
-    sender._peer_requests = {}
-    sender._sessions = {401: session}
 
-    first = Mock(wait=Mock(return_value=True))
-    sender._agent = Mock(bounce_enabled=False)
-    sender._agent.check_remote_descs.return_value = True
+def test_direct_transfer_group_shares_single_retirement_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _make_sender(timeout_s: float) -> transfer_mod.Sender:
+        sender = object.__new__(transfer_mod.Sender)
+        sender.__dict__.update(
+            _agent=Mock(),
+            _agent_failed=False,
+            _agent_generation=0,
+            _context_first_ownership=False,
+            _enforce_physical_ownership=False,
+            _admission_lock=threading.Lock(),
+            _agent_operation_gate=transfer_mod._AgentOperationGate(),
+            _recovery_fatal_callback=Mock(),
+            _retirement_timeout_s=timeout_s,
+            _recover_agent=Mock(),
+            _loaded_remote_agents_lock=threading.Lock(),
+            _loaded_remote_agents={"gen0"},
+            _remote_agent_descriptors={"gen0": b"peer"},
+            _deferred_remote_agents={},
+            _peer_transfer_counts={},
+            _peer_disconnect_failures={"gen0": 1},
+            _unreleased_statuses=[],
+            _shutdown_requested=False,
+        )
+        sender._agent.check_remote_descs.return_value = True
+        return sender
+
+    group = transfer_mod._TransferRequestGroup(
+        (
+            SimpleNamespace(
+                op=transfer_mod.TransferOp.WRITE, remote_name="gen0", dst_descs=object()
+            ),
+            SimpleNamespace(
+                op=transfer_mod.TransferOp.WRITE, remote_name="gen0", dst_descs=object()
+            ),
+        )
+    )
+
+    # A 9s wait on member 0 leaves 1s (not 10s) of a 10s budget for member 1.
+    now = [100.0]
+    monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: now[0])
+    observed_timeouts: list[int] = []
+
+    def wait_9s(*, timeout_ms: int, stop_requested: Any) -> bool:
+        observed_timeouts.append(timeout_ms)
+        now[0] += 9.0
+        return True
+
+    def wait_remaining(*, timeout_ms: int, stop_requested: Any) -> bool:
+        observed_timeouts.append(timeout_ms)
+        now[0] += 0.5
+        return True
+
+    sender = _make_sender(10.0)
     sender._agent.submit_transfer_requests.side_effect = [
-        first,
-        RuntimeError("member 1 DRAM submit failed"),
+        Mock(in_progress=False, wait=wait_9s, release=Mock(return_value=True)),
+        Mock(in_progress=False, wait=wait_remaining, release=Mock(return_value=True)),
     ]
-    dealer = Mock()
-    sender._get_result_dealer = Mock(return_value=dealer)
+    task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=710))
+    assert sender._submit_transfer(task, 0, group, agent_generation=0) == (True, None)
+    assert observed_timeouts == [10000, 1000]
+    assert sender._peer_disconnect_failures == {}
 
-    sender._deliver_kv_to_agent(meta)
+    # Exhausting the 10s budget on member 0 skips posting member 1 and fails the group.
+    now[0] = 200.0
+    observed_timeouts.clear()
 
-    assert task.status == transfer_mod.TaskStatus.ERROR
-    assert task._native_inflight == 0
-    assert session._kv_writing_peer_ranks == set()
-    dealer.send.assert_called_once()
-    sent_msg = dealer.send.call_args.args[0]
-    assert sent_msg[0] == transfer_mod.MessageType.KV_AGENT_RESULT
-    _, _, _, _, result_code, transfer_size = transfer_mod._KV_RESULT_FRAME.unpack(sent_msg[1])
-    assert transfer_mod._AGENT_RESULT_BY_CODE[result_code] == transfer_mod.AgentResult.FAILED
-    assert transfer_size == 0
+    def wait_10s(*, timeout_ms: int, stop_requested: Any) -> bool:
+        observed_timeouts.append(timeout_ms)
+        now[0] += 10.0
+        return True
+
+    sender2 = _make_sender(10.0)
+    sender2._agent.submit_transfer_requests.side_effect = [
+        Mock(in_progress=False, wait=wait_10s, release=Mock(return_value=True)),
+        Mock(),
+    ]
+    task2 = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=711))
+    ok, detail = sender2._submit_transfer(task2, 0, group, agent_generation=0)
+    assert ok is False
+    assert detail is not None and "timed out" in detail
+    assert sender2._agent.submit_transfer_requests.call_count == 1
+    assert observed_timeouts == [10000]
+    assert sender2._peer_disconnect_failures == {"gen0": 1}
+
+
+def _host_mla_table(
+    *,
+    num_layers: int,
+    split_host_layers: tuple[int, ...] = (),
+    all_host_key: bool = False,
+    sliding_window_size: int | None = None,
+    num_slots: int = 4,
+    host_num_slots: int | None = None,
+) -> KVCachePageTable:
+    """Build a single-group MLA page table with optional 1:1 or split host KEY pool."""
+    key_bytes = 512 * 32
+    idx_bytes = 128 * 32
+    host_set = set(split_host_layers)
+    local_layers = [LocalLayer(local_layer_id=i, global_layer_id=i) for i in range(num_layers)]
+    pools: list[PhysicalPool] = []
+    views: list[PoolView] = []
+
+    if split_host_layers:
+        vram_layers = [i for i in range(num_layers) if i not in host_set]
+        dram_layers = [i for i in range(num_layers) if i in host_set]
+        pools.append(
+            PhysicalPool(
+                base_address=0x1000_0000,
+                slot_bytes=len(vram_layers) * key_bytes,
+                num_slots=num_slots,
+                slot_stride_bytes=len(vram_layers) * key_bytes,
+                memory_type="VRAM",
+            )
+        )
+        pools.append(
+            PhysicalPool(
+                base_address=0x2000_0000,
+                slot_bytes=len(dram_layers) * key_bytes,
+                num_slots=num_slots if host_num_slots is None else host_num_slots,
+                slot_stride_bytes=len(dram_layers) * key_bytes,
+                memory_type="DRAM",
+            )
+        )
+        views.append(
+            PoolView(
+                pool_idx=0,
+                pool_role=frozenset({Role.KEY}),
+                mapper_kind=MapperKind.INDEXED,
+                bytes_per_layer=key_bytes,
+                num_kv_heads=1,
+                buffer_entries=np.array(
+                    [(lid, i * key_bytes, key_bytes) for i, lid in enumerate(vram_layers)],
+                    dtype=BUFFER_ENTRY_DTYPE,
+                ),
+            )
+        )
+        views.append(
+            PoolView(
+                pool_idx=1,
+                pool_role=frozenset({Role.KEY}),
+                mapper_kind=MapperKind.INDEXED,
+                bytes_per_layer=key_bytes,
+                num_kv_heads=1,
+                buffer_entries=np.array(
+                    [(lid, i * key_bytes, key_bytes) for i, lid in enumerate(dram_layers)],
+                    dtype=BUFFER_ENTRY_DTYPE,
+                ),
+            )
+        )
+    else:
+        pools.append(
+            PhysicalPool(
+                base_address=0x1000_0000 if not all_host_key else 0x2000_0000,
+                slot_bytes=num_layers * key_bytes,
+                num_slots=num_slots,
+                slot_stride_bytes=num_layers * key_bytes,
+                memory_type="DRAM" if all_host_key else "VRAM",
+            )
+        )
+        views.append(
+            PoolView(
+                pool_idx=0,
+                pool_role=frozenset({Role.KEY}),
+                mapper_kind=MapperKind.INDEXED,
+                bytes_per_layer=key_bytes,
+                num_kv_heads=1,
+                buffer_entries=np.array(
+                    [(lid, lid * key_bytes, key_bytes) for lid in range(num_layers)],
+                    dtype=BUFFER_ENTRY_DTYPE,
+                ),
+            )
+        )
+
+    idx_pool_idx = len(pools)
+    pools.append(
+        PhysicalPool(
+            base_address=0x3000_0000,
+            slot_bytes=num_layers * idx_bytes,
+            num_slots=num_slots,
+            slot_stride_bytes=num_layers * idx_bytes,
+            memory_type="VRAM",
+        )
+    )
+    views.append(
+        PoolView(
+            pool_idx=idx_pool_idx,
+            pool_role=frozenset({Role.INDEX_KEY}),
+            mapper_kind=MapperKind.REPLICATED,
+            bytes_per_layer=idx_bytes,
+            num_kv_heads=None,
+            buffer_entries=np.array(
+                [(lid, lid * idx_bytes, idx_bytes) for lid in range(num_layers)],
+                dtype=BUFFER_ENTRY_DTYPE,
+            ),
+        )
+    )
+    return KVCachePageTable(
+        tokens_per_block=32,
+        layer_groups=[
+            AttentionLayerGroup(
+                pool_group_idx=0,
+                kv_head_num_per_rank=1,
+                sliding_window_size=sliding_window_size,
+                local_layers=local_layers,
+                pool_views=views,
+            )
+        ],
+        pool_groups=[PhysicalPoolGroup(pools=pools)],
+    )
+
+
+def _mla_rank(name: str, table: KVCachePageTable) -> RankInfo:
+    return RankInfo(
+        instance_name=name,
+        instance_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[len(table.layer_groups[0].local_layers)],
+        sender_endpoints=[],
+        self_endpoint=f"tcp://{name}-0",
+        transfer_engine_info=b"engine",
+        attention=AttentionInfo(
+            kv_heads_per_rank=1,
+            tokens_per_block=32,
+            dims_per_head=512,
+            element_bytes=1,
+            enable_attention_dp=False,
+            is_mla=True,
+        ),
+        page_table=table,
+    )
+
+
+def test_host_mla_folded_mtp_surplus_context_layers_directional_both_endpoints() -> None:
+    ctx_3 = _host_mla_table(num_layers=3)
+    gen_2_1to1 = _host_mla_table(num_layers=2, all_host_key=True)
+    ctx_ri = _mla_rank("ctx", ctx_3)
+    gen_ri = _mla_rank("gen", gen_2_1to1)
+
+    # 1:1 with surplus folded-MTP context layer succeeds at both endpoints.
+    ctx_reg = PeerRegistrar(ctx_ri, KVRegionExtractorV1(ctx_3))
+    ctx_reg.register("gen", 0, gen_ri)
+    assert ctx_reg.get_pool_pairs(gen_ri) == (((0, 0), (0, 0)), ((0, 1), (0, 1)))
+
+    gen_reg = PeerRegistrar(gen_ri, KVRegionExtractorV1(gen_2_1to1))
+    preflight = gen_reg.validate_peer_preflight(ctx_ri)
+    assert preflight.pairs == (((0, 0), (0, 0)), ((0, 1), (0, 1)))
+
+    # Surplus generation layer (2-layer CTX -> 3-layer GEN) is rejected at both endpoints.
+    ctx_2 = _host_mla_table(num_layers=2)
+    gen_3_1to1 = _host_mla_table(num_layers=3, all_host_key=True)
+    ctx_2_ri = _mla_rank("ctx", ctx_2)
+    gen_3_ri = _mla_rank("gen", gen_3_1to1)
+    with pytest.raises(ValueError, match="missing on context"):
+        PeerRegistrar(ctx_2_ri, KVRegionExtractorV1(ctx_2)).register("gen", 0, gen_3_ri)
+    with pytest.raises(ValueError, match="missing on context"):
+        PeerRegistrar(gen_3_ri, KVRegionExtractorV1(gen_3_1to1)).validate_peer_preflight(ctx_2_ri)
+
+    # True split still requires exact role/layer coverage at both endpoints.
+    gen_2_split = _host_mla_table(num_layers=2, split_host_layers=(1,))
+    gen_2_split_ri = _mla_rank("gen", gen_2_split)
+    with pytest.raises(ValueError, match="exact role/layer coverage"):
+        PeerRegistrar(ctx_ri, KVRegionExtractorV1(ctx_3)).register("gen", 0, gen_2_split_ri)
+    with pytest.raises(ValueError, match="exact role/layer coverage"):
+        PeerRegistrar(gen_2_split_ri, KVRegionExtractorV1(gen_2_split)).validate_peer_preflight(
+            ctx_ri
+        )
+
+
+def test_host_mla_split_requires_full_context_retention_both_endpoints() -> None:
+    ctx_swa = _host_mla_table(num_layers=2, sliding_window_size=64)
+    gen_split_full = _host_mla_table(num_layers=2, split_host_layers=(1,), sliding_window_size=None)
+    ctx_swa_ri = _mla_rank("ctx", ctx_swa)
+    gen_split_full_ri = _mla_rank("gen", gen_split_full)
+
+    # Finite-window context on a true split is rejected on both sender and receiver.
+    with pytest.raises(ValueError, match="full KV retention"):
+        PeerRegistrar(ctx_swa_ri, KVRegionExtractorV1(ctx_swa)).register(
+            "gen", 0, gen_split_full_ri
+        )
+    with pytest.raises(ValueError, match="full KV retention"):
+        PeerRegistrar(
+            gen_split_full_ri, KVRegionExtractorV1(gen_split_full)
+        ).validate_peer_preflight(ctx_swa_ri)
+
+    # Full-retention context to finite-window split generation is admitted on both endpoints.
+    ctx_full = _host_mla_table(num_layers=2, sliding_window_size=None)
+    gen_split_swa = _host_mla_table(num_layers=2, split_host_layers=(1,), sliding_window_size=64)
+    ctx_full_ri = _mla_rank("ctx", ctx_full)
+    gen_split_swa_ri = _mla_rank("gen", gen_split_swa)
+    ctx_reg = PeerRegistrar(ctx_full_ri, KVRegionExtractorV1(ctx_full))
+    ctx_reg.register("gen", 0, gen_split_swa_ri)
+    gen_reg = PeerRegistrar(gen_split_swa_ri, KVRegionExtractorV1(gen_split_swa))
+    gen_reg.validate_peer_preflight(ctx_full_ri)
+
+    # One-to-one behavior is unchanged when context has a finite window.
+    gen_1to1 = _host_mla_table(num_layers=2, all_host_key=True, sliding_window_size=64)
+    gen_1to1_ri = _mla_rank("gen", gen_1to1)
+    PeerRegistrar(ctx_swa_ri, KVRegionExtractorV1(ctx_swa)).register("gen", 0, gen_1to1_ri)
+    PeerRegistrar(gen_1to1_ri, KVRegionExtractorV1(gen_1to1)).validate_peer_preflight(ctx_swa_ri)
+
+
+def test_receiver_preflight_does_not_leak_rejected_layout_and_refreshes_on_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx_table = _host_mla_table(num_layers=2)
+    gen_table = _host_mla_table(num_layers=2, split_host_layers=(1,))
+    ctx_ri_v1 = _mla_rank("ctx", ctx_table)
+    ctx_ri_v1.sender_endpoints = ["tcp://ctx-sender"]
+    ctx_ri_v2 = _mla_rank("ctx", ctx_table)
+    ctx_ri_v2.sender_endpoints = ["tcp://ctx-sender"]
+    gen_ri = _mla_rank("gen", gen_table)
+
+    registrar = PeerRegistrar(gen_ri, KVRegionExtractorV1(gen_table))
+    receiver = object.__new__(transfer_mod.Receiver)
+    receiver._registrar = registrar
+    receiver._incompatible_peers = {}
+    receiver._sender_ep_instance_map = {}
+    receiver._registrations = {}
+    receiver._dealers = {}
+    receiver._rank_info_timeout_s = 5.0
+    receiver._rank_info_auth_key = None
+    receiver._sessions_lock = threading.Lock()
+    receiver._local_agent_generation = lambda: 0
+    receiver._ensure_fabric_export = lambda: None
+    receiver._get_or_connect_dealer = Mock()
+
+    replies = iter(
+        [
+            [transfer_mod.MessageType.REGISTER_RANK_INFO_ERROR],
+            [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
+            [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
+        ]
+    )
+    info_payloads = iter([ctx_ri_v1.to_bytes(), ctx_ri_v1.to_bytes(), ctx_ri_v2.to_bytes()])
+
+    class _FakeMessenger:
+        def __init__(self, mode: str, endpoint: str) -> None:
+            self.mode = mode
+            self.endpoint = endpoint
+
+        def send(self, _msg) -> None:
+            pass
+
+        def receive(self, timeout_ms: int | None = None):
+            return [next(info_payloads)]
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(transfer_mod, "ZMQMessenger", _FakeMessenger)
+    monkeypatch.setattr(
+        transfer_mod,
+        "receive_ready_replies",
+        lambda dealers, **_kw: [(dealers[0].endpoint, next(replies))],
+    )
+    params = DisaggregatedParams(ctx_info_endpoint="tcp://ctx-info", ctx_dp_rank=0)
+
+    # Sender rejects handshake: no stale candidate layout is leaked into registrar._layouts.
+    with pytest.raises(transfer_mod.PeerIncompatibleError):
+        receiver._get_sender_info(params)
+    assert registrar._layouts == {}
+
+    # Handshake succeeds: layout is published after ACK.
+    receiver._incompatible_peers.clear()
+    first = receiver._get_sender_info(params)
+    assert registrar._layouts[("ctx", 0)].info is first
+
+    # Simulated recovery clears _sender_ep_instance_map and re-registers with fresh RankInfo:
+    # _layouts[("ctx", 0)] refreshes so get_peer_overlap hits the published cache.
+    receiver._sender_ep_instance_map.clear()
+    second = receiver._get_sender_info(params)
+    assert second is not first
+    assert registrar._layouts[("ctx", 0)].info is second
+    overlap_a = registrar.get_peer_overlap(second, 0)
+    overlap_b = registrar.get_peer_overlap(second, 0)
+    assert overlap_a is overlap_b
+
+
+def test_split_host_mla_build_kv_write_meta_reuses_paged_projection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx_table = _host_mla_table(num_layers=2, num_slots=8)
+    gen_table = _host_mla_table(num_layers=2, split_host_layers=(1,), num_slots=8, host_num_slots=4)
+    ctx_ri = _mla_rank("ctx", ctx_table)
+    gen_ri = _mla_rank("gen", gen_table)
+    registrar = PeerRegistrar(ctx_ri, KVRegionExtractorV1(ctx_table))
+    registrar.register("gen", 0, gen_ri)
+
+    sender = object.__new__(transfer_mod.Sender)
+    sender._registrar = registrar
+    sender._agent_generation = 0
+
+    calls = 0
+    real_paired = transfer_mod.Sender._paired_ordinals
+
+    def counted_paired(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_paired(*args, **kwargs)
+
+    monkeypatch.setattr(transfer_mod.Sender, "_paired_ordinals", staticmethod(counted_paired))
+
+    # Three matched views all target layer-group pair (0, 0): projection runs once.
+    task = transfer_mod.KVSendTask(
+        Chunk(
+            block_ids_per_layer_groups=[np.array([0, 2], dtype=np.int64)],
+            kind_per_layer_group=[CacheKind.PAGED],
+            token_range=TokenRange(0, 64),
+            is_last=True,
+        ),
+        DisaggregatedParams(disagg_request_id=901),
+        slice_id=0,
+        prompt_len=64,
+    )
+    req_ok = transfer_mod.RecvReqInfo(
+        sender_req_id=901,
+        instance_name="gen",
+        instance_rank=0,
+        block_ids_per_layer_groups=[np.array([1, 3], dtype=np.int64)],
+        unique_rid=901,
+        slice_id=0,
+    )
+    meta = sender._build_kv_write_meta(task, req_ok)
+    assert calls == 1
+    assert meta.src_ptrs.size > 0
+
+    # Pool-specific bounds are still checked for each pool (VRAM has 8 slots, DRAM has 4).
+    req_oob_dram = transfer_mod.RecvReqInfo(
+        sender_req_id=902,
+        instance_name="gen",
+        instance_rank=0,
+        block_ids_per_layer_groups=[np.array([1, 5], dtype=np.int64)],
+        unique_rid=902,
+        slice_id=0,
+    )
+    with pytest.raises(ValueError, match="outside registered pool bounds"):
+        sender._build_kv_write_meta(task, req_oob_dram)

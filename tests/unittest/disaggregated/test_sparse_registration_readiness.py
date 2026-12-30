@@ -44,6 +44,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     HostOOMError,
     KVCacheManager,
     KVCacheManagerConfig,
+    OutOfMemoryError,
 )
 
 
@@ -207,7 +208,7 @@ def _make_worker(
         _rank_info=_rank_info("gen", table),
         _aux_buffer=aux_buffer,
         _registered_mem=[],
-        _kv_dram_registered_mem_ids=set(),
+        _kv_dram_registered_mem=[],
         _agent_recovery_lock=threading.Lock(),
         _agent_recovery_stop=threading.Event(),
         _agent_recovery_thread=None,
@@ -251,7 +252,7 @@ def test_register_kv_cache_fences_kv_dram_before_agent_registration_and_excludes
     ]
     # Only the KV DRAM descriptor carries KV DRAM provenance; VRAM and aux DRAM do not.
     assert len(worker._registered_mem) == 3
-    assert worker._kv_dram_registered_mem_ids == {id(worker._registered_mem[1])}
+    assert worker._kv_dram_registered_mem == [worker._registered_mem[1]]
 
 
 @pytest.mark.cpu_only
@@ -264,7 +265,7 @@ def test_register_kv_cache_skips_wait_when_only_vram_pools_exist() -> None:
 
     manager.impl.wait_for_sparse_registration.assert_not_called()
     assert [d.type for d in worker._registered_mem] == ["VRAM"]
-    assert worker._kv_dram_registered_mem_ids == set()
+    assert worker._kv_dram_registered_mem == []
 
 
 @pytest.mark.cpu_only
@@ -281,7 +282,7 @@ def test_register_kv_cache_propagates_fill_failure_without_registering_dram() ->
     agent: Any = worker._agent
     assert [call.args[0].type for call in agent.register_memory.call_args_list] == ["VRAM"]
     assert [d.type for d in worker._registered_mem] == ["VRAM"]
-    assert worker._kv_dram_registered_mem_ids == set()
+    assert worker._kv_dram_registered_mem == []
 
 
 @pytest.mark.cpu_only
@@ -315,7 +316,7 @@ def test_register_kv_cache_preserves_mock_worker_without_config() -> None:
     transfer.TransferWorker._register_kv_cache(worker)
 
     assert [d.type for d in worker._registered_mem] == ["VRAM", "DRAM"]
-    assert worker._kv_dram_registered_mem_ids == {id(worker._registered_mem[1])}
+    assert worker._kv_dram_registered_mem == [worker._registered_mem[1]]
 
 
 @pytest.mark.cpu_only
@@ -366,7 +367,7 @@ def test_recovery_re_fences_only_kv_dram_across_multiple_recoveries_and_clears_o
             ("register", "DRAM", [(0x9000000, 4096), (0x9010000, 8192)]),
         ]
         # Provenance survives across multiple recoveries.
-        assert worker._kv_dram_registered_mem_ids == {id(worker._registered_mem[1])}
+        assert worker._kv_dram_registered_mem == [worker._registered_mem[1]]
 
     # A readiness failure during recovery aborts replacement without flipping _agent_failed.
     failing_repl = Mock()
@@ -378,18 +379,16 @@ def test_recovery_re_fences_only_kv_dram_across_multiple_recoveries_and_clears_o
     failing_repl.shutdown.assert_called_once()
     assert [c.args[0].type for c in failing_repl.register_memory.call_args_list] == ["VRAM"]
     assert worker._sender._agent_failed is True
-    assert worker._kv_dram_registered_mem_ids == {id(worker._registered_mem[1])}
+    assert worker._kv_dram_registered_mem == [worker._registered_mem[1]]
 
-    # Shutdown clears both _registered_mem and _kv_dram_registered_mem_ids.
+    # Shutdown clears both _registered_mem and _kv_dram_registered_mem.
     worker.shutdown()
     assert worker._registered_mem == []
-    assert worker._kv_dram_registered_mem_ids == set()
+    assert worker._kv_dram_registered_mem == []
 
 
 @pytest.mark.cpu_only
-def test_wait_helper_does_not_coerce_non_int_and_dispatches_consistently(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_wait_helper_forwards_raw_ranges_without_coercion() -> None:
     manager = _make_manager(offload=True)
     table = build_page_table_from_manager(manager)
     worker = _make_worker(manager, table)
@@ -406,72 +405,10 @@ def test_wait_helper_does_not_coerce_non_int_and_dispatches_consistently(
     assert type(observed[0][0][0]) is bool
     assert type(observed[0][0][1]) is float
 
-    # Instance monkeypatch and subclass override must be honored consistently in both
-    # _register_kv_cache and _recover_transfer_agent.
-    instance_calls: list[list[tuple[int, int, int, str]]] = []
-    monkeypatch.setattr(
-        worker,
-        "_wait_for_kv_dram_registration_readiness",
-        lambda descs: instance_calls.append(list(descs)),
-    )
-    worker._register_kv_cache()
-    assert len(instance_calls) == 1
-
-    repl = Mock()
-    repl.name = "gen-repl-dispatch"
-    repl.get_local_agent_desc.return_value = b"desc-dispatch"
-    monkeypatch.setattr(transfer, "_create_nixl_agent", lambda *a, **kw: repl)
-    monkeypatch.setattr(transfer.torch.cuda, "set_device", Mock())
-    monkeypatch.setattr(transfer.cudart, "cudaSetDevice", Mock(return_value=0))
-    monkeypatch.setattr(transfer, "CUASSERT", Mock())
-    worker._sender._agent_failed = True
-    assert worker._recover_transfer_agent(0) is True
-    assert len(instance_calls) == 2
-
-    class _SubclassWorker(transfer.TransferWorker):
-        _subclass_calls: list[list[tuple[int, int, int, str]]]
-
-        def _wait_for_kv_dram_registration_readiness(self, memory_descs):
-            self._subclass_calls.append(list(memory_descs))
-
-    sub_worker = object.__new__(_SubclassWorker)
-    sub_worker.__dict__.update(worker.__dict__)
-    sub_worker.__dict__.pop("_wait_for_kv_dram_registration_readiness", None)
-    sub_worker._registered_mem = []
-    sub_worker._kv_dram_registered_mem_ids = set()
-    sub_worker._subclass_calls = []
-    sub_worker._agent = Mock()
-    sub_worker._register_kv_cache()
-    assert len(sub_worker._subclass_calls) == 1
-
-    # Unbound _recover_transfer_agent on a SimpleNamespace mock worker falls back cleanly.
-    fallback_calls: list[list[tuple[int, int, int, str]]] = []
-    ns_manager = _make_manager(offload=True)
-    ns_manager.impl.wait_for_sparse_registration.side_effect = lambda ranges: fallback_calls.append(
-        list(ranges)
-    )
-    ns_worker: Any = SimpleNamespace(**worker.__dict__)
-    ns_worker.__dict__.pop("_wait_for_kv_dram_registration_readiness", None)
-    ns_worker._config = SimpleNamespace(
-        device_id=3,
-        agent_buffer_size_mb=0,
-        agent_bounce_params=None,
-        kv_cache_manager=ns_manager,
-    )
-    ns_backing = _make_worker(ns_manager, table)
-    ns_worker._new_agent = lambda: repl
-    ns_worker._sender = ns_backing._sender
-    ns_worker._sender._agent_failed = True
-    ns_worker._receiver = ns_backing._receiver
-    ns_worker._registered_mem = list(worker._registered_mem)
-    ns_worker._kv_dram_registered_mem_ids = set(worker._kv_dram_registered_mem_ids)
-    assert ns_worker._sender._shutdown_requested is False
-    assert transfer.TransferWorker._recover_transfer_agent(ns_worker, 0) is True
-    assert len(fallback_calls) == 1
-
 
 @pytest.mark.cpu_only
 def test_register_kv_cache_propagates_native_host_oom_error_verbatim() -> None:
+    assert issubclass(HostOOMError, OutOfMemoryError)
     manager = _make_manager(offload=True)
     table = build_page_table_from_manager(manager)
     worker = _make_worker(manager, table)
@@ -483,7 +420,7 @@ def test_register_kv_cache_propagates_native_host_oom_error_verbatim() -> None:
         worker._register_kv_cache()
 
     assert [d.type for d in worker._registered_mem] == ["VRAM"]
-    assert worker._kv_dram_registered_mem_ids == set()
+    assert worker._kv_dram_registered_mem == []
 
 
 def test_nanobind_wait_for_sparse_registration_validation_ownership_and_host_oom() -> None:
@@ -491,127 +428,119 @@ def test_nanobind_wait_for_sparse_registration_validation_ownership_and_host_oom
         pytest.skip("Requires CUDA")
 
     # Ensure a primary CUDA context is active on device 0 before constructing KVCacheManager.
-    torch.cuda.set_device(0)
-    torch.cuda.init()
-    torch.empty(1, device="cuda")
-
-    config = KVCacheManagerConfig(
-        tokens_per_block=32,
-        cache_tiers=[
-            GpuCacheTierConfig(quota=16 << 20),
-            HostCacheTierConfig(quota=16 << 20),
-        ],
-        layers=[
-            AttentionLayerConfig(
-                layer_id=0,
-                buffers=[
-                    BufferConfig(role="indexer", size=128 * 1024, is_sparse=False),
-                    BufferConfig(role="key", size=388 * 1024, is_sparse=True),
-                ],
-            )
-        ],
-        host_sparse_pool_quota=64 << 20,
-    )
-    manager = KVCacheManager(config)
-    wait_fn = getattr(manager, "wait_for_sparse_registration", None)
-    if not callable(wait_fn):
-        manager.shutdown()
-        pytest.skip("Requires KVCacheManager.wait_for_sparse_registration")
+    prev_device = torch.cuda.current_device()
     try:
-        descs = manager.pool_group_descs
-        assert len(descs) == 1
-        pg_desc = descs[0]
-        assert pg_desc.num_slots > 0
+        torch.cuda.set_device(0)
+        torch.cuda.init()
+        torch.empty(1, device="cuda")
 
-        sparse_pool = next(p for p in pg_desc.pools if p.storage_medium == CacheTier.HOST_MEM)
-        gpu_pool = next(p for p in pg_desc.pools if p.storage_medium == CacheTier.GPU_MEM)
-        base = sparse_pool.base_address
-        logical_extent = pg_desc.num_slots * sparse_pool.slot_bytes
-        assert base > 0
-        assert logical_extent > 0
-
-        # Valid empty, full-extent, sub-range, and list-pair inputs succeed.
-        wait_fn([])
-        wait_fn([(base, logical_extent)])
-        wait_fn([[base, sparse_pool.slot_bytes]])
-
-        # Malformed outer and inner inputs must raise ValueError before C++ ownership checks.
-        max_u64 = (1 << 64) - 1
-        malformed_inputs: list[object] = [
-            "ab",
-            b"ab",
-            bytearray(b"ab"),
-            memoryview(b"ab"),
-            [(True, 4096)],
-            [(base, False)],
-            [(base, 4096.0)],
-            [(None, 4096)],
-            ["ab"],
-            [b"\x01\x02"],
-            [bytearray(b"\x01\x02")],
-            [memoryview(b"\x01\x02")],
-            [{base, logical_extent}],
-            [{base: "a", logical_extent: "b"}],
-            [(x for x in (base, logical_extent))],
-            [(base,)],
-            [(base, logical_extent, 0)],
-            [(-1, 4096)],
-            [(base, -4096)],
-            [(0, 4096)],
-            [(base, 0)],
-            [(1 << 64, 4096)],
-            [(base, 1 << 64)],
-            [(max_u64, 1)],
-            [(base, max_u64 - base + 1)],
-        ]
-        for bad_ranges in malformed_inputs:
-            with pytest.raises(ValueError):
-                wait_fn(bad_ranges)
-
-        # Ownership / bounds rejections (past-end, before-base, GPU VRAM pool, unrelated aux DRAM).
-        aux_buf = (ctypes.c_ubyte * 4096)()
-        aux_addr = ctypes.addressof(aux_buf)
-        gpu_extent = pg_desc.num_slots * gpu_pool.slot_bytes
-        for unowned_range in [
-            (base, logical_extent + 1),
-            (base - 1, 16),
-            (gpu_pool.base_address, gpu_extent),
-            (aux_addr, len(aux_buf)),
-        ]:
-            with pytest.raises(RuntimeError):
-                wait_fn([unowned_range])
-
-        # Stale extent rejected after shrinking hot quota, while shrunk extent succeeds.
-        hot_quota = manager.get_quota(GPU_LEVEL)
-        assert manager.resize(GPU_LEVEL, hot_quota // 2)
-        shrunk_descs = manager.pool_group_descs
-        shrunk_extent = shrunk_descs[0].num_slots * sparse_pool.slot_bytes
-        assert shrunk_extent < logical_extent
-        with pytest.raises(RuntimeError):
-            wait_fn([(base, logical_extent)])
-        wait_fn([(base, shrunk_extent)])
-
-        # Inactive manager (released GPU memory) rejects calls until rematerialized.
-        manager.release_gpu_memory(discard=True)
-        with pytest.raises(RuntimeError):
-            wait_fn([(base, shrunk_extent)])
-        manager.materialize_gpu_memory(zero=True)
-        wait_fn([(base, shrunk_extent)])
-
-        # Verify nanobind HostOOMError is a distinct OutOfMemoryError subclass and propagates
-        # verbatim through TransferWorker._wait_for_kv_dram_registration_readiness without masking.
-        assert issubclass(HostOOMError, Exception)
-        oom_table = build_page_table_from_manager(_make_manager(offload=True))
-        oom_mgr = _make_manager(offload=True)
-        oom_mgr.impl.wait_for_sparse_registration.side_effect = HostOOMError(
-            "nanobind host fill OOM"
+        config = KVCacheManagerConfig(
+            tokens_per_block=32,
+            cache_tiers=[
+                GpuCacheTierConfig(quota=16 << 20),
+                HostCacheTierConfig(quota=16 << 20),
+            ],
+            layers=[
+                AttentionLayerConfig(
+                    layer_id=0,
+                    buffers=[
+                        BufferConfig(role="indexer", size=128 * 1024, is_sparse=False),
+                        BufferConfig(role="key", size=388 * 1024, is_sparse=True),
+                    ],
+                )
+            ],
+            host_sparse_pool_quota=64 << 20,
         )
-        oom_worker = _make_worker(oom_mgr, oom_table)
-        with pytest.raises(HostOOMError, match="nanobind host fill OOM"):
-            oom_worker._register_kv_cache()
-    finally:
-        manager.shutdown()
+        manager = KVCacheManager(config)
+        try:
+            wait_fn = getattr(manager, "wait_for_sparse_registration", None)
+            assert wait_fn is not None, "Expected KVCacheManager.wait_for_sparse_registration"
+            descs = manager.pool_group_descs
+            assert len(descs) == 1
+            pg_desc = descs[0]
+            assert pg_desc.num_slots > 0
 
-    # Shut-down manager rejects wait_for_sparse_registration.
-    with pytest.raises(RuntimeError):
-        wait_fn([])
+            sparse_pool = next(p for p in pg_desc.pools if p.storage_medium == CacheTier.HOST_MEM)
+            gpu_pool = next(p for p in pg_desc.pools if p.storage_medium == CacheTier.GPU_MEM)
+            base = sparse_pool.base_address
+            logical_extent = pg_desc.num_slots * sparse_pool.slot_bytes
+            assert base > 0
+            assert logical_extent > 0
+
+            # Valid empty, full-extent, sub-range, and list-pair inputs succeed.
+            wait_fn([])
+            wait_fn([(base, logical_extent)])
+            wait_fn([[base, sparse_pool.slot_bytes]])
+
+            # Malformed outer and inner inputs must raise ValueError before C++ ownership checks.
+            max_u64 = (1 << 64) - 1
+            malformed_inputs: list[object] = [
+                "ab",
+                b"ab",
+                bytearray(b"ab"),
+                memoryview(b"ab"),
+                [(True, 4096)],
+                [(base, False)],
+                [(base, 4096.0)],
+                [(None, 4096)],
+                ["ab"],
+                [b"\x01\x02"],
+                [bytearray(b"\x01\x02")],
+                [memoryview(b"\x01\x02")],
+                [{base, logical_extent}],
+                [{base: "a", logical_extent: "b"}],
+                [(x for x in (base, logical_extent))],
+                [(base,)],
+                [(base, logical_extent, 0)],
+                [(-1, 4096)],
+                [(base, -4096)],
+                [(0, 4096)],
+                [(base, 0)],
+                [(1 << 64, 4096)],
+                [(base, 1 << 64)],
+                [(max_u64, 1)],
+                [(base, max_u64 - base + 1)],
+            ]
+            for bad_ranges in malformed_inputs:
+                with pytest.raises(ValueError):
+                    wait_fn(bad_ranges)
+
+            # Ownership / bounds rejections (past-end, before-base, GPU VRAM pool, unrelated aux DRAM).
+            aux_buf = (ctypes.c_ubyte * 4096)()
+            aux_addr = ctypes.addressof(aux_buf)
+            gpu_extent = pg_desc.num_slots * gpu_pool.slot_bytes
+            for unowned_range in [
+                (base, logical_extent + 1),
+                (base - 1, 16),
+                (gpu_pool.base_address, gpu_extent),
+                (aux_addr, len(aux_buf)),
+            ]:
+                with pytest.raises(RuntimeError):
+                    wait_fn([unowned_range])
+
+            # Stale extent rejected after shrinking hot quota, while shrunk extent succeeds.
+            hot_quota = manager.get_quota(GPU_LEVEL)
+            assert manager.resize(GPU_LEVEL, hot_quota // 2)
+            shrunk_descs = manager.pool_group_descs
+            shrunk_extent = shrunk_descs[0].num_slots * sparse_pool.slot_bytes
+            assert shrunk_extent < logical_extent
+            with pytest.raises(RuntimeError):
+                wait_fn([(base, logical_extent)])
+            wait_fn([(base, shrunk_extent)])
+
+            # Inactive manager (released GPU memory) rejects calls until rematerialized.
+            manager.release_gpu_memory(discard=True)
+            with pytest.raises(RuntimeError):
+                wait_fn([(base, shrunk_extent)])
+            manager.materialize_gpu_memory(zero=True)
+            wait_fn([(base, shrunk_extent)])
+
+            assert issubclass(HostOOMError, OutOfMemoryError)
+        finally:
+            manager.shutdown()
+
+        # Shut-down manager rejects wait_for_sparse_registration.
+        with pytest.raises(RuntimeError):
+            wait_fn([])
+    finally:
+        torch.cuda.set_device(prev_device)

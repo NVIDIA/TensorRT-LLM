@@ -309,8 +309,13 @@ class PeerRegistrar:
                 "unset TRTLLM_DISAGG_SHARED_DRAFT_KV or shard attention alike on both workers."
             )
 
-    def _check_peer_compatible(
-        self, peer_ri: RankInfo, *, layout: Optional[_PeerLayout] = None
+    def _validate_peer_common(
+        self,
+        peer_ri: RankInfo,
+        *,
+        layout: Optional[_PeerLayout] = None,
+        local_is_context: bool = True,
+        allow_missing_attention: bool = False,
     ) -> bool:
         # Wire-format gate first: a peer on another protocol version cannot be
         # trusted on any other field. Raises ValueError naming both versions.
@@ -318,10 +323,38 @@ class PeerRegistrar:
         self.validate_dkv_topology(peer_ri)
         self.validate_bounded_replay_compatible(peer_ri)
         self.validate_swa_scale_compatible(peer_ri)
-        if not self._get_policy(CacheKind.PAGED).check_peer_compatible(peer_ri):
-            return False
+        if not (
+            allow_missing_attention and (self._ri.attention is None or peer_ri.attention is None)
+        ):
+            if not self._get_policy(CacheKind.PAGED).check_peer_compatible(peer_ri):
+                return False
+        self.validate_cache_layout(peer_ri, layout=layout, local_is_context=local_is_context)
+        return True
 
-        self.validate_cache_layout(peer_ri, layout=layout)
+    def validate_peer_preflight(self, peer_ri: RankInfo) -> _PeerLayout:
+        """Validate a context peer on the receiver before opening registration connections."""
+        layout = _PeerLayout(peer_ri)
+        if not self._validate_peer_common(
+            peer_ri,
+            layout=layout,
+            local_is_context=False,
+            allow_missing_attention=True,
+        ):
+            raise ValueError(
+                "PeerRegistrar: peer attention configuration is incompatible with local rank."
+            )
+        return layout
+
+    def publish_peer_layout(self, layout: _PeerLayout) -> None:
+        """Publish a validated peer layout after handshake acknowledgement."""
+        key = self._peer_key(layout.info.instance_name, layout.info.instance_rank)
+        self._layouts[key] = layout
+
+    def _check_peer_compatible(
+        self, peer_ri: RankInfo, *, layout: Optional[_PeerLayout] = None
+    ) -> bool:
+        if not self._validate_peer_common(peer_ri, layout=layout, local_is_context=True):
+            return False
 
         self_layers = sum(self._ri.layer_num_per_pp)
         peer_layers = sum(peer_ri.layer_num_per_pp)
@@ -338,7 +371,11 @@ class PeerRegistrar:
         return True
 
     def validate_cache_layout(
-        self, peer_ri: RankInfo, *, layout: Optional[_PeerLayout] = None
+        self,
+        peer_ri: RankInfo,
+        *,
+        layout: Optional[_PeerLayout] = None,
+        local_is_context: bool = True,
     ) -> None:
         """Check the cache layout at both ends of the registration handshake."""
         # The head mappers split each larger shard into a whole number of smaller shards.
@@ -374,11 +411,17 @@ class PeerRegistrar:
                     "Standalone draft layer IDs differ "
                     f"(local={sorted(local_ids)}, peer={sorted(peer_ids)})"
                 )
-        self.validate_view_head_geometry(peer_ri, layout=layout)
-        self.validate_replicated_region_sizes(peer_ri, layout=layout)
+        self.validate_view_head_geometry(peer_ri, layout=layout, local_is_context=local_is_context)
+        self.validate_replicated_region_sizes(
+            peer_ri, layout=layout, local_is_context=local_is_context
+        )
 
     def validate_replicated_region_sizes(
-        self, peer_ri: RankInfo, *, layout: Optional[_PeerLayout] = None
+        self,
+        peer_ri: RankInfo,
+        *,
+        layout: Optional[_PeerLayout] = None,
+        local_is_context: bool = True,
     ) -> None:
         """Require each replicated paged view to hold the same layer regions on both sides.
 
@@ -391,7 +434,9 @@ class PeerRegistrar:
         peer_page_table = peer_ri.page_table
         if self_page_table is None or peer_page_table is None:
             return
-        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_pairs(peer_ri, layout=layout):
+        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_pairs(
+            peer_ri, layout=layout, local_is_context=local_is_context
+        ):
             layer_group = self_page_table.layer_groups[self_lg]
             self_pv = layer_group.pool_views[self_pi]
             if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind != MapperKind.REPLICATED:
@@ -413,7 +458,11 @@ class PeerRegistrar:
                 )
 
     def validate_view_head_geometry(
-        self, peer_ri: RankInfo, *, layout: Optional[_PeerLayout] = None
+        self,
+        peer_ri: RankInfo,
+        *,
+        layout: Optional[_PeerLayout] = None,
+        local_is_context: bool = True,
     ) -> None:
         """Require matching per-view head geometry before registering the peer."""
         self_page_table = self._self_ext_cache.page_table
@@ -422,7 +471,9 @@ class PeerRegistrar:
             return
         policy = self._get_policy(CacheKind.PAGED)
         assert isinstance(policy, AttentionPolicy)
-        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_pairs(peer_ri, layout=layout):
+        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_pairs(
+            peer_ri, layout=layout, local_is_context=local_is_context
+        ):
             layer_group = self_page_table.layer_groups[self_lg]
             self_pv = layer_group.pool_views[self_pi]
             if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind == MapperKind.REPLICATED:
@@ -456,7 +507,11 @@ class PeerRegistrar:
                 )
 
     def get_pool_pairs(
-        self, peer_ri: RankInfo, *, layout: Optional[_PeerLayout] = None
+        self,
+        peer_ri: RankInfo,
+        *,
+        layout: Optional[_PeerLayout] = None,
+        local_is_context: bool = True,
     ) -> tuple[PoolPair, ...]:
         """Return every matching view pair, in local then peer view order."""
         target_layout = self._layout(peer_ri, layout=layout)
@@ -485,7 +540,9 @@ class PeerRegistrar:
                     for view in table.layer_groups[0].pool_views
                 )
             ):
-                target_layout.pairs = self._match_host_mla(peer_ri, local, peer)
+                target_layout.pairs = self._match_host_mla(
+                    peer_ri, local, peer, local_is_context=local_is_context
+                )
             else:
                 target_layout.pairs = tuple(self._match_single_pools(peer_ri).items())
         return target_layout.pairs
@@ -501,7 +558,12 @@ class PeerRegistrar:
         return mapping
 
     def _match_host_mla(
-        self, peer_ri: RankInfo, local: KVCachePageTable, peer: KVCachePageTable
+        self,
+        peer_ri: RankInfo,
+        local: KVCachePageTable,
+        peer: KVCachePageTable,
+        *,
+        local_is_context: bool = True,
     ) -> tuple[PoolPair, ...]:
         """Pair one-group MLA layouts where one peer splits views across device and host."""
         local_attn = self._ri.attention
@@ -518,20 +580,58 @@ class PeerRegistrar:
                 "Host MLA requires matching element_bytes, dims_per_head, and "
                 "kv_heads_per_rank == 1 on both peers"
             )
+        if local_is_context:
+            ctx_info, ctx_table, gen_info, gen_table = self._ri, local, peer_ri, peer
+        else:
+            ctx_info, ctx_table, gen_info, gen_table = peer_ri, peer, self._ri, local
         # A shared latent has one physical owner. Replicated index keys belong
         # to their own logical layers, which need not own a latent.
-        src = self._mla_owners(self._ri, local)
-        dst = self._mla_owners(peer_ri, peer)
-        if local.tokens_per_block != peer.tokens_per_block or src.keys() != dst.keys():
+        ctx_owners = self._mla_owners(ctx_info, ctx_table)
+        gen_owners = self._mla_owners(gen_info, gen_table)
+        if local.tokens_per_block != peer.tokens_per_block:
             raise ValueError(
-                f"Host MLA block size or role/layer coverage differs: {src.keys() ^ dst.keys()}"
+                "Host MLA requires equal tokens_per_block "
+                f"(local={local.tokens_per_block}, peer={peer.tokens_per_block})"
+            )
+        missing_on_ctx = gen_owners.keys() - ctx_owners.keys()
+        if missing_on_ctx:
+            raise ValueError(
+                f"Host MLA generation role/layer coverage missing on context: {missing_on_ctx}"
             )
         pairs: set[PoolPair] = set()
-        for owner, (local_index, kind, size) in src.items():
-            peer_index, peer_kind, peer_size = dst[owner]
-            if kind != peer_kind or size != peer_size:
+        for owner, (gen_index, gen_kind, gen_size) in gen_owners.items():
+            ctx_index, ctx_kind, ctx_size = ctx_owners[owner]
+            if ctx_kind != gen_kind or ctx_size != gen_size:
                 raise ValueError(f"Host MLA mapper or byte size mismatch for {owner}")
-            pairs.add(((0, local_index), (0, peer_index)))
+            pair = (
+                ((0, ctx_index), (0, gen_index))
+                if local_is_context
+                else ((0, gen_index), (0, ctx_index))
+            )
+            pairs.add(pair)
+        is_one_to_one = len({a for a, _ in pairs}) == len(pairs) == len(
+            local.layer_groups[0].pool_views
+        ) and len({b for _, b in pairs}) == len(pairs) == len(peer.layer_groups[0].pool_views)
+        if not is_one_to_one:
+            if ctx_owners.keys() != gen_owners.keys():
+                raise ValueError(
+                    "Host MLA split requires exact role/layer coverage: "
+                    f"{ctx_owners.keys() ^ gen_owners.keys()}"
+                )
+            ctx_group = ctx_table.layer_groups[0]
+            if getattr(ctx_group, "sliding_window_size", None) is not None:
+                raise ValueError(
+                    "Host MLA split requires full KV retention on context "
+                    f"(sliding_window_size={ctx_group.sliding_window_size})"
+                )
+        else:
+            gen_layers = {gid for _, gid in gen_owners}
+            gen_roles = {role for role, _ in gen_owners}
+            surplus = ctx_owners.keys() - gen_owners.keys()
+            if any(gid in gen_layers or role not in gen_roles for role, gid in surplus):
+                raise ValueError(
+                    f"Host MLA role coverage differs between context and generation: {surplus}"
+                )
         return tuple(sorted(pairs))
 
     @staticmethod
