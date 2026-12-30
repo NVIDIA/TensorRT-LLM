@@ -1358,7 +1358,6 @@ class OpenAIHttpClient(OpenAIClient):
         # Also read by the except block below.
         pending = b""
         metrics_event = b""
-        request_metrics = self._requests_worker_metrics(hooks)
         try:
             last_token_time = start_time
             chunk_count = 0
@@ -1384,7 +1383,8 @@ class OpenAIHttpClient(OpenAIClient):
                     chunk_count += 1
                     last_token_time = now_time
 
-                if not request_metrics:
+                # [DONE] waits for on_resp_done and the latency observation, kept record or not.
+                if not self._request_perf_metrics:
                     yield chunk
                     await asyncio.sleep(0)
                     continue

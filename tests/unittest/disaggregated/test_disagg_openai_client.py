@@ -825,6 +825,7 @@ class TestOpenAIHttpClient:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("single_read", [False, True])
     @pytest.mark.parametrize("close_after_done", [False, True])
+    @pytest.mark.parametrize("keep_record", [True, False])
     async def test_streaming_perf_metrics_preserve_sse_event_boundaries(
         self,
         openai_client,
@@ -833,6 +834,7 @@ class TestOpenAIHttpClient:
         mock_router,
         single_read,
         close_after_done,
+        keep_record,
     ):
         openai_client._request_perf_metrics = True
         openai_client._metrics_collector = MagicMock()
@@ -842,9 +844,11 @@ class TestOpenAIHttpClient:
 
         response_data = b'data: {"choices":[{"text":"Hello"}]}\n\n'
         done_data = b"data: [DONE]\n\n"
-        metrics_data = (
+        trailer = (
             f'event: {SSE_METRICS_EVENT}\ndata: {{"Server-Timing":"server_ttft;dur=1.0"}}\n\n'
         ).encode()
+        # A worker asked for no metrics ends its stream at [DONE].
+        metrics_data = trailer if keep_record else b""
         marker_split = len("event: trtllm")
 
         async def mock_iter_any():
@@ -862,6 +866,7 @@ class TestOpenAIHttpClient:
         mock_http_response.__aexit__ = AsyncMock()
         mock_session.post.return_value = mock_http_response
         hooks = MagicMock(spec=ResponseHooks)
+        hooks.collect_perf_metrics = keep_record
         events = []
         hooks.on_resp_done.side_effect = lambda *args: events.append("on_resp_done")
 
@@ -878,8 +883,10 @@ class TestOpenAIHttpClient:
 
         # on_resp_done records the request, so it must run before [DONE] is forwarded.
         assert events == [response_data, "on_resp_done", done_data]
+        sent_headers = mock_session.post.call_args.kwargs["headers"]
+        assert (RETURN_METRICS_HEADER in sent_headers) is keep_record
         hooks.on_first_token.assert_called_once_with("localhost:8000", streaming_completion_request)
-        hooks.on_perf_metrics.assert_called_once()
+        assert hooks.on_perf_metrics.call_count == int(keep_record)
         hooks.on_resp_done.assert_called_once_with(
             "localhost:8000", streaming_completion_request, None
         )
