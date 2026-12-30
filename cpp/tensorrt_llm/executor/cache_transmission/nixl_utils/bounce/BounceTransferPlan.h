@@ -26,6 +26,11 @@
 namespace tensorrt_llm::executor::kv_cache::bounce
 {
 
+/// Maximum chunks permitted in one BounceTransferPlan. Bounds host allocation and guarantees both
+/// encoded WANT (~66 KiB) and worst-case single-batch GRANT (~393 KiB) fit well below the control
+/// channel's 64 MiB frame limit regardless of maxChunkSizeBytes.
+inline constexpr std::size_t kMaxChunksPerPlan = 16384;
+
 /// One chunk = the set of (src,dst) descriptors that get packed into a single bounce region
 /// and moved with one RDMA write. Offsets are byte offsets within that region.
 struct BounceChunk
@@ -62,10 +67,11 @@ class BounceTransferPlan
 public:
     /// @param maxChunkSizeBytes Per-chunk byte cap (one transfer writes at most this many bytes).
     /// @param maxDescsPerChunk Upper bound on descriptors per chunk (bounds scatter-plan size).
-    /// Throws (TLLM_CHECK) on src/dst count, length, or device-id mismatch, or when a single desc is
-    /// larger than maxChunkSizeBytes.
+    /// @param maxChunks Upper bound on chunks emitted by this plan (defaults to kMaxChunksPerPlan).
+    /// Throws (TLLM_CHECK) on src/dst count, length, or device-id mismatch, address wrap, or when
+    /// the resulting chunk count exceeds maxChunks.
     [[nodiscard]] static BounceTransferPlan build(TransferDescs const& srcDescs, TransferDescs const& dstDescs,
-        std::size_t maxChunkSizeBytes, std::size_t maxDescsPerChunk);
+        std::size_t maxChunkSizeBytes, std::size_t maxDescsPerChunk, std::size_t maxChunks = kMaxChunksPerPlan);
 
     [[nodiscard]] std::vector<BounceChunk> const& chunks() const noexcept
     {
@@ -87,10 +93,16 @@ public:
         return mTotalDescs;
     }
 
+    [[nodiscard]] MemoryType dstType() const noexcept
+    {
+        return mDstType;
+    }
+
 private:
     std::vector<BounceChunk> mChunks;
     std::uint64_t mTotalBytes{0};
     std::size_t mTotalDescs{0};
+    MemoryType mDstType{MemoryType::kVRAM};
 };
 
 } // namespace tensorrt_llm::executor::kv_cache::bounce

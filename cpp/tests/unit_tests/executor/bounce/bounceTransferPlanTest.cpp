@@ -252,3 +252,25 @@ TEST(BounceTransferPlan, ScatterRunsIrregularStrideBreaks)
     EXPECT_EQ(c.scatterRuns[1].count, 1u);
     EXPECT_EQ(c.scatterRuns[1].dstAddr, 0x90C0u);
 }
+
+TEST(BounceTransferPlan, OversizedDescriptorExceedingChunkCapThrowsBeforeAllocating)
+{
+    // A huge descriptor paired with a tiny maxChunkSizeBytes would otherwise expand into millions
+    // of chunks and blow past the wire GRANT frame cap. Pre-flight must reject immediately.
+    EXPECT_ANY_THROW((void) b::BounceTransferPlan::build(makeDescs({{0x1000, std::size_t{1} << 30, 0}}),
+        makeDescs({{0x9000, std::size_t{1} << 30, 0}}), /*maxChunkSizeBytes=*/64, /*maxDescs=*/64));
+}
+
+TEST(BounceTransferPlan, ExplicitMaxChunksCapEnforced)
+{
+    // Four 128-byte descriptors with a 128-byte chunk cap produce 4 chunks.
+    EXPECT_NO_THROW((void) b::BounceTransferPlan::build(
+        makeDescs({{0x1000, 128, 0}, {0x2000, 128, 0}, {0x3000, 128, 0}, {0x4000, 128, 0}}),
+        makeDescs({{0x9000, 128, 0}, {0xA000, 128, 0}, {0xB000, 128, 0}, {0xC000, 128, 0}}),
+        /*maxChunkSizeBytes=*/128, /*maxDescs=*/64, /*maxChunks=*/4));
+    // Lowering maxChunks to 3 rejects the plan.
+    EXPECT_ANY_THROW((void) b::BounceTransferPlan::build(
+        makeDescs({{0x1000, 128, 0}, {0x2000, 128, 0}, {0x3000, 128, 0}, {0x4000, 128, 0}}),
+        makeDescs({{0x9000, 128, 0}, {0xA000, 128, 0}, {0xB000, 128, 0}, {0xC000, 128, 0}}),
+        /*maxChunkSizeBytes=*/128, /*maxDescs=*/64, /*maxChunks=*/3));
+}

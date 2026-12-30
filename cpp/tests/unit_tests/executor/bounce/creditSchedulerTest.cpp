@@ -868,6 +868,54 @@ TEST(CreditScheduler, FourThreadsPerSenderCannotStarveLargeChunk)
     expectLargeChunkProgressWithBoundedSenderConcurrency(/*numSenders=*/4, /*threadsPerSender=*/4);
 }
 
+TEST(CreditScheduler, LocalReservePreventsReciprocalGrantStarvation)
+{
+    // Two regions total: with a 1-region local reserve active during a local send, remote WANTs can
+    // claim at most 1 region so the credited local gather always succeeds without deadlocking.
+    auto s = makeSched(/*nRegions=*/2, /*maxInflightChunksPerRequest=*/4);
+    s.setLocalReserveBytes(kRegion);
+    s.beginLocalSend();
+
+    auto g = s.onWant("peer", want(2), kToken);
+    EXPECT_EQ(g.size(), 1u);
+    EXPECT_EQ(s.heldCount("peer"), 1u);
+
+    // Credited local acquisition succeeds inside the reserved headroom.
+    auto local = s.acquireLocal(kRegion, /*eager=*/false);
+    ASSERT_TRUE(local.has_value());
+    EXPECT_EQ(freeRegions(s), 0u);
+
+    // Releasing the local region while the local send is still active keeps the reserve intact.
+    auto reDuring = s.releaseLocal(*local);
+    EXPECT_TRUE(reDuring.empty());
+    EXPECT_EQ(freeRegions(s), 1u);
+
+    // Once the local send completes, the reserve lifts and the waiting remote flow gets the region.
+    auto reAfter = s.endLocalSend();
+    EXPECT_EQ(reAfter.size(), 1u);
+    EXPECT_EQ(s.heldCount("peer"), 2u);
+    checkConservation(s, {"peer"}, 2);
+}
+
+TEST(CreditScheduler, EagerGatherPreservesLocalReserve)
+{
+    // Two regions total with a 1-region local reserve: eager (credit-less) gather must not eat the
+    // reserved headroom needed by a credited gather.
+    auto s = makeSched(/*nRegions=*/2, /*maxInflightChunksPerRequest=*/4);
+    s.setLocalReserveBytes(kRegion);
+    s.beginLocalSend();
+
+    // First remote grant takes 1 region, leaving exactly 1 region (the reserve) free.
+    auto g = s.onWant("peer", want(1), kToken);
+    ASSERT_EQ(g.size(), 1u);
+    EXPECT_FALSE(s.acquireLocal(kRegion, /*eager=*/true).has_value());
+    auto credited = s.acquireLocal(kRegion, /*eager=*/false);
+    ASSERT_TRUE(credited.has_value());
+    (void) s.releaseLocal(*credited);
+    (void) s.endLocalSend();
+    checkConservation(s, {"peer"}, 2);
+}
+
 // Every grant of a flow carries the request token of the WANT that created the flow, also when a later
 // WANT for the flow carries another token and when the grant is issued later, as a region frees.
 TEST(CreditScheduler, GrantsCarryTheTokenOfTheWantThatCreatedTheFlow)

@@ -128,16 +128,17 @@ void appendSplitInto(PlanBufs const& bufs, std::size_t& idx, std::uint64_t src, 
     ++idx;
 }
 
-// Number of plan entries an exec context's scratch can hold. ExecPool allocates 24 bytes per entry
-// (two 64-bit addresses + one size_t) so the same pinned buffer serves both cuMemcpyBatchAsync and
-// the batched-copy kernel.
+// Number of logical plan entries an exec context's buffers can hold. ExecPool allocates
+// maxPlanEntries slots in both device scratch (20 B/entry) and host pinned staging (24 B/entry).
 std::size_t maxPlanEntries(ExecCtx const* ctx)
 {
-    return ctx->scratchBytes / (2 * sizeof(std::uint64_t) + sizeof(std::size_t));
+    return ctx->maxPlanEntries;
 }
 
-// Plan-array views into an exec context's pinned buffer for cuMemcpyBatchAsync:
-// [CUdeviceptr srcs(n) | CUdeviceptr dsts(n) | size_t sizes(n)].
+// Fixed-capacity plan-array views into an exec context's pinned buffer for cuMemcpyBatchAsync:
+// [CUdeviceptr srcs(cap) | CUdeviceptr dsts(cap) | size_t sizes(cap)] where cap = maxPlanEntries(ctx).
+// Using fixed stride lets callers validate and append entries in a single pass while guaranteeing
+// the writer and launcher agree on array offsets for any entry count n <= cap.
 struct DmaPlanBufs
 {
     CUdeviceptr* srcs;
@@ -145,32 +146,40 @@ struct DmaPlanBufs
     std::size_t* sizes;
 };
 
-DmaPlanBufs dmaPlanBufs(ExecCtx* ctx, std::size_t n)
+DmaPlanBufs dmaPlanBufs(ExecCtx* ctx)
 {
+    std::size_t const cap = maxPlanEntries(ctx);
     auto* host = static_cast<std::uint8_t*>(ctx->hostPinned);
-    std::size_t const bPtr = n * sizeof(CUdeviceptr);
+    std::size_t const bPtr = cap * sizeof(CUdeviceptr);
     return {reinterpret_cast<CUdeviceptr*>(host), reinterpret_cast<CUdeviceptr*>(host + bPtr),
         reinterpret_cast<std::size_t*>(host + 2 * bPtr)};
 }
 
+struct DmaLaunchResult
+{
+    cudaError_t err{cudaSuccess};
+    bool anySubmitted{false};
+};
+
 // Launch a batched GPU Copy-Engine DMA transfer using cuMemcpyBatchAsync over plan arrays the
-// caller already filled via dmaPlanBufs(). Uses hardware copy engines (zero SMs), avoiding SM
-// contention with concurrent model kernels. Returns cudaErrorNotSupported when the driver/device
-// lacks cuMemcpyBatchAsync so callers can fall back cleanly to the batched-copy kernel.
-cudaError_t launchPreparedDma(ExecCtx* ctx, std::size_t n, cudaStream_t stream)
+// caller already filled via dmaPlanBufs(ctx). Uses hardware copy engines (zero SMs), avoiding SM
+// contention with concurrent model kernels. Reports both the CUDA error and whether an earlier
+// sub-batch was already submitted onto `stream` so callers can safely fence before retrying or
+// releasing source/destination memory.
+DmaLaunchResult launchPreparedDma(ExecCtx* ctx, std::size_t n, cudaStream_t stream)
 {
     if (n == 0)
     {
-        return cudaSuccess;
+        return {cudaSuccess, false};
     }
 #if CUDA_VERSION >= 12080
     static_assert(sizeof(CUdeviceptr) == sizeof(std::uint64_t), "CUdeviceptr must be 64-bit");
-    std::size_t const bytesNeeded = n * (2 * sizeof(CUdeviceptr) + sizeof(std::size_t));
-    if (bytesNeeded > ctx->scratchBytes)
+    std::size_t const cap = maxPlanEntries(ctx);
+    if (n > cap || cap * (2 * sizeof(CUdeviceptr) + sizeof(std::size_t)) > ctx->hostPinnedBytes)
     {
-        return cudaErrorInvalidValue;
+        return {cudaErrorInvalidValue, false};
     }
-    auto const bufs = dmaPlanBufs(ctx, n);
+    auto const bufs = dmaPlanBufs(ctx);
 
     CUmemcpyAttributes attributes{};
     attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
@@ -178,6 +187,7 @@ cudaError_t launchPreparedDma(ExecCtx* ctx, std::size_t n, cudaStream_t stream)
 
     // Submit in bounded batches so driver command-buffer limits are respected on large scatter lists.
     constexpr std::size_t kMaxBatch = 16384;
+    bool anySubmitted = false;
     for (std::size_t off = 0; off < n; off += kMaxBatch)
     {
         std::size_t const batchN = std::min(kMaxBatch, n - off);
@@ -192,20 +202,100 @@ cudaError_t launchPreparedDma(ExecCtx* ctx, std::size_t n, cudaStream_t stream)
 #endif
         if (cuErr != CUDA_SUCCESS)
         {
-            char const* errStr = nullptr;
-            (void) cuGetErrorString(cuErr, &errStr);
-            TLLM_LOG_WARNING("launchPreparedDma: cuMemcpyBatchAsync failed (batchN=%zu, off=%zu/%zu, cuErr=%d: %s)",
-                batchN, off, n, static_cast<int>(cuErr), errStr != nullptr ? errStr : "unknown");
-            return cuErr == CUDA_ERROR_NOT_SUPPORTED ? cudaErrorNotSupported : cudaErrorUnknown;
+            // Suppress per-chunk warnings only for a clean NOT_SUPPORTED on the first batch (nothing
+            // submitted); the caller logs its warn-once fallback message instead.
+            if (!(cuErr == CUDA_ERROR_NOT_SUPPORTED && !anySubmitted))
+            {
+                char const* errStr = nullptr;
+                (void) cuGetErrorString(cuErr, &errStr);
+                TLLM_LOG_WARNING(
+                    "launchPreparedDma: cuMemcpyBatchAsync failed (batchN=%zu, off=%zu/%zu, anySubmitted=%d, "
+                    "cuErr=%d: %s)",
+                    batchN, off, n, static_cast<int>(anySubmitted), static_cast<int>(cuErr),
+                    errStr != nullptr ? errStr : "unknown");
+            }
+            return {cuErr == CUDA_ERROR_NOT_SUPPORTED ? cudaErrorNotSupported : cudaErrorUnknown, anySubmitted};
         }
+        anySubmitted = true;
     }
-    return cudaSuccess;
+    return {cudaSuccess, anySubmitted};
 #else
     (void) ctx;
     (void) stream;
-    return cudaErrorNotSupported;
+    return {cudaErrorNotSupported, false};
 #endif
 }
+
+// Temporarily bind the calling thread to `deviceId`'s primary CUDA context and restore the
+// caller's previous context (including nullptr or a non-primary context) on every exit path.
+class ScopedDeviceContext
+{
+public:
+    explicit ScopedDeviceContext(int deviceId) noexcept
+    {
+        CUresult curRes = cuCtxGetCurrent(&mPrevCtx);
+        if (curRes == CUDA_ERROR_NOT_INITIALIZED)
+        {
+            if (cuInit(0) != CUDA_SUCCESS)
+            {
+                return;
+            }
+            curRes = cuCtxGetCurrent(&mPrevCtx);
+        }
+        if (curRes != CUDA_SUCCESS)
+        {
+            return;
+        }
+        if (cuDeviceGet(&mDev, deviceId) != CUDA_SUCCESS)
+        {
+            return;
+        }
+        if (cuDevicePrimaryCtxRetain(&mPrimaryCtx, mDev) != CUDA_SUCCESS)
+        {
+            return;
+        }
+        mRetained = true;
+        if (mPrimaryCtx != mPrevCtx)
+        {
+            if (cuCtxSetCurrent(mPrimaryCtx) != CUDA_SUCCESS)
+            {
+                (void) cuDevicePrimaryCtxRelease(mDev);
+                mRetained = false;
+                return;
+            }
+            mSwitched = true;
+        }
+        mOk = true;
+    }
+
+    ~ScopedDeviceContext() noexcept
+    {
+        if (mSwitched)
+        {
+            (void) cuCtxSetCurrent(mPrevCtx);
+        }
+        if (mRetained)
+        {
+            (void) cuDevicePrimaryCtxRelease(mDev);
+        }
+    }
+
+    ScopedDeviceContext(ScopedDeviceContext const&) = delete;
+    ScopedDeviceContext& operator=(ScopedDeviceContext const&) = delete;
+
+    [[nodiscard]] bool ok() const noexcept
+    {
+        return mOk;
+    }
+
+private:
+    CUcontext mPrevCtx{nullptr};
+    CUcontext mPrimaryCtx{nullptr};
+    CUdevice mDev{0};
+    bool mRetained{false};
+    bool mSwitched{false};
+    bool mOk{false};
+};
 
 constexpr auto kMaxAddress = std::numeric_limits<std::uint64_t>::max();
 
@@ -459,25 +549,16 @@ VerifiedDramSlab const* VerifiedDramRegistry::ReadGuard::findCoveringSlab(std::u
     return (addr >= prev->lo && addr < prev->hi) ? &(*prev) : nullptr;
 }
 
-void VerifiedDramRegistry::add(RegisterDescs const& descs, int deviceId)
+namespace
 {
-    if (descs.getType() != MemoryType::kDRAM)
-    {
-        return;
-    }
-    for (auto const& desc : descs.getDescs())
-    {
-        addSlab(static_cast<std::uint64_t>(desc.getAddr()), desc.getLen(), deviceId);
-    }
-}
-
-void VerifiedDramRegistry::addSlab(std::uint64_t addr, std::size_t len, int deviceId)
+// Verify one host range `[addr, addr + len)` under the active CUDA primary context, returning its
+// split DEVICEMAP sub-slabs or an empty vector if any sub-range is not GPU-writable DEVICEMAP DRAM.
+std::vector<VerifiedDramSlab> verifyDramRangeInActiveContext(std::uint64_t addr, std::size_t len)
 {
     if (addr == 0 || len == 0 || len > kMaxAddress - addr)
     {
-        return;
+        return {};
     }
-    TLLM_CUDA_CHECK_WARN(cudaSetDevice(deviceId));
     std::uint64_t const end = addr + len;
     std::vector<VerifiedDramSlab> subSlabs;
     std::uint64_t cur = addr;
@@ -488,25 +569,31 @@ void VerifiedDramRegistry::addSlab(std::uint64_t addr, std::size_t len, int devi
         if (attrErr != cudaSuccess)
         {
             (void) cudaGetLastError();
-            return;
+            return {};
         }
         if (attr.type != cudaMemoryTypeHost || attr.devicePointer == nullptr)
         {
-            return;
+            return {};
         }
         void* devPtr = nullptr;
         if (cudaHostGetDevicePointer(&devPtr, reinterpret_cast<void*>(cur), 0) != cudaSuccess || devPtr == nullptr)
         {
             (void) cudaGetLastError();
-            return;
+            return {};
         }
         unsigned int hostFlags = 0;
         if (cudaHostGetFlags(&hostFlags, reinterpret_cast<void*>(cur)) == cudaSuccess)
         {
             if ((hostFlags & cudaHostAllocMapped) == 0)
             {
-                return;
+                return {};
             }
+#ifdef cudaHostRegisterReadOnly
+            if ((hostFlags & cudaHostRegisterReadOnly) != 0)
+            {
+                return {};
+            }
+#endif
         }
         else
         {
@@ -521,33 +608,122 @@ void VerifiedDramRegistry::addSlab(std::uint64_t addr, std::size_t len, int devi
                 "VerifiedDramRegistry: cuPointerGetAttribute range query failed for host addr=0x%llx "
                 "(baseRes=%d sizeRes=%d); refusing unsplit slab",
                 static_cast<unsigned long long>(cur), static_cast<int>(baseRes), static_cast<int>(sizeRes));
-            return;
+            return {};
         }
         std::uint64_t const subEnd = std::min(end, rangeEnd);
         if (subEnd <= cur)
         {
-            return;
+            return {};
         }
         subSlabs.push_back(
             VerifiedDramSlab{cur, subEnd, computeDevDelta(reinterpret_cast<std::uint64_t>(devPtr), cur)});
         cur = subEnd;
     }
-    if (subSlabs.empty())
+    return subSlabs;
+}
+} // namespace
+
+std::vector<VerifiedDramRegistry::VerifiedRegistration> VerifiedDramRegistry::verify(
+    RegisterDescs const& descs, int deviceId)
+{
+    std::vector<VerifiedRegistration> out;
+    if (descs.getType() != MemoryType::kDRAM)
     {
-        return;
+        return out;
     }
-    std::unique_lock<WriterPreferringLock> lk(mLock);
-    auto& entry = mRegistrations[Registration{addr, len}];
-    entry.count += 1;
-    entry.subSlabs = std::move(subSlabs);
-    rebuildSlabsLocked();
+    ScopedDeviceContext const ctxGuard(deviceId);
+    if (!ctxGuard.ok())
+    {
+        TLLM_LOG_WARNING(
+            "VerifiedDramRegistry: failed to bind primary CUDA context for device %d; refusing DRAM verification",
+            deviceId);
+    }
+    out.reserve(descs.getDescs().size());
+    for (auto const& desc : descs.getDescs())
+    {
+        auto const addr = static_cast<std::uint64_t>(desc.getAddr());
+        std::size_t const len = desc.getLen();
+        if (len == 0)
+        {
+            continue;
+        }
+        VerifiedRegistration rec{addr, len, {}};
+        if (ctxGuard.ok())
+        {
+            rec.subSlabs = verifyDramRangeInActiveContext(addr, len);
+        }
+        out.push_back(std::move(rec));
+    }
+    return out;
 }
 
-void VerifiedDramRegistry::remove(RegisterDescs const& descs)
+std::vector<VramRegionMeta> VerifiedDramRegistry::commitVerified(std::vector<VerifiedRegistration> verified)
+{
+    std::unique_lock<WriterPreferringLock> lk(mLock);
+    bool changed = false;
+    for (auto& rec : verified)
+    {
+        if (rec.bytes == 0)
+        {
+            continue;
+        }
+        // Record every exact registration identity (including empty subSlabs for unverified DRAM)
+        // so removing an unverified registration never falls into the inexact overlap erase path
+        // and revokes an independently registered verified prefix.
+        auto& entry = mRegistrations[Registration{rec.addr, rec.bytes}];
+        entry.count += 1;
+        if (entry.count == 1 || !rec.subSlabs.empty())
+        {
+            entry.subSlabs = std::move(rec.subSlabs);
+        }
+        changed = true;
+    }
+    if (changed)
+    {
+        rebuildSlabsLocked();
+    }
+    return snapshotSubSlabsLocked();
+}
+
+void VerifiedDramRegistry::add(RegisterDescs const& descs, int deviceId)
 {
     if (descs.getType() != MemoryType::kDRAM)
     {
         return;
+    }
+    (void) commitVerified(verify(descs, deviceId));
+}
+
+void VerifiedDramRegistry::addSlab(std::uint64_t addr, std::size_t len, int deviceId)
+{
+    if (addr == 0 || len == 0 || len > kMaxAddress - addr)
+    {
+        return;
+    }
+    ScopedDeviceContext const ctxGuard(deviceId);
+    if (!ctxGuard.ok())
+    {
+        TLLM_LOG_WARNING(
+            "VerifiedDramRegistry: failed to bind primary CUDA context for device %d; refusing slab verification",
+            deviceId);
+        return;
+    }
+    auto subSlabs = verifyDramRangeInActiveContext(addr, len);
+    std::unique_lock<WriterPreferringLock> lk(mLock);
+    auto& entry = mRegistrations[Registration{addr, len}];
+    entry.count += 1;
+    if (entry.count == 1 || !subSlabs.empty())
+    {
+        entry.subSlabs = std::move(subSlabs);
+    }
+    rebuildSlabsLocked();
+}
+
+std::vector<VramRegionMeta> VerifiedDramRegistry::remove(RegisterDescs const& descs)
+{
+    if (descs.getType() != MemoryType::kDRAM)
+    {
+        return snapshotSubSlabs();
     }
     std::unique_lock<WriterPreferringLock> lk(mLock);
     bool changed = false;
@@ -563,6 +739,7 @@ void VerifiedDramRegistry::remove(RegisterDescs const& descs)
     {
         rebuildSlabsLocked();
     }
+    return snapshotSubSlabsLocked();
 }
 
 void VerifiedDramRegistry::removeSlab(std::uint64_t addr, std::size_t len)
@@ -574,6 +751,26 @@ void VerifiedDramRegistry::removeSlab(std::uint64_t addr, std::size_t len)
     std::unique_lock<WriterPreferringLock> lk(mLock);
     eraseLocked(addr, len);
     rebuildSlabsLocked();
+}
+
+std::vector<VramRegionMeta> VerifiedDramRegistry::snapshotSubSlabsLocked() const
+{
+    std::vector<VramRegionMeta> out;
+    out.reserve(mSlabs.size());
+    for (auto const& s : mSlabs)
+    {
+        if (s.hi > s.lo)
+        {
+            out.push_back(VramRegionMeta{static_cast<std::uintptr_t>(s.lo), static_cast<std::size_t>(s.hi - s.lo), 0});
+        }
+    }
+    return out;
+}
+
+std::vector<VramRegionMeta> VerifiedDramRegistry::snapshotSubSlabs() const
+{
+    auto const guard = read();
+    return snapshotSubSlabsLocked();
 }
 
 void VerifiedDramRegistry::eraseLocked(std::uint64_t addr, std::size_t len)
@@ -899,7 +1096,7 @@ bool BounceReceiver::bootstrapReplyRoute(std::string const& peer, std::string co
     }
 }
 
-void BounceReceiver::onData(std::string const& peer, BounceMsgHeader const& h, std::string const& blob)
+void BounceReceiver::onData(std::string const& peer, BounceMsgHeader const& h, std::string const& blob, bool dstIsDram)
 {
     // Covers DATA decode + scatter-job enqueue on the receiver IO thread — the receiver-side
     // software leg of the sender's ackWait (the message copy cost scales with the entry count).
@@ -933,6 +1130,7 @@ void BounceReceiver::onData(std::string const& peer, BounceMsgHeader const& h, s
     // Capture the granted region's byte size HERE (IO thread) — the scatter worker cannot query the
     // IO-thread-only scheduler. Used to bound scatter reads to THIS flow's region (below).
     job.regionBytes = mCtx.scheduler.regionBytes(h.regionHandle);
+    job.dstIsDram = dstIsDram;
     job.entries = std::move(entries);
     job.nvtxQueue = bounceRangeStart(
         kNvtxScatterQueue, "scatterQueue rid=%llu chunk=%u", static_cast<unsigned long long>(h.requestId), h.chunkIdx);
@@ -974,6 +1172,12 @@ void BounceReceiver::reclaimAndFlagDeferred(
     {
         mScattering.at(off).orphaned = true;
     }
+}
+
+void BounceReceiver::releaseFaultedGuards()
+{
+    std::lock_guard<std::mutex> lk(mDoneMu);
+    mFaultedDramGuards.clear();
 }
 
 bool BounceReceiver::drainScatterDone()
@@ -1363,16 +1567,24 @@ void BounceReceiver::scatterWorkerLoop()
             // Private stream until a launch moves the scatter to the order stream.
             launchStream = ctx->stream;
             auto const n = static_cast<std::uint32_t>(job.entries.size());
-            vram.emplace(mCtx.agent.lockRegisteredVram());
-            dram.emplace(mDramRegistry->read());
+            // Acquire ONLY the guard for the declared destination tier so VRAM scatters never contend
+            // on DRAM deregistration and a stale VRAM-tagged DATA can never write DRAM.
+            if (job.dstIsDram)
+            {
+                dram.emplace(mDramRegistry->read());
+            }
+            else
+            {
+                vram.emplace(mCtx.agent.lockRegisteredVram());
+            }
             // Validate every scatter SOURCE stays inside THIS flow's granted region before launching.
             // bounceOffset/size come from the peer's DATA message; a buggy/hostile peer (or a reordered
             // GRANT) could point them past the region and, if we only bounded against the whole arena,
             // read from an ADJACENT flow's region and copy its bytes into our KV — silent cross-flow
             // corruption. The region is one buddy block [regionBase, regionBase+regionBytes) owned solely
             // by this flow, so bounding to it prevents any cross-flow read. Every DESTINATION must lie in
-            // VRAM or DEVICEMAP DRAM this agent registered through registerMemory, the memory a standard
-            // NIXL peer can already write. Any bad entry -> skip launch, NACK, no ACK.
+            // the declared tier (registered VRAM for kDATA, verified DEVICEMAP DRAM for kDATA_DRAM).
+            // Any bad entry -> skip launch, NACK, no ACK.
             // regionBytes==0 means the region wasn't allocated (stale) -> reject the whole job.
             std::uint64_t const arenaLo = mCtx.arena->baseAddr();
             auto const regionBase = arenaLo + job.offset;
@@ -1381,10 +1593,11 @@ void BounceReceiver::scatterWorkerLoop()
             // failed launch, OR a stream error must NOT produce an ACK — an ACK tells the sender its KV
             // data landed, so a false ACK here is silent corruption. On error the worker sends a NACK
             // instead (the sender fails immediately with kPeerNack) and the done queue still releases
-            // the region.
+            // the region (unless a partial DMA fence failed, in which case region & guard are retained).
             cudaError_t launchErr = cudaErrorInvalidValue;
             bool dstInBounds = false; // checked only for a job that passed the source and piece checks
             bool admitted = false;    // the source, piece-cap and destination checks all passed
+            bool fenceFailed = false; // partial DMA submitted and stream fence failed -> retain region & guard
             {
                 // Prep leg: bounds-check + plan-array build + DMA/kernel launch (host-side cost).
                 BounceNvtxScope prepScope(kNvtxScatterPrep, "scatterPrep rid=%llu chunk=%u n=%u",
@@ -1429,266 +1642,211 @@ void BounceReceiver::scatterWorkerLoop()
                     orderRegistered = mOrderStream != nullptr;
                 }
 
-                auto const deviceId = static_cast<std::uint32_t>(mCtx.deviceId);
-                bool allVram = false;
-                if (srcInBounds)
+                if (srcInBounds && !job.dstIsDram)
                 {
-                    allVram = std::all_of(job.entries.begin(), job.entries.end(),
+                    // Pure VRAM scatter path (kDATA): validate exclusively against RegisteredVram
+                    // and preserve the original kernel / 3D scatterCopyEngine dispatch unchanged.
+                    auto const deviceId = static_cast<std::uint32_t>(mCtx.deviceId);
+                    dstInBounds = std::all_of(job.entries.begin(), job.entries.end(),
                         [&](BounceScatterRun const& run) { return vram->covers(run, deviceId); });
-                }
-
-                if (srcInBounds && allVram)
-                {
-                    dstInBounds = true;
-                    admitted = true;
-                    bool copyEngineDone = false;
-                    bool dmaDone = false;
-
-                    // Scatter the job with cudaMemcpy3DBatchAsync on ctx->stream; false (nothing left
-                    // reading the region) when it fails, and the kernel path re-issues the chunk.
-                    auto const tryCopyEngine = [&]() -> bool
+                    if (!dstInBounds)
                     {
-                        cudaError_t const ceErr = launchCopyEngineScatter(job.entries, regionBase, ctx->stream);
-                        if (ceErr == cudaSuccess)
-                        {
-                            launchErr = cudaSuccess;
-                            launchStream = ctx->stream;
-                            eventRecorded = false;
-                            mCopyEngineScatters.fetch_add(1, std::memory_order_relaxed);
-                            return true;
-                        }
-                        // Nothing may still read the region when the kernel path re-issues the chunk.
-                        (void) cudaGetLastError();
-                        (void) cudaStreamSynchronize(ctx->stream);
-                        (void) cudaGetLastError();
-                        if (!mWarnedCopyEngineFallback.exchange(true))
-                        {
-                            TLLM_LOG_WARNING(
-                                "BounceTransport(%s): copy-engine scatter failed (%s) -> kernel scatter (warned once)",
-                                mCtx.selfName.c_str(), cudaGetErrorString(ceErr));
-                        }
-                        return false;
-                    };
-
-                    if (mCtx.cfg.scatterCopyEngine && !orderRegistered)
-                    {
-                        copyEngineDone = tryCopyEngine();
+                        TLLM_LOG_WARNING(
+                            "BounceTransport(%s): peer %s rid=%llu chunk=%u: scatter destination outside the VRAM "
+                            "registered with this agent -> NACK",
+                            mCtx.selfName.c_str(), job.peer.c_str(), static_cast<unsigned long long>(job.rid),
+                            job.chunkIdx);
                     }
-                    else if (!orderRegistered && mCtx.useCopyEngineDma && rawPieces > 0)
+                    else
                     {
-                        auto const dmaBufs = dmaPlanBufs(ctx, static_cast<std::size_t>(rawPieces));
-                        std::size_t idx = 0;
-                        for (std::uint32_t i = 0; i < n; ++i)
+                        admitted = true;
+                        bool copyEngineDone = false;
+
+                        // Scatter the job with cudaMemcpy3DBatchAsync on ctx->stream; false (nothing left
+                        // reading the region) when it fails, and the kernel path re-issues the chunk.
+                        auto const tryCopyEngine = [&]() -> bool
                         {
-                            auto const& e = job.entries[i];
-                            std::uint64_t const srcBase = regionBase + e.bounceOffset;
-                            for (std::uint32_t p = 0; p < e.count; ++p)
+                            cudaError_t const ceErr = launchCopyEngineScatter(job.entries, regionBase, ctx->stream);
+                            if (ceErr == cudaSuccess)
                             {
-                                dmaBufs.srcs[idx] = static_cast<CUdeviceptr>(
-                                    srcBase + static_cast<std::uint64_t>(p) * e.bounceStride);
-                                dmaBufs.dsts[idx]
-                                    = static_cast<CUdeviceptr>(e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride);
-                                dmaBufs.sizes[idx] = static_cast<std::size_t>(e.pieceSize);
-                                ++idx;
+                                launchErr = cudaSuccess;
+                                launchStream = ctx->stream;
+                                eventRecorded = false;
+                                mCopyEngineScatters.fetch_add(1, std::memory_order_relaxed);
+                                return true;
                             }
-                        }
-                        cudaError_t const dmaErr = launchPreparedDma(ctx, idx, ctx->stream);
-                        if (dmaErr == cudaSuccess)
-                        {
-                            launchErr = cudaSuccess;
-                            launchStream = ctx->stream;
-                            eventRecorded = false;
-                            dmaDone = true;
-                            mCtx.dmaCopyOps.fetch_add(1, std::memory_order_relaxed);
-                            if (!mCtx.loggedDmaScatter.exchange(true, std::memory_order_relaxed))
-                            {
-                                TLLM_LOG_INFO(
-                                    "BounceTransport(%s): Copy-Engine DMA scatter engaged (cuMemcpyBatchAsync, "
-                                    "zero SMs)",
-                                    mCtx.selfName.c_str());
-                            }
-                        }
-                        else if (dmaErr == cudaErrorNotSupported)
-                        {
+                            // Nothing may still read the region when the kernel path re-issues the chunk.
                             (void) cudaGetLastError();
-                            if (!mCtx.warnedDmaFallback.exchange(true, std::memory_order_relaxed))
+                            (void) cudaStreamSynchronize(ctx->stream);
+                            (void) cudaGetLastError();
+                            if (!mWarnedCopyEngineFallback.exchange(true))
                             {
                                 TLLM_LOG_WARNING(
-                                    "BounceTransport(%s): cuMemcpyBatchAsync not supported -> falling back to "
-                                    "batched-copy kernel",
-                                    mCtx.selfName.c_str());
+                                    "BounceTransport(%s): copy-engine scatter failed (%s) -> kernel scatter "
+                                    "(warned once)",
+                                    mCtx.selfName.c_str(), cudaGetErrorString(ceErr));
                             }
-                        }
-                        else
-                        {
-                            launchErr = dmaErr;
-                            launchStream = ctx->stream;
-                            eventRecorded = false;
-                            dmaDone = true;
-                        }
-                    }
+                            return false;
+                        };
 
-                    // Kernel scatter path: used for order-stream scatters, when DMA is disabled or
-                    // unsupported, or when scatterCopyEngine falls back.
-                    if (!copyEngineDone && !dmaDone)
-                    {
-                        std::size_t nTotal = 0;
-                        std::uint64_t seen = 0;
-                        for (std::uint32_t i = 0; i < n; ++i)
+                        if (mCtx.cfg.scatterCopyEngine && !orderRegistered)
                         {
-                            auto const& e = job.entries[i];
-                            for (std::uint32_t p = 0; p < e.count; ++p)
-                            {
-                                ++seen;
-                                nTotal += piecesFor(e.pieceSize,
-                                    splitBudget(nTotal, static_cast<std::size_t>(rawPieces - seen), maxEntries));
-                            }
+                            copyEngineDone = tryCopyEngine();
                         }
-                        if (nTotal > 0 && nTotal <= maxEntries)
+
+                        // Kernel scatter path: used for order-stream scatters, when scatterCopyEngine is
+                        // off, or when scatterCopyEngine falls back.
+                        if (!copyEngineDone)
                         {
-                            auto const bufs = planBufs(ctx, nTotal);
-                            std::size_t idx = 0;
-                            seen = 0;
+                            std::size_t nTotal = 0;
+                            std::uint64_t seen = 0;
                             for (std::uint32_t i = 0; i < n; ++i)
                             {
                                 auto const& e = job.entries[i];
                                 for (std::uint32_t p = 0; p < e.count; ++p)
                                 {
                                     ++seen;
-                                    appendSplitInto(bufs, idx,
-                                        regionBase + e.bounceOffset + static_cast<std::uint64_t>(p) * e.bounceStride,
-                                        e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize,
-                                        splitBudget(idx, static_cast<std::size_t>(rawPieces - seen), maxEntries));
+                                    nTotal += piecesFor(e.pieceSize,
+                                        splitBudget(nTotal, static_cast<std::size_t>(rawPieces - seen), maxEntries));
                                 }
                             }
-                            // With the copy engines on, a scatter routed to the order stream that finds it
-                            // cleared or capturing at launch takes the copy engines, not a kernel on
-                            // ctx->stream that could wait for SMs a persistent forward grid holds; the
-                            // private kernel remains their fallback.
-                            bool orderUnavailable = false;
-                            bool const copyEngineFallback = mCtx.cfg.scatterCopyEngine && orderRegistered;
-                            launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded,
-                                copyEngineFallback ? &orderUnavailable : nullptr);
-                            if (orderUnavailable && !tryCopyEngine())
+                            if (nTotal > 0 && nTotal <= maxEntries)
                             {
-                                launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded);
+                                auto const bufs = planBufs(ctx, nTotal);
+                                std::size_t idx = 0;
+                                seen = 0;
+                                for (std::uint32_t i = 0; i < n; ++i)
+                                {
+                                    auto const& e = job.entries[i];
+                                    for (std::uint32_t p = 0; p < e.count; ++p)
+                                    {
+                                        ++seen;
+                                        appendSplitInto(bufs, idx,
+                                            regionBase + e.bounceOffset
+                                                + static_cast<std::uint64_t>(p) * e.bounceStride,
+                                            e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize,
+                                            splitBudget(idx, static_cast<std::size_t>(rawPieces - seen), maxEntries));
+                                    }
+                                }
+                                bool orderUnavailable = false;
+                                bool const copyEngineFallback = mCtx.cfg.scatterCopyEngine && orderRegistered;
+                                launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded,
+                                    copyEngineFallback ? &orderUnavailable : nullptr);
+                                if (orderUnavailable && !tryCopyEngine())
+                                {
+                                    launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded);
+                                }
                             }
-                        }
-                        else if (nTotal == 0)
-                        {
-                            launchErr = cudaSuccess; // empty plan: nothing to scatter (0 runs) -> vacuous success
+                            else if (nTotal == 0)
+                            {
+                                launchErr = cudaSuccess; // empty plan: nothing to scatter (0 runs) -> vacuous success
+                            }
                         }
                     }
                 }
-                else if (srcInBounds)
+                else if (srcInBounds && job.dstIsDram)
                 {
-                    // At least one destination is not covered by RegisteredVram: verify every piece
-                    // against RegisteredVram (kVRAM) and VerifiedDramRegistry (DEVICEMAP kDRAM),
-                    // splitting host pieces at cuMemHostRegister sub-slab boundaries and rejecting
-                    // unregistered memory or gaps between registered slabs atomically before launch.
-                    auto const visitSubPieces = [&](auto&& emit) -> bool
+                    // Verified DEVICEMAP DRAM scatter path (kDATA_DRAM): single-pass verification and
+                    // sub-slab boundary splitting straight into fixed-stride dmaPlanBufs(ctx), stopping
+                    // immediately upon the first excess sub-piece to prevent DoS amplification.
+                    auto const dmaBufs = dmaPlanBufs(ctx);
+                    auto const& dramSlabs = dram->slabs();
+                    auto const* const dramEnd = dramSlabs.data() + dramSlabs.size();
+                    std::size_t nSubPieces = 0;
+                    bool splitOverflow = false;
+                    dstInBounds = true;
+
+                    for (std::uint32_t i = 0; i < n && dstInBounds && !splitOverflow; ++i)
                     {
-                        auto const& dramSlabs = dram->slabs();
-                        auto const* const dramEnd = dramSlabs.data() + dramSlabs.size();
-                        for (std::uint32_t i = 0; i < n; ++i)
+                        auto const& e = job.entries[i];
+                        std::uint64_t const srcBase = regionBase + e.bounceOffset;
+                        std::uint64_t runEnd = 0;
+                        if (!computeScatterRunEnd(e, runEnd))
                         {
-                            auto const& e = job.entries[i];
-                            std::uint64_t const srcBase = regionBase + e.bounceOffset;
-
-                            if (vram->covers(e, deviceId))
+                            dstInBounds = false;
+                            break;
+                        }
+                        if (VerifiedDramSlab const* const runSlab = dram->findCoveringSlab(e.dstAddr);
+                            runSlab != nullptr && (e.pieceSize > 0 ? runEnd <= runSlab->hi : runEnd < runSlab->hi))
+                        {
+                            if (static_cast<std::size_t>(e.count) > maxEntries - nSubPieces)
                             {
-                                for (std::uint32_t p = 0; p < e.count; ++p)
-                                {
-                                    emit(srcBase + static_cast<std::uint64_t>(p) * e.bounceStride,
-                                        e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize,
-                                        /*devDelta=*/0);
-                                }
-                                continue;
+                                splitOverflow = true;
+                                break;
                             }
-
-                            std::uint64_t runEnd = 0;
-                            if (!computeScatterRunEnd(e, runEnd))
-                            {
-                                return false;
-                            }
-
-                            if (VerifiedDramSlab const* const runSlab = dram->findCoveringSlab(e.dstAddr);
-                                runSlab != nullptr && (e.pieceSize > 0 ? runEnd <= runSlab->hi : runEnd < runSlab->hi))
-                            {
-                                for (std::uint32_t p = 0; p < e.count; ++p)
-                                {
-                                    emit(srcBase + static_cast<std::uint64_t>(p) * e.bounceStride,
-                                        e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride, e.pieceSize,
-                                        runSlab->devDelta);
-                                }
-                                continue;
-                            }
-
                             for (std::uint32_t p = 0; p < e.count; ++p)
                             {
-                                std::uint64_t const pieceSrc = srcBase + static_cast<std::uint64_t>(p) * e.bounceStride;
-                                std::uint64_t const pieceDst = e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride;
-                                BounceScatterRun const singlePiece{
-                                    e.bounceOffset + static_cast<std::uint64_t>(p) * e.bounceStride, pieceDst, 0, 0,
-                                    e.pieceSize, 1};
-                                if (vram->covers(singlePiece, deviceId))
+                                dmaBufs.srcs[nSubPieces] = static_cast<CUdeviceptr>(
+                                    srcBase + static_cast<std::uint64_t>(p) * e.bounceStride);
+                                dmaBufs.dsts[nSubPieces] = static_cast<CUdeviceptr>(applyDevDelta(
+                                    e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride, runSlab->devDelta));
+                                dmaBufs.sizes[nSubPieces] = static_cast<std::size_t>(e.pieceSize);
+                                ++nSubPieces;
+                            }
+                            continue;
+                        }
+                        for (std::uint32_t p = 0; p < e.count && dstInBounds && !splitOverflow; ++p)
+                        {
+                            std::uint64_t const pieceSrc = srcBase + static_cast<std::uint64_t>(p) * e.bounceStride;
+                            std::uint64_t const pieceDst = e.dstAddr + static_cast<std::uint64_t>(p) * e.dstStride;
+                            if (e.pieceSize == 0)
+                            {
+                                VerifiedDramSlab const* const slab = dram->findCoveringSlab(pieceDst);
+                                if (slab == nullptr)
                                 {
-                                    emit(pieceSrc, pieceDst, e.pieceSize, /*devDelta=*/0);
-                                    continue;
+                                    dstInBounds = false;
+                                    break;
                                 }
-                                if (e.pieceSize == 0)
+                                if (nSubPieces >= maxEntries)
                                 {
-                                    if (dram->findCoveringSlab(pieceDst) == nullptr)
-                                    {
-                                        return false;
-                                    }
-                                    emit(pieceSrc, pieceDst, 0, /*devDelta=*/0);
-                                    continue;
+                                    splitOverflow = true;
+                                    break;
                                 }
-                                std::uint64_t const pieceEnd = pieceDst + e.pieceSize;
-                                std::uint64_t srcCur = pieceSrc;
-                                std::uint64_t dstCur = pieceDst;
-                                VerifiedDramSlab const* slab = dram->findCoveringSlab(dstCur);
-                                while (dstCur < pieceEnd)
+                                dmaBufs.srcs[nSubPieces] = static_cast<CUdeviceptr>(pieceSrc);
+                                dmaBufs.dsts[nSubPieces]
+                                    = static_cast<CUdeviceptr>(applyDevDelta(pieceDst, slab->devDelta));
+                                dmaBufs.sizes[nSubPieces] = 0;
+                                ++nSubPieces;
+                                continue;
+                            }
+                            std::uint64_t const pieceEnd = pieceDst + e.pieceSize;
+                            std::uint64_t srcCur = pieceSrc;
+                            std::uint64_t dstCur = pieceDst;
+                            VerifiedDramSlab const* slab = dram->findCoveringSlab(dstCur);
+                            while (dstCur < pieceEnd)
+                            {
+                                if (slab == nullptr || slab == dramEnd || dstCur < slab->lo || dstCur >= slab->hi)
                                 {
-                                    if (slab == nullptr || slab == dramEnd || dstCur < slab->lo || dstCur >= slab->hi)
-                                    {
-                                        return false;
-                                    }
-                                    std::uint64_t const subEnd = std::min(pieceEnd, slab->hi);
-                                    auto const segBytes = static_cast<std::uint32_t>(subEnd - dstCur);
-                                    emit(srcCur, dstCur, segBytes, slab->devDelta);
-                                    srcCur += segBytes;
-                                    dstCur = subEnd;
-                                    if (dstCur < pieceEnd)
-                                    {
-                                        ++slab;
-                                    }
+                                    dstInBounds = false;
+                                    break;
+                                }
+                                if (nSubPieces >= maxEntries)
+                                {
+                                    splitOverflow = true;
+                                    break;
+                                }
+                                std::uint64_t const subEnd = std::min(pieceEnd, slab->hi);
+                                auto const segBytes = static_cast<std::uint32_t>(subEnd - dstCur);
+                                dmaBufs.srcs[nSubPieces] = static_cast<CUdeviceptr>(srcCur);
+                                dmaBufs.dsts[nSubPieces]
+                                    = static_cast<CUdeviceptr>(applyDevDelta(dstCur, slab->devDelta));
+                                dmaBufs.sizes[nSubPieces] = static_cast<std::size_t>(segBytes);
+                                ++nSubPieces;
+                                srcCur += segBytes;
+                                dstCur = subEnd;
+                                if (dstCur < pieceEnd)
+                                {
+                                    ++slab;
                                 }
                             }
                         }
-                        return true;
-                    };
+                    }
 
-                    std::size_t nSubPieces = 0;
-                    bool splitOverflow = false;
-                    dstInBounds = visitSubPieces(
-                        [&](std::uint64_t, std::uint64_t, std::uint32_t, std::int64_t)
-                        {
-                            if (nSubPieces < maxEntries)
-                            {
-                                ++nSubPieces;
-                            }
-                            else
-                            {
-                                splitOverflow = true;
-                            }
-                        });
                     if (!dstInBounds)
                     {
                         TLLM_LOG_WARNING(
-                            "BounceTransport(%s): peer %s rid=%llu chunk=%u: scatter destination outside the VRAM "
-                            "or DEVICEMAP DRAM registered with this agent -> NACK",
+                            "BounceTransport(%s): peer %s rid=%llu chunk=%u: scatter destination outside the "
+                            "verified DEVICEMAP DRAM registered with this agent -> NACK",
                             mCtx.selfName.c_str(), job.peer.c_str(), static_cast<unsigned long long>(job.rid),
                             job.chunkIdx);
                     }
@@ -1703,85 +1861,183 @@ void BounceReceiver::scatterWorkerLoop()
                     else
                     {
                         admitted = true;
-                        bool dmaDone = false;
+                        enum class HostEngineOutcome
+                        {
+                            kLaunched,
+                            kFallbackToKernel,
+                            kTerminalError,
+                        };
+                        auto const tryPrivateHostEngine = [&]() -> HostEngineOutcome
+                        {
+                            if (mCtx.cfg.hostScatterCopyEngine)
+                            {
+                                DmaLaunchResult const dmaRes = launchPreparedDma(ctx, nSubPieces, ctx->stream);
+                                if (dmaRes.err == cudaSuccess)
+                                {
+                                    launchErr = cudaSuccess;
+                                    launchStream = ctx->stream;
+                                    eventRecorded = false;
+                                    mCtx.dmaCopyOps.fetch_add(1, std::memory_order_relaxed);
+                                    if (!mCtx.loggedDmaScatter.exchange(true, std::memory_order_relaxed))
+                                    {
+                                        TLLM_LOG_INFO(
+                                            "BounceTransport(%s): Copy-Engine DMA host scatter engaged "
+                                            "(cuMemcpyBatchAsync, zero SMs)",
+                                            mCtx.selfName.c_str());
+                                    }
+                                    return HostEngineOutcome::kLaunched;
+                                }
+                                if (dmaRes.err == cudaErrorNotSupported)
+                                {
+                                    (void) cudaGetLastError();
+                                    if (dmaRes.anySubmitted)
+                                    {
+                                        cudaError_t const fenceErr = cudaStreamSynchronize(ctx->stream);
+                                        if (fenceErr != cudaSuccess)
+                                        {
+                                            (void) cudaGetLastError();
+                                            TLLM_LOG_WARNING(
+                                                "BounceTransport(%s): partial host DMA fence failed (%s) rid=%llu "
+                                                "chunk=%u; retaining region and destination guard",
+                                                mCtx.selfName.c_str(), cudaGetErrorString(fenceErr),
+                                                static_cast<unsigned long long>(job.rid), job.chunkIdx);
+                                            launchErr = fenceErr;
+                                            launchStream = ctx->stream;
+                                            eventRecorded = false;
+                                            fenceFailed = true;
+                                            return HostEngineOutcome::kTerminalError;
+                                        }
+                                    }
+                                    if (!mCtx.warnedDmaFallback.exchange(true, std::memory_order_relaxed))
+                                    {
+                                        TLLM_LOG_WARNING(
+                                            "BounceTransport(%s): cuMemcpyBatchAsync not supported -> falling back to "
+                                            "alternate host scatter path",
+                                            mCtx.selfName.c_str());
+                                    }
+                                }
+                                else
+                                {
+                                    launchErr = dmaRes.err;
+                                    launchStream = ctx->stream;
+                                    eventRecorded = false;
+                                    return HostEngineOutcome::kTerminalError;
+                                }
+                            }
+                            if (mCtx.cfg.scatterCopyEngine)
+                            {
+                                std::vector<BounceScatterRun> translatedRuns;
+                                translatedRuns.reserve(nSubPieces);
+                                for (std::size_t k = 0; k < nSubPieces; ++k)
+                                {
+                                    auto const s = static_cast<std::uint64_t>(dmaBufs.srcs[k]);
+                                    auto const d = static_cast<std::uint64_t>(dmaBufs.dsts[k]);
+                                    auto const sz = static_cast<std::uint32_t>(dmaBufs.sizes[k]);
+                                    translatedRuns.push_back(BounceScatterRun{s - regionBase, d, 0, 0, sz, 1});
+                                }
+                                cudaError_t const ceErr
+                                    = launchCopyEngineScatter(translatedRuns, regionBase, ctx->stream);
+                                if (ceErr == cudaSuccess)
+                                {
+                                    launchErr = cudaSuccess;
+                                    launchStream = ctx->stream;
+                                    eventRecorded = false;
+                                    mCopyEngineScatters.fetch_add(1, std::memory_order_relaxed);
+                                    return HostEngineOutcome::kLaunched;
+                                }
+                                (void) cudaGetLastError();
+                                cudaError_t const fenceErr = cudaStreamSynchronize(ctx->stream);
+                                if (fenceErr != cudaSuccess)
+                                {
+                                    (void) cudaGetLastError();
+                                    TLLM_LOG_WARNING(
+                                        "BounceTransport(%s): host 3D copy-engine fence failed (%s) rid=%llu chunk=%u; "
+                                        "retaining region and destination guard",
+                                        mCtx.selfName.c_str(), cudaGetErrorString(fenceErr),
+                                        static_cast<unsigned long long>(job.rid), job.chunkIdx);
+                                    launchErr = fenceErr;
+                                    launchStream = ctx->stream;
+                                    eventRecorded = false;
+                                    fenceFailed = true;
+                                    return HostEngineOutcome::kTerminalError;
+                                }
+                                if (!mWarnedCopyEngineFallback.exchange(true))
+                                {
+                                    TLLM_LOG_WARNING(
+                                        "BounceTransport(%s): copy-engine scatter failed (%s) -> kernel scatter "
+                                        "(warned once)",
+                                        mCtx.selfName.c_str(), cudaGetErrorString(ceErr));
+                                }
+                            }
+                            return HostEngineOutcome::kFallbackToKernel;
+                        };
+
+                        bool const wantPrivateEngine = mCtx.cfg.hostScatterCopyEngine || mCtx.cfg.scatterCopyEngine;
+                        HostEngineOutcome outcome = HostEngineOutcome::kFallbackToKernel;
                         if (nSubPieces == 0)
                         {
                             launchErr = cudaSuccess;
-                            dmaDone = true;
+                            outcome = HostEngineOutcome::kLaunched;
                         }
-                        else if (mCtx.useCopyEngineDma && !orderRegistered)
+                        else if (!orderRegistered && wantPrivateEngine)
                         {
-                            auto const dmaBufs = dmaPlanBufs(ctx, nSubPieces);
-                            std::size_t idx = 0;
-                            (void) visitSubPieces(
-                                [&](std::uint64_t subSrc, std::uint64_t subDst, std::uint32_t segBytes,
-                                    std::int64_t devDelta)
-                                {
-                                    dmaBufs.srcs[idx] = static_cast<CUdeviceptr>(subSrc);
-                                    dmaBufs.dsts[idx] = static_cast<CUdeviceptr>(applyDevDelta(subDst, devDelta));
-                                    dmaBufs.sizes[idx] = static_cast<std::size_t>(segBytes);
-                                    ++idx;
-                                });
-                            cudaError_t const dmaErr = launchPreparedDma(ctx, idx, ctx->stream);
-                            if (dmaErr == cudaSuccess)
-                            {
-                                launchErr = cudaSuccess;
-                                launchStream = ctx->stream;
-                                eventRecorded = false;
-                                dmaDone = true;
-                                mCtx.dmaCopyOps.fetch_add(1, std::memory_order_relaxed);
-                                if (!mCtx.loggedDmaScatter.exchange(true, std::memory_order_relaxed))
-                                {
-                                    TLLM_LOG_INFO(
-                                        "BounceTransport(%s): Copy-Engine DMA scatter engaged (cuMemcpyBatchAsync, "
-                                        "zero SMs)",
-                                        mCtx.selfName.c_str());
-                                }
-                            }
-                            else if (dmaErr == cudaErrorNotSupported)
-                            {
-                                (void) cudaGetLastError();
-                                if (!mCtx.warnedDmaFallback.exchange(true, std::memory_order_relaxed))
-                                {
-                                    TLLM_LOG_WARNING(
-                                        "BounceTransport(%s): cuMemcpyBatchAsync not supported -> falling back to "
-                                        "batched-copy kernel",
-                                        mCtx.selfName.c_str());
-                                }
-                            }
-                            else
-                            {
-                                launchErr = dmaErr;
-                                launchStream = ctx->stream;
-                                eventRecorded = false;
-                                dmaDone = true;
-                            }
+                            outcome = tryPrivateHostEngine();
                         }
 
-                        if (!dmaDone)
+                        if (outcome == HostEngineOutcome::kFallbackToKernel)
                         {
+                            // Copy validated sub-pieces out of hostPinned before rewriting hostPinned in
+                            // kernel PlanBufs layout so unread entries are never overwritten and an
+                            // order-stream-unavailable fallback can restore dmaBufs without re-walking.
+                            struct ValidatedSubPiece
+                            {
+                                std::uint64_t src;
+                                std::uint64_t dst;
+                                std::uint32_t size;
+                            };
+
+                            std::vector<ValidatedSubPiece> saved;
+                            saved.reserve(nSubPieces);
                             std::size_t nTotal = 0;
-                            std::size_t seen = 0;
-                            (void) visitSubPieces(
-                                [&](std::uint64_t, std::uint64_t, std::uint32_t segBytes, std::int64_t)
-                                {
-                                    ++seen;
-                                    nTotal += piecesFor(segBytes, splitBudget(nTotal, nSubPieces - seen, maxEntries));
-                                });
-                            if (nTotal > 0 && nTotal <= maxEntries)
+                            for (std::size_t k = 0; k < nSubPieces; ++k)
+                            {
+                                auto const sz = static_cast<std::uint32_t>(dmaBufs.sizes[k]);
+                                saved.push_back(ValidatedSubPiece{static_cast<std::uint64_t>(dmaBufs.srcs[k]),
+                                    static_cast<std::uint64_t>(dmaBufs.dsts[k]), sz});
+                                nTotal += piecesFor(sz, splitBudget(nTotal, nSubPieces - 1 - k, maxEntries));
+                            }
+                            auto const fillKernelHostPlan = [&]()
                             {
                                 auto const bufs = planBufs(ctx, nTotal);
                                 std::size_t idx = 0;
-                                seen = 0;
-                                (void) visitSubPieces(
-                                    [&](std::uint64_t subSrc, std::uint64_t subDst, std::uint32_t segBytes,
-                                        std::int64_t devDelta)
+                                for (std::size_t k = 0; k < nSubPieces; ++k)
+                                {
+                                    appendSplitInto(bufs, idx, saved[k].src, saved[k].dst, saved[k].size,
+                                        splitBudget(idx, nSubPieces - 1 - k, maxEntries));
+                                }
+                            };
+                            if (nTotal > 0 && nTotal <= maxEntries)
+                            {
+                                fillKernelHostPlan();
+                                bool orderUnavailable = false;
+                                bool const engineFallbackOnOrderLoss = orderRegistered && wantPrivateEngine;
+                                launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded,
+                                    engineFallbackOnOrderLoss ? &orderUnavailable : nullptr);
+                                if (orderUnavailable)
+                                {
+                                    for (std::size_t k = 0; k < nSubPieces; ++k)
                                     {
-                                        ++seen;
-                                        appendSplitInto(bufs, idx, subSrc, applyDevDelta(subDst, devDelta), segBytes,
-                                            splitBudget(idx, nSubPieces - seen, maxEntries));
-                                    });
-                                launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded);
+                                        dmaBufs.srcs[k] = static_cast<CUdeviceptr>(saved[k].src);
+                                        dmaBufs.dsts[k] = static_cast<CUdeviceptr>(saved[k].dst);
+                                        dmaBufs.sizes[k] = static_cast<std::size_t>(saved[k].size);
+                                    }
+                                    HostEngineOutcome const retryOutcome = tryPrivateHostEngine();
+                                    if (retryOutcome == HostEngineOutcome::kFallbackToKernel)
+                                    {
+                                        fillKernelHostPlan();
+                                        launchErr = launchScatter(ctx, nTotal, launchStream, eventRecorded);
+                                    }
+                                }
                             }
                             else if (nTotal == 0)
                             {
@@ -1790,6 +2046,23 @@ void BounceReceiver::scatterWorkerLoop()
                         }
                     }
                 }
+            }
+            if (fenceFailed)
+            {
+                // Unfenced partial DMA may still read job.offset and write the destination: do NOT
+                // release ctx, do NOT push ScatterDone (never re-grant job.offset), retain the DRAM
+                // destination guard until shutdown syncs the device, and NACK so the sender fails.
+                if (dram.has_value())
+                {
+                    std::lock_guard<std::mutex> lk(mDoneMu);
+                    mFaultedDramGuards.emplace_back(std::move(*dram));
+                    dram.reset();
+                }
+                ctx = nullptr;
+                nackSent = true;
+                donePushed = true;
+                mCtx.sendReply(job.peer, encodeNack(job.rid, job.requestToken, job.chunkIdx, job.offset));
+                continue;
             }
             cudaError_t syncErr = cudaSuccess;
             {
@@ -1927,6 +2200,7 @@ std::shared_future<BounceResult> BounceSender::submit(
         req.nvtxGrantWait
             = bounceRangeStart(kNvtxGrantWait, "grantWait rid=%llu", static_cast<unsigned long long>(rid));
         auto const it = mRequests.emplace(rid, std::move(req)).first;
+        mCtx.scheduler.beginLocalSend();
         // Ask the receiver to grant a region for each chunk of this request flow. The WANT carries our
         // own control endpoint so the receiver can add a reply route to us (addReplyRoute) and send
         // GRANT/ACK back (self-bootstrap).
@@ -2164,7 +2438,7 @@ void BounceSender::pumpRequest(std::uint64_t rid, Request& req)
 
         bool planFits = true;
         cudaError_t gatherErr = cudaSuccess;
-        if (mCtx.useCopyEngineDma)
+        if (mCtx.cfg.gatherCopyEngine)
         {
             if (nDesc > maxEntries)
             {
@@ -2172,14 +2446,15 @@ void BounceSender::pumpRequest(std::uint64_t rid, Request& req)
             }
             else
             {
-                auto const dmaBufs = dmaPlanBufs(ctx, nDesc);
+                auto const dmaBufs = dmaPlanBufs(ctx);
                 for (std::uint32_t i = 0; i < nDesc; ++i)
                 {
                     dmaBufs.srcs[i] = static_cast<CUdeviceptr>(chunk.srcPtrs[i]);
                     dmaBufs.dsts[i] = static_cast<CUdeviceptr>(regionBase + chunk.bounceOffsets[i]);
                     dmaBufs.sizes[i] = static_cast<std::size_t>(chunk.sizes[i]);
                 }
-                gatherErr = launchPreparedDma(ctx, nDesc, ctx->stream);
+                DmaLaunchResult const dmaRes = launchPreparedDma(ctx, nDesc, ctx->stream);
+                gatherErr = dmaRes.err;
                 if (gatherErr == cudaSuccess)
                 {
                     mCtx.dmaCopyOps.fetch_add(1, std::memory_order_relaxed);
@@ -2190,7 +2465,7 @@ void BounceSender::pumpRequest(std::uint64_t rid, Request& req)
                             mCtx.selfName.c_str());
                     }
                 }
-                else if (gatherErr == cudaErrorNotSupported)
+                else if (gatherErr == cudaErrorNotSupported && !dmaRes.anySubmitted)
                 {
                     (void) cudaGetLastError();
                     if (!mCtx.warnedDmaFallback.exchange(true, std::memory_order_relaxed))
@@ -2414,6 +2689,7 @@ bool BounceSender::pollSenderHandles()
                 // same bytes, but typically orders of magnitude fewer entries than the per-desc view
                 // — this message sits on the ACK critical path. Sent as-is, no per-send rebuild.
                 auto const nRuns = static_cast<std::uint32_t>(chunk.scatterRuns.size());
+                bool const dstIsDram = (req.plan.dstType() == MemoryType::kDRAM);
                 bool dataSent = false;
                 {
                     BounceNvtxScope dataScope(kNvtxDataSend, "dataSend rid=%llu chunk=%u n=%u bytes=%zu",
@@ -2421,7 +2697,7 @@ bool BounceSender::pollSenderHandles()
                         static_cast<std::size_t>(nRuns) * sizeof(BounceScatterRun));
                     dataSent = mCtx.sendToRegisteredPeer(req.peer, req.receiveToken,
                         encodeData(rid, req.receiveToken, req.requestToken, p.chunkIdx, req.numChunks, p.remoteHandle,
-                            chunk.scatterRuns));
+                            chunk.scatterRuns, dstIsDram));
                 }
                 if (!p.xfer->release())
                 {
@@ -2561,6 +2837,7 @@ void BounceSender::onAck(std::string const& peer, BounceMsgHeader const& h)
             // double-resolve (a request resolves exactly once); intentionally ignored, not a failure.
         }
         mRequests.erase(it);
+        mCtx.sendGrants(mCtx.scheduler.endLocalSend());
     }
 }
 
@@ -2676,18 +2953,44 @@ bool BounceSender::drainOrphanGather()
     bool didWork = false;
     std::vector<OrphanGather> keep;
     keep.reserve(mOrphanGather.size());
+    auto const finishGatherForRequest = [this](std::uint64_t rid, bool quiescent)
+    {
+        auto it = mPendingFailures.find(rid);
+        if (it == mPendingFailures.end())
+        {
+            return;
+        }
+        if (!quiescent)
+        {
+            it->second.result.remoteDrained = false;
+            it->second.result.remoteDrain.reset();
+        }
+        if (it->second.pendingGathers > 1)
+        {
+            it->second.pendingGathers -= 1;
+            return;
+        }
+        auto pending = std::move(it->second);
+        mPendingFailures.erase(it);
+        try
+        {
+            pending.promise->set_value(std::move(pending.result));
+        }
+        catch (...)
+        {
+            // Promise already resolved (benign double-resolve guard).
+        }
+    };
     for (auto& o : mOrphanGather)
     {
         // Non-blocking poll of the exec STREAM, not the event: a GatherFailed chunk may have a
-        // successfully launched kernel whose cudaEventRecord failed, so only the stream tells us when
-        // the region is no longer being written. A held ExecCtx stream carries only this chunk's work.
+        // successfully launched kernel or partial DMA whose event cannot be trusted, so only the
+        // stream tells us when the source and staging region are no longer touched.
         cudaError_t const st = cudaStreamQuery(o.ctx->stream);
         if (st == cudaErrorNotReady)
         {
-            // Warn once when an orphaned gather outlives requestTimeoutMs: nothing gives up on it
-            // (the kernel may still write the region), but an operator should know the region is held.
-            // A never-completing gather keeps busy() true (0 ms poll with the 50 us backoff) until
-            // process exit.
+            // Warn once when an orphaned gather outlives requestTimeoutMs: source ownership and the
+            // staging region stay held until the stream is proven quiescent.
             auto const ageMs
                 = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - o.since)
                       .count();
@@ -2696,26 +2999,41 @@ bool BounceSender::drainOrphanGather()
                 o.warned = true;
                 TLLM_LOG_WARNING(
                     "BounceTransport(%s): orphaned gather rid=%llu region offset=%llu has not completed after "
-                    "%lld ms; staging region held until it does",
+                    "%lld ms; holding source ownership and staging region",
                     mCtx.selfName.c_str(), static_cast<unsigned long long>(o.rid),
                     static_cast<unsigned long long>(o.localOffset), static_cast<long long>(ageMs));
             }
-            keep.push_back(o); // kernel may still be writing the region -> wait
+            keep.push_back(o); // kernel/DMA may still read source or write staging -> wait
             continue;
         }
-        if (st != cudaSuccess)
+        bool streamQuiescent = (st == cudaSuccess);
+        if (!streamQuiescent)
         {
-            // A non-NotReady error here is most likely a sticky async kernel fault, which
-            // cudaGetLastError cannot clear (the clear only helps a non-sticky one): the WARNING is the
-            // signal. The region is recycled only because the request already failed — nothing
-            // consumes its content. For a sticky launch failure this WARNING duplicates the one
-            // pumpRequest already emitted (acceptable: this second one names the region).
+            // A stream query error is NOT a completion fence: try cudaStreamSynchronize once. If
+            // sync fails too (sticky device/context fault), take ctx and localOffset out of service
+            // instead of polling forever or recycling a faulted stream.
             (void) cudaGetLastError();
-            TLLM_LOG_WARNING("BounceTransport(%s): orphaned gather rid=%llu ended with CUDA error %s",
-                mCtx.selfName.c_str(), static_cast<unsigned long long>(o.rid), cudaGetErrorString(st));
+            cudaError_t const syncSt = cudaStreamSynchronize(o.ctx->stream);
+            if (syncSt == cudaSuccess)
+            {
+                streamQuiescent = true;
+            }
+            else
+            {
+                (void) cudaGetLastError();
+                TLLM_LOG_WARNING(
+                    "BounceTransport(%s): orphaned gather rid=%llu stream faulted (query=%s sync=%s); "
+                    "retiring exec context and staging region",
+                    mCtx.selfName.c_str(), static_cast<unsigned long long>(o.rid), cudaGetErrorString(st),
+                    cudaGetErrorString(syncSt));
+            }
         }
-        mCtx.exec->release(o.ctx);
-        mCtx.sendGrants(mCtx.scheduler.releaseLocal(o.localOffset));
+        if (streamQuiescent)
+        {
+            mCtx.exec->release(o.ctx);
+            mCtx.sendGrants(mCtx.scheduler.releaseLocal(o.localOffset));
+        }
+        finishGatherForRequest(o.rid, streamQuiescent);
         didWork = true;
     }
     mOrphanGather.swap(keep);
@@ -2777,6 +3095,7 @@ void BounceSender::failRequest(std::uint64_t rid, Request& req, BounceFailReason
         mAwaitingDrain.try_emplace(rid, PendingDrain{req.peer, req.requestToken, result.remoteDrain});
     }
     bool deferredWrite = false;
+    std::size_t orphanedGathers = 0;
     for (auto& p : req.posted)
     {
         // Close this chunk's NVTX spans (whichever leg it died in); 0 handles are no-ops.
@@ -2790,12 +3109,13 @@ void BounceSender::failRequest(std::uint64_t rid, Request& req, BounceFailReason
             deferredWrite = true;
             continue;         // do NOT release xfer or recycle the region yet
         }
-        if (p.ctx != nullptr) // Gathering or GatherFailed: the exec stream may still write the region
+        if (p.ctx != nullptr) // Gathering or GatherFailed: the exec stream may still read source / write region
         {
             mOrphanGather.push_back(
                 OrphanGather{p.ctx, p.localOffset, rid, std::chrono::steady_clock::now(), /*warned=*/false});
             p.ctx = nullptr;
-            continue; // do NOT release ctx or recycle the region yet
+            ++orphanedGathers;
+            continue; // do NOT release ctx, recycle the region, or release source ownership yet
         }
         mCtx.sendGrants(mCtx.scheduler.releaseLocal(p.localOffset));
     }
@@ -2816,16 +3136,26 @@ void BounceSender::failRequest(std::uint64_t rid, Request& req, BounceFailReason
     bounceRangeEnd(req.nvtxCreditStarved);
     bounceRangeEnd(req.nvtxArenaStarved);
     bounceRangeEnd(req.nvtxReq);
-    try
+    if (orphanedGathers > 0)
     {
-        req.promise->set_value(std::move(result));
+        // Retain source ownership until every accepted gather stream for this request is proven
+        // quiescent in drainOrphanGather() (or until shutdown drains the device).
+        mPendingFailures.emplace(rid, PendingFailure{std::move(req.promise), std::move(result), orphanedGathers});
     }
-    catch (...)
+    else
     {
-        // set_value throws std::future_error ONLY if the promise is already satisfied — a benign
-        // double-resolve (a request resolves exactly once); intentionally ignored, not a failure.
+        try
+        {
+            req.promise->set_value(std::move(result));
+        }
+        catch (...)
+        {
+            // set_value throws std::future_error ONLY if the promise is already satisfied — a benign
+            // double-resolve (a request resolves exactly once); intentionally ignored, not a failure.
+        }
     }
     mRequests.erase(rid);
+    mCtx.sendGrants(mCtx.scheduler.endLocalSend());
 }
 
 void BounceSender::forget(std::string const& peer)
@@ -2850,7 +3180,7 @@ void BounceSender::forget(std::string const& peer)
     }
 }
 
-void BounceSender::failAll()
+void BounceSender::failAll(bool deviceDrained)
 {
     // Fail any still-pending requests so no submit() future hangs, releasing their in-flight
     // transfer handles first (same handle-leak fix as failRequest). Called after the device has been
@@ -2936,7 +3266,7 @@ void BounceSender::failAll()
         bounceRangeEnd(req.nvtxReq);
         try
         {
-            req.promise->set_value({TransferState::kFAILURE, BounceFailReason::kShutdown});
+            req.promise->set_value({TransferState::kFAILURE, BounceFailReason::kShutdown, deviceDrained});
         }
         catch (...)
         {
@@ -2944,7 +3274,31 @@ void BounceSender::failAll()
             // double-resolve (a request resolves exactly once); intentionally ignored, not a failure.
         }
     }
+    std::size_t const droppedRequests = mRequests.size();
     mRequests.clear();
+    for (std::size_t i = 0; i < droppedRequests; ++i)
+    {
+        (void) mCtx.scheduler.endLocalSend();
+    }
+    // Resolve every deferred-failure promise whose gather was still parked at shutdown; never
+    // discard a waiting promise, and clear remoteDrained if the device drain failed.
+    for (auto& [rid, pending] : mPendingFailures)
+    {
+        (void) rid;
+        if (!deviceDrained)
+        {
+            pending.result.remoteDrained = false;
+            pending.result.remoteDrain.reset();
+        }
+        try
+        {
+            pending.promise->set_value(std::move(pending.result));
+        }
+        catch (...)
+        {
+        }
+    }
+    mPendingFailures.clear();
     // Release the handles of deferred writes (waited on above) without recycling their regions or
     // sending deferred control messages: no producer remains, and shutdown must not grant work
     // against an arena being torn down.
@@ -2956,12 +3310,13 @@ void BounceSender::failAll()
         }
     }
     mOrphanLocal.clear();
-    // Parked gathers: the caller's cudaDeviceSynchronize already drained every stream, so return the
-    // exec contexts unconditionally. Their regions are left to arena destruction like every other
-    // chunk's: the ring is torn down and grants are discarded, so recycling would be pointless.
-    for (auto const& o : mOrphanGather)
+    // Parked gathers: return the exec contexts when the caller's cudaDeviceSynchronize succeeded.
+    if (deviceDrained)
     {
-        mCtx.exec->release(o.ctx);
+        for (auto const& o : mOrphanGather)
+        {
+            mCtx.exec->release(o.ctx);
+        }
     }
     mOrphanGather.clear();
     // Retry failed releases once after all producers/futures have been stopped. A persistent
@@ -3014,12 +3369,22 @@ BounceTransport::BounceTransport(std::string selfName, BounceConfig cfg, int dev
             "allocator rounds capacity down to a power of two -> set kv_cache_bounce_size_mb to a power of two",
             mCtx.selfName.c_str(), mCtx.cfg.arenaSizeBytes >> 10, cap >> 10, (mCtx.cfg.arenaSizeBytes - cap) >> 10);
     }
-    if (mCtx.cfg.maxChunkSizeBytes > cap)
+    // A bounce chunk must fit alongside one reserved local-staging block whenever the usable arena
+    // holds at least two buddy blocks, preventing reciprocal multi-grant and eager-gather deadlocks.
+    // Single-block test arenas (cap == minBlock) clamp to cap and keep no separate reserve.
+    std::size_t const minBlock = mCtx.scheduler.minBlockBytes();
+    std::size_t const chunkCap = (cap >= 2 * minBlock) ? (cap / 2) : cap;
+    if (mCtx.cfg.maxChunkSizeBytes > chunkCap)
     {
         TLLM_LOG_WARNING(
-            "BounceTransport(%s): maxChunkSizeBytes=%zu exceeds usable arena capacity=%zu; clamping to %zu",
-            mCtx.selfName.c_str(), static_cast<std::size_t>(mCtx.cfg.maxChunkSizeBytes), cap, cap);
-        mCtx.cfg.maxChunkSizeBytes = cap;
+            "BounceTransport(%s): maxChunkSizeBytes=%zu exceeds effective chunk cap=%zu (usable arena=%zu); "
+            "clamping to %zu",
+            mCtx.selfName.c_str(), static_cast<std::size_t>(mCtx.cfg.maxChunkSizeBytes), chunkCap, cap, chunkCap);
+        mCtx.cfg.maxChunkSizeBytes = chunkCap;
+    }
+    if (cap >= 2 * minBlock)
+    {
+        mCtx.scheduler.setLocalReserveBytes(mCtx.cfg.maxChunkSizeBytes);
     }
     try
     {
@@ -3062,9 +3427,24 @@ void BounceTransport::shutdown()
     // cudaFree could race a kernel still reading the arena. (Teardown-only; a full-device sync is
     // acceptable here.) Warn-only (we're in teardown / a dtor path -> must not throw); the user
     // should still see a GPU fault. shutdown() may run on a thread whose current device isn't ours.
-    TLLM_CUDA_CHECK_WARN(cudaSetDevice(mCtx.deviceId));
-    TLLM_CUDA_CHECK_WARN(cudaDeviceSynchronize());
-    mSender.failAll();
+    cudaError_t const devErr = cudaSetDevice(mCtx.deviceId);
+    if (devErr != cudaSuccess)
+    {
+        TLLM_LOG_WARNING("BounceTransport(%s): shutdown cudaSetDevice(%d) failed: %s", mCtx.selfName.c_str(),
+            mCtx.deviceId, cudaGetErrorString(devErr));
+    }
+    cudaError_t const syncErr = (devErr == cudaSuccess) ? cudaDeviceSynchronize() : devErr;
+    if (syncErr != cudaSuccess)
+    {
+        TLLM_LOG_WARNING("BounceTransport(%s): shutdown cudaDeviceSynchronize failed: %s", mCtx.selfName.c_str(),
+            cudaGetErrorString(syncErr));
+    }
+    bool const deviceDrained = (devErr == cudaSuccess && syncErr == cudaSuccess);
+    if (deviceDrained)
+    {
+        mReceiver.releaseFaultedGuards();
+    }
+    mSender.failAll(deviceDrained);
 }
 
 std::string BounceTransport::localHandshakeBlob() const
@@ -3301,7 +3681,8 @@ void BounceTransport::dispatch(std::string const& peer, std::string const& blob)
         return;
     }
     auto const type = static_cast<BounceMsgType>(h.msgType);
-    bool const toReceiver = type == BounceMsgType::kWANT || type == BounceMsgType::kDATA;
+    bool const toReceiver
+        = type == BounceMsgType::kWANT || type == BounceMsgType::kDATA || type == BounceMsgType::kDATA_DRAM;
     if (toReceiver && h.receiveToken != mReceiveToken)
     {
         mCtx.warnUnauthorized(type, "the receive token is not this agent's");
@@ -3309,12 +3690,13 @@ void BounceTransport::dispatch(std::string const& peer, std::string const& blob)
     }
     switch (type)
     {
-    case BounceMsgType::kWANT: mReceiver.onWant(peer, h, blob); break;  // [R]
-    case BounceMsgType::kGRANT: mSender.onGrant(peer, h, blob); break;  // [S]
-    case BounceMsgType::kDATA: mReceiver.onData(peer, h, blob); break;  // [R]
-    case BounceMsgType::kACK: mSender.onAck(peer, h); break;            // [S]
-    case BounceMsgType::kNACK: mSender.onNack(peer, h); break;          // [S]
-    case BounceMsgType::kDRAIN_ACK: mSender.onDrainAck(peer, h); break; // [S]
+    case BounceMsgType::kWANT: mReceiver.onWant(peer, h, blob); break;                          // [R]
+    case BounceMsgType::kGRANT: mSender.onGrant(peer, h, blob); break;                          // [S]
+    case BounceMsgType::kDATA: mReceiver.onData(peer, h, blob, /*dstIsDram=*/false); break;     // [R]
+    case BounceMsgType::kDATA_DRAM: mReceiver.onData(peer, h, blob, /*dstIsDram=*/true); break; // [R]
+    case BounceMsgType::kACK: mSender.onAck(peer, h); break;                                    // [S]
+    case BounceMsgType::kNACK: mSender.onNack(peer, h); break;                                  // [S]
+    case BounceMsgType::kDRAIN_ACK: mSender.onDrainAck(peer, h); break;                         // [S]
     default: break;
     }
 }

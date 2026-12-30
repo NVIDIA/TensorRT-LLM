@@ -238,6 +238,23 @@ public:
         std::shared_lock<WriterPreferringLock> mLock;
     };
 
+    struct VerifiedRegistration
+    {
+        std::uint64_t addr{};
+        std::size_t bytes{};
+        std::vector<VerifiedDramSlab> subSlabs;
+    };
+
+    /// Verify every `kDRAM` descriptor in `descs` against `deviceId`'s CUDA primary context
+    /// (restoring the caller's CUDA context on every exit) without acquiring the registry lock.
+    /// Descriptors that fail DEVICEMAP verification are returned with an empty `subSlabs` vector
+    /// so exact registration identities stay tracked on removal.
+    [[nodiscard]] static std::vector<VerifiedRegistration> verify(RegisterDescs const& descs, int deviceId);
+
+    /// Commit a pre-verified batch under the exclusive registry lock and return the new sorted
+    /// snapshot of verified sub-slabs for AgentDesc advertisement.
+    [[nodiscard]] std::vector<VramRegionMeta> commitVerified(std::vector<VerifiedRegistration> verified);
+
     /// Verify and register every DEVICEMAP host-memory descriptor in `descs` (no-op unless
     /// `descs.getType() == MemoryType::kDRAM`). Plain host memory is not admitted.
     void add(RegisterDescs const& descs, int deviceId);
@@ -246,12 +263,16 @@ public:
     /// splitting at CUDA host registration boundaries. No-op if any sub-range is not DEVICEMAP.
     void addSlab(std::uint64_t addr, std::size_t len, int deviceId);
 
-    /// Remove every `kDRAM` descriptor in `descs`, waiting for any in-flight scatter ReadGuard.
-    void remove(RegisterDescs const& descs);
+    /// Remove every `kDRAM` descriptor in `descs`, waiting for any in-flight scatter ReadGuard,
+    /// and return the updated sorted snapshot of verified sub-slabs.
+    std::vector<VramRegionMeta> remove(RegisterDescs const& descs);
 
     /// Remove `[addr, addr + len)` (exact match decrements refcount; non-exact erases every
     /// overlapping registration), waiting for any in-flight scatter ReadGuard.
     void removeSlab(std::uint64_t addr, std::size_t len);
+
+    /// Snapshot the current sorted verified sub-slabs for metadata advertisement.
+    [[nodiscard]] std::vector<VramRegionMeta> snapshotSubSlabs() const;
 
     [[nodiscard]] ReadGuard read() const;
 
@@ -271,6 +292,7 @@ private:
 
     void eraseLocked(std::uint64_t addr, std::size_t len);
     void rebuildSlabsLocked();
+    [[nodiscard]] std::vector<VramRegionMeta> snapshotSubSlabsLocked() const;
 
     mutable WriterPreferringLock mLock;
     std::map<Registration, RegistrationEntry> mRegistrations;
@@ -301,14 +323,6 @@ public:
         // Receiver drain mode must give up well before the request timeout so a silent peer cannot
         // stall every other flow for the full lease + quarantine (see CreditScheduler::mDrainTimeout).
         scheduler.setDrainTimeout(std::chrono::milliseconds(std::max(1, cfg.requestTimeoutMs / 2)));
-        // Copy-Engine DMA (cuMemcpyBatchAsync) is enabled by default for gather and scatter so KV
-        // transfers avoid occupying SMs during concurrent model execution. Set
-        // TRTLLM_BOUNCE_USE_COPY_ENGINE=0 to force the batched-copy SM kernel path.
-        if (char const* env = std::getenv("TRTLLM_BOUNCE_USE_COPY_ENGINE");
-            env != nullptr && std::strcmp(env, "0") == 0)
-        {
-            useCopyEngineDma = false;
-        }
     }
 
     BounceContext(BounceContext const&) = delete;
@@ -364,12 +378,11 @@ public:
     std::string selfName;
     BounceConfig cfg;
     int deviceId{};
-    NixlTransferAgent& agent;    // data plane (postXferRequest) + scatter-destination authority (lockRegisteredVram)
-    BounceArena* arena{};        // ONE shared data buffer: receiver grants + local gather both carve regions from it
-    ExecPool* exec{};            // gather/scatter exec contexts (streams/scratch), borrowed per kernel
-    CreditScheduler scheduler;   // shared region allocator; internally synchronized
+    NixlTransferAgent& agent;  // data plane (postXferRequest) + scatter-destination authority (lockRegisteredVram)
+    BounceArena* arena{};      // ONE shared data buffer: receiver grants + local gather both carve regions from it
+    ExecPool* exec{};          // gather/scatter exec contexts (streams/scratch), borrowed per kernel
+    CreditScheduler scheduler; // shared region allocator; internally synchronized
     std::atomic<bool> stop{false};
-    bool useCopyEngineDma{true}; // cuMemcpyBatchAsync gather/scatter (off when TRTLLM_BOUNCE_USE_COPY_ENGINE=0)
     std::atomic<bool> loggedDmaGather{false};
     std::atomic<bool> loggedDmaScatter{false};
     std::atomic<bool> warnedDmaFallback{false};
@@ -399,7 +412,10 @@ public:
     void joinWorkers();
 
     void onWant(std::string const& peer, BounceMsgHeader const& h, std::string const& blob);
-    void onData(std::string const& peer, BounceMsgHeader const& h, std::string const& blob);
+    void onData(std::string const& peer, BounceMsgHeader const& h, std::string const& blob, bool dstIsDram = false);
+    /// Release any destination ReadGuards retained after an unfenced partial DMA failure.
+    /// Called only after shutdown's cudaDeviceSynchronize proves the device idle.
+    void releaseFaultedGuards();
     /// Drain scatter bookkeeping completions posted by workers, release regions, and re-grant newly
     /// available space. Successful workers have already sent ACK. Returns true if any were drained.
     bool drainScatterDone();
@@ -469,6 +485,7 @@ private:
         RequestToken requestToken{}; // the flow's request token, echoed in the ACK or NACK
         std::uint64_t offset{};      // receiver arena region offset (the granted region handle) to scatter from
         std::uint64_t regionBytes{}; // byte size of the buddy block backing `offset` (bounds scatter reads)
+        bool dstIsDram{false};       // true for kDATA_DRAM (verified DEVICEMAP DRAM tier only)
         std::vector<BounceScatterRun> entries;
         std::uint64_t nvtxQueue{0};  // NVTX span: enqueued on the IO thread -> dequeued by a worker
     };
@@ -572,6 +589,9 @@ private:
     std::atomic<std::uint64_t> mCopyEngineScatters{0};
     std::atomic<bool> mWarnedCopyEngineFallback{false};
     std::shared_ptr<VerifiedDramRegistry> mDramRegistry{std::make_shared<VerifiedDramRegistry>()};
+    // Destination ReadGuards kept alive after a failed partial-DMA stream fence so deregistration
+    // cannot unmap host memory under an unfenced copy. Cleared only after shutdown syncs the device.
+    std::vector<VerifiedDramRegistry::ReadGuard> mFaultedDramGuards;
 };
 
 /// Sender role ([S]): submit() announces a WRITE via WANT; GRANT -> gather into a local arena region
@@ -615,15 +635,16 @@ public:
     /// reach a terminal state so the NIC is done reading the arena before it is freed, then release
     /// each write's TransferStatus handle and return the parked gathers' exec contexts. Recycles no
     /// regions (all are left to arena destruction) and sends no grants. Called after the IO/workers
-    /// are joined and local CUDA work has been synced.
-    void failAll();
+    /// are joined and local CUDA work has been synced (`deviceDrained` reports whether the CUDA sync
+    /// succeeded).
+    void failAll(bool deviceDrained = true);
 
-    /// True while a local gather region is held or an orphaned write/gather is still in flight
+    /// True while a local gather region is held or an orphaned write/gather/failure is still pending
     /// (drives the IO loop's 0ms busy-poll). Called on the IO thread.
     [[nodiscard]] bool busy() const
     {
-        // No mOrphanGather term: a parked gather still holds its region, so localHeldCount() > 0 covers it.
-        return mCtx.scheduler.localHeldCount() > 0 || !mOrphanLocal.empty();
+        return mCtx.scheduler.localHeldCount() > 0 || !mOrphanLocal.empty() || !mOrphanGather.empty()
+            || !mPendingFailures.empty();
     }
 
 private:
@@ -799,6 +820,19 @@ private:
     };
 
     std::unordered_map<std::uint64_t, PendingDrain> mAwaitingDrain;
+
+    // Failed requests that still have one or more active gather streams parked in mOrphanGather.
+    // The promise is resolved ONLY once every parked gather for `rid` is proven quiescent (or at
+    // shutdown after device drain), so the caller never frees source VRAM while DMA still reads it.
+    // Keyed by rid. IO-thread-only.
+    struct PendingFailure
+    {
+        std::shared_ptr<std::promise<BounceResult>> promise;
+        BounceResult result;
+        std::size_t pendingGathers{0};
+    };
+
+    std::unordered_map<std::uint64_t, PendingFailure> mPendingFailures;
 };
 
 /// The thin reactor: owns the shared context, the sender + receiver, and the IO thread. Routes each
@@ -882,6 +916,12 @@ public:
     [[nodiscard]] std::uint64_t copyEngineScatterCount() const noexcept
     {
         return mReceiver.copyEngineScatterCount();
+    }
+
+    /// Number of gather or host-scatter launches executed via cuMemcpyBatchAsync DMA (tests).
+    [[nodiscard]] std::uint64_t dmaCopyOps() const noexcept
+    {
+        return mCtx.dmaCopyOps.load(std::memory_order_relaxed);
     }
 
     /// Verified DEVICEMAP DRAM destination registry owned by this transport's receiver.

@@ -250,7 +250,6 @@ if(NIXL_ROOT)
       tensorrt_llm_nixl_wrapper
       NIXL::nixl
       ${NIXL_BUILD_LIBRARY}
-      PkgConfig::TLLM_BOUNCE_ZMQ
       CUDA::cuda_driver
       Threads::Threads
       LABELS

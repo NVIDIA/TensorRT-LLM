@@ -24,10 +24,12 @@
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/common/tllmException.h"
 
+#include <arpa/inet.h>
 #include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 #include <utility>
 
@@ -113,6 +115,31 @@ bool isValidBracketedTcpEndpoint(std::string_view endpoint) noexcept
     }
     return portNum >= 1u && portNum <= 65535u;
 }
+
+// Return true when `endpoint` is a numeric IPv4 TCP endpoint ("tcp://<a.b.c.d>:<port>").
+bool isNumericIpv4TcpEndpoint(std::string_view endpoint) noexcept
+{
+    constexpr std::string_view kTcpPrefix = "tcp://";
+    if (!endpoint.starts_with(kTcpPrefix))
+    {
+        return false;
+    }
+    auto const rest = endpoint.substr(kTcpPrefix.size());
+    auto const colon = rest.rfind(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= rest.size())
+    {
+        return false;
+    }
+    auto const host = rest.substr(0, colon);
+    if (host.size() >= INET_ADDRSTRLEN || host.find('\0') != std::string_view::npos)
+    {
+        return false;
+    }
+    char buf[INET_ADDRSTRLEN]{};
+    std::memcpy(buf, host.data(), host.size());
+    in_addr addr{};
+    return ::inet_pton(AF_INET, buf, &addr) == 1;
+}
 } // namespace
 
 ZmqControlChannel::ZmqControlChannel(std::string selfName, std::string const& bindAddr, std::size_t maxMsgBytes)
@@ -179,10 +206,11 @@ bool ZmqControlChannel::addPeer(std::string const& peer, std::string const& endp
         dealer.set(zmq::sockopt::routing_id, dealerRoutingId(mSelfName)); // the peer's recv() reports our name
         dealer.set(zmq::sockopt::linger, 0);
         dealer.set(zmq::sockopt::sndhwm, kSendHwm); // bound the queue; full -> sendTo drops (never blocks)
-        // Enable ZMQ_IPV6 only for bracketed IPv6 TCP endpoints. On hosts where AF_INET6 is disabled
-        // or IPv4-mapped IPv6 routing is unavailable, setting ZMQ_IPV6=1 on an IPv4 DEALER prevents
-        // connecting to an IPv4 peer ROUTER.
-        if (isIpv6Endpoint)
+        // Keep numeric IPv4 TCP DEALERs IPv4-only so hosts without AF_INET6 or IPv4-mapped IPv6
+        // routing can connect to IPv4 peer ROUTERs. Enable ZMQ_IPV6 for bracketed IPv6 literals and
+        // TCP hostnames so ZeroMQ resolves AAAA records without blocking the reactor on DNS.
+        bool const isTcpEndpoint = endpoint.starts_with("tcp://");
+        if (isIpv6Endpoint || (isTcpEndpoint && !isNumericIpv4TcpEndpoint(endpoint)))
         {
             dealer.set(zmq::sockopt::ipv6, 1);
         }

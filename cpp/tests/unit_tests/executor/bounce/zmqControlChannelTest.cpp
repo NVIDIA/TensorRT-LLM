@@ -312,4 +312,9 @@ TEST(ZmqControlChannel, BracketedIPv6EndpointDetection)
     std::string from, blob;
     ASSERT_TRUE(recvRetry(v4Peer, from, blob, 4000));
     EXPECT_EQ(from, "bracketA");
+
+    // Hostname endpoints keep dual-stack ZMQ_IPV6 == 1 so AAAA-only hostnames remain resolvable,
+    // whereas numeric IPv4 endpoints disable ZMQ_IPV6 to avoid ::ffff:x.x.x.x AF_INET6 connects.
+    EXPECT_TRUE(ch.addPeer("hostnamePeer", "tcp://localhost:12345"));
+    EXPECT_EQ(ch.peerIpv6OptionForTest("hostnamePeer"), 1);
 }

@@ -354,3 +354,23 @@ TEST(BounceMessageCodec, HandshakeOtherFormatRejected)
     formatOne[kFormatOffset + 1] = 0;
     EXPECT_FALSE(b::decodeHandshake(formatOne, out));
 }
+
+TEST(BounceMessageCodec, DataDramTagRoundTrip)
+{
+    std::vector<b::BounceScatterRun> const runs = {
+        {0, 0x550000000000ULL, 0, 0, 4096, 1},
+        {4096, 0x550000010000ULL, 8192, 4096, 4096, 2},
+    };
+    auto const dramBlob = b::encodeData(9, kReceiveToken, kRequestToken, 0, 1, 3, runs, /*dstIsDram=*/true);
+    auto const hDram = decodeOk(dramBlob, b::BounceMsgType::kDATA_DRAM);
+    EXPECT_EQ(hDram.requestId, 9u);
+    EXPECT_EQ(hDram.regionHandle, 3u);
+    std::vector<b::BounceScatterRun> out;
+    ASSERT_TRUE(b::decodeScatter(dramBlob, hDram, out));
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_EQ(out[0].dstAddr, 0x550000000000ULL);
+    EXPECT_EQ(out[1].count, 2u);
+
+    auto const vramBlob = b::encodeData(9, kReceiveToken, kRequestToken, 0, 1, 3, runs, /*dstIsDram=*/false);
+    (void) decodeOk(vramBlob, b::BounceMsgType::kDATA);
+}

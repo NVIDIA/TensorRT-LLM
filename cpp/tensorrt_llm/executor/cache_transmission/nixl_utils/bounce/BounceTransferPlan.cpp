@@ -92,16 +92,17 @@ void buildScatterRuns(BounceChunk& chunk)
 } // namespace
 
 BounceTransferPlan BounceTransferPlan::build(TransferDescs const& srcDescs, TransferDescs const& dstDescs,
-    std::size_t maxChunkSizeBytes, std::size_t maxDescsPerChunk)
+    std::size_t maxChunkSizeBytes, std::size_t maxDescsPerChunk, std::size_t maxChunks)
 {
     BounceTransferPlan plan;
+    plan.mDstType = dstDescs.getType();
 
     auto const& srcVec = srcDescs.getDescs();
     auto const& dstVec = dstDescs.getDescs();
     TLLM_CHECK_WITH_INFO(srcVec.size() == dstVec.size(), "BounceTransferPlan: src/dst desc count mismatch (%zu vs %zu)",
         srcVec.size(), dstVec.size());
-    TLLM_CHECK_WITH_INFO(maxChunkSizeBytes > 0 && maxDescsPerChunk > 0,
-        "BounceTransferPlan: maxChunkSizeBytes/maxDescsPerChunk must be > 0");
+    TLLM_CHECK_WITH_INFO(maxChunkSizeBytes > 0 && maxDescsPerChunk > 0 && maxChunks > 0,
+        "BounceTransferPlan: maxChunkSizeBytes/maxDescsPerChunk/maxChunks must be > 0");
     // A chunk's packed size flows through 32-bit fields on the wire (Grant.len, WANT chunk sizes,
     // scatter entry size, Posted.writeBytes), so a chunk must fit in 32 bits. Arena offsets are
     // 64-bit (arena may exceed 4 GiB) but a single staging chunk above 4 GiB is nonsensical.
@@ -116,6 +117,49 @@ BounceTransferPlan BounceTransferPlan::build(TransferDescs const& srcDescs, Tran
 
     auto const sourceDeviceId = srcVec.front().getDeviceId();
     auto const destinationDeviceId = dstVec.front().getDeviceId();
+    bool const dstIsDram = (dstDescs.getType() == MemoryType::kDRAM);
+
+    // Pre-flight validation and overflow-safe lower bound on emitted chunks before allocating any
+    // chunk storage, so tiny maxChunkSizeBytes with large descriptors fails immediately instead of
+    // exhausting host memory or exceeding control-plane wire frame limits.
+    std::uint64_t totalBytesBound = 0;
+    std::size_t nonZeroDescsBound = 0;
+    for (std::size_t i = 0; i < srcVec.size(); ++i)
+    {
+        auto const& src = srcVec[i];
+        auto const& dst = dstVec[i];
+        std::size_t const len = src.getLen();
+        TLLM_CHECK_WITH_INFO(len == dst.getLen(), "BounceTransferPlan: src/dst len mismatch at idx %zu", i);
+        TLLM_CHECK_WITH_INFO(src.getDeviceId() == sourceDeviceId,
+            "BounceTransferPlan: mixed source device ids are unsupported (idx %zu has %u, expected %u)", i,
+            src.getDeviceId(), sourceDeviceId);
+        TLLM_CHECK_WITH_INFO(dstIsDram || dst.getDeviceId() == destinationDeviceId,
+            "BounceTransferPlan: mixed destination device ids are unsupported (idx %zu has %u, expected %u)", i,
+            dst.getDeviceId(), destinationDeviceId);
+        TLLM_CHECK_WITH_INFO(len < (1ULL << 32U), "BounceTransferPlan: single desc (%zu B) exceeds 4 GiB", len);
+        TLLM_CHECK_WITH_INFO(
+            len <= std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(src.getAddr())
+                && len <= std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(dst.getAddr()),
+            "BounceTransferPlan: descriptor address wraps at idx %zu", i);
+        if (len == 0)
+        {
+            continue;
+        }
+        TLLM_CHECK_WITH_INFO(len <= std::numeric_limits<std::uint64_t>::max() - totalBytesBound,
+            "BounceTransferPlan: total transfer bytes overflow 64 bits");
+        totalBytesBound += len;
+        nonZeroDescsBound += 1;
+        std::size_t const minChunksByBytes = static_cast<std::size_t>((totalBytesBound - 1) / maxChunkSizeBytes + 1);
+        TLLM_CHECK_WITH_INFO(minChunksByBytes <= maxChunks,
+            "BounceTransferPlan: transfer requires at least %zu chunks (> maxChunks=%zu; maxChunkSizeBytes=%zu)",
+            minChunksByBytes, maxChunks, maxChunkSizeBytes);
+    }
+    if (nonZeroDescsBound == 0)
+    {
+        plan.mTotalDescs = srcVec.size();
+        return plan;
+    }
+
     BounceChunk current;
     current.dstDeviceId = destinationDeviceId;
     std::uint64_t cursor = 0; // running write offset within the current chunk region (aligned)
@@ -124,6 +168,9 @@ BounceTransferPlan BounceTransferPlan::build(TransferDescs const& srcDescs, Tran
     {
         if (!current.srcPtrs.empty())
         {
+            TLLM_CHECK_WITH_INFO(plan.mChunks.size() < maxChunks,
+                "BounceTransferPlan: emitted chunks exceed maxChunks (%zu; maxChunkSizeBytes=%zu)", maxChunks,
+                maxChunkSizeBytes);
             buildScatterRuns(current);
             plan.mChunks.emplace_back(std::move(current));
             current = BounceChunk{};
@@ -136,14 +183,6 @@ BounceTransferPlan BounceTransferPlan::build(TransferDescs const& srcDescs, Tran
         auto const& src = srcVec[i];
         auto const& dst = dstVec[i];
         std::size_t const len = src.getLen();
-        TLLM_CHECK_WITH_INFO(len == dst.getLen(), "BounceTransferPlan: src/dst len mismatch at idx %zu", i);
-        TLLM_CHECK_WITH_INFO(src.getDeviceId() == sourceDeviceId,
-            "BounceTransferPlan: mixed source device ids are unsupported (idx %zu has %u, expected %u)", i,
-            src.getDeviceId(), sourceDeviceId);
-        TLLM_CHECK_WITH_INFO(dst.getDeviceId() == destinationDeviceId,
-            "BounceTransferPlan: mixed destination device ids are unsupported (idx %zu has %u, expected %u)", i,
-            dst.getDeviceId(), destinationDeviceId);
-        TLLM_CHECK_WITH_INFO(len < (1ULL << 32U), "BounceTransferPlan: single desc (%zu B) exceeds 4 GiB", len);
 
         // A zero-length desc carries no data; skip it so it never forces an empty chunk.
         if (len == 0)

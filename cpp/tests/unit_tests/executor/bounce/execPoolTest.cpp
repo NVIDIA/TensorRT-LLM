@@ -108,3 +108,17 @@ TEST(ExecPool, StreamScratchAreUsable)
     EXPECT_EQ(in, out);
     pool.release(c);
 }
+
+TEST(ExecPool, ScratchAndHostPinnedSplitSizing)
+{
+    if (!hasCuda())
+        GTEST_SKIP();
+    constexpr std::size_t kMaxDescs = 128;
+    b::ExecPool pool(/*count=*/1, kMaxDescs, /*dev=*/0);
+    auto* c = pool.tryAcquire();
+    ASSERT_NE(c, nullptr);
+    EXPECT_EQ(c->maxPlanEntries, kMaxDescs);
+    EXPECT_EQ(c->scratchBytes, kMaxDescs * 20u);
+    EXPECT_EQ(c->hostPinnedBytes, kMaxDescs * 24u);
+    pool.release(c);
+}

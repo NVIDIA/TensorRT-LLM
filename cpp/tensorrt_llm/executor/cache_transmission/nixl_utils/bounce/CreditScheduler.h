@@ -184,6 +184,18 @@ public:
         mDrainTimeout = timeout;
     }
 
+    /// Reserve one buddy block of at least `bytes` for credited local gather staging while this node
+    /// has active outbound sends. Remote grants preserve a free block of this size whenever
+    /// beginLocalSend() is active, and eager (credit-less) local gathers always preserve it so
+    /// reciprocal multi-grant traffic or eager staging cannot starve a credited local gather.
+    void setLocalReserveBytes(std::size_t bytes);
+
+    /// Track active outbound sender requests on this node. While > 0, remote grants preserve
+    /// mLocalReserveBytes for local gather staging. endLocalSend() returns any newly unlocked remote
+    /// grants when the last outbound request finishes.
+    void beginLocalSend();
+    [[nodiscard]] std::vector<Grant> endLocalSend();
+
     // ---- inspectors (for tests / metrics) ----
     [[nodiscard]] std::size_t freeBytes()
     {
@@ -197,6 +209,18 @@ public:
     [[nodiscard]] std::size_t arenaCapacity() const noexcept
     {
         return mArena.capacity();
+    }
+
+    /// Smallest buddy allocation block size in bytes.
+    [[nodiscard]] std::size_t minBlockBytes() const noexcept
+    {
+        return mArena.minBlock();
+    }
+
+    /// Rounded power-of-two buddy block size for `bytes` (0 if empty or above arenaCapacity()).
+    [[nodiscard]] std::size_t buddyBlockBytes(std::size_t bytes) const noexcept
+    {
+        return mArena.blockSizeFor(bytes);
     }
 
     /// Byte size of the buddy block backing a granted region offset (0 if not allocated). The whole
@@ -230,6 +254,9 @@ private:
     };
 
     std::vector<Grant> schedule(); // grant while the arena has room and eligible flows exist
+    // Allocate a region for a remote grant while preserving mLocalReserveBytes for credited local
+    // gather staging. Caller must hold mMu.
+    [[nodiscard]] std::optional<std::uint64_t> allocForRemoteGrant(std::size_t bytes);
     // Book one issued grant (shared by schedule()'s drain branch and round-robin sweep): pop the
     // flow's head chunk, hold `offset`, renew the lease, append the Grant, and advance the cursor
     // past ring slot `ringIdx`. Caller must hold mMu and have alloc'd `offset` for the head chunk.
@@ -261,6 +288,11 @@ private:
     std::unordered_map<std::uint64_t, std::size_t> mEagerHeld;
     std::size_t mEagerHeldBytes{0};
     std::size_t mEagerBudgetBytes{0};
+    // Buddy-block size reserved for one credited local gather while mActiveLocalSends > 0 (and
+    // always preserved by eager gathers) so reciprocal remote grants or eager staging cannot starve
+    // an outbound request of local staging space while pure receivers still use 100% of their arena.
+    std::size_t mLocalReserveBytes{0};
+    std::size_t mActiveLocalSends{0};
     std::unordered_set<std::uint64_t>
         mOrphans; // regions deferred by flow/peer reclamation (busy scatter), awaiting freeOrphanRegion
     // Regions reclaimed by a RECEIVER-initiated teardown while possibly still being RDMA-written by

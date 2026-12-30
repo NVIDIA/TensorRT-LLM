@@ -109,6 +109,9 @@ public:
         return mMinBlock;
     }
 
+    /// Rounded-up power-of-two buddy block size that alloc(bytes) consumes for this allocator.
+    [[nodiscard]] std::size_t blockSizeFor(std::size_t bytes) const noexcept;
+
     /// Sum of all free block sizes (bytes).
     [[nodiscard]] std::size_t freeBytes() const noexcept;
 

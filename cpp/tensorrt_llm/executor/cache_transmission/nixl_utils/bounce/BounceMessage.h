@@ -39,10 +39,11 @@ enum class BounceMsgType : std::uint16_t
 {
     kWANT = 1,      // sender -> receiver: per-chunk byte sizes[] for requestId (empty list cancels)
     kGRANT = 2,     // receiver -> sender: credits[] for requestId
-    kDATA = 3,      // sender -> receiver: region written; scatter entries[] (after getXferStatus SUCCESS)
+    kDATA = 3,      // sender -> receiver: region written; VRAM scatter entries[] (after getXferStatus SUCCESS)
     kACK = 4,       // receiver -> sender: chunk scattered; region freed
     kNACK = 5,      // receiver -> sender: chunk/request cannot be completed; sender fails the request
     kDRAIN_ACK = 6, // receiver -> sender: a cancelled flow can no longer scatter
+    kDATA_DRAM = 7, // sender -> receiver: region written; verified DEVICEMAP DRAM scatter entries[]
 };
 
 #pragma pack(push, 1)
@@ -129,7 +130,7 @@ inline constexpr std::uint16_t kBounceVersion = 4U;
     std::uint64_t requestId, RequestToken const& requestToken, std::vector<BounceCreditEntry> const& credits);
 [[nodiscard]] std::string encodeData(std::uint64_t requestId, ReceiveToken const& receiveToken,
     RequestToken const& requestToken, std::uint32_t chunkIdx, std::uint32_t numChunks, std::uint64_t regionHandle,
-    std::vector<BounceScatterRun> const& entries);
+    std::vector<BounceScatterRun> const& entries, bool dstIsDram = false);
 [[nodiscard]] std::string encodeAck(
     std::uint64_t requestId, RequestToken const& requestToken, std::uint32_t chunkIdx, std::uint64_t regionHandle);
 /// NACK: the receiver KNOWS this chunk/request cannot complete (scatter failure, ungrantable chunk

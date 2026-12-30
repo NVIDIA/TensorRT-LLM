@@ -17,9 +17,11 @@
 
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/bounce/BounceMessage.h"
 
+#include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/executor/serializeUtils.h"
 
 #include <cstring>
+#include <limits>
 #include <sstream>
 
 namespace tensorrt_llm::executor::kv_cache::bounce
@@ -96,10 +98,16 @@ std::string encodeHeaderOnly(BounceMsgHeader const& header)
 std::string encodeWant(std::uint64_t requestId, ReceiveToken const& receiveToken, RequestToken const& requestToken,
     std::vector<std::uint32_t> const& chunkBytes, std::string const& endpoint)
 {
+    constexpr std::size_t kMaxU32 = std::numeric_limits<std::uint32_t>::max();
+    TLLM_CHECK_WITH_INFO(chunkBytes.size() <= kMaxU32 / sizeof(std::uint32_t),
+        "encodeWant: chunk list (%zu entries) overflows 32-bit payloadBytes", chunkBytes.size());
+    std::size_t const sizesBytes = chunkBytes.size() * sizeof(std::uint32_t);
+    TLLM_CHECK_WITH_INFO(endpoint.size() <= kMaxU32 && sizeof(std::uint32_t) + endpoint.size() <= kMaxU32 - sizesBytes,
+        "encodeWant: payload (%zu chunk bytes + %zu endpoint bytes) overflows 32-bit payloadBytes", sizesBytes,
+        endpoint.size());
     auto const n = static_cast<std::uint32_t>(chunkBytes.size());
-    auto const sizesBytes = static_cast<std::uint32_t>(chunkBytes.size() * sizeof(std::uint32_t));
     auto const epLen = static_cast<std::uint32_t>(endpoint.size());
-    auto const payloadBytes = sizesBytes + static_cast<std::uint32_t>(sizeof(std::uint32_t)) + epLen;
+    auto const payloadBytes = static_cast<std::uint32_t>(sizesBytes + sizeof(std::uint32_t) + endpoint.size());
     auto h = makeHeader(BounceMsgType::kWANT, requestId, receiveToken, requestToken, 0, 0, 0, n, payloadBytes);
     std::string blob;
     blob.resize(sizeof(BounceMsgHeader) + payloadBytes);
@@ -128,6 +136,9 @@ std::string encodeCancel(std::uint64_t requestId, ReceiveToken const& receiveTok
 std::string encodeGrant(
     std::uint64_t requestId, RequestToken const& requestToken, std::vector<BounceCreditEntry> const& credits)
 {
+    constexpr std::size_t kMaxCredits = std::numeric_limits<std::uint32_t>::max() / sizeof(BounceCreditEntry);
+    TLLM_CHECK_WITH_INFO(credits.size() <= kMaxCredits,
+        "encodeGrant: credit list (%zu entries) overflows 32-bit payloadBytes", credits.size());
     auto const bytes = static_cast<std::uint32_t>(credits.size() * sizeof(BounceCreditEntry));
     auto h = makeHeader(BounceMsgType::kGRANT, requestId, kNoReceiveToken, requestToken, 0, 0, 0,
         static_cast<std::uint32_t>(credits.size()), bytes);
@@ -136,10 +147,14 @@ std::string encodeGrant(
 
 std::string encodeData(std::uint64_t requestId, ReceiveToken const& receiveToken, RequestToken const& requestToken,
     std::uint32_t chunkIdx, std::uint32_t numChunks, std::uint64_t regionHandle,
-    std::vector<BounceScatterRun> const& entries)
+    std::vector<BounceScatterRun> const& entries, bool dstIsDram)
 {
+    constexpr std::size_t kMaxRuns = std::numeric_limits<std::uint32_t>::max() / sizeof(BounceScatterRun);
+    TLLM_CHECK_WITH_INFO(entries.size() <= kMaxRuns,
+        "encodeData: scatter list (%zu entries) overflows 32-bit payloadBytes", entries.size());
     auto const bytes = static_cast<std::uint32_t>(entries.size() * sizeof(BounceScatterRun));
-    auto h = makeHeader(BounceMsgType::kDATA, requestId, receiveToken, requestToken, chunkIdx, numChunks, regionHandle,
+    auto const msgType = dstIsDram ? BounceMsgType::kDATA_DRAM : BounceMsgType::kDATA;
+    auto h = makeHeader(msgType, requestId, receiveToken, requestToken, chunkIdx, numChunks, regionHandle,
         static_cast<std::uint32_t>(entries.size()), bytes);
     return encodeWithEntries(h, entries);
 }

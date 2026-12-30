@@ -630,48 +630,6 @@ INSTANTIATE_TEST_SUITE_P(AlignedAndUnaligned, BounceStreamDependencies, ::testin
 namespace
 {
 
-class ScopedEnvVar
-{
-public:
-    ScopedEnvVar(char const* name, char const* value)
-        : mName(name)
-    {
-        if (char const* old = std::getenv(name); old != nullptr)
-        {
-            mHadOld = true;
-            mOldValue = old;
-        }
-        if (value != nullptr)
-        {
-            setenv(mName.c_str(), value, 1);
-        }
-        else
-        {
-            unsetenv(mName.c_str());
-        }
-    }
-
-    ~ScopedEnvVar()
-    {
-        if (mHadOld)
-        {
-            setenv(mName.c_str(), mOldValue.c_str(), 1);
-        }
-        else
-        {
-            unsetenv(mName.c_str());
-        }
-    }
-
-    ScopedEnvVar(ScopedEnvVar const&) = delete;
-    ScopedEnvVar& operator=(ScopedEnvVar const&) = delete;
-
-private:
-    std::string mName;
-    std::string mOldValue;
-    bool mHadOld{false};
-};
-
 // Contiguous host mmap registered in separate cuMemHostRegister(..., CU_MEMHOSTREGISTER_DEVICEMAP)
 // chunks (mirroring multi-registration HostMemBacking).
 struct ChunkedHostMmap
@@ -745,7 +703,6 @@ TEST(BounceTransport, HostDstStraddlingCuMemHostRegisterBoundaryDmaAndKernel)
     for (bool const useDma : {true, false})
     {
         SCOPED_TRACE(useDma ? "mode=DMA" : "mode=Kernel");
-        ScopedEnvVar const dmaEnv("TRTLLM_BOUNCE_USE_COPY_ENGINE", useDma ? "1" : "0");
 
         b::BounceConfig cfg;
         cfg.arenaSizeBytes = 16ULL << 20;
@@ -753,6 +710,7 @@ TEST(BounceTransport, HostDstStraddlingCuMemHostRegisterBoundaryDmaAndKernel)
         cfg.arenaAllocationGranularityBytes = 4096;
         cfg.maxInflightChunksPerRequest = 2;
         cfg.scatterWorkerCount = 2;
+        cfg.hostScatterCopyEngine = useDma;
         std::size_t const maxDescs = std::max<std::size_t>(1024ULL, cfg.maxChunkSizeBytes / 256ULL);
 
         auto sender = bounce_test::makeNode(useDma ? "btHostDmaS" : "btHostKernS", cfg, maxDescs);
@@ -845,6 +803,21 @@ TEST(BounceTransport, HostDstStraddlingCuMemHostRegisterBoundaryDmaAndKernel)
             EXPECT_EQ(cudaFree(dSrc), cudaSuccess);
         }
 
+        if (!useDma)
+        {
+            EXPECT_EQ(receiver->tx->dmaCopyOps(), 0u);
+        }
+#if CUDA_VERSION >= 12080
+        else
+        {
+            int driverVer = 0;
+            if (cudaDriverGetVersion(&driverVer) == cudaSuccess && driverVer >= 12080)
+            {
+                EXPECT_GE(receiver->tx->dmaCopyOps(), 2u);
+            }
+        }
+#endif
+
         // Case 3: Deregistering the outer slab removes all split sub-slabs and causes subsequent
         // scatters to NACK without writing to host memory.
         {
@@ -893,7 +866,6 @@ TEST(BounceTransport, HostDstStraddleFallsBackCleanlyWhenSplitExceedsPlanCap)
     for (bool const useDma : {true, false})
     {
         SCOPED_TRACE(useDma ? "mode=DMA" : "mode=Kernel");
-        ScopedEnvVar const dmaEnv("TRTLLM_BOUNCE_USE_COPY_ENGINE", useDma ? "1" : "0");
 
         b::BounceConfig cfg;
         cfg.arenaSizeBytes = 2ULL << 20;
@@ -901,6 +873,7 @@ TEST(BounceTransport, HostDstStraddleFallsBackCleanlyWhenSplitExceedsPlanCap)
         cfg.arenaAllocationGranularityBytes = 4096;
         cfg.maxInflightChunksPerRequest = 2;
         cfg.scatterWorkerCount = 1;
+        cfg.hostScatterCopyEngine = useDma;
 
         auto sender = bounce_test::makeNode(useDma ? "btCapDmaS" : "btCapKernS", cfg, /*maxDescs=*/64);
         // Tight receiver plan cap of 2 entries: splitting a 256 KiB run across 4 chunks yields 4 > 2.
@@ -960,7 +933,6 @@ TEST(BounceTransport, HostDstMultiRegistrationUnregisteredGapNacksCleanly)
     for (bool const useDma : {true, false})
     {
         SCOPED_TRACE(useDma ? "mode=DMA" : "mode=Kernel");
-        ScopedEnvVar const dmaEnv("TRTLLM_BOUNCE_USE_COPY_ENGINE", useDma ? "1" : "0");
 
         b::BounceConfig cfg;
         cfg.arenaSizeBytes = 4ULL << 20;
@@ -968,6 +940,7 @@ TEST(BounceTransport, HostDstMultiRegistrationUnregisteredGapNacksCleanly)
         cfg.arenaAllocationGranularityBytes = 4096;
         cfg.maxInflightChunksPerRequest = 2;
         cfg.scatterWorkerCount = 1;
+        cfg.hostScatterCopyEngine = useDma;
 
         auto sender = bounce_test::makeNode(useDma ? "btGapDmaS" : "btGapKernS", cfg, /*maxDescs=*/256);
         auto receiver = bounce_test::makeNode(useDma ? "btGapDmaR" : "btGapKernR", cfg, /*maxDescs=*/256);
@@ -1025,4 +998,55 @@ TEST(BounceTransport, HostDstMultiRegistrationUnregisteredGapNacksCleanly)
         (void) cuMemHostUnregister(chunk0);
         (void) munmap(raw, kTotalBytes);
     }
+}
+
+// Reciprocal multi-chunk sends exceeding the entire arena on both sides simultaneously must not
+// deadlock: maxChunkSizeBytes is clamped to half the usable arena and active local sends preserve
+// one staging block on each node.
+TEST(BounceTransport, ReciprocalMultiChunkSendsDoNotDeadlock)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    b::BounceConfig cfg;
+    cfg.arenaSizeBytes = 256ULL << 10;    // 256 KiB arena
+    cfg.maxChunkSizeBytes = 256ULL << 10; // intentionally equal to arena -> clamped to 128 KiB
+    cfg.arenaAllocationGranularityBytes = 4096;
+    cfg.maxInflightChunksPerRequest = 4;
+    cfg.scatterWorkerCount = 2;
+    cfg.requestTimeoutMs = 15000;
+
+    auto A = bounce_test::makeNode("btRecipA", cfg, /*maxDescs=*/1024);
+    auto B = bounce_test::makeNode("btRecipB", cfg, /*maxDescs=*/1024);
+    if (!A || !B)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable";
+    }
+    EXPECT_EQ(A->tx->maxChunkSizeBytes(), 128ULL << 10);
+    EXPECT_EQ(B->tx->maxChunkSizeBytes(), 128ULL << 10);
+    ASSERT_TRUE(bounce_test::wirePair(*A, *B));
+
+    // 512 KiB each way (2x arena size, 4 chunks each) launched simultaneously in both directions.
+    auto ab = bounce_test::makeXferBufs(/*nDescs=*/16, /*descBytes=*/32ULL << 10, /*seed=*/31);
+    auto ba = bounce_test::makeXferBufs(/*nDescs=*/16, /*descBytes=*/32ULL << 10, /*seed=*/67);
+    bounce_test::registerDst(*B->agent, ab);
+    bounce_test::registerDst(*A->agent, ba);
+
+    auto futAB = A->tx->submit(ab.srcDescs, ab.dstDescs, B->name);
+    auto futBA = B->tx->submit(ba.srcDescs, ba.dstDescs, A->name);
+
+    ASSERT_EQ(futAB.wait_for(std::chrono::seconds(20)), std::future_status::ready);
+    ASSERT_EQ(futBA.wait_for(std::chrono::seconds(20)), std::future_status::ready);
+    auto const resAB = futAB.get();
+    auto const resBA = futBA.get();
+    EXPECT_EQ(resAB.state, kvc::TransferState::kSUCCESS) << b::toString(resAB.reason);
+    EXPECT_EQ(resBA.state, kvc::TransferState::kSUCCESS) << b::toString(resBA.reason);
+    EXPECT_TRUE(bounce_test::verifyXferBufs(ab));
+    EXPECT_TRUE(bounce_test::verifyXferBufs(ba));
+
+    A->tx->shutdown();
+    B->tx->shutdown();
+    bounce_test::freeXferBufs(ab);
+    bounce_test::freeXferBufs(ba);
 }

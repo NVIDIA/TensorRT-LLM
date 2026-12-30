@@ -304,6 +304,16 @@ private:
     /// Remote registered DRAM regions (from loadRemoteAgent). Keyed by {agentName → {addr → info}}.
     std::unordered_map<std::string, VramRegionMap> mRemoteDramRegionInfo;
 
+    /// Sorted non-overlapping local GPU-writable DEVICEMAP DRAM sub-slabs verified for bounce
+    /// host scatter. Published under mLock after BOTH native registerMem and VerifiedDramRegistry
+    /// commit succeed so getLocalAgentDesc() never exposes unverified slabs.
+    std::vector<VramRegionMeta> mLocalVerifiedDramSlabs;
+
+    /// Per-peer sorted non-overlapping verified GPU-writable DEVICEMAP DRAM sub-slabs received in
+    /// AgentDesc. Used by bounceRejectReason() to admit kVRAM->kDRAM writes only when every
+    /// destination byte is proven verified on the receiver and post-split entries fit its plan cap.
+    std::unordered_map<std::string, std::vector<VramRegionMeta>> mRemoteVerifiedDramSlabs;
+
     /// Bounce v2 transport (opt-in via CacheTransceiverConfig.kv_cache_bounce_size_mb > 0). Null
     /// unless enabled & built; when null the agent behaves exactly as before. See the design overview
     /// at the top of bounce/BounceTransport.h.

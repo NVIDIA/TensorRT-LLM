@@ -131,6 +131,15 @@ std::size_t BuddyAllocator::blockBytes(std::uint64_t offset) const noexcept
     return it == mAllocOrder.end() ? 0 : (mMinBlock << it->second);
 }
 
+std::size_t BuddyAllocator::blockSizeFor(std::size_t bytes) const noexcept
+{
+    if (bytes == 0 || bytes > mUsable)
+    {
+        return 0;
+    }
+    return mMinBlock << orderForBytes(bytes);
+}
+
 std::size_t BuddyAllocator::freeBytes() const noexcept
 {
     std::size_t total = 0;
