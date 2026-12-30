@@ -1881,6 +1881,9 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
         lock=threading.Lock(),
         status=SessionStatus.READY,
         set_exception=Mock(),
+        _closed=False,
+        _routed_cancelled=False,
+        has_failed=lambda: False,
         transfer_end_time=None,
     )
     sender._sessions = {rid: session}
@@ -2738,7 +2741,13 @@ def test_bounce_sender_reports_physical_failure_only_after_drain(monkeypatch, sc
         task = transfer_mod.KVSendTask(_sole_piece(), params, slice_id=0)
         task._enforce_physical_ownership = False
         sender._sessions[rid] = SimpleNamespace(
-            kv_tasks=[task], lock=threading.Lock(), status=SessionStatus.READY, set_exception=Mock()
+            kv_tasks=[task],
+            lock=threading.Lock(),
+            status=SessionStatus.READY,
+            set_exception=Mock(),
+            _closed=False,
+            _routed_cancelled=False,
+            has_failed=lambda: False,
         )
         return transfer_mod.WriteMeta(
             task=task,

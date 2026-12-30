@@ -1607,14 +1607,18 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return completed, failed
 
     @staticmethod
-    def _retry_receive_cancel(session: object) -> None:
+    def _retry_receive_cancel(session: object, *, force: bool = False) -> None:
         """Recover lost cancellation replies while the receive still owns its pages."""
         if (
             isinstance(session, RxSession)
             and not session._enforce_physical_ownership
-            and (session._cancel_notification_started or session._bounce_writers_pending())
+            and (
+                session._cancel_notification_started
+                or session.partial_publication
+                or session._bounce_writers_pending()
+            )
         ):
-            session.notify_cancel(nonblocking=True)
+            session.notify_cancel(nonblocking=True, force=force)
 
     def _build_to_process(
         self, sessions: dict, consensus: list, wait_num: int, block_all: bool
@@ -1789,7 +1793,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     self._drain_rank_info_replies()
                     if not self._retirement_blocked(session):
                         break
-                self._retry_receive_cancel(session)
+                self._retry_receive_cancel(session, force=True)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if recovery_enabled:
@@ -2291,6 +2295,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         retired = False
         for rid, session in list(self._recv_sessions.items()):
             if self._retirement_blocked(session):
+                # The batch has finished failure agreement. A partial fan-out can now
+                # fence its published writers without stranding another receive rank.
                 self._retry_receive_cancel(session)
                 continue
             if session.close() is False:
@@ -2706,7 +2712,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             if rid in start_failures:
                 session = self._recv_sessions.get(rid)
                 if session is not None and self._retirement_blocked(session):
-                    session.notify_cancel()
+                    session.notify_cancel(nonblocking=session._cancel_notification_started)
                     continue
                 failed.append(rid)
                 continue

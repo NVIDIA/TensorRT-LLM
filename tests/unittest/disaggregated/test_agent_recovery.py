@@ -62,7 +62,7 @@ def worker(monkeypatch):
             _sessions_lock=threading.Lock(),
             _sessions={},
             _sleep_tracker=None,
-            _sender_ep_instance_map={"ctx": object()},
+            _sender_ep_instance_map={"ctx": SimpleNamespace(shared_ucx_progress=True)},
             _kv_binding_version=0,
         ),
         _config=SimpleNamespace(

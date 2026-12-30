@@ -733,13 +733,13 @@ def test_refused_adp_bounce_receive_cancels_the_unselected_group(
             assert cancels == [{endpoints[0]}, set()]
             now = start + 0.001
             assert not poll() and len(cancels) == 2
-            # Poll late for request 401's 2 ms slot. The next one stays at 12 ms.
+            # Poll late for request 401's 2 ms slot. The doubled window puts the next one at 22 ms.
             now = start + 0.007
             assert not poll() and len(cancels) == 3
             full.clear()
-            now = start + 0.011
+            now = start + 0.021
             assert not poll() and len(cancels) == 3
-            now = start + 0.012
+            now = start + 0.022
             assert not poll() and cancels[-1] == {endpoints[1]}
         assert set().union(*cancels) == set(endpoints.values())
         assert poll()

@@ -8493,9 +8493,12 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         telemetry=False,
         description=
         "Allow the Python NIXL transceiver to release and restore KV pools. "
-        "Requires sleep_config and shared UCX progress on both peers. "
-        "Leave disabled for weights-only sleep. kv_transfer_timeout_ms sets "
-        "the default registration budget on wake.")
+        "Set backend=NIXL and sleep_config on workers that release KV. "
+        "Leave UCX_RCACHE_ENABLE unset or set it to n on those workers. "
+        "All peers need the C++ NIXL agent over UCX with handle retirement, "
+        "PACT off and TRTLLM_NIXL_NUM_THREADS=0. Enabling KV sleep pins all "
+        "outgoing writes to UCX worker 1 and can reduce throughput. "
+        "kv_transfer_timeout_ms sets the default registration timeout on wake.")
 
     kv_cache_bounce_size_mb: int = Field(
         default=0,
@@ -8584,7 +8587,9 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "worker count) if set, otherwise the backend default (1 shared "
         "worker). An explicit positive integer overrides "
         "TRTLLM_NIXL_NUM_WORKERS. With enable_kv_sleep=True, the agent "
-        "uses at least two shared UCX workers even when one is requested.")
+        "uses at least two shared UCX workers and sends all writes through "
+        "worker 1, including bounce writes. More workers do not spread those writes."
+    )
 
     enable_nixl_numa_affinity: bool = Field(
         default=False,

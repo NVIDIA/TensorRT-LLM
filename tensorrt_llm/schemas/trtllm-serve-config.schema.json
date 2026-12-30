@@ -825,7 +825,7 @@
         },
         "enable_kv_sleep": {
           "default": false,
-          "description": "Allow the Python NIXL transceiver to release and restore KV pools. Requires sleep_config and shared UCX progress on both peers. Leave disabled for weights-only sleep. kv_transfer_timeout_ms sets the default registration budget on wake.",
+          "description": "Allow the Python NIXL transceiver to release and restore KV pools. Set backend=NIXL and sleep_config on workers that release KV. Leave UCX_RCACHE_ENABLE unset or set it to n on those workers. All peers need the C++ NIXL agent over UCX with handle retirement, PACT off and TRTLLM_NIXL_NUM_THREADS=0. Enabling KV sleep pins all outgoing writes to UCX worker 1 and can reduce throughput. kv_transfer_timeout_ms sets the default registration timeout on wake.",
           "status": "prototype",
           "telemetry": {
             "exclude": true
@@ -919,7 +919,7 @@
             }
           ],
           "default": null,
-          "description": "Number of shared UCX workers for the C++ NIXL transfer agent on the Python (v2) transceiver (ignored on the deprecated C++ transceiver, pure-Python NIXL agent, and non-UCX backends such as LIBFABRIC). Added on top of dedicated TRTLLM_NIXL_NUM_THREADS workers when num_threads > 0 so shared workers are never clamped to 1. When None (default), falls back to TRTLLM_NIXL_NUM_WORKERS (raw total UCX worker count) if set, otherwise the backend default (1 shared worker). An explicit positive integer overrides TRTLLM_NIXL_NUM_WORKERS. With enable_kv_sleep=True, the agent uses at least two shared UCX workers even when one is requested.",
+          "description": "Number of shared UCX workers for the C++ NIXL transfer agent on the Python (v2) transceiver (ignored on the deprecated C++ transceiver, pure-Python NIXL agent, and non-UCX backends such as LIBFABRIC). Added on top of dedicated TRTLLM_NIXL_NUM_THREADS workers when num_threads > 0 so shared workers are never clamped to 1. When None (default), falls back to TRTLLM_NIXL_NUM_WORKERS (raw total UCX worker count) if set, otherwise the backend default (1 shared worker). An explicit positive integer overrides TRTLLM_NIXL_NUM_WORKERS. With enable_kv_sleep=True, the agent uses at least two shared UCX workers and sends all writes through worker 1, including bounce writes. More workers do not spread those writes.",
           "title": "Nixl Num Workers"
         },
         "nixl_progress_thread_delay_us": {
