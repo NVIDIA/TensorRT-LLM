@@ -178,7 +178,8 @@ def test_restore():
     del pool
 
 
-@pytest.mark.parametrize("is_v2", [True, False])
+@pytest.mark.parametrize(
+    "is_v2", [True, pytest.param(False, marks=pytest.mark.post_merge)])
 def test_kv_cache_creator_keeps_v2_manager_metadata(is_v2):
     from types import SimpleNamespace
 
@@ -251,7 +252,9 @@ class _KVCacheManagerV2WithColdGpu(KVCacheManagerV2):
 
 
 @pytest.mark.parametrize("manager_cls,restore_mode", [
-    (KVCacheManager, virtual_memory.RestoreMode.NONE),
+    pytest.param(KVCacheManager,
+                 virtual_memory.RestoreMode.NONE,
+                 marks=pytest.mark.post_merge),
     (KVCacheManagerV2, virtual_memory.RestoreMode.NONE),
     (KVCacheManagerV2, virtual_memory.RestoreMode.MEMSET),
     (KVCacheManagerV2, virtual_memory.RestoreMode.CPU),

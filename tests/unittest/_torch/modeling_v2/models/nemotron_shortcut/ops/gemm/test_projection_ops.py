@@ -28,6 +28,7 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.mxfp8_w8a
     mxfp8_w8a16_mm,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.nvfp4 import (
+    nvfp4_fixed_cutlass_gemm,
     nvfp4_masked_gemm,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.gemm.nvfp4_w4a16 import (
@@ -175,6 +176,24 @@ def test_mxfp8_masked_gemm_cells(cell: Cell, certifying: Callable[..., None]) ->
     with true_fp32_matmul():
         actual, expected = mxfp8_masked_gemm(*args), mxfp8_masked_gemm.reference(*args)
     _assert_active(actual, expected, counts)
+
+
+@_BLACKWELL_ONLY
+@pytest.mark.parametrize("cell", nvfp4_fixed_cutlass_gemm.CELLS, ids=lambda cell: cell.why)
+def test_nvfp4_fixed_cutlass_gemm_cells(cell: Cell, certifying: Callable[..., None]) -> None:  # noqa: F811
+    rows, n, k = cell.spec["rows"], cell.spec["n"], cell.spec["k"]
+    gen = torch.Generator(device="cuda").manual_seed(607 + rows)
+    x = torch.randn((rows, k), device="cuda", dtype=torch.bfloat16, generator=gen)
+    w_bf16 = torch.randn((n, k), device="cuda", dtype=torch.bfloat16, generator=gen)
+    unit = torch.ones((1,), device="cuda", dtype=torch.float32)
+    packed, scales = fp4_quantize(x, unit, 16)
+    weight, block_scales = fp4_quantize(w_bf16, unit, 16)
+    args = (packed, weight, scales, block_scales, unit, torch.bfloat16)
+    certifying(nvfp4_fixed_cutlass_gemm)
+    with true_fp32_matmul():
+        actual = nvfp4_fixed_cutlass_gemm(*args)
+        expected = nvfp4_fixed_cutlass_gemm.reference(*args)
+    torch.testing.assert_close(actual, expected, rtol=0.015625, atol=0.015625)
 
 
 @_BLACKWELL_ONLY
