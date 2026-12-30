@@ -1365,7 +1365,8 @@ class BasePipeline(nn.Module):
 
     def prepare_token_sharded_copy_engines(self) -> None:
         """Check copy-engine eligibility after loading all transformer quantization variants."""
-        if not self.pipeline_config.parallel.token_sharded_tp:
+        parallel = getattr(getattr(self, "pipeline_config", None), "parallel", None)
+        if not getattr(parallel, "token_sharded_tp", False):
             return
         from .parallel.token_sharded_tp import TokenShardedSequenceSharder
 
@@ -1910,13 +1911,14 @@ class BasePipeline(nn.Module):
         symmetric pools from the forwards, and a pool that grows after a capture would leave
         that graph with stale buffers (``TokenShardedSequenceSharder.needs_eager_warmup``).
         """
-        if not self.pipeline_config.cuda_graph.enable:
+        cuda_graph = getattr(getattr(self, "pipeline_config", None), "cuda_graph", None)
+        if not getattr(cuda_graph, "enable", False):
             return False
         return any(
             getattr(
                 getattr(getattr(self, name, None), "sharder", None), "needs_eager_warmup", False
             )
-            for name in self.transformer_components
+            for name in getattr(self, "transformer_components", ())
         )
 
     def _run_warmup_pass(self, shapes, steps) -> None:
