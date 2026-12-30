@@ -157,6 +157,34 @@ def load_registered_durations(test_lists_dir, registered_specs):
     return previous
 
 
+def validate_duration_count(fresh_durations, test_lists_dir):
+    """Check measured entry counts against the generation checkout's existing shared file."""
+    defs_dir = os.path.join(test_lists_dir, "..", "defs")
+    for path in (
+        os.path.join(defs_dir, ".test_durations"),
+        os.path.join(defs_dir, "test_durations", ".general"),
+    ):
+        try:
+            with open(path) as file:
+                previous = json.load(file)
+        except FileNotFoundError:
+            continue
+        if not isinstance(previous, dict) or not previous:
+            raise ValueError(f"Missing or empty duration mapping: {path}")
+        old_count = len(previous)
+        new_count = len(with_pytest_split_keys(fresh_durations))
+        difference = abs(new_count - old_count) * 100.0 / old_count
+        print(
+            f"Measured duration counts: old={old_count}, new={new_count}, difference={difference:.2f}%"
+        )
+        if difference >= 50.0:
+            raise RuntimeError(
+                "Measured duration count changed by at least 50%; output was not updated"
+            )
+        return
+    print("No existing shared duration file; skipping measured-count comparison.")
+
+
 def _partial_result_reason(data, agg_name=None):
     """Why a 200 answer is unusable (malformed, timed out, failed shards), else None."""
     if not isinstance(data, dict):
@@ -541,6 +569,9 @@ def main():
         qa_specs, _ = load_test_list_specs(os.path.join(test_lists_dir, "qa", "functional"))
         previous_durations = load_registered_durations(test_lists_dir, qa_specs)
     fresh_durations = query_opensearch_durations(args.days, cluster=args.cluster, test_names=specs)
+    # Validate measurements before retained QA history can inflate the output count.
+    if specs is not None and not args.cluster:
+        validate_duration_count(fresh_durations, test_lists_dir)
     test_durations = {**previous_durations, **fresh_durations}
 
     # Callers treat an existing file as a live cluster, so a cluster with (almost)
