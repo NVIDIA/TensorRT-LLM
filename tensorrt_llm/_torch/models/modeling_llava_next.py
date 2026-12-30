@@ -237,22 +237,29 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         num_medias = num_mm_tokens = len(mm_token_positions)
         if num_medias > 1 and isinstance(mm_features, torch.Tensor):
             mm_features = list(
-                mm_features.split(mm_features.shape[0] // num_medias))
+                mm_features.split(max(1, mm_features.shape[0] // num_medias)))
+
+        num_items = len(mm_features) if isinstance(mm_features, list) else 1
+        if num_items != num_medias:
+            raise ValueError(
+                f"Number of image placeholders ({num_medias}) "
+                f"does not match number of embeddings ({num_items})")
 
         if isinstance(mm_features, torch.Tensor):
             # 1 prompt + 1 media
             # "split" means what a single mm_token in the input_ids should represent
             # image: one split --> one frame
             # video: one split --> N frames
-            num_frames, mm_feature_length, mm_hidden_dim = mm_features.shape
+            num_frames, mm_feature_length, _ = mm_features.shape
             mm_lengths_per_split = [mm_feature_length * num_frames]
             mm_lengths_per_frame = [mm_feature_length]
+            items = [mm_features]
         elif isinstance(mm_features, list):
             # 1 prompt + N media
-            if not mm_features or any(f.dim() not in (2, 3)
-                                      for f in mm_features):
+            if {f.dim() for f in mm_features} not in ({2}, {3}):
                 raise ValueError(
-                    "Multimodal features must be 2-D or 3-D tensors")
+                    "Multimodal features must be 2-D or 3-D tensors of the same rank"
+                )
             num_frames = len(mm_features) if mm_features[0].dim() == 2 else sum(
                 [f.shape[0] for f in mm_features])
             mm_lengths_per_split = [
@@ -262,13 +269,18 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             mm_lengths_per_frame = [
                 f.shape[0] if f.dim() == 2 else f.shape[1] for f in mm_features
             ]
-            mm_hidden_dim = mm_features[0].shape[-1]
-            mm_features = torch.cat(mm_features, dim=0)
+            items = mm_features
         else:
             raise ValueError(
                 f"Invalid multimodal features type: {type(mm_features)}")
+        for index, item in enumerate(items):
+            if item.shape[-1] != model_hidden_size:
+                raise ValueError(
+                    f"Multimodal embedding {index} width {item.shape[-1]} must "
+                    f"match model hidden size {model_hidden_size}")
+        if isinstance(mm_features, list):
+            mm_features = torch.cat(mm_features, dim=0)
         mm_total_length = sum(mm_lengths_per_split)
-        assert mm_hidden_dim == model_hidden_size, "Multimodal embedding_dim must match model hidden_size"
 
         ## split input_ids into segments by isolating mm tokens
         mm_split_positions = torch.cat(
@@ -294,6 +306,9 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         mm_split_idx = 0
         for i, split in enumerate(input_ids_splits):
             if torch.isin(split, mm_tokens).any().item():
+                if mm_split_idx >= len(mm_ids_splits):
+                    raise ValueError(
+                        "Attached embeddings do not match the prompt")
                 input_ids_splits[i] = mm_ids_splits[mm_split_idx]
                 mm_split_idx += 1
         assert mm_split_idx == len(
@@ -383,10 +398,6 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             multimodal_hashes=mm_hashes,
             multimodal_lengths=mm_token_length,
             multimodal_positions=mm_token_offsets,
-            multimodal_item_run_cu_offsets=list(range(len(mm_token_length) +
-                                                      1)),
-            multimodal_run_positions=mm_token_offsets,
-            multimodal_run_lengths=mm_token_length,
         )
 
     def _attach_multimodal_embeddings_impl(
@@ -407,9 +418,6 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             - token_ids: List of processed token IDs with image placeholders
             - extra_processed_inputs: Optional dictionary containing multimodal embeddings
         """
-        if not isinstance(multimodal_embedding, dict):
-            raise ValueError("multimodal_embedding must be a dictionary")
-
         if 'image' not in multimodal_embedding:
             raise ValueError(
                 "Only image modality is supported for external multimodal embedding"
@@ -457,9 +465,11 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
         # Preprocess
         images = mm_data.get('image', [])
         if not images:
-            return self.processor.tokenizer(
-                text_prompt,
-                return_tensors="pt").input_ids[0].to(torch.int32).tolist(), {}
+            processor = self.processor
+            assert hasattr(processor, "tokenizer")
+            return processor.tokenizer(text_prompt,
+                                       return_tensors="pt").input_ids[0].to(
+                                           torch.int32).tolist(), {}
 
         processed_values = self.processor(
             text=text_prompt,
@@ -475,6 +485,20 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             "pixel_values": processed_values['pixel_values'],
             "image_sizes": processed_values['image_sizes'],
         }
+        if len(images) > 1:
+            # The HF expansion uses the original image sizes and the actual
+            # processed tile dimensions for each item's feature count.
+            height, width = processed_values["pixel_values"][0][0].shape[-2:]
+            drop_cls = int(
+                self.processor.vision_feature_select_strategy == "default")
+            counts = [
+                self.processor._get_number_of_features(h, w, height, width) -
+                drop_cls for h, w in processed_values["image_sizes"].tolist()
+            ]
+            multimodal_data[
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                    [("image", i) for i in range(len(images))],
+                    output_embedding_lengths=counts)
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data
         }

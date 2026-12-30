@@ -41,6 +41,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
     KVCacheManager,
     ResourceManager,
     ResourceManagerType,
+    cache_keeps_recurrent_state,
 )
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
 from tensorrt_llm._torch.pyexecutor.sampler import SampleStateTensors
@@ -829,6 +830,9 @@ class DecoderCudaGraphs:
             # a fresh final-context row would skip its cache-slot reset.
             and not self._model_uses_ple_recurrent_state
             and not self._model_resets_recurrent_state_in_context
+            # Only the context forward sets up a recurrent cache's state for a
+            # final context. This also covers Modeling V2 targets without the flag.
+            and not cache_keeps_recurrent_state(kv_cache_manager)
             and self.mapping.cp_size == 1
             # Promoted rows are re-sorted by domain with the generation rows,
             # while sampling still walks the semantic batch in its own order.
@@ -872,7 +876,11 @@ class DecoderCudaGraphs:
         ``llm``.
         """
         model = getattr(self.model, "_orig_mod", self.model)
-        causal_lm = getattr(get_top_level_model(model), "llm", model)
+        # Check ``llm`` first: a wrapper whose ``model`` property returns the text
+        # model (KimiK3ForConditionalGeneration) would unwrap past it.
+        causal_lm = getattr(model, "llm", None)
+        if causal_lm is None:
+            causal_lm = getattr(get_top_level_model(model), "llm", model)
         return bool(getattr(causal_lm, "resets_recurrent_state_in_context", False))
 
     @functools.cached_property

@@ -8493,7 +8493,7 @@
         },
         "megamoe_fuse_shared_expert": {
           "default": false,
-          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Used only with the MEGAMOE_CUTEDSL backend on SM100/SM103, under attention DP with moe_tensor_parallel_size 1 and BF16 combine. The setting is ignored otherwise.",
+          "description": "Run a DeepSeek-V4 or DeepSeek-V4.1 model's single FP8 block-scale shared expert inside the fused MoE kernel. Fusion requires MEGAMOE_CUTEDSL on SM100 or SM103, attention DP and moe_tensor_parallel_size 1. The built-in implementation supports BF16 and 16e2m1xbf16 combine. DeepSeek-V4.1 Modeling V2 requires BF16 combine for fusion. Set modeling_v2 to \"off\" to select the built-in implementation. Fusion can increase latency at some batch sizes. See the MoE performance guide for other restrictions.",
           "status": "prototype",
           "title": "Megamoe Fuse Shared Expert",
           "type": "boolean"

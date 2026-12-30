@@ -905,6 +905,7 @@ class SparseOffloadCacheMixin(_OffloadBase):
             cache = self.kv_cache_map.get(req.py_request_id)
             if self._sparse_verify_tokens > 1:
                 if cache is None:
+                    self._last_gen_alloc_was_active = False
                     return False
                 if req.py_request_id in self._retained_generation_allocations:
                     raise RuntimeError("Cannot verify a connector-owned sparse reservation")
@@ -948,14 +949,17 @@ class SparseOffloadCacheMixin(_OffloadBase):
             raise ValueError("Draft width exceeds the sparse verification limit")
         was_active = cache.is_active
         if not self._resume_and_restore(rid, cache):
+            self._last_gen_alloc_was_active = False
             return False
         if not self._ensure_generation_beam_width(req, cache):
+            self._last_gen_alloc_was_active = was_active
             self._rollback_sparse_resume(req, was_active)
             return False
         before = cache.capacity
         required = cache.history_length + sum(1 + width for width in widths) + 1 + draft
         if before < required:
             if not cache.resize(required):
+                self._last_gen_alloc_was_active = was_active
                 self._rollback_sparse_resume(req, was_active)
                 return False
             self._fill_fresh_kv_pages(rid)
