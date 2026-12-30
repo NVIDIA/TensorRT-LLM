@@ -14,7 +14,11 @@
 # limitations under the License.
 
 import importlib
+import math
+import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from enum import Enum
 
 from tensorrt_llm._utils import nvtx_range
@@ -58,37 +62,58 @@ class TransferState(Enum):
 
 
 class NixlTransferStatus(TransferStatus):
-    def __init__(self, agent: nixl_agent, handle: nixl_xfer_handle):
+    def __init__(
+        self,
+        agent: nixl_agent,
+        handle: nixl_xfer_handle,
+        on_terminal: Callable[["NixlTransferStatus"], None] | None = None,
+    ) -> None:
         self.agent = agent
         self.handle = handle
+        self._on_terminal = on_terminal
+        self._lock = threading.Lock()
+        self._state = TransferState.PENDING
 
-    def is_completed(self):
-        status = TransferState(self.agent.check_xfer_state(self.handle))
-        return status == TransferState.DONE
+    def _poll(self) -> TransferState:
+        # The caller and the drain can poll the same handle concurrently.
+        with self._lock:
+            if self._state in (TransferState.DONE, TransferState.ERROR):
+                return self._state
+            state = self.agent.check_xfer_state(self.handle)
+            self._state = TransferState.ERROR if state == "ERR" else TransferState(state)
+            if self._state in (TransferState.DONE, TransferState.ERROR) and self._on_terminal:
+                self._on_terminal(self)
+                self._on_terminal = None
+            return self._state
 
-    def wait(self, timeout_ms=None):
-        start_time = time.time()
-        status = TransferState.PENDING
-        sleep_time = 0.0001  # 0.1ms in seconds
-        max_sleep_time = 0.01  # 10ms in seconds
+    def is_completed(self) -> bool:
+        return self._poll() == TransferState.DONE
 
-        timeout = timeout_ms / 1000 if timeout_ms is not None else None
-
-        while status in (TransferState.PENDING, TransferState.PROCESSING):
-            status = TransferState(self.agent.check_xfer_state(self.handle))
+    def wait(self, timeout_ms: int | None = None) -> bool:
+        deadline = None if timeout_ms is None else time.monotonic() + timeout_ms / 1000
+        sleep_time = 0.0001
+        while True:
+            status = self._poll()
+            if status == TransferState.DONE:
+                return True
             if status == TransferState.ERROR:
                 logger.error("NIXL transfer entered ERROR state (agent=%s).", self.agent.name)
                 return False
-            if timeout is not None and (time.time() - start_time > timeout):
-                logger.warning("NIXL transfer wait timed out after %s ms.", timeout_ms)
-                return False
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning("NIXL transfer wait timed out after %s ms.", timeout_ms)
+                    return False
+                sleep_time = min(sleep_time, remaining)
             time.sleep(sleep_time)
-            sleep_time = min(sleep_time * 2, max_sleep_time)
-        return status == TransferState.DONE
+            sleep_time = min(sleep_time * 2, 0.01)
 
 
 class NixlTransferAgent(BaseTransferAgent):
     """NixlTransferAgent using Python nixl library."""
+
+    _DRAIN_TIMEOUT_MS = 5000
+    _PRUNE_INTERVAL = 64
 
     def __init__(
         self,
@@ -148,10 +173,65 @@ class NixlTransferAgent(BaseTransferAgent):
         )
         self.agent = nixl_agent(name, agent_config)
 
-    def shutdown(self):
+        self._activity = threading.Condition(threading.Lock())
+        self._active_transfers: set[NixlTransferStatus] = set()
+        self._submitting = 0
+        self._draining = False
+        self._until_prune = self._PRUNE_INTERVAL
+
+    @property
+    def has_active_transfers(self) -> bool:
+        """Return whether a transfer can still access registered memory."""
+        with self._activity:
+            return bool(self._submitting or self._active_transfers)
+
+    def _retire_transfer(self, status: NixlTransferStatus) -> None:
+        with self._activity:
+            self._active_transfers.discard(status)
+
+    @contextmanager
+    def _pause_submissions(self) -> Iterator[None]:
+        # Keep admission closed from the snapshot through the backend call.
+        with self._activity:
+            if self._draining:
+                raise RuntimeError("NIXL teardown is already in progress")
+            self._draining = True
+        try:
+            yield
+        finally:
+            with self._activity:
+                self._draining = False
+
+    def _drain_active_transfers(self, timeout_ms: int | None = None) -> None:
+        """Wait for pending submissions and transfers under one deadline."""
+        if timeout_ms is None:
+            timeout_ms = self._DRAIN_TIMEOUT_MS
+        deadline = time.monotonic() + timeout_ms / 1000
+        with self._activity:
+            # A submitter can be inside transfer() before it publishes the handle.
+            self._activity.wait_for(lambda: not self._submitting, deadline - time.monotonic())
+            active = tuple(self._active_transfers)
+        for status in active:
+            remaining_ms = math.ceil((deadline - time.monotonic()) * 1000)
+            if remaining_ms > 0:
+                status.wait(timeout_ms=remaining_ms)
+            else:
+                status.is_completed()
+        # A terminal error and a timeout both return False. Only a timeout retains the handle.
+        if self.has_active_transfers:
+            message = (
+                f"NIXL agent {self.name} still has in-flight transfers after {timeout_ms} ms. "
+                "Retaining the agent and registered memory."
+            )
+            logger.warning(message)
+            raise RuntimeError(message)
+
+    def shutdown(self) -> None:
         if getattr(self, "agent", None) is None:
             return
-        self.agent = None
+        with self._pause_submissions():
+            self._drain_active_transfers()
+            self.agent = None
 
     def __enter__(self):
         return self
@@ -176,8 +256,10 @@ class NixlTransferAgent(BaseTransferAgent):
     def register_memory(self, descs: RegMemoryDescs):
         self.agent.register_memory(self._get_validated_reg_descs(descs))
 
-    def deregister_memory(self, descs: RegMemoryDescs):
-        self.agent.deregister_memory(self._get_validated_reg_descs(descs))
+    def deregister_memory(self, descs: RegMemoryDescs) -> None:
+        with self._pause_submissions():
+            self._drain_active_transfers()
+            self.agent.deregister_memory(self._get_validated_reg_descs(descs))
 
     def load_remote_agent(self, name: str, agent_desc: bytes):
         self.agent.add_remote_agent(agent_desc)
@@ -204,7 +286,28 @@ class NixlTransferAgent(BaseTransferAgent):
         raise NotImplementedError
 
     @nvtx_range("NixlTransferAgent.submit_transfer_requests")
-    def submit_transfer_requests(self, request: TransferRequest) -> TransferStatus:
+    def submit_transfer_requests(self, request: TransferRequest) -> NixlTransferStatus:
+        with self._activity:
+            if self.agent is None or self._draining:
+                raise RuntimeError("Cannot submit during NIXL teardown or after shutdown")
+            # Reclaim handles that callers stopped polling. Amortize scans over submissions.
+            self._until_prune -= 1
+            active = ()
+            if not self._until_prune:
+                active = tuple(self._active_transfers)
+                self._until_prune = max(self._PRUNE_INTERVAL, len(active))
+            self._submitting += 1
+        try:
+            for status in active:
+                status.is_completed()
+            return self._submit_transfer(request)
+        finally:
+            with self._activity:
+                self._submitting -= 1
+                if not self._submitting:
+                    self._activity.notify_all()
+
+    def _submit_transfer(self, request: TransferRequest) -> NixlTransferStatus:
         src_xfer_descs = self.agent.get_xfer_descs(request.src_descs.descs, request.src_descs.type)
         if src_xfer_descs is None:
             raise RuntimeError(
@@ -228,4 +331,9 @@ class NixlTransferAgent(BaseTransferAgent):
             raise RuntimeError(
                 f"NIXL transfer failed: op={request.op}, remote={request.remote_name}"
             )
-        return NixlTransferStatus(self.agent, handle)
+        if status == "DONE":
+            return NixlTransferStatus(self.agent, handle)
+        transfer = NixlTransferStatus(self.agent, handle, self._retire_transfer)
+        with self._activity:
+            self._active_transfers.add(transfer)
+        return transfer
