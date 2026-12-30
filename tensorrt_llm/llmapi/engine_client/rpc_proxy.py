@@ -465,7 +465,8 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             nonlocal error
             # A surviving rank zero must still receive shutdown.
             if method not in ("setup_engine", "sleep", "wakeup",
-                              "get_memory_status"):
+                              "get_memory_status", "start_engine_profile",
+                              "stop_engine_profile"):
                 return None
             with lock:
                 if error is None and check_remote is not None:

@@ -685,7 +685,7 @@ class BaseLLM:
         except Exception as e:
             logger.error(f"Failed to initialize OTLP tracer: {e}")
 
-        exception_handler.register(self, 'shutdown')
+        exception_handler.register(self, '_finalize')
         atexit.register(LLM._shutdown_wrapper, weakref.ref(self))
 
     def _capture_usage_startup(self, **context: Any) -> None:
