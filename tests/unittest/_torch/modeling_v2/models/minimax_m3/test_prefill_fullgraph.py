@@ -117,7 +117,9 @@ def make_cpu_model(
             setup.setattr(
                 modeling,
                 "create_attention",
-                lambda *args, **kwargs: Mock(spec=modeling.MiniMaxM3MsaSparseAttention),
+                lambda *args, **kwargs: Mock(
+                    spec=modeling.MiniMaxM3MsaSparseAttention, attn_layer_config=SimpleNamespace()
+                ),
             )
             if shell:
                 setup.setattr(torch.cuda, "get_device_capability", lambda *args: modeling._SM)
