@@ -175,6 +175,13 @@ class TestMultimodalLoadErrorPropagation:
 class TestVideoMediaIOMergeInteraction:
     """`VideoMediaIO.merge_kwargs` couples `fps` and `num_frames`."""
 
+    def test_request_can_only_lower_the_frame_buffer_limit(self) -> None:
+        key = "max_decoded_frame_bytes"
+        server = {key: 64 << 20}
+        assert VideoMediaIO.merge_kwargs(server, {key: 1 << 30}) == server
+        assert VideoMediaIO.merge_kwargs(server, {key: 1 << 20}) == {key: 1 << 20}
+        assert VideoMediaIO.merge_kwargs(None, {key: 1 << 30}) == {key: 1 << 30}
+
     @pytest.mark.parametrize(
         "runtime, expected",
         [
