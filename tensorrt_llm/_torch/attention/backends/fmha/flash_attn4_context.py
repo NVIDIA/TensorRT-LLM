@@ -162,8 +162,11 @@ class FlashAttn4ContextFmha(Fmha):
         output, seq_lens = forward_args.output, metadata.seq_lens
         assert output is not None and seq_lens is not None
         lengths = seq_lens[: metadata.num_contexts].tolist()
-        if len(lengths) != metadata.num_contexts or min(lengths) < 0 or sum(lengths) != tokens:
+        min_length = min(lengths, default=-1)
+        if len(lengths) != metadata.num_contexts or min_length < 0 or sum(lengths) != tokens:
             raise ValueError("FlashAttention-4 context requires valid packed segment lengths")
+        if not tokens:
+            return
         if k is None:
             q, k, v = q[:tokens].split(heads * dim, dim=-1)
         else:
@@ -172,11 +175,40 @@ class FlashAttn4ContextFmha(Fmha):
         fwd = fa4_forward()
         if fwd is None:
             raise RuntimeError("FlashAttention-4 became unavailable after FMHA selection")
+        scale = 1.0 / (dim**0.5 * attn.q_scaling)
+        uniform = min_length * len(lengths) == tokens
+        if not uniform:
+            # Encoder self-attention shares Q and KV boundaries. Reuse the device
+            # offsets from prepare_encoder_attn_metadata across all vision layers.
+            cu = metadata.cu_q_seqlens
+            if (
+                cu is not None
+                and cu.device == q.device
+                and cu.dtype == torch.int32
+                and cu.shape == (len(lengths) + 1,)
+                and cu.is_contiguous()
+            ):
+                max_length = max(lengths)
+                packed_shape = (tokens, heads, dim)
+                fwd(
+                    q.view(packed_shape),
+                    k.view(packed_shape),
+                    v.view(packed_shape),
+                    cu_seqlens_q=cu,
+                    cu_seqlens_k=cu,
+                    max_seqlen_q=max_length,
+                    max_seqlen_k=max_length,
+                    softmax_scale=scale,
+                    causal=False,
+                    out=output[:tokens].view(packed_shape),
+                )
+                return
+
+        # Equal lengths need one dense call. Group runs if device offsets are unavailable.
         offset, index = 0, 0
-        # Consecutive equal-sized frames form one dense batch without repacking QKV.
         while index < len(lengths):
             length = lengths[index]
-            end = index + 1
+            end = len(lengths) if uniform else index + 1
             while end < len(lengths) and lengths[end] == length:
                 end += 1
             count = end - index
@@ -187,7 +219,7 @@ class FlashAttn4ContextFmha(Fmha):
                     q[rows].view(shape),
                     k[rows].view(shape),
                     v[rows].view(shape),
-                    softmax_scale=1.0 / (dim**0.5 * attn.q_scaling),
+                    softmax_scale=scale,
                     causal=False,
                     out=output[rows].view(shape),
                 )

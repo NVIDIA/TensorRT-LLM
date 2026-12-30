@@ -15,12 +15,15 @@
 
 """Small B300 correctness and fallback checks for packed BF16 vision attention."""
 
+from itertools import accumulate
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_context
 from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_context import FlashAttn4ContextFmha
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -38,7 +41,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _case(
-    packed: bool, q_scaling: float = 1.0
+    packed: bool, q_scaling: float = 1.0, lengths: list[int] | None = None
 ) -> tuple[
     TrtllmAttention,
     FlashAttn4ContextFmha,
@@ -48,8 +51,10 @@ def _case(
     tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     torch.Tensor,
 ]:
-    # Cover one and two Q stages, same-length runs and a padded segment.
-    heads, dim, lengths = 16, 72, [8, 8, 13, 196, 196, 257, 0]
+    # Cover one and two Q stages, same-length runs and empty segments.
+    heads, dim = 16, 72
+    if lengths is None:
+        lengths = [8, 8, 13, 0, 196, 196, 257, 0]
     tokens, width = sum(lengths), heads * dim
     owner = TrtllmAttention(
         layer_idx=0,
@@ -67,6 +72,8 @@ def _case(
     )
     qkv = raw[:, : 3 * width]
     q, k, v = qkv.split(width, dim=-1)
+    if not packed:
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     output = torch.full((tokens + 3, width), float("nan"), dtype=q.dtype, device=q.device)
     args = AttentionForwardArgs(
         attention_input_type=AttentionInputType.context_only,
@@ -79,6 +86,9 @@ def _case(
         num_tokens=tokens,
         num_ctx_tokens=tokens,
         seq_lens=torch.tensor(lengths, dtype=torch.int32),
+        cu_q_seqlens=torch.tensor(
+            list(accumulate(lengths, initial=0)), dtype=torch.int32, device="cuda"
+        ),
         is_cuda_graph=False,
         kv_cache_manager=None,
         kv_cache_params=None,
@@ -88,14 +98,43 @@ def _case(
     return owner, fmha, cast(TrtllmAttentionMetadata, metadata), args, operands, (q, k, v), output
 
 
-@pytest.mark.parametrize("packed,q_scaling", [(True, 1.0), (False, 1.7)])
-def test_context_segments_match_reference(packed: bool, q_scaling: float) -> None:
-    owner, fmha, metadata, args, operands, qkv, storage = _case(packed, q_scaling)
+@pytest.mark.parametrize(
+    "packed,q_scaling,lengths,offsets",
+    [
+        (True, 1.0, None, True),
+        (False, 1.7, None, True),
+        (True, 1.0, [8, 8], True),
+        (True, 1.0, [8, 8, 13], False),
+    ],
+)
+def test_context_segments_match_reference(
+    packed: bool,
+    q_scaling: float,
+    lengths: list[int] | None,
+    offsets: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner, fmha, metadata, args, operands, qkv, storage = _case(packed, q_scaling, lengths)
+    if not offsets:
+        metadata.cu_q_seqlens = None
+    fwd = flash_attn4_context.fa4_forward()
+    assert fwd is not None
+    run = Mock(wraps=fwd)
+    monkeypatch.setattr(flash_attn4_context, "fa4_forward", lambda: run)
     assert fmha.is_supported(*operands, metadata, args)
     fmha.forward(*operands, metadata, args)
-    offset = 0
+    assert run.call_count == (1 if offsets else 2)
+    first = run.call_args_list[0].kwargs
+    assert first["out"].data_ptr() == storage.data_ptr()
     assert metadata.seq_lens is not None
-    for length in metadata.seq_lens.tolist():
+    segments = metadata.seq_lens.tolist()
+    if offsets and len(set(segments)) > 1:
+        assert first["cu_seqlens_q"] is first["cu_seqlens_k"] is metadata.cu_q_seqlens
+        assert first["max_seqlen_q"] == first["max_seqlen_k"] == max(segments)
+    else:
+        assert "cu_seqlens_q" not in first
+    offset = 0
+    for length in segments:
         if not length:
             continue
         rows = slice(offset, offset + length)

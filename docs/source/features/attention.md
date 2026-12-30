@@ -49,7 +49,9 @@ export TLLM_LOG_LEVEL=INFO
 The `+` gives FA4 priority and keeps the other configured libraries as fallbacks.
 The layer must have 16 query heads, 16 KV heads and a head dimension of 72.
 FA4 accepts packed or separate BF16 Q, K and V and writes BF16 output.
-It groups consecutive segments of the same length into one dense batch.
+FA4 uses one dense call for equal-length segments. For mixed lengths, it uses
+one variable-length call with the encoder's cumulative sequence lengths on the GPU.
+If these offsets are unavailable, it groups consecutive segments of the same length.
 
 KV caching, generation, CUDA graphs, a local attention window and requests
 for softmax statistics use other libraries. Check the INFO log for
