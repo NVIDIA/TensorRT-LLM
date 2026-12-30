@@ -654,7 +654,10 @@ def test_nvfp4_partial_refit_leaves_other_tensors_unchanged(
             for i, part in enumerate(_LAYOUT_PARTS):
                 changed = expert == 1 and part == target
                 load(module, expert, part, changed_seed if changed else 10 * expert + i)
+        raw_fc2_scale = module.w2_weight_scale.clone()
         method.process_weights_after_loading(module)
+        # The first finalize converts the FC2 scale of each expert once.
+        assert torch.equal(module.w2_weight_scale, raw_fc2_scale.roll(1, dims=1))
         return module
 
     refitted, fresh = full_load(changed_seed=100), full_load(changed_seed=200)
