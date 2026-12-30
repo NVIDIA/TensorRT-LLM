@@ -15,9 +15,9 @@ from tensorrt_llm.serve.api.visual_gen.errors import \
 from tensorrt_llm.serve.api.visual_gen.protocol import (ImageEditRequest,
                                                         ImageGenerationRequest,
                                                         VideoGenerationRequest)
-from tensorrt_llm.serve.api.visual_gen.utils import (parse_visual_gen_params,
-                                                     path_response_is_disabled,
-                                                     request_reads_files)
+from tensorrt_llm.serve.api.visual_gen.utils import (
+    parse_visual_gen_params, path_response_is_disabled,
+    request_decodes_inline_media, request_reads_files)
 
 if TYPE_CHECKING:
     from tensorrt_llm._utils import AdjustedSteadyClock
@@ -66,12 +66,14 @@ class VisualGenBaseServing:
         """Translate a VisualGen request with `parse_visual_gen_params`.
 
         A request that reads files (a ``format='path'`` reference or an
-        upload) is parsed on the media-load pool, which bounds how many
-        requests read at once; a read keeps its worker until it finishes,
-        even after its request is cancelled. Any other request is parsed
-        inline.
+        upload) or base64-decodes media in its ``extra_params`` (see
+        `request_decodes_inline_media`) is parsed on the media-load pool,
+        which bounds how many requests read or decode at once; a parse keeps
+        its worker until it finishes, even after its request is cancelled.
+        Any other request is parsed inline.
         """
-        if not request_reads_files(request):
+        if not (request_reads_files(request) or request_decodes_inline_media(
+                request, self.generator.extra_param_specs)):
             return parse_visual_gen_params(request, self.generator)
         return await asyncio.get_running_loop().run_in_executor(
             self._media_load_executor, parse_visual_gen_params, request,
