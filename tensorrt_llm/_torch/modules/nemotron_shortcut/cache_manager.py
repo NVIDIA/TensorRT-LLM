@@ -108,15 +108,30 @@ def nvfp4_index_key_supported(
     )
 
 
+#: The FP32 words that follow the E4M3 index keys of a token in an FP8 cache: the scales of
+#: the index key, the K row and the V row, and one pad word.
+FP8_INDEX_SCALE_BYTES = 4 * torch.float32.itemsize
+
+
 def index_key_bytes_per_token(
     index_dim: int,
     *,
+    kv_dtype: DataType | None = None,
     nvfp4: bool | None = None,
     tokens_per_block: int = 32,
     is_disagg: bool = False,
 ) -> int:
+    """Bytes of one token in an attention layer's INDEX_KEY page.
+
+    An FP8 cache (`kv_dtype`) packs an E4M3 index key with the FP32 scales of the token
+    (`FP8_INDEX_SCALE_BYTES`). Other caches keep a BF16 index key, or a packed NVFP4 index key
+    where `nvfp4_index_key_supported` holds. A layer without index keys (`index_dim` 0) has no
+    page.
+    """
     if index_dim <= 0:
         return 0
+    if kv_dtype == DataType.FP8:
+        return index_dim + FP8_INDEX_SCALE_BYTES
     use_nvfp4 = (
         nvfp4_index_key_supported(index_dim, tokens_per_block, is_disagg=is_disagg)
         if nvfp4 is None
@@ -297,7 +312,13 @@ def _resolve_replay_state_for_estimate(
 
 
 class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
-    """Paged attention K/V, BF16/NVFP4 index keys, and independent GDP state slots."""
+    """Paged attention K/V, index-key pages, and independent GDP state slots.
+
+    BF16 and NVFP4 caches keep BF16 index keys, or packed NVFP4 index keys where
+    `nvfp4_index_key_supported` holds. An FP8 cache keeps E4M3 K/V pages and one packed
+    INDEX_KEY page per block: E4M3 index keys with the FP32 index-key, K and V scales of each
+    token.
+    """
 
     _supports_mixed_precision_kv = False
     # Replay planes in slots of their own (with block reuse or FP32/FP16 mismatch); declared during
@@ -318,8 +339,8 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         del model, sparse_attention_config
         config = model_config.pretrained_config
         config = getattr(config, "text_config", None) or config
-        if dtype not in (DataType.BF16, DataType.NVFP4):
-            raise ValueError("Nemotron Shortcut supports BF16 and NVFP4 attention KV caches")
+        if dtype not in (DataType.BF16, DataType.NVFP4, DataType.FP8):
+            raise ValueError("Nemotron Shortcut supports BF16, NVFP4 and FP8 attention KV caches")
         mapping = kwargs["mapping"]
         kv_cache_config = kwargs["kv_cache_config"]
         tokens_per_block = int(kwargs["tokens_per_block"])
@@ -327,11 +348,12 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         is_draft = bool(kwargs.get("is_draft", False))
         is_disagg = bool(kwargs.get("is_disagg", False))
         self.index_key_dim = config.index_head_dim if config.index_topk is not None else 0
-        self.nvfp4_index_key = nvfp4_index_key_supported(
+        # An FP8 cache keeps its index keys in the packed FP8 index page.
+        self.nvfp4_index_key = dtype != DataType.FP8 and nvfp4_index_key_supported(
             self.index_key_dim, tokens_per_block, is_disagg=is_disagg
         )
         self._index_key_bpt = index_key_bytes_per_token(
-            self.index_key_dim, nvfp4=self.nvfp4_index_key
+            self.index_key_dim, kv_dtype=dtype, nvfp4=self.nvfp4_index_key
         )
 
         recurrent_geom = _extract_recurrent_geometry(
@@ -667,12 +689,18 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
         index_dim = config.index_head_dim if config.index_topk is not None else 0
         kv_elements = 2 * kv_heads * config.head_dim
         if model_config.quant_config and model_config.quant_config.quant_mode.has_fp4_kv_cache():
+            kv_dtype = DataType.NVFP4
             kv_bytes = get_size_in_bytes(kv_elements, DataType.NVFP4)
             kv_bytes += cls.calculate_scaling_factor_size_bytes(kv_elements, 16, DataType.FP8)
+        elif model_config.quant_config and model_config.quant_config.quant_mode.has_fp8_kv_cache():
+            kv_dtype = DataType.FP8
+            kv_bytes = get_size_in_bytes(kv_elements, DataType.FP8)
         else:
+            kv_dtype = DataType.BF16
             kv_bytes = get_size_in_bytes(kv_elements, DataType.BF16)
         idx_bpt = index_key_bytes_per_token(
             index_dim,
+            kv_dtype=kv_dtype,
             tokens_per_block=tokens_per_block,
             is_disagg=bool(kwargs.get("is_disagg", False)),
         )
@@ -783,6 +811,35 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             page_shape=[heads, self.tokens_per_block, dim // 16],
         )
         return data, scales
+
+    def get_fp8_kv_buffers(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """E4M3 K and V views in HND order, indexed by lifecycle slot.
+
+        The FP32 scales of each token live in its INDEX_KEY page (`get_fp8_index_page`).
+        """
+        if self.dtype != DataType.FP8:
+            raise ValueError("FP8 K/V views require an FP8 KV cache")
+        local = self.layer_offsets[layer_idx]
+        heads = self.num_kv_heads_per_layer[local]
+        dim = self.head_dim_per_layer[local]
+        kv = self._get_view_by_role_and_layer(
+            layer_idx,
+            (Role.KEY, Role.VALUE),
+            dtype=torch.float8_e4m3fn,
+            page_shape=[heads, self.tokens_per_block, dim],
+        )
+        return kv[:, 0], kv[:, 1]
+
+    def get_fp8_index_page(self, layer_idx: int) -> torch.Tensor | None:
+        """The packed INDEX_KEY pages of an FP8 cache, indexed by lifecycle slot.
+
+        The view is uint8 `[slots, tokens_per_block, 1, index_dim + FP8_INDEX_SCALE_BYTES]`,
+        which counts the bytes of a page. The family kernels that write and read the pages
+        define how the bytes inside a page are laid out. None when the layer has no index keys.
+        """
+        if self.dtype != DataType.FP8:
+            raise ValueError("Packed FP8 index pages require an FP8 KV cache")
+        return self.get_index_k_buffer(layer_idx, head_dim=self._index_key_bpt, dtype=torch.uint8)
 
     def _extra_buffers_per_layer(self, *, tokens_per_block: int) -> dict[int, list[BufferConfig]]:
         if not self.index_key_dim:

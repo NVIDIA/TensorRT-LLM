@@ -762,7 +762,9 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.modeling import (
         Mxfp8Sm90Decoder,
+        Mxfp8Sm90Tp4Decoder,
         ShortcutMxfp8Sm90ForCausalLM,
+        ShortcutMxfp8Sm90Tp4ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.modeling import (
         Nvfp4Decoder,
@@ -780,7 +782,12 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
         qsa_paged_sparse_gqa_nvfp4_sm90,
     )
 
-    hopper_decoders = (ShortcutBf16Sm90ForCausalLM.decoder_cls, Mxfp8Sm90Decoder, Nvfp4Sm90Decoder)
+    hopper_decoders = (
+        ShortcutBf16Sm90ForCausalLM.decoder_cls,
+        Mxfp8Sm90Decoder,
+        Mxfp8Sm90Tp4Decoder,
+        Nvfp4Sm90Decoder,
+    )
     blackwell_decoders = (ShortcutBf16ForCausalLM.decoder_cls, Mxfp8Decoder, Nvfp4Decoder)
     for cls in hopper_decoders:
         assert issubclass(cls, Sm90ShortcutDecoder)
@@ -837,6 +844,7 @@ def test_read_streams_dispatch_hopper_vs_blackwell() -> None:
     for causal_cls in (
         ShortcutBf16Sm90ForCausalLM,
         ShortcutMxfp8Sm90ForCausalLM,
+        ShortcutMxfp8Sm90Tp4ForCausalLM,
         ShortcutNvfp4Sm90ForCausalLM,
     ):
         assert causal_cls.get_model_defaults(None) == {
@@ -914,6 +922,62 @@ def _one_pass_plan(idx_mod: Any, *, nvfp4_index: bool = False, **ops: Any) -> An
 
 
 @pytest.mark.cpu_only
+def test_fp8_kv_cache_binds_the_fp8_attention_seam(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An FP8 KV cache selects the FP8 attention and index wiring, the MTP layer included."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import decoder as dec_mod
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.fp8_kv_variants_sm90 import (
+        SM90_FP8_KV_OPS_FAST,
+    )
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class Fp8Decoder(dec_mod.Sm90ShortcutDecoder):
+        # A target that declares FP8 pages binds their kernels, as the SM90 MXFP8 target does.
+        fp8_kv_ops = SM90_FP8_KV_OPS_FAST
+
+    def build(cls: type, kv_algo: QuantAlgo | None, **overrides: object) -> object:
+        cfg = _text_config(
+            mtp_use_repeated_layer=True,
+            moe_shortcut_disable_mtp=True,
+            num_nextn_predict_layers=1,
+            **overrides,
+        )
+        mc = ModelConfig(
+            pretrained_config=cfg,
+            mapping=Mapping(world_size=1, rank=0, tp_size=1),
+            spec_config=MTPDecodingConfig(max_draft_len=2),
+            quant_config=QuantConfig(kv_cache_quant_algo=kv_algo),
+        )
+        return cls(mc)
+
+    fp8 = build(Fp8Decoder, QuantAlgo.FP8)
+    assert fp8.fp8_kv and fp8._attend is dec_mod.ShortcutDecoder._attention_fp8
+    # The repeated MTP layer (index 1) shares the FP8 index state of the attention layer.
+    assert fp8.index.layers == [0, 1]
+    assert fp8.index.fp8_kv_ops is SM90_FP8_KV_OPS_FAST
+    assert not fp8.index.bf16_triton_kv and not fp8.index.nvfp4_kv
+    bf16 = build(Fp8Decoder, None)
+    assert not bf16.fp8_kv and bf16._attend is dec_mod.ShortcutDecoder._attention_bf16_triton
+    assert bf16.index.fp8_kv_ops is None and bf16.index.bf16_triton_kv
+    # The family decoders bind no FP8 kernels; routing refuses FP8 pages before them.
+    for cls in (dec_mod.ShortcutDecoder, dec_mod.Sm90ShortcutDecoder):
+        with pytest.raises(ValueError, match="binds no kernels for an FP8 KV cache"):
+            build(cls, QuantAlgo.FP8)
+    with pytest.raises(ValueError, match="requires index_topk"):
+        build(Fp8Decoder, QuantAlgo.FP8, index_topk=None)
+
+
+@pytest.mark.cpu_only
 def test_index_scores_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -> None:
     """BF16 index keys are scored by the decoder class's `index_scores_op`, `index_scores`
     unless a target binds another."""
@@ -931,6 +995,7 @@ def test_index_scores_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.modeling import (
         ShortcutMxfp8Sm90ForCausalLM,
+        ShortcutMxfp8Sm90Tp4ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.modeling import (
         ShortcutNvfp4ForCausalLM,
@@ -957,6 +1022,7 @@ def test_index_scores_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -
         (ShortcutNvfp4ForCausalLM, index_scores),
         (ShortcutBf16Sm90ForCausalLM, index_scores),
         (ShortcutMxfp8Sm90ForCausalLM, index_scores),
+        (ShortcutMxfp8Sm90Tp4ForCausalLM, index_scores),
         (ShortcutNvfp4Sm90ForCausalLM, index_scores),
     ):
         assert target.decoder_cls.index_scores_op is op, target.__name__
@@ -1038,6 +1104,7 @@ def test_index_topk_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -> 
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.modeling import (
         ShortcutMxfp8Sm90ForCausalLM,
+        ShortcutMxfp8Sm90Tp4ForCausalLM,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.modeling import (
         ShortcutNvfp4ForCausalLM,
@@ -1064,7 +1131,8 @@ def test_index_topk_op_is_a_decoder_binding(monkeypatch: pytest.MonkeyPatch) -> 
         (ShortcutMxfp8ForCausalLM, index_topk_rows),
         (ShortcutNvfp4ForCausalLM, index_topk_rows),
         (ShortcutBf16Sm90ForCausalLM, index_topk_rows),
-        (ShortcutMxfp8Sm90ForCausalLM, index_topk_rows),
+        (ShortcutMxfp8Sm90ForCausalLM, index_topk_rows_sm90),
+        (ShortcutMxfp8Sm90Tp4ForCausalLM, index_topk_rows_sm90),
         (ShortcutNvfp4Sm90ForCausalLM, index_topk_rows),
     ):
         assert target.decoder_cls.index_topk_op is op, target.__name__
@@ -1240,6 +1308,140 @@ def test_nvfp4_index_keys_keep_the_nvfp4_scores(monkeypatch: pytest.MonkeyPatch)
     selected = plan.select(0, torch.zeros(1, 64, dtype=torch.bfloat16))
     assert seen == [False]
     assert torch.equal(selected, _chosen(plan.lengths, 16))
+
+
+@pytest.mark.cpu_only
+def test_decode_plan_gives_each_request_one_row_tile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pure decode step scores the 2 to 16 verify rows of a request as one row tile, as a
+    mixed step does, and a wider request as tiles of 16 rows and the rest. A pass then holds
+    whole requests. A score buffer of fewer rows than a request gives each row a tile of its
+    own. FP8 index pages take the tiles of BF16 index keys, and their score op reads them."""
+    import sys
+
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import indexer as idx_mod
+
+    # `bind` compiles the top-k engine of the score width, which the plans do not need.
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host",
+        SimpleNamespace(warmup_prefill=lambda *args, **kwargs: None),
+    )
+    num_sms, width, num_requests, topk = 1, 4096, 7, 16
+
+    class _Manager:
+        mixed_precision_max_seq_len = width
+
+    manager = _Manager()
+    md = SimpleNamespace(
+        kv_cache_manager=manager,
+        max_num_sequences=num_requests,
+        # Requests of up to 17 verify rows.
+        max_total_draft_tokens=16,
+        max_seq_len=width,
+        num_seqs=num_requests,
+        kv_lens_cuda_runtime=torch.arange(100, 100 + num_requests, dtype=torch.int32),
+        kv_cache_block_offsets=torch.zeros((1, num_requests, 2, 1), dtype=torch.int32),
+    )
+    layout = SimpleNamespace(
+        pool=0,
+        slot_scale=2,
+        nvfp4_index=False,
+        nvfp4_planes={},
+        bf16_planes={},
+        views={0: torch.zeros(1, 32, 1, 80, dtype=torch.uint8)},
+    )
+
+    def decode_plan(score_rows: int, verify_width: int, **switches: Any) -> idx_mod.IndexPlan:
+        """The decode plan of a step over a score buffer of `score_rows` rows."""
+        monkeypatch.setattr(idx_mod, "_DECODE_SCORE_BYTES", 4 * width * score_rows)
+        state = idx_mod.IndexState(topk, [0], num_sms, index_dim=64, **switches)
+        state.bind(md, torch.device("cpu"))
+        assert state._buffers.logits.shape == (score_rows, width)
+        state._layouts[manager] = layout
+        return state.decode_plan(md, num_requests * verify_width)
+
+    def passes(index_plan: idx_mod.IndexPlan) -> list[dict]:
+        """The fields of each pass, with its tile tensors as lists."""
+        return [
+            dict(
+                start=p.start,
+                end=p.end,
+                tile_starts=p.tile_starts.tolist(),
+                tile_sizes=p.tile_sizes.tolist(),
+                splits=p.splits,
+                width=p.width,
+                block_m=p.block_m,
+                is_decode=p.is_decode,
+            )
+            for p in index_plan.passes
+        ]
+
+    def expected(score_rows: int, verify_width: int) -> list[dict]:
+        """Passes of whole requests in tiles of at most 16 rows, or of one-row tiles when the
+        score buffer holds fewer rows than a request."""
+        request_rows = verify_width if verify_width <= score_rows else 1
+        rows_per_pass = score_rows - score_rows % request_rows
+        rows = num_requests * verify_width
+        want = []
+        for start in range(0, rows, rows_per_pass):
+            end = min(rows, start + rows_per_pass)
+            tiles = [
+                (first + sub, min(16, request_rows - sub))
+                for first in range(0, end - start, request_rows)
+                for sub in range(0, request_rows, 16)
+            ]
+            want.append(
+                dict(
+                    start=start,
+                    end=end,
+                    tile_starts=[first for first, _ in tiles],
+                    tile_sizes=[size for _, size in tiles],
+                    splits=min(-(-32 * num_sms // len(tiles)), -(-width // 64)),
+                    width=width,
+                    block_m=16,
+                    is_decode=True,
+                )
+            )
+        return want
+
+    scored = []
+
+    def score(*args: Any) -> torch.Tensor:
+        """The FP8 index-score op: records the tiles, rows and block_m of each pass."""
+        tile_row0, tile_rows, logits, _, block_m = args[6:11]
+        scored.append((tile_row0.tolist(), tile_rows.tolist(), block_m, logits.shape[0]))
+        return logits.copy_(_pass_logits(logits))
+
+    def keep(logits: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        return out.copy_(_chosen(lengths, out.shape[1]))
+
+    fp8_ops = idx_mod.Fp8KvOps(None, None, score, None)
+    # A buffer of 12 rows holds no request of 16 rows, and one of 40 rows holds two of 17.
+    for score_rows in (12, 40):
+        for verify_width in (1, 5, 7, 16, 17):
+            case = dict(score_rows=score_rows, verify_width=verify_width)
+            want = expected(score_rows, verify_width)
+            fp8 = decode_plan(score_rows, verify_width, fp8_kv_ops=fp8_ops, index_topk_op=keep)
+            assert passes(fp8) == want, case
+            # BF16 index keys, with and without the BF16 Triton KV pages, take the same tiles.
+            for switches in ({}, {"bf16_triton_kv": True}):
+                bf16_keys = decode_plan(score_rows, verify_width, **switches)
+                assert passes(bf16_keys) == want, (case, switches)
+                assert torch.equal(bf16_keys.requests, fp8.requests), (case, switches)
+                assert torch.equal(bf16_keys.positions, fp8.positions), (case, switches)
+            # Every pass reads a prefix of one pair of int32 tile tensors.
+            assert len({p.tile_starts.data_ptr() for p in fp8.passes}) == 1, case
+            assert len({p.tile_sizes.data_ptr() for p in fp8.passes}) == 1, case
+            for p in fp8.passes:
+                assert p.tile_starts.dtype == p.tile_sizes.dtype == torch.int32, case
+            # The FP8 index-score op scores every pass on its tiles, at the decode block_m.
+            scored.clear()
+            rows = num_requests * verify_width
+            selected = fp8.select(0, torch.zeros(rows, 64, dtype=torch.bfloat16))
+            assert scored == [
+                (p["tile_starts"], p["tile_sizes"], 16, p["end"] - p["start"]) for p in want
+            ], case
+            assert torch.equal(selected, _chosen(fp8.lengths, topk)), case
 
 
 @pytest.mark.cpu_only

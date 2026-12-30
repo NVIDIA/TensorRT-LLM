@@ -27,6 +27,7 @@ def _decoders() -> tuple[tuple[type, ...], tuple[type, ...]]:
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.mxfp8__sm_90__default.modeling import (
         Mxfp8Sm90Decoder,
+        Mxfp8Sm90Tp4Decoder,
     )
     from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.nvfp4__sm_10x__default.modeling import (
         Nvfp4Decoder,
@@ -37,7 +38,12 @@ def _decoders() -> tuple[tuple[type, ...], tuple[type, ...]]:
 
     family = (ShortcutDecoder, Sm90ShortcutDecoder)
     blackwell = (ShortcutBf16ForCausalLM.decoder_cls, Mxfp8Decoder, Nvfp4Decoder)
-    hopper = (ShortcutBf16Sm90ForCausalLM.decoder_cls, Mxfp8Sm90Decoder, Nvfp4Sm90Decoder)
+    hopper = (
+        ShortcutBf16Sm90ForCausalLM.decoder_cls,
+        Mxfp8Sm90Decoder,
+        Mxfp8Sm90Tp4Decoder,
+        Nvfp4Sm90Decoder,
+    )
     return (*family, *blackwell), hopper
 
 
@@ -57,10 +63,14 @@ def test_decoders_bind_the_pytorch_layout_unless_a_target_opts_in() -> None:
         gdp_prefill_pack = gdp_pack
 
     others, hopper = _decoders()
+    bf16_sm90, mxfp8_sm90, mxfp8_sm90_tp4, nvfp4_sm90 = hopper
     # gdp_mixer reads the binding off the decoder instance. Each routed target binds exactly this
     # layout; an SM90 target that opts in to the SM90 copy kernel changes its own entry.
-    for cls in (*others, *hopper):
+    for cls in (*others, bf16_sm90, mxfp8_sm90, nvfp4_sm90):
         assert object.__new__(cls).gdp_prefill_pack is pack_substeps, cls.__name__
+    # The TP4 decoder of the SM90 MXFP8 target opts in to the SM90 copy kernel, with its chunked
+    # recurrence.
+    assert object.__new__(mxfp8_sm90_tp4).gdp_prefill_pack is gdp_pack
     assert object.__new__(OptedIn).gdp_prefill_pack is gdp_pack
 
 

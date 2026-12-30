@@ -44,12 +44,13 @@ from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
+from tensorrt_llm.quantization.mode import QuantAlgo
 
 from . import archs
 from .attention_metadata import attention_step_args
 from .gdp import GdpStep, _verify_conv, gdp_mixer, pack_substeps, prepare_gdp_step
 from .gdp_replay import prepare_replay_weights
-from .indexer import IndexPlan, IndexState
+from .indexer import Fp8KvOps, IndexPlan, IndexState
 from .kernels.dense.rms_norm import supports_row_rms_norm
 from .kernels.dense.wide_residual import supports_wide_residual_reads
 from .kernels.moe.router import supports_fused_router
@@ -374,6 +375,8 @@ class ShortcutDecoder(DecoderModel):
     bf16_triton_kv = False
     nvfp4_kv_store = qsa_paged_kv_store_nvfp4
     nvfp4_sparse_gqa = qsa_paged_sparse_gqa_nvfp4
+    #: The kernels of FP8 KV pages, or None when the decoder cannot run an FP8 KV cache.
+    fp8_kv_ops: ClassVar[Fp8KvOps | None] = None
     #: Scores the BF16 index keys of a score pass, with the arguments and result of
     #: `index_scores`. Each score pass of an index plan calls it, and a plan without a score pass
     #: does not. NVFP4 index keys take `index_scores_nvfp4`. A target can bind a faster op of
@@ -450,9 +453,19 @@ class ShortcutDecoder(DecoderModel):
             if self.deterministic_allreduce
             else self._allreduce
         )
+        quant_config = model_config.quant_config
+        self.fp8_kv = quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache()
+        if self.fp8_kv and self.fp8_kv_ops is None:
+            raise ValueError(f"{type(self).__name__} binds no kernels for an FP8 KV cache.")
+        if self.fp8_kv and cfg.index_topk is None:
+            raise ValueError(
+                "An FP8 KV cache keeps its scales in the index-key pages and requires index_topk."
+            )
         self._attend = (
             self._attention_nvfp4
             if self.nvfp4_kv
+            else self._attention_fp8
+            if self.fp8_kv
             else self._attention_bf16_triton
             if (self.bf16_triton_kv and cfg.index_topk is not None)
             else self._attention_bf16
@@ -639,6 +652,7 @@ class ShortcutDecoder(DecoderModel):
                 bf16_triton_kv=self.bf16_triton_kv,
                 nvfp4_kv_store=self.nvfp4_kv_store,
                 nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,
+                fp8_kv_ops=self.fp8_kv_ops if self.fp8_kv else None,
                 index_scores_op=self.index_scores_op,
                 index_topk_op=self.index_topk_op,
             )
@@ -1340,6 +1354,22 @@ class ShortcutDecoder(DecoderModel):
             plan_o=p.get("plan_o") if return_quantized else None,
             return_quantized=True,
         )
+
+    @staticmethod
+    def _attention_fp8(
+        local_layer: int,
+        p: dict[str, Any],
+        qkv: torch.Tensor,
+        iq: torch.Tensor | None,
+        step: dict[str, Any],
+        md: Any,
+        plan: IndexPlan,
+        layer: int,
+        *,
+        return_quantized: bool = True,
+    ) -> tuple[torch.Tensor, None]:
+        del return_quantized
+        return plan.attend_fp8(layer, qkv, iq), None
 
     @staticmethod
     def _attention_bf16_triton(
@@ -2597,9 +2627,61 @@ class FixedRowsLogitsProcessor(LogitsProcessor):
         return logits if keep_lm_head_dtype else widen_logits_to_fp32(logits)
 
 
+# The CELLS of the FP8 KV ops certify these page sizes.
+_FP8_KV_TOKENS_PER_BLOCK = frozenset({16, 32, 64})
+
+
 class ShortcutForCausalLM(DecoderModelForCausalLM):
     step_targets = (PrefillTarget, DecodeTarget)
     resets_recurrent_state_in_context = True
+    #: The quantized KV page formats this target serves, apart from the NVFP4 pages of the
+    #: mixed-precision checkpoint, which the family routing admits. A target that declares FP8
+    #: pages binds their kernels on its decoder (`ShortcutDecoder.fp8_kv_ops`).
+    kv_cache_quant_algos: ClassVar[frozenset[QuantAlgo]] = frozenset()
+
+    @classmethod
+    def cache_format_refusal(
+        cls,
+        kv_quant: QuantAlgo | None,
+        cache: Any,
+        *,
+        mapping: Any,
+        spec: Any,
+        deterministic: bool,
+    ) -> str | None:
+        """Return why this target cannot serve the KV cache format, or None when it can.
+
+        Routing calls this before any weight loads, after the family checks, on the text
+        class of the routed target. A target that declares FP8 pages can refuse the
+        deployments that its accuracy evidence does not cover, by layout (`mapping`), by
+        speculative decoding (`spec`) or under FORCE_DETERMINISTIC=1 (`deterministic`).
+
+        Args:
+            kv_quant: The KV algorithm the engine runs (`engine_kv_cache_quant_algo`); None
+                for a BF16 KV cache.
+            cache: The `kv_cache_config` of the deployment.
+            mapping: The `Mapping` of the deployment.
+            spec: The speculative-decoding config of the deployment, or None.
+            deterministic: Whether FORCE_DETERMINISTIC=1 requires batch-invariant kernels.
+        """
+        if kv_quant != QuantAlgo.FP8:
+            return None
+        if QuantAlgo.FP8 not in cls.kv_cache_quant_algos:
+            return (
+                "Quantized KV with FP8 pages requires a target that declares them; "
+                f"{cls.__name__} does not."
+            )
+        decoder = getattr(cls, "decoder_cls", None)
+        if decoder is not None and decoder.fp8_kv_ops is None:
+            return (
+                f"Quantized KV with FP8 pages requires FP8 kernels; {decoder.__name__} binds none."
+            )
+        if cache.tokens_per_block not in _FP8_KV_TOKENS_PER_BLOCK:
+            return (
+                "Quantized KV with FP8 pages requires kv_cache_config.tokens_per_block of "
+                f"16, 32 or 64, not {cache.tokens_per_block}."
+            )
+        return None
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: Any = None) -> str:

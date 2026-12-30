@@ -539,6 +539,9 @@ nemotron_shortcut/nvfp4:
 nemotron_shortcut/mxfp8:
   - quant_algo: MXFP8
     accuracy: 93.33
+  - quant_algo: MXFP8
+    spec_dec_algo: MTP
+    accuracy: 93.21
 google/gemma-4-26B-A4B-it:
   - accuracy: 90.83
 google/gemma-3n-E2B-it:

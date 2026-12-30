@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import functools
 import os
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -121,7 +123,38 @@ def _draft_len_schedule_can_diverge(spec: Any, max_batch_size: int | None) -> bo
     return len(reachable) > 1
 
 
+def _refuse_unserved_cache_formats(
+    route_target: Callable[[Any, Any, tuple[int, int]], type],
+) -> Callable[[Any, Any, tuple[int, int]], type]:
+    """Check the KV cache format against the target that `route_target` selects.
+
+    The family checks in `route_target` admit FP8 KV pages. The selected target then decides
+    through `cache_format_refusal`, which a multimodal composite reads from its text class. A
+    decorator keeps the returns in `route`: CI test selection and the native loader read the
+    targets from the returns of the `@routes` function.
+    """
+
+    @functools.wraps(route_target)
+    def route_checked(
+        model_config: Any, llm_args: Any, compute_capability: tuple[int, int]
+    ) -> type:
+        target = route_target(model_config, llm_args, compute_capability)
+        refusal = getattr(target, "llm_class", target).cache_format_refusal(
+            engine_kv_cache_quant_algo(model_config, llm_args),
+            llm_args.kv_cache_config,
+            mapping=model_config.mapping,
+            spec=model_config.spec_config,
+            deterministic=os.getenv("FORCE_DETERMINISTIC", "0") == "1",
+        )
+        if refusal is not None:
+            raise NoTarget(refusal)
+        return target
+
+    return route_checked
+
+
 @routes(NemotronShortcutTextConfig.causal_lm_architecture, has_builtin=False)
+@_refuse_unserved_cache_formats
 def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int]) -> type:
     from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
 
@@ -226,12 +259,15 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                 f"on SM107 parts with less than {min_gib} GiB of memory."
             )
     kv_quant = engine_kv_cache_quant_algo(model_config, llm_args)
+    # FP8 pages keep their scales in the index-key pages; the routed target must declare them.
     if kv_quant is not None and (
-        kv_quant != QuantAlgo.NVFP4 or quant != QuantAlgo.MIXED_PRECISION or cfg.index_topk is None
+        kv_quant not in (QuantAlgo.NVFP4, QuantAlgo.FP8)
+        or (kv_quant == QuantAlgo.NVFP4 and quant != QuantAlgo.MIXED_PRECISION)
+        or cfg.index_topk is None
     ):
         raise NoTarget(
-            "Quantized KV requires the mixed-precision checkpoint with sparse attention "
-            "and NVFP4 pages."
+            "Quantized KV requires sparse attention and either NVFP4 pages with the "
+            "mixed-precision checkpoint or FP8 pages on a target that declares them."
         )
     cache = llm_args.kv_cache_config
     if cfg.index_topk is not None:
@@ -641,20 +677,33 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         if compute_capability == (9, 0):
             if layout not in _SM90_QUANTIZED_LAYOUTS:
                 raise NoTarget(f"Unsupported MXFP8 text decoder mapping: {layout}.")
+            from .mxfp8__sm_90__default.modeling import (
+                ShortcutMxfp8Sm90ForCausalLM,
+                ShortcutMxfp8Sm90Tp4ForCausalLM,
+            )
             from .mxfp8__sm_90__default.weights import plan_weights
 
+            # The ModelCore declares the deployments of its W8A8 recipe, FP8 KV pages and
+            # chunked GDP prefill. It refuses a request for the recipe or for FP8 pages on other
+            # deployments, and names each condition that they miss. The weight plan takes the
+            # recipe of the decoder they get.
             try:
-                plan_weights(model_config)
+                tp4 = ShortcutMxfp8Sm90Tp4ForCausalLM.admits(model_config, llm_args)
+                served = ShortcutMxfp8Sm90Tp4ForCausalLM if tp4 else ShortcutMxfp8Sm90ForCausalLM
+                plan_weights(model_config, served.decoder_cls.w8a8_recipe)
             except ValueError as error:
                 raise NoTarget(str(error)) from error
             if media:
                 from .mxfp8__sm_90__default.multimodal import (
                     ShortcutMxfp8Sm90ForConditionalGenerationV2,
+                    ShortcutMxfp8Sm90Tp4ForConditionalGenerationV2,
                 )
 
+                if tp4:
+                    return ShortcutMxfp8Sm90Tp4ForConditionalGenerationV2
                 return ShortcutMxfp8Sm90ForConditionalGenerationV2
-            from .mxfp8__sm_90__default.modeling import ShortcutMxfp8Sm90ForCausalLM
-
+            if tp4:
+                return ShortcutMxfp8Sm90Tp4ForCausalLM
             return ShortcutMxfp8Sm90ForCausalLM
         if layout not in _QUANTIZED_LAYOUTS or mapping.world_size == 1:
             raise NoTarget(f"Unsupported MXFP8 text decoder mapping: {layout}.")

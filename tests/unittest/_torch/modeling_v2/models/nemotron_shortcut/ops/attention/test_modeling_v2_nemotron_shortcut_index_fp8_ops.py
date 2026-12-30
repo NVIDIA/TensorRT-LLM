@@ -25,6 +25,11 @@ The persistent kernel's contract is the split kernel's bits, so on normal data, 
 round, the cells that ask for it are also compared bitwise with the split kernel and with a
 second run of their own. A CPU test checks that both entries reject row and tile vectors that
 their kernels would misread.
+
+A pure decode step scores the verify rows of a request as one row tile, or as tiles of 16 rows
+and the rest when the request has more (`IndexState.decode_plan`). The request-tile cells score
+normal data with one row per tile and with these tiles, and compare every bit of the two scores
+and of their top-k selections.
 """
 
 from __future__ import annotations
@@ -42,9 +47,12 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.inde
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_scores_fp8 import (
     index_scores_fp8,
 )
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_topk_rows import (
+    index_topk_rows,
+)
 
 __extra_import_path__ = ["../../../.."]
-from _validating import certifying  # noqa: E402,F401
+from _validating import certifying, validating  # noqa: E402,F401
 
 requires_sm90 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
@@ -302,6 +310,123 @@ def test_persistent_scores_are_the_split_kernel_bits(cell: Cell) -> None:
     again = torch.full_like(logits, SENTINEL)
     index_scores_fp8(*args[:8], again, *args[9:], **bindings)
     assert torch.equal(_bits(again), _bits(logits))
+
+
+#: Rows of a decode row tile: the `block_m` of a decode pass and the most rows of a request tile.
+DECODE_ROWS = 16
+#: Keys a row keeps in the request-tile test. A row of at most this many keys keeps its prefix.
+TOPK = 64
+#: Histories of the request-tile cells. They include short ones and ones at the edges of pages,
+#: of 64- and 128-key tiles and of 1024-key chunks.
+EDGES = (0, 1, 3, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 4095, 4096)
+
+
+def _verify_step(rows: int, past: tuple[int, ...], **spec: object) -> dict:
+    """A pure decode step in which each request brings `rows` verify rows after `past` tokens."""
+    return dict(spec, rows=(rows,) * len(past), past=past)
+
+
+#: Pure decode steps of MTP verify rows. The test scores each with one row per tile and with the
+#: request tiles of `IndexState.decode_plan`, at the splits that the plan gives each layout. The
+#: rows of a request in `idle` have length zero.
+REQUEST_TILE_CELLS = (
+    Cell(
+        why="seven verify rows per request at page, tile and chunk edges, split kernel",
+        spec=_verify_step(7, (*EDGES, 700), tpb=32, idle=(len(EDGES),)),
+    ),
+    Cell(
+        why="five verify rows per request at page, tile and chunk edges, persistent kernel",
+        spec=_verify_step(5, (*EDGES, 700), tpb=32, idle=(len(EDGES),), persist=True),
+    ),
+    Cell(
+        why="five verify rows per request in 16-token pages keep the 64-key split kernel",
+        spec=_verify_step(5, EDGES, tpb=16, persist=True),
+    ),
+    Cell(
+        why="seven verify rows per request in 64-token pages keep the 64-key split kernel",
+        spec=_verify_step(7, EDGES, tpb=64, persist=True),
+    ),
+    # With 132 SMs, the persistent kernel runs 4 * 132 = 528 programs. It keeps chunks of 8 key
+    # tiles while tiles * ceil(key_tiles / 8) >= 528. The longest row has 20005 keys, so
+    # key_tiles = ceil(20005 / 128) = 157. The 150 row tiles give 150 * 20 = 3000, and the 30
+    # request tiles give 30 * 20 = 600. The request tiles need at least 137 key tiles, which is
+    # 17409 keys, and fewer on a GPU with fewer SMs. The row tiles take MAX_TILES = 256, and the
+    # request tiles take MAX_TILES = 32.
+    Cell(
+        why="30 requests: 150 row tiles take 256 MAX_TILES, both layouts keep 8-tile chunks",
+        spec=_verify_step(5, (20000, *EDGES, *EDGES[:12]), tpb=32, persist=True),
+    ),
+    Cell(
+        why="60 requests: 300 row tiles keep the split kernel, 60 request tiles persist",
+        spec=_verify_step(5, (*(EDGES * 3), *EDGES[:9]), tpb=32, persist=True),
+    ),
+    Cell(
+        why="sixteen verify rows fill a row tile, E4M3 query",
+        spec=_verify_step(
+            16, (0, 31, 112, 113, 1008, 1009, 4080, 4081), tpb=32, q_fp8=True, persist=True
+        ),
+    ),
+    # The decode plan cuts a request of more than 16 rows into tiles of 16 rows and the rest:
+    # the 8 requests give 160 row tiles and 16 request tiles, and both layouts persist.
+    Cell(
+        why="twenty verify rows take a 16-row tile and a 4-row tile, persistent kernel",
+        spec=_verify_step(20, (0, 31, 112, 113, 1008, 1009, 4080, 4081), tpb=32, persist=True),
+    ),
+)
+
+
+def _decode_step(spec: dict, gen: torch.Generator) -> tuple[torch.Tensor, ...]:
+    """The query, pages, K offsets, rows and lengths of a cell, with normal keys and queries."""
+    requests, positions, offsets, wide = _step(spec, gen)
+    page = _pages(wide, spec["tpb"])
+    keys = torch.randn(fp8_page_keys(page).shape, generator=gen, device=DEV)
+    fp8_page_keys(page).copy_(keys.to(torch.float8_e4m3fn))
+    scales = torch.rand(fp8_page_scales(page).shape, generator=gen, device=DEV)
+    fp8_page_scales(page).copy_(0.01 + scales)
+    q = torch.randn(requests.numel(), DIM, generator=gen, device=DEV).to(DTYPE)
+    return q, page, offsets[:, 0], requests, _lengths(spec, requests, positions)
+
+
+@requires_sm90
+@pytest.mark.parametrize("cell", REQUEST_TILE_CELLS, ids=_why)
+def test_request_tiles_are_the_row_tile_bits(cell: Cell) -> None:
+    spec = cell.spec
+    q, page, k_offsets, requests, lengths = _decode_step(spec, _generator(cell))
+    rows, width = requests.numel(), int(lengths.max())
+    sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    scores, selections = [], []
+    with validating(index_scores_fp8, index_topk_rows):
+        # One row per tile, then the request tiles: runs of at most 16 rows of one request.
+        for rows_per_tile in (1, DECODE_ROWS):
+            tile_row0, tile_rows = _row_tiles(spec["rows"], rows_per_tile)
+            splits = min(-(-32 * sms // tile_row0.numel()), -(-width // 64))
+            logits = torch.full((rows, -(-width // 4) * 4), SENTINEL, device=DEV)[:, :width]
+            index_scores_fp8(
+                q,
+                page,
+                k_offsets,
+                SLOT_SCALE,
+                requests,
+                lengths,
+                tile_row0,
+                tile_rows,
+                logits,
+                splits,
+                DECODE_ROWS,
+                **_bindings(spec),
+            )
+            indices = torch.full((rows, TOPK), -1, dtype=torch.int32, device=DEV)
+            index_topk_rows(logits, lengths, indices)
+            scores.append(logits)
+            selections.append(indices)
+    by_row, by_request = scores
+    # Every bit, so that -0.0 differs from +0.0, and the pre-fill at and past each length.
+    assert torch.equal(_bits(by_request), _bits(by_row))
+    scored = torch.arange(width, device=DEV) < lengths[:, None]
+    assert bool((by_row[scored] != SENTINEL).all()) and bool((by_row[~scored] == SENTINEL).all())
+    # Rows longer than TOPK select their keys, and shorter rows keep their whole prefix.
+    assert bool((lengths > TOPK).any()) and bool(((lengths > 0) & (lengths <= TOPK)).any())
+    assert torch.equal(selections[1], selections[0])
 
 
 @pytest.mark.cpu_only
