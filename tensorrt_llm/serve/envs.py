@@ -698,7 +698,7 @@ _DEPLOY: tuple[EnvVar, ...] = (
         default="unset",
         description=(
             "Absolute path to the supervised Rust frontend executable used when "
-            "--frontend_backend=rust is selected without an explicit ':path' suffix."
+            "--frontend=rust is selected without an explicit ':path' suffix."
         ),
     ),
 )

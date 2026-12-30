@@ -14,7 +14,7 @@
 # limitations under the License.
 """Launcher bridge from ``trtllm-serve`` CLI to the stdlib-only supervisor.
 
-Imported ONLY when ``--frontend_backend != "legacy"``. Keeps all CLI validation,
+Imported ONLY when ``--frontend != "legacy"``. Keeps all CLI validation,
 configuration serialization, and ``os.execv`` handoff out of ``commands/serve.py``.
 """
 
@@ -50,11 +50,7 @@ from tensorrt_llm.serve._supervised.proc_manager import (
     _STRIPPED_FRONTEND_ENV_PREFIXES,
     SupervisorSpec,
 )
-from tensorrt_llm.serve._supervised.protocol import (
-    FrontendBackendSpec,
-    parse_frontend_backend,
-    write_json_fd,
-)
+from tensorrt_llm.serve._supervised.protocol import FrontendSpec, parse_frontend, write_json_fd
 
 _SUPERVISOR_SCRIPT = str((Path(__file__).resolve().parent / "_supervisor_main.py"))
 
@@ -67,10 +63,10 @@ _SUPERVISOR_FORBIDDEN_OVERRIDE_KEYS: frozenset[str] = frozenset(
 )
 
 
-def resolve_frontend_backend(raw: str) -> FrontendBackendSpec:
-    """Resolve ``--frontend_backend`` reading ``TLLM_SERVE_FRONTEND_BIN`` via ``serve/envs.py``."""
+def resolve_frontend(raw: str) -> FrontendSpec:
+    """Resolve ``--frontend`` reading ``TLLM_SERVE_FRONTEND_BIN`` via ``serve/envs.py``."""
     try:
-        return parse_frontend_backend(raw, env_bin=envs.TLLM_SERVE_FRONTEND_BIN)
+        return parse_frontend(raw, env_bin=envs.TLLM_SERVE_FRONTEND_BIN)
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
 
@@ -104,7 +100,7 @@ def _has_enabled_sleep_config(llm_args: dict[str, Any]) -> bool:
 
 
 def validate_supervised_launch(
-    spec: FrontendBackendSpec,
+    spec: FrontendSpec,
     *,
     llm_args: dict[str, Any],
     explicit_frontends_requested: bool,
@@ -130,18 +126,17 @@ def validate_supervised_launch(
     """
     if grpc:
         raise click.UsageError(
-            "--frontend_backend is only supported for the OpenAI HTTP server, not --grpc."
+            "--frontend is only supported for the OpenAI HTTP server, not --grpc."
         )
     if is_visual_gen:
-        raise click.UsageError("--frontend_backend is not supported by the VisualGen server.")
+        raise click.UsageError("--frontend is not supported by the VisualGen server.")
     if (
         enable_sleep_mode
         or enable_checkpoint_mode
         or (engine_endpoint is None and _has_enabled_sleep_config(llm_args))
     ):
         raise click.UsageError(
-            "--frontend_backend is not yet supported with sleep/checkpoint mode; "
-            "use --frontend_backend=legacy."
+            "--frontend is not yet supported with sleep/checkpoint mode; use --frontend=legacy."
         )
     if (
         server_role is not None
@@ -153,7 +148,7 @@ def validate_supervised_launch(
         raise click.UsageError(
             "Disaggregated worker roles (including TRTLLM_DISAGG_ROLE), service-discovery "
             "registration, and internal_disagg_auth_key are not yet supported by "
-            "--frontend_backend in Mode 1/Mode 4; use --frontend_backend=legacy."
+            "--frontend in Mode 1/Mode 4; use --frontend=legacy."
         )
 
     env_overrides = llm_args.get("env_overrides")
@@ -170,7 +165,7 @@ def validate_supervised_launch(
         if forbidden_env:
             raise click.UsageError(
                 "env_overrides cannot set supervisor-managed or MPI launcher variables in "
-                f"--frontend_backend mode: {', '.join(forbidden_env)}"
+                f"--frontend mode: {', '.join(forbidden_env)}"
             )
 
     if not isinstance(port, int) or isinstance(port, bool) or port < 0 or port > 65535:
@@ -182,35 +177,35 @@ def validate_supervised_launch(
     backend = llm_args.get("backend")
     if backend not in (None, "pytorch"):
         raise click.UsageError(
-            f"--frontend_backend only supports the PyTorch backend, got backend={backend!r}."
+            f"--frontend only supports the PyTorch backend, got backend={backend!r}."
         )
     if llm_args.get("encode_only") or llm_args.get("mm_encoder_only"):
         raise click.UsageError(
-            "--frontend_backend does not support encoder-only servers; use --frontend_backend=legacy."
+            "--frontend does not support encoder-only servers; use --frontend=legacy."
         )
 
     num_postproc = llm_args.get("num_postprocess_workers", 0)
     if isinstance(num_postproc, bool) or not isinstance(num_postproc, int) or num_postproc != 0:
         raise click.UsageError(
-            "--frontend_backend requires num_postprocess_workers=0 because supervised "
+            "--frontend requires num_postprocess_workers=0 because supervised "
             f"frontends run postprocessing outside the engine (got {num_postproc!r})."
         )
 
     if get_spawn_proxy_process_env():
         raise click.UsageError(
             "External MPI launcher (trtllm-llmapi-launch / TLLM_SPAWN_PROXY_PROCESS=1) "
-            "is not yet supported by --frontend_backend; use --frontend_backend=legacy."
+            "is not yet supported by --frontend; use --frontend=legacy."
         )
 
     orch = llm_args.get("orchestrator_type")
     if engine_endpoint is None:
         if orch is not None:
             raise click.UsageError(
-                f"--frontend_backend does not support orchestrator_type={orch!r} in local mode."
+                f"--frontend does not support orchestrator_type={orch!r} in local mode."
             )
         if mpi_disabled():
             raise click.UsageError(
-                "--frontend_backend local mode requires MPI (TLLM_DISABLE_MPI=1 selects Ray)."
+                "--frontend local mode requires MPI (TLLM_DISABLE_MPI=1 selects Ray)."
             )
 
     world_size = (
@@ -223,7 +218,7 @@ def validate_supervised_launch(
     ):
         raise click.UsageError(
             "External MPI launches (mpirun/srun) are not yet supported by "
-            "--frontend_backend; use --frontend_backend=legacy."
+            "--frontend; use --frontend=legacy."
         )
 
     raw_frontends = llm_args.get("num_serve_frontends", 1)
@@ -244,22 +239,18 @@ def validate_supervised_launch(
     if spec.kind == "rust":
         if middleware:
             raise click.UsageError(
-                "--middleware is not supported by --frontend_backend=rust; "
+                "--middleware is not supported by --frontend=rust; "
                 "refusing to start without configured middleware."
             )
         if effective_custom_tokenizer:
-            raise click.UsageError("custom_tokenizer is not supported by --frontend_backend=rust.")
+            raise click.UsageError("custom_tokenizer is not supported by --frontend=rust.")
         if effective_post_processor_hook:
-            raise click.UsageError(
-                "post_processor_hook is not supported by --frontend_backend=rust."
-            )
+            raise click.UsageError("post_processor_hook is not supported by --frontend=rust.")
         if custom_module_dirs:
-            raise click.UsageError(
-                "--custom_module_dirs is not supported by --frontend_backend=rust."
-            )
+            raise click.UsageError("--custom_module_dirs is not supported by --frontend=rust.")
         if explicit_frontends_requested and raw_frontends != 1:
             raise click.UsageError(
-                f"--frontend_backend=rust requires num_serve_frontends=1 (got {raw_frontends})."
+                f"--frontend=rust requires num_serve_frontends=1 (got {raw_frontends})."
             )
         num_frontends = 1
         updated["num_serve_frontends"] = 1
@@ -392,7 +383,7 @@ def _allocate_engine_config(
 
 
 def build_supervisor_spec(
-    spec: FrontendBackendSpec,
+    spec: FrontendSpec,
     *,
     host: str,
     port: int,

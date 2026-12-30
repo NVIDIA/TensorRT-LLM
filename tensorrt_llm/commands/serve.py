@@ -1828,11 +1828,11 @@ def _validate_parser_choice(value: str, choices: list[str],
     "Enable runtime-memory checkpointing and authenticated HTTP control endpoints.",
     status="prototype")
 @stability_option(
-    "--frontend_backend",
+    "--frontend",
     type=str,
     default="legacy",
     help=
-    "Serving frontend execution backend: 'legacy' (default, existing in-process "
+    "Serving frontend implementation: 'legacy' (default, existing in-process "
     "path), 'python' (supervised decoupled Python frontend), or 'rust' / "
     "'rust:/abs/path/to/binary' (supervised decoupled Rust frontend).",
     status="prototype")
@@ -1896,7 +1896,7 @@ def serve(
     enable_locality_domains: bool,
     enable_sleep_mode: bool,
     enable_checkpoint_mode: bool,
-    frontend_backend: str = "legacy",
+    frontend: str = "legacy",
 ) -> None:
     """Running an OpenAI API compatible server
 
@@ -1911,11 +1911,10 @@ def serve(
         engine_endpoint = read_engine_endpoint()
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
-    supervised_backend = None
-    if frontend_backend != "legacy":
-        from tensorrt_llm.serve._supervised.launcher import \
-            resolve_frontend_backend
-        supervised_backend = resolve_frontend_backend(frontend_backend)
+    supervised_frontend = None
+    if frontend != "legacy":
+        from tensorrt_llm.serve._supervised.launcher import resolve_frontend
+        supervised_frontend = resolve_frontend(frontend)
     if engine_endpoint is not None:
         conflicting = {
             "--grpc (--grpc-protocol smg)": grpc
@@ -2381,9 +2380,9 @@ def serve(
         _apply_default_checkpoint_page_cache_release(llm_args,
                                                      default_value="auto")
         if grpc:
-            if supervised_backend is not None:
+            if supervised_frontend is not None:
                 raise click.UsageError(
-                    "--frontend_backend is only supported for the OpenAI HTTP server, not --grpc"
+                    "--frontend is only supported for the OpenAI HTTP server, not --grpc"
                 )
             effective_num_serve_frontends = llm_args.get(
                 "num_serve_frontends", num_serve_frontends)
@@ -2482,13 +2481,13 @@ def serve(
                         else openengine_metrics_port,
                         subagent_affinity_auth_key=internal_disagg_auth_key)
         else:
-            if supervised_backend is not None:
+            if supervised_frontend is not None:
                 from tensorrt_llm.serve._supervised.launcher import (
                     build_supervisor_spec, exec_supervisor,
                     validate_supervised_launch)
                 num_supervised_frontends, supervised_llm_args = (
                     validate_supervised_launch(
-                        supervised_backend,
+                        supervised_frontend,
                         llm_args=llm_args,
                         explicit_frontends_requested=
                         explicit_frontends_requested,
@@ -2509,7 +2508,7 @@ def serve(
                         custom_module_dirs=custom_module_dirs,
                     ))
                 if (engine_endpoint is not None
-                        and supervised_backend.kind == "python"):
+                        and supervised_frontend.kind == "python"):
                     try:
                         import tensorrt_llm.llmapi.engine_client.grpc_proxy  # noqa: F401
                     except ImportError as error:
@@ -2521,7 +2520,7 @@ def serve(
                             "\"protobuf>=6.33.6,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
                         ) from error
                 supervisor_spec = build_supervisor_spec(
-                    supervised_backend,
+                    supervised_frontend,
                     host=host,
                     port=port,
                     llm_args=supervised_llm_args,
@@ -2600,9 +2599,9 @@ def serve(
             "--report_addr is only supported for the OpenAI HTTP server, not "
             f"the {'gRPC' if grpc else 'VisualGen'} server.")
     if is_visual_gen:
-        if supervised_backend is not None:
+        if supervised_frontend is not None:
             raise click.UsageError(
-                "--frontend_backend is not supported by the VisualGen server")
+                "--frontend is not supported by the VisualGen server")
         if grpc:
             raise click.UsageError(
                 "--grpc is not supported by the VisualGen server")

@@ -204,7 +204,7 @@ commands:
         flags:
         - "--free_gpu_memory_fraction"
         - "--kv_cache_free_gpu_memory_fraction"
-      frontend_backend:
+      frontend:
         type: str
         default: legacy
         status: prototype
@@ -212,7 +212,7 @@ commands:
         multiple: false
         is_flag: false
         flags:
-        - "--frontend_backend"
+        - "--frontend"
       generation_config:
         type: Choice(['auto', 'trtllm'])
         default: trtllm

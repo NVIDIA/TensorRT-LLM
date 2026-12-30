@@ -78,8 +78,8 @@ class ProtocolError(ValueError):
 
 
 @dataclass(frozen=True)
-class FrontendBackendSpec:
-    """Resolved value of ``--frontend_backend``."""
+class FrontendSpec:
+    """Resolved value of ``--frontend``."""
 
     kind: str  # "legacy" | "python" | "rust"
     binary_path: str | None = None
@@ -101,13 +101,13 @@ def _validate_executable_path(path: str, *, source: str) -> str:
     return path
 
 
-def parse_frontend_backend(
+def parse_frontend(
     raw: str,
     *,
     env_bin: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
-) -> FrontendBackendSpec:
-    """Parse ``--frontend_backend`` with strict validation and no silent fallback.
+) -> FrontendSpec:
+    """Parse ``--frontend`` with strict validation and no silent fallback.
 
     Resolution order for bare ``"rust"``:
       1. Explicit ``rust:<abs_path>`` (splitting on the first ``':'`` only).
@@ -116,32 +116,29 @@ def parse_frontend_backend(
       3. ``trtllm-frontend`` on ``PATH``.
     """
     if not isinstance(raw, str) or not raw:
-        raise ValueError(
-            "--frontend_backend must be 'legacy', 'python', 'rust', or 'rust:<abs_path>'."
-        )
+        raise ValueError("--frontend must be 'legacy', 'python', 'rust', or 'rust:<abs_path>'.")
     if raw == "legacy":
-        return FrontendBackendSpec(kind="legacy")
+        return FrontendSpec(kind="legacy")
     if raw == "python":
-        return FrontendBackendSpec(kind="python")
+        return FrontendSpec(kind="python")
     if raw == "rust":
         if env_bin is not None:
             resolved = _validate_executable_path(env_bin, source="TLLM_SERVE_FRONTEND_BIN")
-            return FrontendBackendSpec(kind="rust", binary_path=resolved)
+            return FrontendSpec(kind="rust", binary_path=resolved)
         found = which("trtllm-frontend")
         if not found:
             raise ValueError(
-                "--frontend_backend=rust requires 'trtllm-frontend' on PATH, "
-                "TLLM_SERVE_FRONTEND_BIN=<abs_path>, or --frontend_backend=rust:<abs_path>."
+                "--frontend=rust requires 'trtllm-frontend' on PATH, "
+                "TLLM_SERVE_FRONTEND_BIN=<abs_path>, or --frontend=rust:<abs_path>."
             )
         resolved = _validate_executable_path(found, source="PATH lookup for 'trtllm-frontend'")
-        return FrontendBackendSpec(kind="rust", binary_path=resolved)
+        return FrontendSpec(kind="rust", binary_path=resolved)
     if raw.startswith("rust:"):
         explicit = raw.split(":", 1)[1]
-        resolved = _validate_executable_path(explicit, source="--frontend_backend")
-        return FrontendBackendSpec(kind="rust", binary_path=resolved)
+        resolved = _validate_executable_path(explicit, source="--frontend")
+        return FrontendSpec(kind="rust", binary_path=resolved)
     raise ValueError(
-        f"Invalid --frontend_backend={raw!r}. Expected 'legacy', 'python', 'rust', "
-        "or 'rust:<abs_path>'."
+        f"Invalid --frontend={raw!r}. Expected 'legacy', 'python', 'rust', or 'rust:<abs_path>'."
     )
 
 

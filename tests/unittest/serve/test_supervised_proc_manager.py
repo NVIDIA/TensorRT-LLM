@@ -47,7 +47,7 @@ from tensorrt_llm.serve._supervised import engine_main
 from tensorrt_llm.serve._supervised.launcher import (
     _SUPERVISOR_SCRIPT,
     build_supervisor_spec,
-    resolve_frontend_backend,
+    resolve_frontend,
     validate_supervised_launch,
 )
 from tensorrt_llm.serve._supervised.proc_manager import ProcManager, SupervisorSpec
@@ -68,7 +68,7 @@ from tensorrt_llm.serve._supervised.protocol import (
     msg_drain,
     msg_engine_shutdown,
     msg_engine_state,
-    parse_frontend_backend,
+    parse_frontend,
     read_json_fd,
     write_json_fd,
 )
@@ -112,11 +112,11 @@ def _wait_until(predicate, *, timeout: float = 30.0, interval: float = 0.05) -> 
 
 
 # ---------------------------------------------------------------------------
-# 1. --frontend_backend parsing & precedence
+# 1. --frontend parsing & precedence
 # ---------------------------------------------------------------------------
 
 
-def test_parse_frontend_backend_valid_and_precedence(tmp_path: Path) -> None:
+def test_parse_frontend_valid_and_precedence(tmp_path: Path) -> None:
     explicit_bin = _make_executable(tmp_path / "explicit-fe")
     env_bin = _make_executable(tmp_path / "env-fe")
     path_bin = _make_executable(tmp_path / "trtllm-frontend")
@@ -124,60 +124,60 @@ def test_parse_frontend_backend_valid_and_precedence(tmp_path: Path) -> None:
     colon_dir.mkdir()
     colon_bin = _make_executable(colon_dir / "rust-fe")
 
-    assert parse_frontend_backend("legacy", env_bin="/nonexistent").kind == "legacy"
-    assert parse_frontend_backend("python", env_bin="/nonexistent").kind == "python"
+    assert parse_frontend("legacy", env_bin="/nonexistent").kind == "legacy"
+    assert parse_frontend("python", env_bin="/nonexistent").kind == "python"
 
     # Explicit rust:<path> overrides env and PATH, splitting on the first ':' only.
-    spec = parse_frontend_backend(
+    spec = parse_frontend(
         f"rust:{explicit_bin}", env_bin=str(env_bin), which=lambda _n: str(path_bin)
     )
     assert spec.kind == "rust" and spec.binary_path == str(explicit_bin)
 
-    spec_colon = parse_frontend_backend(f"rust:{colon_bin}")
+    spec_colon = parse_frontend(f"rust:{colon_bin}")
     assert spec_colon.kind == "rust" and spec_colon.binary_path == str(colon_bin)
 
     # Bare rust prefers TLLM_SERVE_FRONTEND_BIN over PATH.
-    spec_env = parse_frontend_backend("rust", env_bin=str(env_bin), which=lambda _n: str(path_bin))
+    spec_env = parse_frontend("rust", env_bin=str(env_bin), which=lambda _n: str(path_bin))
     assert spec_env.kind == "rust" and spec_env.binary_path == str(env_bin)
 
     # Bare rust falls back to PATH when env is unset.
-    spec_path = parse_frontend_backend("rust", env_bin=None, which=lambda _n: str(path_bin))
+    spec_path = parse_frontend("rust", env_bin=None, which=lambda _n: str(path_bin))
     assert spec_path.kind == "rust" and spec_path.binary_path == str(path_bin)
 
 
-def test_parse_frontend_backend_rejects_invalid_without_fallback(tmp_path: Path) -> None:
+def test_parse_frontend_rejects_invalid_without_fallback(tmp_path: Path) -> None:
     valid_path_bin = _make_executable(tmp_path / "trtllm-frontend")
     non_exec = tmp_path / "not-exec"
     non_exec.write_text("#!/bin/sh\n")
 
     for bad in ("", "go", "python:/bin/true", "rust:", "rust:relative/bin", f"rust:{tmp_path}"):
         with pytest.raises(ValueError):
-            parse_frontend_backend(bad, which=lambda _n: str(valid_path_bin))
+            parse_frontend(bad, which=lambda _n: str(valid_path_bin))
 
     with pytest.raises(ValueError, match="not executable"):
-        parse_frontend_backend(f"rust:{non_exec}")
+        parse_frontend(f"rust:{non_exec}")
 
     # Invalid TLLM_SERVE_FRONTEND_BIN must NOT silently fall back to PATH.
     for bad_env in ("", "relative/bin", str(tmp_path), str(non_exec), str(tmp_path / "missing")):
         with pytest.raises(ValueError):
-            parse_frontend_backend("rust", env_bin=bad_env, which=lambda _n: str(valid_path_bin))
+            parse_frontend("rust", env_bin=bad_env, which=lambda _n: str(valid_path_bin))
 
     # Missing on PATH and unset env raises.
     with pytest.raises(ValueError, match="trtllm-frontend"):
-        parse_frontend_backend("rust", env_bin=None, which=lambda _n: None)
+        parse_frontend("rust", env_bin=None, which=lambda _n: None)
 
 
-def test_resolve_frontend_backend_reads_envs_module(
+def test_resolve_frontend_reads_envs_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bin_path = _make_executable(tmp_path / "my-rust-fe")
     monkeypatch.setenv("TLLM_SERVE_FRONTEND_BIN", str(bin_path))
-    spec = resolve_frontend_backend("rust")
+    spec = resolve_frontend("rust")
     assert spec.kind == "rust" and spec.binary_path == str(bin_path)
 
     monkeypatch.setenv("TLLM_SERVE_FRONTEND_BIN", "relative/bad")
     with pytest.raises(click.UsageError):
-        resolve_frontend_backend("rust")
+        resolve_frontend("rust")
 
 
 # ---------------------------------------------------------------------------
@@ -1096,8 +1096,8 @@ def test_openai_server_suppress_health_sigint() -> None:
 
 def test_validate_supervised_launch_and_build_spec(tmp_path: Path) -> None:
     rust_bin = _make_executable(tmp_path / "rust-fe")
-    rust_spec = parse_frontend_backend(f"rust:{rust_bin}")
-    py_spec = parse_frontend_backend("python")
+    rust_spec = parse_frontend(f"rust:{rust_bin}")
+    py_spec = parse_frontend("python")
 
     base_args = {
         "model": "TinyLlama/TinyLlama",
@@ -1216,7 +1216,7 @@ def test_legacy_cli_default_does_not_import_supervised(tmp_path: Path) -> None:
     from tensorrt_llm.commands import serve as serve_cmd
     from tensorrt_llm.commands._serve_stability import get_option_stability
 
-    param = next(p for p in serve_cmd.serve.params if p.name == "frontend_backend")
+    param = next(p for p in serve_cmd.serve.params if p.name == "frontend")
     assert param.default == "legacy"
     assert get_option_stability(param) == "prototype"
 
@@ -1239,7 +1239,7 @@ def test_legacy_cli_default_does_not_import_supervised(tmp_path: Path) -> None:
         runner = CliRunner()
         res_help = runner.invoke(serve_cmd.serve, ["--help"])
         assert res_help.exit_code == 0, res_help.output
-        assert "--frontend_backend" in res_help.output
+        assert "--frontend" in res_help.output
 
         launched = []
         with mock.patch.object(serve_cmd, "launch_server", side_effect=lambda *a, **kw: launched.append(kw)):
@@ -1953,8 +1953,8 @@ def test_validate_supervised_launch_rejects_disagg_rust_hooks_mpi_and_bad_ports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rust_bin = _make_executable(tmp_path / "rust-fe-v2")
-    rust_spec = parse_frontend_backend(f"rust:{rust_bin}")
-    py_spec = parse_frontend_backend("python")
+    rust_spec = parse_frontend(f"rust:{rust_bin}")
+    py_spec = parse_frontend("python")
     base_args = {
         "model": "TinyLlama/TinyLlama",
         "backend": "pytorch",
@@ -2111,7 +2111,7 @@ def test_real_engine_controller_and_python_frontend_attach_contracts(tmp_path: P
     from tensorrt_llm.serve.multi_frontend import MultiFrontendServing
     from tensorrt_llm.serve.openai_server import OpenAIServer
 
-    py_spec = parse_frontend_backend("python")
+    py_spec = parse_frontend("python")
     sup_spec = build_supervisor_spec(
         py_spec,
         host="127.0.0.1",
@@ -2586,7 +2586,7 @@ def test_env_overrides_forbidden_keys_k1_affinity_and_conservative_shm_sweep(
     tmp_path: Path,
 ) -> None:
     """Block supervisor-managed env_overrides, skip K=1 affinity sockets, and gate SHM sweep."""
-    py_spec = parse_frontend_backend("python")
+    py_spec = parse_frontend("python")
 
     for bad_key, bad_val in (
         ("TRTLLM_DISAGG_ROLE", "generation"),
