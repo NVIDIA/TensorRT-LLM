@@ -3667,11 +3667,30 @@ def test_modeling_v2_dispatch_guards_rope_table_and_no_hotpath_env_reads(
     )
     caller_cos_sin = torch.ones(1024 * 64, dtype=torch.float32)
     adapter.rotary_cos_sin = caller_cos_sin
-    adapter._ensure_rope_table_size(1024)
-    assert adapter.rotary_cos_sin is caller_cos_sin
-    adapter._ensure_rope_table_size(2048)
-    assert adapter.rotary_cos_sin is not None
-    assert adapter.rotary_cos_sin.numel() >= 2048 * 64
+    rope_create_calls: list[int] = []
+
+    def _fake_create_rope_const_params(self_rp, *args, **kwargs):
+        rope_create_calls.append(self_rp.max_positions)
+        inv_freq = torch.ones(self_rp.dim // 2, dtype=torch.float32)
+        floats_per_pos = self_rp.dim * (2 if self_rp.duplicate_data else 1)
+        cos_sin = torch.ones(self_rp.max_positions * floats_per_pos, dtype=torch.float32)
+        return inv_freq, cos_sin
+
+    with monkeypatch.context() as mp:
+        mp.setattr(RopeParams, "create_rope_const_params", _fake_create_rope_const_params)
+        adapter._ensure_rope_table_size(1024)
+        assert adapter.rotary_cos_sin is caller_cos_sin
+        assert rope_create_calls == []
+        assert adapter.rope_params.max_positions == 1024
+        assert rope_params.max_positions == 512
+
+        adapter._ensure_rope_table_size(2048)
+        assert rope_create_calls == [2048]
+        assert adapter.rope_params.max_positions == 2048
+        assert rope_params.max_positions == 512
+        assert adapter.rotary_inv_freq is not None
+        assert adapter.rotary_cos_sin is not None
+        assert adapter.rotary_cos_sin.numel() == 2048 * 64
 
     # #25: Hot-path should_dispatch_thop_fmha() and is_fmha_perf_gate_bypassed() never read os.environ.
     def _forbid_env(*args, **kwargs):

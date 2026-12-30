@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import threading
 from collections import OrderedDict
@@ -135,8 +136,8 @@ class _FlatLayerAdapter:
         self.q_scaling = q_scaling
         self.attention_chunk_size = attention_chunk_size
         self.position_embedding_type = PositionEmbeddingType(position_embedding_type)
-        self.rope_params = rope_params
-        self.rope_dim = int(rope_params.dim)
+        self.rope_params = dataclasses.replace(rope_params)
+        self.rope_dim = int(self.rope_params.dim)
         self.skip_correction_threshold = skip_correction_threshold
 
         qm = QuantMode(int(quant_mode))
