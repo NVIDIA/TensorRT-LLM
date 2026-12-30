@@ -226,6 +226,13 @@ class PipelineLoader:
             attn2d_col_size=attn2d_col,
             tp_size=self.args.parallel_config.tp_size,
             parallel_vae_size=self.args.parallel_config.parallel_vae_size,
+            enable_tp_control_group=(
+                self.args.parallel_config.token_sharded_tp
+                and (
+                    self.args.parallel_config.tp_gather_mode != "nccl"
+                    or self.args.parallel_config.tp_reduce_scatter_mode != "nccl"
+                )
+            ),
         )
         llm_mapping = vgm.to_llm_mapping()
         config.visual_gen_mapping = vgm

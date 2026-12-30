@@ -175,6 +175,8 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
         attn2d_row_size: int = 1,
         attn2d_col_size: int = 1,
         parallel_vae_size: int = 1,
+        *,
+        enable_tp_control_group: bool = False,
     ):
         # cp_size unifies ring and Attention2D under one logical context-parallelism degree.
         attn2d_size = attn2d_row_size * attn2d_col_size
@@ -251,7 +253,8 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
             if self.tp_size > 1:
                 self.setup_communicators()
             self.build_mesh()
-            self._build_tp_control_group()
+            if enable_tp_control_group:
+                self._build_tp_control_group()
             self._build_vae_group()
 
     def _get_host_id(self):

@@ -6,6 +6,8 @@ Single-GPU tests run without dist. Multi-GPU tests run on the NCCL rank pool.
 """
 
 import os
+from typing import Literal
+from unittest.mock import Mock
 
 os.environ["TLLM_DISABLE_MPI"] = "1"
 
@@ -42,7 +44,10 @@ def _run_multi_gpu(world_size, test_fn):
 
 @pytest.mark.cpu_only
 class TestConstruction:
-    def test_tp_control_group_precedes_vae_and_is_reused(self, monkeypatch):
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_tp_control_group_precedes_vae_and_is_reused(
+        self, monkeypatch: pytest.MonkeyPatch, enabled: bool
+    ) -> None:
         group, control = object(), object()
         events = []
         monkeypatch.setattr(VisualGenMapping, "_tp_control_groups", {})
@@ -60,17 +65,62 @@ class TestConstruction:
             return control
 
         def vae(self):
-            assert self.tp_control_group is control
+            assert self.tp_control_group is (control if enabled else None)
             events.append("vae")
 
         monkeypatch.setattr(dist, "new_group", create)
         monkeypatch.setattr(VisualGenMapping, "_build_vae_group", vae)
         for _ in range(2):
             mapping = VisualGenMapping(
-                world_size=4, rank=2, cfg_size=2, tp_size=2, parallel_vae_size=4
+                world_size=4,
+                rank=2,
+                cfg_size=2,
+                tp_size=2,
+                parallel_vae_size=4,
+                enable_tp_control_group=enabled,
             )
-            assert mapping.tp_control_group is control
-        assert events == ["control", "vae", "vae"]
+            assert mapping.tp_control_group is (control if enabled else None)
+        assert events == (["control", "vae", "vae"] if enabled else ["vae", "vae"])
+
+    @pytest.mark.parametrize(
+        "layout,gather,reduce_scatter,expected",
+        [
+            (None, "nccl", "nccl", False),
+            ("token_sharded", "nccl", "nccl", False),
+            ("token_sharded", "auto", "nccl", True),
+            ("token_sharded", "copy_engine", "nccl", True),
+            ("token_sharded", "nccl", "auto", True),
+            ("token_sharded", "nccl", "copy_engine", True),
+        ],
+    )
+    def test_loader_requests_control_group_only_for_ce(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        layout: Literal["replicated", "token_sharded"] | None,
+        gather: Literal["nccl", "auto", "copy_engine"],
+        reduce_scatter: Literal["nccl", "auto", "copy_engine"],
+        expected: bool,
+    ) -> None:
+        from tensorrt_llm._torch.visual_gen import pipeline_loader
+        from tensorrt_llm.visual_gen.args import ParallelConfig, VisualGenArgs
+
+        loader = pipeline_loader.PipelineLoader(
+            VisualGenArgs(
+                model="dummy",
+                parallel_config=ParallelConfig(
+                    tp_size=2,
+                    tp_layout=layout,
+                    tp_gather_mode=gather,
+                    tp_reduce_scatter_mode=reduce_scatter,
+                ),
+            )
+        )
+        mapping = Mock()
+        monkeypatch.setattr(pipeline_loader, "VisualGenMapping", mapping)
+        config = pipeline_loader.DiffusionPipelineConfig()
+        loader._setup_visual_gen_mapping(config)
+        assert mapping.call_args.kwargs["enable_tp_control_group"] is expected
+        assert config.visual_gen_mapping is mapping.return_value
 
     def test_single_gpu_defaults(self):
         vgm = VisualGenMapping(world_size=1, rank=0)
@@ -452,6 +502,64 @@ def _logic_vae_group_full_world_cfg2_ulysses2(rank, world_size):
     )
 
 
+def _logic_vae_group_full_world_cfg2_tp2_copy_engine(rank: int, world_size: int) -> None:
+    """CE host groups remain usable with unequal adjacent-VAE group memberships."""
+    from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl
+    from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+    from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
+    from tensorrt_llm.visual_gen.args import ParallelConfig, VisualGenArgs
+
+    DeviceMeshTopologyImpl.device_mesh = None
+    loader = PipelineLoader(
+        VisualGenArgs(
+            model="dummy",
+            parallel_config=ParallelConfig(
+                cfg_size=2,
+                tp_size=2,
+                parallel_vae_size=4,
+                tp_layout="token_sharded",
+                tp_gather_mode="copy_engine",
+            ),
+        )
+    )
+    config = DiffusionPipelineConfig()
+    control = None
+    for _ in range(2):
+        loader._setup_visual_gen_mapping(config)
+        mapping = config.visual_gen_mapping
+        assert mapping.tp_control_group is not None
+        if control is not None:
+            assert mapping.tp_control_group is control
+        control = mapping.tp_control_group
+        expected_ranks = [rank // 2 * 2, rank // 2 * 2 + 1]
+        assert dist.get_process_group_ranks(control) == expected_ranks
+        assert dist.get_backend(control) == "gloo"
+        host_value = torch.tensor([rank + 1])
+        dist.all_reduce(host_value, group=control)
+        assert host_value.item() == sum(peer + 1 for peer in expected_ranks)
+
+        device = torch.device(f"cuda:{rank}")
+        value = torch.ones(1, device=device)
+        dist.all_reduce(value, group=mapping.tp_group_pg)
+        assert value.item() == 2
+        assert mapping.vae_group is not None
+        assert dist.get_process_group_ranks(mapping.vae_group) == list(range(world_size))
+        value.fill_(1)
+        dist.all_reduce(value, group=mapping.vae_group)
+        assert value.item() == world_size
+        assert len(mapping.vae_adj_groups) == 3
+        for index, group in enumerate(mapping.vae_adj_groups):
+            if rank in (index, index + 1):
+                assert group is not None
+                assert dist.get_process_group_ranks(group) == [index, index + 1]
+                value.fill_(1)
+                dist.all_reduce(value, group=group)
+                assert value.item() == 2
+            else:
+                assert group is None
+        dist.barrier()
+
+
 def _logic_cfg2_ring2_ulysses2(rank, world_size):
     """Validate combined CFG+Ring+Ulysses topology on 8 GPUs.
 
@@ -609,6 +717,9 @@ class TestMultiGPU:
 
     def test_vae_group_full_world_cfg2_ulysses2(self):
         _run_multi_gpu(4, _logic_vae_group_full_world_cfg2_ulysses2)
+
+    def test_vae_group_full_world_cfg2_tp2_copy_engine(self) -> None:
+        _run_multi_gpu(4, _logic_vae_group_full_world_cfg2_tp2_copy_engine)
 
     def test_cfg2_ring2_ulysses2(self):
         _run_multi_gpu(8, _logic_cfg2_ring2_ulysses2)
