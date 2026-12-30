@@ -541,14 +541,15 @@ def test_submit_invalid_disaggregated_params_delivers_error_via_postproc(
         empty_cause = RuntimeError()
         empty_err_params = DisaggregatedParams(request_type="generation_only",
                                                ctx_request_id=3)
-        empty_err_params_mock = MagicMock(wraps=empty_err_params)
-        empty_err_params_mock.get_context_phase_params.side_effect = empty_cause
         empty_err_request = GenerationRequest(
             prompt_token_ids=[7, 8],
             sampling_params=SamplingParams(max_tokens=1),
-            disaggregated_params=empty_err_params_mock,
+            disaggregated_params=empty_err_params,
         ).set_id(3)
-        with pytest.raises(RequestRejectedError) as empty_exc_info:
+        with patch.object(DisaggregatedParams,
+                          "get_context_phase_params",
+                          side_effect=empty_cause), pytest.raises(
+                              RequestRejectedError) as empty_exc_info:
             worker.submit(empty_err_request)
         assert is_request_rejection(empty_exc_info.value)
         assert str(empty_exc_info.value) == "Invalid disaggregated_params"
