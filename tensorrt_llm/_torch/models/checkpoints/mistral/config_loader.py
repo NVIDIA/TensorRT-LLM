@@ -24,6 +24,10 @@ from packaging.version import Version
 from transformers import PretrainedConfig, WhisperConfig
 
 from tensorrt_llm._errors import UnsupportedError
+from tensorrt_llm._torch.configs.mistral_5_flash import (
+    Mistral5FlashConfig,
+    fold_hybrid_layer_pattern,
+)
 from tensorrt_llm._torch.configs.mistral_large4 import MistralLarge4Config
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.checkpoints.base_config_loader import BaseConfigLoader
@@ -71,6 +75,13 @@ def adapt_config_dict(
     config_dict: dict[str, Any],
     defaults: dict[str, Any] = {},
 ) -> PretrainedConfig:
+    if _is_mistral_5_flash(config_dict):
+        config_dict = deepcopy(config_dict)
+        config_dict = _remap_general_mistral_args(config_dict)
+        for key, value in defaults.items():
+            config_dict.setdefault(key, value)
+        return _adapt_mistral_5_flash_config(config_dict)
+
     if _is_mistral_large4(config_dict):
         _require_mistral_common_for_mistral_large4()
         config_dict = deepcopy(config_dict)
@@ -133,6 +144,203 @@ def adapt_config_dict(
     config = _mistral_pretrained_config_from_dict(config_dict)
 
     return config
+
+
+def _is_mistral_5_flash(config: dict) -> bool:
+    """Return whether raw params.json fields identify Mistral 5 Flash."""
+    residual = config.get("residual")
+    wide_residual = residual.get("wide_residual") if isinstance(residual, dict) else None
+    return bool(config.get("gdp") and config.get("hybrid_layer_pattern") and wide_residual)
+
+
+def is_mistral_5_flash_checkpoint(checkpoint_dir: str | Path) -> bool:
+    """Return whether a checkpoint directory's params.json describes Mistral 5 Flash."""
+    params_path = Path(checkpoint_dir) / "params.json"
+    if not params_path.is_file():
+        return False
+    try:
+        with open(params_path) as f:
+            params = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return isinstance(params, dict) and _is_mistral_5_flash(params)
+
+
+def _adapt_mistral_5_flash_config(config: dict[str, Any]) -> Mistral5FlashConfig:
+    """Adapt Mistral-native params.json fields into a Mistral5FlashConfig."""
+    pattern = str(config["hybrid_layer_pattern"])
+    n_sublayers = int(config["num_hidden_layers"])
+    if len(pattern) != n_sublayers:
+        raise ValueError(
+            f"hybrid_layer_pattern has {len(pattern)} sublayers, but n_layers={n_sublayers}."
+        )
+    block_types, sublayer_indices, _ = fold_hybrid_layer_pattern(pattern)
+
+    gdp = config.pop("gdp")
+    decay = gdp.get("decay") or {
+        "activation": "softplus",
+        "lower_bound": gdp.get("decay_lower_bound", -20.0),
+    }
+    if (
+        gdp["n_v_heads"] != gdp["n_qk_heads"]
+        or gdp.get("output_gate", "mamba2") != "mamba2"
+        or decay.get("activation", "softplus") != "softplus"
+    ):
+        raise ValueError(
+            f"Mistral 5 Flash GDP requires equal QK/V heads, mamba2 gate, and softplus decay; "
+            f"got {gdp}."
+        )
+    lower_bound = float(decay.get("lower_bound", -20.0))
+    gdp_g_clamp = abs(lower_bound)
+
+    residual = config.pop("residual")
+    wide_residual = residual["wide_residual"]
+    retention = wide_residual.get("retention") or {}
+
+    moe = config.pop("moe")
+    if moe.get("shortcut_moe_pos1") is not True:
+        raise ValueError(
+            f"Mistral 5 Flash expects moe.shortcut_moe_pos1=True, "
+            f"got {moe.get('shortcut_moe_pos1')!r}."
+        )
+    if moe.get("expert_latent_rms_norm") is not True:
+        raise ValueError("Mistral 5 Flash expects moe.expert_latent_rms_norm=True.")
+
+    dsa = config.pop("dsa", None) or {}
+    index_topk = int(dsa["topk"]) if dsa.get("topk") else None
+    sharing_str = dsa.get("sharing")
+    if sharing_str:
+        sublayer_sharing = [token.strip() for token in sharing_str.split(",")]
+        if len(sublayer_sharing) == 1:
+            sublayer_sharing = sublayer_sharing * n_sublayers
+        elif len(sublayer_sharing) != n_sublayers:
+            if n_sublayers % len(sublayer_sharing) == 0:
+                sublayer_sharing = sublayer_sharing * (n_sublayers // len(sublayer_sharing))
+            else:
+                raise ValueError(
+                    f"Cannot expand dsa.sharing length {len(sublayer_sharing)} to {n_sublayers}."
+                )
+        index_sharing = [sublayer_sharing[sub_idx] for sub_idx in sublayer_indices]
+    else:
+        index_sharing = [
+            "full" if kind in ("full_attention", "shortcut_moe_attn") and index_topk else "off"
+            for kind in block_types
+        ]
+
+    mtp = config.pop("mtp", None) or {}
+    vision = config.pop("vision_encoder", None)
+    if vision is None:
+        multimodal = config.pop("multimodal", None) or {}
+        if isinstance(multimodal, dict) and multimodal.get("vision_encoder_args"):
+            vision = dict(multimodal["vision_encoder_args"])
+            for key in (
+                "image_token_id",
+                "image_break_token_id",
+                "image_end_token_id",
+                "mm_projector_id",
+                "spatial_merge_size",
+                "add_pre_mm_projector_layer_norm",
+                "projector_gelu_tanh_approximate",
+            ):
+                if key in multimodal:
+                    vision.setdefault(key, multimodal[key])
+            if "use_mlp_bias" in multimodal:
+                vision.setdefault("adapter_bias", multimodal["use_mlp_bias"])
+
+    converted = config.pop("converted", None) or {}
+    mxfp4_experts = bool(
+        converted.get("PackMxfp4RoutedExperts") or moe.get("experts_fake_quant") == "mxfp4"
+    )
+    num_shared = int(moe.get("num_shared_experts", 1))
+    expert_hidden = int(moe["expert_hidden_dim"])
+    architectures = [
+        Mistral5FlashConfig.conditional_generation_architecture
+        if vision is not None
+        else Mistral5FlashConfig.causal_lm_architecture
+    ]
+
+    adapted: dict[str, Any] = {
+        "model_type": Mistral5FlashConfig.model_type,
+        "architectures": architectures,
+        "dtype": "bfloat16",
+        "vocab_size": int(config["vocab_size"]),
+        "hidden_size": int(config["hidden_size"]),
+        "intermediate_size": int(config["intermediate_size"]),
+        "num_hidden_layers": len(block_types),
+        "n_sublayers": n_sublayers,
+        "num_attention_heads": int(config["num_attention_heads"]),
+        "num_key_value_heads": int(config["num_key_value_heads"]),
+        "head_dim": int(config["head_dim"]),
+        "rope_theta": float(config.get("rope_theta", 10000.0)),
+        "rms_norm_eps": float(config.get("rms_norm_eps", 1e-5)),
+        "max_position_embeddings": max(
+            int(config.get("max_position_embeddings") or 0),
+            int(config.get("max_seq_len") or 128_000),
+        ),
+        "tie_word_embeddings": bool(config.get("tie_word_embeddings", False)),
+        "nope": config.get("nope", "nope") == "nope",
+        "mlp_hidden_act": "relu2",
+        "activation_clamp_value": float(config.get("squared_relu_tanh_clamp_scale", 16.0)),
+        "unemb_logits_in_fp32": bool(config.get("unemb_logits_in_fp32", True)),
+        "residual_in_fp32": True,
+        "hybrid_layer_pattern": pattern,
+        "block_types": block_types,
+        "sublayer_indices": sublayer_indices,
+        "gdp_num_heads": int(gdp["n_v_heads"]),
+        "gdp_num_groups": int(gdp["n_qk_heads"]),
+        "gdp_num_householder": int(gdp["num_householder"]),
+        "gdp_head_dim": int(gdp["v_head_dim"]),
+        "gdp_key_head_dim": int(gdp["qk_head_dim"]),
+        "gdp_conv_kernel": int(gdp["conv_kernel_size"]),
+        "gdp_norm_eps": float(config.get("rms_norm_eps", 1e-5)),
+        "gdp_g_clamp_value": gdp_g_clamp,
+        "gdp_output_gate": str(gdp.get("output_gate", "mamba2")),
+        "wide_residual_num_streams": int(wide_residual["num_residuals"]),
+        "wide_residual_wide_embedding": bool(wide_residual.get("wide_embedding", False)),
+        "wide_residual_learned_retention": True,
+        "wide_residual_retention_max_forget": float(retention.get("max_forget", 0.1)),
+        "index_topk": index_topk,
+        "index_n_heads": int(dsa.get("n_heads", 8)),
+        "index_head_dim": int(dsa.get("head_dim", 128)),
+        "index_rope_head_dim": int(dsa.get("rope_head_dim", 0)),
+        "indexer_match_nope": bool(dsa.get("match_nope", True)),
+        "indexer_ssmax_scaling": bool(dsa.get("ssmax_scaling", False)),
+        "indexer_norm_eps": float(dsa.get("norm_eps", 1e-6)),
+        "dsa_fp8_indexer": bool(dsa.get("fp8_indexer", True)),
+        "dsa_fp8_kv_cache": bool(dsa.get("fp8_kv_cache", False)),
+        "index_sharing": index_sharing,
+        "n_routed_experts": int(moe["num_experts"]),
+        "num_experts_per_tok": int(moe["num_experts_per_tok"]),
+        "n_group": int(moe.get("num_expert_groups", 1)),
+        "topk_group": int(moe.get("num_expert_groups_per_tok", 1)),
+        "routed_scaling_factor": float(moe.get("routed_scale", 1.0)),
+        "moe_intermediate_size": expert_hidden,
+        "n_shared_experts": num_shared,
+        "moe_shared_expert_intermediate_size": expert_hidden * num_shared,
+        "moe_latent_size": int(moe["expert_latent_dim"]),
+        "moe_use_norm_before_up_proj": True,
+        "moe_shortcut_pos1": True,
+        "moe_shortcut_post_norm": False,
+        "moe_experts_fake_quant": moe.get("experts_fake_quant"),
+        "moe_renorm_strategy": str(moe.get("renorm_strategy", "NORMALIZED_SIGMOID")),
+        "use_load_balancing_bias": bool(moe.get("use_load_balancing_bias", True)),
+        "moe_router_bias_space": str(moe.get("router_bias_space", "logit")),
+        "mxfp4_routed_experts": mxfp4_experts,
+        "mtp_num_hidden_layers": int(mtp.get("n_layers", 0)),
+        "num_nextn_predict_layers": int(mtp.get("depth", 0)),
+        "mtp_depth": int(mtp.get("depth", 0)),
+        "mtp_use_repeated_layer": bool(mtp and int(mtp.get("n_layers", 0)) == 1),
+        "mtp_norm_strategy": str(mtp.get("norm_strategy", "megatron")),
+        "mtp_target_activation_layers": str(mtp.get("target_activation_layers", "-1")),
+        "mtp_is_moe": bool(mtp.get("is_moe", True)),
+        "mtp_nope": mtp.get("nope", "nope") == "nope",
+        "moe_shortcut_disable_mtp": True,
+        "mtp_dsa_config": dict(mtp["dsa"]) if isinstance(mtp.get("dsa"), dict) else None,
+        "vision_config": vision,
+    }
+    if config.get("quantization_config") is not None:
+        adapted["quantization_config"] = config["quantization_config"]
+    return Mistral5FlashConfig.from_dict(adapted)
 
 
 def _is_mistral_large4(config: dict) -> bool:
@@ -365,9 +573,8 @@ class MistralConfigLoader(BaseConfigLoader):
     def load_pretrained_config(self, checkpoint_dir: str) -> PretrainedConfig:
         """The checkpoint's params.json as the `PretrainedConfig` its model reads."""
         _, config = self._parse_mistral_config(checkpoint_dir)
-        if isinstance(config, MistralLarge4Config):
-            # `load` builds this model's ModelConfig with ModelConfig.from_pretrained,
-            # which reads the adapted config back from here.
+        if isinstance(config, (MistralLarge4Config, Mistral5FlashConfig)):
+            # Return the adapted config directly without re-running `load`.
             config._name_or_path = str(checkpoint_dir)
             return config
         return self.load(checkpoint_dir).pretrained_config
@@ -429,6 +636,29 @@ class MistralConfigLoader(BaseConfigLoader):
             return ModelConfig.from_pretrained(
                 checkpoint_dir, checkpoint_format=CheckpointFormat.MISTRAL, **kwargs
             )
+
+        if isinstance(pretrained_config, Mistral5FlashConfig):
+            pretrained_config._name_or_path = str(checkpoint_dir)
+            pretrained_config.torch_dtype = torch.bfloat16
+            quant_config = (
+                QuantConfig(quant_algo=QuantAlgo.W4A16_MXFP4, group_size=32)
+                if pretrained_config.mxfp4_routed_experts
+                else QuantConfig()
+            )
+            model_kwargs = kwargs.pop("model_kwargs", None)
+            if model_kwargs:
+                logger.warning(
+                    "model_kwargs is not supported for Mistral format checkpoints. "
+                    f"Ignoring model_kwargs: {model_kwargs}"
+                )
+            kwargs.pop("trust_remote_code", None)
+            model_config = ModelConfig(
+                pretrained_config=pretrained_config,
+                quant_config=quant_config,
+                **kwargs,
+            )
+            model_config._frozen = True
+            return model_config
 
         # Some checkpoints lack torch_dtype, populate with dtype
         pretrained_config.torch_dtype = (

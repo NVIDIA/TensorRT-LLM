@@ -1912,20 +1912,24 @@ def create_input_processor(
     elif checkpoint_format in (CheckpointFormat.MISTRAL,
                                CheckpointFormat.MISTRAL_LARGE_3):
         logger.debug(f"Detected checkpoint_format={checkpoint_format}.")
+        from tensorrt_llm._torch.modeling_v2._router_index import \
+            modeling_v2_input_processor
         from tensorrt_llm._torch.models.checkpoints.mistral.config_loader import \
             MistralConfigLoader
         from tensorrt_llm._torch.models.modeling_mistral import \
             MistralNativeInputProcessor
         model_config = MistralConfigLoader().load(model_path_or_dir)
         config = model_config.pretrained_config
+        processor_cls = modeling_v2_input_processor(config)
+        if processor_cls is None:
+            processor_cls = MistralNativeInputProcessor
         if prompt_token_cache_config is not None:
-            _warn_prompt_token_cache_ignored(
-                MistralNativeInputProcessor.__name__)
-        return MistralNativeInputProcessor(model_path_or_dir,
-                                           config,
-                                           tokenizer,
-                                           trust_remote_code=trust_remote_code,
-                                           **kwargs)
+            _warn_prompt_token_cache_ignored(processor_cls.__name__)
+        return processor_cls(model_path_or_dir,
+                             config,
+                             tokenizer,
+                             trust_remote_code=trust_remote_code,
+                             **kwargs)
     else:
         logger.debug(
             f"checkpoint_format={checkpoint_format}; skipping HF config load.")

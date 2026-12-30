@@ -20,7 +20,7 @@ from .base import BaseReasoningParser, ReasoningParserResult, _trailing_partial_
 from .registry import register_reasoning_parser
 
 
-@register_reasoning_parser("mistral_large_4", model_types=("mistral_large_4",))
+@register_reasoning_parser("mistral_large_4", model_types=("mistral_large_4", "mistral_5_flash"))
 class MistralLarge4ReasoningParser(BaseReasoningParser):
     """Reasoning parser for Mistral-Large-4.
 

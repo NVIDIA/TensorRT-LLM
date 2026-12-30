@@ -111,7 +111,7 @@ class _Arguments:
         return stripped[:end]
 
 
-@register_tool_parser("mistral_large_4", model_types=("mistral_large_4",))
+@register_tool_parser("mistral_large_4", model_types=("mistral_large_4", "mistral_5_flash"))
 class MistralLarge4ToolParser(BaseToolParser):
     """Parses ``[TOOL_CALLS]name[ARGS]{...}`` calls of Mistral-Large-4."""
 

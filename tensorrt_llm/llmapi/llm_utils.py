@@ -269,6 +269,15 @@ class ModelLoader:
             is_mistral_large4_checkpoint
         return is_mistral_large4_checkpoint(self._model_dir)
 
+    def _is_mistral_5_flash_checkpoint(self) -> bool:
+        """Return whether the model is a Mistral 5 Flash checkpoint in Mistral-native format."""
+        if self.llm_args.checkpoint_format not in (
+                CheckpointFormat.MISTRAL, CheckpointFormat.MISTRAL_LARGE_3):
+            return False
+        from .._torch.models.checkpoints.mistral.config_loader import \
+            is_mistral_5_flash_checkpoint
+        return is_mistral_5_flash_checkpoint(self._model_dir)
+
     def _update_from_hf_quant_config(self) -> bool:
         """Update quant_config from the config file of pre-quantized HF checkpoint.
 
@@ -331,7 +340,8 @@ class ModelLoader:
         hf_config_path = f"{self._model_dir}/config.json"
         hf_quant_config = None
         hf_config = None
-        if self._is_mistral_large4_checkpoint():
+        if (self._is_mistral_large4_checkpoint()
+                or self._is_mistral_5_flash_checkpoint()):
             # Its params.json states the ModelOpt quantization a config.json
             # would.
             from .._torch.models.checkpoints.mistral.config_loader import \
