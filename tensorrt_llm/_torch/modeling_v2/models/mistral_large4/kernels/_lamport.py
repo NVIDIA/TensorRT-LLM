@@ -183,6 +183,7 @@ def build_workspace(
     parallel_poll_peers: bool | None = None,
     skip_publish: bool = False,
     twoshot_quant: bool = False,
+    use_pdl: bool | None = None,
 ) -> LamportWorkspace:
     """Bring up the group, pin the peer buffers, agree multicast, compile the kernels.
 
@@ -240,8 +241,8 @@ def build_workspace(
     peer_flags = [fh.get_buffer(peer, flags.shape, flags.dtype) for peer in range(world)]
     state = torch.zeros(_SIGNAL_STATE, dtype=torch.int32, device=dev)
 
-    use_pdl = get_env_enable_pdl()
-    common = dict(use_ready_flags=False, use_pdl=use_pdl)
+    pdl = get_env_enable_pdl() if use_pdl is None else bool(use_pdl)
+    common = dict(use_ready_flags=False, use_pdl=pdl)
     # Parallel-wave peer polling + L2::evict_first sentinel clearing is enabled across
     # all TP sizes on SM103; SM107 defers to the kernel's world_size >= 8 default.
     if parallel_poll_peers is not None:

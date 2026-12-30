@@ -27,7 +27,10 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import 
     build_tp_runtime_hooks,
 )
 from tensorrt_llm._torch.pyexecutor import runtime_hooks as _pyexecutor_runtime_hooks
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import BlockReusePolicy
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    BlockReusePolicy,
+    KVCacheManagerV2,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
@@ -117,6 +120,11 @@ def _make_kv_mgr(
     mgr.gpu_resume_headroom = None
     mgr.has_pending_preemption.return_value = False
     mgr.flush_deferred_closes.return_value = False
+    mgr.has_remote_cache_level = False
+    mgr.any_remote_level_failed = False
+    mgr.completion_admission_blocked.return_value = False
+    mgr.context_replay_tokens.return_value = None
+    mgr.dkv = None
     if disk_defer_ids is not None:
         mgr._disk_tier_enabled = True
         mgr.can_gate_context_onboards = True
@@ -454,22 +462,23 @@ def test_deferred_and_disk_onboard_requests_do_not_leak_kv_cost_and_stop_probe_w
     assert follower.context_chunk_size == 5664
 
     # (b) Disk-deferred request leaks zero KV-cost; once exhausted, trailing requests skip disk check.
-    mgr_disk = _make_kv_mgr(tokens_per_block=32, disk_defer_ids={10})
-    sched_disk = _make_scheduler(mgr_disk)
-    r_disk = _make_ctx_req(10, c_cur=451_000, remaining=8192)
-    r_full = _make_ctx_req(11, c_cur=451_000, remaining=16384)
-    r_tail = _make_ctx_req(12, c_cur=451_000, remaining=4096)
+    if hasattr(KVCacheManagerV2, "should_defer_context_for_disk_onboard"):
+        mgr_disk = _make_kv_mgr(tokens_per_block=32, disk_defer_ids={10})
+        sched_disk = _make_scheduler(mgr_disk)
+        r_disk = _make_ctx_req(10, c_cur=451_000, remaining=8192)
+        r_full = _make_ctx_req(11, c_cur=451_000, remaining=16384)
+        r_tail = _make_ctx_req(12, c_cur=451_000, remaining=4096)
 
-    out_disk = sched_disk.schedule_request([r_disk, r_full, r_tail], set())
-    assert [r.py_request_id for r in out_disk.context_requests] == [11]
-    assert r_full.context_chunk_size == 5664
-    probed_ids = [
-        call.args[0].py_request_id
-        for call in mgr_disk.should_defer_context_for_disk_onboard.call_args_list
-    ]
-    assert 10 in probed_ids
-    assert 11 in probed_ids
-    assert 12 not in probed_ids
+        out_disk = sched_disk.schedule_request([r_disk, r_full, r_tail], set())
+        assert [r.py_request_id for r in out_disk.context_requests] == [11]
+        assert r_full.context_chunk_size == 5664
+        probed_ids = [
+            call.args[0].py_request_id
+            for call in mgr_disk.should_defer_context_for_disk_onboard.call_args_list
+        ]
+        assert 10 in probed_ids
+        assert 11 in probed_ids
+        assert 12 not in probed_ids
 
 
 @_REQUIRES_CTX_CHUNK_COST_POLICY

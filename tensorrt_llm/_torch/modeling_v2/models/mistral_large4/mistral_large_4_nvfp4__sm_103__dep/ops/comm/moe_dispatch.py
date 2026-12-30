@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same dispatch routing as
+# ../../mistral_large_4_nvfp4__sm_107__dep/ops/comm/moe_dispatch.py bound to SM103 workspaces and
+# ARCHS=SM_103; sm_103 and sm_107 targets are maintained independently.
 """Unified SM103 DEP MoE dispatch op selecting Lamport, MNNVL AlltoAll, or NCCL by row count."""
 
 from __future__ import annotations

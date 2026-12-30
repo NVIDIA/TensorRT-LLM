@@ -33,24 +33,11 @@ defaults the traced kernel body, the launch and the ABI are unchanged.
                       after their last logits store and the TMEM release; a
                       dependent grid still has to wait before reading logits.
 
-  early_prologue      Opt-in (default off; refused together with ``pdl``): the
-                      five pipelines are created with ``defer_init``, each TMA
-                      warp initializes exactly the mbarriers it produces on and
-                      issues the first Q / weight (/ Q-scale) copies and the
-                      first KV tile of both groups BEFORE the CTA-wide init
-                      sync (the block-table entries of the CTA's first task are
-                      loaded meanwhile; the task loop skips that first KV issue
-                      once); ``context_lens`` is warp-resident for batch <= 32
-                      and later ``num_kv`` values are shuffles instead of
-                      dependent global loads.  Consumers touch a barrier only
-                      after the CTA-wide sync, so their ordering is unchanged
-                      and the logits are bit-identical.  Every statement of the
-                      variant is under ``if cutlass.const_expr(
-                      self.early_prologue)`` with the previous code as the
-                      ``else`` arm: the default build is the previous kernel.
-                      The early copies read predecessor data, so the flag
-                      cannot precede ``griddepcontrol.wait`` (hence not with
-                      ``pdl``).
+  early_prologue      Issue the first query and KV copies after the CTA waits
+                      for pipeline initialization and before the task loop.
+                      For batches of up to 32, the warps cache context lengths
+                      in registers. These copies precede the PDL dependency wait,
+                      so this option requires PDL to be disabled.
 
 Architecture:
   - 384 threads: 256 math (2 WGs) + 128 specialized (2 TMA + 2 UMMA)
@@ -124,9 +111,12 @@ from cutlass.cutlass_dsl import BaseDSL, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.attention.kernels.blackwell.paged_mqa_logits.mqa_logits_util import (
+    KVScaleRing,
     atom_token_offset,
     atom_tokens_after,
+    fence_tma_readers,
     is_uneven_split,
+    sync_tmem_users,
 )
 
 # CuTe DSL CUDA 13 validates rounding modes as string literals. The string
@@ -237,6 +227,17 @@ def add_f16x2(
     )
 
 
+def _subview(tensor, offset, count):
+    """Load ``count`` contiguous elements of ``tensor`` starting at ``offset``.
+
+    A view over the iterator rather than a reshape into groups: the offset is an
+    element index, so it need not be a multiple of ``count``. Reshaping to
+    ``(count, size // count)`` and selecting a mode would address groups
+    instead, and silently read the wrong one whenever the offset did not divide.
+    """
+    return cute.make_tensor(tensor.iterator + offset, cute.make_layout(count)).load()
+
+
 def _target_is_rubin() -> bool:
     """Whether the JIT target is a Rubin arch.
 
@@ -296,7 +297,7 @@ class Ml4FP8MQALogitsKernel:
         num_sms: int = 148,
         remove_kv_wait_in_epilogue: bool = False,
         early_tmem_copy: bool = False,
-        smem_subpartition_opt: bool = False,
+        smem_subpartition_opt: bool | None = None,
         max_kv_pipeline: bool = False,
         max_umma_pipeline: bool = False,
         num_epi_subtiles: int = 1,
@@ -343,7 +344,6 @@ class Ml4FP8MQALogitsKernel:
             raise ValueError(f"num_blocks_per_mma={self.num_blocks_per_mma} exceeds max 4")
         self.remove_kv_wait_in_epilogue = remove_kv_wait_in_epilogue
         self.early_tmem_copy = early_tmem_copy
-        self.smem_subpartition_opt = smem_subpartition_opt
         # Per-arch optimization gates (None = auto). All consumed via
         # cutlass.const_expr in-kernel.
         # - use_flat_logits_view (flat logits view + carried row offset):
@@ -417,16 +417,10 @@ class Ml4FP8MQALogitsKernel:
         self.fused_weight_scale = bool(fused_weight_scale)
         self.pdl = bool(pdl)
         self.kv_cache_policy = kv_cache_policy
-        # Opt-in early-TMA prologue (module docstring, "early_prologue"): the
-        # TMA warps init their own mbarriers and issue the first copies before
-        # the CTA-wide init sync.  Those copies read predecessor-produced data,
-        # so they must not precede griddepcontrol.wait: the flag is refused
-        # together with pdl.  Default off: the default build is the previous
-        # kernel unchanged.
         if early_prologue and self.pdl:
             raise ValueError(
                 "early_prologue issues predecessor-dependent TMA copies before "
-                "the CTA-wide init sync and cannot be combined with pdl=True"
+                "the dependency wait and cannot be combined with pdl=True"
             )
         # The early prologue keeps context_lens warp-resident (lane l holds
         # ctx[min(l, batch_size - 1)]) and reads it as shuffle_sync(lane_ctx,
@@ -509,6 +503,10 @@ class Ml4FP8MQALogitsKernel:
         # Pad SMEM to push sW/sScales into sub-partition 1 (>= 128KB),
         # avoiding sub-bank conflicts with UMMA reading sKV.
         # Layout: barriers(~256B) | sKV_0 | sKV_1 | sQ | [pad] | sW | sScales
+        self.scale_ring = KVScaleRing(self.num_kv_stages, block_kv, head_dim, self.N)
+        if smem_subpartition_opt is None:
+            smem_subpartition_opt = self.scale_ring.fence_interval > 1
+        self.smem_subpartition_opt = smem_subpartition_opt
         if self.smem_subpartition_opt:
             BOUNDARY = 128 * 1024
             used = (
@@ -1035,7 +1033,7 @@ class Ml4FP8MQALogitsKernel:
         # TMA for Scales — [phys_block_kv, num_phys_blocks], tile [phys_block_kv]
         # SMEM holds compute_block_kv scales per stage; filled by
         # num_blocks_per_mma sub-block TMAs at consecutive offsets.
-        self.s_smem_layout_staged = cute.make_layout((self.block_kv, self.num_kv_stages))
+        self.s_smem_layout_staged = cute.make_layout((self.block_kv, self.scale_ring.num_stages))
         s_smem_per_subblock = cute.make_layout((phys_block_kv,))
         tma_atom_s, tma_tensor_s = cpasync.make_tiled_tma_atom(
             tma_load_op,
@@ -1210,6 +1208,7 @@ class Ml4FP8MQALogitsKernel:
         # Q pipeline: TMA producer → Math consumer (8 math warps)
         # PipelineTmaAsync: consumer_release uses is_signalling_thread
         # (lane 0 per warp). 8 math warps × 1 lane-0 = 8 arrives.
+        # The producer never reuses the last Q slot. Release Q only on a query change.
         q_cons_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 8)
         q_pipeline = pipeline.PipelineTmaAsync.create(
             barrier_storage=storage.q_mbar.data_ptr(),
@@ -1238,7 +1237,7 @@ class Ml4FP8MQALogitsKernel:
             pipeline.PipelineUserType.Consumer, self.num_q_stages
         )
 
-        # Merged KV+Scale pipelines (per-group, 3 stages each)
+        # Each group shares barriers between KV and scale loads.
         # Like DeepGEMM: KV data and scales share one barrier.
         # TMA loads both under one barrier. Math is consumer (releases).
         # UMMA also waits on this barrier (for KV GEMM) but does NOT release.
@@ -1337,32 +1336,6 @@ class Ml4FP8MQALogitsKernel:
             is_two_cta=False,
         )
 
-        if cutlass.const_expr(self.early_prologue):
-            # Each TMA warp initializes exactly the barriers it produces on
-            # (defer_init above skipped the built-in warp-0 init), so it can
-            # issue on them before the CTA-wide sync below; the fence that
-            # follows publishes the inits.  Consumers only touch a barrier
-            # after pipeline_init_wait, so their ordering is unchanged.
-            init_lane0 = (tidx % 32) == 0
-            if is_tma_warp_0:
-                if init_lane0:
-                    for pipe in (
-                        q_pipeline,
-                        kv_pipeline_0,
-                        umma_pipeline_0,
-                        umma_pipeline_1,
-                    ):
-                        for so in (pipe.sync_object_full, pipe.sync_object_empty):
-                            for st in range(so.num_stages):
-                                cute.arch.mbarrier_init(so.get_barrier(st), so.arrive_count)
-            if is_tma_warp_1:
-                if init_lane0:
-                    for so in (
-                        kv_pipeline_1.sync_object_full,
-                        kv_pipeline_1.sync_object_empty,
-                    ):
-                        for st in range(so.num_stages):
-                            cute.arch.mbarrier_init(so.get_barrier(st), so.arrive_count)
         pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
 
         # SMEM allocation: per-group KV + shared Q
@@ -1404,7 +1377,7 @@ class Ml4FP8MQALogitsKernel:
             )
         else:
             sQScale = None  # keeps the _epi_t_body argument bound on every path
-        # Scales SMEM: [block_kv, num_kv_stages] float32, per group
+        # Each group stores one FP32 scale per token in each scale slot.
         sScales_0 = smem.allocate_tensor(
             element_type=cutlass.Float32,
             layout=s_smem_layout_staged,
@@ -1488,7 +1461,7 @@ class Ml4FP8MQALogitsKernel:
         # Partition Scales: explicit sub_blocks + stages dims.
         # Layout (phys_block_kv, num_sub, stages) K-major with custom strides.
         s_tma_view_layout = cute.make_layout(
-            (self.phys_block_kv, self.num_blocks_per_mma, self.num_kv_stages),
+            (self.phys_block_kv, self.num_blocks_per_mma, self.scale_ring.num_stages),
             stride=(1, self.phys_block_kv, self.block_kv),
         )
         sScales_0_for_tma = cute.make_tensor(sScales_0.iterator, s_tma_view_layout)
@@ -1593,13 +1566,9 @@ class Ml4FP8MQALogitsKernel:
         # the spill. The block is pure arithmetic on already-loaded values,
         # so per-branch duplication is semantics-preserving.
 
+        # Warp 0 initializes all pipeline barriers. Both TMA warps must wait before the first acquire.
+        pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
         if cutlass.const_expr(self.early_prologue):
-            # First copies BEFORE the CTA-wide init sync: the barriers were
-            # initialized above by the same warps, and nothing in this CTA
-            # consumes the stages before pipeline_init_wait.  This is what
-            # moves the first DRAM round trip off the prologue's critical
-            # path (first KV TMA at ~0.9 us after entry instead of ~1.3 us).
-            # Never valid with pdl: these copies read predecessor data.
             early_has_work = (start_q != end_q_idx) | (
                 (start_kv_half * NUM_MATH_WG) != (end_kv_half * NUM_MATH_WG)
             )
@@ -1655,7 +1624,7 @@ class Ml4FP8MQALogitsKernel:
                         cute.copy(
                             tma_atom_s,
                             tSgS_0[(None, 0, early_blks_0[i])],
-                            tSsS_0[(None, i, early_stage_0)],
+                            tSsS_0[(None, i, self.scale_ring.index(kv_prod_state_0))],
                             tma_bar_ptr=early_bar_0,
                             cache_policy=kv_policy,
                         )
@@ -1681,12 +1650,11 @@ class Ml4FP8MQALogitsKernel:
                         cute.copy(
                             tma_atom_s,
                             tSgS_1[(None, 0, early_blks_1[i])],
-                            tSsS_1[(None, i, early_stage_1)],
+                            tSsS_1[(None, i, self.scale_ring.index(kv_prod_state_1))],
                             tma_bar_ptr=early_bar_1,
                             cache_policy=kv_policy,
                         )
                     kv_prod_state_1.advance()
-        pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         if cutlass.const_expr(self.pdl):
             # PDL: the two TMA warps are the only roles that read predecessor
@@ -1724,15 +1692,14 @@ class Ml4FP8MQALogitsKernel:
             kv_blk_ptr = cutlass.Int32(32)  # force prefetch on first use
             if cutlass.const_expr(self.early_prologue):
                 # The first Q / W / Q-scale copies and this group's first KV
-                # tile were issued before the CTA-wide sync; the first loop
+                # tile were issued in the prologue. The first loop
                 # iteration reuses the preloaded block-table entries and skips
                 # its KV issue once (the shuffle bookkeeping still runs).
-                # `q_bar` is seeded so the loop's conditional re-assignment
-                # joins a pointer, exactly as after the pdl path's prefetch
-                # (see the early copies above); the seed itself is never read.
+                # Seed both values so conditional prefetch keeps the same types on both paths.
                 blk_preloaded = cutlass.Boolean(True)
                 kv_first_skip_0 = cutlass.Boolean(True)
                 q_bar = early_q_bar
+                q_l = self._q_tma_coord(next_q_idx)
             else:
                 # Prefetch first Q before loop (like DeepGEMM line 203-204)
                 q_pipeline.producer_acquire(q_prod_state)
@@ -1860,7 +1827,7 @@ class Ml4FP8MQALogitsKernel:
                 # Load KV + Scale for group 0: num_blocks_per_mma TMAs per tile.
                 if cutlass.const_expr(self.early_prologue):
                     if kv_first_skip_0:
-                        # Issued before the CTA-wide sync (early prologue).
+                        # The prologue issued this tile.
                         kv_first_skip_0 = cutlass.Boolean(False)
                     else:
                         kv_pipeline_0.producer_acquire(kv_prod_state_0)
@@ -1878,7 +1845,7 @@ class Ml4FP8MQALogitsKernel:
                             cute.copy(
                                 tma_atom_s,
                                 tSgS_0[(None, 0, phys_blks[i])],
-                                tSsS_0[(None, i, stage)],
+                                tSsS_0[(None, i, self.scale_ring.index(kv_prod_state_0))],
                                 tma_bar_ptr=bar,
                                 cache_policy=kv_policy,
                             )
@@ -1899,7 +1866,7 @@ class Ml4FP8MQALogitsKernel:
                         cute.copy(
                             tma_atom_s,
                             tSgS_0[(None, 0, phys_blks[i])],
-                            tSsS_0[(None, i, stage)],
+                            tSsS_0[(None, i, self.scale_ring.index(kv_prod_state_0))],
                             tma_bar_ptr=bar,
                             cache_policy=kv_policy,
                         )
@@ -1994,7 +1961,7 @@ class Ml4FP8MQALogitsKernel:
                 # Load KV + Scale for group 1: num_blocks_per_mma TMAs per tile.
                 if cutlass.const_expr(self.early_prologue):
                     if kv_first_skip_1:
-                        # Issued before the CTA-wide sync (early prologue).
+                        # The prologue issued this tile.
                         kv_first_skip_1 = cutlass.Boolean(False)
                     else:
                         kv_pipeline_1.producer_acquire(kv_prod_state_1)
@@ -2012,7 +1979,7 @@ class Ml4FP8MQALogitsKernel:
                             cute.copy(
                                 tma_atom_s,
                                 tSgS_1[(None, 0, phys_blks[i])],
-                                tSsS_1[(None, i, stage)],
+                                tSsS_1[(None, i, self.scale_ring.index(kv_prod_state_1))],
                                 tma_bar_ptr=bar,
                                 cache_policy=kv_policy,
                             )
@@ -2033,7 +2000,7 @@ class Ml4FP8MQALogitsKernel:
                         cute.copy(
                             tma_atom_s,
                             tSgS_1[(None, 0, phys_blks[i])],
-                            tSsS_1[(None, i, stage)],
+                            tSsS_1[(None, i, self.scale_ring.index(kv_prod_state_1))],
                             tma_bar_ptr=bar,
                             cache_policy=kv_policy,
                         )
@@ -2076,7 +2043,7 @@ class Ml4FP8MQALogitsKernel:
             has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
             # TMEM: wait for math warp 0's allocation, retrieve pointer
-            tmem.wait_for_alloc()
+            sync_tmem_users(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout)
@@ -2160,7 +2127,7 @@ class Ml4FP8MQALogitsKernel:
             has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
             # TMEM: wait for umma_warp_0's allocation, retrieve pointer
-            tmem.wait_for_alloc()
+            sync_tmem_users(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout)
@@ -2241,7 +2208,7 @@ class Ml4FP8MQALogitsKernel:
 
             # TMEM: math warp 0 is the allocator; all math warps wait + retrieve
             tmem.allocate(num_tmem_alloc_cols_total)
-            tmem.wait_for_alloc()
+            sync_tmem_users(tmem_alloc_barrier)
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
             tCtAcc_base_1 = cute.make_tensor(tmem_ptr + cols_per_group, tCtAcc_fake_staged.layout)
@@ -2310,6 +2277,7 @@ class Ml4FP8MQALogitsKernel:
                     # Q pipeline consumer: wait for Q+Weights SMEM
                     if q_idx != q_idx_old:
                         if q_idx_old < batch_size:
+                            fence_tma_readers()
                             q_pipeline.consumer_release(q_cons_state)
                             q_cons_state.advance()
                         q_pipeline.consumer_wait(q_cons_state)
@@ -2373,14 +2341,14 @@ class Ml4FP8MQALogitsKernel:
                             kv_ready_0 = kv_pipeline_0.consumer_try_wait(kv_cons_state_math_0)
                             umma_ready_0 = umma_pipeline_0.consumer_try_wait(umma_cons_state_0)
                             kv_pipeline_0.consumer_wait(kv_cons_state_math_0, kv_ready_0)
-                            sc_stage_0 = kv_cons_state_math_0.index
+                            sc_stage_0 = self.scale_ring.index(kv_cons_state_math_0)
                             scale_val = sScales_0[(m_coord, sc_stage_0)]
                             umma_pipeline_0.consumer_wait(umma_cons_state_0, umma_ready_0)
                         else:
                             # Gated (Rubin nn=4): plain waits, KV first to
                             # overlap the scale SMEM load with UMMA computation.
                             kv_pipeline_0.consumer_wait(kv_cons_state_math_0)
-                            sc_stage_0 = kv_cons_state_math_0.index
+                            sc_stage_0 = self.scale_ring.index(kv_cons_state_math_0)
                             scale_val = sScales_0[(m_coord, sc_stage_0)]
                             umma_pipeline_0.consumer_wait(umma_cons_state_0)
 
@@ -2407,16 +2375,18 @@ class Ml4FP8MQALogitsKernel:
                             )
                             # Scale LDS + KV release fill latency
                             if cutlass.const_expr(self.remove_kv_wait_in_epilogue):
-                                sc_stage_0 = kv_cons_state_math_0.index
+                                sc_stage_0 = self.scale_ring.index(kv_cons_state_math_0)
                                 scale_val = sScales_0[(m_coord, sc_stage_0)]
+                            self.scale_ring.fence_readers(kv_cons_state_math_0.count)
                             kv_pipeline_0.consumer_release(kv_cons_state_math_0)
                             kv_cons_state_math_0.advance()
                             cute.arch.fence_view_async_tmem_load()
                         else:
                             # Default: scale LDS + KV release first
                             if cutlass.const_expr(self.remove_kv_wait_in_epilogue):
-                                sc_stage_0 = kv_cons_state_math_0.index
+                                sc_stage_0 = self.scale_ring.index(kv_cons_state_math_0)
                                 scale_val = sScales_0[(m_coord, sc_stage_0)]
+                            self.scale_ring.fence_readers(kv_cons_state_math_0.count)
                             kv_pipeline_0.consumer_release(kv_cons_state_math_0)
                             kv_cons_state_math_0.advance()
                             cute.copy(
@@ -2515,11 +2485,6 @@ class Ml4FP8MQALogitsKernel:
                     # Update while-loop condition
                     has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
-                # Release last Q stage (WG 0)
-                if q_idx < batch_size:
-                    q_pipeline.consumer_release(q_cons_state)
-                    q_cons_state.advance()
-
             else:
                 # Math WG 1: process group 1
                 tAcc_1_ref = tCtAcc_base_1[(None, None, None, 0)][((None, None), 0, 0)]
@@ -2572,6 +2537,7 @@ class Ml4FP8MQALogitsKernel:
                     # Q pipeline consumer: wait for Q+Weights SMEM
                     if q_idx != q_idx_old:
                         if q_idx_old < batch_size:
+                            fence_tma_readers()
                             q_pipeline.consumer_release(q_cons_state)
                             q_cons_state.advance()
                         q_pipeline.consumer_wait(q_cons_state)
@@ -2631,14 +2597,14 @@ class Ml4FP8MQALogitsKernel:
                             kv_ready_1 = kv_pipeline_1.consumer_try_wait(kv_cons_state_math_1)
                             umma_ready_1 = umma_pipeline_1.consumer_try_wait(umma_cons_state_1)
                             kv_pipeline_1.consumer_wait(kv_cons_state_math_1, kv_ready_1)
-                            sc_stage_1 = kv_cons_state_math_1.index
+                            sc_stage_1 = self.scale_ring.index(kv_cons_state_math_1)
                             scale_val = sScales_1[(m_coord, sc_stage_1)]
                             umma_pipeline_1.consumer_wait(umma_cons_state_1, umma_ready_1)
                         else:
                             # Gated (Rubin nn=4): plain waits, KV first to
                             # overlap the scale SMEM load with UMMA computation.
                             kv_pipeline_1.consumer_wait(kv_cons_state_math_1)
-                            sc_stage_1 = kv_cons_state_math_1.index
+                            sc_stage_1 = self.scale_ring.index(kv_cons_state_math_1)
                             scale_val = sScales_1[(m_coord, sc_stage_1)]
                             umma_pipeline_1.consumer_wait(umma_cons_state_1)
 
@@ -2657,15 +2623,17 @@ class Ml4FP8MQALogitsKernel:
                                 tTR_rAcc,
                             )
                             if cutlass.const_expr(self.remove_kv_wait_in_epilogue):
-                                sc_stage_1 = kv_cons_state_math_1.index
+                                sc_stage_1 = self.scale_ring.index(kv_cons_state_math_1)
                                 scale_val = sScales_1[(m_coord, sc_stage_1)]
+                            self.scale_ring.fence_readers(kv_cons_state_math_1.count)
                             kv_pipeline_1.consumer_release(kv_cons_state_math_1)
                             kv_cons_state_math_1.advance()
                             cute.arch.fence_view_async_tmem_load()
                         else:
                             if cutlass.const_expr(self.remove_kv_wait_in_epilogue):
-                                sc_stage_1 = kv_cons_state_math_1.index
+                                sc_stage_1 = self.scale_ring.index(kv_cons_state_math_1)
                                 scale_val = sScales_1[(m_coord, sc_stage_1)]
+                            self.scale_ring.fence_readers(kv_cons_state_math_1.count)
                             kv_pipeline_1.consumer_release(kv_cons_state_math_1)
                             kv_cons_state_math_1.advance()
                             cute.copy(
@@ -2756,18 +2724,13 @@ class Ml4FP8MQALogitsKernel:
                     # Update while-loop condition
                     has_work = (next_q_idx != end_q_idx) | (next_kv_idx != end_kv_idx)
 
-                # Release last Q stage (WG 1)
-                if q_idx < batch_size:
-                    q_pipeline.consumer_release(q_cons_state)
-                    q_cons_state.advance()
-
             # TMEM dealloc: math warps are allocator + last consumer.
             # Every math thread has already waited for its own loads
             # (fence_view_async_tmem_load after each tcgen05.ld); the barrier
             # orders the last loads of warps 1-7 before warp 0's
             # tcgen05.dealloc.
             cute.arch.fence_view_async_tmem_load()
-            tmem_dealloc_barrier.arrive_and_wait()
+            sync_tmem_users(tmem_dealloc_barrier)
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
 

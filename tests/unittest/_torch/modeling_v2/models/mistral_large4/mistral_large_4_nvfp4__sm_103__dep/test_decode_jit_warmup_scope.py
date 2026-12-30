@@ -293,6 +293,8 @@ def test_decode_target_forward_enters_decode_jit_warmup_scope_only_when_tuning(
             moe=None,
             ffn_norm=torch.ones(hidden, dtype=torch.bfloat16),
             next_norm=torch.ones(hidden, dtype=torch.bfloat16),
+            can_fused_ffn_quant=False,
+            can_fused_next_quant=False,
         )
     ]
     target.core = SimpleNamespace(
@@ -302,6 +304,7 @@ def test_decode_target_forward_enters_decode_jit_warmup_scope_only_when_tuning(
         dp_group=[0, 1, 2, 3],
         dp_rank=0,
         _sparse_decode=None,
+        _use_pdl=False,
     )
     target.step_args = lambda md: dict(
         num_tokens=rows,

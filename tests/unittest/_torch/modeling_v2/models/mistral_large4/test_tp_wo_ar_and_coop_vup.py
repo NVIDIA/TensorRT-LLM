@@ -115,6 +115,7 @@ def test_wo_ar_push_gate_and_lamport_skip_publish_elide_self_rank_contract(monke
 
     recorded: dict[str, dict] = {}
     monkeypatch.setattr(_lamport, "ensure_process_group", lambda r, w: None)
+    monkeypatch.setattr(_lamport, "check_lamport_topology", lambda flags, world: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (10, 3))
     monkeypatch.setattr(

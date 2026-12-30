@@ -14,7 +14,6 @@ import numpy as np
 import torch
 import triton
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _dspark_draft_kernels as _kernels,
@@ -693,6 +692,7 @@ class TritonMarkovLogits(OpWrapper):
         out: torch.Tensor | None = None,
         *,
         softcap: float | None = None,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         batch, vocab = bias.shape
         chunks = triton.cdiv(vocab, _ARGMAX_BLOCK)
@@ -704,7 +704,7 @@ class TritonMarkovLogits(OpWrapper):
         do_softcap = softcap is not None
         cap = float(softcap) if do_softcap else 1.0
         inv_cap = float(np.float32(1.0) / np.float32(cap)) if do_softcap else 1.0
-        pdl = get_env_enable_pdl()
+        pdl = bool(use_pdl)
         _kernels.markov_logits_kernel[(batch, chunks)](
             base, base.stride(0), bias, out_buf, out_buf.stride(0), part_max, part_idx, vocab,
             inv_cap, cap,
@@ -724,7 +724,9 @@ class TritonMarkovLogits(OpWrapper):
         out: torch.Tensor | None = None,
         *,
         softcap: float | None = None,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
+        del use_pdl
         base_f32 = (
             torch.tanh(base.float() / float(softcap)) * float(softcap)
             if softcap is not None

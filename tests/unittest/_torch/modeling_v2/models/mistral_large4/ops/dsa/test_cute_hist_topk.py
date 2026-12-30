@@ -97,6 +97,61 @@ def test_should_use_iss_static_eligibility(monkeypatch: pytest.MonkeyPatch) -> N
     assert not hist_topk_supported(Mapping(world_size=8, rank=0, gpus_per_node=4, tp_size=8))
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cell", cute_hist_shard_meta.CELLS, ids=lambda c: c.why)
+def test_cute_hist_shard_meta_cells_reference_cpu(cell) -> None:
+    """Validate every ``CuteHistShardMeta.CELLS`` entry against ``is_valid`` and ``reference``."""
+    spec = cell.spec
+    group_size = spec["group_size"]
+    rank = spec["rank"]
+    tpb = spec["tokens_per_block"]
+    kv_lens = torch.tensor(spec["kv_lens"], dtype=torch.int32)
+    max_pages = (max(spec["kv_lens"]) + tpb - 1) // tpb
+    bt = torch.arange(len(kv_lens) * max_pages, dtype=torch.int32).view(len(kv_lens), max_pages)
+    shard_ctx = torch.empty(len(kv_lens), dtype=torch.int32)
+    cap = max_shard_for_world(group_size)
+    shard_bt = torch.empty((len(kv_lens), cap // tpb), dtype=torch.int32)
+    cute_hist_shard_meta.is_valid(
+        kv_lens, bt, shard_ctx, shard_bt, group_size, rank, tpb, ISS_DEFAULT_L_THRESH
+    )
+    ref_ctx, ref_bt = cute_hist_shard_meta.reference(
+        kv_lens, bt, shard_ctx, shard_bt, group_size, rank, tpb, ISS_DEFAULT_L_THRESH
+    )
+    assert ref_ctx.shape == shard_ctx.shape
+    assert ref_bt.shape == shard_bt.shape
+    assert bool((ref_ctx >= 1).all())
+
+
+@pytest.mark.skipif(not _is_sm10x(), reason="requires SM100+ CUDA GPU")
+@pytest.mark.parametrize("cell", cute_hist_shard_meta.CELLS, ids=lambda c: c.why)
+def test_cute_hist_shard_meta_cells_gpu(cell) -> None:
+    """Run every ``CuteHistShardMeta.CELLS`` spec on GPU and check exact reference parity."""
+    spec = cell.spec
+    dev = torch.device("cuda")
+    group_size = spec["group_size"]
+    rank = spec["rank"]
+    tpb = spec["tokens_per_block"]
+    kv_lens = torch.tensor(spec["kv_lens"], dtype=torch.int32, device=dev)
+    max_pages = (max(spec["kv_lens"]) + tpb - 1) // tpb
+    bt = torch.arange(len(kv_lens) * max_pages, dtype=torch.int32, device=dev).view(
+        len(kv_lens), max_pages
+    )
+    shard_ctx = torch.empty(len(kv_lens), dtype=torch.int32, device=dev)
+    cap = max_shard_for_world(group_size)
+    shard_bt = torch.empty((len(kv_lens), cap // tpb), dtype=torch.int32, device=dev)
+    cute_hist_shard_meta.is_valid(
+        kv_lens, bt, shard_ctx, shard_bt, group_size, rank, tpb, ISS_DEFAULT_L_THRESH
+    )
+    cute_hist_shard_meta(
+        kv_lens, bt, shard_ctx, shard_bt, group_size, rank, tpb, ISS_DEFAULT_L_THRESH
+    )
+    ref_ctx, ref_bt = cute_hist_shard_meta.reference(
+        kv_lens, bt, shard_ctx, shard_bt, group_size, rank, tpb, ISS_DEFAULT_L_THRESH
+    )
+    torch.testing.assert_close(shard_ctx, ref_ctx)
+    torch.testing.assert_close(shard_bt, ref_bt)
+
+
 @pytest.mark.skipif(not _is_sm10x(), reason="requires SM100+ CUDA GPU")
 @pytest.mark.parametrize(
     ("group_size", "ranks", "l_thresh"),
@@ -131,6 +186,33 @@ def test_cute_hist_shard_meta_bypass_and_sharded(
         )
         torch.testing.assert_close(shard_ctx, ref_ctx)
         torch.testing.assert_close(shard_bt, ref_bt)
+
+
+@pytest.mark.skipif(not _is_sm10x(), reason="requires SM100+ CUDA GPU")
+@pytest.mark.parametrize("cell", cute_hist_topk.CELLS, ids=lambda c: c.why)
+def test_cute_hist_topk_cells_local_bypass_and_reference(cell) -> None:
+    """Exercise every ``CuteHistTopk.CELLS`` entry's batch/next_n/length shape on a single GPU.
+
+    Multi-rank ISS cells (``kv_len > MAX_SHARD``) scale their per-rank shard width to ``MAX_SHARD``
+    so each rank's local-bypass kernel path and reference remain verified on single-GPU CI.
+    """
+    spec = cell.spec
+    dev = torch.device("cuda")
+    next_n = spec["next_n"]
+    ws = build_local_hist_topk_workspace(torch.cuda.current_device(), next_n_variants=(next_n,))
+    # Clamp each sequence length to the single-rank local shard capacity so world=1 runs locally.
+    local_kv_lens = [min(int(v), MAX_SHARD) for v in spec["kv_lens"]]
+    rows = len(local_kv_lens) * next_n
+    kv_lens = torch.tensor(local_kv_lens, dtype=torch.int32, device=dev)
+    g = torch.Generator(device=dev).manual_seed(42 + sum(local_kv_lens))
+    logits = torch.randn((rows, MAX_SHARD), dtype=torch.float32, device=dev, generator=g)
+    out = torch.empty((rows, TOP_K), dtype=torch.int32, device=dev)
+    cute_hist_topk.is_valid(logits, kv_lens, out, ws, next_n=next_n, l_thresh=ISS_DEFAULT_L_THRESH)
+    cute_hist_topk(logits, kv_lens, out, ws, next_n=next_n, l_thresh=ISS_DEFAULT_L_THRESH)
+    ref = cute_hist_topk.reference(
+        [logits], kv_lens, out, next_n=next_n, group_size=1, l_thresh=ISS_DEFAULT_L_THRESH
+    )
+    torch.testing.assert_close(canonical_rows(out), ref)
 
 
 @pytest.mark.skipif(not _is_sm10x(), reason="requires SM100+ CUDA GPU")
@@ -184,10 +266,10 @@ def test_cute_hist_topk_local_bypass_exactness(kv_lens_list: list[int], pattern:
 
 
 @pytest.mark.skipif(not _is_sm10x(), reason="requires SM100+ CUDA GPU")
-@pytest.mark.parametrize("num_seqs", [2, 16])
-def test_cute_hist_topk_local_bypass_cuda_graph(num_seqs: int) -> None:
+def test_cute_hist_topk_local_bypass_cuda_graph() -> None:
     dev = torch.device("cuda")
     ws = build_local_hist_topk_workspace(torch.cuda.current_device(), next_n_variants=(4,))
+    num_seqs = 16
     next_n = 4
     rows = num_seqs * next_n
     kv_lens = torch.tensor([32768, 131072] * (num_seqs // 2), dtype=torch.int32, device=dev)

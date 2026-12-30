@@ -208,7 +208,7 @@ def _select_low_row_direct_splits(
     return None
 
 
-def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
+def build(device_id: int, *, num_heads: int, use_pdl: bool = True) -> CompiledDsMlaSparseDecode:
     """Compile the cluster variants, direct req-index variants, and SM103/SM107 low-row
     direct/combine+V-up and single-launch cooperative combine+V-up variants.
 
@@ -216,8 +216,13 @@ def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
     belong to PyTorch's allocator and CUDA graph pools.
     """
     with torch.cuda.device(device_id):
-        fns = {ns: _kernel.compile_variant(num_heads, ns, device_id) for ns in SPLITS}
-        direct_fns = {ns: _kernel.compile_direct_variant(num_heads, ns, device_id) for ns in SPLITS}
+        fns = {
+            ns: _kernel.compile_variant(num_heads, ns, device_id, use_pdl=use_pdl) for ns in SPLITS
+        }
+        direct_fns = {
+            ns: _kernel.compile_direct_variant(num_heads, ns, device_id, use_pdl=use_pdl)
+            for ns in SPLITS
+        }
         num_sms = torch.cuda.get_device_properties(device_id).multi_processor_count
         global_fns = None
         global_direct_fns: dict[int, tuple[Callable, Callable]] | None = None
@@ -225,16 +230,22 @@ def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
         coop_direct_vup_fns: dict[tuple[int, bool], Callable] | None = None
         workspaces: _WorkspacePool | None = None
         if torch.cuda.get_device_capability(device_id) in ((10, 3), (10, 7)):
-            global_fns = _kernel._compile_global_variant(num_heads, GLOBAL_SPLITS[0], device_id)
+            global_fns = _kernel._compile_global_variant(
+                num_heads, GLOBAL_SPLITS[0], device_id, use_pdl=use_pdl
+            )
             global_direct_fns = {
                 ns: _kernel.compile_global_direct_variant(
-                    num_heads, ns, device_id, evict_first_kv=_use_evict_first_kv(num_heads, ns)
+                    num_heads,
+                    ns,
+                    device_id,
+                    evict_first_kv=_use_evict_first_kv(num_heads, ns),
+                    use_pdl=use_pdl,
                 )
                 for ns in GLOBAL_SPLITS
             }
             coop_direct_vup_fns = {
                 (ns, ev): _kernel.compile_coop_direct_vup_variant(
-                    num_heads, ns, device_id, evict_first_kv=ev
+                    num_heads, ns, device_id, evict_first_kv=ev, use_pdl=use_pdl
                 )
                 for ns, ev in _coop_direct_vup_modes(num_heads)
             }
@@ -250,7 +261,9 @@ def build(device_id: int, *, num_heads: int) -> CompiledDsMlaSparseDecode:
                 if r <= GLOBAL_MAX_ROWS and r * GLOBAL_SPLITS[0] <= num_sms:
                     vup_keys.add((GLOBAL_SPLITS[0], pick_vup_blocks(r, num_heads, num_sms)))
             combine_vup_fns = {
-                (ns, vb): _kernel.compile_combine_vup_variant(num_heads, ns, vb, device_id)
+                (ns, vb): _kernel.compile_combine_vup_variant(
+                    num_heads, ns, vb, device_id, use_pdl=use_pdl
+                )
                 for ns, vb in sorted(vup_keys)
             }
             max_row_splits = min(GLOBAL_DIRECT_MAX_ROWS * max(GLOBAL_SPLITS), num_sms)

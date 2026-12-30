@@ -39,6 +39,8 @@ from ..ops.dspark.vp_markov_ops import (
     rnn_markov_add_local_argmax,
     rnn_markov_reduce_input,
     softcap_params,
+    symm_fused_markov_step,
+    symm_pair_exchange_reduce,
 )
 
 __all__ = [
@@ -53,7 +55,7 @@ __all__ = [
 
 _softcap_params = softcap_params
 _SYMM_EXCHANGE_MAX_ROWS = 256
-_SYMM_EXCHANGE_CACHE: dict[tuple[int, int, int], "SymmPairExchange"] = {}
+_SYMM_EXCHANGE_CACHE: dict[tuple[int, int, int, bool], "SymmPairExchange"] = {}
 
 
 class SymmPairExchange(_PairExchange):
@@ -111,21 +113,16 @@ class SymmPairExchange(_PairExchange):
         rows = int(layout.buffer.shape[0])
         if layout.zero_width != 0 or not self._uses_symm(rows, layout.buffer.device):
             return self._fallback.exchange(layout)
-        import cutlass
-
         out_pairs = torch.empty((rows, 2), dtype=torch.float32, device=layout.buffer.device)
-        self.compiled(
+        symm_pair_exchange_reduce(
+            self,
             layout.buffer,
-            cutlass.Int32(layout.splits),
+            layout.splits,
             out_pairs,
             self._dummy_tok[:rows],
             self._dummy_tok_i32[:rows],
-            cutlass.Int32(0),
-            cutlass.Int32(0),
-            self.uc_buf,
-            self.peer_ptrs,
-            self.state,
-            cutlass.Int64(self.multicast_base),
+            0,
+            0,
         )
         return out_pairs, 1
 
@@ -139,21 +136,16 @@ class SymmPairExchange(_PairExchange):
         if layout.zero_width != 0 or not self._uses_symm(rows, layout.buffer.device):
             pairs, n_slots = self._fallback.exchange(layout)
             return _reduce_exchanged_pairs(pairs, rows, n_slots, out_dtype)
-        import cutlass
-
         out_tok = torch.empty((rows,), dtype=torch.int64, device=layout.buffer.device)
-        self.compiled(
+        symm_pair_exchange_reduce(
+            self,
             layout.buffer,
-            cutlass.Int32(layout.splits),
+            layout.splits,
             self._scratch_pairs[:rows],
             out_tok,
             self._dummy_tok_i32[:rows],
-            cutlass.Int32(0),
-            cutlass.Int32(1),
-            self.uc_buf,
-            self.peer_ptrs,
-            self.state,
-            cutlass.Int64(self.multicast_base),
+            0,
+            1,
         )
         return out_tok if out_dtype == torch.int64 else out_tok.to(out_dtype)
 
@@ -170,20 +162,15 @@ class SymmPairExchange(_PairExchange):
             or tokens_i32.stride(1) != 1
         ):
             return False
-        import cutlass
-
-        self.compiled(
+        symm_pair_exchange_reduce(
+            self,
             layout.buffer,
-            cutlass.Int32(layout.splits),
+            layout.splits,
             self._scratch_pairs[:rows],
             self._dummy_tok[:rows],
             tokens_i32,
-            cutlass.Int32(col),
-            cutlass.Int32(2),
-            self.uc_buf,
-            self.peer_ptrs,
-            self.state,
-            cutlass.Int64(self.multicast_base),
+            col,
+            2,
         )
         return True
 
@@ -205,29 +192,21 @@ class SymmPairExchange(_PairExchange):
         emitted_out: torch.Tensor,
     ) -> None:
         """Launch fused (optional SymmPairExchange) + emb/state gather + W_se GEMV + MarkovGate."""
-        import cutlass
-
-        fn = self.compiled_fused_stepn if do_exchange else self.compiled_fused_step0
-        assert fn is not None
-        fn(
-            local_pairs,
-            cutlass.Int32(splits),
-            anchor_tok,
-            tokens_out,
-            cutlass.Int32(write_col),
-            emb_w,
-            cutlass.Int32(emb_w.shape[0]),
-            state_in,
-            w_se,
-            h_proj,
-            joint_bias,
-            state_out,
-            emitted_out,
-            self.uc_buf,
-            self.peer_ptrs,
-            self.state,
-            self._scratch_tok,
-            cutlass.Int64(self.multicast_base),
+        symm_fused_markov_step(
+            self,
+            do_exchange=do_exchange,
+            local_pairs=local_pairs,
+            splits=splits,
+            anchor_tok=anchor_tok,
+            tokens_out=tokens_out,
+            write_col=write_col,
+            emb_w=emb_w,
+            state_in=state_in,
+            w_se=w_se,
+            h_proj=h_proj,
+            joint_bias=joint_bias,
+            state_out=state_out,
+            emitted_out=emitted_out,
         )
 
 
@@ -236,6 +215,7 @@ def build_symm_pair_exchange(
     fallback: _PairExchange,
     *,
     max_rows: int = _SYMM_EXCHANGE_MAX_ROWS,
+    use_pdl: bool = True,
 ) -> Optional[SymmPairExchange]:
     """Build or fetch a cached 3-slot MNNVL ``SymmPairExchange`` for ``mapping``."""
     if (
@@ -252,7 +232,7 @@ def build_symm_pair_exchange(
     dev_idx = torch.cuda.current_device()
     if torch.cuda.get_device_capability(dev_idx) not in ((10, 3), (10, 7)):
         return None
-    key = (int(mapping.tp_rank), int(mapping.tp_size), int(dev_idx))
+    key = (int(mapping.tp_rank), int(mapping.tp_size), int(dev_idx), bool(use_pdl))
     cached = _SYMM_EXCHANGE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -270,8 +250,6 @@ def build_symm_pair_exchange(
     import cutlass.cute as cute
     import torch.distributed._symmetric_memory as symm_mem
     from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
-
-    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
     from ..kernels import _symm_pair_exchange_kernel as _spk
 
@@ -325,13 +303,12 @@ def build_symm_pair_exchange(
                 cutlass.Int32, (_spk.STATE_WORDS,), assumed_align=4
             )
             stream = make_fake_stream(use_tvm_ffi_env_stream=True)
-            use_pdl = get_env_enable_pdl()
             kernel = _spk.SymmPairExchangeKernel(
                 tp_rank=rank,
                 world_size=world,
                 max_rows=max_rows,
                 use_multicast=use_mc,
-                use_pdl=use_pdl,
+                use_pdl=bool(use_pdl),
             )
             compiled = cute.compile(
                 kernel,
@@ -679,9 +656,11 @@ class SoftcapVocabParallelHead(VocabParallelHead):
         *,
         softcap: Optional[float] = None,
         gather_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+        use_pdl: bool = True,
     ) -> None:
         super().__init__(lm_head)
-        symm_ex = build_symm_pair_exchange(lm_head.mapping, self._exchange)
+        self._use_pdl = bool(use_pdl)
+        symm_ex = build_symm_pair_exchange(lm_head.mapping, self._exchange, use_pdl=self._use_pdl)
         if symm_ex is not None:
             self._exchange = symm_ex
         self.softcap: Optional[float] = float(softcap) if softcap else None
@@ -720,7 +699,9 @@ class SoftcapVocabParallelHead(VocabParallelHead):
         """Upgrade ``_exchange`` to :class:`SymmPairExchange` once the process group is ready."""
         if isinstance(self._exchange, SymmPairExchange):
             return
-        symm_ex = build_symm_pair_exchange(self.lm_head.mapping, self._exchange)
+        symm_ex = build_symm_pair_exchange(
+            self.lm_head.mapping, self._exchange, use_pdl=self._use_pdl
+        )
         if symm_ex is not None:
             self._exchange = symm_ex
             logger.info(

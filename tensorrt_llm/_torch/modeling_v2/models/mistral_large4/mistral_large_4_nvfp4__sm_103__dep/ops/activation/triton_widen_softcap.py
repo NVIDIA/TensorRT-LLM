@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): same implementation as
+# ../../mistral_large_4_nvfp4__sm_107__dep/ops/activation/triton_widen_softcap.py (ARCHS=SM_103 vs
+# SM_107 and cached use_pdl parameter); sm_103 and sm_107 targets are maintained independently.
 """The final-logit soft-cap with the fp32 upcast before it, in one pass: ``cap * tanh(x / cap)``
 over bf16 lm_head logits that need no vocabulary gather (a full-vocabulary lm_head under
 attention DP), written as fp32.
@@ -18,7 +21,6 @@ import numpy as np
 import torch
 import triton
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _widen_softcap_kernel as _kernel,
@@ -66,11 +68,11 @@ class TritonWidenSoftcap(OpWrapper):
         ),
     )
 
-    def __call__(self, x: torch.Tensor, cap: float) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, cap: float, *, use_pdl: bool = True) -> torch.Tensor:
         rows, cols = x.shape
         out = x.new_empty((rows, cols), dtype=torch.float32)
         inv_cap = float(np.float32(1.0) / np.float32(cap))
-        pdl = get_env_enable_pdl()
+        pdl = bool(use_pdl)
         _kernel.softcap_gather_kernel[(rows, 1, triton.cdiv(cols, _BLOCK_V))](
             x,
             rows,
@@ -87,10 +89,12 @@ class TritonWidenSoftcap(OpWrapper):
         )
         return out
 
-    def reference(self, x: torch.Tensor, cap: float) -> torch.Tensor:
+    def reference(self, x: torch.Tensor, cap: float, *, use_pdl: bool = True) -> torch.Tensor:
+        del use_pdl
         return torch.tanh(x.float() / cap) * cap
 
-    def is_valid(self, x: torch.Tensor, cap: float) -> None:
+    def is_valid(self, x: torch.Tensor, cap: float, *, use_pdl: bool = True) -> None:
+        del use_pdl
         if x.dtype != torch.bfloat16 or x.dim() != 2 or not x.is_contiguous():
             raise ValueError(
                 f"triton_widen_softcap: x must be contiguous 2-D bf16, got {x.dtype} "

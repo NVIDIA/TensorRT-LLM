@@ -93,13 +93,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.vp_markov impo
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.dspark.worker import (
     MistralLarge4DSparkWorker,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
-    SCALE_LD_ALIGN as _VUP_SCALE_LD_ALIGN,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
-    layer_norm_fp8_quantize_dg,
-    v_up_fp8_quantize_into,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.activation.silu_and_mul_fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
     silu_and_mul_fp8_quantize_1x128_packed_ue8m0,
 )
@@ -200,6 +193,13 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.renorm_moe_ro
     renorm_moe_routing_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm import layer_norm
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_dg_prologues import (  # noqa: E501
+    SCALE_LD_ALIGN as _VUP_SCALE_LD_ALIGN,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_dg_prologues import (  # noqa: E501
+    layer_norm_fp8_quantize_dg,
+    v_up_fp8_quantize_into,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
     fp8_quantize_1x128_packed_ue8m0,
 )
@@ -246,7 +246,7 @@ from ..ops.gemm.ml4_mx_gemv import (
     prepare_r128c4_weight_scale,
 )
 from ..ops.gemm.ml4_mx_gemv import precompile as precompile_ml4_gemv
-from ..runtime_hooks import build_tep_runtime_hooks
+from ..runtime_hooks import build_ml4_copy_plan, build_tep_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from ..weights_tp import prepare_decode_v_b
 from . import weights as _weights
@@ -1255,6 +1255,7 @@ class PrefillTarget:
                 step["indexer_k_cache_block_offsets"][ctx : ctx + num_gens],
                 step["scheduler_metadata_buffer"],
                 core._max_ctx_len,
+                use_pdl=core._use_pdl,
             )
             dsa_indexer_topk_decode(
                 logits, kv_lens, topk_buf[tc:], next_n,
@@ -1911,6 +1912,7 @@ class DecodeTarget:
                 iss["shard_block_table"],
                 iss["schedule"],
                 iss["capacity"],
+                use_pdl=core._use_pdl,
             )
             cute_hist_topk(
                 logits,
@@ -1929,6 +1931,7 @@ class DecodeTarget:
             step["indexer_k_cache_block_offsets"][:num_gens],
             step["scheduler_metadata_buffer"],
             core._max_ctx_len,
+            use_pdl=core._use_pdl,
         )
         dsa_indexer_topk_decode(
             logits, kv_lens, topk_buf, next_n,
@@ -2516,6 +2519,15 @@ class ModelingV2MistralLarge4Nvfp4Sm103Tep(
         self.softcap = float(cfg.softmax_tanh_gating)
         self.runtime_hooks = build_tep_runtime_hooks(
             model_config.mapping, use_cuda_graph=model_config.use_cuda_graph, perf_hooks=True
+        )
+        self.copy_plan = build_ml4_copy_plan(
+            use_cuda_graph=model_config.use_cuda_graph,
+            max_batch_size=model_config.max_batch_size,
+            max_draft_len=(
+                getattr(model_config.spec_config, "max_draft_len", 0)
+                if model_config.spec_config is not None
+                else 0
+            ),
         )
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)

@@ -68,8 +68,6 @@ from cutlass.cutlass_dsl import T as _T
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
 D_NOPE = 512
 D_ROPE = 64
 D_QK = D_NOPE + D_ROPE
@@ -1682,6 +1680,7 @@ def _launch(
     num_heads: cutlass.Constexpr[int],
     num_splits: cutlass.Constexpr[int],
     global_partials: cutlass.Constexpr[bool] = False,
+    use_pdl: cutlass.Constexpr[bool] = True,
 ) -> None:
     rows = indices.shape[0]
     h_q = q.shape[1]
@@ -1730,7 +1729,7 @@ def _launch(
         cluster=(cluster_splits, 1, 1),
         stream=stream,
         min_blocks_per_mp=1,
-        use_pdl=get_env_enable_pdl(),
+        use_pdl=use_pdl,
     )
 
 
@@ -1750,6 +1749,7 @@ def _launch_direct(
     stream: cuda_driver.CUstream,
     num_heads: cutlass.Constexpr[int],
     num_splits: cutlass.Constexpr[int],
+    use_pdl: cutlass.Constexpr[bool] = True,
 ) -> None:
     rows = indices.shape[0]
     h_q = q.shape[1]
@@ -1796,19 +1796,21 @@ def _launch_direct(
         cluster=(num_splits, 1, 1),
         stream=stream,
         min_blocks_per_mp=1,
-        use_pdl=get_env_enable_pdl(),
+        use_pdl=use_pdl,
     )
 
 
-_COMPILED: dict[tuple[int, int, int], Callable] = {}
-_DIRECT_COMPILED: dict[tuple[int, int, int], Callable] = {}
+_COMPILED: dict[tuple[int, int, int, bool], Callable] = {}
+_DIRECT_COMPILED: dict[tuple[int, int, int, bool], Callable] = {}
 
 
-def compile_direct_variant(num_heads: int, num_splits: int, device_index: int) -> Callable:
+def compile_direct_variant(
+    num_heads: int, num_splits: int, device_index: int, *, use_pdl: bool = True
+) -> Callable:
     """Compile a cluster-combine decode variant with inline request-index-to-page-table lookup."""
     if num_heads not in SUPPORTED_HEADS or num_splits not in SUPPORTED_SPLITS:
         raise ValueError(f"no direct variant for {num_heads} heads and {num_splits} splits")
-    key = (device_index, num_heads, num_splits)
+    key = (device_index, num_heads, num_splits, bool(use_pdl))
     if key not in _DIRECT_COMPILED:
         make = cute.runtime.make_fake_compact_tensor
         make_strided = cute.runtime.make_fake_tensor
@@ -1834,6 +1836,7 @@ def compile_direct_variant(num_heads: int, num_splits: int, device_index: int) -
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
             num_heads,
             num_splits,
+            bool(use_pdl),
             options="--enable-tvm-ffi --opt-level 2",
         )
     return _DIRECT_COMPILED[key]
@@ -1875,10 +1878,12 @@ def launch_direct(
     return out
 
 
-def compile_variant(num_heads: int, num_splits: int, device_index: int) -> Callable:
+def compile_variant(
+    num_heads: int, num_splits: int, device_index: int, *, use_pdl: bool = True
+) -> Callable:
     """The launcher for `num_heads` real heads and `num_splits` CTAs per row, compiled once per
     process and device. Rows, the query's head count and the pool's row count are runtime."""
-    key = (device_index, num_heads, num_splits)
+    key = (device_index, num_heads, num_splits, bool(use_pdl))
     if key not in _COMPILED:
         if num_heads not in SUPPORTED_HEADS or num_splits not in SUPPORTED_SPLITS:
             raise ValueError(f"no variant for {num_heads} heads and {num_splits} splits")
@@ -1897,6 +1902,8 @@ def compile_variant(num_heads: int, num_splits: int, device_index: int) -> Calla
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=False),
             num_heads,
             num_splits,
+            False,
+            bool(use_pdl),
             options="--enable-tvm-ffi --opt-level 2",
         )
     return _COMPILED[key]
@@ -1993,17 +2000,18 @@ def _launch_global_combine(
     stream: cuda_driver.CUstream,
     num_heads: cutlass.Constexpr[int],
     num_splits: cutlass.Constexpr[int],
+    use_pdl: cutlass.Constexpr[bool] = True,
 ) -> None:
     _global_combine_kernel(partials, out, num_heads, num_splits).launch(
         grid=(out.shape[0], num_heads, 1),
         block=(128, 1, 1),
         stream=stream,
-        use_pdl=get_env_enable_pdl(),
+        use_pdl=use_pdl,
     )
 
 
-_GLOBAL_COMPILED: dict[tuple[int, int, int], tuple[Callable, Callable]] = {}
-_GLOBAL_DIRECT_COMPILED: dict[tuple[int, int, int, bool], tuple[Callable, Callable]] = {}
+_GLOBAL_COMPILED: dict[tuple[int, int, int, bool], tuple[Callable, Callable]] = {}
+_GLOBAL_DIRECT_COMPILED: dict[tuple[int, int, int, bool, bool], tuple[Callable, Callable]] = {}
 
 
 @cute.jit
@@ -2023,6 +2031,7 @@ def _launch_global_direct_partial(
     num_heads: cutlass.Constexpr[int],
     num_splits: cutlass.Constexpr[int],
     evict_first_kv: cutlass.Constexpr[bool] = False,
+    use_pdl: cutlass.Constexpr[bool] = True,
 ) -> None:
     rows = indices.shape[0]
     h_q = q.shape[1]
@@ -2069,7 +2078,7 @@ def _launch_global_direct_partial(
         cluster=(1, 1, 1),
         stream=stream,
         min_blocks_per_mp=1,
-        use_pdl=get_env_enable_pdl(),
+        use_pdl=use_pdl,
     )
 
 
@@ -3026,6 +3035,7 @@ def _launch_coop_direct_vup(
     num_heads: cutlass.Constexpr[int],
     num_splits: cutlass.Constexpr[int],
     evict_first_kv: cutlass.Constexpr[bool] = False,
+    use_pdl: cutlass.Constexpr[bool] = True,
 ) -> None:
     rows = indices.shape[0]
     h_q = q.shape[1]
@@ -3074,11 +3084,11 @@ def _launch_coop_direct_vup(
         cluster=(1, 1, 1),
         stream=stream,
         min_blocks_per_mp=1,
-        use_pdl=get_env_enable_pdl(),
+        use_pdl=use_pdl,
     )
 
 
-_COOP_DIRECT_VUP_COMPILED: dict[tuple[int, int, int, bool], Callable] = {}
+_COOP_DIRECT_VUP_COMPILED: dict[tuple[int, int, int, bool, bool], Callable] = {}
 
 
 def compile_coop_direct_vup_variant(
@@ -3087,6 +3097,7 @@ def compile_coop_direct_vup_variant(
     device_index: int,
     *,
     evict_first_kv: bool = False,
+    use_pdl: bool = True,
 ) -> Callable:
     """Compile single-launch cooperative split-K direct decode + combine + V-up kernel."""
     if num_heads not in SUPPORTED_HEADS or num_splits not in (8, 16, 32):
@@ -3094,7 +3105,7 @@ def compile_coop_direct_vup_variant(
             f"no coop-direct-vup variant for {num_heads} heads and {num_splits} splits"
         )
     coop_direct_vup_smem_layout(num_heads, num_splits)
-    key = (device_index, num_heads, num_splits, bool(evict_first_kv))
+    key = (device_index, num_heads, num_splits, bool(evict_first_kv), bool(use_pdl))
     if key not in _COOP_DIRECT_VUP_COMPILED:
         make = cute.runtime.make_fake_compact_tensor
         make_strided = cute.runtime.make_fake_tensor
@@ -3134,6 +3145,7 @@ def compile_coop_direct_vup_variant(
             num_heads,
             num_splits,
             bool(evict_first_kv),
+            bool(use_pdl),
             options="--enable-tvm-ffi --opt-level 2",
         )
     return _COOP_DIRECT_VUP_COMPILED[key]
@@ -3194,11 +3206,12 @@ def compile_global_direct_variant(
     device_index: int,
     *,
     evict_first_kv: bool = False,
+    use_pdl: bool = True,
 ) -> tuple[Callable, Callable]:
     """Compile cluster-free, zero-atomic split-K decode with inline req-index lookup + combine."""
     if num_heads not in SUPPORTED_HEADS or num_splits not in (4, 8, 16, 32):
         raise ValueError(f"no global-direct variant for {num_heads} heads and {num_splits} splits")
-    key = (device_index, num_heads, num_splits, bool(evict_first_kv))
+    key = (device_index, num_heads, num_splits, bool(evict_first_kv), bool(use_pdl))
     if key not in _GLOBAL_DIRECT_COMPILED:
         make = cute.runtime.make_fake_compact_tensor
         make_strided = cute.runtime.make_fake_tensor
@@ -3233,6 +3246,7 @@ def compile_global_direct_variant(
             num_heads,
             num_splits,
             bool(evict_first_kv),
+            bool(use_pdl),
             options="--enable-tvm-ffi --opt-level 2",
         )
         combine = cute.compile(
@@ -3242,6 +3256,7 @@ def compile_global_direct_variant(
             stream,
             num_heads,
             num_splits,
+            bool(use_pdl),
             options="--enable-tvm-ffi --opt-level 2",
         )
         _GLOBAL_DIRECT_COMPILED[key] = (partial, combine)
@@ -3288,12 +3303,12 @@ def launch_global_direct(
 
 
 def _compile_global_variant(
-    num_heads: int, num_splits: int, device_index: int
+    num_heads: int, num_splits: int, device_index: int, *, use_pdl: bool = True
 ) -> tuple[Callable, Callable]:
     """Compile independent split CTAs and a separate FP32 combine launch."""
     if num_heads not in SUPPORTED_HEADS or num_splits not in (4, 8, 16, 32):
         raise ValueError(f"no global variant for {num_heads} heads and {num_splits} splits")
-    key = (device_index, num_heads, num_splits)
+    key = (device_index, num_heads, num_splits, bool(use_pdl))
     if key not in _GLOBAL_COMPILED:
         make = cute.runtime.make_fake_compact_tensor
         rows, h_q, n_rows = cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
@@ -3319,6 +3334,7 @@ def _compile_global_variant(
             num_heads,
             num_splits,
             True,
+            bool(use_pdl),
             options="--enable-tvm-ffi --opt-level 2",
         )
         combine = cute.compile(
@@ -3328,6 +3344,7 @@ def _compile_global_variant(
             stream,
             num_heads,
             num_splits,
+            bool(use_pdl),
             options="--enable-tvm-ffi --opt-level 2",
         )
         _GLOBAL_COMPILED[key] = (partial, combine)
@@ -3523,17 +3540,23 @@ def _launch_global_combine_vup(
     num_heads: cutlass.Constexpr[int],
     num_splits: cutlass.Constexpr[int],
     v_blocks: cutlass.Constexpr[int],
+    use_pdl: cutlass.Constexpr[bool] = True,
 ) -> None:
     _global_combine_vup_kernel(partials, v_b, out_i32, num_heads, num_splits, v_blocks).launch(
         grid=(out_i32.shape[0], num_heads, v_blocks),
         block=(128, 1, 1),
         stream=stream,
-        use_pdl=get_env_enable_pdl(),
+        use_pdl=use_pdl,
     )
 
 
 def compile_combine_vup_variant(
-    num_heads: int, num_splits: int, v_blocks: int, device_index: int
+    num_heads: int,
+    num_splits: int,
+    v_blocks: int,
+    device_index: int,
+    *,
+    use_pdl: bool = True,
 ) -> Callable:
     """Compile fused split-K combine + V-up kernel for low/mid-row decode."""
     if (
@@ -3544,7 +3567,7 @@ def compile_combine_vup_variant(
         raise ValueError(
             f"no combine_vup variant for heads={num_heads}, splits={num_splits}, v_blocks={v_blocks}"
         )
-    key = (device_index, num_heads, num_splits, v_blocks)
+    key = (device_index, num_heads, num_splits, v_blocks, bool(use_pdl))
     if key not in _COMBINE_VUP_COMPILED:
         make = cute.runtime.make_fake_compact_tensor
         rows = cute.sym_int64()
@@ -3571,6 +3594,7 @@ def compile_combine_vup_variant(
             num_heads,
             num_splits,
             v_blocks,
+            bool(use_pdl),
             options="--enable-tvm-ffi --opt-level 2",
         )
     return _COMBINE_VUP_COMPILED[key]

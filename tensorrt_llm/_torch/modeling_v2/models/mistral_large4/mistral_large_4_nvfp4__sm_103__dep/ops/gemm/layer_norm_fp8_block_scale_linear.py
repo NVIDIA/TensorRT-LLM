@@ -10,13 +10,13 @@ import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_dg_prologue_kernels import (  # noqa: E501
-    layer_norm_fp8_quantize_dg,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.fp8_prequantized_swap_ab_gemm import (  # noqa: E501
     fp8_prequantized_swap_ab_gemm,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm import layer_norm
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_dg_prologues import (  # noqa: E501
+    layer_norm_fp8_quantize_dg,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
     fp8_quantize_1x128_packed_ue8m0,
 )
@@ -28,7 +28,12 @@ WQ_B = 4096
 
 
 def layer_norm_fp8_quantize(
-    x: torch.Tensor, norm_weight: torch.Tensor, norm_bias: torch.Tensor, eps: float
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    eps: float,
+    *,
+    use_pdl: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``fp8_quantize_1x128_packed_ue8m0(layer_norm(x, ...))`` in one Triton launch.
 
@@ -36,7 +41,7 @@ def layer_norm_fp8_quantize(
     int32 ``[rows, ceil(N / 512)]`` with strides ``(1, align(rows, 4))`` (DeepGEMM MN-major
     packed UE8M0, padding rows zeroed).
     """
-    return layer_norm_fp8_quantize_dg(x, norm_weight, norm_bias, eps)
+    return layer_norm_fp8_quantize_dg(x, norm_weight, norm_bias, eps, use_pdl=use_pdl)
 
 
 class LayerNormFp8BlockScaleLinear(OpWrapper):
@@ -94,8 +99,10 @@ class LayerNormFp8BlockScaleLinear(OpWrapper):
         eps: float,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
-        codes, scale = layer_norm_fp8_quantize(x, norm_weight, norm_bias, eps)
+        codes, scale = layer_norm_fp8_quantize(x, norm_weight, norm_bias, eps, use_pdl=use_pdl)
         return fp8_prequantized_swap_ab_gemm(
             codes, scale, weight, weight_scale, torch.bfloat16, True
         )
@@ -108,8 +115,11 @@ class LayerNormFp8BlockScaleLinear(OpWrapper):
         eps: float,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         """fp64 LayerNorm rounded to bf16, exact 1x128 UE8M0 quantization, and fp32 GEMM."""
+        del use_pdl
         normed = layer_norm.reference(x, norm_weight, norm_bias, eps)
         codes, scale = fp8_quantize_1x128_packed_ue8m0.reference(normed)
         return fp8_prequantized_swap_ab_gemm.reference(
@@ -124,7 +134,10 @@ class LayerNormFp8BlockScaleLinear(OpWrapper):
         eps: float,
         weight: torch.Tensor,
         weight_scale: torch.Tensor,
+        *,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         if x.dtype != torch.bfloat16 or x.dim() != 2 or x.stride(-1) != 1:
             raise ValueError(
                 f"x must be 2-D bf16 with unit stride over its last dim; got {x.dtype}, "

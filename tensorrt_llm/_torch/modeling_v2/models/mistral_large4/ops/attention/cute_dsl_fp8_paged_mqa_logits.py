@@ -10,7 +10,6 @@ import cutlass
 import cutlass.cute as cute
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._fp8_paged_mqa_logits import (
@@ -587,9 +586,6 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
     padding dummies), mixed steps, DSpark verify steps, and V2 manager paged pools.
     """
 
-    def __init__(self) -> None:
-        self._use_pdl = get_env_enable_pdl()
-
     def __call__(
         self,
         q: torch.Tensor,
@@ -603,6 +599,8 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
         epi_dtype: torch.dtype = torch.float32,
         acc_dtype: torch.dtype = torch.float32,
         output_dtype: torch.dtype = torch.float32,
+        *,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         return _Ml4PagedMQALogitsRunner.forward(
             q,
@@ -616,7 +614,7 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
             epi_dtype=epi_dtype,
             acc_dtype=acc_dtype,
             output_dtype=output_dtype,
-            pdl=self._use_pdl,
+            pdl=use_pdl,
             kv_cache_policy=_L2_EVICT_FIRST_POLICY,
         )
 
@@ -646,6 +644,8 @@ class CuteDslFp8PagedMqaLogits(OpWrapper):
         epi_dtype: torch.dtype = torch.float32,
         acc_dtype: torch.dtype = torch.float32,
         output_dtype: torch.dtype = torch.float32,
+        *,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         """The causal scores in fp64, rounded once; NaN where unspecified.
 

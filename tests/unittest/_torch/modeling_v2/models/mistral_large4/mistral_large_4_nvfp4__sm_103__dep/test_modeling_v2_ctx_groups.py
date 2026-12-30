@@ -392,6 +392,7 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         topk = 4
         local_experts = 32
         expert_call_tokens = 65536
+        _use_pdl = True
         moe_comm = MoeCommHandle(
             lamport=None,
             a2a=None,
@@ -455,17 +456,20 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         assert gathered == ("g_codes", "g_scales", "g_ids", "g_weights")
         return routed_out
 
-    def fake_combine(routed_all, shared, res, next_norm, eps, counts, comm, *, emit_fp8=False):
+    def fake_combine(
+        routed_all, shared, res, next_norm, eps, counts, comm, *, emit_fp8=False, use_pdl=True
+    ):
+        del use_pdl
         calls.append(f"combine(fp8={emit_fp8})")
         assert routed_all is routed_out and shared is shared_out and res is residual
         val = routed_all + shared + res
         return (val, "c_fp8", "s_fp8") if emit_fp8 else val
 
     target._dense_prequant = fake_dense_prequant
+    target._routed_experts_fn = fake_routed
     monkeypatch.setattr(M, "_own_routing", fake_routing)
     monkeypatch.setattr(M, "moe_dispatch", fake_dispatch)
     monkeypatch.setattr(M, "moe_combine_payload", fake_payload)
-    monkeypatch.setattr(M, "_routed_experts", fake_routed)
     monkeypatch.setattr(M, "moe_combine", fake_combine)
 
     L_moe = SimpleNamespace(moe=object(), next_norm=object())
@@ -589,6 +593,7 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         topk=4,
         local_experts=16,
         expert_call_tokens=65536,
+        _use_pdl=True,
         moe_comm=MoeCommHandle(
             lamport=lamport_sentinel,
             a2a=a2a_sentinel,
@@ -615,13 +620,15 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         assert out is None
         return shared_out
 
-    def fake_a2a_epilogue(routed, shared, res, next_norm, eps, *, emit_fp8=False):
+    def fake_a2a_epilogue(routed, shared, res, next_norm, eps, *, emit_fp8=False, use_pdl=True):
+        del use_pdl
         a2a_events.append(f"epilogue(fp8={emit_fp8})")
         assert shared is shared_out and res is residual
         val = routed + shared + res
         return (val, "ac_fp8", "as_fp8") if emit_fp8 else val
 
     a2a_target._dense_prequant = fake_a2a_dense
+    a2a_target._routed_experts_fn = fake_routed
     monkeypatch.setattr(M, "a2a_moe_combine", fake_a2a_combine)
     monkeypatch.setattr(M, "moe_combine_epilogue", fake_a2a_epilogue)
     o_fp8_hi = torch.ones((2049, 8), dtype=torch.uint8).as_subclass(_FakeCudaNoRecordTensor)
@@ -676,7 +683,7 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     monkeypatch.setattr(
         M,
         "moe_combine_epilogue",
-        lambda routed, shared, res, next_norm, eps, *, emit_fp8=False: (
+        lambda routed, shared, res, next_norm, eps, *, emit_fp8=False, use_pdl=True: (
             a2a_events.append(f"epilogue(fp8={emit_fp8})"),
             (routed + shared + res, "gc_fp8", "gs_fp8") if emit_fp8 else (routed + shared + res),
         )[1],
@@ -745,8 +752,8 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         dec_finalize_flags.append(finalize)
         return routed_out
 
+    dec_target._routed_experts_fn = fake_dec_routed
     monkeypatch.setattr(M, "_own_codes", fake_dec_codes)
-    monkeypatch.setattr(M, "_routed_experts", fake_dec_routed)
     a2a_events.clear()
     dec_out, dec_res = dec_target._moe(
         o, L_moe, residual, (16384, 16384, 16384, 16384, 16384, 36, 36, 36)
@@ -765,6 +772,7 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
         topk=4,
         local_experts=16,
         expert_call_tokens=16000,
+        _use_pdl=True,
         moe_comm=a2a_target.core.moe_comm,
     )
     dec_out2, _ = dec_target._moe(o, L_moe, residual, (16384, 36, 36, 36, 36, 36, 36, 36))
@@ -868,6 +876,7 @@ def test_prefill_moe_single_stream_attention_order_and_combine_inplace(monkeypat
     attn_target.core.qk_dim = 128
     attn_target.core.nope = 64
     attn_target.core.shared_source = [False] * _LAYERS
+    attn_target.core._use_pdl = False
     attn_target._ws_profiled = True
     rows = 2
     q_size = rows * M._FLASH_MLA_HEADS * _LAT_DIM

@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# MV2-EXCEPTION(kernel): extends
+# ../../mistral_large_4_nvfp4__sm_107__dep/ops/comm/_moe_workspace.py for SM103 3-slot tiled
+# Lamport workspaces and multi-node A2A; sm_103 and sm_107 targets are maintained independently.
 """Workspaces for the attention-DP expert path's one-shot Lamport collectives and MNNVL alltoall.
 
 Not an entry: holds ``MoeCommWorkspace`` (built at load by ``build_moe_comm_workspace`` for

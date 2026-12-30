@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from test_common.multicast import check_multicast
 
 __extra_import_path__ = ["../../../../comm"]
 import _rank_job  # noqa: E402 -- needs the path declared above
@@ -58,6 +59,7 @@ def _constants():
 def test_symm_logits_gather_world4() -> None:
     if _supported_devices() < _WORLD_SIZE:
         pytest.skip(f"the world-4 cells need {_WORLD_SIZE} sm_103/sm_107 GPUs")
+    check_multicast(_WORLD_SIZE)
     _rank_job.run("symm_logits_gather", world_size=_WORLD_SIZE, directory=_HERE)
 
 

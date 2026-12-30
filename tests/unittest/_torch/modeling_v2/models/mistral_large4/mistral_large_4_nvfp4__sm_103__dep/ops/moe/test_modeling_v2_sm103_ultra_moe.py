@@ -25,8 +25,9 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep import (  # noqa: E501
     weights as W,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.kernels.moe.sm103_2cta_moe_runner import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.moe.sm103_ultra_moe import (  # noqa: E501
     Sm103UltraMoeExecutor,
+    sm103_ultra_moe,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.weight_table import (
     _swizzle,
@@ -256,7 +257,24 @@ def test_sm103_ultra_moe_executor_parity_and_chunking() -> None:
         expert_offset=expert_offset,
     )
     out_single = torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16, device=device)
-    executor.run(
+    sm103_ultra_moe.is_valid(
+        executor,
+        codes,
+        scales,
+        ids,
+        weights,
+        cute_fc1_w,
+        cute_fc1_s,
+        cute_fc2_w,
+        cute_fc2_s,
+        out1_gate,
+        gscale2,
+        out2,
+        out=out_single,
+        call_tokens=rows,
+    )
+    sm103_ultra_moe(
+        executor,
         codes,
         scales,
         ids,
@@ -286,7 +304,8 @@ def test_sm103_ultra_moe_executor_parity_and_chunking() -> None:
 
     # Multi-chunk execution must agree closely with single-chunk execution (identical zeroing & values).
     out_chunked = torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16, device=device)
-    executor.run(
+    sm103_ultra_moe(
+        executor,
         codes,
         scales,
         ids,
@@ -311,7 +330,8 @@ def test_sm103_ultra_moe_executor_parity_and_chunking() -> None:
     # All-empty local experts chunk must still produce exact zeros without launching invalid grids.
     empty_ids = torch.zeros((256, top_k), dtype=torch.int32, device=device)
     out_empty = torch.full((256, hidden), 7.0, dtype=torch.bfloat16, device=device)
-    executor.run(
+    sm103_ultra_moe(
+        executor,
         codes[:256],
         scales[: 256 * (hidden // _NVFP4_SF_VEC)],
         empty_ids,

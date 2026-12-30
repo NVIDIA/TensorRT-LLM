@@ -35,6 +35,7 @@ def moe_combine_epilogue(
     eps: float,
     *,
     emit_fp8: bool = False,
+    use_pdl: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse ``routed + shared`` with optional in-place residual add, RMSNorm, and FP8 quant."""
     if residual is None:
@@ -45,7 +46,7 @@ def moe_combine_epilogue(
         return routed
     if routed.is_cuda and routed.shape[1] % 128 == 0:
         out, fp8_codes, fp8_scale, _ = add2_rmsnorm_fp8_quantize(
-            routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8
+            routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8, use_pdl=use_pdl
         )
         if emit_fp8:
             assert fp8_codes is not None and fp8_scale is not None
@@ -106,6 +107,7 @@ class MoeCombine(OpWrapper):
         comm: MoeCommHandle,
         *,
         emit_fp8: bool = False,
+        use_pdl: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if use_one_shot(counts, comm):
             out = lamport_moe_combine(
@@ -123,7 +125,9 @@ class MoeCombine(OpWrapper):
         else:
             sizes = None if len(set(counts)) == 1 else list(counts)
             routed = reducescatter(partial, sizes, comm.dp_group, comm.dp_pg)
-        return moe_combine_epilogue(routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8)
+        return moe_combine_epilogue(
+            routed, shared, residual, norm_weight, eps, emit_fp8=emit_fp8, use_pdl=use_pdl
+        )
 
     def reference(
         self,
@@ -169,7 +173,9 @@ class MoeCombine(OpWrapper):
         comm: MoeCommHandle,
         *,
         emit_fp8: bool = False,
+        use_pdl: bool = True,
     ) -> None:
+        del use_pdl
         if use_one_shot(counts, comm):
             lamport_moe_combine.is_valid(
                 partial, shared, residual, norm_weight, eps, counts, comm.lamport
