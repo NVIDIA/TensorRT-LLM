@@ -69,7 +69,7 @@ def sanityCheckItemCount(String oldPath, String newPath, boolean requireOld = tr
     if (diffPct >= 50.0) {
         unstable("WARNING: item-count ${shrinkOnly ? 'shrink' : 'difference'} ${String.format('%.1f', diffPct)}% " +
                  ">= 50% for ${newPath}; not auto-committing it. Download the archived " +
-                 "${newPath}, review, and upload manually.")
+                 "new_test_durations.json, review, and upload manually.")
         return false
     }
     return true
@@ -211,7 +211,6 @@ pipeline {
                         ${GENERATE_DURATION_CMD} \
                             --days ${params.DAYS} \
                             --duration-file new_test_durations.json \
-                            --fresh-duration-file=new_fresh_test_durations.json \
                             --stage-durations-file new_stage_test_durations.json
                         echo "Generated file size: \$(wc -l < new_test_durations.json) lines"
                         echo "Sample output (first 5 lines):"
@@ -223,7 +222,7 @@ pipeline {
                     // Always archive the freshly generated file so the user can download
                     // it and upload manually if the job later refuses to auto-commit.
                     archiveArtifacts(
-                        artifacts: "${LLM_ROOT}/new_test_durations.json,${LLM_ROOT}/new_fresh_test_durations.json",
+                        artifacts: "${LLM_ROOT}/new_test_durations.json",
                         fingerprint: true)
                     // A failed per-stage query leaves no stage file; the shared file still updates.
                     archiveArtifacts(
@@ -242,9 +241,6 @@ pipeline {
                                 curl -sSf "https://raw.githubusercontent.com/${TARGET_REPO}/${params.TARGET_BRANCH}/${DURATION_FILE_PATH}" \
                                     -o ${LLM_ROOT}/target_test_durations.json
                             """
-                            sanityCheckItemCount(
-                                "${LLM_ROOT}/target_test_durations.json",
-                                "${LLM_ROOT}/new_fresh_test_durations.json")
                             sanityCheckItemCount(
                                 "${LLM_ROOT}/target_test_durations.json",
                                 "${LLM_ROOT}/new_test_durations.json")
@@ -345,9 +341,6 @@ pipeline {
                                 // Sanity gate against the authoritative TARGET_REPO baseline
                                 // (post-reset workspace, not SOURCE_REPO or a separate HTTP fetch).
                                 if (sanityCheckItemCount(
-                                        "${LLM_ROOT}/${DURATION_FILE_PATH}",
-                                        "${LLM_ROOT}/new_fresh_test_durations.json") &&
-                                    sanityCheckItemCount(
                                         "${LLM_ROOT}/${DURATION_FILE_PATH}",
                                         "${LLM_ROOT}/new_test_durations.json")) {
                                     sh "mkdir -p \$(dirname ${LLM_ROOT}/${DURATION_FILE_PATH}) && cp ${LLM_ROOT}/new_test_durations.json ${LLM_ROOT}/${DURATION_FILE_PATH}"
