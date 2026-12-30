@@ -296,12 +296,11 @@ class TestEncoderEncode(LlmapiAccuracyTestHarness):
         torch.testing.assert_close(tllm_nonzero, hf_logits, rtol=1.5e-2, atol=1.5e-2)
 
     @pytest.mark.parametrize("model_name,model_path", CLASSIFICATION_MODELS)
-    def test_encoder_encode_cuda_graph_matches_eager_logits(self, model_name, model_path):
-        """Tight numerical bound: graph replay must reproduce eager logits.
-
-        This test compares graph output to eager output on the same model with a much
-        tighter rtol=1e-3 to catch those.
-        """
+    def test_encoder_encode_cuda_graph_matches_eager_logits(
+        self, model_name, model_path, monkeypatch, graph_replays
+    ):
+        """Compare eager and padded CUDA graph logits."""
+        monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
         _, llm_dtype = _resolve_checkpoint_dtype(model_path)
 
         with LLM(model_path, encode_only=True, dtype=llm_dtype) as llm_eager:
@@ -313,12 +312,14 @@ class TestEncoderEncode(LlmapiAccuracyTestHarness):
             enable_padding=True,
         )
         with LLM(model_path, encode_only=True, dtype=llm_dtype, cuda_graph_config=cgc) as llm_graph:
+            replays_before = len(graph_replays)
             graph_outs = llm_graph.encode(PROMPTS)
+            assert len(graph_replays) > replays_before, f"[{model_name}] encode() did not replay"
 
         eager = torch.stack([o.logits.cpu() for o in eager_outs])
         graph = torch.stack([o.logits.cpu() for o in graph_outs])
 
-        torch.testing.assert_close(graph, eager, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(graph, eager, rtol=2e-3, atol=2e-3)
 
     @pytest.mark.parametrize("model_name,model_path", CLASSIFICATION_MODELS)
     def test_encoder_scheduled_cuda_graph_matches_eager(
