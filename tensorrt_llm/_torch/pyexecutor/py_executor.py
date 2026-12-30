@@ -10396,7 +10396,9 @@ class PyExecutor:
                 self._finish_inflight_batch_late(scheduled_batch,
                                                  scheduled_batch)
         except Exception as error:
-            raise _InflightFinishError(str(error)) from error
+            raise _InflightFinishError(
+                "Finishing the in-flight batch inside the next forward failed: "
+                f"{type(error).__name__}: {error}") from error
 
     def _num_inflight_kv_transfers(self) -> int:
         """Context-only requests whose KV has not been pulled yet.
