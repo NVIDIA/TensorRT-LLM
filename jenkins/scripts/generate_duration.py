@@ -541,7 +541,7 @@ def main():
         test_lists_dir = os.path.dirname(os.path.abspath(args.test_list_dir))
         qa_specs, _ = load_test_list_specs(os.path.join(test_lists_dir, "qa", "functional"))
         query_specs = specs | qa_specs
-        previous_durations = load_registered_durations(test_lists_dir, query_specs)
+        previous_durations = load_registered_durations(test_lists_dir, qa_specs)
     test_durations = {
         **previous_durations,
         **query_opensearch_durations(args.days, cluster=args.cluster, test_names=query_specs),
