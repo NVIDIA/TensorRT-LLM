@@ -75,11 +75,10 @@ constexpr uint32_t kRowFlagHasCumLogprob = 64;
 constexpr int32_t kNoStopIndex = -1;
 constexpr uint32_t kNoReplaceFrom = 0xFFFFFFFFU;
 constexpr uint32_t kNoExtraIndex = 0xFFFFFFFFU;
-// Maximum valid FinishReason enum value defined by common.proto (0..7);
-// FINISH_REASON_ERROR (6) and FINISH_REASON_CONTEXT_DONE (7) require the full Python path.
-constexpr uint8_t kFinishReasonError = 6U;
-constexpr uint8_t kFinishReasonContextDone = 7U;
-constexpr uint8_t kMaxKnownFinishReason = 7U;
+// Maximum FinishReason value eligible for the C++ fast path (0..5: NOT_FINISHED..CANCELLED).
+// FINISH_REASON_ERROR (6), FINISH_REASON_CONTEXT_DONE (7), FINISH_REASON_ENCODER_DONE (8), and
+// any future/unknown finish codes (> 5) fall back to the full Python path.
+constexpr uint8_t kMaxFastPathFinishReason = static_cast<uint8_t>(pbv1::FINISH_REASON_CANCELLED);
 
 // Field numbers of the repeated message fields of Frame that are appended to the
 // serialized columns, and of the payloads of ClientMessage / ServerMessage.
@@ -3173,8 +3172,8 @@ nb::object encodeStepFast(nb::handle responses, uint64_t frameSeq, uint64_t iter
 //! instance of \p responseType holding a \p resultType (with __slots__), Logprob instances
 //! built via tp_new, and multi-beam rows coalesced in C++. Returns None if the message is not
 //! a "frame", carries piggybacked acks/iteration_stats/lora_set_changed, or if ANY row carries
-//! a RowExtra or FINISH_REASON_ERROR / FINISH_REASON_CONTEXT_DONE / unknown finish code,
-//! letting the full Python path handle it.
+//! a RowExtra or FINISH_REASON_ERROR / FINISH_REASON_CONTEXT_DONE / FINISH_REASON_ENCODER_DONE /
+//! unknown finish code, letting the full Python path handle it.
 nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, nb::handle responseType,
     nb::handle resultType, nb::tuple finishReasons, nb::handle logprobType)
 {
@@ -3196,8 +3195,7 @@ nb::object decodeStepServerMessageFast(nb::handle data, nb::handle resultsMap, n
                 eligible = true;
                 for (size_t i = 0; i < d.nRows; ++i)
                 {
-                    if (d.finish[i] > kMaxKnownFinishReason || d.finish[i] == kFinishReasonError
-                        || d.finish[i] == kFinishReasonContextDone || d.finish[i] >= nFinishReasons
+                    if (d.finish[i] > kMaxFastPathFinishReason || d.finish[i] >= nFinishReasons
                         || (d.rowFlags[i] & kRowFlagHasExtra) != 0)
                     {
                         eligible = false;

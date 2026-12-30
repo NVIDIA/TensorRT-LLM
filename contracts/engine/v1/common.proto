@@ -45,7 +45,7 @@ message ProtocolVersion {
 // ============================================================================
 
 // Why a sequence finished. The hot column `Frame.finish` stores this enum's value as one byte (u8) per
-// row. Values 0-5 equal the native C++ `tensorrt_llm::executor::FinishReason`; 6 and 7 are added by this
+// row. Values 0-5 equal the native C++ `tensorrt_llm::executor::FinishReason`; 6-8 are added by this
 // protocol. The frontend treats an unknown value as "terminated with ERROR".
 enum FinishReason {
   // The sequence has not finished (ordinary incremental row).
@@ -68,8 +68,9 @@ enum FinishReason {
   // Disaggregated context leg finished: the row has no tokens and always carries a SignedHandoff and
   // FinalInfo.prefill_usage.
   FINISH_REASON_CONTEXT_DONE = 7;
-  // 8 is reserved for a future encoder-disaggregation ENCODE_DONE reason; it must not be sent.
-  reserved 8;
+  // Disaggregated encoder leg finished: carries a SignedEncoderHandoff in RowExtra.encoder_handoff
+  // (or legacy RowExtra.mm_embedding_handles).
+  FINISH_REASON_ENCODER_DONE = 8;
 }
 
 // Row flag bits. The hot column `Frame.row_flags` stores the bitwise OR of these values as two bytes
@@ -114,8 +115,9 @@ enum Phase {
   PHASE_CONTEXT_ONLY = 1;
   // Disaggregated generation leg: must carry `disagg.handoff`.
   PHASE_GENERATION_ONLY = 2;
-  // 3 is reserved for a future encoder-disaggregation ENCODE_ONLY phase.
-  reserved 3;
+  // Disaggregated encoder leg: executes multimodal encoding and returns encoder outputs via
+  // FINISH_REASON_ENCODER_DONE.
+  PHASE_ENCODER_ONLY = 3;
 }
 
 // Disaggregated scheduling style. Required for CONTEXT_ONLY (UNSPECIFIED is rejected; it does not mean
@@ -600,12 +602,17 @@ message ExtensionEntry {
   TypedValue value = 2;
 }
 
-// Typed extension. Only a closed list of namespaces exists: request direction "mm.io" (media I/O
-// options) and "mm.processor" (processor options); output direction "diag" (FinalInfo.diag,
-// GetInfoResponse.diag). Rules: an unregistered namespace, key, or type rejects the row with
-// UNSUPPORTED (field = "<namespace>.<key>"); there are no ignorable unknown keys. The frontend must not
-// depend on the semantics of "diag" values. The total extension bytes per request are bounded by
-// Capabilities.ext.max_bytes.
+// Typed extension. Allowed namespaces:
+//   * Request direction: "mm.io" (media I/O options), "mm.processor" (processor options), and
+//     "disagg.*" (disaggregated serving control extensions on DisaggParams.extra / KvHandoff.extra /
+//     DisaggCapabilities.extra). Control-direction rules are fail-closed: an unregistered namespace,
+//     key, or type rejects the row with UNSUPPORTED (field = "<namespace>.<key>"); there are no
+//     ignorable unknown control keys.
+//   * Observation direction: "diag" (FinalInfo.diag, GetInfoResponse.diag) and "disagg.*" on
+//     observation messages (RequestTiming.extra, DisaggLoadInfo.extra, DisServingRequestStats.extra).
+//     Unknown observation keys are ignored or passed through safely without failing the request; the
+//     frontend must not depend on the semantics of "diag" values.
+// The total extension bytes per request are bounded by Capabilities.ext.max_bytes.
 message TypedExtension {
   // Namespace (logical name `namespace`, renamed because it is a C++ keyword).
   string ext_namespace = 1;

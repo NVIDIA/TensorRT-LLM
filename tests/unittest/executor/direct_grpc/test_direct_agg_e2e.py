@@ -623,12 +623,12 @@ def test_make_direct_leader_runner_and_midstream_cancel(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("client_minor", [1, 2, 3, 4])
+@pytest.mark.parametrize("client_minor", [1, 2, 3, 4, 5])
 async def test_gate3_protocol_minor_version_negotiation_and_gating(
     native_mods: tuple[ModuleType, ModuleType],
     client_minor: int,
 ) -> None:
-    """Gate 3: verify v1.1-v1.4 handshake, capability filtering, and minor-gated rejection."""
+    """Gate 3: verify v1.1-v1.5 handshake, capability filtering, and minor-gated rejection."""
     ring_mod, svc_mod = native_mods
     worker = _FakeDirectWorker(step_delay_s=0.001)
     caps = build_default_capabilities(model_name="gate3-model", vocab_size=128)
@@ -717,6 +717,29 @@ async def test_gate3_protocol_minor_version_negotiation_and_gating(
                     if not got_done:
                         cur = await asyncio.wait_for(stream.read(), timeout=5.0)
                 assert got_done
+
+            # Verify v1.5 Request.encoder_handoff gating end-to-end (minor-gated on < 5,
+            # capability-gated on 5 for aggregated-only server).
+            req_v15 = _proto_req(3, [10, 11], streaming=True)
+            req_v15.encoder_handoff.handoff_bytes = b"enc"
+            await stream.write(
+                pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(requests=[req_v15])
+                )
+            )
+            resp_v15 = await asyncio.wait_for(stream.read(), timeout=5.0)
+            assert resp_v15.WhichOneof("payload") == "submit_ack"
+            assert len(resp_v15.submit_ack.rejected) == 1
+            assert (
+                resp_v15.submit_ack.rejected[0].error.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+            )
+            assert resp_v15.submit_ack.rejected[0].error.field == "encoder_handoff"
+            if client_minor < 5:
+                assert "protocol minor >= 5" in resp_v15.submit_ack.rejected[0].error.message
+            else:
+                assert (
+                    "not supported by this engine" in resp_v15.submit_ack.rejected[0].error.message
+                )
             await stream.done_writing()
 
 

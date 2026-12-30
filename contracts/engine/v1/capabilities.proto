@@ -134,6 +134,8 @@ message ModelCapabilities {
   optional string reasoning_parser = 16;
   // Default tool call parser name suggested by the engine (unset = none).
   optional string tool_call_parser = 17;
+  // Whether the engine accepts precomputed Request.prompt_embeds (and derived cache_salt).
+  bool prompt_embeds = 18;
 }
 
 // Tokenizer consistency fingerprint (Capabilities.tokenizer). The frontend checks it after loading its
@@ -490,7 +492,8 @@ message KvLayoutFingerprint {
 enum IntegrityScheme {
   // No signature (only for trusted isolated networks or tests).
   INTEGRITY_SCHEME_NONE = 0;
-  // HMAC-SHA256 (SignedHandoff and RendezvousTicket share the deployment key).
+  // HMAC-SHA256 (SignedHandoff, SignedEncoderHandoff, and RendezvousTicket share the deployment
+  // key with distinct domain separation prefixes).
   INTEGRITY_SCHEME_HMAC_SHA256 = 1;
 }
 
@@ -508,8 +511,8 @@ message IntegrityCapability {
 message DisaggCapabilities {
   // Unique id of this host instance (= KvHandoff.ctx_instance_id of handoffs it produces).
   string instance_id = 1;
-  // Phases this instance accepts (AGGREGATED / CONTEXT_ONLY / GENERATION_ONLY); a fixed-role instance
-  // reports only one.
+  // Phases this instance accepts (AGGREGATED / CONTEXT_ONLY / GENERATION_ONLY / ENCODER_ONLY); a
+  // fixed-role instance reports only one.
   repeated Phase phases = 2;
   // Supported scheduling styles (CONTEXT_FIRST / GENERATION_FIRST).
   repeated ScheduleStyle schedule_styles = 3;
@@ -543,7 +546,7 @@ message DisaggCapabilities {
   bool first_gen_logits = 13;
   bool remote_tail = 14;
   bool multimodal_pd = 15;
-  // Encoder disaggregation; always false in this version.
+  // Encoder disaggregation umbrella bit (detail bits in fields 40-44).
   bool encoder_disagg = 16;
   bool queue_age = 17;
   bool pipelined_transfer = 18;
@@ -552,8 +555,9 @@ message DisaggCapabilities {
   bool gen_first_first_token_logprobs = 19;
   bool routed_experts = 20;
 
-  // Maximum SignedHandoff size in bytes (including inline tensors such as first_gen_logits and
-  // multimodal); larger handoffs are rejected before acceptance with UNSUPPORTED_IN_DISAGG.
+  // Maximum SignedHandoff / SignedEncoderHandoff size in bytes (including inline tensors such as
+  // first_gen_logits and multimodal); larger handoffs are rejected before acceptance with
+  // UNSUPPORTED_IN_DISAGG.
   uint32 max_handoff_bytes = 21;
   // Supported KvHandoff.digest_version values (this version includes 1).
   repeated uint32 digest_versions = 22;
@@ -562,15 +566,38 @@ message DisaggCapabilities {
   // Declarative confirmation that the context engine forces CONTEXT_ONLY requests to generate exactly
   // one token, so the frontend does not rewrite max_tokens (must be true).
   bool ctx_forces_single_token = 24;
-  // Host-level integrity scheme (shared by SignedHandoff and RendezvousTicket).
+  // Host-level integrity scheme (shared by SignedHandoff, SignedEncoderHandoff, and
+  // RendezvousTicket).
   IntegrityCapability integrity = 25;
   // Whether gen-only benchmark requests without rendezvous information are accepted (test feature,
   // default false).
   bool benchmark_gen_only = 26;
+  // Minimum prompt tail length (tokens) required when DisaggParams.prompt_tail_omitted_tokens > 0.
+  // 0 = prompt-tail trimming is unsupported (frontend must send the full prompt).
+  uint32 min_prompt_tail_tokens = 27;
+  // Whether disaggregated handoffs support KvHandoff.prompt_embeds_identity (PromptEmbeds.identity_only).
+  bool prompt_embeds_handoff = 28;
 
-  // 30-39 are reserved for disaggregated n > 1; 40-49 for encoder disaggregation.
+  // 30-39 are reserved for disaggregated n > 1.
   reserved 30 to 39;
-  reserved 40 to 49;
+
+  // Encoder disaggregation & multimodal P-D detail capabilities (40-49 slot):
+  // Accepts PHASE_ENCODER_ONLY requests and emits FINISH_REASON_ENCODER_DONE.
+  bool encoder_only = 40;
+  // Accepts Request.encoder_handoff (SignedEncoderHandoff) on PHASE_CONTEXT_ONLY or PHASE_AGGREGATED
+  // requests.
+  bool encoder_handoff_consumer = 41;
+  // Supports v1.3 ExternalTensorHandle (CUDA IPC / SHM / NIXL / local) inside EncoderHandoff.
+  bool encoder_external_tensor_handles = 42;
+  // Supports portable cross-engine EncodedMediaRef inside EncoderHandoff.
+  bool encoder_encoded_media_ref = 43;
+  // Supports inline MultimodalHandoff mRoPE tensors on P -> D handoffs.
+  bool mrope_handoff = 44;
+  reserved 45 to 49;
+
+  // Disaggregated serving capability extension slot (control direction; ext_namespace = "disagg.*").
+  reserved 90 to 98;
+  TypedExtension extra = 99;
 }
 
 // Parallel topology (Capabilities.parallel).
@@ -625,7 +652,8 @@ message ExtensionKeySpec {
 
 // Key registry of one typed-extension namespace.
 message ExtensionNamespaceSpec {
-  // Closed list: request direction only "mm.io" and "mm.processor"; output direction only "diag".
+  // Allowed namespaces: request direction "mm.io", "mm.processor", and "disagg.*";
+  // output/observation direction "diag" and "disagg.*".
   string ext_namespace = 1;
   repeated ExtensionKeySpec keys = 2;
 }

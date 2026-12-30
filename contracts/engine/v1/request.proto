@@ -13,8 +13,8 @@
 //     out-of-range value per row before acceptance with UNSUPPORTED.
 //   * Top-level Request fields are grouped; a grouped sub-message takes the first number of its group.
 //     Fields inside sub-messages are numbered sequentially.
-//   * Request fields 74-79 are reserved for disaggregated n > 1 and encoder disaggregation; numbers
-//     100 and above are left for later minor versions.
+//   * Request fields 75-79 are reserved for disaggregated n > 1 and encoder disaggregation
+//     (field 74 carries encoder_handoff); numbers 100 and above are left for later minor versions.
 
 syntax = "proto3";
 
@@ -86,9 +86,18 @@ message Request {
   DisaggParams disagg = 70;
   // ZMQ frontends opt in to receiving v1.3 external tensor results for this request.
   bool accepts_external_tensor_results = 71;
+  // Precomputed prompt embeddings replacing selected prompt positions. Capability:
+  // Capabilities.model.prompt_embeds (and Capabilities.disagg.prompt_embeds_handoff in disagg mode).
+  PromptEmbedsInput prompt_embeds = 72;
 
-  // 74-79 are reserved for disaggregated n > 1 and encoder disaggregation.
-  reserved 74 to 79;
+  // Signed dual-track encoder handoff forwarded from PHASE_ENCODER_ONLY to a PHASE_AGGREGATED
+  // (E -> PD) or PHASE_CONTEXT_ONLY (E -> P -> D) consumer. Orthogonal to Request.disagg (which
+  // remains KV-disaggregation-only and forbidden on PHASE_AGGREGATED). Must not be set on
+  // PHASE_GENERATION_ONLY or PHASE_ENCODER_ONLY. Capability: Capabilities.disagg.encoder_handoff_consumer.
+  SignedEncoderHandoff encoder_handoff = 74;
+
+  // 75-79 are reserved for disaggregated n > 1 and encoder disaggregation.
+  reserved 75 to 79;
 }
 
 // ============================================================================
@@ -612,6 +621,29 @@ message TraceContext {
   string tracestate = 2;
 }
 
+// Precomputed prompt embeddings replacing selected prompt positions (mirrors PromptEmbeds).
+message PromptEmbedsInput {
+  // Dense [K, H] embedding tensor; unset when carrying an identity-only copy (prefillable = false).
+  oneof tensor {
+    TensorRef embeds = 1;
+    ExternalTensorHandle external_embeds = 2;
+  }
+  // Strictly increasing prompt positions replaced by embedding rows ([K]).
+  repeated uint64 positions = 3;
+  // Embedding hidden dimension (H).
+  uint32 hidden_size = 4;
+  // Element type of the embedding rows (DTYPE_F16 / DTYPE_BF16 / DTYPE_F32).
+  DType dtype = 5;
+  // Concatenated 32-byte per-row SHA-256 digests (K * 32 bytes).
+  bytes row_digests = 6;
+  // Hex SHA-256 digest over identity_version, dtype, shape, positions, and row_digests.
+  string digest = 7;
+  // PromptEmbeds identity schema version (1 = PROMPT_EMBEDS_IDENTITY_VERSION).
+  uint32 identity_version = 8;
+  // True when prefill rows are supplied; false for identity-only copies.
+  bool prefillable = 9;
+}
+
 // ============================================================================
 // Disaggregated serving
 // ============================================================================
@@ -637,8 +669,13 @@ message DisaggParams {
   // them as zeros. Zero means Request.prompt_tokens contains the full prompt.
   uint32 prompt_tail_omitted_tokens = 5;
 
-  // 10-19 are reserved for disaggregated n > 1 (an independent disagg_request_id per sequence); 20-29
-  // for encoder disaggregation.
+  // 10-19 are reserved for disaggregated n > 1 (an independent disagg_request_id per sequence);
+  // 20-29 remain reserved (encoder handoff travels on top-level Request.encoder_handoff = 74).
   reserved 10 to 19;
   reserved 20 to 29;
+
+  // Disaggregated serving typed extension slot (control direction; ext_namespace = "disagg.*").
+  // Unregistered namespaces, keys, or value kinds are rejected fail-closed with UNSUPPORTED.
+  reserved 90 to 98;
+  TypedExtension extra = 99;
 }

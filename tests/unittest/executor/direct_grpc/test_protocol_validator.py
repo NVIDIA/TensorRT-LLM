@@ -25,9 +25,9 @@ def _basic_request(handle: int = 1, tokens: list[int] | None = None) -> pb.reque
 
 
 def test_version_negotiation_and_error_code_sanitization(svc_mod: ModuleType) -> None:
-    assert (svc_mod.PROTOCOL_MAJOR, svc_mod.PROTOCOL_MINOR) == (1, 4)
+    assert (svc_mod.PROTOCOL_MAJOR, svc_mod.PROTOCOL_MINOR) == (1, 5)
 
-    for client_minor, expected_minor in ((0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (9, 4)):
+    for client_minor, expected_minor in ((0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (9, 5)):
         neg = svc_mod.negotiate_protocol_version(1, client_minor)
         assert neg.ok
         assert (neg.major, neg.effective_minor) == (1, expected_minor)
@@ -371,6 +371,256 @@ def test_v1_4_whisper_suppress_token_ids_gating_and_bounds(svc_mod: ModuleType) 
     assert by_h_long[17].field == "stop.suppress_token_ids"
 
 
+def test_v1_5_fields_minor_gating_and_capabilities_filtering(svc_mod: ModuleType) -> None:
+    """ProtocolValidator gates v1.5 Request/Disagg fields and filters v1.5 Capabilities for minor < 5."""
+    caps = build_default_capabilities(vocab_size=128)
+    caps.model.prompt_embeds = True
+    caps.disagg.transfer_backend = "nixl"
+    caps.disagg.phases.extend(
+        [
+            pb.common_pb2.PHASE_AGGREGATED,
+            pb.common_pb2.PHASE_CONTEXT_ONLY,
+            pb.common_pb2.PHASE_GENERATION_ONLY,
+            pb.common_pb2.PHASE_ENCODER_ONLY,
+        ]
+    )
+    caps.disagg.encoder_disagg = True
+    caps.disagg.min_prompt_tail_tokens = 4
+    caps.disagg.prompt_embeds_handoff = True
+    caps.disagg.encoder_only = True
+    caps.disagg.encoder_handoff_consumer = True
+    caps.disagg.encoder_external_tensor_handles = True
+    caps.disagg.encoder_encoded_media_ref = True
+    caps.disagg.mrope_handoff = True
+    caps.disagg.integrity.scheme = pb.capabilities_pb2.INTEGRITY_SCHEME_HMAC_SHA256
+    caps.disagg.integrity.key_ids.append("k-enc")
+    caps.disagg.extra.ext_namespace = "disagg.vendor"
+    caps.disagg.extra.entries.add(key="flag", value=pb.common_pb2.TypedValue(bool_value=True))
+    caps.ext.namespaces.add(ext_namespace="mm.io")
+    ns_disagg = caps.ext.namespaces.add(ext_namespace="disagg.vendor")
+    ns_disagg.keys.add(key="flag", kind=pb.common_pb2.TYPED_VALUE_KIND_BOOL)
+    caps.ext.max_bytes = 256
+    validator = svc_mod.ProtocolValidator(caps.SerializeToString())
+
+    # Capabilities filtering strips v1.5 model/disagg/ext additions for minor=4, preserves for minor=5.
+    caps_v14 = pb.capabilities_pb2.Capabilities.FromString(validator.filter_capabilities_bytes(4))
+    caps_v15 = pb.capabilities_pb2.Capabilities.FromString(validator.filter_capabilities_bytes(5))
+    assert caps_v15.model.prompt_embeds is True
+    assert caps_v14.model.prompt_embeds is False
+    assert pb.common_pb2.PHASE_ENCODER_ONLY in list(caps_v15.disagg.phases)
+    assert pb.common_pb2.PHASE_ENCODER_ONLY not in list(caps_v14.disagg.phases)
+    assert caps_v15.disagg.encoder_disagg is True
+    assert caps_v14.disagg.encoder_disagg is False
+    assert caps_v14.disagg.min_prompt_tail_tokens == 0
+    assert not caps_v14.disagg.prompt_embeds_handoff
+    assert not caps_v14.disagg.encoder_only
+    assert not caps_v14.disagg.encoder_handoff_consumer
+    assert not caps_v14.disagg.encoder_external_tensor_handles
+    assert not caps_v14.disagg.encoder_encoded_media_ref
+    assert not caps_v14.disagg.mrope_handoff
+    assert not caps_v14.disagg.HasField("extra")
+    assert [ns.ext_namespace for ns in caps_v14.ext.namespaces] == ["mm.io"]
+    assert [ns.ext_namespace for ns in caps_v15.ext.namespaces] == ["mm.io", "disagg.vendor"]
+
+    # v1.5 Request fields rejected on effective_minor=4 with ERROR_CODE_UNSUPPORTED.
+    req_pe = _basic_request(handle=20)
+    req_pe.prompt_embeds.hidden_size = 8
+    req_enc = _basic_request(handle=21)
+    req_enc.phase = pb.common_pb2.PHASE_ENCODER_ONLY
+    req_extra = _basic_request(handle=22)
+    req_extra.phase = pb.common_pb2.PHASE_CONTEXT_ONLY
+    req_extra.disagg.extra.ext_namespace = "disagg.vendor"
+    req_eh = _basic_request(handle=23)
+    req_eh.encoder_handoff.handoff_bytes = b"enc"
+    batch = pb.session_pb2.SubmitBatch(requests=[req_pe, req_enc, req_extra, req_eh])
+    acc4, ack4_bytes = validator.validate_submit_batch_detailed(
+        batch.SerializeToString(), batch_seq=1, effective_minor=4
+    )
+    ack4 = pb.common_pb2.SubmitAck.FromString(ack4_bytes)
+    assert acc4 == []
+    by_h4 = {r.handle: r.error for r in ack4.rejected}
+    assert by_h4[20].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert by_h4[20].field == "prompt_embeds"
+    assert by_h4[21].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert by_h4[21].field == "phase"
+    assert by_h4[22].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert by_h4[22].field == "disagg.extra"
+    assert by_h4[23].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert by_h4[23].field == "encoder_handoff"
+
+    # At effective_minor=5: valid PHASE_ENCODER_ONLY, E->PD (AGGREGATED + SignedEncoderHandoff),
+    # E->P (CONTEXT_ONLY + SignedEncoderHandoff + registered disagg.extra), and prompt_embeds pass.
+    req_epd_ok = _basic_request(handle=30)
+    req_epd_ok.encoder_handoff.handoff_bytes = b"enc"
+    req_epd_ok.encoder_handoff.key_id = "k-enc"
+    req_epd_ok.encoder_handoff.mac = b"\xaa" * 32
+    req_ctx_ok = _basic_request(handle=31)
+    req_ctx_ok.phase = pb.common_pb2.PHASE_CONTEXT_ONLY
+    req_ctx_ok.prompt_embeds.hidden_size = 8
+    req_ctx_ok.encoder_handoff.CopyFrom(req_epd_ok.encoder_handoff)
+    req_ctx_ok.disagg.extra.ext_namespace = "disagg.vendor"
+    req_ctx_ok.disagg.extra.entries.add(key="flag", value=pb.common_pb2.TypedValue(bool_value=True))
+    req_enc_ok = _basic_request(handle=32)
+    req_enc_ok.phase = pb.common_pb2.PHASE_ENCODER_ONLY
+    acc_ok, ack_ok_bytes = validator.validate_submit_batch_detailed(
+        pb.session_pb2.SubmitBatch(
+            requests=[req_epd_ok, req_ctx_ok, req_enc_ok]
+        ).SerializeToString(),
+        batch_seq=2,
+        effective_minor=5,
+    )
+    assert acc_ok == [0, 1, 2]
+    assert len(pb.common_pb2.SubmitAck.FromString(ack_ok_bytes).rejected) == 0
+
+    # At effective_minor=5: verify fail-closed checks on PHASE_AGGREGATED+disagg,
+    # SignedEncoderHandoff integrity/phase, unregistered disagg.extra, and prompt_embeds_handoff.
+    req_agg_disagg = _basic_request(handle=40)
+    req_agg_disagg.disagg.request_id = 1
+    req_eh_unsigned = _basic_request(handle=41)
+    req_eh_unsigned.encoder_handoff.handoff_bytes = b"enc"
+    req_eh_bad_kid = _basic_request(handle=42)
+    req_eh_bad_kid.encoder_handoff.handoff_bytes = b"enc"
+    req_eh_bad_kid.encoder_handoff.key_id = "k-unknown"
+    req_eh_bad_kid.encoder_handoff.mac = b"\xbb" * 32
+    req_eh_gen = _basic_request(handle=43)
+    req_eh_gen.phase = pb.common_pb2.PHASE_GENERATION_ONLY
+    req_eh_gen.encoder_handoff.CopyFrom(req_epd_ok.encoder_handoff)
+    req_bad_ext_key = _basic_request(handle=44)
+    req_bad_ext_key.phase = pb.common_pb2.PHASE_CONTEXT_ONLY
+    req_bad_ext_key.disagg.extra.ext_namespace = "disagg.vendor"
+    req_bad_ext_key.disagg.extra.entries.add(
+        key="unknown", value=pb.common_pb2.TypedValue(bool_value=True)
+    )
+    req_bad_ext_kind = _basic_request(handle=45)
+    req_bad_ext_kind.phase = pb.common_pb2.PHASE_CONTEXT_ONLY
+    req_bad_ext_kind.disagg.extra.ext_namespace = "disagg.vendor"
+    req_bad_ext_kind.disagg.extra.entries.add(
+        key="flag", value=pb.common_pb2.TypedValue(i64_value=1)
+    )
+    req_enc_pe = _basic_request(handle=46)
+    req_enc_pe.phase = pb.common_pb2.PHASE_ENCODER_ONLY
+    req_enc_pe.prompt_embeds.hidden_size = 8
+    acc_bad, ack_bad_bytes = validator.validate_submit_batch_detailed(
+        pb.session_pb2.SubmitBatch(
+            requests=[
+                req_agg_disagg,
+                req_eh_unsigned,
+                req_eh_bad_kid,
+                req_eh_gen,
+                req_bad_ext_key,
+                req_bad_ext_kind,
+                req_enc_pe,
+            ]
+        ).SerializeToString(),
+        batch_seq=3,
+        effective_minor=5,
+    )
+    assert acc_bad == []
+    by_bad = {r.handle: r.error for r in pb.common_pb2.SubmitAck.FromString(ack_bad_bytes).rejected}
+    assert by_bad[40].code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert by_bad[40].field == "disagg"
+    assert by_bad[41].code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+    assert by_bad[41].field == "encoder_handoff"
+    assert by_bad[42].code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+    assert by_bad[42].field == "encoder_handoff"
+    assert by_bad[43].code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert by_bad[43].field == "encoder_handoff"
+    assert by_bad[44].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert by_bad[44].field == "disagg.vendor.unknown"
+    assert by_bad[45].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert by_bad[45].field == "disagg.vendor.flag"
+    assert by_bad[46].code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert by_bad[46].field == "prompt_embeds"
+
+    # HMAC_SHA256 rejects wrong-length MAC (!= 32 bytes); INTEGRITY_SCHEME_NONE rejects non-empty
+    # MAC; unknown IntegrityScheme fails closed; fixed-role encoder-only (model.prompt_embeds=False)
+    # still returns INVALID_ARGUMENT for prompt_embeds.
+    req_eh_short_mac = _basic_request(handle=48)
+    req_eh_short_mac.encoder_handoff.handoff_bytes = b"enc"
+    req_eh_short_mac.encoder_handoff.key_id = "k-enc"
+    req_eh_short_mac.encoder_handoff.mac = b"\xaa" * 16
+    acc_sm, ack_sm_bytes = validator.validate_submit_batch_detailed(
+        pb.session_pb2.SubmitBatch(requests=[req_eh_short_mac]).SerializeToString(),
+        batch_seq=4,
+        effective_minor=5,
+    )
+    assert acc_sm == []
+    rej_sm = pb.common_pb2.SubmitAck.FromString(ack_sm_bytes).rejected[0].error
+    assert rej_sm.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+    assert rej_sm.field == "encoder_handoff"
+
+    caps_none = pb.capabilities_pb2.Capabilities()
+    caps_none.CopyFrom(caps)
+    caps_none.model.prompt_embeds = False
+    caps_none.disagg.integrity.scheme = pb.capabilities_pb2.INTEGRITY_SCHEME_NONE
+    caps_none.disagg.integrity.ClearField("key_ids")
+    v_none = svc_mod.ProtocolValidator(caps_none.SerializeToString())
+    acc_n, ack_n_bytes = v_none.validate_submit_batch_detailed(
+        pb.session_pb2.SubmitBatch(requests=[req_epd_ok, req_enc_pe]).SerializeToString(),
+        batch_seq=5,
+        effective_minor=5,
+    )
+    assert acc_n == []
+    by_n = {r.handle: r.error for r in pb.common_pb2.SubmitAck.FromString(ack_n_bytes).rejected}
+    assert by_n[30].code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+    assert by_n[30].field == "encoder_handoff"
+    assert by_n[46].code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert by_n[46].field == "prompt_embeds"
+
+    caps_unk_scheme = pb.capabilities_pb2.Capabilities()
+    caps_unk_scheme.CopyFrom(caps_none)
+    # Wire field 1 (scheme) = varint 99 (unknown IntegrityScheme enum value).
+    caps_unk_scheme.disagg.integrity.ParseFromString(b"\x08\x63")
+    v_unk_scheme = svc_mod.ProtocolValidator(caps_unk_scheme.SerializeToString())
+    acc_us, ack_us_bytes = v_unk_scheme.validate_submit_batch_detailed(
+        pb.session_pb2.SubmitBatch(requests=[req_eh]).SerializeToString(),
+        batch_seq=6,
+        effective_minor=5,
+    )
+    assert acc_us == []
+    rej_us = pb.common_pb2.SubmitAck.FromString(ack_us_bytes).rejected[0].error
+    assert rej_us.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+    assert rej_us.field == "encoder_handoff"
+
+    # PromptEmbeds on CONTEXT_ONLY requires prompt_embeds_handoff capability.
+    caps_no_pe_ho = pb.capabilities_pb2.Capabilities()
+    caps_no_pe_ho.CopyFrom(caps)
+    caps_no_pe_ho.disagg.prompt_embeds_handoff = False
+    v_no_pe_ho = svc_mod.ProtocolValidator(caps_no_pe_ho.SerializeToString())
+    req_ctx_pe = _basic_request(handle=47)
+    req_ctx_pe.phase = pb.common_pb2.PHASE_CONTEXT_ONLY
+    req_ctx_pe.prompt_embeds.hidden_size = 8
+    acc_pe_ho, ack_pe_ho_bytes = v_no_pe_ho.validate_submit_batch_detailed(
+        pb.session_pb2.SubmitBatch(requests=[req_ctx_pe]).SerializeToString(),
+        batch_seq=4,
+        effective_minor=5,
+    )
+    assert acc_pe_ho == []
+    rej_pe_ho = pb.common_pb2.SubmitAck.FromString(ack_pe_ho_bytes).rejected[0].error
+    assert rej_pe_ho.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+    assert rej_pe_ho.field == "prompt_embeds"
+
+    # Default aggregated capabilities at effective_minor=5 reject unsupported prompt_embeds,
+    # encoder_handoff, and PHASE_ENCODER_ONLY.
+    agg_validator = svc_mod.ProtocolValidator(
+        build_default_capabilities(vocab_size=128).SerializeToString()
+    )
+    acc5, ack5_bytes = agg_validator.validate_submit_batch_detailed(
+        pb.session_pb2.SubmitBatch(requests=[req_pe, req_enc, req_eh]).SerializeToString(),
+        batch_seq=5,
+        effective_minor=5,
+    )
+    ack5 = pb.common_pb2.SubmitAck.FromString(ack5_bytes)
+    assert acc5 == []
+    by_h5 = {r.handle: r.error for r in ack5.rejected}
+    assert by_h5[20].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert by_h5[20].field == "prompt_embeds"
+    assert by_h5[21].code == pb.common_pb2.ERROR_CODE_PHASE_NOT_SUPPORTED
+    assert by_h5[21].field == "phase"
+    assert by_h5[23].code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert by_h5[23].field == "encoder_handoff"
+
+
 _AUDITED_REQUEST_PROTO_FIELDS: dict[str, tuple[tuple[int, str], ...]] = {
     "Request": (
         (1, "handle"),
@@ -393,6 +643,8 @@ _AUDITED_REQUEST_PROTO_FIELDS: dict[str, tuple[tuple[int, str], ...]] = {
         (69, "trace"),
         (70, "disagg"),
         (71, "accepts_external_tensor_results"),
+        (72, "prompt_embeds"),
+        (74, "encoder_handoff"),
     ),
     "MediaItem": (
         (1, "modality"),
@@ -588,12 +840,24 @@ _AUDITED_REQUEST_PROTO_FIELDS: dict[str, tuple[tuple[int, str], ...]] = {
     ),
     "KvParams": ((1, "cache_salt"), (2, "retention"), (3, "hints")),
     "TraceContext": ((1, "traceparent"), (2, "tracestate")),
+    "PromptEmbedsInput": (
+        (1, "embeds"),
+        (2, "external_embeds"),
+        (3, "positions"),
+        (4, "hidden_size"),
+        (5, "dtype"),
+        (6, "row_digests"),
+        (7, "digest"),
+        (8, "identity_version"),
+        (9, "prefillable"),
+    ),
     "DisaggParams": (
         (1, "request_id"),
         (2, "schedule_style"),
         (3, "handoff"),
         (4, "prefill_usage"),
         (5, "prompt_tail_omitted_tokens"),
+        (99, "extra"),
     ),
 }
 

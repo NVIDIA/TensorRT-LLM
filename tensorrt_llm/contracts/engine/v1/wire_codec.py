@@ -1970,10 +1970,44 @@ def typed_extension_to_dict(ext: pb.common_pb2.TypedExtension) -> dict[str, obje
 
 
 # ============================================================================
-# SignedHandoff / RendezvousTicket HMAC helpers (kept in contract for custom engines & tests)
+# SignedHandoff / SignedEncoderHandoff HMAC helpers (kept in contract for custom engines & tests)
 # ============================================================================
 
 _SIGNED_HANDOFF_DOMAIN = b"trtllm.engine.v1.SignedHandoff\x00"
+_SIGNED_ENCODER_HANDOFF_DOMAIN = b"trtllm.engine.v1.SignedEncoderHandoff\x00"
+
+
+def _compute_envelope_mac(domain: bytes, key: bytes, key_id: str, raw: bytes) -> bytes:
+    kid_bytes = key_id.encode("utf-8")
+    return hmac.new(
+        key,
+        domain + struct.pack("<I", len(kid_bytes)) + kid_bytes + raw,
+        hashlib.sha256,
+    ).digest()
+
+
+def _verify_envelope_mac(
+    domain: bytes,
+    envelope_name: str,
+    raw: bytes,
+    mac: bytes,
+    key_id: str,
+    keys: Mapping[str, bytes] | None,
+    require_signature: bool | None,
+) -> None:
+    must_verify = bool(keys) if require_signature is None else bool(require_signature)
+    if key_id and not mac:
+        raise ValueError(f"{envelope_name} carries key_id={key_id!r} with empty mac")
+    if must_verify or mac:
+        if not mac:
+            raise ValueError(f"{envelope_name} missing required HMAC signature")
+        if not keys or key_id not in keys:
+            raise ValueError(f"Unknown or missing HMAC key_id={key_id!r}")
+        if not keys[key_id]:
+            raise ValueError(f"Empty HMAC key for key_id={key_id!r}")
+        expected = _compute_envelope_mac(domain, keys[key_id], key_id, raw)
+        if not hmac.compare_digest(expected, mac):
+            raise ValueError(f"{envelope_name} HMAC verification failed")
 
 
 def sign_handoff(
@@ -1983,12 +2017,7 @@ def sign_handoff(
     raw = handoff_msg.SerializeToString()
     if not key:
         return pb.disagg_pb2.SignedHandoff(handoff_bytes=raw, mac=b"", key_id="")
-    kid_bytes = key_id.encode("utf-8")
-    mac = hmac.new(
-        key,
-        _SIGNED_HANDOFF_DOMAIN + struct.pack("<I", len(kid_bytes)) + kid_bytes + raw,
-        hashlib.sha256,
-    ).digest()
+    mac = _compute_envelope_mac(_SIGNED_HANDOFF_DOMAIN, key, key_id, raw)
     return pb.disagg_pb2.SignedHandoff(handoff_bytes=raw, mac=mac, key_id=key_id)
 
 
@@ -1999,25 +2028,47 @@ def verify_and_unpack_handoff(
     require_signature: bool | None = None,
 ) -> pb.disagg_pb2.KvHandoff:
     """Verify MAC (if keys configured, required, or present) before parsing KvHandoff."""
-    must_verify = bool(keys) if require_signature is None else bool(require_signature)
-    if signed.key_id and not signed.mac:
-        raise ValueError(f"SignedHandoff carries key_id={signed.key_id!r} with empty mac")
-    if must_verify or signed.mac:
-        if not signed.mac:
-            raise ValueError("SignedHandoff missing required HMAC signature")
-        if not keys or signed.key_id not in keys:
-            raise ValueError(f"Unknown or missing HMAC key_id={signed.key_id!r}")
-        kid_bytes = signed.key_id.encode("utf-8")
-        expected = hmac.new(
-            keys[signed.key_id],
-            _SIGNED_HANDOFF_DOMAIN
-            + struct.pack("<I", len(kid_bytes))
-            + kid_bytes
-            + signed.handoff_bytes,
-            hashlib.sha256,
-        ).digest()
-        if not hmac.compare_digest(expected, signed.mac):
-            raise ValueError("SignedHandoff HMAC verification failed")
+    _verify_envelope_mac(
+        _SIGNED_HANDOFF_DOMAIN,
+        "SignedHandoff",
+        signed.handoff_bytes,
+        signed.mac,
+        signed.key_id,
+        keys,
+        require_signature,
+    )
     handoff = pb.disagg_pb2.KvHandoff()
+    handoff.ParseFromString(signed.handoff_bytes)
+    return handoff
+
+
+def sign_encoder_handoff(
+    handoff_msg: pb.disagg_pb2.EncoderHandoff, key: bytes | None = None, key_id: str = ""
+) -> pb.disagg_pb2.SignedEncoderHandoff:
+    """Wrap EncoderHandoff in SignedEncoderHandoff using a distinct HMAC domain prefix."""
+    raw = handoff_msg.SerializeToString()
+    if not key:
+        return pb.disagg_pb2.SignedEncoderHandoff(handoff_bytes=raw, mac=b"", key_id="")
+    mac = _compute_envelope_mac(_SIGNED_ENCODER_HANDOFF_DOMAIN, key, key_id, raw)
+    return pb.disagg_pb2.SignedEncoderHandoff(handoff_bytes=raw, mac=mac, key_id=key_id)
+
+
+def verify_and_unpack_encoder_handoff(
+    signed: pb.disagg_pb2.SignedEncoderHandoff,
+    keys: Mapping[str, bytes] | None = None,
+    *,
+    require_signature: bool | None = None,
+) -> pb.disagg_pb2.EncoderHandoff:
+    """Verify MAC (if keys configured, required, or present) before parsing EncoderHandoff."""
+    _verify_envelope_mac(
+        _SIGNED_ENCODER_HANDOFF_DOMAIN,
+        "SignedEncoderHandoff",
+        signed.handoff_bytes,
+        signed.mac,
+        signed.key_id,
+        keys,
+        require_signature,
+    )
+    handoff = pb.disagg_pb2.EncoderHandoff()
     handoff.ParseFromString(signed.handoff_bytes)
     return handoff

@@ -170,6 +170,9 @@ message RowExtra {
   ExternalTensorHandle mrope_position_ids_handle = 8;
   ExternalTensorHandle mrope_position_deltas_handle = 9;
   bool has_empty_mm_embedding_handles = 10;
+  // Signed dual-track encoder handoff envelope emitted on a FINISH_REASON_ENCODER_DONE row
+  // (carries serialized EncoderHandoff bytes plus optional HMAC-SHA256 authentication).
+  SignedEncoderHandoff encoder_handoff = 11;
 }
 
 // ============================================================================
@@ -344,6 +347,11 @@ message RequestTiming {
 
   reserved 2;
   reserved "queue_us";
+
+  // Disaggregated serving timing diagnostics (observation direction; ext_namespace = "disagg.*").
+  // Unknown observation keys are ignored or passed through safely.
+  reserved 90 to 98;
+  TypedExtension extra = 99;
 }
 
 // Fine-grained timing of one step or one prefill chunk.

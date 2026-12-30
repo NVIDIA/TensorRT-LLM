@@ -47,7 +47,7 @@ _C = pb.common_pb2
 _CAP = pb.capabilities_pb2
 _KEY = b"\x11" * 32
 _DRAFT_12B = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
-_UNK_FWD = b"\x9a\x06\x04fwd1"
+_UNK_FWD = b"\xba\x0c\x04fwd1"
 _ServicerCtx = grpc.aio.ServicerContext[object, object]
 
 
