@@ -96,8 +96,11 @@ def test_fma_cells(cell, certifying):  # noqa: F811
     )
     fma_args = (res, weight, counter, scale, base, *rest)
     release = cell.spec.get("release", False)
-    got = hc_coefficients_fma(*fma_args, release_after_wait=release, smem_carveout=carveout)
-    ref = hc_coefficients_fma.reference(*fma_args)
+    tf32 = not fp32
+    got = hc_coefficients_fma(
+        *fma_args, release_after_wait=release, smem_carveout=carveout, tf32_weight=tf32
+    )
+    ref = hc_coefficients_fma.reference(*fma_args, tf32_weight=tf32)
     if fp32:
         assert torch.equal(weight, fn), "the FP32 form reads the checkpoint's weight as it is"
         # the FP32 mixer: as close to the float64 reference as an FP32 mixer, the summation order only
@@ -111,7 +114,9 @@ def test_fma_cells(cell, certifying):  # noqa: F811
         for g, p in zip(got, plain):
             torch.testing.assert_close(g, p, rtol=1e-3, atol=5e-4)
     # the release point changes no bit
-    other = hc_coefficients_fma(*fma_args, release_after_wait=not release, smem_carveout=carveout)
+    other = hc_coefficients_fma(
+        *fma_args, release_after_wait=not release, smem_carveout=carveout, tf32_weight=tf32
+    )
     for g, o in zip(got, other):
         assert torch.equal(g, o)
 

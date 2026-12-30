@@ -779,7 +779,12 @@ def _ptr(dtype, address: int = 0):
 
 @functools.cache
 def _compile(
-    rows: int, hidden: int, sinkhorn_iters: int, device: int, tf32: bool, smem_carveout: int
+    rows: int,
+    hidden: int,
+    sinkhorn_iters: int,
+    device: int,
+    tf32: bool,
+    smem_carveout: int = SM107_DECODE_SMEM_CARVEOUT,
 ) -> Callable:
     # The driver applies the shared memory preference to the loaded kernel on one device.
     with torch.cuda.device(device):

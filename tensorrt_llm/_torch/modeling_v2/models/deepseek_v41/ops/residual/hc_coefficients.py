@@ -173,7 +173,7 @@ def hc_fma_state(
         hidden,
         sinkhorn_iters,
         device=hc_fn.get_device(),
-        tf32_rows=_tf32_rows(hidden, sinkhorn_iters, hc_fn.device),
+        tf32_rows=_tf32_rows(hidden, sinkhorn_iters, hc_fn.device) if tf32_weight else None,
         smem_carveout=smem_carveout,
     )
     weight = fma.prepare_fma_weight(hc_fn) if tf32_weight else hc_fn.detach().contiguous()
@@ -205,7 +205,7 @@ class HcCoefficientsFma(OpWrapper):
             spec=dict(n=6, d=5120, release=True, carveout=0),
         ),
         Cell(
-            why="SM107 form, tep8 decode rows 6: the checkpoint's FP32 mixer, no TF32 copy",
+            why="tep8 decode rows 6: the checkpoint's FP32 mixer, no TF32 copy",
             spec=dict(n=6, d=5120, fp32_weight=True),
         ),
         Cell(why="FP32 mixer, one row", spec=dict(n=1, d=5120, fp32_weight=True)),
@@ -217,8 +217,8 @@ class HcCoefficientsFma(OpWrapper):
     note = """
     FMA and TF32 MMA both use the TF32-rounded weight and BF16 residual with FP32 accumulation.
     Their reduction orders differ. The op tests compare both variants with the float64 reference.
-    With the FP32 mixer (`tf32_weight=False`, SM107) only the FP32 summation order differs from the reference:
-    within 1e-6.
+    The FP32 mixer (`tf32_weight=False`) always takes the FMA kernel; only its FP32 summation order differs from the
+    reference: within 1e-6.
     """
 
     def __call__(
@@ -235,6 +235,7 @@ class HcCoefficientsFma(OpWrapper):
         post_mult: float,
         release_after_wait: bool = False,
         smem_carveout: Optional[int] = None,
+        tf32_weight: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from tensorrt_llm._torch.kernels.blackwell.mhc.mhc_coefficient_fma import (
             mhc_coefficients_fma,
@@ -243,8 +244,8 @@ class HcCoefficientsFma(OpWrapper):
         n, _, d = residual.shape
         pre, post, comb = mhc_coefficients_fma(
             residual.view(n, hc_mult * d), weight, hc_scale, hc_base, rms_eps, hc_eps, hc_eps, post_mult,
-            sinkhorn_iters, counter, release_after_wait=release_after_wait,
-            tf32=n == _tf32_rows(d, sinkhorn_iters, residual.device), smem_carveout=smem_carveout,
+            sinkhorn_iters, counter, release_after_wait=release_after_wait, smem_carveout=smem_carveout,
+            tf32=tf32_weight and n == _tf32_rows(d, sinkhorn_iters, residual.device),
         )  # fmt: skip
         return pre.view(n, hc_mult), post.view(n, hc_mult), comb.view(n, hc_mult, hc_mult)
 
@@ -262,8 +263,9 @@ class HcCoefficientsFma(OpWrapper):
         post_mult: float,
         release_after_wait: bool = False,
         smem_carveout: Optional[int] = None,
+        tf32_weight: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """`hc_mixes`' float64 reference on the (TF32-rounded) weight."""
+        """`hc_mixes`' float64 reference on the weight as given (TF32-rounded unless `tf32_weight` is False)."""
         assert post_mult == 2.0, "hc_mixes fixes the post scale at 2"
         return hc_mixes.reference(
             residual, weight, hc_scale, hc_base, hc_mult, sinkhorn_iters, rms_eps, hc_eps
@@ -283,13 +285,14 @@ class HcCoefficientsFma(OpWrapper):
         post_mult: float,
         release_after_wait: bool = False,
         smem_carveout: Optional[int] = None,
+        tf32_weight: bool = True,
     ) -> None:
         hc_coefficients.is_valid(
             residual, weight, hc_scale, hc_base, hc_mult, sinkhorn_iters, rms_eps, hc_eps, post_mult
         )
         n, _, d = residual.shape
         assert hc_fma_fits(n, d, hc_mult), "1..8 rows, 4 copies, hidden size divisible by 64"
-        if n == _tf32_rows(d, sinkhorn_iters, residual.device):
+        if tf32_weight and n == _tf32_rows(d, sinkhorn_iters, residual.device):
             from tensorrt_llm._torch.kernels.blackwell.mhc.mhc_coefficient_fma import (
                 prepare_fma_weight,
             )
