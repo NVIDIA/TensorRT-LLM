@@ -206,6 +206,7 @@ All groups process the same requests. Each group stores a full set of expert sha
 Set `moe_replica_size` to a positive integer. The default of 1 keeps one group.
 The PyTorch backend rejects replica counts other than 1 and 3 before starting workers.
 Three groups require an embedded DSpark draft with five draft tokens and confidence scheduling disabled.
+Keep `guided_decoding_rank_split` disabled because it requires a single TP group.
 Use one MoE cluster. Disaggregated serving supports only one group.
 Keep the cache transceiver backend disabled for three groups.
 For a Hub draft, the loader checks the embedded weights after download.

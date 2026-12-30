@@ -63,6 +63,10 @@ def validate_moe_replica_layout(llm_args: "TorchLlmArgs",
         raise ValueError(
             "moe_replica_size=3 requires MPI, TP8, MoE EP1, one MoE cluster, PP1, CP1 and attention TP"
         )
+    if llm_args.guided_decoding_rank_split:
+        raise ValueError(
+            "moe_replica_size=3 requires guided_decoding_rank_split=False "
+            "because rank-split guidance needs a single TP group")
     if llm_args.modeling_v2 not in ("off", "require") or (
             llm_args.modeling_v2 == "off" and not llm_args.disable_mm_encoder):
         raise ValueError("moe_replica_size=3 requires modeling_v2='require' or "

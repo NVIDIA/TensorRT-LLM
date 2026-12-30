@@ -541,6 +541,32 @@ def test_compiled_mxfp8_warmup_backend_selection(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("case", ["unavailable", "inconsistent", "mandatory", "unselected"])
+def test_replica_flashinfer_policy_disagreement(case):
+    methods = [Mock(backend="auto", tune_mxfp8_backends=True) for _ in range(2)]
+    auto = ("auto", True, True)
+    votes = [((auto, auto), True)] * 24
+    if case == "unavailable":
+        votes[-1] = ((auto, auto), False)
+    elif case == "inconsistent":
+        votes[-1] = ((auto, ("auto", True, False)), True)
+    elif case == "mandatory":
+        votes[-1] = ((auto, ("flashinfer", True, False)), True)
+    else:
+        # Keep the TP group consistent and one method enabled on every rank.
+        votes[-8:] = [((auto, ("flashinfer", False, False)), True)] * 8
+    dist = Mock()
+    dist.allgather.return_value = votes
+    if case in ("mandatory", "unselected"):
+        with pytest.raises(RuntimeError, match="Incompatible mandatory FlashInfer"):
+            warmup_module._replica_flashinfer_policy(dist, methods, methods, True)
+    else:
+        assert warmup_module._replica_flashinfer_policy(dist, methods, methods, True) == ([], False)
+        for method in methods:
+            method.disable_flashinfer_auto.assert_called_once_with()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("repeat", [False, True])
 def test_replica_mandatory_flashinfer_warmup(monkeypatch, repeat):
     from tensorrt_llm._torch.modules import linear

@@ -1444,6 +1444,18 @@ def test_moe_replica_mapping(mode):
         validate_moe_replica_layout(args)
     spec.__dict__["draft_is_embedded_in_target"] = True
     validate_moe_replica_layout(args)
+    guided = args.model_copy(update={"guided_decoding_backend": "xgrammar"})
+    validate_moe_replica_layout(guided)
+    split = guided.model_copy(update={"guided_decoding_rank_split": True})
+    with pytest.raises(ValueError, match="guided_decoding_rank_split=False"):
+        validate_moe_replica_layout(split)
+    if mode == "require":
+        with pytest.raises(ValueError,
+                           match="guided_decoding_rank_split=False"):
+            validate_moe_replica_layout(
+                split.model_copy(update={"gpus_per_node": 24}))
+    validate_moe_replica_layout(
+        split.model_copy(update={"moe_replica_size": 1}))
     for tp in (-1, 8):
         with patch.object(args, "moe_expert_parallel_size",
                           -1), patch.object(args, "moe_tensor_parallel_size",

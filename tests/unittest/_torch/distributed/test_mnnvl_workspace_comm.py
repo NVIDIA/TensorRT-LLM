@@ -592,10 +592,12 @@ def test_replica_v1_admission_and_refit(monkeypatch, case):
             weight=torch.empty(5120, 1024, dtype=torch.float8_e4m3fn, device="meta"),
             weight_scale=torch.empty(5120 * 32, dtype=torch.uint8, device="meta"),
         )
-        cache = None
+        cache = address = None
         if refit:
             with torch.inference_mode():
-                cache = torch.empty((5120, 32), dtype=torch.uint8, device="meta")
+                linear.weight_scale = torch.full((5120 * 32,), 7, dtype=torch.uint8)
+                cache = torch.zeros((5120, 32), dtype=torch.uint8)
+                address = cache.data_ptr()
                 linear._lowm_scale_lin = cache
         layer.self_attn.o_b_proj = linear
         model._post_load_decoder_layers = lambda layer=layer: [layer]
@@ -606,7 +608,10 @@ def test_replica_v1_admission_and_refit(monkeypatch, case):
         monkeypatch.setenv("TRTLLM_V41_MHC_DEFER", "0" if refit or disabled else "1")
         create = Mock(return_value=object())
         monkeypatch.setattr(v1, "ReplicaLamportWorkspace", create)
-        convert = Mock(return_value=linear.weight_scale.view(5120, 32))
+        converted = linear.weight_scale.view(5120, 32)
+        if refit:
+            converted = torch.full_like(converted, 11)
+        convert = Mock(return_value=converted)
         if case == "scale_failure" and rank == 8:
             convert.side_effect = RuntimeError("O-B conversion failed")
         monkeypatch.setattr(torch_utils, "unswizzle_sf", convert)
@@ -636,8 +641,16 @@ def test_replica_v1_admission_and_refit(monkeypatch, case):
             model._prepare_engram_ll_allgather.assert_called_once()
             if refit:
                 assert layer._replica_workspace is workspace and layer._v41_defer_post_mapping
-                assert linear._lowm_scale_lin is cache
+                assert linear._lowm_scale_lin is cache and cache.data_ptr() == address
+                assert torch.equal(cache, converted)
                 convert.assert_called_once_with(linear.weight_scale, 5120, 1024, 32)
+                if rank == 0:
+                    for invalid in (cache.flatten(), cache.float(), cache.to("meta")):
+                        linear._lowm_scale_lin = invalid
+                        with pytest.raises(
+                            ValueError, match="Replica O-B scale layout changed during refit"
+                        ):
+                            model.post_load_weights()
                 dist.allgather.assert_not_called()
                 create.assert_not_called()
             else:
@@ -819,7 +832,10 @@ def test_replica_peer_failure_reaches_tp_before_session(monkeypatch, ipc, stage)
     sync = Mock(side_effect=RuntimeError("sync") if stage == "local_sync" else None)
     monkeypatch.setattr(torch.cuda, "synchronize", sync)
 
+    votes = []
+
     def gather(status):
+        votes.append("tp")
         if stage == "peer_sync" and sync.called:
             return [status] * 7 + [None if ipc else "sync"]
         return [status] * 8
@@ -827,14 +843,19 @@ def test_replica_peer_failure_reaches_tp_before_session(monkeypatch, ipc, stage)
     comm.tp_allgather.side_effect = comm.allgather.side_effect = gather
     session = Mock()
     session.tp_allgather.side_effect = gather
-    session.allgather.side_effect = lambda status: [status] * 23 + [
-        "sync" if stage == "other_group" else status
-    ]
+
+    def gather_session(status):
+        votes.append("session")
+        return [status] * 23 + ["sync" if stage == "other_group" else status]
+
+    session.allgather.side_effect = gather_session
     monkeypatch.setattr(Distributed, "get", staticmethod(lambda m: session))
     transport = PeerTransport.IPC if ipc else PeerTransport.MNNVL
     with pytest.raises(RuntimeError, match="allocation|sync"):
         PeerBuffers.create(mapping, 128, transport)
     session.allgather.assert_called_once()
+    # IPC votes once on handles. MNNVL votes after allocation and again after clearing.
+    assert votes == ["tp"] * (1 if ipc or stage == "allocate" else 2) + ["session"]
     assert sync.call_count == int(stage != "allocate")
     if ipc:
         runtime.cudaIpcOpenMemHandle.assert_not_called()
