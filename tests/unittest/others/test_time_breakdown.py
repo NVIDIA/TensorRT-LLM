@@ -443,6 +443,39 @@ class TestRequestTimeBreakdown(unittest.TestCase):
         self.assertTrue(math.isnan(data[1]['ctx_server_arrival_time']))
         self.assertEqual([row['request_index'] for row in data], [1, 0])
 
+    def test_single_worker_timeline(self) -> None:
+        """Keep the context and generation labels when only one worker reports."""
+        ctx, gen = self.test_data
+        gen['perf_metrics']['timing_metrics']['server_arrival_time'] = None
+        gen['time_breakdown_metrics'] = {
+            'step_metrics': [{
+                'forward_start_time': 2.4,
+                'forward_end_time': 2.5,
+                'sample_start_time': 2.55,
+                'sample_end_time': 2.6,
+                'token_time': 2.7,
+            }]
+        }
+        data = self.analyzer.parse_records([{
+            'ctx_perf_metrics': ctx,
+            'disagg_server_arrival_time': 0.9,
+        }, {
+            'gen_perf_metrics': gen,
+            'disagg_server_arrival_time': 1.9,
+        }])
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch(
+                'plotly.graph_objects.Figure.to_html',
+                autospec=True,
+                return_value='') as to_html:
+            self.analyzer.create_timing_diagram(
+                data, os.path.join(tmpdir, 'timeline.html'))
+
+        figure = to_html.call_args.args[0]
+        traces = {trace.name: trace for trace in figure.data}
+        self.assertAlmostEqual(traces['Context Postprocessing'].x[0], 100.0)
+        self.assertEqual(traces['Forward(N)'].text[0], 'S1 Fwd')
+
     def test_read_new_disagg_metrics_for_benchmark(self):
         """Test reading only new combined records from a metrics directory."""
         from tensorrt_llm.serve.scripts.benchmark_serving import (
