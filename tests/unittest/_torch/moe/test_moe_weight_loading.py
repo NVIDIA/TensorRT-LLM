@@ -29,6 +29,7 @@ from _torch.moe.moe_test_utils import (
 from tensorrt_llm._torch.moe.fused_moe import quantization
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
+    NVFP4CuteDslFusedMoEMethod,
     NVFP4CutlassFusedMoEMethod,
     NVFP4FusedMoEMethod,
     NVFP4PlusCuteDslFusedMoEMethod,
@@ -543,3 +544,113 @@ def test_resolve_gate_up_weight_scale_2():
         resolved = cls()._resolve_gate_up_weight_scale_2(gate, gate)
         torch.testing.assert_close(resolved[0], gate)
         torch.testing.assert_close(resolved[1], gate)
+
+
+class _LayoutModule(torch.nn.Module):
+    """Provide the attributes that the NVFP4 CUTLASS and CuteDSL loaders read."""
+
+    NUM_EXPERTS = 3
+    HIDDEN = 32
+    INTERMEDIATE = 64
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tp_size, self.tp_rank = 1, 0
+        self.hidden_size = self.HIDDEN
+        self.intermediate_size_per_partition = self.INTERMEDIATE
+        self.scaling_vector_size = 16
+        self.is_gated_activation = True
+
+        def param(*shape: int) -> torch.nn.Parameter:
+            return torch.nn.Parameter(
+                torch.zeros(self.NUM_EXPERTS, *shape, dtype=torch.int64), requires_grad=False
+            )
+
+        self.w3_w1_weight = param(2 * self.INTERMEDIATE, 4)
+        self.w3_w1_weight_scale = param(2 * self.INTERMEDIATE, 1)
+        self.w2_weight_scale = param(self.HIDDEN, 1)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "method_cls,target",
+    [
+        (NVFP4CutlassFusedMoEMethod, "fc2_scale"),
+        (NVFP4CuteDslFusedMoEMethod, "fc1_weight"),
+        (NVFP4CuteDslFusedMoEMethod, "fc1_scale"),
+        (NVFP4CuteDslFusedMoEMethod, "fc2_scale"),
+    ],
+)
+def test_nvfp4_partial_refit_leaves_other_tensors_unchanged(
+    method_cls: type[NVFP4CutlassFusedMoEMethod], target: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finalize converts only the tensors that a refit sends.
+
+    The layout ops need a GPU, so this test replaces them with a row roll.
+    A second roll changes the result, as a second layout conversion does.
+    """
+
+    def roll(*args: torch.Tensor) -> None:
+        dst = args[-1]
+        dst.copy_(dst.roll(1, dims=0))
+
+    for name in ("_interleave_w2_weight_scale", "_interleave_w3_w1_weight_scale"):
+        monkeypatch.setattr(NVFP4CutlassFusedMoEMethod, name, roll)
+    for name in ("_interleave_w3_w1_weight", "_interleave_w3_w1_weight_scale_cute_dsl"):
+        monkeypatch.setattr(NVFP4CuteDslFusedMoEMethod, name, staticmethod(roll))
+    monkeypatch.setattr(
+        NVFP4FusedMoEMethod, "process_weights_after_loading", lambda self, module: None
+    )
+
+    method = method_cls()
+    method.block_scales_vec_size = 8
+    names = ("w3_w1_weight", "w3_w1_weight_scale", "w2_weight_scale")
+
+    def load(module: _LayoutModule, expert: int, part: str, seed: int) -> None:
+        gen = torch.Generator().manual_seed(seed)
+
+        def raw(rows: int, cols: int) -> torch.Tensor:
+            return torch.randint(0, 100, (rows, cols), dtype=torch.uint8, generator=gen)
+
+        inter, hidden = module.INTERMEDIATE, module.HIDDEN
+        if part == "fc1_weight":
+            method.load_expert_w3_w1_weight(
+                module,
+                raw(inter, 32),
+                raw(inter, 32),
+                module.w3_w1_weight.data[expert],
+                expert_idx=expert,
+            )
+        elif part == "fc1_scale":
+            method.load_expert_w3_w1_weight_scale_nvfp4(
+                module,
+                raw(inter, 8),
+                raw(inter, 8),
+                module.w3_w1_weight_scale.data[expert],
+                expert_idx=expert,
+            )
+        else:
+            method.load_expert_w2_weight_scale_nvfp4(
+                module, raw(hidden, 8), module.w2_weight_scale.data[expert]
+            )
+
+    def full_load(changed_seed: int) -> _LayoutModule:
+        module = _LayoutModule()
+        for expert in range(module.NUM_EXPERTS):
+            for i, part in enumerate(("fc1_weight", "fc1_scale", "fc2_scale")):
+                changed = expert == 1 and part == target
+                load(module, expert, part, changed_seed if changed else 10 * expert + i)
+        method.process_weights_after_loading(module)
+        return module
+
+    refitted, fresh = full_load(changed_seed=100), full_load(changed_seed=200)
+    before = {name: getattr(refitted, name).clone() for name in names}
+    load(refitted, 1, target, 200)
+    method.process_weights_after_loading(refitted)
+    assert any(not torch.equal(before[name], getattr(refitted, name)) for name in names)
+    for name in names:
+        assert torch.equal(getattr(refitted, name), getattr(fresh, name)), name
+    # A second finalize without new tensors must not change the result.
+    method.process_weights_after_loading(refitted)
+    for name in names:
+        assert torch.equal(getattr(refitted, name), getattr(fresh, name)), name
