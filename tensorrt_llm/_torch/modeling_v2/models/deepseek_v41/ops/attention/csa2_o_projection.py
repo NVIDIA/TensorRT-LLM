@@ -163,9 +163,11 @@ def _tune_decode_pair(
 
     from .csa2_mxfp8_linear import _tune_rows
 
+    # The tuned pair reads block-128 FP32 scales; K32 codes take `_o_a_lowm`.
     if (
         6 not in _tune_rows
         or wo_b.shape != (5120, 1024)
+        or wo_a_scale.dtype != torch.float32
         or not sm103_o_a_tiles_tunable(6, wo_a)
         or torch.cuda.is_current_stream_capturing()
     ):
@@ -390,7 +392,12 @@ class Csa2OProjection(OpWrapper):
                 sm103_o_a_tiles_tunable,
             )
 
-            if lowm_pair and wo_b.shape == (5120, 1024) and sm103_o_a_tiles_tunable(m, wo_a):
+            if (
+                lowm_pair
+                and wo_b.shape == (5120, 1024)
+                and wo_a_scale.dtype == torch.float32
+                and sm103_o_a_tiles_tunable(m, wo_a)
+            ):
                 inputs = [att.contiguous(), pos, cos_sin, wo_a, wo_a_scale, wo_b, wo_b_scale]
                 _, tactic = AutoTuner.get().choose_one(
                     _PAIR_OP,
