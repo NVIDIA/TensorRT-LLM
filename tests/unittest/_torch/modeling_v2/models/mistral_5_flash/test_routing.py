@@ -39,6 +39,18 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_10x__defau
 from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_10x__default.multimodal import (
     Mistral5FlashMxfp4ForConditionalGenerationV2,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__dep.modeling import (
+    Mistral5FlashMxfp4Sm103DepForCausalLM,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__dep.multimodal import (
+    Mistral5FlashMxfp4Sm103DepForConditionalGenerationV2,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__tep.modeling import (
+    Mistral5FlashMxfp4Sm103TepForCausalLM,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__tep.multimodal import (
+    Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2,
+)
 from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
     LoadFormat,
@@ -83,6 +95,7 @@ def _make_bundle(
     lora_config: object | None = None,
     llm_lora_config: object | None = None,
     host_cache_size: int = 0,
+    disk_cache_size: int = 0,
     prefill_cuda_graph_backend: PrefillCudaGraphBackend = PrefillCudaGraphBackend.DISABLED,
 ):
     cfg = _make_config(with_vision=with_vision)
@@ -124,6 +137,7 @@ def _make_bundle(
         mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
         mamba_ssm_stochastic_rounding=mamba_ssm_stochastic_rounding,
         host_cache_size=host_cache_size,
+        disk_cache_size=disk_cache_size,
     )
     llm_args = SimpleNamespace(
         attn_backend=attn_backend,
@@ -141,26 +155,72 @@ def _make_bundle(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 7)])
-def test_routing_admits_sm10x_architectures(capability: tuple[int, int]) -> None:
-    model_cfg, llm_args = _make_bundle(with_vision=True, world_size=4, moe_ep_size=4, moe_tp_size=1)
-    assert (
-        routing.route_conditional_generation(model_cfg, llm_args, capability)
-        is Mistral5FlashMxfp4ForConditionalGenerationV2
+@pytest.mark.parametrize(
+    ("capability", "adp", "expected_vlm", "expected_causal"),
+    [
+        (
+            (10, 0),
+            False,
+            Mistral5FlashMxfp4ForConditionalGenerationV2,
+            Mistral5FlashMxfp4ForCausalLM,
+        ),
+        (
+            (10, 0),
+            True,
+            Mistral5FlashMxfp4ForConditionalGenerationV2,
+            Mistral5FlashMxfp4ForCausalLM,
+        ),
+        (
+            (10, 7),
+            False,
+            Mistral5FlashMxfp4ForConditionalGenerationV2,
+            Mistral5FlashMxfp4ForCausalLM,
+        ),
+        (
+            (10, 7),
+            True,
+            Mistral5FlashMxfp4ForConditionalGenerationV2,
+            Mistral5FlashMxfp4ForCausalLM,
+        ),
+        (
+            (10, 3),
+            False,
+            Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2,
+            Mistral5FlashMxfp4Sm103TepForCausalLM,
+        ),
+        (
+            (10, 3),
+            True,
+            Mistral5FlashMxfp4Sm103DepForConditionalGenerationV2,
+            Mistral5FlashMxfp4Sm103DepForCausalLM,
+        ),
+    ],
+)
+def test_routing_admits_sm10x_architectures(
+    capability: tuple[int, int],
+    adp: bool,
+    expected_vlm: type,
+    expected_causal: type,
+) -> None:
+    model_cfg, llm_args = _make_bundle(
+        with_vision=True,
+        world_size=4,
+        enable_attention_dp=adp,
+        moe_ep_size=4,
+        moe_tp_size=1,
     )
-    assert (
-        routing.route_causal_lm(model_cfg, llm_args, capability)
-        is Mistral5FlashMxfp4ForConditionalGenerationV2
-    )
+    assert routing.route_conditional_generation(model_cfg, llm_args, capability) is expected_vlm
+    assert routing.route_causal_lm(model_cfg, llm_args, capability) is expected_vlm
 
     text_cfg, text_args = _make_bundle(
-        with_vision=False, world_size=4, moe_ep_size=4, moe_tp_size=1
+        with_vision=False,
+        world_size=4,
+        enable_attention_dp=adp,
+        moe_ep_size=4,
+        moe_tp_size=1,
     )
-    assert routing.route_causal_lm(text_cfg, text_args, capability) is Mistral5FlashMxfp4ForCausalLM
-    assert (
-        routing.route_conditional_generation(text_cfg, text_args, capability)
-        is Mistral5FlashMxfp4ForCausalLM
-    )
+    assert routing.route_causal_lm(text_cfg, text_args, capability) is expected_causal
+    assert routing.route_conditional_generation(text_cfg, text_args, capability) is expected_causal
 
 
 @pytest.mark.cpu_only
@@ -187,6 +247,7 @@ def test_routing_rejects_non_sm10x(capability: tuple[int, int]) -> None:
         (8, False, 2, 4),
         (8, False, 1, 8),
         (8, True, 8, 1),
+        (16, True, 16, 1),
     ],
 )
 def test_routing_admits_tp_adp_ep_moetp_layouts_on_sm103(
@@ -198,10 +259,25 @@ def test_routing_admits_tp_adp_ep_moetp_layouts_on_sm103(
         moe_ep_size=moe_ep,
         moe_tp_size=moe_tp,
     )
-    assert (
-        routing.route_conditional_generation(model_cfg, llm_args, archs.SM_103)
-        is Mistral5FlashMxfp4ForConditionalGenerationV2
+    expected = (
+        Mistral5FlashMxfp4Sm103DepForConditionalGenerationV2
+        if adp
+        else Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2
     )
+    assert routing.route_conditional_generation(model_cfg, llm_args, archs.SM_103) is expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("capability", [archs.SM_100, archs.SM_107])
+def test_routing_rejects_dep16_outside_sm103(capability: tuple[int, int]) -> None:
+    model_cfg, llm_args = _make_bundle(
+        world_size=16,
+        enable_attention_dp=True,
+        moe_ep_size=16,
+        moe_tp_size=1,
+    )
+    with pytest.raises(NoTarget, match="Unsupported Mistral 5 Flash parallel layout"):
+        routing.route_conditional_generation(model_cfg, llm_args, capability)
 
 
 @pytest.mark.cpu_only
@@ -280,7 +356,7 @@ def test_routing_enforces_min_total_memory_gib(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(routing, "_device_memory_gib", lambda: 140.0)
     assert (
         routing.route_conditional_generation(cfg2, args2, archs.SM_103)
-        is Mistral5FlashMxfp4ForConditionalGenerationV2
+        is Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2
     )
 
     cfg4, args4 = _make_bundle(world_size=4, moe_ep_size=4, moe_tp_size=1)
@@ -367,7 +443,7 @@ def test_routing_admits_python_nixl_disaggregated_serving(
     )
     assert (
         routing.route_conditional_generation(model_cfg, llm_args, archs.SM_103)
-        is Mistral5FlashMxfp4ForConditionalGenerationV2
+        is Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2
     )
 
 
@@ -409,11 +485,15 @@ def test_routing_rejects_non_python_or_non_nixl_transceiver(
 @pytest.mark.cpu_only
 def test_targets_prefer_python_transceiver_runtime() -> None:
     cfg = _make_config(with_vision=True)
-    assert Mistral5FlashMxfp4ForCausalLM.get_preferred_transceiver_runtime(cfg) == "PYTHON"
-    assert (
-        Mistral5FlashMxfp4ForConditionalGenerationV2.get_preferred_transceiver_runtime(cfg)
-        == "PYTHON"
-    )
+    for cls in (
+        Mistral5FlashMxfp4ForCausalLM,
+        Mistral5FlashMxfp4ForConditionalGenerationV2,
+        Mistral5FlashMxfp4Sm103TepForCausalLM,
+        Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2,
+        Mistral5FlashMxfp4Sm103DepForCausalLM,
+        Mistral5FlashMxfp4Sm103DepForConditionalGenerationV2,
+    ):
+        assert cls.get_preferred_transceiver_runtime(cfg) == "PYTHON"
 
 
 @pytest.mark.cpu_only
@@ -429,7 +509,7 @@ def test_routing_admits_mtp_and_disable_mm_encoder() -> None:
     )
     assert (
         routing.route_conditional_generation(model_cfg, llm_args, (10, 3))
-        is Mistral5FlashMxfp4ForConditionalGenerationV2
+        is Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2
     )
 
     bad_spec = MTPDecodingConfig(num_nextn_predict_layers=3, use_rejection_sampling=True)
@@ -495,20 +575,40 @@ def test_routing_helper_registrations_and_cache_sizing() -> None:
         ({"lora_config": object()}, "LoRA"),
         ({"llm_lora_config": object()}, "LoRA"),
         ({"host_cache_size": 1024}, "host offload"),
+        ({"disk_cache_size": 1024}, "disk offload"),
     ],
 )
 def test_routing_rejects_unsupported_load_lora_and_host_cache(overrides: dict, match: str) -> None:
     model_cfg, llm_args = _make_bundle(world_size=4, moe_ep_size=4, moe_tp_size=1, **overrides)
     with pytest.raises(NoTarget, match=match):
-        routing.route_conditional_generation(model_cfg, llm_args, archs.SM_103)
+        routing.route_conditional_generation(model_cfg, llm_args, archs.SM_100)
 
     ok_cfg, ok_args = _make_bundle(
         world_size=4, moe_ep_size=4, moe_tp_size=1, load_format="auto", host_cache_size=0
     )
     assert (
-        routing.route_conditional_generation(ok_cfg, ok_args, archs.SM_103)
+        routing.route_conditional_generation(ok_cfg, ok_args, archs.SM_100)
         is Mistral5FlashMxfp4ForConditionalGenerationV2
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("adp", [False, True])
+def test_routing_admits_host_and_disk_kv_offload_on_sm103(adp: bool) -> None:
+    model_cfg, llm_args = _make_bundle(
+        world_size=4,
+        enable_attention_dp=adp,
+        moe_ep_size=4,
+        moe_tp_size=1,
+        host_cache_size=64 * (1 << 30),
+        disk_cache_size=256 * (1 << 30),
+    )
+    expected = (
+        Mistral5FlashMxfp4Sm103DepForConditionalGenerationV2
+        if adp
+        else Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2
+    )
+    assert routing.route_conditional_generation(model_cfg, llm_args, archs.SM_103) is expected
 
 
 @pytest.mark.cpu_only
@@ -532,12 +632,20 @@ def test_routing_rejects_unsupported_mtp_options(spec_kwargs: dict, match: str) 
     ok_cfg, ok_args = _make_bundle(world_size=4, moe_ep_size=4, moe_tp_size=1, spec_config=ok_spec)
     assert (
         routing.route_conditional_generation(ok_cfg, ok_args, archs.SM_103)
-        is Mistral5FlashMxfp4ForConditionalGenerationV2
+        is Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2
     )
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("target_cls", [Mistral5FlashForCausalLM, Mistral5FlashMxfp4ForCausalLM])
+@pytest.mark.parametrize(
+    "target_cls",
+    [
+        Mistral5FlashForCausalLM,
+        Mistral5FlashMxfp4ForCausalLM,
+        Mistral5FlashMxfp4Sm103TepForCausalLM,
+        Mistral5FlashMxfp4Sm103DepForCausalLM,
+    ],
+)
 def test_prefill_cuda_graph_warns_instead_of_no_target_and_declares_moe_honored(
     target_cls: type,
 ) -> None:

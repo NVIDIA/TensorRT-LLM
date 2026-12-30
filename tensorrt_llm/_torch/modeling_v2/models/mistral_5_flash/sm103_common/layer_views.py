@@ -3646,8 +3646,8 @@ class Sm103BaseDecoder(DecoderModel):
                 gdp_step,
                 attn_metadata,
             )
-        # Fuse mix_conn.write + moe_conn.read + pre_moe_norm (+ MXFP8 quant for shared_up).
-        streams, shared_input, _, _, shared_mx = self._wide_write_read_entry(
+        # Fuse mix_conn.write + moe_conn.read + pre_moe_norm.
+        streams, shared_input, _, _ = self._wide_write_read_entry(
             streams,
             mix_out,
             layer.mix_conn.write_w,

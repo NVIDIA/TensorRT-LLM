@@ -507,8 +507,6 @@ class Mistral5FlashSm103TepDecoder(Sm103BaseDecoder):
         """Whether any MoE layer already holds K-sharded ``fc2_latent`` (``K == L // tp``)."""
         if not can_shard_fc2_concat(self):
             return False
-        if self._tep_moe_down_concat_mxfp8:
-            return True
         latent_shard = self.latent // self.tp_size
         prefixes = [
             f"l{i}_"

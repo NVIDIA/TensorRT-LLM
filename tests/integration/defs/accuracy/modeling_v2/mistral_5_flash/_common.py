@@ -36,11 +36,11 @@ from .._env import scoped_env_overrides
 from .._extra_checks import sparse_topk_exceeded
 from . import llguidance_panel, multimodal
 
-#: Supported Blackwell SM architectures for ``mxfp4__sm_10x__default``.
-SUPPORTED_SMS = (100, 103, 107)
+#: Supported Blackwell/Rubin SM architectures for ``mxfp4__sm_10x__default`` (SM103 uses dedicated TEP/DEP targets).
+SUPPORTED_SMS = (100, 107)
 skip_not_sm10x = pytest.mark.skipif(
     get_sm_version() not in SUPPORTED_SMS,
-    reason=f"mistral_5_flash sm_10x targets require Blackwell GPUs {SUPPORTED_SMS}",
+    reason=f"mistral_5_flash mxfp4__sm_10x__default target requires SM {SUPPORTED_SMS}",
 )
 
 #: Top-k budget of Mistral 5 Flash's 8-head FP8 DSA lightning indexer.

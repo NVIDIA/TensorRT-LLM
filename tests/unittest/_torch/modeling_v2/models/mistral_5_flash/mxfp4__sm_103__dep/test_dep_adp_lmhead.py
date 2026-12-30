@@ -200,13 +200,10 @@ def test_crossover_policy_verify_fp32_ridge_boundaries(
 
 
 @pytest.mark.cpu_only
-def test_crossover_policy_safety_guards_and_env_toggle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify env toggle (default ON, =0 disables) and all fail-closed safety guards."""
-    monkeypatch.delenv(adp_ops.DEP_ADP_HEAD_ENV_VAR, raising=False)
+def test_crossover_policy_safety_guards_and_env_toggle() -> None:
+    """Verify ADP LM head defaults ON with no env switch and enforces all fail-closed safety guards."""
     assert adp_ops.dep_adp_head_enabled() is True
-
-    monkeypatch.setenv(adp_ops.DEP_ADP_HEAD_ENV_VAR, "0")
-    assert adp_ops.dep_adp_head_enabled() is False
+    assert not hasattr(adp_ops, "DEP_ADP_HEAD_ENV_VAR")
     assert (
         adp_ops.select_adp_head_mode(
             stage="draft",
@@ -216,13 +213,11 @@ def test_crossover_policy_safety_guards_and_env_toggle(monkeypatch: pytest.Monke
             vocab=adp_ops.ML5_VOCAB_SIZE,
             is_greedy=True,
             group_greedy_safe=True,
+            enabled=False,
             has_workspace=True,
         )
         == adp_ops.MODE_LOCAL
     )
-
-    monkeypatch.setenv(adp_ops.DEP_ADP_HEAD_ENV_VAR, "1")
-    assert adp_ops.dep_adp_head_enabled() is True
 
     # No workspace / non-MNNVL -> local fallback.
     assert (

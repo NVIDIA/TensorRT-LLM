@@ -95,9 +95,21 @@ _DEP_MODELING_PATH = _DEP_DIR / "modeling.py"
 
 
 def _find_sm103_toolchain() -> tuple[str | None, str | None]:
-    """Locate sm_103a-capable ptxas (preferring system PATH CUDA >=13.4 for PTX 9.4) and cuobjdump."""
+    """Locate sm_103a-capable ptxas (preferring CUDA >=13.4 for PTX 9.4) and cuobjdump."""
     candidates_ptxas: list[str] = []
     candidates_objdump: list[str] = []
+    cuda_bins: list[Path] = [Path("/home/utils/cuda-13.5.0/bin")]
+    cuda_home = os.environ.get("CUDA_HOME")
+    if cuda_home:
+        cuda_bins.append(Path(cuda_home) / "bin")
+    for cbin in cuda_bins:
+        for name in ("ptxas", "ptxas-blackwell"):
+            cand = cbin / name
+            if cand.is_file():
+                candidates_ptxas.append(str(cand))
+        obj_cand = cbin / "cuobjdump"
+        if obj_cand.is_file():
+            candidates_objdump.append(str(obj_cand))
     for name in ("ptxas", "ptxas-blackwell"):
         p = shutil.which(name)
         if p:
@@ -512,7 +524,7 @@ def test_offline_sm103a_ptx_and_sass_audit_all_wave5_kernels(
 
     import cuda.bindings.driver as cuda
     import cutlass.cute as cute
-    from cutlass import Float32, Int32, Int64
+    from cutlass import Int32, Int64
 
     monkeypatch.setenv("CUTE_DSL_ARCH", "sm_103a")
 
@@ -567,27 +579,7 @@ def test_offline_sm103a_ptx_and_sass_audit_all_wave5_kernels(
         ]
         assert scalar_stgs == [], scalar_stgs
 
-    # Part B: Sm103PrefillClampedRelu2SwizzleV2Kernel (opt-in diagnostic; default OFF in SM103 default)
-    for n_local, n_pad in ((7168, 7168), (1792, 1792)):
-        ptx_b, _, ops_b = _compile_and_audit(
-            _PGV2.Sm103PrefillClampedRelu2SwizzleV2Kernel(n_local, n_pad),
-            (Int64(0),) * 4
-            + (
-                Float32(16.0),
-                Float32(1.0 / 16.0),
-                Int32(128),
-                Int32(4),
-                Int32(n_pad // 128),
-                cuda.CUstream(0),
-            ),
-            max_regs=48,
-        )
-        assert ops_b.get("LDG.E.EF.128", 0) >= 2, ops_b
-        assert ops_b.get("STG.E.EF.128", 0) >= 2, ops_b
-        assert ops_b.get("STG.E.U8", 0) == 0, ops_b
-        assert "cvt.rp.satfinite.ue8m0x2.f32" in ptx_b
-        assert "cvt.rn.satfinite.e4m3x2.f32" in ptx_b
-        assert len(re.findall(r"\bst\.global(?:\.[a-z0-9]+)*\.b8\b", ptx_b)) == 0
+    assert not hasattr(_PGV2, "Sm103PrefillClampedRelu2SwizzleV2Kernel")
 
 
 # ===========================================================================

@@ -1408,7 +1408,7 @@ class Sm103DepMTPEagleWorker(Sm103MTPEagleWorker):
     def _ensure_adp_verify_bf16_keys(
         self, total_rows: int, device: torch.device | None
     ) -> torch.Tensor | None:
-        if device is None:
+        if device is None or (device.type == "cuda" and not torch.cuda.is_available()):
             return None
         buf = getattr(self, "_adp_verify_bf16_keys", None)
         if buf is None or buf.device != device or buf.numel() < total_rows:

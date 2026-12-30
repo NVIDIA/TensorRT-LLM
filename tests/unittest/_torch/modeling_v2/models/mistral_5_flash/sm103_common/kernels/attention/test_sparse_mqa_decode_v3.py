@@ -497,19 +497,12 @@ def run_l2_flushed_microbench_cuda(
         ws = dec.Sm103SparseMqaWorkspace()
         ws.ensure_capacity(s_q, h_q, device=q.device, capturing=False)
         v3.warmup_sm103_sparse_mqa_v3(q.device, num_heads=h_q, page_size=page_size)
-        os.environ[v3.ENV_SM103_SPARSE_MQA_PERSISTENT_V3] = "0"
-        t_v13c = _time_fn(
-            lambda: dec.triton_sm103_sparse_mqa_fp8_decode(
-                q, kv_u8, idx, bt, uniform_width=w_v, page_size=page_size, workspace=ws
-            )
-        )
-        os.environ[v3.ENV_SM103_SPARSE_MQA_PERSISTENT_V3] = "1"
         t_v3 = _time_fn(
             lambda: dec.triton_sm103_sparse_mqa_fp8_decode(
                 q, kv_u8, idx, bt, uniform_width=w_v, page_size=page_size, workspace=ws
             )
         )
-        results["part_b_us"][label] = {"v13c": t_v13c, "v3": t_v3, "speedup": t_v13c / t_v3}
+        results["part_b_us"][label] = {"v3": t_v3}
     return results
 
 

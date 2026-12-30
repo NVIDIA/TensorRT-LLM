@@ -447,7 +447,7 @@ def test_cutedsl_struct_declarations_not_stringified_by_pep563() -> None:
     `@cute.jit` / `@cute.kernel` function OR in a module without `from __future__ import
     annotations` (and specifically that `moe_finalize.py` satisfies both).
     """
-    sm103_root = _MOE_PKG_DIR.parents[3]
+    sm103_root = _MOE_PKG_DIR.parents[1]
     seen_structs: list[str] = []
 
     for path in sorted(sm103_root.rglob("*.py")):

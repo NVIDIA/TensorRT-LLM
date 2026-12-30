@@ -49,6 +49,8 @@ _ADMITTED_LAYOUTS = frozenset(
         if world % moe_tp == 0
     }
 )
+# Dedicated SM103 DEP target additionally serves 16-GPU attention-DP + EP16.
+_SM103_EXTRA_LAYOUTS = frozenset({(16, True, 1, 16)})
 _ADMITTED_KV_CACHE_QUANTS = frozenset({None, QuantAlgo.FP8, "fp8_ds_mla"})
 
 
@@ -182,10 +184,13 @@ def _validate_mistral_5_flash(
         mapping.moe_tp_size,
         mapping.moe_ep_size,
     )
-    if layout not in _ADMITTED_LAYOUTS:
+    is_sm103 = compute_capability == archs.SM_103
+    admitted_layouts = (_ADMITTED_LAYOUTS | _SM103_EXTRA_LAYOUTS) if is_sm103 else _ADMITTED_LAYOUTS
+    if layout not in admitted_layouts:
+        extra_msg = " (plus DEP16 on SM103)" if is_sm103 else ""
         raise NoTarget(
             f"Unsupported Mistral 5 Flash parallel layout {layout}; "
-            f"admitted world sizes are {sorted(_ADMITTED_WORLD_SIZES)}."
+            f"admitted world sizes are {sorted(_ADMITTED_WORLD_SIZES)}{extra_msg}."
         )
 
     if not mapping.enable_attention_dp and mapping.tp_size > 1:
@@ -218,10 +223,16 @@ def _validate_mistral_5_flash(
     if cache.max_attention_window is not None:
         raise NoTarget("Mistral 5 Flash requires kv_cache_config.max_attention_window=None.")
     host_cache_size = getattr(cache, "host_cache_size", 0) or 0
-    if host_cache_size > 0:
+    if host_cache_size > 0 and not is_sm103:
         raise NoTarget(
-            "Mistral 5 Flash does not support KV cache host offload "
+            "Mistral 5 Flash default target does not support KV cache host offload "
             f"(got kv_cache_config.host_cache_size={host_cache_size})."
+        )
+    disk_cache_size = getattr(cache, "disk_cache_size", 0) or 0
+    if disk_cache_size > 0 and not is_sm103:
+        raise NoTarget(
+            "Mistral 5 Flash default target does not support KV cache disk offload "
+            f"(got kv_cache_config.disk_cache_size={disk_cache_size})."
         )
     if getattr(llm_args, "enable_locality_domains", False):
         raise NoTarget("Mistral 5 Flash requires enable_locality_domains=False.")
@@ -328,32 +339,56 @@ def _validate_mistral_5_flash(
     return has_vision
 
 
-@routes(Mistral5FlashConfig.causal_lm_architecture, has_builtin=False)
-def route_causal_lm(model_config: Any, llm_args: Any, compute_capability: tuple[int, int]) -> type:
-    """Route Mistral5FlashForCausalLM requests."""
-    if _validate_mistral_5_flash(model_config, llm_args, compute_capability):
-        from .mxfp4__sm_10x__default.multimodal import Mistral5FlashMxfp4ForConditionalGenerationV2
-
-        return Mistral5FlashMxfp4ForConditionalGenerationV2
-
-    from .mxfp4__sm_10x__default.modeling import Mistral5FlashMxfp4ForCausalLM
-
-    return Mistral5FlashMxfp4ForCausalLM
-
-
-@routes(Mistral5FlashConfig.conditional_generation_architecture, has_builtin=False)
-def route_conditional_generation(
+def _route_target_kind(
     model_config: Any, llm_args: Any, compute_capability: tuple[int, int]
-) -> type:
-    """Route Mistral5FlashForConditionalGeneration requests."""
-    if _validate_mistral_5_flash(model_config, llm_args, compute_capability):
+) -> tuple[str, bool]:
+    """Validate deployment constraints and select ``(target_key, has_vision)``."""
+    has_vision = _validate_mistral_5_flash(model_config, llm_args, compute_capability)
+    if compute_capability == archs.SM_103:
+        target_key = "sm103_dep" if bool(model_config.mapping.enable_attention_dp) else "sm103_tep"
+        return target_key, has_vision
+    return "default", has_vision
+
+
+@routes(
+    Mistral5FlashConfig.causal_lm_architecture,
+    Mistral5FlashConfig.conditional_generation_architecture,
+    has_builtin=False,
+)
+def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int]) -> type:
+    """Route Mistral 5 Flash requests to SM103 TEP/DEP or SM100/SM107 default targets."""
+    target_key, has_vision = _route_target_kind(model_config, llm_args, compute_capability)
+    if target_key == "sm103_dep":
+        if has_vision:
+            from .mxfp4__sm_103__dep.multimodal import (
+                Mistral5FlashMxfp4Sm103DepForConditionalGenerationV2,
+            )
+
+            return Mistral5FlashMxfp4Sm103DepForConditionalGenerationV2
+        from .mxfp4__sm_103__dep.modeling import Mistral5FlashMxfp4Sm103DepForCausalLM
+
+        return Mistral5FlashMxfp4Sm103DepForCausalLM
+    if target_key == "sm103_tep":
+        if has_vision:
+            from .mxfp4__sm_103__tep.multimodal import (
+                Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2,
+            )
+
+            return Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2
+        from .mxfp4__sm_103__tep.modeling import Mistral5FlashMxfp4Sm103TepForCausalLM
+
+        return Mistral5FlashMxfp4Sm103TepForCausalLM
+    if has_vision:
         from .mxfp4__sm_10x__default.multimodal import Mistral5FlashMxfp4ForConditionalGenerationV2
 
         return Mistral5FlashMxfp4ForConditionalGenerationV2
-
     from .mxfp4__sm_10x__default.modeling import Mistral5FlashMxfp4ForCausalLM
 
     return Mistral5FlashMxfp4ForCausalLM
+
+
+route_causal_lm = route
+route_conditional_generation = route
 
 
 @input_processor_for(

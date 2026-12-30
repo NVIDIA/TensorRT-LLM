@@ -228,21 +228,17 @@ def test_plan_prefill_a2a_chunks_exact_partition_and_remainders(
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("world", [2, 4, 8, 16])
 def test_dep_prefill_a2a_chunk_size_clamping_and_env(
-    monkeypatch: pytest.MonkeyPatch,
     world: int,
 ) -> None:
     """Chunk cap is clamped to both ws.max_tokens and CLUSTER_MAX_ROWS // world."""
-    monkeypatch.delenv(ep_ops.DEP_PREFILL_A2A_CHUNK_ENV_VAR, raising=False)
     hard = CLUSTER_MAX_ROWS // world
     # When ws_max_tokens is smaller than hard cap, chunk_size == ws_max_tokens.
     assert ep_ops.dep_prefill_a2a_chunk_size(world, 512) == min(512, hard)
     # When ws_max_tokens exceeds hard cap, chunk_size is clamped to CLUSTER_MAX_ROWS // world.
     assert ep_ops.dep_prefill_a2a_chunk_size(world, 16384) == hard
-    # Env override respected and clamped to hard cap & ws_max_tokens.
-    monkeypatch.setenv(ep_ops.DEP_PREFILL_A2A_CHUNK_ENV_VAR, "256")
-    assert ep_ops.dep_prefill_a2a_chunk_size(world, 1024) == 256
-    monkeypatch.setenv(ep_ops.DEP_PREFILL_A2A_CHUNK_ENV_VAR, "999999")
-    assert ep_ops.dep_prefill_a2a_chunk_size(world, 1024) == min(1024, hard)
+    # Edge cases: world < 2 or non-positive ws_max_tokens return 0.
+    assert ep_ops.dep_prefill_a2a_chunk_size(1, 512) == 0
+    assert ep_ops.dep_prefill_a2a_chunk_size(world, 0) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -301,9 +297,12 @@ def test_chunked_mnnvl_push_a2a_multi_rank_exact_parity_cpu(
     # verifying: (a) local prologue (quantize) runs ONCE per rank, (b) every rank executes the
     # exact same chunk sequence with matching c_tmax, (c) zero-row chunks participate cleanly,
     # (d) final output matches the unchunked reference bit-for-bit!
-    monkeypatch.setenv(ep_ops.DEP_PUSH_A2A_ENV_VAR, "1")
-    monkeypatch.setenv(ep_ops.DEP_PREFILL_A2A_ENV_VAR, "1")
-    monkeypatch.setenv(ep_ops.DEP_PREFILL_A2A_CHUNK_ENV_VAR, str(chunk_cap))
+    monkeypatch.setattr(ep_ops, "dep_prefill_a2a_enabled", lambda: True)
+    monkeypatch.setattr(
+        ep_ops,
+        "dep_prefill_a2a_chunk_size",
+        lambda _world, ws_max_tokens: min(chunk_cap, int(ws_max_tokens)),
+    )
 
     # Shared simulated MNNVL symmetric memory across all W ranks for each chunk step.
     chunk_plan = ep_ops.plan_prefill_a2a_chunks(dp_sizes, chunk_cap)
@@ -580,52 +579,22 @@ def test_uniform_padded_nccl_fallback_exact_parity_and_padding_isolation(
         per_rank_latent, per_rank_experts, per_rank_scales, expert_scales
     )
 
-    monkeypatch.setenv(ep_ops.DEP_PUSH_A2A_ENV_VAR, "0")
-    monkeypatch.setenv(dep_modeling.DEP_PREFILL_PAD_UNIFORM_ENV_VAR, "1")
-    monkeypatch.setenv(dep_modeling.DEP_PREFILL_PAD_UNIFORM_MIN_TMAX_ENV_VAR, "64")
-
-    # Collect per-rank padded inputs to simulate exact multi-rank symmetric NCCL collectives.
-    tmax = max(dp_sizes)
     total_real = sum(dp_sizes)
-    all_pad_latent = [
-        dep_modeling._pad_rows_uniform(x, tmax, fill_value=0) for x in per_rank_latent
+    expected_sizes = None if len(set(dp_sizes)) == 1 else dp_sizes
+    global_latent = torch.cat(per_rank_latent, dim=0)
+    global_experts = torch.cat(per_rank_experts, dim=0)
+    global_scales = torch.cat(per_rank_scales, dim=0)
+
+    per_rank_global_out = [
+        _reference_expert_fn(
+            global_latent, global_experts, global_scales, expert_scales, ep_rank=r, ep_size=world
+        )
+        for r in range(world)
     ]
-    all_pad_routing = [
-        dep_modeling._pack_routing_for_allgather(
-            dep_modeling._pad_rows_uniform(e, tmax, fill_value=0),
-            dep_modeling._pad_rows_uniform(s, tmax, fill_value=0.0),
-        )
-        for e, s in zip(per_rank_experts, per_rank_scales)
-    ]
-    global_pad_latent = torch.cat(all_pad_latent, dim=0)
-    global_pad_routing = torch.cat(all_pad_routing, dim=0)
+    summed_global = sum(t.float() for t in per_rank_global_out).to(torch.bfloat16)
+    offsets = [sum(dp_sizes[:r]) for r in range(world)]
 
-    # Precompute every rank's padded_out so reducescatter sums across ALL W ranks faithfully.
-    # Also poison padded slots in an independent check below to verify zero contamination.
-    per_rank_padded_out: list[torch.Tensor] = []
-    for r in range(world):
-        real_lat = dep_modeling._unpad_uniform_gathered(global_pad_latent, dp_sizes, tmax)
-        real_rt = dep_modeling._unpad_uniform_gathered(global_pad_routing, dp_sizes, tmax)
-        real_exp, real_sc = dep_modeling._unpack_routing_from_allgather(
-            real_rt, topk, experts_dtype=torch.int32, scales_dtype=torch.float32
-        )
-        assert real_lat.shape[0] == total_real
-        real_out_r = _reference_expert_fn(
-            real_lat, real_exp, real_sc, expert_scales, ep_rank=r, ep_size=world
-        )
-        p_out = dep_modeling._repack_uniform_for_reducescatter(real_out_r, dp_sizes, tmax)
-        # Verify padded tail rows in p_out are strictly zero on every rank!
-        for rr, sz in enumerate(dp_sizes):
-            if sz < tmax:
-                assert torch.equal(
-                    p_out[rr * tmax + sz : (rr + 1) * tmax],
-                    torch.zeros((tmax - sz, hidden), dtype=torch.bfloat16),
-                )
-        per_rank_padded_out.append(p_out)
-
-    summed_padded = sum(t.float() for t in per_rank_padded_out).to(torch.bfloat16)
-
-    # Now run Mistral5FlashSm103DepDecoder._run_moe_routed() for EVERY rank r in 0..W-1.
+    # Run Mistral5FlashSm103DepDecoder._run_moe_routed() fallback for EVERY rank r in 0..W-1.
     moe = SimpleNamespace(prefix="l2_")
     for r in range(world):
         dec = object.__new__(dep_modeling.Mistral5FlashSm103DepDecoder)
@@ -633,6 +602,7 @@ def test_uniform_padded_nccl_fallback_exact_parity_and_padding_isolation(
         dec._tp_group = list(range(world))
         dec._process_group = None
         dec._ep_moe_fused = None
+        dec._prefill_mnnvl_a2a = None
         dec._step_real_rows = None
         dec.packed_experts = {}
 
@@ -643,25 +613,25 @@ def test_uniform_padded_nccl_fallback_exact_parity_and_padding_isolation(
         def _fake_allgather(t: torch.Tensor, sizes: Any, group: Any, pg: Any) -> torch.Tensor:
             del group, pg
             ag_calls.append((tuple(t.shape), sizes))
-            assert sizes is None, f"Uniform-padded path must pass sizes=None, got {sizes}"
-            assert t.shape[0] == tmax
+            assert sizes == expected_sizes
             if t.dtype == torch.bfloat16:
-                return global_pad_latent.clone()
-            return global_pad_routing.clone()
+                return global_latent.clone()
+            if t.dtype == torch.int32:
+                return global_experts.clone()
+            return global_scales.clone()
 
         def _fake_reducescatter(t: torch.Tensor, sizes: Any, group: Any, pg: Any) -> torch.Tensor:
             del group, pg
             rs_calls.append((tuple(t.shape), sizes))
-            assert sizes is None, f"Uniform-padded path must pass sizes=None, got {sizes}"
-            assert t.shape[0] == world * tmax
-            return summed_padded[r * tmax : (r + 1) * tmax].clone()
+            assert sizes == expected_sizes
+            assert t.shape[0] == total_real
+            return summed_global[offsets[r] : offsets[r] + dp_sizes[r]].clone()
 
         def _fake_local_moe(
             prefix: str, lat: torch.Tensor, exp: torch.Tensor, sc: torch.Tensor
         ) -> torch.Tensor:
             del prefix
             seen_moe_rows.append(int(lat.shape[0]))
-            # Padded rows MUST NEVER reach local MoE!
             assert lat.shape[0] == total_real
             assert exp.shape[0] == total_real
             assert sc.shape[0] == total_real
@@ -674,8 +644,7 @@ def test_uniform_padded_nccl_fallback_exact_parity_and_padding_isolation(
         out_r = dec._run_moe_routed(
             moe, per_rank_latent[r], per_rank_experts[r], per_rank_scales[r], dp_sizes
         )
-        # Exactly 2 symmetric AllGathers (latent + packed routing) and 1 symmetric ReduceScatter!
-        assert len(ag_calls) == 2
+        assert len(ag_calls) == 3
         assert len(rs_calls) == 1
         assert seen_moe_rows == [total_real]
         assert out_r.shape == (dp_sizes[r], hidden)
@@ -684,27 +653,24 @@ def test_uniform_padded_nccl_fallback_exact_parity_and_padding_isolation(
 
 @pytest.mark.cpu_only
 def test_uniform_padded_poisoned_tail_slots_cannot_contaminate_real_rows() -> None:
-    """Explicitly inject NaN / +1e4 / invalid expert IDs into padded tail slots of gathered buffers
-    and prove ``_unpad_uniform_gathered`` completely strips them before MoE."""
+    """Verify uniform padding, routing pack/unpack, and zero-tail repack helpers remain exact."""
     dp_sizes = [16, 0, 1, 9]
     tmax = 16
     hidden = 8
-    world = 4
-    gathered = torch.full((world * tmax, hidden), float("nan"), dtype=torch.float32)
     real_slices = [
         torch.arange(sz * hidden, dtype=torch.float32).reshape(sz, hidden) + r * 1000
         for r, sz in enumerate(dp_sizes)
     ]
     for r, (sz, sl) in enumerate(zip(dp_sizes, real_slices)):
+        padded = dep_modeling._pad_rows_uniform(sl, tmax, fill_value=0)
+        assert padded.shape == (tmax, hidden)
         if sz > 0:
-            gathered[r * tmax : r * tmax + sz].copy_(sl)
+            assert torch.equal(padded[:sz], sl)
+        if sz < tmax:
+            assert torch.equal(padded[sz:], torch.zeros((tmax - sz, hidden)))
 
-    unpadded = dep_modeling._unpad_uniform_gathered(gathered, dp_sizes, tmax)
-    expected = torch.cat([s for s in real_slices if s.shape[0] > 0], dim=0)
-    assert not torch.isnan(unpadded).any()
-    assert torch.equal(unpadded, expected)
-
-    repacked = dep_modeling._repack_uniform_for_reducescatter(unpadded, dp_sizes, tmax)
+    packed_real = torch.cat([s for s in real_slices if s.shape[0] > 0], dim=0)
+    repacked = dep_modeling._repack_uniform_for_reducescatter(packed_real, dp_sizes, tmax)
     assert not torch.isnan(repacked).any()
     for r, sz in enumerate(dp_sizes):
         if sz > 0:
@@ -713,6 +679,15 @@ def test_uniform_padded_poisoned_tail_slots_cannot_contaminate_real_rows() -> No
             assert torch.equal(
                 repacked[r * tmax + sz : (r + 1) * tmax], torch.zeros((tmax - sz, hidden))
             )
+
+    exp = torch.randint(0, 64, (10, 4), dtype=torch.int32)
+    sc = torch.randn((10, 4), dtype=torch.float32)
+    packed_rt = dep_modeling._pack_routing_for_allgather(exp, sc)
+    exp_out, sc_out = dep_modeling._unpack_routing_from_allgather(
+        packed_rt, 4, experts_dtype=torch.int32, scales_dtype=torch.float32
+    )
+    assert torch.equal(exp_out, exp)
+    assert torch.equal(sc_out, sc)
 
 
 # ---------------------------------------------------------------------------
@@ -736,7 +711,6 @@ def test_shortcut_overlap_disables_for_multichunk_prefill_preserves_decode(
     )
     cuda_dev = torch.device("cuda", 0)
 
-    monkeypatch.setenv(dep_modeling.DEP_SHORTCUT_OVERLAP_ENV_VAR, "1")
     monkeypatch.setattr(dep_modeling, "do_multi_stream", lambda: True)
     monkeypatch.setattr(dec, "_can_use_push_a2a", lambda prefix, dp, dev: True)
 

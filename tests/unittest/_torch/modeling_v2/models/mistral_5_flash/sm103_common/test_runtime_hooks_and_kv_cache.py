@@ -713,7 +713,7 @@ def _make_routing_inputs(
 def test_routing_host_cache_unlocked_strictly_on_sm103_auto(
     monkeypatch: pytest.MonkeyPatch, adp: bool
 ) -> None:
-    """SM103 auto admits host_cache_size > 0; SM100, SM107, and SM103 default raise NoTarget."""
+    """SM103 admits host_cache_size > 0; SM100 and SM107 raise NoTarget."""
     if not _HAS_BINDINGS:
         # _validate_mistral_5_flash performs a deferred import of model_loader; stub on pure-CPU host.
         fake_loader = types.ModuleType("tensorrt_llm._torch.pyexecutor.model_loader")
@@ -725,15 +725,10 @@ def test_routing_host_cache_unlocked_strictly_on_sm103_auto(
     assert target_key == ("sm103_dep" if adp else "sm103_tep")
     assert has_vision is True
 
-    for cap, overrides in (
-        (archs.SM_100, None),
-        (archs.SM_107, None),
-        (archs.SM_103, {routing.SM103_TARGET_ENV: "default"}),
-    ):
+    for cap in (archs.SM_100, archs.SM_107):
         mc_bad, la_bad = _make_routing_inputs(
             enable_attention_dp=adp,
             host_cache_size=host_160g,
-            env_overrides=overrides,
         )
         with pytest.raises(routing.NoTarget, match="host offload"):
             routing._route_target_kind(mc_bad, la_bad, cap)

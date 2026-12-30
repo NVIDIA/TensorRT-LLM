@@ -801,17 +801,12 @@ def test_dep_m1_fence_and_dep_m2_zero_weight_nan_guard() -> None:
 
 
 @pytest.mark.cpu_only
-def test_dep_env_kill_switches(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(ep_ops.DEP_PUSH_A2A_ENV_VAR, raising=False)
-    monkeypatch.delenv(dep_modeling.DEP_SHORTCUT_OVERLAP_ENV_VAR, raising=False)
+def test_dep_env_kill_switches() -> None:
+    """Verify SM103 DEP Push-A2A and shortcut overlap are enabled unconditionally (no env switches)."""
     assert ep_ops.dep_push_a2a_enabled() is True
     assert dep_modeling.dep_shortcut_overlap_enabled() is True
-
-    for off in ("0", "false", "no", "off", "FALSE"):
-        monkeypatch.setenv(ep_ops.DEP_PUSH_A2A_ENV_VAR, off)
-        monkeypatch.setenv(dep_modeling.DEP_SHORTCUT_OVERLAP_ENV_VAR, off)
-        assert ep_ops.dep_push_a2a_enabled() is False
-        assert dep_modeling.dep_shortcut_overlap_enabled() is False
+    assert not hasattr(ep_ops, "DEP_PUSH_A2A_ENV_VAR")
+    assert not hasattr(dep_modeling, "DEP_SHORTCUT_OVERLAP_ENV_VAR")
 
 
 # ---------------------------------------------------------------------------

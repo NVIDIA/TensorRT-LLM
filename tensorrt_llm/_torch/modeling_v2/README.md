@@ -352,7 +352,7 @@ target that refuses there leaves the user's setting to the built-in fallback.
 | Kimi K3.1 Pro | — | MXFP4 TEP/DEP on sm103, MXFP4 and NVFP4 default on sm10x, NVFP4 DEP16/TEP8 on sm107 | MXFP4 helix8 on sm103, NVFP4 helix8 on sm107 | — |
 | MiniMax-M3 | — | — | NVFP4 TP4/TP8 on sm103 and TP2/TP4/TP8 on sm107 | — |
 | MiniMax-M3.1-Flash (sm107) | — | DEP | TP2, TP4, TP8, TP2 context and DEP2 context | — |
-| Mistral 5 Flash (sm100, sm103, sm107) | MXFP4 (`Mistral5FlashMxfp4ForConditionalGenerationV2`) | — | MXFP4 (`Mistral5FlashMxfp4ForCausalLM`, or composite with `disable_mm_encoder: true`) | Item scheduling (`supports_mm_encoder_item_scheduling=False`, vision tower encodes inline), encoder data parallelism (`supports_mm_encoder_data_parallel=False`, replicated vision tower), breakable prefill CUDA graphs (`supports_multimodal_breakable_cuda_graph=False`; decoder sets `supports_prefill_cuda_graph=False`), uint8 media (`supports_vision_gpu_normalize=False`, mistral-common normalizes images on CPU); M-RoPE P→D handoff is not applicable (Pixtral 2D RoPE is vision-only) |
+| Mistral 5 Flash (sm100, sm103, sm107) | MXFP4 default (`Mistral5FlashMxfp4ForConditionalGenerationV2` on sm100/sm107), SM103 TEP (`Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2`), SM103 DEP (`Mistral5FlashMxfp4Sm103DepForConditionalGenerationV2`) | — | MXFP4 (`Mistral5FlashMxfp4ForCausalLM`, `Mistral5FlashMxfp4Sm103TepForCausalLM`, `Mistral5FlashMxfp4Sm103DepForCausalLM`, or composite with `disable_mm_encoder: true`) | Item scheduling (`supports_mm_encoder_item_scheduling=False`, vision tower encodes inline), encoder data parallelism (`supports_mm_encoder_data_parallel=False`, replicated vision tower), breakable prefill CUDA graphs (`supports_multimodal_breakable_cuda_graph=False`; decoders set `supports_prefill_cuda_graph=False`), uint8 media (`supports_vision_gpu_normalize=False`, mistral-common normalizes images on CPU); M-RoPE P→D handoff is not applicable (Pixtral 2D RoPE is vision-only) |
 | Mistral Large 4 | — | NVFP4 TP, TEP and DEP on sm103 and sm107 | — | — |
 | Qwen3.8-27B (sm120) | — | — | NVFP4 TP1 | — |
 
@@ -364,16 +364,20 @@ such as a prefill worker with `TLLM_MULTIMODAL_DISAGGREGATED=1`, builds no
 tower and serves text only. Admission refuses media and attached
 embeddings one request at a time.
 
-The Mistral 5 Flash composite pairs `Mistral5FlashMxfp4ForCausalLM` with
+The Mistral 5 Flash composites pair `Mistral5FlashMxfp4ForCausalLM` (sm100/sm107
+default), `Mistral5FlashMxfp4Sm103TepForCausalLM` (sm103 TEP), and
+`Mistral5FlashMxfp4Sm103DepForCausalLM` (sm103 DEP) with
 `Mistral5FlashVisionFrontend` (`supports_encoder_cache=True`,
 `multimodal_data_device_paths=("image.pixel_values", "multimodal_embedding")`,
 `supported_encoder_attention_backends=frozenset()`). The tower packs multi-image
 patch sequences through its 30-layer transformer without a per-image Python loop.
 `Mistral5FlashMultimodalModel` sets `support_mm_disagg=True`, and
 `Mistral5FlashInputProcessor.build_disagg_prefill_multimodal_inputs` reconstructs
-embedding handoff layouts for encoder-to-prefill disaggregated serving. The
-decoder sets `supports_prefill_cuda_graph=False` for both text and multimodal
-steps. Disabled P0 and P1 flags are `supports_mm_encoder_item_scheduling=False`,
+embedding handoff layouts for encoder-to-prefill disaggregated serving. The SM103
+composites additionally expose `Sm103MidchunkCacheManager` and SM103
+`RuntimeHooks` on the outer routed class. The decoders set
+`supports_prefill_cuda_graph=False` for both text and multimodal steps. Disabled
+P0 and P1 flags are `supports_mm_encoder_item_scheduling=False`,
 `supports_mm_encoder_data_parallel=False`,
 `supports_multimodal_breakable_cuda_graph=False`,
 `supports_vision_gpu_normalize=False`, and no encoder CUDA graph capture.

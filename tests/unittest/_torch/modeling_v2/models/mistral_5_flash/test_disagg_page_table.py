@@ -78,6 +78,12 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_10x__defau
 from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_10x__default.multimodal import (
     Mistral5FlashMxfp4ForConditionalGenerationV2,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__tep.modeling import (
+    Mistral5FlashMxfp4Sm103TepForCausalLM,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_5_flash.mxfp4__sm_103__tep.multimodal import (
+    Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2,
+)
 from tensorrt_llm._torch.modules.mamba.cache_manager import Mamba2State
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
@@ -1380,6 +1386,10 @@ def test_negative_routing_rejects_non_python_or_non_nixl_transceiver(
     )
     assert (
         routing.route_conditional_generation(model_cfg, good_args, (10, 3))
+        is Mistral5FlashMxfp4Sm103TepForConditionalGenerationV2
+    )
+    assert (
+        routing.route_conditional_generation(model_cfg, good_args, (10, 0))
         is Mistral5FlashMxfp4ForConditionalGenerationV2
     )
 
@@ -1392,7 +1402,11 @@ def test_negative_routing_rejects_non_python_or_non_nixl_transceiver(
     with pytest.raises(NoTarget, match=expected_error):
         routing.route_causal_lm(text_model_cfg, bad_args, (10, 3))
     assert (
-        routing.route_causal_lm(text_model_cfg, good_args, (10, 3)) is Mistral5FlashMxfp4ForCausalLM
+        routing.route_causal_lm(text_model_cfg, good_args, (10, 3))
+        is Mistral5FlashMxfp4Sm103TepForCausalLM
+    )
+    assert (
+        routing.route_causal_lm(text_model_cfg, good_args, (10, 0)) is Mistral5FlashMxfp4ForCausalLM
     )
 
 

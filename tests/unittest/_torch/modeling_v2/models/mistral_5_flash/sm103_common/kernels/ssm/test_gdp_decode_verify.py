@@ -211,7 +211,6 @@ def _load_modules_for_test():
 
 sm103_cm, sm103_gdp_fused = _load_modules_for_test()
 
-ENV_SM103_GDP_COMPACT_VERIFY = sm103_gdp_fused.ENV_SM103_GDP_COMPACT_VERIFY
 Sm103GdpCompactLayerCache = sm103_cm.Sm103GdpCompactLayerCache
 Sm103GdpCompactVerifyState = sm103_cm.Sm103GdpCompactVerifyState
 Sm103MidchunkCacheManager = sm103_cm.Sm103MidchunkCacheManager

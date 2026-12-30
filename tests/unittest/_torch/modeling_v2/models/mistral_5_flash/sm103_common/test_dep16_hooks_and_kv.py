@@ -830,7 +830,6 @@ def test_nvme_disk_cache_and_block_reuse_config_passthrough_on_sm103(
     routing = M.routing
     archs = M.archs
     sm103_cm = M.sm103_cm
-    monkeypatch.delenv(routing.SM103_TARGET_ENV, raising=False)
 
     disk_bytes = 2048 * (1 << 30)  # 2 TiB NVMe tier
     host_bytes = 256 * (1 << 30)  # 256 GiB Grace Host tier
@@ -866,19 +865,14 @@ def test_nvme_disk_cache_and_block_reuse_config_passthrough_on_sm103(
     assert cloned.disk_write_through is True
     assert cloned.block_reuse_config is brc
 
-    # Baseline SM100/SM107 and SM103 default A/B mode MUST reject disk_cache_size > 0 cleanly.
-    for cap, env_ovr in (
-        (archs.SM_100, None),
-        (archs.SM_107, None),
-        (archs.SM_103, {routing.SM103_TARGET_ENV: "default"}),
-    ):
+    # Baseline SM100/SM107 default target MUST reject disk_cache_size > 0 cleanly.
+    for cap in (archs.SM_100, archs.SM_107):
         mc_bad, la_bad = _make_routing_inputs(
             world_size=4,
             enable_attention_dp=adp,
             host_cache_size=0,
             disk_cache_size=disk_bytes,
             disk_cache_path="/tmp/nvme_kv",
-            env_overrides=env_ovr,
         )
         with pytest.raises(M.NoTarget, match="disk offload"):
             routing._route_target_kind(mc_bad, la_bad, cap)
@@ -907,7 +901,6 @@ def test_dep16_end_to_end_routing_a2a_geometry_and_vocab_sharding(
     ep_moe_fused = M.ep_moe_fused
     adp_vocab_head = M.adp_vocab_head
     dep_modeling = M.dep_modeling
-    monkeypatch.setenv(routing.SM103_TARGET_ENV, "auto")
 
     # 1. Routing admits (16, True, 1, 16) with Grace host + NVMe disk KV on SM103 -> sm103_dep.
     mc16, la16 = _make_routing_inputs(
