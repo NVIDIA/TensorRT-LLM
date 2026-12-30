@@ -721,35 +721,64 @@ def resolve_pool_settings(
 
 
 def pool_declarations(
-    configured: Optional[str], environ: Mapping[str, str], master: str, timeout: float
+    configured: Optional[str], environ: Mapping[str, str], master: str
 ) -> List[Tuple[str, str]]:
     """Every protocol declared for the pool at ``master``, with where it is declared.
 
     `resolve_pool_settings` takes the first source that names a pool; the
     others can name the same pool and declare its protocol too, as the KV
     connector of this server reads ``$MOONCAKE_CONFIG_PATH``. Each source is
-    resolved on its own (a ``file://`` reference included) and counts when
-    it reaches the same master. A source that cannot be read counts nothing;
-    an invalid declaration raises.
+    read once, without waiting: a ``file://`` manifest that is not there yet,
+    or a file that cannot be read, counts nothing. A source counts only when
+    it reaches ``master``, and only then is its declaration checked, so the
+    config of another pool never fails this one.
     """
-    path = environ.get(CONFIG_PATH_ENV)
-    sources: List[Tuple[Optional[str], Dict[str, str]]] = [
-        (configured, {}),
-        (environ.get(MASTER_ENV), {}),
-        (None, {CONFIG_PATH_ENV: path} if path else {}),
-    ]
     declared: List[Tuple[str, str]] = []
-    for value, env in sources:
-        if not value and not env:
-            continue
+
+    def add(protocol: Optional[str], where: str) -> None:
+        if protocol is not None and (protocol, where) not in declared:
+            declared.append((protocol, where))
+
+    def manifest_now(value: str) -> Optional[Any]:
+        """The manifest a ``file://`` value names, if it is readable now."""
+        from .connectors.mooncake_store.master import POOL_FILE_SCHEME, PoolManifest
+
+        path = value[len(POOL_FILE_SCHEME) :]
         try:
-            pool = resolve_pool_settings(value, env, timeout=timeout)
-        except ProtocolDeclarationError:
-            raise
-        except (OSError, TimeoutError, ValueError):
-            continue
-        if _same_master(pool.master, master):
-            declared += [d for d in pool.declared_protocols if d not in declared]
+            with open(path) as handle:
+                return PoolManifest.from_json(json.load(handle), path)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def reach(value: Optional[str]) -> Tuple[Optional[str], Optional[Any]]:
+        """The master ``value`` names, and the manifest it reads it from."""
+        if not value:
+            return None, None
+        value = str(value)
+        if value.startswith("file://"):
+            manifest = manifest_now(value)
+            return (None, None) if manifest is None else (manifest.master_server_address, manifest)
+        return value, None
+
+    for value in (configured, environ.get(MASTER_ENV)):
+        reached, manifest = reach(value)
+        if reached is not None and manifest is not None and _same_master(reached, master):
+            if getattr(manifest, "protocol_declared", True):
+                add(manifest.protocol, str(value))
+    path = environ.get(CONFIG_PATH_ENV)
+    if path:
+        try:
+            with open(path) as handle:
+                document = json.load(handle)
+        except (OSError, ValueError):
+            document = None
+        if isinstance(document, dict):
+            value = document.get("master_server_address")
+            reached, manifest = reach(value)
+            if reached is not None and _same_master(reached, master):
+                if manifest is not None and getattr(manifest, "protocol_declared", True):
+                    add(manifest.protocol, str(value))
+                add(_declared_protocol(document, path), path)
     return declared
 
 
@@ -2904,11 +2933,7 @@ def _build_donor(
     # other check against a pool whose other members speak another protocol,
     # and it registers before any connector could check.
     declared = list(pool.declared_protocols)
-    declared += [
-        d
-        for d in pool_declarations(config.master, environ, master, config.master_timeout)
-        if d not in declared
-    ]
+    declared += [d for d in pool_declarations(config.master, environ, master) if d not in declared]
     conflicting = [(p, where) for p, where in declared if p != config.protocol]
     if conflicting and (egm or any(p == EGM_PROTOCOL for p, _ in conflicting)):
         protocol, where = conflicting[0]
