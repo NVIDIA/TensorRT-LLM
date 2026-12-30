@@ -84,10 +84,11 @@ Check application accuracy before enabling that override.
 At the INFO log level, check the first-use messages for each fusion.
 `Gate/Up SwiGLU epilogue selected` confirms dispatch.
 Look for `Block-FP8 Gate/Up` and `standard MLP` in the same message to identify
-an unsupported configuration, weight shape, device or build. Each reason is
-logged once.
-Set `TLLM_LOG_LEVEL=DEBUG` before startup to see why small inputs or CUDA
-graph capture use the standard MLP.
+an unsupported configuration, weight shape, device or build.
+For residual RMSNorm, the attention output gate and GDN gated norm, INFO
+messages identify unsupported parallel layouts and channel dimensions.
+Set `TLLM_LOG_LEVEL=DEBUG` before startup to see when small batches or CUDA
+graph capture prevent fusion. Each process logs each reason once per fusion.
 
 For video captioning, hold input files, prompts, sampled frames, generation
 budget, warmup and stop conditions fixed. Time video reading through completion

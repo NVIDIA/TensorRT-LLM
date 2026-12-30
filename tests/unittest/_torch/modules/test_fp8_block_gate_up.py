@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SM103 Gate/Up epilogue values, packed scales, reload and dispatch."""
+"""SM103 Gate/Up epilogue values, packed scales, reload and block-FP8 dispatch diagnostics."""
 
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -24,6 +24,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from tensorrt_llm._torch.modules.fp8_block_fusion import (
+    can_fuse_fp8_block_input,
+    can_fuse_gdn_norm,
+    can_fuse_output_gate,
+    log_block_fp8_limits,
+)
 from tensorrt_llm._torch.modules.fp8_block_gate_up import (
     HIDDEN_SIZE,
     INTERMEDIATE_SIZE,
@@ -218,6 +224,81 @@ def gate_up_log(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     monkeypatch.setattr(logger, "_appeared_keys", set())
     monkeypatch.setattr(logger, "log", record)
     return records
+
+
+@pytest.mark.cpu_only
+def test_block_fp8_config_logs_once_per_path_and_reason(
+    monkeypatch: pytest.MonkeyPatch, gate_up_log: list[tuple[str, str]]
+) -> None:
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    quant = QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES)
+    tp2 = Mapping(world_size=2, tp_size=2)
+    log_block_fp8_limits("attention output gate", QuantConfig(), tp2, 256)
+    log_block_fp8_limits("attention output gate", quant, Mapping(), 16 * 256)
+    monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
+    log_block_fp8_limits("attention output gate", quant, tp2, 256)
+    assert not gate_up_log
+    monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED")
+    for _ in range(2):
+        log_block_fp8_limits("attention output gate", quant, tp2, 256)
+        log_block_fp8_limits("residual RMSNorm", quant, tp2, 5120)
+        log_block_fp8_limits("GDN gated norm", quant, tp2, 8192, head_dim=128)
+        log_block_fp8_limits("attention output gate", quant, Mapping(), 768)
+        log_block_fp8_limits("residual RMSNorm", quant, Mapping(), 32768)
+        log_block_fp8_limits("GDN gated norm", quant, Mapping(), 4096, head_dim=64)
+    assert all(level == logger.INFO for level, _ in gate_up_log)
+    gate, residual, gdn, width, limit, heads = [message for _, message in gate_up_log]
+    assert "attention output gate" in gate and "TP=2" in gate
+    assert "residual RMSNorm" in residual and "TP=2" in residual
+    assert "GDN gated norm" in gdn and "TP=2" in gdn
+    assert "divisible by 512. Got 768" in width
+    assert "16384 channels. Got 32768" in limit
+    assert "128 channels per head. Got 64" in heads
+
+
+@pytest.mark.cpu_only
+@torch.inference_mode()
+def test_block_fp8_batch_logs_only_at_debug(
+    monkeypatch: pytest.MonkeyPatch,
+    gate_up_log: list[tuple[str, str]],
+    make_fp8_block_linear: Callable[[int, int, str], Linear],
+) -> None:
+    from torch._subclasses import FakeTensorMode
+
+    projection = make_fp8_block_linear(512, 512, "meta")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with FakeTensorMode():
+        inputs = [
+            (
+                torch.empty((rows, 512), device="cuda", dtype=torch.bfloat16),
+                torch.empty((rows, 4, 128), device="cuda", dtype=torch.bfloat16),
+            )
+            for rows in (32, 1024)
+        ]
+        norm = Mock(fp8_scale=None, weight=torch.empty(128, device="cuda", dtype=torch.bfloat16))
+
+    def check() -> None:
+        for x, gate in inputs:
+            assert not can_fuse_fp8_block_input(projection, x, path="residual RMSNorm")
+            assert not can_fuse_output_gate(projection, x, gate)
+            assert not can_fuse_gdn_norm(norm, projection, x.view(-1, 128), gate)
+
+    monkeypatch.setattr(logger, "is_debug_enabled", lambda: False)
+    check()
+    monkeypatch.setattr(logger, "is_debug_enabled", lambda: True)
+    monkeypatch.setenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED", "1")
+    check()
+    assert not gate_up_log
+    monkeypatch.delenv("TRTLLM_QWEN3_EAGER_FUSION_DISABLED")
+    check()
+    check()
+    assert len(gate_up_log) == 6
+    assert all(level == logger.VERBOSE for level, _ in gate_up_log)
+    assert sum("CUDA graph capture" in message for _, message in gate_up_log) == 3
+    assert sum("1024 rows. Got 32" in message for _, message in gate_up_log) == 2
+    assert "GDN gated norm fusion requires at least 768 rows. Got 32" in gate_up_log[2][1]
 
 
 @pytest.mark.cpu_only

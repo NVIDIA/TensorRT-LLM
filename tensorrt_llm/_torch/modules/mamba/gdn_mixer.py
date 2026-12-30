@@ -53,7 +53,7 @@ from ...utils import (
     is_torch_compiling,
 )
 from ..fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode, InforwardSnapshotSplit
-from ..fp8_block_fusion import can_fuse_gdn_norm, single_rank_projection
+from ..fp8_block_fusion import can_fuse_gdn_norm, log_block_fp8_limits, single_rank_projection
 from ..linear import (
     FP8QDQLinearMethod,
     FP8RowwiseLinearMethod,
@@ -928,6 +928,13 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         self.num_v_heads_per_tp = divide(self.num_v_heads, self.attn_tp_size)
         self.key_dim_per_tp = self.head_k_dim * self.num_k_heads_per_tp
         self.value_dim_per_tp = self.head_v_dim * self.num_v_heads_per_tp
+        log_block_fp8_limits(
+            "GDN gated norm",
+            model_config.quant_config,
+            self.mapping,
+            self.value_dim_per_tp,
+            head_dim=self.head_v_dim,
+        )
         self.conv_dim_per_tp = self.key_dim_per_tp * 2 + self.value_dim_per_tp
 
         self.conv_kernel_size = config.linear_conv_kernel_dim

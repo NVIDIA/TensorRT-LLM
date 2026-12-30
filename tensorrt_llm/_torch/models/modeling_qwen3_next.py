@@ -58,6 +58,7 @@ from ..modules.expert_l2_prefetch import ExpertL2Prefetch
 from ..modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
 from ..modules.fp8_block_fusion import (can_fuse_output_gate,
                                         can_fuse_residual_norm,
+                                        log_block_fp8_limits,
                                         qwen_eager_fusion_disabled,
                                         single_rank_projection)
 from ..modules.fp8_block_gate_up import Fp8BlockGateUp
@@ -1421,6 +1422,10 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
 
         self.mlp = _create_mlp(model_config, aux_stream, layer_idx,
                                shared_gate_stream)
+        if isinstance(self.mlp,
+                      _DenseMlpAdapter) and not isinstance(self, Qwen3NextMTP):
+            log_block_fp8_limits("residual RMSNorm", model_config.quant_config,
+                                 self.mapping, self.hidden_size)
 
         self.input_layernorm = RMSNorm(hidden_size=config.hidden_size,
                                        eps=config.rms_norm_eps,
@@ -1714,6 +1719,8 @@ class Qwen3NextAttention(Qwen3Attention):
                          context_fmha_head_dim_per_stage_kv=stage_kv_head_dim,
                          context_last_rows_only=context_last_rows_only)
         self._fuse_qk_norm_rope_gate = True
+        log_block_fp8_limits("attention output gate", model_config.quant_config,
+                             self.mapping, self.num_heads * self.head_dim)
 
     # Issues the layer's expert prefetch right before o_proj, after the
     # attention's KV stream, so that the two do not compete for DRAM.
