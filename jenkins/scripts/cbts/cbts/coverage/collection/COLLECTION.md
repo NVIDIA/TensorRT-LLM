@@ -106,7 +106,8 @@ databases share schema version 5, so one reducer merges every level:
 | `process`                                        | stable process identity                                   |
 | `test_result`                                    | coordinator outcome observations                          |
 | `taint(process_id, case_stage_id, kind, reason)` | coverage the context channel could not vouch for          |
-| `process_diagnostic(process_id, key, value)`     | diagnostic only: arbitrary facts recorded about a process |
+| `process_diagnostic(process_id, key, value)`     | process facts: subscriber cmdline / pytest context + `cbts_*` native probe readiness flags |
+| `native_touch(case_stage_id, target, kind)`      | flattened C++/CUDA native files, retention markers, and unresolved runtime portals (`file-v3`) |
 
 Currently, the `process_diagnostic` table contains the subscribers' cmdline and inherited pytest case.
 They can be used to understand when and why they dropped unexpectedly, is that happens later.
@@ -163,7 +164,7 @@ These rows describe execution, not every test that depends on a shared fixture. 
 
 | Blind spot                                     | Reason                                                                                                                                                     |
 |------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| C++ / nanobind implementations                 | PY_START only sees Python frames; the C++ side of KV cache manager, scheduler and decoder is invisible                                                     |
+| C++ / nanobind implementations (Python-only stages) | `PY_START` alone sees only Python frames; stages with `CBTS_NATIVE_COLLECTION_FLAG=1` add the four runtime native probes + `NativeBuildGraph` (`../selection/SELECTION.md` §10) |
 | Other test bodies and helpers                  | Under `tests/`, the default include patterns select only `test_common/` and `conftest.py`                                                                  |
 | Ray stages                                     | excluded from coverage collection                                                                                                                          |
 | Multi-node performance stages                  | excluded from coverage collection |
@@ -251,10 +252,12 @@ steps. The context marker lives in the coverage data directory.
    per request). Missing or failed acknowledgments record an `incomplete` taint
    against the case; they never change its functional pytest result.
 4. The existing compact reducer preserves process identities and diagnostic
-   records through direct, hierarchical and repeated merges. The schema is
-   unchanged. Snapshots are copied inside the save lock so an older periodic save
+   records through direct, hierarchical and repeated merges (`touch` stays Python-only
+   while `file-v3` native records live in the separate `native_touch` table). Snapshots
+   are copied inside the save lock so an older periodic save
    cannot overwrite an already-acknowledged final flush.
-5. Existing Slurm result collection retrieves all `.cbtscov.<stage>*.sqlite` files
+5. Existing Slurm result collection retrieves all `.cbtscov.*.sqlite`,
+   `.cbtsnative.*.spool`, and `.cbtsroster.*.pending` files
    from the shared workspace before packaging the final stage archive. Proofs
    are inside SQLite, so the existing archive and final-merge paths carry them.
 
@@ -264,6 +267,29 @@ requires coordinator source touches, a passed and untainted outcome, every confi
 with matching final-flush tokens, and the configured number of worker hosts. Extra helper processes,
 PID collisions between nodes and repeated intermediate inputs cannot fill in a
 missing rank proof. The diagnostics do not feed CBTS selection.
+
+For CUDA Graph replay capture in `libcbts_cuda_hook.so`, single-node parameter updates
+(`cudaGraphExecKernelNodeSetParams` / `cuGraphExecKernelNodeSetParams`) conservatively retain the
+union of old and new kernel names on that executable handle (avoiding per-node handle maps while
+guaranteeing the updated kernel is never missed), whereas whole-graph `GraphExecUpdate` replaces
+the handle's kernel set from the walked update graph.
+
+### Declared native collection boundaries (`file-v3`)
+
+- **Schema & single-pass reduction**: Native coverage ships directly at `native-file-v3` (`native_touch`
+  table); pre-release `file-v1`/`file-v2` layouts and `CBTS_NATIVE_COVERAGE` aliases are not supported.
+  `pystart-report` reduces unfiltered raw leaf databases extracted once per Post-Merge run from quiescent
+  stage archives; re-compacting already-merged TouchDBs against swapped graphs or mutating leaf files
+  mid-merge is outside the pipeline contract.
+- **Process-lifetime native libraries**: TensorRT-LLM extension modules (`bindings.*.so`, `libth_common.so`,
+  `libtensorrt_llm.so`) and CUDA Runtime kernel host stubs are process-lifetime images; unloading and
+  reloading extensions at reused addresses (`dlclose`) or launching CUDA kernels after ELF static
+  destructors have torn down the process is outside scope.
+- **Relocation-level startup & generator provenance**: `native_build_graph` resolves `.init_array` /
+  `PyInit_*` startup edges from ELF relocations and bounded symbol entries (withholding the graph on
+  unresolved startup indirect calls rather than decoding `LDR` loads, `+4` landing-pad offsets, or
+  cross-TU factory callback dataflow), and tracks script-file / `protoc` / Ninja `depfile` generators
+  rather than `python -m` module invocations or arbitrary CMake `file(WRITE/COPY)` scripts.
 
 ### First post-merge verification
 

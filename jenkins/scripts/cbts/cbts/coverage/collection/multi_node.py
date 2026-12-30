@@ -162,8 +162,10 @@ class RankSynchronization:
                 self.tracker.switch_test_context(nodeid)
                 path, ok = None, True
             elif phase == "flush":
+                self.tracker.switch_test_context("")
+                os.environ.pop("CBTS_TEST_ID", None)
                 self.tracker.note_rank_flush(nodeid, token, scope=self.scope)
-                path = self.tracker.save()
+                path = self.tracker.save(final=False)
                 ok = path is not None and self.tracker.has_touches(nodeid)
             else:
                 return

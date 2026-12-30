@@ -149,6 +149,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
 │           │   └── explain.py  `coverage selection explain` — show impact before GPU deduplication (see coverage_dedup for removals)
 │           └── collection/
+│               ├── extract_inputs.py      `coverage collection extract-inputs` — stream-extract stage coverage archives and retry tags
 │               ├── pystart_report.py      `coverage collection pystart-report` — union leaf coverage DBs into the touch DB / report
 │               ├── native_build_graph.py  `coverage collection native-build-graph` — extract CMake, Ninja, and ELF native build graph
 │               ├── toolchain_probe.py     `coverage collection toolchain-probe` — probe compiler/CUDA ABI and dynamic repo couplings

@@ -15,9 +15,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sqlite3
+import sys
 from collections.abc import Iterable, Mapping, Set
 from pathlib import Path
 from typing import Optional
@@ -73,6 +75,15 @@ def canonicalize_path(path: str, repository_root: Optional[str] = None) -> str:
 def _bare_test_id(test: str, stage: str) -> str:
     prefix = f"{stage}/"
     return test[len(prefix) :] if stage and test.startswith(prefix) else test
+
+
+def database_sha1(path: str | os.PathLike[str]) -> str:
+    """Hash a SQLite database in bounded O(1) memory across Python 3.10+."""
+    digest = hashlib.sha1()
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def read_only_uri(path: str | os.PathLike[str]) -> str:
@@ -138,11 +149,9 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             reason TEXT NOT NULL,
             PRIMARY KEY(process_id, case_stage_id, kind, reason)
         ) WITHOUT ROWID;
-        -- Diagnostic only: arbitrary facts recorded about a process, from whatever source
-        -- (currently a subscriber's own cmdline and inherited pytest case, sent at
-        -- subscribe time -- see ``ContextServer.diagnostics``). Open-ended by design: a
-        -- new fact is a new (process_id, key) row, never a schema change. No row feeds a
-        -- selection decision; a process with none known is not a correctness gap.
+        -- Per-process facts: subscriber cmdline / inherited pytest case plus internal
+        -- `cbts_*` native probe readiness flags used by `file-v3` stage certification.
+        -- A process with no diagnostic rows does not affect Python-only selection.
         CREATE TABLE process_diagnostic (
             process_id INTEGER NOT NULL REFERENCES process(id),
             key TEXT NOT NULL,
@@ -153,6 +162,12 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             key TEXT PRIMARY KEY,
             value TEXT
         );
+        CREATE TABLE native_touch (
+            case_stage_id INTEGER NOT NULL REFERENCES case_stage(id),
+            target TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            PRIMARY KEY(case_stage_id, target, kind)
+        ) WITHOUT ROWID;
 
         CREATE VIEW touch_rows AS
         SELECT CASE
@@ -218,6 +233,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
         taint_summary AS (
             SELECT case_stage_id, COUNT(*) AS taint_rows
             FROM taint
+            WHERE reason NOT LIKE 'native_%'
             GROUP BY case_stage_id
         ),
         -- A taint on the empty context is stage-scoped: whoever recorded it could not
@@ -227,6 +243,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             FROM taint
             JOIN case_stage ON case_stage.id = taint.case_stage_id
             WHERE case_stage.test = ''
+              AND taint.reason NOT LIKE 'native_%'
         )
         SELECT CASE
                    WHEN case_stage.test = '' THEN ''
@@ -265,8 +282,12 @@ def create_query_indexes(connection: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS ix_case_test ON case_stage(test);
         CREATE INDEX IF NOT EXISTS ix_case_stage ON case_stage(stage_id, id);
         CREATE INDEX IF NOT EXISTS ix_touch_symbol ON touch(symbol_id, case_stage_id);
+        CREATE INDEX IF NOT EXISTS ix_native_touch_target
+            ON native_touch(kind, target, case_stage_id);
         CREATE INDEX IF NOT EXISTS ix_test_result_case
             ON test_result(case_stage_id, process_id);
+        CREATE INDEX IF NOT EXISTS ix_taint_case
+            ON taint(case_stage_id, reason);
         ANALYZE main;
         """
     )
@@ -276,7 +297,7 @@ def _new_database(path: str | os.PathLike[str]) -> sqlite3.Connection:
     output_path = Path(path)
     if output_path.exists():
         output_path.unlink()
-    connection = sqlite3.connect(output_path)
+    connection = sqlite3.connect(Path(os.path.abspath(output_path)).as_uri(), uri=True)
     _configure_writer(connection)
     _create_schema(connection)
     return connection
@@ -316,6 +337,120 @@ def validate_database(path: str | os.PathLike[str]) -> None:
         connection.close()
 
 
+_OFFICIAL_COMMIT_URL_PREFIX = "https://github.com/nvidia/tensorrt-llm/commit/"
+
+
+def _git_head_sha(repo_dir: str | os.PathLike[str]) -> str:
+    import subprocess as _sp_mod
+
+    try:
+        pr = _sp_mod.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        cand = pr.stdout.strip().lower() if pr.returncode == 0 else ""
+        return cand if (len(cand) == 40 and all(ch in "0123456789abcdef" for ch in cand)) else ""
+    except Exception:
+        return ""
+
+
+def inspect_installed_wheel_commit(pkg_file: Optional[str] = None) -> tuple[str, Optional[str]]:
+    """Inspect installed `tensorrt-llm` distribution provenance.
+
+    Returns one of:
+    - `("absent", None)` when no matching `tensorrt-llm` distribution is installed;
+    - `("valid", "<40-hex>")` when a unique official `Source Commit` `Project-URL` is present;
+    - `("editable_unstamped", "<dir_or_empty>")` for an editable install lacking `Source Commit`;
+    - `("missing", None)` for a non-editable install lacking `Source Commit`;
+    - `("invalid", None)` for malformed, non-official, or conflicting `Source Commit` entries.
+    """
+    import importlib.metadata
+    import json
+    import urllib.parse
+
+    dist = None
+    if pkg_file:
+        norm_pf = pkg_file.replace("\\", "/")
+        m_pkg = re.search(r"^(.*)/tensorrt_llm(?:/|$)", norm_pf)
+        if m_pkg and m_pkg.group(1):
+            search_dirs = [m_pkg.group(1)]
+            rp_parent = re.search(
+                r"^(.*)/tensorrt_llm(?:/|$)", os.path.realpath(pkg_file).replace("\\", "/")
+            )
+            if rp_parent and rp_parent.group(1) and rp_parent.group(1) not in search_dirs:
+                search_dirs.append(rp_parent.group(1))
+            for d_cand in importlib.metadata.distributions(name="tensorrt-llm", path=search_dirs):
+                d_nm = (d_cand.metadata.get("Name") or "").strip().lower().replace("_", "-")
+                if d_nm == "tensorrt-llm":
+                    dist = d_cand
+                    break
+            if dist is None:
+                try:
+                    fb_dist = importlib.metadata.distribution("tensorrt-llm")
+                except importlib.metadata.PackageNotFoundError:
+                    return "absent", None
+                fb_direct = fb_dist.read_text("direct_url.json")
+                if fb_direct:
+                    try:
+                        fb_obj = json.loads(fb_direct)
+                        if (
+                            isinstance(fb_obj, dict)
+                            and isinstance(fb_obj.get("dir_info"), dict)
+                            and fb_obj["dir_info"].get("editable") is True
+                            and str(fb_obj.get("url") or "").startswith("file://")
+                        ):
+                            fb_dir = urllib.parse.unquote(
+                                urllib.parse.urlparse(str(fb_obj["url"])).path
+                            )
+                            if fb_dir and os.path.realpath(fb_dir) in {
+                                os.path.realpath(d) for d in search_dirs
+                            }:
+                                dist = fb_dist
+                    except ValueError:
+                        return "invalid", None
+                if dist is None:
+                    return "absent", None
+    if dist is None:
+        try:
+            dist = importlib.metadata.distribution("tensorrt-llm")
+        except importlib.metadata.PackageNotFoundError:
+            return "absent", None
+    urls = dist.metadata.get_all("Project-URL") or ()
+    commits: list[str] = []
+    for entry in urls:
+        label, _, url = entry.partition(",")
+        if label.strip() == "Source Commit":
+            u_low = url.strip().lower()
+            if not u_low.startswith(_OFFICIAL_COMMIT_URL_PREFIX):
+                return "invalid", None
+            cand = u_low[len(_OFFICIAL_COMMIT_URL_PREFIX) :]
+            if len(cand) == 40 and all(ch in "0123456789abcdef" for ch in cand):
+                commits.append(cand)
+            else:
+                return "invalid", None
+    if len(commits) > 1:
+        return "invalid", None
+    if len(commits) == 1:
+        return "valid", commits[0]
+    raw_direct = dist.read_text("direct_url.json")
+    if raw_direct:
+        try:
+            d_obj = json.loads(raw_direct)
+            if isinstance(d_obj, dict) and isinstance(d_obj.get("dir_info"), dict):
+                if d_obj["dir_info"].get("editable") is True:
+                    f_url = str(d_obj.get("url") or "")
+                    ed_dir = ""
+                    if f_url.startswith("file://"):
+                        ed_dir = urllib.parse.unquote(urllib.parse.urlparse(f_url).path)
+                    return "editable_unstamped", ed_dir
+        except ValueError:
+            return "invalid", None
+    return "missing", None
+
+
 def write_leaf_database(
     path: str | os.PathLike[str],
     *,
@@ -326,6 +461,9 @@ def write_leaf_database(
     taints: Iterable[tuple[str, str, str, str]] = (),
     diagnostics: Optional[Mapping[str, Mapping[str, str]]] = None,
     repository_root: Optional[str] = None,
+    installed_touch_file: str = "",
+    checkout_touch: bool = False,
+    repo_root_canonical: bool = False,
 ) -> None:
     """Write one process snapshot in the same compact schema used by aggregates.
 
@@ -355,12 +493,69 @@ def write_leaf_database(
         )
         case_ids = dict(connection.execute("SELECT test, id FROM case_stage"))
 
-        canonical_touches = {
-            test: {
-                (canonicalize_path(file, repository_root), qualname) for file, qualname in symbols
-            }
-            for test, symbols in touches.items()
+        unique_raw_files = {
+            f
+            for symbols in touches.values()
+            for f, _ in symbols
+            if f not in ("<native_portal>", "<native>")
         }
+        repo_abs: Optional[str] = None
+
+        def _get_repo_abs() -> str:
+            nonlocal repo_abs
+            if repo_abs is None:
+                if not repository_root:
+                    repo_abs = ""
+                elif repo_root_canonical:
+                    repo_abs = repository_root.rstrip("/") + "/"
+                else:
+                    repo_abs = os.path.realpath(repository_root).rstrip("/") + "/"
+            return repo_abs
+
+        canon_cache: dict[str, str] = {}
+        saw_installed_file = installed_touch_file
+        saw_checkout_file = checkout_touch
+        for raw_f in unique_raw_files:
+            if not os.path.isabs(raw_f):
+                canon_cache[raw_f] = raw_f
+                if not raw_f.startswith("tensorrt_llm/"):
+                    saw_checkout_file = True
+                continue
+            abs_f = os.path.realpath(raw_f)
+            m_inst = _INSTALLED_RE.search(raw_f.replace("\\", "/")) or _INSTALLED_RE.search(
+                abs_f.replace("\\", "/")
+            )
+            if m_inst:
+                canon_cache[raw_f] = m_inst.group(1)
+                if not saw_installed_file:
+                    saw_installed_file = raw_f
+            else:
+                r_pfx = _get_repo_abs()
+                if r_pfx and abs_f.startswith(r_pfx):
+                    canon_cache[raw_f] = abs_f[len(r_pfx) :]
+                    saw_checkout_file = True
+                else:
+                    m_can = _CANON_RE.search(abs_f)
+                    canon_cache[raw_f] = m_can.group(1) if m_can else abs_f
+
+        canonical_touches: dict[str, set[tuple[str, str]]] = {}
+        native_rows: list[tuple[int, str, str]] = []
+        for test, symbols in touches.items():
+            cs_id = case_ids[_bare_test_id(test, stage)]
+            py_set: set[tuple[str, str]] = set()
+            for file, qualname in symbols:
+                if file in ("<native_portal>", "<native>"):
+                    if qualname:
+                        native_rows.append((cs_id, qualname, "portal"))
+                elif qualname == "<native>":
+                    native_rows.append((cs_id, canon_cache[file], "file"))
+                elif qualname == "<native_report_only>":
+                    native_rows.append((cs_id, canon_cache[file], "report_only"))
+                else:
+                    py_set.add((canon_cache[file], qualname))
+            if py_set:
+                canonical_touches[test] = py_set
+
         symbol_keys = {symbol for symbols in canonical_touches.values() for symbol in symbols}
         files = sorted({file for file, _ in symbol_keys})
         connection.executemany("INSERT INTO file(path) VALUES (?)", ((file,) for file in files))
@@ -409,6 +604,86 @@ def write_leaf_database(
                 for symbol in symbols
             ),
         )
+        if native_rows:
+            connection.executemany(
+                "INSERT OR IGNORE INTO native_touch(case_stage_id, target, kind) VALUES (?, ?, ?)",
+                native_rows,
+            )
+        connection.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('db_role', 'leaf')")
+        pin_commit = (os.environ.get("CBTS_EXPECTED_COMMIT") or "").strip()
+        amb_commit = (os.environ.get("gitlabCommit") or os.environ.get("GIT_COMMIT") or "").strip()
+        pin_valid = len(pin_commit) == 40 and all(c in "0123456789abcdefABCDEF" for c in pin_commit)
+        amb_valid = len(amb_commit) == 40 and all(c in "0123456789abcdefABCDEF" for c in amb_commit)
+        env_commit = pin_commit.lower() if pin_valid else (amb_commit.lower() if amb_valid else "")
+
+        ext_pkg_file = saw_installed_file
+        loaded_outside_repo = bool(saw_installed_file)
+        tllm_mod = sys.modules.get("tensorrt_llm")
+        tllm_file = getattr(tllm_mod, "__file__", None) if tllm_mod is not None else None
+        if isinstance(tllm_file, str) and tllm_file:
+            if _INSTALLED_RE.search(tllm_file.replace("\\", "/")):
+                is_inst_mod, mod_abs = True, ""
+            else:
+                mod_abs = os.path.realpath(tllm_file)
+                is_inst_mod = bool(_INSTALLED_RE.search(mod_abs.replace("\\", "/")))
+            if is_inst_mod or not ((r_pfx := _get_repo_abs()) and mod_abs.startswith(r_pfx)):
+                loaded_outside_repo = True
+                if not ext_pkg_file:
+                    ext_pkg_file = tllm_file
+        eff_commit = ""
+        mark_conflict = bool(pin_commit and not pin_valid)
+        unstamped_wheel = False
+        if not mark_conflict and loaded_outside_repo:
+            w_kind, w_val = inspect_installed_wheel_commit(ext_pkg_file or None)
+            if w_kind == "editable_unstamped" and w_val:
+                if ed_sha := _git_head_sha(w_val):
+                    w_kind, w_val = "valid", ed_sha
+            if w_kind == "valid" and w_val:
+                if (
+                    saw_checkout_file
+                    and repository_root
+                    and (Path(repository_root) / ".git").exists()
+                ):
+                    head_c = _git_head_sha(repository_root)
+                    if not head_c or head_c != w_val:
+                        mark_conflict = True
+                if not mark_conflict:
+                    if env_commit and w_val != env_commit:
+                        mark_conflict = True
+                    else:
+                        eff_commit = w_val
+            elif w_kind in ("missing", "absent", "editable_unstamped"):
+                unstamped_wheel = True
+            else:
+                mark_conflict = True
+        elif not mark_conflict and env_commit:
+            eff_commit = env_commit
+        if unstamped_wheel and not mark_conflict and (saw_installed_file or env_commit):
+            empty_cs = case_ids.get("")
+            if empty_cs is None:
+                connection.execute(
+                    "INSERT OR IGNORE INTO case_stage(test, stage_id) VALUES ('', ?)", (stage_id,)
+                )
+                empty_cs = int(
+                    connection.execute(
+                        "SELECT id FROM case_stage WHERE test='' AND stage_id=?", (stage_id,)
+                    ).fetchone()[0]
+                )
+                case_ids[""] = empty_cs
+            connection.execute(
+                "INSERT OR IGNORE INTO taint(process_id, case_stage_id, kind, reason) "
+                "VALUES (?, ?, 'incomplete', 'missing_wheel_source_commit')",
+                (process_id, empty_cs),
+            )
+        if mark_conflict:
+            connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('commit_conflict', '1')"
+            )
+        elif eff_commit:
+            connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('commit', ?)",
+                (eff_commit,),
+            )
         connection.executemany(
             "INSERT OR IGNORE INTO test_result "
             "(process_id, case_stage_id, outcome) VALUES (?, ?, ?)",
@@ -427,6 +702,12 @@ def write_leaf_database(
 
 
 def _merge_attached(connection: sqlite3.Connection) -> None:
+    has_src_native = (
+        connection.execute(
+            "SELECT 1 FROM source.sqlite_master WHERE type='table' AND name='native_touch'"
+        ).fetchone()
+        is not None
+    )
     connection.executescript(
         """
         INSERT OR IGNORE INTO main.stage(name)
@@ -511,7 +792,7 @@ def _merge_attached(connection: sqlite3.Connection) -> None:
           ON target_case.test = source_case.test
          AND target_case.stage_id = target_case_stage.id;
 
-        INSERT OR IGNORE INTO main.process_diagnostic(process_id, key, value)
+        INSERT INTO main.process_diagnostic(process_id, key, value)
         SELECT target_process.id,
                source_diagnostic.key,
                source_diagnostic.value
@@ -521,9 +802,37 @@ def _merge_attached(connection: sqlite3.Connection) -> None:
         JOIN main.stage AS target_process_stage ON target_process_stage.name = process_stage.name
         JOIN main.process AS target_process
           ON target_process.uid = source_process.uid
-         AND target_process.stage_id = target_process_stage.id;
+         AND target_process.stage_id = target_process_stage.id
+        WHERE TRUE
+        ON CONFLICT(process_id, key) DO UPDATE SET value = CASE
+            WHEN excluded.key IN (
+                'cbts_cuda_probe', 'cbts_torch_probe', 'cbts_cuda_dlsym', 'cbts_dlsym_hook',
+                'cbts_native_final', 'cbts_aux_tracker'
+            ) THEN CASE
+                WHEN main.process_diagnostic.value = '1' AND excluded.value = '1' THEN '1'
+                ELSE '0'
+            END
+            WHEN excluded.key IN (
+                'cbts_torch_loaded', 'cbts_torch_imported', 'cbts_torch_failed'
+            ) AND (main.process_diagnostic.value = '1' OR excluded.value = '1') THEN '1'
+            ELSE excluded.value
+        END;
         """
     )
+    if has_src_native:
+        connection.executescript(
+            """
+            INSERT OR IGNORE INTO main.native_touch(case_stage_id, target, kind)
+            SELECT target_case.id, source_nt.target, source_nt.kind
+            FROM source.native_touch AS source_nt
+            JOIN source.case_stage AS source_case ON source_case.id = source_nt.case_stage_id
+            JOIN source.stage AS source_stage ON source_stage.id = source_case.stage_id
+            JOIN main.stage AS target_stage ON target_stage.name = source_stage.name
+            JOIN main.case_stage AS target_case
+              ON target_case.test = source_case.test
+             AND target_case.stage_id = target_stage.id;
+            """
+        )
 
 
 def merge_databases(
@@ -541,10 +850,95 @@ def merge_databases(
     if output in input_paths:
         raise ValueError(f"output database is also an input: {output}")
     connection = _new_database(output)
+    seen_commits: set[str] = set()
+    all_spool_only = bool(input_paths)
+    has_commit_conflict = False
+    has_unstamped_rows = False
+    has_unstamped_unnamed = False
+    unstamped_stage_names: set[str] = set()
+    single_meta: Optional[dict[str, str]] = None
+    merged_graph_digests: dict[str, str] = {}
+    graph_digest_conflict = False
     try:
         for input_path in input_paths:
             connection.execute("ATTACH DATABASE ? AS source", (read_only_uri(input_path),))
             try:
+                src_meta = dict(connection.execute("SELECT key, value FROM source.meta"))
+                if src_meta.get("commit_conflict") == "1":
+                    has_commit_conflict = True
+                if src_meta.get("native_graph_digest_conflict") == "1":
+                    graph_digest_conflict = True
+                c_primary = (src_meta.get("commit") or "").strip()
+                c_legacy = (src_meta.get("collection_commit") or "").strip()
+                if c_primary and c_legacy and c_primary.lower() != c_legacy.lower():
+                    has_commit_conflict = True
+                for raw_cv in (c_primary, c_legacy):
+                    if raw_cv:
+                        if len(raw_cv) == 40 and all(
+                            ch in "0123456789abcdefABCDEF" for ch in raw_cv
+                        ):
+                            seen_commits.add(raw_cv.lower())
+                        else:
+                            has_commit_conflict = True
+                if raw_vc := src_meta.get("verified_commits_json"):
+                    import json as _json_vc
+
+                    try:
+                        vc_obj = _json_vc.loads(raw_vc)
+                        if isinstance(vc_obj, list) and all(
+                            isinstance(x, str)
+                            and len(x) == 40
+                            and all(ch in "0123456789abcdefABCDEF" for ch in x)
+                            for x in vc_obj
+                        ):
+                            seen_commits.update(x.lower() for x in vc_obj)
+                        else:
+                            has_commit_conflict = True
+                    except ValueError:
+                        has_commit_conflict = True
+                if raw_gd := src_meta.get("native_graph_digests_json"):
+                    import json as _json_mod
+
+                    try:
+                        gd_obj = _json_mod.loads(raw_gd)
+                        if isinstance(gd_obj, dict):
+                            for ga_k, ga_v in gd_obj.items():
+                                if isinstance(ga_k, str) and isinstance(ga_v, str) and ga_v:
+                                    if merged_graph_digests.get(ga_k, ga_v) != ga_v:
+                                        graph_digest_conflict = True
+                                    else:
+                                        merged_graph_digests[ga_k] = ga_v
+                        else:
+                            graph_digest_conflict = True
+                    except ValueError:
+                        graph_digest_conflict = True
+                if src_meta.get("spool_only") != "1":
+                    all_spool_only = False
+                    if (
+                        not c_primary
+                        and not c_legacy
+                        and not src_meta.get("verified_commits_json")
+                        and connection.execute("SELECT 1 FROM source.case_stage LIMIT 1").fetchone()
+                        is not None
+                    ):
+                        has_unstamped_rows = True
+                        if (
+                            connection.execute(
+                                "SELECT 1 FROM source.case_stage JOIN source.stage "
+                                "ON source.stage.id = source.case_stage.stage_id "
+                                "WHERE source.stage.name = '' LIMIT 1"
+                            ).fetchone()
+                            is not None
+                        ):
+                            has_unstamped_unnamed = True
+                        unstamped_stage_names.update(
+                            str(r[0])
+                            for r in connection.execute(
+                                "SELECT name FROM source.stage WHERE name != ''"
+                            )
+                        )
+                if len(input_paths) == 1:
+                    single_meta = src_meta
                 _merge_attached(connection)
                 connection.commit()
             except sqlite3.Error:
@@ -552,6 +946,69 @@ def merge_databases(
                 raise
             finally:
                 connection.execute("DETACH DATABASE source")
+        if has_unstamped_unnamed and (seen_commits or unstamped_stage_names):
+            has_commit_conflict = True
+        if seen_commits and has_unstamped_rows and unstamped_stage_names:
+            for u_st in sorted(unstamped_stage_names):
+                st_row = connection.execute("SELECT id FROM stage WHERE name=?", (u_st,)).fetchone()
+                if st_row is None:
+                    continue
+                st_id_u = int(st_row[0])
+                puid_u = f"{u_st}/cbts_native_spool/unstamped_merge"
+                connection.execute(
+                    "INSERT OR IGNORE INTO process(uid, stage_id) VALUES (?, ?)", (puid_u, st_id_u)
+                )
+                pid_u = int(
+                    connection.execute(
+                        "SELECT id FROM process WHERE uid=? AND stage_id=?", (puid_u, st_id_u)
+                    ).fetchone()[0]
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO case_stage(test, stage_id) VALUES ('', ?)", (st_id_u,)
+                )
+                cs_u = int(
+                    connection.execute(
+                        "SELECT id FROM case_stage WHERE test='' AND stage_id=?", (st_id_u,)
+                    ).fetchone()[0]
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO taint(process_id, case_stage_id, kind, reason) "
+                    "VALUES (?, ?, 'incomplete', 'unstamped_contributor_stage')",
+                    (pid_u, cs_u),
+                )
+        if len(seen_commits) > 1 or has_commit_conflict:
+            connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('commit_conflict', '1')"
+            )
+        elif len(seen_commits) == 1:
+            import json as _json_vc2
+
+            connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('verified_commits_json', ?)",
+                (_json_vc2.dumps(sorted(seen_commits)),),
+            )
+            if not has_unstamped_rows:
+                connection.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES ('commit', ?)",
+                    (next(iter(seen_commits)),),
+                )
+                if single_meta is not None and not graph_digest_conflict:
+                    for mk, mv in single_meta.items():
+                        if mk.startswith("native_") or mk in ("db_role", "spool_only"):
+                            connection.execute(
+                                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (mk, mv)
+                            )
+                elif merged_graph_digests and not graph_digest_conflict:
+                    connection.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('native_graph_digests_json', ?)",
+                        (_json_vc2.dumps(merged_graph_digests, sort_keys=True),),
+                    )
+        if graph_digest_conflict:
+            connection.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('native_graph_digest_conflict', '1')"
+            )
+        if all_spool_only and input_paths:
+            connection.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('spool_only', '1')")
         if query_indexes:
             create_query_indexes(connection)
         connection.commit()

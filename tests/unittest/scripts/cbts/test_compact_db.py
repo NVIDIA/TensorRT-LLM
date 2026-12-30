@@ -33,7 +33,10 @@ from cbts.coverage.selection.dedup import model_identities
 from cbts.coverage.selection.selector import CoverageSelector
 from cbts.coverage.selection.touch_db import TouchDB
 
+from scripts.cbts._native_helpers import isolate_cbts_ci_env
+
 pytestmark = pytest.mark.cpu_only
+cbts_ci_env_fixture = pytest.fixture(autouse=True)(isolate_cbts_ci_env)
 
 
 def test_file_fallback_protects_imports_and_class_bodies_in_mixed_files(tmp_path: Path) -> None:
@@ -593,7 +596,7 @@ class TaintScopeTest(unittest.TestCase):
             outcomes={test: "passed" for test in self._TOUCHES},
             taints=taints,
         )
-        merge_databases([leaf], merged)
+        merge_databases([leaf], merged).close()
         return _rows(merged, "SELECT test, tainted FROM test_case_meta ORDER BY test")
 
     def test_a_named_test_taints_only_that_test(self):
@@ -621,6 +624,24 @@ class TaintScopeTest(unittest.TestCase):
                     temp_dir, [("x86_64/other", "", "incomplete", "context_channel_unreachable")]
                 ),
                 [("", 1), ("x86_64/alpha.py::test_one", 1), ("x86_64/beta.py::test_two", 1)],
+            )
+
+    def test_native_probe_taints_do_not_mark_python_test_case_meta_tainted(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.assertEqual(
+                self._merged(
+                    temp_dir,
+                    [
+                        (
+                            "x86_64/other",
+                            "alpha.py::test_one",
+                            "incomplete",
+                            "native_cuda_hook_overflow",
+                        ),
+                        ("x86_64/other", "", "incomplete", "native_cuda_graph_loss"),
+                    ],
+                ),
+                [("", 0), ("x86_64/alpha.py::test_one", 0), ("x86_64/beta.py::test_two", 0)],
             )
 
 
@@ -656,7 +677,7 @@ class ProcessDiagnosticTest(unittest.TestCase):
                     }
                 },
             )
-            merge_databases([leaf], merged)
+            merge_databases([leaf], merged).close()
             self.assertEqual(
                 _rows(
                     merged,
@@ -708,7 +729,7 @@ class ProcessDiagnosticTest(unittest.TestCase):
                     )
                 ],
             )
-            merge_databases([leaf], merged)
+            merge_databases([leaf], merged).close()
             self.assertEqual(
                 _rows(
                     merged,
@@ -749,7 +770,7 @@ class ProcessDiagnosticTest(unittest.TestCase):
                 touches=self._TOUCHES,
                 outcomes={test: "passed" for test in self._TOUCHES},
             )
-            merge_databases([leaf_a, leaf_b], merged)
+            merge_databases([leaf_a, leaf_b], merged).close()
             self.assertEqual(
                 _rows(
                     merged,
@@ -780,3 +801,96 @@ def test_uncovered_function_protects_declaration_only_file(tmp_path: Path) -> No
     assert result.ok, result.reason
     assert result.impacted == result.dependency_impacted == {"H100": {"load"}}
     assert not result.skippable["H100"]
+
+
+def test_merge_databases_explicitly_enables_uri_for_attach_under_sqlite_use_uri_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify production `merge_databases` passes `uri=True` without relying on host `SQLITE_USE_URI=1`."""
+    from cbts.coverage.collection import compact_db as cdb_mod
+
+    leaf = tmp_path / "leaf.sqlite"
+    write_leaf_database(
+        str(leaf),
+        stage="x86_64",
+        process_uid="x86_64/p1",
+        touches={"t.py::test_a": {("tensorrt_llm/a.py", "fa")}},
+        outcomes={"t.py::test_a": "passed"},
+    )
+    real_connect = sqlite3.connect
+
+    class _NoUriAttachProxy:
+        def __init__(self, inner: sqlite3.Connection, allow_uri: bool) -> None:
+            self._inner = inner
+            self._allow_uri = allow_uri
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> sqlite3.Cursor:
+            if not self._allow_uri and "ATTACH" in sql.upper():
+                if any(isinstance(p, str) and p.startswith("file:") for p in params):
+                    raise sqlite3.OperationalError("SQLITE_USE_URI=0 simulated rejection")
+            return self._inner.execute(sql, params)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    def _strict_connect(database: object, *args: object, **kwargs: object) -> object:
+        return _NoUriAttachProxy(real_connect(database, *args, **kwargs), bool(kwargs.get("uri")))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cdb_mod.sqlite3, "connect", _strict_connect)
+    con = merge_databases([leaf], tmp_path / "merged_uri.sqlite")
+    con.close()
+
+
+def test_pystart_save_skips_repo_realpath_when_tensorrt_llm_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduce CI `conftest.py` state (`sys.modules['tensorrt_llm']` loaded): `save()` must not re-realpath `repo`."""
+    import sys
+    import threading
+    from types import ModuleType
+
+    from cbts.coverage.collection.pystart import PyStartTracker
+
+    repo = tmp_path / "repo"
+    pkg = repo / "tensorrt_llm"
+    pkg.mkdir(parents=True)
+    init_py = pkg / "__init__.py"
+    init_py.write_text("VALUE = 1\n", encoding="utf-8")
+    source = pkg / "sample.py"
+    source.write_text("def first():\n    return 1\n", encoding="utf-8")
+    ns: dict[str, object] = {}
+    exec(compile(source.read_text(encoding="utf-8"), str(source), "exec"), ns)
+
+    own_dirs = (str(tmp_path), os.path.realpath(tmp_path))
+    own_prefixes = tuple(r.rstrip(os.sep) + os.sep for r in own_dirs)
+    tid = threading.get_ident()
+    real_realpath = os.path.realpath
+
+    for case_idx, mod_file in enumerate(
+        ("/usr/local/lib/python3.12/dist-packages/tensorrt_llm/__init__.py", str(init_py))
+    ):
+        cov_dir = tmp_path / f"cov_{case_idx}"
+        cov_dir.mkdir()
+        tracker = PyStartTracker([str(pkg)], str(cov_dir), stage="unit", repository_root=str(repo))
+        tracker.switch_test_context("unit/test_a.py::test_one")
+        tracker._on_py_start(ns["first"].__code__, 0)  # type: ignore[attr-defined]
+
+        fake_tllm = ModuleType("tensorrt_llm")
+        fake_tllm.__file__ = mod_file
+        realpath_calls: list[str] = []
+
+        def _counting_rp(val: object, *a: object, **kw: object) -> str:
+            if threading.get_ident() == tid and isinstance(val, (str, bytes, os.PathLike)):
+                s_val = os.fsdecode(os.fspath(val))
+                if s_val != mod_file and (
+                    not os.path.isabs(s_val) or s_val in own_dirs or s_val.startswith(own_prefixes)
+                ):
+                    realpath_calls.append(s_val)
+            return real_realpath(val, *a, **kw)  # type: ignore[arg-type]
+
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "tensorrt_llm", fake_tllm)
+            mp.setattr(os.path, "realpath", _counting_rp)
+            saved = tracker.save(only_if_dirty=True)
+        assert saved is not None
+        assert realpath_calls == [], f"case={case_idx} mod_file={mod_file}: {realpath_calls}"

@@ -179,6 +179,21 @@ _DEFAULT_JOIN_TIMEOUT = 2.0
 _SEND_TIMEOUT = 2.0
 
 
+def _unix_sock_op(op: Callable[[str], object], address: str) -> None:
+    """Execute `bind`/`connect` on `address`, routing over `/proc/self/fd` if >103 bytes."""
+    if len(os.fsencode(address)) >= 104 and os.path.isdir("/proc/self/fd"):
+        parent = os.path.dirname(os.path.abspath(address)) or "."
+        base = os.path.basename(address)
+        if base and os.path.isdir(parent):
+            dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                op(f"/proc/self/fd/{dir_fd}/{base}")
+                return
+            finally:
+                os.close(dir_fd)
+    op(address)
+
+
 def default_address() -> str:
     """A fresh address for a producer in this process."""
     return os.path.join(_SOCKET_DIR, f"ctx-{os.getpid()}.sock")
@@ -278,7 +293,7 @@ class ContextServer:
             except FileNotFoundError:
                 pass
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            listener.bind(address)
+            _unix_sock_op(listener.bind, address)
             listener.listen(128)
             shutil.rmtree(server._ticket_dir, ignore_errors=True)
             os.makedirs(server._ticket_dir, mode=0o700, exist_ok=True)
@@ -632,6 +647,9 @@ class ContextSubscriber:
         self._buffer = b""
         self._thread: Optional[threading.Thread] = None
         self._ticket_fh: Optional[object] = None
+        self._owner_pid = os.getpid()
+        self._initial_ready = False
+        self._closed_locally = False
 
     @classmethod
     def subscribe(
@@ -671,7 +689,7 @@ class ContextSubscriber:
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.settimeout(timeout)
         try:
-            conn.connect(address)
+            _unix_sock_op(conn.connect, address)
         except OSError as exc:
             conn.close()
             # Reached only when an address was announced, so nothing listening is a
@@ -685,9 +703,21 @@ class ContextSubscriber:
                 safe_value = _escape_frame_value(value)
                 _send(conn, f"{_DIAGNOSTIC} {safe_key} {safe_value}")
         subscriber = cls(conn, on_context, on_stop, on_flush)
-        if not subscriber._pump(block=True):
+        deadline = time.monotonic() + timeout
+        try:
+            while not subscriber._initial_ready:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out waiting for initial context frame")
+                conn.settimeout(remaining)
+                if not subscriber._pump(block=True, raise_on_error=True):
+                    conn.close()
+                    return None
+        except OSError as exc:
             conn.close()
-            return None
+            raise ChannelError(
+                f"could not receive initial context from the channel at {address}"
+            ) from exc
         conn.settimeout(None)
         subscriber._thread = threading.Thread(
             target=subscriber._run, daemon=True, name="cbts-context-subscriber"
@@ -695,16 +725,21 @@ class ContextSubscriber:
         subscriber._thread.start()
         return subscriber
 
-    def _pump(self, block: bool = False) -> bool:
+    def _pump(self, block: bool = False, *, raise_on_error: bool = False) -> bool:
         """Read one chunk and dispatch its frames; False once the channel is finished."""
         try:
             chunk = self._conn.recv(4096)
         except OSError as exc:
+            if self._closed_locally:
+                return False
+            if raise_on_error:
+                raise
             _report_unexpected("lost the context channel", exc)
             return False
         if not chunk:
-            # The producer exited without a STOP; treat it as one so coverage is saved.
-            self._on_stop()
+            if not self._closed_locally:
+                # The producer exited without a STOP; treat it as one so coverage is saved.
+                self._on_stop()
             return False
         self._buffer, frames = _frames(self._buffer, chunk)
         for frame in frames:
@@ -715,6 +750,7 @@ class ContextSubscriber:
             sequence, _, nodeid = payload.partition(" ")
             if kind == _CONTEXT:
                 self._on_context(nodeid)
+                self._initial_ready = True
                 # Flush before ACK-ing: once the producer sees this ACK it may conclude
                 # the superseded test is durably recorded (see ``TAINT_SUBSCRIBER_DEAD``,
                 # which trusts everything before the current context), so that has to be
@@ -722,6 +758,7 @@ class ContextSubscriber:
                 if self._on_flush is not None:
                     self._on_flush()
             elif kind == _STOP:
+                self._initial_ready = True
                 self._on_stop()
                 _send(self._conn, f"{_ACK} {sequence}")
                 return False
@@ -757,6 +794,14 @@ class ContextSubscriber:
         The ticket stays locked until process exit, so an aborted connection does
         not claim that a still-running consumer can no longer miss future tests.
         """
+        self._closed_locally = True
+        if os.getpid() != self._owner_pid:
+            # Forked child exit must never send LEAVE or shutdown the parent's shared socket.
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            return
         if acknowledge:
             _send(self._conn, _LEAVE)
         try:
