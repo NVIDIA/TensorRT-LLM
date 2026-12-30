@@ -128,11 +128,14 @@ def _build_repo(tmp_path: Path, *, modeling: str = _MODELING) -> Path:
     )
     routing = root / catalog_paths.MODELING_V2_PACKAGE / "models" / "gpt_oss" / "routing.py"
     routing.write_text(
+        '@routes("GptOssForCausalLM")\n'
         "def route(*args):\n"
         "    from .gpt_oss_120b__sm_103__tp1.modeling import ModelingV2GptOss120bSm103Tp1\n"
         "    return ModelingV2GptOss120bSm103Tp1\n",
         encoding="utf-8",
     )
+    models_init = root / catalog_paths.MODELING_V2_PACKAGE / "models" / "__init__.py"
+    models_init.write_text("from .gpt_oss import routing as gpt_oss_routing\n", encoding="utf-8")
 
     refs = root / delivery.ACCURACY_REFERENCES_DIR
     refs.mkdir(parents=True)
