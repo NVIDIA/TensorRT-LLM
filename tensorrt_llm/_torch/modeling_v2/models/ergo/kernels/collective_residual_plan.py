@@ -222,6 +222,7 @@ class CollectiveResidualPlan:
         *,
         enable_pdl: bool = False,
         whole_rows: bool = False,
+        # With enable_pdl, short joins launch with PDL too; whole rows and TEP16 two-shot always do.
         short_pdl: bool = False,
         fold_all: bool = False,
         early_shared: bool = False,
