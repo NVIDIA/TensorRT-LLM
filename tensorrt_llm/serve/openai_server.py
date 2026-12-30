@@ -530,9 +530,10 @@ def _build_tool_strict_guided_decoding_params(
         return None
 
     parser = tool_parser_cls()
-    if guided_decoding_backend not in (None, "xgrammar"):
-        # Structural tags need xgrammar; other backends reject them in the
-        # engine.
+    if (tool_parser_cls.strict_grammar_needs_xgrammar
+            and guided_decoding_backend not in (None, "xgrammar")):
+        # This parser's strict grammar is an xgrammar structural tag; other
+        # backends reject it in the engine.
         logger.warning_once(
             f"Strict tools need guided_decoding_backend='xgrammar' (got "
             f"{guided_decoding_backend!r}); tool calls are not constrained.",
@@ -2981,41 +2982,52 @@ class OpenAIServer:
                         # Forced-call path: build the begin-prefix + JSON-schema
                         # guided decoding. The prefix is injected into the
                         # prompt after ``apply_chat_template`` below.
+                        # Grammar parsers compile the tool's schema, which
+                        # can take seconds for nested schemas; keep it off the
+                        # event loop.
+                        build_forced = functools.partial(
+                            _build_forced_tool_call_decoding,
+                            request.tools,
+                            self.tool_parser,
+                            forced_tool_name,
+                            guided_decoding_backend=self.generator.args.
+                            guided_decoding_backend)
                         try:
                             forced_tool_begin_prefix, forced_guided = (
-                                _build_forced_tool_call_decoding(
-                                    request.tools,
-                                    self.tool_parser,
-                                    forced_tool_name,
-                                    guided_decoding_backend=self.generator.args.
-                                    guided_decoding_backend))
+                                await
+                                asyncio.get_running_loop().run_in_executor(
+                                    self._input_proc_executor, build_forced))
                         except ValueError as e:
                             raise InvalidRequestError(message=str(e)) from e
                         sampling_params.guided_decoding = forced_guided
                         if forced_guided.structural_tag is not None:
                             # The output continues the call markup in the
-                            # prefix, so the tool parser reads it.
+                            # prefix, so the tool parser reads it. The forced
+                            # tool is the first tool with that name, as in
+                            # _build_forced_tool_call_decoding.
                             forced_call_prefix = forced_tool_begin_prefix
+                            forced_tool = next(
+                                tool for tool in request.tools
+                                if tool.function.name == forced_tool_name)
                             constrained_tools = ToolParserFactory.create_tool_parser(
                                 self.tool_parser).constrained_tool_names(
-                                    [
-                                        tool for tool in request.tools if
-                                        tool.function.name == forced_tool_name
-                                    ],
-                                    forced=True)
+                                    [forced_tool], forced=True)
                     elif request.tool_choice != "none":
                         # Strict-tools path: structural tags with triggered_tags
                         # semantics; the parser may supply a default for omitted strict.
                         guided_backend = self.generator.args.guided_decoding_backend
                         parser_cls = ToolParserFactory.parsers.get(
                             self.tool_parser.lower())
-                        if (parser_cls is not None
-                                and parser_cls.applies_strict_tool_default()
-                                and guided_backend == "xgrammar"
-                                and any(t.function.strict is None
-                                        and t.function.parameters
-                                        for t in all_tools)):
-                            # Pre-compiling server-default client schemas can
+                        if parser_cls is not None and (
+                            (parser_cls.applies_strict_tool_default()
+                             and guided_backend == "xgrammar"
+                             and any(t.function.strict is None
+                                     and t.function.parameters
+                                     for t in all_tools)) or
+                            (parser_cls.strict_grammar_needs_xgrammar
+                             and any(t.function.strict for t in all_tools))):
+                            # Pre-compiling server-default client schemas, or
+                            # a parser's own grammar of strict schemas, can
                             # take seconds for nested schemas; keep it off the
                             # event loop.
                             build_strict = functools.partial(
@@ -3033,9 +3045,13 @@ class OpenAIServer:
                                 guided_decoding_backend=guided_backend)
                         if strict_guided is not None:
                             sampling_params.guided_decoding = strict_guided
-                            constrained_tools = ToolParserFactory.create_tool_parser(
-                                self.tool_parser).constrained_tool_names(
-                                    all_tools)
+                            if guided_backend == "xgrammar":
+                                # Without a backend the engine drops the
+                                # grammar, so the output keeps the parser's
+                                # recovery.
+                                constrained_tools = ToolParserFactory.create_tool_parser(
+                                    self.tool_parser).constrained_tool_names(
+                                        all_tools)
             elif forced_tool_name is not None:
                 # tools were provided but the server has no tool_parser configured.
                 raise InvalidRequestError(

@@ -189,6 +189,12 @@ def test_strict_tools_are_not_constrained_on_llguidance():
     )
 
 
+def test_only_xml_grammar_parsers_need_xgrammar_for_strict_tools():
+    parsers = ToolParserFactory.parsers
+    assert parsers["qwen3_coder"].strict_grammar_needs_xgrammar
+    assert not parsers["kimi_k3"].strict_grammar_needs_xgrammar
+
+
 def test_constrained_tool_names():
     parser = Qwen3CoderToolParser()
     tools = [
@@ -460,9 +466,14 @@ def test_mixed_strict_request_constrains_only_strict_calls(streaming):
     assert found == [{"location": _MARKUP_VALUE, "days": 3}, {"query": "rain"}]
 
 
-def test_named_xml_call_through_the_chat_handler(tmp_path, monkeypatch):
+def _chat(tmp_path, monkeypatch, backend, output, **request_fields):
+    """Send one chat request through the real handler with the fake generator.
+
+    Returns the generator's recorded preprocess and generate calls and the
+    parsed response choice.
+    """
     from test_common.serve.app_factory import AggConfig, isolated_serve_env
-    from test_common.serve.fakes import ScriptedOutput, ScriptedStep
+    from test_common.serve.fakes import ScriptedOutput, ScriptedStep, _FakeGeneratorMixin
 
     from tensorrt_llm.serve.render import chat as render_chat_module
 
@@ -472,30 +483,75 @@ def test_named_xml_call_through_the_chat_handler(tmp_path, monkeypatch):
     monkeypatch.setattr(render_chat_module, "async_apply_chat_template", render)
     with isolated_serve_env(tmp_path) as serve_env:
         server = serve_env.build_openai_server(AggConfig(tool_parser="qwen3_coder"))
-        server.generator.args.guided_decoding_backend = "xgrammar"
+        generator = server.generator
+        assert isinstance(generator, _FakeGeneratorMixin)
+        generator.args.guided_decoding_backend = backend
         server.await_disconnected = AsyncMock()
-        server.generator.script(
-            ScriptedOutput(
-                steps=(ScriptedStep(text=_MARKUP_BODY, token_ids=(7,), finish_reason="stop"),)
-            )
+        generator.script(
+            ScriptedOutput(steps=(ScriptedStep(text=output, token_ids=(7,), finish_reason="stop"),))
         )
         request = ChatCompletionRequest(
             model="fake-model",
             messages=[{"role": "user", "content": "Weather in Paris?"}],
-            tools=[_tool("search", _OPEN), _tool("get_weather", _WEATHER)],
-            tool_choice={"type": "function", "function": {"name": "get_weather"}},
+            **request_fields,
         )
         raw_request = SimpleNamespace(state=SimpleNamespace(), headers={})
         response = asyncio.run(server.openai_chat(request, raw_request))
-
-    # The handler writes the call opening after the rendered prompt.
-    [preprocess] = server.generator.preprocess_calls
-    assert preprocess.inputs["prompt"] == "rendered prompt" + _PREFIX
-    [call] = server.generator.generate_calls
-    assert call.sampling_params.guided_decoding.structural_tag is not None
     assert response.status_code == 200, response.body
     choice = json.loads(response.body)["choices"][0]
+    return generator.preprocess_calls, generator.generate_calls, choice
+
+
+def _calls(choice):
+    return [
+        (call["function"]["name"], json.loads(call["function"]["arguments"]))
+        for call in choice["message"].get("tool_calls") or []
+    ]
+
+
+def test_named_xml_call_through_the_chat_handler(tmp_path, monkeypatch):
+    preprocess, generate, choice = _chat(
+        tmp_path,
+        monkeypatch,
+        "xgrammar",
+        _MARKUP_BODY,
+        tools=[_tool("search", _OPEN), _tool("get_weather", _WEATHER)],
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+    )
+    # The handler writes the call opening after the rendered prompt.
+    assert [call.inputs["prompt"] for call in preprocess] == ["rendered prompt" + _PREFIX]
+    [call] = generate
+    assert call.sampling_params.guided_decoding.structural_tag is not None
     assert choice["finish_reason"] == "tool_calls"
-    [tool_call] = choice["message"]["tool_calls"]
-    assert tool_call["function"]["name"] == "get_weather"
-    assert json.loads(tool_call["function"]["arguments"]) == {"location": _MARKUP_VALUE, "days": 3}
+    assert _calls(choice) == [("get_weather", {"location": _MARKUP_VALUE, "days": 3})]
+
+
+def test_strict_xml_call_through_the_chat_handler(tmp_path, monkeypatch):
+    _, generate, choice = _chat(
+        tmp_path,
+        monkeypatch,
+        "xgrammar",
+        "Checking.\n" + _PREFIX + _MARKUP_BODY,
+        tools=[_tool("get_weather", _WEATHER, strict=True), _tool("search", _OPEN)],
+        tool_choice="auto",
+    )
+    [call] = generate
+    assert call.sampling_params.guided_decoding.structural_tag is not None
+    # The grammar constrains the strict call, so the markup stays in the value.
+    assert _calls(choice) == [("get_weather", {"location": _MARKUP_VALUE, "days": 3})]
+
+
+def test_strict_tools_without_a_backend_keep_the_parser_recovery(tmp_path, monkeypatch):
+    # Without a backend the engine drops the grammar. A call whose last
+    # parameter has no closing tag must still parse.
+    _, _, choice = _chat(
+        tmp_path,
+        monkeypatch,
+        None,
+        _PREFIX
+        + "<parameter=location>\nParis\n</parameter>\n<parameter=days>\n3\n"
+        + "</function>\n</tool_call>",
+        tools=[_tool("get_weather", _WEATHER, strict=True)],
+        tool_choice="auto",
+    )
+    assert _calls(choice) == [("get_weather", {"location": "Paris", "days": 3})]

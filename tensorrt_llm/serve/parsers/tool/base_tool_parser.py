@@ -84,6 +84,10 @@ class BaseToolParser(ABC):
     # serving path may then take the streamed calls as final instead of
     # re-parsing the whole text at the end of the stream.
     streaming_matches_whole_parse: bool = False
+    # True when this parser's own strict-tool grammar
+    # (``build_strict_structural_tag_format``) needs the xgrammar backend. On
+    # another backend the server then leaves strict tools unconstrained.
+    strict_grammar_needs_xgrammar: bool = False
     _strict_json: bool = True
 
     def __init__(self):
