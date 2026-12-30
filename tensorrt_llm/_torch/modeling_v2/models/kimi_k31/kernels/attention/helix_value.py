@@ -1230,8 +1230,13 @@ class K31HelixValue:
         last push-only launch started."""
         assert self.serves(partial_o, softmax_stats, zero_rows, gate, v_weight)
         rows = partial_o.shape[0]
-        if do_merge and out is None:
+        result = out
+        if do_merge and (out is None or out.data_ptr() % 4):
+            # The kernel stores the output in 4-byte words: an output at an odd BF16 offset gets an aligned
+            # temporary, copied into it after the launch.
             out = torch.empty((rows, self.owned * VALUE), dtype=torch.bfloat16, device=self.device)
+            if result is None:
+                result = out
         tiles, pushers = self.grid(rows)
         if not do_push:
             pushers = 1
@@ -1261,7 +1266,9 @@ class K31HelixValue:
             Int32(pushers),
             _stream(self.device),
         )
-        return out
+        if result is not out and do_merge:
+            result.copy_(out)
+        return result
 
 
 def rows_per_launch(device: torch.device, world: int, heads: int) -> int:

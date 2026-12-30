@@ -77,7 +77,6 @@ from .k31_w4a8_moe_gemm import (
     _i32,
     _i32_arg,
     _i64,
-    _ldg_volatile_b32,
     _nanosleep,
     _rcp_approx,
     _s2t_copy_and_partition,
@@ -108,13 +107,29 @@ def _membar_gl(*, loc=None, ip=None):
 
 
 @dsl_user_op
+def _ldg_acquire_b32(addr, *, loc=None, ip=None):
+    """Read a 32-bit word of global memory with GPU-scope acquire semantics."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip)],
+            "ld.acquire.gpu.global.b32 $0, [$1];",
+            "=r,l",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _atom_add_u32(addr, v, *, loc=None, ip=None):
-    """Atomic add on a 32-bit word of global memory; returns the old value."""
+    """Atomic add with GPU-scope acquire-release semantics on a 32-bit word of global memory; returns the
+    old value."""
     return Int32(
         _asm(
             T.i32(),
             [_i64(addr, loc, ip), _i32(v, loc, ip)],
-            "atom.global.add.u32 $0, [$1], $2;",
+            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
             "=r,l,r",
             loc=loc,
             ip=ip,
@@ -565,7 +580,7 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
                 size = nctas
                 if r >= full_rounds:
                     size = r1
-                count = _ldg_volatile_b32(rounds_addr + Int64(cutlass.min(r, rounds - 1)) * 4)
+                count = _ldg_acquire_b32(rounds_addr + Int64(cutlass.min(r, rounds - 1)) * 4)
                 complete = cute.arch.vote_ballot_sync((r < rounds) & (count == size)).bitcast(
                     Uint32
                 )
@@ -574,6 +589,11 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
                 known += Int32(cute.arch.popc(first - Uint32(1)))
                 if known <= need:
                     _nanosleep(_READY_POLL_NS)
+            # Each lane acquired the rounds it read. The warp barrier orders those reads before the other
+            # lanes' gathers, and the GPU-scope fence keeps the gathers (h_sf goes through L1) from reading
+            # stale lines of rows that other CTAs stored.
+            cute.arch.sync_warp()
+            _membar_gl()
             for kk in cutlass.range(0, self.kt2, 1, unroll=1):
                 s = g % S
                 if g >= S:

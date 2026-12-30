@@ -179,6 +179,55 @@ def test_route_copies_what_only_this_rank_lays_out_differently():
     torch.testing.assert_close(output.reshape(ROWS, -1), expect, rtol=0, atol=0)
 
 
+def test_route_writes_an_output_at_an_odd_offset():
+    """A contiguous output at an odd BF16 offset takes the result through an aligned temporary: the kernel stores
+    four-byte words."""
+    group = _group()
+    case = _inputs(ROWS, 17)
+    layer, _ = _layer(group, case[3], gate=False)
+    flat = torch.full((ROWS * OWNED * VALUE + 1,), -7.0, dtype=BF, device="cuda")
+    output = flat[1:].view(ROWS, OWNED * VALUE)
+    assert output.is_contiguous() and output.data_ptr() % 4
+
+    _push_peers(group, case)
+    assert route(layer, case[0][0], case[1][0], _metadata(case[2][0]), output)
+    _push_peers(group, case)
+    partial, stat, mask, weight = _of(0, *case)
+    expect = group[0].run(partial, stat, mask, None, weight)
+    torch.testing.assert_close(output, expect, rtol=0, atol=0)
+    assert flat[0].item() == -7.0
+
+
+def test_route_copies_a_noncontiguous_v_weight_and_a_replaced_one():
+    """A V weight the kernel cannot read where it lies is copied once and reused; a replaced weight gets its own
+    copy. Each result equals a direct launch with the contiguous weight of the same values."""
+    group = _group()
+    case = _inputs(ROWS, 19)
+    layer, _ = _layer(group, case[3], gate=False)
+
+    def strided(weight):
+        wide = torch.zeros(*weight.shape[:-1], 2 * weight.shape[-1], dtype=BF, device="cuda")
+        wide[..., ::2] = weight
+        return wide[..., ::2]
+
+    partial, stat, mask, _weight = _of(0, *case)
+    for seed in (23, 29):
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        weight = (torch.randn(OWNED, VALUE, LATENT, device="cuda", generator=gen) / LATENT**0.5).to(
+            BF
+        )
+        layer.v_b_proj = strided(weight)
+        assert not layer.v_b_proj.is_contiguous()
+        for _ in range(2):
+            output = _output()
+            _push_peers(group, case)
+            assert route(layer, partial, stat, _metadata(case[2][0]), output)
+            assert layer._k31_helix_value_weight[0] is layer.v_b_proj
+            _push_peers(group, case)
+            expect = group[0].run(partial, stat, mask, None, weight)
+            torch.testing.assert_close(output, expect, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "case_name",
     [

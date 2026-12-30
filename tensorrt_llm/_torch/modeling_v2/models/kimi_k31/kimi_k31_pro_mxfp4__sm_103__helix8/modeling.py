@@ -3511,8 +3511,12 @@ class K31MoE(nn.Module):
 
             # The MoE front's routing tables, where it wrote them, spare the publishing experts their own.
             pub_tables = folded[4] if folded is not None else None
-            published = (folded is not None or front_routed is not None) and published_serves(
-                fused_tail, m, pub_tables is not None
+            # The publishing experts need the fold's workspace: without it the front's routing takes the routed
+            # experts' own path.
+            published = (
+                self._front_fold is not None
+                and (folded is not None or front_routed is not None)
+                and published_serves(fused_tail, m, pub_tables is not None)
             )
 
             def _routed_output():

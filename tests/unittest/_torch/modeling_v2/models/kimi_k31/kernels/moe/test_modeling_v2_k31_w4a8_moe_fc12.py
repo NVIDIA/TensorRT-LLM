@@ -176,6 +176,10 @@ def test_fc12_matches_two_launch(layout) -> None:
         assert not torch.any(workspace), f"launch {launch} left its round counters set"
 
 
+class _MulticastUnsupported(Exception):
+    """The device or driver does not support a single-device multicast object."""
+
+
 class _SingleDeviceMulticast:
     """A multicast object of this device alone bound to ``nbytes`` of device memory: ``mc`` (the multicast
     address the kernel stores to with ``multimem.st``) and ``uc`` (a tensor view of the same memory)."""
@@ -190,7 +194,7 @@ class _SingleDeviceMulticast:
             )
         )
         if not supported:
-            raise RuntimeError("the device has no multicast support")
+            raise _MulticastUnsupported("the device has no multicast support")
         mc_prop = cu.CUmulticastObjectProp()
         mc_prop.numDevices = 1
         mc_prop.size = nbytes
@@ -223,7 +227,10 @@ class _SingleDeviceMulticast:
         mc_prop.size = size
         self.size = size
         try:
-            mc = self._ok(cu.cuMulticastCreate(mc_prop))
+            err, mc = cu.cuMulticastCreate(mc_prop)
+            if err == cu.CUresult.CUDA_ERROR_NOT_SUPPORTED:
+                raise _MulticastUnsupported(f"cuMulticastCreate: {err}")
+            self._ok((err, mc))
             self._undo.append(lambda: cu.cuMemRelease(mc))
             self._ok(cu.cuMulticastAddDevice(mc, dev))
             mem = self._ok(cu.cuMemCreate(size, alloc_prop, 0))
@@ -241,7 +248,7 @@ class _SingleDeviceMulticast:
                 self._undo.append(lambda p=ptr: cu.cuMemUnmap(p, size))
                 self._ok(cu.cuMemSetAccess(ptr, size, [access], 1))
                 ptrs.append(int(ptr))
-        except RuntimeError:
+        except (RuntimeError, _MulticastUnsupported):
             self.close()
             raise
         self.mc = ptrs[1]
@@ -272,7 +279,7 @@ def test_fc12_publish_on_one_device(layout) -> None:
     mailbox_words = buffers * ranks * capacity * HIDDEN // 2
     try:
         mcast = _SingleDeviceMulticast(4 * mailbox_words)
-    except RuntimeError as err:
+    except _MulticastUnsupported as err:
         pytest.skip(f"no single-device multicast object: {err}")
     try:
         mailbox = mcast.uc[: 4 * mailbox_words].view(torch.int32)
@@ -306,7 +313,7 @@ def test_fc12_publish_on_one_device(layout) -> None:
             acc = torch.zeros(ROWS, HIDDEN, dtype=torch.float32, device="cuda")
             for k in range(TOP_K):
                 hit = idx[:, k] >= 0
-                acc[hit] += ref["y"][idx[hit, k]].float() * topk_w[hit, k].float()
+                acc[hit] += ref["y"][idx[hit, k]].float() * topk_w[hit, k].float()[:, None]
             slot = (launch + 1) % buffers
             expected[slot, rank] = acc.to(torch.bfloat16).view(torch.int32)
             got = mailbox.view(buffers, ranks, capacity, HIDDEN // 2)

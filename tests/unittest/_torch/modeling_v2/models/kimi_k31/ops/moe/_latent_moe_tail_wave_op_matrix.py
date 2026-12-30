@@ -11,6 +11,9 @@ The cells are world 8 over two GB300 trays (helix8: MoE TP 8, SM103). Run one sr
 under ``srun --ntasks=8 --ntasks-per-node=4 --kill-on-bad-exit=1``. The ranks rendezvous through
 torch.distributed with MPI disabled, so the tail sets up its workspace on the mapping's TP process group.
 
+CI runs it as ``test_e2e.py::test_k31_latent_moe_tail_wave``, which sets RANK, WORLD_SIZE and LOCAL_RANK for
+each child.
+
 Not a pytest module: the checks are one ordered sequence in one job, and every rank must make the same
 sequence of tail calls. Rank 0 prints the measured deviation of each call as ``[measure]`` lines.
 """
@@ -177,11 +180,12 @@ def check_the_wave_is_built() -> None:
 def check_certified_cells() -> None:
     """Every world-8 cell of the tail, its mailbox form and the publishing experts, against the references."""
     tail = _tail()
-    cells = [c for c in tail_ops.k31_latent_moe_tail.CELLS if c.spec["world"] == WORLD]
-    cells += [c for c in experts_op.k31_published_routed_experts.CELLS if c.spec["world"] == WORLD]
-    for i, cell in enumerate(cells):
+    # The publishing experts' cells always publish: their spec has no ``published`` key.
+    cells = [(c, bool(c.spec.get("published"))) for c in tail_ops.k31_latent_moe_tail.CELLS if c.spec["world"] == WORLD]
+    cells += [(c, True) for c in experts_op.k31_published_routed_experts.CELLS if c.spec["world"] == WORLD]
+    for i, (cell, published) in enumerate(cells):
         spec = cell.spec
-        call = _Call(tail, spec["rows"], 100 + i, bool(spec.get("published")), bool(spec.get("prerouted")))
+        call = _Call(tail, spec["rows"], 100 + i, published, bool(spec.get("prerouted")))
         with validating(tail_ops.k31_latent_moe_tail), validating(experts_op.k31_published_routed_experts):
             with validating(tail_ops.k31_latent_moe_tail_push_shared):
                 out = call.run()
@@ -318,5 +322,8 @@ def _run_one_rank(device: int) -> int:
 
 
 if __name__ == "__main__":
-    assert "--srun" in sys.argv, "run one rank per srun task: see the module docstring"
-    sys.exit(_run_one_rank(device=_rank_job.adopt_srun_env()))
+    if "--srun" in sys.argv:
+        sys.exit(_run_one_rank(device=_rank_job.adopt_srun_env()))
+    # CI (``test_e2e.py::test_k31_latent_moe_tail_wave``) sets RANK, WORLD_SIZE, LOCAL_RANK and the rendezvous.
+    assert "RANK" in os.environ, "run one rank per srun task: see the module docstring"
+    sys.exit(_run_one_rank(device=int(os.environ["LOCAL_RANK"])))
