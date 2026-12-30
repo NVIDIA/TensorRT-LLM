@@ -666,12 +666,14 @@ class ErgoDSparkWorker(DSparkWorker):
         against point masses at their drafts, and its own drafts go to the owners' slot rows."""
         slots = spec_metadata.batch_slot_ids[: attn_metadata.num_seqs]
         if not spec_metadata.is_all_greedy_sample:
+            # Proposal lengths are per generation row, and context rows come first.
+            gens = slots[attn_metadata.num_contexts :]
             lengths = self._engine_lengths(tray, spec_metadata)
             if lengths is None:
-                tray.plan.owner_full_lengths(tray.lengths, slots)
+                tray.plan.owner_full_lengths(tray.lengths, gens)
                 spec_metadata.draft_prob_lens = tray.lengths
             else:
-                tray.plan.owner_lengths(lengths, slots)
+                tray.plan.owner_lengths(lengths, gens)
         tray.plan.drafted_by_owners(slots)
 
     @staticmethod

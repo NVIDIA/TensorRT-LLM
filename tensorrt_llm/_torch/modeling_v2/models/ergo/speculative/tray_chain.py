@@ -532,11 +532,13 @@ class TraySampling:
         self.in_store = torch.zeros((slot_capacity,), dtype=torch.int32, device=device)
 
     def owner_lengths(self, lengths: torch.Tensor, slots: torch.Tensor) -> None:
-        """Zero an owner chain's proposal lengths of the slots whose latest proposals are in the store."""
+        """Zero the proposal lengths (one per generation row of ``slots``) of the slots whose latest
+        proposals are in the store."""
         lengths[: slots.numel()].mul_(1 - self.in_store[slots.long()])
 
     def owner_full_lengths(self, out: torch.Tensor, slots: torch.Tensor) -> None:
-        """``out[:n]``: full proposal lengths, zero for the slots whose latest proposals are in the store."""
+        """``out[:n]``: full proposal lengths of the generation rows' ``slots``, zero for the slots
+        whose latest proposals are in the store."""
         torch.mul(1 - self.in_store[slots.long()], DEPTH, out=out[: slots.numel()])
 
     def drafted_by_owners(self, slots: torch.Tensor) -> None:
