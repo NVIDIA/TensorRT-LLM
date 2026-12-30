@@ -47,7 +47,7 @@ from tensorrt_llm.logger import logger
 
 from . import archs
 from .attention_metadata import attention_step_args
-from .gdp import GdpStep, _verify_conv, gdp_mixer, prepare_gdp_step
+from .gdp import GdpStep, _verify_conv, gdp_mixer, pack_substeps, prepare_gdp_step
 from .gdp_replay import prepare_replay_weights
 from .indexer import IndexPlan, IndexState
 from .kernels.dense.rms_norm import supports_row_rms_norm
@@ -96,6 +96,7 @@ from .ops.residual.wide_residual_reads import wide_residual_reads
 from .ops.residual.wide_residual_reads_fp8 import wide_residual_reads_fp8
 from .ops.residual.wide_residual_reads_nvfp4 import wide_residual_reads_nvfp4
 from .ops.residual.wide_residual_reads_nvfp4_fp8 import wide_residual_reads_nvfp4_fp8
+from .ops.ssm.gdp import gdp_recurrent
 
 # Disaggregated context-only workers size ragged DEP Lamport workspaces for longer prompt chunks.
 # Default is unset (general serving); TRTLLM_DISAGG_ROLE=context is set by disaggregated launchers.
@@ -387,6 +388,22 @@ class ShortcutDecoder(DecoderModel):
     #: such as the SM90 op `index_topk_rows_sm90`. The target keeps the inputs in the domain of
     #: that op. Bind an op instance, not a plain function.
     index_topk_op: ClassVar[Callable[..., torch.Tensor]] = index_topk_rows
+    #: Lays out a prefill step's GDP inputs as the substeps of `gdp_prefill_recurrence`, with the
+    #: arguments and result of `gdp.pack_substeps`. The GDP mixer reads it only for a bound
+    #: recurrence, so a layout bound alone does not change the prefill order. A target can bind a
+    #: kernel with a bitwise equal result, such as the SM90 copy kernel `gdp_pack`. Bind an op
+    #: instance, or a function as a staticmethod.
+    gdp_prefill_pack: ClassVar[Callable[..., tuple[torch.Tensor, ...]]] = staticmethod(
+        pack_substeps
+    )
+    #: Runs the recurrence over a prefill step's packed GDP substeps, with the arguments and result
+    #: of `gdp_recurrent`. Bind an op instance or a `functools.partial`, not a plain function. Where
+    #: the cuDNN chunked kernel does not run, the GDP mixer calls a bound recurrence in place of
+    #: the ordered kernel. The target keeps the inputs in the domain of the op: the mixer passes
+    #: an FP32 state. A target can bind the SM90 op `gdp_chunk_prefill`, which computes long steps
+    #: in chunked form and rounds differently, once its own accuracy runs pass. Under
+    #: FORCE_DETERMINISTIC=1 the constructor keeps `gdp_recurrent`.
+    gdp_prefill_recurrence: Callable[..., torch.Tensor] = gdp_recurrent
     #: Convolves the candidates of an MTP verify step, with the arguments and result of
     #: `gdp._verify_conv`. The GDP mixer calls it only when `tokens_per_decode > 1`. Plain decode
     #: rows take `causal_conv_update`, and prefill rows take the prefill convolution. The default
@@ -416,6 +433,10 @@ class ShortcutDecoder(DecoderModel):
         # prompt_logprobs and return_context_logits project all prompt rows at once in FP32.
         # Off by default; enable it when exact independence from co-batched requests is required.
         self.batch_invariant = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
+        if self.batch_invariant:
+            # The chunked recurrence picks its kernel by the rows of the whole step. A request's
+            # GDP state would then depend on the requests batched with it.
+            self.gdp_prefill_recurrence = gdp_recurrent
         self._apply_rows = self._fixed_rows if self.batch_invariant else self._direct_rows
         # Batched torch.matmul changes its kernel and reduction order with row count on SM107;
         # the ordered FP32 sum keeps each row independent of its co-batched rows.

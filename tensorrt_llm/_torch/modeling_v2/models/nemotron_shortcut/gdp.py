@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -52,6 +53,35 @@ def _verify_conv(
     return torch.stack(outputs, dim=1).flatten(0, 1)
 
 
+def pack_substeps(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    log_decay: torch.Tensor,
+    beta: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Lay out each token's Householder updates as consecutive substeps of the recurrence.
+
+    Only the last substep reads the token's query. This is the layout of `ops.ssm.gdp_pack`.
+    """
+    tokens, heads, key_dim = q.shape
+    steps = v.shape[1]
+    queries = q.new_zeros(tokens, steps, heads, key_dim)
+    queries[:, -1] = q
+    # The first Householder update applies the token's log decay. The other
+    # updates retain all prior state. Pass log gates directly to avoid an
+    # epsilon offset when converting very small linear gates back to logs.
+    gates = log_decay.new_zeros(tokens, steps, heads)
+    gates[:, 0] = log_decay
+    return (
+        queries.flatten(0, 1),
+        k.flatten(0, 1),
+        v.flatten(0, 1),
+        gates.flatten(0, 1),
+        beta.flatten(0, 1).float(),
+    )
+
+
 def _prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -64,16 +94,15 @@ def _prefill(
     bounds: torch.Tensor,
     *,
     prepared_state: bool = False,
+    pack: Callable[..., tuple[torch.Tensor, ...]] | None = None,
+    recurrence: Callable[..., torch.Tensor] | None = None,
 ) -> torch.Tensor:
+    # With None, each call reads `pack_substeps` and `gdp_recurrent` from this module.
+    pack = pack_substeps if pack is None else pack
+    recurrence = gdp_recurrent if recurrence is None else recurrence
     tokens, heads, key_dim = q.shape
     steps = v.shape[1]
-    queries = q.new_zeros(tokens, steps, heads, key_dim)
-    queries[:, -1] = q
-    # The first Householder update applies the token's log decay. The other
-    # updates retain all prior state. Pass log gates directly to avoid an
-    # epsilon offset when converting very small linear gates back to logs.
-    gates = log_decay.new_zeros(tokens, steps, heads)
-    gates[:, 0] = log_decay
+    queries, keys, values, gates, betas = pack(q, k, v, log_decay, beta)
     # The recurrent op reads and writes a contiguous [request, head, V, K] pool.
     # Reuse prepared FP32 scratch in place; gather and scatter unprepared pools.
     if prepared_state:
@@ -81,12 +110,12 @@ def _prefill(
     else:
         initial = torch.where(resumed[:, None, None, None].bool(), pool[slots], 0.0)
     local_slots = torch.arange(slots.numel(), device=slots.device, dtype=torch.int64)
-    output = gdp_recurrent(
-        q=queries.flatten(0, 1).unsqueeze(0),
-        k=k.flatten(0, 1).unsqueeze(0),
-        v=v.flatten(0, 1).unsqueeze(0),
-        g=gates.flatten(0, 1).unsqueeze(0),
-        beta=beta.flatten(0, 1).float().unsqueeze(0),
+    output = recurrence(
+        q=queries.unsqueeze(0),
+        k=keys.unsqueeze(0),
+        v=values.unsqueeze(0),
+        g=gates.unsqueeze(0),
+        beta=betas.unsqueeze(0),
         scale=key_dim**-0.5,
         state=initial,
         slots=local_slots,
@@ -437,7 +466,19 @@ def _recurrent_rows(
                 slots_cpu=slots_cpu,
             )
         if prefilled is None:
-            prefill = gdp_ordered_prefill if supports_ordered_prefill(*context) else _prefill
+            # The cuDNN chunked kernel above runs first where it can. Otherwise a recurrence that
+            # the decoder class binds at load runs in `_prefill`, on the layout it binds. Without
+            # that binding the ordered kernel runs where it can, else `_prefill` with
+            # `gdp_recurrent`; a layout bound alone does not change this order. The pool here is
+            # FP32: an FP16 pool was gathered into FP32 scratch above.
+            recurrence = getattr(core, "gdp_prefill_recurrence", gdp_recurrent)
+            if recurrence is not gdp_recurrent:
+                pack = getattr(core, "gdp_prefill_pack", pack_substeps)
+                prefill = partial(_prefill, pack=pack, recurrence=recurrence)
+            elif supports_ordered_prefill(*context):
+                prefill = gdp_ordered_prefill
+            else:
+                prefill = _prefill
             prefill_slots = pool_slots if gathered_fp32 else pool_slots.long()
             prefilled = prefill(
                 *context, prefill_slots, resumed, long_bounds, prepared_state=gathered_fp32
