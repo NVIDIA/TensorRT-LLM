@@ -2625,6 +2625,8 @@ def test_the_mpi_launch_forwards_the_role_to_the_model_ranks(monkeypatch, server
     entry = SimpleNamespace(type=server_type, hostname="127.0.0.1", port=8000)
     config = SimpleNamespace(server_configs=[entry], allow_request_chat_template=False)
     llm_args = {"model": "dummy", "env_overrides": {_ROWS_ENV: "1"}}
+    # Record the variable's state before the launcher writes it, so that teardown restores it.
+    monkeypatch.setenv(_ROLE_ENV, "")
     with (
         mock.patch.object(serve, "parse_disagg_config_file", return_value=config),
         mock.patch.object(serve, "mpi_rank", return_value=0),

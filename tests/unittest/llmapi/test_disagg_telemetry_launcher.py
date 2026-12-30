@@ -438,7 +438,9 @@ def test_launch_disaggregated_server_sets_worker_role(
 ) -> None:
     """Worker launch maps disagg server type to telemetry role env."""
     monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
-    monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, raising=False)
+    # setenv records the variable's state (delenv records nothing when it is unset), so that teardown
+    # undoes the launcher's write.
+    monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, "")
 
     llm_args = {"model": "dummy/model", "env_overrides": {"OTHER": "1"}}
     server_config = SimpleNamespace(type=server_type, hostname="127.0.0.1", port=8000)
