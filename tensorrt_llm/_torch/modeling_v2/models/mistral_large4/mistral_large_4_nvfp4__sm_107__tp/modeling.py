@@ -163,10 +163,12 @@ from ..common import (
 )
 from ..deployment import check_deployment as _check_deployment
 from ..draft import DraftModel as _BaseDraftModel
-from ..runtime_hooks import FencedSteadyDSABackend, build_tp_runtime_hooks
+from ..ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
+from ..ops.comm.symm_logits_gather import build_workspace as build_logits_gather
+from ..ops.comm.symm_logits_gather import symm_logits_gather_softcap
+from ..runtime_hooks import build_ml4_copy_plan, build_tp_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
-from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
 from .ops.attention.ssmax_q_absorb_rope import MAX_TOKENS as _POSTWQ_MAX_TOKENS
 from .ops.attention.ssmax_q_absorb_rope import MIN_TOKENS as _POSTWQ_MIN_TOKENS
 from .ops.attention.ssmax_q_absorb_rope import (
@@ -174,8 +176,6 @@ from .ops.attention.ssmax_q_absorb_rope import (
     prewarm_postwq_fusion,
     sm107_tp4_postwq_absorb_rope,
 )
-from .ops.comm.symm_logits_gather import build_workspace as build_logits_gather
-from .ops.comm.symm_logits_gather import symm_logits_gather_softcap
 from .ops.dsa._hist_topk import (
     DG_SCHEDULE_BLOCK_KV,
     ISS_WORLD_SIZES,
@@ -293,13 +293,15 @@ def _precompile_target_gemv(
     for m in (4, 16):
         if m > core.max_num_tokens:
             continue
-        precompile_ml4_gemv(L0.wq, L0.wq_s, m)
-        precompile_ml4_gemv(L0.wo, L0.wo_s, m)
+        precompile_ml4_gemv(L0.wq, L0.wq_s, m, use_pdl=core._use_pdl)
+        precompile_ml4_gemv(L0.wo, L0.wo_s, m, use_pdl=core._use_pdl)
         if L0.moe is None:
-            precompile_ml4_gemv(L0.mlp_gu, L0.mlp_gu_s, m)
-            precompile_ml4_gemv(L0.mlp_dn, L0.mlp_dn_s, m, x_swiglu=True)
+            precompile_ml4_gemv(L0.mlp_gu, L0.mlp_gu_s, m, use_pdl=core._use_pdl)
+            precompile_ml4_gemv(L0.mlp_dn, L0.mlp_dn_s, m, x_swiglu=True, use_pdl=core._use_pdl)
         if ix_layer is not None:
-            precompile_ml4_gemv(ix_layer.indexer.wq_b, ix_layer.indexer.wq_b_s, m)
+            precompile_ml4_gemv(
+                ix_layer.indexer.wq_b, ix_layer.indexer.wq_b_s, m, use_pdl=core._use_pdl
+            )
     if ix_layer is not None:
         for m_ix in (4, 8):
             if m_ix <= core.max_num_tokens:
@@ -308,6 +310,7 @@ def _precompile_target_gemv(
                     ix_layer.indexer.wq_b_s,
                     m_ix,
                     inline_wp=True,
+                    use_pdl=core._use_pdl,
                 )
     if core.tp_size == 4 and core.kv_lora == 512 and core.qk_dim == 128 and core.rope_dim == 64:
         prewarm_postwq_fusion(
@@ -371,6 +374,7 @@ def _build_moe_engines(
             shared_inter=core.moe_inter,
             shared=True,
             locality_mode=locality_mode,
+            use_pdl=core._use_pdl,
             pretiled=shared_pretiled,
         )
         bound: dict[int, Ml4MoeHandle] = {}
@@ -1685,6 +1689,7 @@ class DecodeTarget(_TpTargetBase):
             wp=ix.wp,
             kw_w=kw[:, core.idx_dim :],
             keys_ready=keys_ready,
+            use_pdl=core._use_pdl,
         )
         num_gens = step["num_seqs"]
         next_n = rows // num_gens
@@ -1745,8 +1750,8 @@ class DecodeTarget(_TpTargetBase):
         )  # fmt: skip
 
     def _shared_mlp(self, o, L):
-        gu = ml4_mx_gemv(o, L.mlp_gu, L.mlp_gu_s)
-        return ml4_mx_gemv_swiglu(gu, L.mlp_dn, L.mlp_dn_s)
+        gu = ml4_mx_gemv(o, L.mlp_gu, L.mlp_gu_s, use_pdl=self.core._use_pdl)
+        return ml4_mx_gemv_swiglu(gu, L.mlp_dn, L.mlp_dn_s, use_pdl=self.core._use_pdl)
 
     def _routed_and_shared_mlp(self, o, L, xq, xs):
         core = self.core
@@ -1812,7 +1817,7 @@ class DecodeTarget(_TpTargetBase):
                 self._latent_ready.record()
 
         def query():
-            q = ml4_mx_gemv(x, L.wq, L.wq_s)
+            q = ml4_mx_gemv(x, L.wq, L.wq_s, use_pdl=core._use_pdl)
             q3 = torch.reshape(q, [rows, core.heads, core.qk_dim])
             use_postwq = self._postwq_enabled and _POSTWQ_MIN_TOKENS <= rows <= _POSTWQ_MAX_TOKENS
             if use_postwq:
@@ -1907,7 +1912,7 @@ class DecodeTarget(_TpTargetBase):
             attn_out = self._attention(
                 step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss=iss
             )
-            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s)
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s, use_pdl=core._use_pdl)
             if L.moe is None:
                 o = cute_dsl_allreduce_add_rmsnorm(
                     partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
@@ -1981,7 +1986,7 @@ class LowMDecodeTarget(_TpTargetBase):
             attn_out = decode._attention(
                 step, L, x, pos, req_idx, topk_buf, scratch, skip_gen, iss=iss
             )
-            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s)
+            partial = ml4_mx_gemv(attn_out, L.wo, L.wo_s, use_pdl=core._use_pdl)
             o = cute_dsl_allreduce_add_rmsnorm(
                 partial, residual, L.ffn_norm, torch.empty_like(partial), core._lamport
             )
@@ -2262,6 +2267,15 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tp(
         self.runtime_hooks = build_tp_runtime_hooks(
             model_config.mapping, use_cuda_graph=model_config.use_cuda_graph, perf_hooks=True
         )
+        self.copy_plan = build_ml4_copy_plan(
+            use_cuda_graph=model_config.use_cuda_graph,
+            max_batch_size=model_config.max_batch_size,
+            max_draft_len=(
+                getattr(model_config.spec_config, "max_draft_len", 0)
+                if model_config.spec_config is not None
+                else 0
+            ),
+        )
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)
         self._image_token_ids = (
@@ -2400,10 +2414,6 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tp(
     def post_load_weights(self):
         super().post_load_weights()
         self.model.post_load_weights()
-        if self.model._tp4_iss is not None and self.runtime_hooks.steady_decode_prepare:
-            self.runtime_hooks = replace(
-                self.runtime_hooks, attention_backend_cls=FencedSteadyDSABackend
-            )
         if step_contract_enabled():
             logger.info(
                 "modeling_v2 loaded target=%s class=%s rank=%d world=%d vision=%s",

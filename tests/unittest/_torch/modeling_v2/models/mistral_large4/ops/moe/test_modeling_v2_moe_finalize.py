@@ -1,26 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM107 GPU test for the sm_107 dep target's moe_finalize entry."""
+"""SM103/SM107 GPU test for the shared moe_finalize entry."""
 
 from __future__ import annotations
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.moe.moe_finalize import (  # noqa: E501
-    HIDDEN,
-    TOPK,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.moe.moe_finalize import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.moe_finalize import HIDDEN, TOPK
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.moe_finalize import (
     moe_finalize as op,
 )
 
-__extra_import_path__ = ["../../../../.."]
+__extra_import_path__ = ["../../../.."]
 from _validating import certifying  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires a VR200/SM107 device",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="requires GB300/SM103 or VR200/SM107",
 )
 
 EXPERTS = 128

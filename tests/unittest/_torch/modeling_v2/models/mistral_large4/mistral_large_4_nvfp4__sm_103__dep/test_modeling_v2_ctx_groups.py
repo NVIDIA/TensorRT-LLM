@@ -259,7 +259,7 @@ def test_small_ctx_bypass_shared_keep_ix_plan_and_one_shot_routing(monkeypatch) 
 @pytest.mark.cpu_only
 def test_sparse_lamport_dispatch_helpers_and_reference(monkeypatch) -> None:
     """Host checks for sparse Lamport dispatch layout, adaptive recv_batch, reference, and plumbing."""
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.kernels.comm import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels.comm import (
         _moe_lamport_sparse_dispatch_cute as cute_k,
     )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm import (  # noqa: E501
@@ -1219,8 +1219,8 @@ def test_v_projection_by_group_is_bitwise_equal(env) -> None:
 
 def test_shared_nope_layer35_reuse_gpu(env, monkeypatch) -> None:
     """Layer-35 shared NoPE dequantized latent is gathered once and reused by sharers bitwise."""
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.attention import (  # noqa: E501
-        flash_mla_sparse_ctx as ctx_mod,
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
+        flash_mla_sparse_ctx_dep as ctx_mod,
     )
 
     s = _step(env, [(1000, 500), (500, 500)], seed=11)

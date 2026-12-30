@@ -1,8 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# MV2-EXCEPTION(kernel): same code as
-# ../../mistral_large_4_nvfp4__sm_107__dep/ops/attention/convert_req_index_to_workspace.py
-# (ARCHS=SM_103 vs SM_107); sm_103 and sm_107 are tuned separately and sm_107 is not modified here.
 """Map a DSA request-local KV position to its row in a context workspace that holds several
 requests' KV runs back to back."""
 
@@ -31,7 +28,7 @@ class ConvertReqIndexToWorkspace(OpWrapper):
     returns it.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -53,12 +50,12 @@ class ConvertReqIndexToWorkspace(OpWrapper):
     )
 
     note = """
-    Call site: the Mistral Large 4 sm_103 dep target's context workspace path
+    Call site: the Mistral Large 4 SM103/SM107 dep targets' context workspace path
     (``PrefillTarget._attn_ctx``), once per selection for a workspace group of more than one
     request. Bitwise equal to ``reference`` (integer arithmetic). Launch: Triton, grid
     ``(rows, ceil(topk / 1024))``, 4 warps; eager context steps.
 
-    Hard limits (sm_103):
+    Hard limits (sm_103, sm_107):
       sel, out    r * row stride + c, int64 in the kernel
       values      int32: workspace rows stay below 2**20, so sel + off < 2**21
       req_id      not bounds-checked on device (is_valid performs no device reads)

@@ -193,7 +193,7 @@ from ..common import (
 )
 from ..deployment import check_deployment as _check_deployment
 from ..draft import DraftModel
-from ..runtime_hooks import build_tep_runtime_hooks
+from ..runtime_hooks import build_ml4_copy_plan, build_tep_runtime_hooks
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
 
@@ -1432,6 +1432,15 @@ class ModelingV2MistralLarge4Nvfp4Sm107Tep(
         self.softcap = float(cfg.softmax_tanh_gating)
         self.runtime_hooks = build_tep_runtime_hooks(
             model_config.mapping, use_cuda_graph=model_config.use_cuda_graph, perf_hooks=True
+        )
+        self.copy_plan = build_ml4_copy_plan(
+            use_cuda_graph=model_config.use_cuda_graph,
+            max_batch_size=model_config.max_batch_size,
+            max_draft_len=(
+                getattr(model_config.spec_config, "max_draft_len", 0)
+                if model_config.spec_config is not None
+                else 0
+            ),
         )
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)

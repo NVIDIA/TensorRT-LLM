@@ -720,8 +720,8 @@ def test_build_moe_engines_shares_pretiled_shared_cache(monkeypatch) -> None:
 
 def test_a2a_workspace_nvfp4_sizing_and_timeout_proxy(monkeypatch) -> None:
     """DEP MNNVL AlltoAll sizes dispatch for NVFP4 payloads and forwards timeout guard updates."""
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501
-        _moe_workspace as ws_mod,
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm import (
+        _a2a_workspace as ws_mod,
     )
 
     recorded_layout: list[tuple[int, int]] = []
@@ -851,7 +851,7 @@ def test_sm107_symm_workspaces_run_fabric_preflight_before_rendezvous(monkeypatc
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501
         _moe_workspace as dep_ws,
     )
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.comm import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm import (
         symm_logits_gather as tp_ws,
     )
 
@@ -1293,17 +1293,17 @@ def test_dspark_worker_caps_sharded_logits_for_target_logprobs(monkeypatch) -> N
 def test_possible_blocker_hardening_guards() -> None:
     """CPU checks for PB#11 (sparse ctx ref NaN safety), PB#21/23 (`ml4_mx_gemv` alignment &
     ar_mode), and PB#24 (`ds_mla_dequant_gather_tiled` unit-stride guard)."""
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.attention.flash_mla_sparse_ctx import (  # noqa: E501
-        flash_mla_sparse_ctx as dep_ctx_op,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.attention.flash_mla_sparse_ctx import (  # noqa: E501
-        flash_mla_sparse_ctx as tp_ctx_op,
-    )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.gemm import (  # noqa: E501
         ml4_mx_gemv as gemv_mod,
     )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_dequant_gather_tiled import (  # noqa: E501
         ds_mla_dequant_gather_tiled as gather_op,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_ctx import (  # noqa: E501
+        flash_mla_sparse_ctx as tp_ctx_op,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_ctx_dep import (  # noqa: E501
+        flash_mla_sparse_ctx as dep_ctx_op,
     )
 
     # PB#23: serves() enforces N and K multiples of 128 even when cfg is explicit.
@@ -1485,12 +1485,15 @@ def test_ml4_executor_events_gc_lifecycle_and_retention_priority_clamp() -> None
         ("sm103_tp", "MistralLarge4TpModelingV2", "tp", 4),
         ("sm103_tep", "MistralLarge4TepModelingV2", "tep", 4),
         ("sm103_dep", "MistralLarge4DepModelingV2", "dep", 4),
+        ("sm107_tp", "MistralLarge4TpModelingV2", "tp", 4),
+        ("sm107_tep", "MistralLarge4TepModelingV2", "tep", 4),
+        ("sm107_dep", "MistralLarge4DepModelingV2", "dep", 4),
     ],
 )
-def test_sm103_modelcore_shells_wire_copy_plan_and_numa_hooks(
+def test_all_ml4_modelcore_shells_wire_copy_plan_and_numa_hooks(
     monkeypatch, core_key: str, inner_name: str, layout: str, world: int
 ) -> None:
-    """Each SM103 ModelCore shell wires `copy_plan` and `runtime_hooks` cleanly in `__init__`."""
+    """Each SM103 and SM107 ModelCore shell wires `copy_plan` and `runtime_hooks` cleanly in `__init__`."""
     from dataclasses import replace as dc_replace
 
     from tensorrt_llm._torch.pyexecutor.device_copy import copy_plan_of
@@ -1525,6 +1528,10 @@ def test_sm103_modelcore_shells_wire_copy_plan_and_numa_hooks(
     assert CopySite.DSA_INDEXER_BLOCK_OFFSETS in plan.merge
     assert rh._SPEC_RNG_SITES <= plan.merge
     assert hooks.numa_local_pinned_buffers is True
+    assert hooks.attention_backend_cls is None
+    assert hooks.pack_step_inputs is False
+    assert hooks.skip_unchanged_h2d is False
+    assert hooks.steady_decode_prepare is False
     check_one_copy_path(shell, plan, hooks)
 
     eager_mc = dc_replace(mc, use_cuda_graph=False)

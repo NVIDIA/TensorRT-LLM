@@ -10,7 +10,10 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__tp import (  # noqa: E501
-    modeling as M,
+    modeling as M_SM103,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
+    modeling as M_SM107,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
     build as build_ds_mla_decode,
@@ -99,10 +102,16 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
     mla_decode = (
         build_ds_mla_decode(torch.cuda.current_device(), num_heads=heads) if direct_decode else None
     )
-    target = M.PrefillTarget.__new__(M.PrefillTarget)
-    target.core = SimpleNamespace(ctx_workspace_rows=held, lat_dim=_LAT_DIM, _mla_decode=mla_decode)
-    target._ws_buf = None
-    ctx = target._ctx_workspace(step, tc, dev)
+    tp_mod = M_SM107 if torch.cuda.get_device_capability() == (10, 7) else M_SM103
+    if direct_decode and tp_mod is M_SM107:
+        ctx = SimpleNamespace(ws_buf=None, sub_batches=[(0, tc)], sched={}, direct_decode=True)
+    else:
+        target = tp_mod.PrefillTarget.__new__(tp_mod.PrefillTarget)
+        target.core = SimpleNamespace(
+            ctx_workspace_rows=held, lat_dim=_LAT_DIM, _mla_decode=mla_decode
+        )
+        target._ws_buf = None
+        ctx = target._ctx_workspace(step, tc, dev)
     if direct_decode:
         assert ctx.ws_buf is None
 

@@ -16,7 +16,6 @@ from typing import Optional
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (
     flashinfer_silu_and_mul as _silu_and_mul,
@@ -347,8 +346,7 @@ def _run(
         if ar_push == 2:
             trigger_early = False
 
-    if use_pdl is None:
-        use_pdl = get_env_enable_pdl()
+    use_pdl = True if use_pdl is None else bool(use_pdl)
 
     key = (
         n,
@@ -626,7 +624,7 @@ class Ml4MxGemvSwiglu(OpWrapper):
                 f"ml4_mx_gemv_swiglu: unsupported shape (m={m}, n={n}, k={k}, ugpu={placed is not None})"
             )
         act = _silu_and_mul(gate_up)
-        return ml4_mx_gemv(act, weight, weight_scale)
+        return ml4_mx_gemv(act, weight, weight_scale, use_pdl=use_pdl)
 
     def reference(
         self,

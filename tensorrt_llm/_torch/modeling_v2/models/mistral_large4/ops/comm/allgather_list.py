@@ -32,7 +32,7 @@ class AllgatherList(OpWrapper):
     rows. Returns one freshly allocated tensor per input, in order; the inputs are untouched.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(

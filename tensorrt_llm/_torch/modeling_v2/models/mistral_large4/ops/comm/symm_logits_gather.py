@@ -1,8 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# MV2-EXCEPTION(kernel): same core implementation as
-# ../../mistral_large_4_nvfp4__sm_107__tp/ops/comm/symm_logits_gather.py (adds SM_103 ARCHS and
-# TP16 cells); sm_103 and sm_107 targets are maintained independently.
 """The vocabulary gather of the lm_head's column shards, widened to fp32 and soft-capped: every
 rank stores its bf16 shard into every rank's symmetric buffer over NVLink, executes a device
 barrier over the buffer's signal pads, then widens and soft-caps its own buffer locally.
@@ -24,6 +21,9 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import _widen_softcap_kernel
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
     ensure_process_group,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport_topology import (
+    check_lamport_topology,
 )
 
 from ...kernels.comm import _symm_logits_gather_kernel
@@ -65,6 +65,9 @@ def build_workspace(
 
     ensure_process_group(rank, world)
     dev = torch.device("cuda", torch.cuda.current_device())
+    probe = symm_mem.empty((1,), dtype=torch.int32, device=dev)
+    check_lamport_topology(probe, world)
+    del probe
     buffer = symm_mem.empty((slots, world, rows, shard), dtype=torch.bfloat16, device=dev)
     group = dist.group.WORLD
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
@@ -108,6 +111,14 @@ class SymmLogitsGatherSoftcap(OpWrapper):
         Cell(
             why="tp8 C1 target logits (4 rows, two-node MNNVL)",
             spec=dict(world=8, rows=4, shard=204800 // 8, cap=30.0),
+        ),
+        Cell(
+            why="tp16 C1 target logits (4 rows, multi-node MNNVL)",
+            spec=dict(world=16, rows=4, shard=204800 // 16, cap=30.0),
+        ),
+        Cell(
+            why="tp16 C1 draft logits (3 rows, multi-node MNNVL)",
+            spec=dict(world=16, rows=3, shard=204800 // 16, cap=30.0),
         ),
     )
 

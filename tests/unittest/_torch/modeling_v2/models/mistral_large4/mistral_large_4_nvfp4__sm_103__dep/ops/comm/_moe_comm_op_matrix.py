@@ -649,17 +649,6 @@ def _run_one_mpi_rank() -> int:
         MoeCommHandle,
         moe_combine_payload,
     )
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm.a2a_moe_combine import (  # noqa: E501
-        a2a_moe_combine,
-        a2a_moe_combine_payload,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm.a2a_moe_dispatch import (  # noqa: E501
-        a2a_moe_dispatch,
-        build_moe_alltoall,
-    )
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm.allgather_list import (  # noqa: E501
-        allgather_list,
-    )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm.lamport_moe_combine import (  # noqa: E501
         lamport_moe_combine,
         lamport_moe_combine_sparse,
@@ -673,6 +662,17 @@ def _run_one_mpi_rank() -> int:
     )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm.moe_dispatch import (  # noqa: E501
         moe_dispatch,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.a2a_moe_combine import (
+        a2a_moe_combine,
+        a2a_moe_combine_payload,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.a2a_moe_dispatch import (
+        a2a_moe_dispatch,
+        build_moe_alltoall,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.allgather_list import (
+        allgather_list,
     )
     from tensorrt_llm._utils import mpi_comm
     from tensorrt_llm.mapping import Mapping

@@ -1,8 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# MV2-EXCEPTION(kernel): SM103 152-SM single-domain specialization of
-# ../../mistral_large_4_nvfp4__sm_107__tp/kernels/moe/_ml4_moe_dsl.py (LOCALITY_MODE=0 and
-# sm103a scheduling); sm_103 and sm_107 targets are tuned independently.
 """Mistral Large 4 persistent CuTe DSL MoE kernel for 1..8 decode tokens on GB300 (SM103, 152 SMs).
 
 Single persistent kernel fusing:

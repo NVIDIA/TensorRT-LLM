@@ -1,8 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# MV2-EXCEPTION(kernel): SM103 152-SM specialization of
-# mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/gemm/ml4_ix_q_fused.py promoted to family
-# level for SM103 TP/TEP/DEP while leaving sm_107__tp untouched.
 """Fused 1-launch Indexer Q projection for Mistral Large 4 on SM103 (GB300, 152 SMs).
 
 Fuses the per-leader-layer indexer Q path into a single tcgen05 CuTe DSL launch (128 CTAs <= 152

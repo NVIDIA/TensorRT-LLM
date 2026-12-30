@@ -33,8 +33,6 @@ from cutlass.cutlass_dsl import T as _T
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
 _CFG = globals().get("ML4_CONFIG") or {}
 
 
@@ -62,6 +60,7 @@ M_MAX = _cfg("m_max", 4)
 NCTA = _cfg("num_ctas", 188)
 FUSED_ROUTER = bool(_cfg("fused_router", 1))
 NROUTE = E_LOCAL if FUSED_ROUTER else 0
+USE_PDL = bool(_cfg("use_pdl", 1))
 NGEMV = (NROUTE + NCTA - 1) // NCTA
 TIMING = bool(_cfg("timing", 0))
 LAG = _cfg("lag", 2)
@@ -3750,5 +3749,5 @@ def ml4_moe(
         block=(THREADS, 1, 1),
         cluster=(1, 1, 1),
         stream=stream,
-        use_pdl=get_env_enable_pdl(),
+        use_pdl=USE_PDL,
     )

@@ -686,6 +686,7 @@ class Ml4MoeState:
         shared: bool = True,
         locality_mode: LocalityModeStr | Literal["auto"] = "none",
         early_ar_release: bool = False,
+        use_pdl: bool = True,
         pretiled: Optional[dict[tuple, torch.Tensor]] = None,
     ) -> None:
         if torch.cuda.is_current_stream_capturing():
@@ -801,6 +802,7 @@ class Ml4MoeState:
             "nb2_cap": nb_cap,
             "fused_router": 1,
             "timing": 0,
+            "use_pdl": int(bool(use_pdl)),
             "i_tp": inter,
             "locality_mode": _LOCALITY_TO_INT[resolved_mode],
             "grid_ctas": grid_ctas,

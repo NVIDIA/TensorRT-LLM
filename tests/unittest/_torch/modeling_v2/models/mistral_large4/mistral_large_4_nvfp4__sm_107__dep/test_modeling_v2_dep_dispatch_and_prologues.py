@@ -27,9 +27,6 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.activation import (  # noqa: E501
     silu_and_mul_fp8_quantize as silu_mod,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.activation import (  # noqa: E501
-    triton_widen_softcap as widen_mod,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501
     _moe_workspace as ws_mod,
 )
@@ -54,17 +51,11 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.gemm import (  # noqa: E501
     mla_v_up_fp8_block_scale_linear as vup_fp8_mod,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.moe.moe_finalize import (  # noqa: E501
-    HIDDEN as FINALIZE_HIDDEN,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.moe.moe_finalize import (  # noqa: E501
-    TOPK as FINALIZE_TOPK,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.moe.moe_finalize import (  # noqa: E501
-    moe_finalize,
-)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.norm import (  # noqa: E501
     fused_add_rmsnorm_quantize as norm_mod,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.activation import (
+    triton_widen_softcap as widen_mod,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
     cute_dsl_radix_topk_decode as radix_mod,
@@ -87,6 +78,13 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.dspark import (
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.low_m_cublas_mm import (
     low_m_cublas_mm,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.moe_finalize import (
+    HIDDEN as FINALIZE_HIDDEN,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.moe_finalize import (
+    TOPK as FINALIZE_TOPK,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.moe_finalize import moe_finalize
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.runtime_hooks import (
     build_dep_runtime_hooks,
     build_tep_runtime_hooks,

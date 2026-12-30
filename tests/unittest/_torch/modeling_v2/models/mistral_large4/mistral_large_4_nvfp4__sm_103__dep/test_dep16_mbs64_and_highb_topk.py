@@ -23,11 +23,11 @@ from tensorrt_llm._torch.configs.mistral_large4 import MistralLarge4Config
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4 import deployment
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels.comm import (
+    _moe_lamport_sparse_dispatch_cute as cute_disp,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep import (  # noqa: E501
     modeling as M,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.kernels.comm import (  # noqa: E501
-    _moe_lamport_sparse_dispatch_cute as cute_disp,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.comm import (  # noqa: E501
     _moe_workspace as ws_mod,

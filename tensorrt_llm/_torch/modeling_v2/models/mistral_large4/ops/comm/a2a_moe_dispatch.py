@@ -12,10 +12,11 @@ import torch
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ._moe_workspace import MoeAlltoAllWorkspace
-from ._moe_workspace import build_moe_alltoall as build_moe_alltoall
+from ._a2a_workspace import MoeAlltoAllWorkspace
+from ._a2a_workspace import build_moe_alltoall as build_moe_alltoall
 
 _ML4_DEP4 = dict(world_size=4, hidden=6144, num_experts=128, top_k=4, max_rows=16384)
+_ML4_DEP8 = dict(world_size=8, nodes=2, hidden=6144, num_experts=128, top_k=4, max_rows=16384)
 
 
 class A2aMoeDispatch(OpWrapper):
@@ -31,7 +32,7 @@ class A2aMoeDispatch(OpWrapper):
     same ``counts``.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -49,6 +50,22 @@ class A2aMoeDispatch(OpWrapper):
         Cell(
             why="dep4 hotspot routing: every row targets rank 0's experts only",
             spec=dict(_ML4_DEP4, counts=(4096,) * 4, routing="hotspot"),
+        ),
+        Cell(
+            why="dep8 two-node prefill step at max_num_tokens on every rank (uniform routing)",
+            spec=dict(_ML4_DEP8, counts=(16384,) * 8, routing="uniform"),
+        ),
+        Cell(
+            why="dep8 two-node ragged counts spanning both sides of the one-shot workspace threshold",
+            spec=dict(_ML4_DEP8, counts=(16384, 9001, 513, 2, 4096, 128, 36, 1), routing="uniform"),
+        ),
+        Cell(
+            why="dep8 two-node worst-case cross-rank traffic: every row routed to four distinct ranks",
+            spec=dict(_ML4_DEP8, counts=(4096,) * 8, routing="spread"),
+        ),
+        Cell(
+            why="dep8 two-node hotspot routing: every row targets rank 0's experts only",
+            spec=dict(_ML4_DEP8, counts=(2048,) * 8, routing="hotspot"),
         ),
     )
 

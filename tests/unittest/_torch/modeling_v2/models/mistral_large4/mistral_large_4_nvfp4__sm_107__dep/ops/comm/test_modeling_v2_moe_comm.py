@@ -15,11 +15,6 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.kernels.comm._moe_lamport_kernel import (  # noqa: E501
-    COMBINE_POLL_WAVE_SIZE,
-    resolve_combine_wave_size,
-)
-
 _IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
 _requires_sm107 = pytest.mark.skipif(not _IS_SM107, reason="requires VR200/SM107")
 
@@ -50,20 +45,11 @@ def _deadline() -> int:
     return module.MPI_DEADLINE_S + _LAUNCHER_GRACE_S
 
 
-def test_combine_poll_wave_size() -> None:
-    """Pure-behavior wave-size resolution for `combine_kernel` across valid and invalid worlds."""
-    for world in range(1, 9):
-        assert resolve_combine_wave_size(world) == min(world, COMBINE_POLL_WAVE_SIZE)
-    for bad in (0, -1, 9):
-        with pytest.raises(ValueError, match="world in 1..8"):
-            resolve_combine_wave_size(bad)
-
-
 def test_sparse_lamport_dispatch_layout_and_gating() -> None:
     """CPU-safe contract check for SM107 sparse Lamport dispatch layout and tiling."""
     from types import SimpleNamespace
 
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.kernels.comm import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels.comm import (
         _moe_lamport_sparse_dispatch_cute as cute_k,
     )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501

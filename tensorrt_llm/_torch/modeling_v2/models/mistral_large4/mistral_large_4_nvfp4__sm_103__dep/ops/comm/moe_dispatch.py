@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # MV2-EXCEPTION(kernel): same dispatch routing as
-# ../../mistral_large_4_nvfp4__sm_107__dep/ops/comm/moe_dispatch.py bound to SM103 workspaces and
-# ARCHS=SM_103; sm_103 and sm_107 targets are maintained independently.
+# ../../mistral_large_4_nvfp4__sm_107__dep/ops/comm/moe_dispatch.py; kept per-target because it
+# imports target-local ._moe_workspace (lazy A2A + SM103 crossover) and .lamport_moe_dispatch.
 """Unified SM103 DEP MoE dispatch op selecting Lamport, MNNVL AlltoAll, or NCCL by row count."""
 
 from __future__ import annotations
@@ -13,12 +13,16 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.a2a_moe_dispatch import (
+    a2a_moe_dispatch,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.allgather_list import (
+    allgather_list,
+)
 
 from ._moe_workspace import MoeCommHandle, get_a2a, use_one_shot
 from ._moe_workspace import build_moe_comm_handle as build_moe_comm_handle
 from ._moe_workspace import moe_combine_payload as moe_combine_payload
-from .a2a_moe_dispatch import a2a_moe_dispatch
-from .allgather_list import allgather_list
 from .lamport_moe_dispatch import lamport_moe_dispatch
 
 _ML4_DEP4 = dict(world_size=4, hidden=6144, num_experts=128, top_k=4, one_shot_max_rows=1024)

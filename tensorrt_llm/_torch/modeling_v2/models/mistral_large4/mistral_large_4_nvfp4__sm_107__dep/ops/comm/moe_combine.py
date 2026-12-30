@@ -12,10 +12,12 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.a2a_moe_combine import (
+    a2a_moe_combine,
+)
 
 from ..norm.fused_add_rmsnorm_quantize import add2_rmsnorm_fp8_quantize
 from ._moe_workspace import MoeCommHandle, use_one_shot
-from .a2a_moe_combine import a2a_moe_combine
 from .lamport_moe_combine import lamport_moe_combine
 
 

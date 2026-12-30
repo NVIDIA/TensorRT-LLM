@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM107 GPU reference and guard tests for `sm_107__dep/ops/attention/flash_mla_sparse_ctx.py`."""
+"""SM103/SM107 GPU reference and guard tests for `ops/attention/flash_mla_sparse_ctx_dep.py`."""
 
 from __future__ import annotations
 
@@ -9,24 +9,31 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep import (  # noqa: E501
-    modeling as M,
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep import (  # noqa: E501
+    modeling as M_SM103,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.attention.flash_mla_sparse_ctx import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep import (  # noqa: E501
+    modeling as M_SM107,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_ctx_dep import (  # noqa: E501
     flash_mla_sparse_ctx as op,
 )
 
-__extra_import_path__ = ["../../../../.."]
+__extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
-    reason="requires VR200/SM107",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="requires GB300/SM103 or VR200/SM107",
 )
 
 _OWNERS, _TPB, _TOPK, _HEADS = 4, 32, 2048, 64
 _LAT_DIM, _NOPE, _TILE, _ROW_BYTES = 576, 512, 128, 656
 _SCALE = 128**-0.5
+
+
+def _dep_modeling():
+    return M_SM107 if torch.cuda.get_device_capability() == (10, 7) else M_SM103
 
 
 def _dev_rows(n: int, g: torch.Generator) -> torch.Tensor:
@@ -88,7 +95,8 @@ def test_flash_mla_sparse_ctx_cells(cell, certifying) -> None:  # noqa: F811
         host_cu_ctx_new=cu_new_host,
         host_cu_ctx_kv=cu_kv_host,
     )
-    target = M.PrefillTarget.__new__(M.PrefillTarget)
+    dep_mod = _dep_modeling()
+    target = dep_mod.PrefillTarget.__new__(dep_mod.PrefillTarget)
     target.core = SimpleNamespace(ctx_workspace_rows=held)
     ctx = target._ctx_workspace(step, tc, dev)
     ws_rows = torch.empty((held, _LAT_DIM), dtype=torch.bfloat16, device=dev)

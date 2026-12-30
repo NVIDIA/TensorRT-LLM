@@ -14,14 +14,14 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
     modeling as M,
 )
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.attention import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention import (
     flash_mla_sparse_ctx as ctx_mod,
-)
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp.ops.attention.flash_mla_sparse_ctx import (  # noqa: E501
-    flash_mla_sparse_ctx as op,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.cute_dsl_ds_mla_sparse_decode import (  # noqa: E501
     build as build_ds_mla_decode,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.flash_mla_sparse_ctx import (  # noqa: E501
+    flash_mla_sparse_ctx as op,
 )
 
 __extra_import_path__ = ["../../../../.."]

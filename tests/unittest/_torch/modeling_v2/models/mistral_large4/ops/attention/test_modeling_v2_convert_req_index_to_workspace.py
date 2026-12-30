@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM103 GPU test for the sm_103 dep target's convert_req_index_to_workspace entry."""
+"""SM103/SM107 GPU test for the shared convert_req_index_to_workspace entry."""
 
 from __future__ import annotations
 
@@ -9,16 +9,16 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.attention.convert_req_index_to_workspace import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.convert_req_index_to_workspace import (  # noqa: E501
     convert_req_index_to_workspace as op,
 )
 
-__extra_import_path__ = ["../../../../.."]
+__extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="requires GB300/SM103",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="requires GB300/SM103 or VR200/SM107",
 )
 
 _UNWRITTEN = -7

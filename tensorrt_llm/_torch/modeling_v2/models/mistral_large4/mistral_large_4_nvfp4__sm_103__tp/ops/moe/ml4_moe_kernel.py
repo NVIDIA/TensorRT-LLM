@@ -1,8 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# MV2-EXCEPTION(kernel): SM103 152-SM specialization of
-# ../../mistral_large_4_nvfp4__sm_107__tp/ops/moe/ml4_moe_kernel.py (ARCHS=SM_103, uniform
-# locality, and DeepGEMM FP8 scale packing); sm_103 and sm_107 targets are tuned independently.
 """Mistral Large 4 persistent CuTe DSL MoE engine for 1..8 decode tokens on GB300 (SM103, 152 SMs).
 
 Covers TP4 (``I=1536``), TP8 (``I=768``), and TP16 (``I=384``) with:

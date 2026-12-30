@@ -247,15 +247,6 @@ def _get_l2_workspace(device, split: int) -> tuple["torch.Tensor", "torch.Tensor
     return ws
 
 
-def _get_enable_pdl() -> bool:
-    try:
-        from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-
-        return bool(get_env_enable_pdl())
-    except ImportError:
-        return True
-
-
 def _run(
     x: "torch.Tensor",
     norm_weight: "torch.Tensor",
@@ -352,8 +343,7 @@ def _run(
     use_cluster = resolved.reduce_mode == "cluster"
     trigger_early = resolved.trigger_early
     max_m = 4 if m <= 4 else 8
-    if use_pdl is None:
-        use_pdl = _get_enable_pdl()
+    use_pdl = True if use_pdl is None else bool(use_pdl)
 
     key = (
         resolved.reduce_mode,
@@ -586,7 +576,9 @@ class Ml4IxQFused(OpWrapper):
         if cfg is not None:
             return False
         qn = _layer_norm(x, norm_weight, norm_bias, eps)
-        q = torch.reshape(_ml4_mx_gemv(qn, weight, weight_scale), [rows, HEADS, -1])
+        q = torch.reshape(
+            _ml4_mx_gemv(qn, weight, weight_scale, use_pdl=use_pdl), [rows, HEADS, -1]
+        )
         if keys_ready is not None:
             keys_ready.wait()
         if kw_w is not None:
@@ -604,6 +596,7 @@ class Ml4IxQFused(OpWrapper):
             head_weight_scale,
             q_fp8_out,
             weights_out,
+            use_pdl=True if use_pdl is None else bool(use_pdl),
         )
         return True
 

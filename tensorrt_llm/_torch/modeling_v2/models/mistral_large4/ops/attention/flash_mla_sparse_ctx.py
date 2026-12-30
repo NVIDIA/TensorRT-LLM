@@ -1,8 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# MV2-EXCEPTION(kernel): family-level counterpart of
-# mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/attention/flash_mla_sparse_ctx.py shared
-# across SM103 TP and TEP; sm_107__tp retains its own copy to stay isolated.
 """Family-level TP sparse MLA context attention op selecting workspace prefill vs decode overflow."""
 
 from __future__ import annotations
@@ -61,6 +58,10 @@ class FlashMlaSparseCtx(OpWrapper):
             why="tp4 small context step routed to unpadded cute_dsl_ds_mla_sparse_decode",
             spec=dict(heads=16, contexts=((4096, 64), (2048, 64)), held=16384, direct_decode=True),
         ),
+        Cell(
+            why="tp16 overflow context step exceeding workspace (convert_req_index_to_global + decode)",
+            spec=dict(heads=4, contexts=((5000, 600),), held=4096),
+        ),
     )
 
     def __call__(
@@ -88,7 +89,7 @@ class FlashMlaSparseCtx(OpWrapper):
         # small-context crossover; direct paged-FP8 cute_dsl_ds_mla_sparse_decode or chunked
         # flash_mla_sparse_decode otherwise).
         if ctx.ws_buf is None:
-            if mla_decode is not None:
+            if mla_decode is not None and getattr(ctx, "direct_decode", True):
                 for lo, hi in ctx.sub_batches:
                     assert hi - lo <= _CTX_DECODE_ROWS, (lo, hi)
                     cute_dsl_ds_mla_sparse_decode(
@@ -180,11 +181,15 @@ class FlashMlaSparseCtx(OpWrapper):
         k = torch.cat((nope.to(torch.bfloat16).float(), rope), dim=1).view(
             rows, idx_topk, q_live.shape[-1]
         )
+        valid = sel_l >= 0
+        k_safe = torch.where(valid[:, :, None], k, 0.0)
         with true_fp32_matmul():
-            logits = (torch.matmul(q_live.float(), k.transpose(1, 2)) * softmax_scale).masked_fill(
-                ~(sel_l >= 0)[:, None, :], float("-inf")
-            )
-            out = torch.matmul(torch.softmax(logits, dim=-1), k[..., :_NOPE])
+            logits = (
+                torch.matmul(q_live.float(), k_safe.transpose(1, 2)) * softmax_scale
+            ).masked_fill(~valid[:, None, :], float("-inf"))
+            probs = torch.softmax(logits, dim=-1)
+            probs = torch.where(valid.any(dim=-1)[:, None, None], probs, 0.0)
+            out = torch.matmul(probs, k_safe[..., :_NOPE])
         return out.to(lat_out.dtype)
 
     def is_valid(

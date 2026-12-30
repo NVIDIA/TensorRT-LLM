@@ -12,9 +12,9 @@ import torch
 import triton
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.moe.moe_finalize import moe_finalize
 
 from ...kernels.comm import _moe_lamport_kernel as _k
-from ..moe.moe_finalize import moe_finalize
 from ._moe_workspace import MoeCommWorkspace
 
 #: The most ranks the kernel's row counts address.

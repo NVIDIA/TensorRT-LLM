@@ -18,7 +18,6 @@ import numpy as np
 import torch
 import triton
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _widen_softcap_kernel as _kernel,
@@ -27,7 +26,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
 #: The checkpoint's vocabulary and ``softmax_tanh_gating``.
 VOCAB_SIZE = 204800
 SOFTCAP = 30.0
-#: Columns per CTA and warp count tuned for SM107 (212 SMs).
+#: Columns per CTA and warp count for SM103/SM107 DEP logits.
 _BLOCK_V = 2048
 _NUM_WARPS = 4
 
@@ -41,7 +40,7 @@ class TritonWidenSoftcap(OpWrapper):
     ``tanhf``, bypassed for subnormal arguments where ``tanhf`` is the identity.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     note = """
     Offsets are int64: rows x cols may pass 2^31. ``cap`` is a Python float; ``is_valid`` refuses
     a zero, infinite or nan one, which the op takes and answers with zeros or nan.
@@ -66,11 +65,11 @@ class TritonWidenSoftcap(OpWrapper):
         ),
     )
 
-    def __call__(self, x: torch.Tensor, cap: float) -> torch.Tensor:
+    def __call__(self, x: torch.Tensor, cap: float, *, use_pdl: bool = True) -> torch.Tensor:
         rows, cols = x.shape
         out = x.new_empty((rows, cols), dtype=torch.float32)
         inv_cap = float(np.float32(1.0) / np.float32(cap))
-        pdl = get_env_enable_pdl()
+        pdl = bool(use_pdl)
         _kernel.softcap_gather_kernel[(rows, 1, triton.cdiv(cols, _BLOCK_V))](
             x,
             rows,
@@ -87,10 +86,12 @@ class TritonWidenSoftcap(OpWrapper):
         )
         return out
 
-    def reference(self, x: torch.Tensor, cap: float) -> torch.Tensor:
+    def reference(self, x: torch.Tensor, cap: float, *, use_pdl: bool = True) -> torch.Tensor:
+        del use_pdl
         return torch.tanh(x.float() / cap) * cap
 
-    def is_valid(self, x: torch.Tensor, cap: float) -> None:
+    def is_valid(self, x: torch.Tensor, cap: float, *, use_pdl: bool = True) -> None:
+        del use_pdl
         if x.dtype != torch.bfloat16 or x.dim() != 2 or not x.is_contiguous():
             raise ValueError(
                 f"triton_widen_softcap: x must be contiguous 2-D bf16, got {x.dtype} "

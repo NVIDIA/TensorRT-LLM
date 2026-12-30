@@ -1,8 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# MV2-EXCEPTION(kernel): identical to
-# ../../mistral_large_4_nvfp4__sm_107__tp/kernels/comm/_symm_logits_gather_kernel.py;
-# sm_103 and sm_107 targets are maintained independently so this copy stays separate.
 """The scatter of ``symm_logits_gather_softcap``: each rank's lm_head shard pushed into every
 rank's symmetric slot. The slot's widened, soft-capped read is the family's
 ``models/mistral_large4/kernels/_widen_softcap_kernel.softcap_gather_kernel``."""

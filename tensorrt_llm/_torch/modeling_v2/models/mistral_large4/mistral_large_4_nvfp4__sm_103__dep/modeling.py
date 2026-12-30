@@ -172,7 +172,10 @@ from ..common import _prefill_logits_budget as _shared_prefill_logits_budget
 from ..common import _step_common as _shared_step_common
 from ..deployment import check_deployment as _check_deployment
 from ..draft import DraftModel as _BaseDraftModel
+from ..ops.activation.triton_widen_softcap import triton_widen_softcap
+from ..ops.attention.flash_mla_sparse_ctx_dep import flash_mla_sparse_ctx
 from ..ops.attention.ssmax_q_absorb_rope import ssmax_q_absorb_rope
+from ..ops.comm.a2a_moe_combine import a2a_moe_combine
 from ..ops.gemm.ml4_bf16_fused_gemv import BF16_FUSED_MAX_TOKENS as _DEP_BF16_FUSED_BASE_MAX_ROWS
 from ..ops.gemm.ml4_bf16_fused_gemv import BF16_FUSED_WIDE_MAX_TOKENS as _DEP_BF16_FUSED_MAX_ROWS
 from ..ops.gemm.ml4_bf16_fused_gemv import (
@@ -181,21 +184,18 @@ from ..ops.gemm.ml4_bf16_fused_gemv import (
     precompile_ix_wk_wp,
     precompile_wkv_a_append,
 )
+from ..ops.moe.moe_finalize import moe_finalize
 from ..ops.quantization.fp8_dg_prologues import v_up_fp8_quantize_into
 from ..runtime_hooks import build_dep_runtime_hooks, build_ml4_copy_plan
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
 from .ops.activation.silu_and_mul_fp8_quantize import silu_and_mul_fp8_quantize
-from .ops.activation.triton_widen_softcap import triton_widen_softcap
-from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
 from .ops.comm._moe_workspace import _has_a2a, get_a2a, use_one_shot
-from .ops.comm.a2a_moe_combine import a2a_moe_combine
 from .ops.comm.lamport_moe_combine import lamport_moe_combine_sparse
 from .ops.comm.moe_combine import moe_combine, moe_combine_epilogue
 from .ops.comm.moe_dispatch import build_moe_comm_handle, moe_combine_payload, moe_dispatch
 from .ops.gemm.layer_norm_fp8_block_scale_linear import layer_norm_fp8_block_scale_linear
 from .ops.gemm.mla_v_up_fp8_block_scale_linear import mla_v_up_fp8_block_scale_linear
-from .ops.moe.moe_finalize import moe_finalize
 from .ops.moe.sm103_ultra_moe import Sm103UltraMoeExecutor, sm103_ultra_moe
 from .ops.norm.fused_add_rmsnorm_quantize import (
     fused_add_rmsnorm_bf16_fp8_quantize,

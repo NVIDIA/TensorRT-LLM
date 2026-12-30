@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""SM107 MoE finalize: each token's top-k expert outputs, read out of the expert runner's
+"""DEP MoE finalize: each token's top-k expert outputs, read out of the expert runner's
 permuted FC2 output and weighted, summed into its bf16 row. The same sum as the runner's own
 finalize kernel, launched as a Triton kernel that reads each row's indices and weights once."""
 
@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.moe._moe_finalize_kernel import moe_finalize_kernel, moe_finalize_row_kernel
@@ -37,20 +36,24 @@ class MoeFinalize(OpWrapper):
     Fusion boundary: replaces the runner's finalize kernel; the runner's GEMMs are untouched.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     CELLS: tuple[Cell, ...] = (
         Cell(
-            why="dep decode small-block path (rows < 512, BLOCK_H=1024), graph replay included",
+            why="dep decode small-block path (rows < 512, BLOCK_H=1024)",
             spec=dict(rows=(1, 64, 256), local_experts=16),
         ),
         Cell(
-            why="dep decode large-block path (rows >= 512, BLOCK_H=2048), graph replay included",
+            why="dep decode large-block path (rows >= 512, BLOCK_H=2048)",
             spec=dict(rows=(512, 1024), local_experts=16),
         ),
         Cell(
             why="dep prefill a2a skip_empty path (rows=4096, BLOCK_H=2048, skip_empty=True)",
             spec=dict(rows=(4096,), local_experts=16, skip_empty=True),
+        ),
+        Cell(
+            why="dep sparse skip_zero_rows path (rows=256, BLOCK_H=1024, skip_zero_rows=True)",
+            spec=dict(rows=(256,), local_experts=16, skip_zero_rows=True),
         ),
     )
 
@@ -63,7 +66,7 @@ class MoeFinalize(OpWrapper):
 
     Launch: one Triton program per token and ``BLOCK_H`` columns (1024 below 512 rows, 2048 from
     512 rows up) for ``skip_empty=False``, or one program per token looping ``BLOCK_H`` tiles for
-    ``skip_empty=True``; 4 warps, PDL controlled by ``TRTLLM_ENABLE_PDL``.
+    ``skip_empty=True``; 4 warps, PDL controlled by ``use_pdl``.
 
     Not certified: hidden widths not divisible by ``BLOCK_H``; NaN or infinite expert outputs.
     """
@@ -77,12 +80,13 @@ class MoeFinalize(OpWrapper):
         *,
         skip_zero_rows: bool = False,
         skip_empty: bool = False,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         rows, topk = idx.shape
         hidden = out.shape[1]
         if rows:
             block_h, warps = _launch_config(rows)
-            pdl = get_env_enable_pdl()
+            pdl = bool(use_pdl)
             if skip_empty:
                 moe_finalize_row_kernel[(rows,)](
                     permuted,
@@ -110,7 +114,7 @@ class MoeFinalize(OpWrapper):
                     TOPK=topk,
                     BLOCK_H=block_h,
                     USE_PDL=pdl,
-                    SKIP_ZERO_ROWS=skip_zero_rows,
+                    SKIP_EMPTY=bool(skip_zero_rows),
                     num_warps=warps,
                     launch_pdl=pdl,
                 )
@@ -125,8 +129,10 @@ class MoeFinalize(OpWrapper):
         *,
         skip_zero_rows: bool = False,
         skip_empty: bool = False,
+        use_pdl: bool = True,
     ) -> torch.Tensor:
         """The k-ordered fp32 sum of the weighted rows, rounded to bf16."""
+        del use_pdl
         hidden = out.shape[1]
         acc = torch.zeros(idx.shape[0], hidden, dtype=torch.float32, device=out.device)
         for k in range(idx.shape[1]):
@@ -149,8 +155,9 @@ class MoeFinalize(OpWrapper):
         *,
         skip_zero_rows: bool = False,
         skip_empty: bool = False,
+        use_pdl: bool = True,
     ) -> None:
-        del skip_zero_rows, skip_empty
+        del skip_zero_rows, skip_empty, use_pdl
         assert permuted.dtype == torch.bfloat16 and permuted.stride(1) == 1, (
             f"permuted must be bf16 with unit stride over hidden; got {permuted.dtype}, "
             f"strides {tuple(permuted.stride())}"

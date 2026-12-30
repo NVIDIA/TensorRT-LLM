@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CuTe DSL sparse-routed Lamport MoE dispatch kernel for SM103 DEP (W <= 16).
+"""CuTe DSL sparse-routed Lamport MoE dispatch kernel for SM103/SM107 DEP (W <= 16).
 
 Replaces broadcast-to-all-(W-1)-peers payload writes with sparse target-only payload routing:
 each local row is read once at full SM residency, its 16 B routing header (``ids``) is pushed
@@ -427,7 +427,7 @@ def payload_v4_for(hidden: int) -> tuple[int, int, int]:
 
 
 class LamportMoeSparseDispatchCuteKernel:
-    """Sparse-routed Lamport MoE dispatch kernel for SM103 DEP (topk=4, world <= 16)."""
+    """Sparse-routed Lamport MoE dispatch kernel for SM103/SM107 DEP (topk=4, world <= 16)."""
 
     def __init__(
         self,

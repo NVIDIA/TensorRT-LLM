@@ -22,7 +22,7 @@ and DEP ModelCores without cross-ModelCore imports or model-specific boolean fie
   speculative H2D/D2D copies into the in-graph early-copy pack with row-level
   ``changed_span`` tracking on DSA block tables.
 
-Invocation lifecycle: each SM103 ModelCore assigns ``self.runtime_hooks`` and
+Invocation lifecycle: each SM103 and SM107 ModelCore assigns ``self.runtime_hooks`` and
 ``self.copy_plan`` in ``__init__``; ``PyExecutor`` / ``DecoderRunner`` read them via
 ``runtime_hooks_of(model)`` and ``copy_plan_of(model)`` at KV-cache creation
 (``pyexecutor/_util.py``, ``engine/model_setup.py``), decoder runner init
@@ -1050,7 +1050,7 @@ def build_dep_runtime_hooks(
             ``allow_sparse_handoff=True`` (defaults ON for CUDA-graph GEN when an active
             sparse handoff depth is set, with ``TRTLLM_ML4_GEN_SPARSE_PREFETCH_FOLLOWERS=0``
             opt-out, and always kept ``False`` on dense/eager CTX).
-        perf_hooks: Enable SM103 perf hooks (``MistralLarge4PerfCacheManager``, GC freeze/disable,
+        perf_hooks: Enable perf hooks (``MistralLarge4PerfCacheManager``, GC freeze/disable,
             HBM-aware admission planner, and context chunk cost policy). Defaults to
             ``allow_sparse_handoff`` so callers without opt-in keep the base
             :class:`MistralLarge4CacheManager` profile.

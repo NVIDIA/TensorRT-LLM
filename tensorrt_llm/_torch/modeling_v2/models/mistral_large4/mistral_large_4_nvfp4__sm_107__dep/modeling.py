@@ -159,19 +159,20 @@ from ..common import _prefill_logits_budget as _shared_prefill_logits_budget
 from ..common import _step_common as _shared_step_common
 from ..deployment import check_deployment as _check_deployment
 from ..draft import DraftModel as _BaseDraftModel
+from ..ops.activation.triton_widen_softcap import triton_widen_softcap
+from ..ops.attention.flash_mla_sparse_ctx_dep import flash_mla_sparse_ctx
+from ..ops.comm.a2a_moe_combine import a2a_moe_combine
 from ..ops.gemm.low_m_cublas_mm import low_m_cublas_mm as cublas_mm
-from ..runtime_hooks import build_dep_runtime_hooks
+from ..ops.moe.moe_finalize import moe_finalize
+from ..runtime_hooks import build_dep_runtime_hooks, build_ml4_copy_plan
 from ..vision import VisionTower, _image_rows, _splice_image_rows
 from . import weights as _weights
 from .ops.activation.silu_and_mul_fp8_quantize import silu_and_mul_fp8_quantize
-from .ops.activation.triton_widen_softcap import triton_widen_softcap
-from .ops.attention.flash_mla_sparse_ctx import flash_mla_sparse_ctx
 from .ops.cache.sparse_meta_fused import (
     fused_remap_verify_slots_group,
     fused_select_sparse_history_units,
 )
 from .ops.comm._moe_workspace import use_one_shot
-from .ops.comm.a2a_moe_combine import a2a_moe_combine
 from .ops.comm.moe_combine import moe_combine, moe_combine_epilogue
 from .ops.comm.moe_dispatch import build_moe_comm_handle, moe_combine_payload, moe_dispatch
 from .ops.gemm.layer_norm_fp8_block_scale_linear import layer_norm_fp8_block_scale_linear
@@ -180,7 +181,6 @@ from .ops.gemm.mla_v_up_fp8_block_scale_linear import (
     mla_v_up_fp8_block_scale_linear,
     v_up_fp8_quantize_into,
 )
-from .ops.moe.moe_finalize import moe_finalize
 from .ops.norm.fused_add_rmsnorm_quantize import (
     fused_add_rmsnorm_bf16_fp8_quantize,
     fused_add_rmsnorm_fp8_fp4_quantize,
@@ -310,6 +310,7 @@ def _routed_experts(
                 routed_all[lo:hi],
                 skip_zero_rows=skip_zero_rows,
                 skip_empty=skip_empty,
+                use_pdl=core._use_pdl,
             )
             del permuted, idx
             continue
@@ -677,7 +678,7 @@ class MistralLarge4DepModelingV2(DecoderModel):
 
 def _capped_logits(shell, hidden: torch.Tensor) -> torch.Tensor:
     """Soft-capped fp32 full-vocabulary logits in one pass."""
-    return triton_widen_softcap(shell.lm_head(hidden), shell.softcap)
+    return triton_widen_softcap(shell.lm_head(hidden), shell.softcap, use_pdl=shell._use_pdl)
 
 
 def _dspark_block(
@@ -2425,11 +2426,21 @@ class ModelingV2MistralLarge4Nvfp4Sm107Dep(
             vocab_size=cfg.vocab_size,
         )
         self.softcap = float(cfg.softmax_tanh_gating)
+        self._use_pdl = get_env_enable_pdl()
         self.runtime_hooks = build_dep_runtime_hooks(
             model_config.mapping,
             use_cuda_graph=model_config.use_cuda_graph,
             enable_attention_dp=model_config.mapping.enable_attention_dp,
             perf_hooks=True,
+        )
+        self.copy_plan = build_ml4_copy_plan(
+            use_cuda_graph=model_config.use_cuda_graph,
+            max_batch_size=model_config.max_batch_size,
+            max_draft_len=(
+                getattr(model_config.spec_config, "max_draft_len", 0)
+                if model_config.spec_config is not None
+                else 0
+            ),
         )
         self._vision: Optional[VisionTower] = None
         vis = getattr(cfg, "vision_config", None)

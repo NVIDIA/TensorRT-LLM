@@ -14,13 +14,15 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducesca
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm import (
     flashinfer_fused_add_rmsnorm,
 )
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.comm.a2a_moe_combine import (
+    a2a_moe_combine,
+)
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.quantization.fp8_quantize_1x128_packed_ue8m0 import (  # noqa: E501
     fp8_quantize_1x128_packed_ue8m0,
 )
 
 from ..norm.fused_add_rmsnorm_quantize import add2_rmsnorm_fp8_quantize
 from ._moe_workspace import MoeCommHandle, get_a2a, use_one_shot
-from .a2a_moe_combine import a2a_moe_combine
 from .lamport_moe_combine import lamport_moe_combine
 
 _ML4_DEP4 = dict(world_size=4, hidden=6144, eps=1e-5, one_shot_max_rows=1024)

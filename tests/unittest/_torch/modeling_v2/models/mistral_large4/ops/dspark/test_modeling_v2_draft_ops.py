@@ -250,7 +250,7 @@ def test_markov_logits_cells(cell, certifying) -> None:  # noqa: F811
     assert torch.equal(refined, expected)
 
     # Fused BF16 softcap path matches standalone widen+softcap followed by markov_logits bitwise.
-    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_103__dep.ops.activation.triton_widen_softcap import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.activation.triton_widen_softcap import (  # noqa: E501
         triton_widen_softcap,
     )
 

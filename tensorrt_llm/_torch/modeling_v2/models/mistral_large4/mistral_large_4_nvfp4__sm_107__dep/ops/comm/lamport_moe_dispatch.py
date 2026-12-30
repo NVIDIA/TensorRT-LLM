@@ -30,7 +30,9 @@ _ROW_ALIGN = 8
 
 
 def _get_cute_sparse_dispatch():
-    from ...kernels.comm import _moe_lamport_sparse_dispatch_cute as _cute_k
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels.comm import (
+        _moe_lamport_sparse_dispatch_cute as _cute_k,
+    )
 
     return _cute_k
 
