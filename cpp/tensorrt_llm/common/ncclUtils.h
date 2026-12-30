@@ -86,6 +86,10 @@ void pushNcclGraphWarmup(int64_t owner);
 void pushNcclGraphCapture(int64_t owner);
 //! Restore the enclosing communication scope.
 void popNcclGraphCommOwner();
+//! Allow parent capture during bounded profiling whose replays complete before the graph is reset.
+void pushNcclGraphProfiling();
+//! Restore the enclosing profiling permission.
+void popNcclGraphProfiling();
 //! Retain every handle used by this owner's graphs through their last replay and reset.
 std::vector<std::shared_ptr<ncclComm_t>> leaseNcclGraphCommunicators(int64_t owner);
 //! Retire in canonical group order, retaining handles while graph or tensor leases exist.

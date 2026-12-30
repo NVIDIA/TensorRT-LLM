@@ -240,12 +240,12 @@ class PiecewiseRunner(object):
         elif isinstance(self.compile_time_num_tokens, int):
             runtime_num_of_token = self.compile_time_num_tokens
 
-        if (preparing_nccl_communicators() is not None
-                or torch.cuda.is_current_stream_capturing()
-                or runtime_num_of_token is None
+        if (runtime_num_of_token is None
                 or runtime_num_of_token not in self.entries
                 or not get_piecewise_cuda_graph_flag()
-                or not get_per_request_prefill_cuda_graph_flag()):
+                or not get_per_request_prefill_cuda_graph_flag()
+                or preparing_nccl_communicators() is not None
+                or torch.cuda.is_current_stream_capturing()):
             return self.default_callable(*args)
 
         if self.is_first_runner or self.is_last_runner:

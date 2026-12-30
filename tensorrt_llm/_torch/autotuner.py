@@ -43,6 +43,7 @@ from tensorrt_llm._torch.build_pool import (FAILED, REFUSED, Build, BuildPool,
                                             BuildStrategy)
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.modules.multi_stream_utils import no_eager_forks
+from tensorrt_llm._torch.nccl_utils import nccl_graph_profiling
 from tensorrt_llm._torch.nccl_window_graph import (
     abandon_nccl_window_graph_owner, nccl_window_allocation_suppressed,
     nccl_window_graph_capture, release_nccl_window_graph_owner)
@@ -2825,7 +2826,10 @@ class AutoTuner:
                 def elapsed_time():
                     return start_evt.elapsed_time(end_evt)
 
-            with graph_pool_lifetime() as graph_pool, torch.cuda.stream(stream):
+            profiling = nccl_graph_profiling(
+            ) if use_cuda_graph else contextlib.nullcontext()
+            with profiling, graph_pool_lifetime(
+            ) as graph_pool, torch.cuda.stream(stream):
                 if use_cuda_graph:
                     with nccl_window_graph_capture(graph, graph_pool):
                         for r in range(repeat):
@@ -2946,28 +2950,30 @@ class AutoTuner:
         graph = torch.cuda.CUDAGraph()
         graph_pool = torch.cuda.graph_pool_handle()
         torch.cuda.synchronize()
-        completed = False
-        try:
-            # Like every capture here: NCCL-window ownership, and no automatic GC until it ends.
-            with nccl_window_graph_capture(graph, graph_pool):
-                capture_stream = torch.cuda.current_stream()
-                for r in range(repeat):
-                    torch.amax(flush)
-                    record_global_timer(base + 16 * r, capture_stream)
-                    runner(input_tensor_batches[r % len(input_tensor_batches)],
-                           tactic=tactic,
-                           **kwargs)
-                    record_global_timer(base + 16 * r + 8, capture_stream)
-            for _ in range(2):
-                graph.replay()
-            torch.cuda.synchronize()
-            completed = True
-        finally:
-            graph.reset()
-            if completed:
-                release_nccl_window_graph_owner(graph_pool)
-            else:
-                abandon_nccl_window_graph_owner(graph_pool)
+        with nccl_graph_profiling():
+            completed = False
+            try:
+                # Like every capture here: NCCL-window ownership, and no automatic GC until it ends.
+                with nccl_window_graph_capture(graph, graph_pool):
+                    capture_stream = torch.cuda.current_stream()
+                    for r in range(repeat):
+                        torch.amax(flush)
+                        record_global_timer(base + 16 * r, capture_stream)
+                        runner(input_tensor_batches[r %
+                                                    len(input_tensor_batches)],
+                               tactic=tactic,
+                               **kwargs)
+                        record_global_timer(base + 16 * r + 8, capture_stream)
+                for _ in range(2):
+                    graph.replay()
+                torch.cuda.synchronize()
+                completed = True
+            finally:
+                graph.reset()
+                if completed:
+                    release_nccl_window_graph_owner(graph_pool)
+                else:
+                    abandon_nccl_window_graph_owner(graph_pool)
         times = (stamps[1::2] - stamps[0::2]).double() / 1e6
         return float(times.median().item())
 

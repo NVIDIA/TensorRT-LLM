@@ -21,6 +21,27 @@ def preparing_nccl_communicators() -> Optional["NcclGraphCommunicators"]:
     return _preparing_communicators.get()
 
 
+@contextlib.contextmanager
+def nccl_graph_profiling() -> Iterator[None]:
+    """Permit shared-parent capture for bounded, synchronized profiling only.
+
+    The caller must drain prior work before replay and complete every profiling
+    replay before returning to eager execution. Profiling graphs must be reset
+    within this scope; persistent serving graphs require communicator ownership.
+    This scope adds no synchronization, including on collective failure paths.
+    """
+    if not torch.ops.trtllm.nccl_graph_comm_isolation_enabled():
+        yield
+        return
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("NCCL graph profiling scope must begin outside CUDA capture")
+    torch.ops.trtllm.push_nccl_graph_profiling()
+    try:
+        yield
+    finally:
+        torch.ops.trtllm.pop_nccl_graph_profiling()
+
+
 class NcclGraphCommunicators:
     """Own isolated graph communicators; eager serving keeps using the parent.
 

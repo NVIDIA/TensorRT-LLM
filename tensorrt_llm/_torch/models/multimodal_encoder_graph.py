@@ -347,7 +347,7 @@ class MultimodalEncoderGraphRunner(Generic[_MetadataT]):
         input_specs: Mapping[str, EncoderGraphTensorSpec] | None = None,
         output_specs: Mapping[str, int] | None = None,
         io_adapter: EncoderGraphIOAdapter | None = None,
-        world_size: int = 1,
+        world_size: int,
     ) -> None:
         self._encoder_fn = encoder_fn
         self._nccl_graph_comms = NcclGraphCommunicators(enabled=world_size > 1)

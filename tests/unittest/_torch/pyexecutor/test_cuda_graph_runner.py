@@ -2014,6 +2014,7 @@ def test_capture_failure_rollback_in_encoder_and_breakable_runners(
         cuda_graph_runner_module, "piecewise_cuda_graph", lambda *_a: contextlib.nullcontext()
     )
     enc = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    enc._nccl_graph_comms = NcclGraphCommunicators(enabled=False)
     enc.feature_mode = False
     enc.is_warmup_only = False
     enc.WARMUP_STEPS = 0
@@ -2221,6 +2222,7 @@ def test_encoder_runner_clear_releases_private_and_pool_owned_buffers(
     from tensorrt_llm._torch import nccl_window_graph
 
     runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner._nccl_graph_comms = NcclGraphCommunicators(enabled=False)
     runner.memory_pool = (88, 1)
     runner.graphs = {}
     runner.graph_outputs = {}

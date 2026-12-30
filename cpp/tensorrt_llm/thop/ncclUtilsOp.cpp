@@ -48,12 +48,16 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
     m.def("push_nccl_graph_warmup", &pushNcclGraphWarmup);
     m.def("push_nccl_graph_capture", &pushNcclGraphCapture);
     m.def("pop_nccl_graph_comm_owner", &popNcclGraphCommOwner);
+    m.def("push_nccl_graph_profiling", &pushNcclGraphProfiling);
+    m.def("pop_nccl_graph_profiling", &popNcclGraphProfiling);
     m.def("release_nccl_graph_comm_owner", &releaseNcclGraphCommOwner);
 #else
     m.def("create_nccl_graph_comm_owner", []() -> int64_t { return 0; });
     m.def("push_nccl_graph_warmup", [](int64_t) {});
     m.def("push_nccl_graph_capture", [](int64_t) {});
     m.def("pop_nccl_graph_comm_owner", []() {});
+    m.def("push_nccl_graph_profiling", []() {});
+    m.def("pop_nccl_graph_profiling", []() {});
     m.def("release_nccl_graph_comm_owner", [](int64_t) { return true; });
 #endif
     m.def("lease_nccl_graph_communicators",

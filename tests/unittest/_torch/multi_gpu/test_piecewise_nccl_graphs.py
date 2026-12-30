@@ -18,8 +18,11 @@ import tensorrt_llm
 from tensorrt_llm._torch.compilation.backend import Backend
 from tensorrt_llm._torch.compilation.piecewise_optimizer import PiecewiseRunner
 from tensorrt_llm._torch.compilation.utils import capture_piecewise_cuda_graph
-from tensorrt_llm._torch.nccl_utils import NcclGraphCommunicators
-from tensorrt_llm._torch.nccl_window_graph import release_nccl_window_graph_owner
+from tensorrt_llm._torch.nccl_utils import NcclGraphCommunicators, nccl_graph_profiling
+from tensorrt_llm._torch.nccl_window_graph import (
+    nccl_window_graph_capture,
+    release_nccl_window_graph_owner,
+)
 from tensorrt_llm._torch.utils import (
     get_per_request_prefill_cuda_graph_flag,
     model_extra_attrs,
@@ -31,6 +34,55 @@ from tensorrt_llm.executor.mpi_session import create_mpi_pool_executor
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
 pytestmark = pytest.mark.threadleak(enabled=False)
+
+
+def _nccl_communicator_usage() -> tuple[int, int, int]:
+    import torch
+
+    labels, counts, sizes, unmeasured = torch.ops.trtllm.get_native_memory_usage(
+        torch.cuda.current_device()
+    )
+    index = labels.index("nccl_communicators")
+    return counts[index], sizes[index], unmeasured[index]
+
+
+def _check_unowned_capture_profiling(rank: int) -> None:
+    import torch
+
+    source = torch.full((4096,), rank + 1, device="cuda", dtype=torch.float32)
+
+    def reduce() -> torch.Tensor:
+        return torch.ops.trtllm.allreduce(
+            source, None, None, None, None, None, [0, 1], 0, 0, 1e-6, True
+        )[0]
+
+    assert bool(torch.all(reduce() == 3))
+    torch.cuda.synchronize()
+
+    def reject_unowned() -> None:
+        graph = torch.cuda.CUDAGraph()
+        pool = torch.cuda.graph_pool_handle()
+        try:
+            with pytest.raises(RuntimeError, match="requires a prepared graph communicator owner"):
+                with nccl_window_graph_capture(graph, pool):
+                    reduce()
+        finally:
+            graph.reset()
+
+    reject_unowned()
+    graph = torch.cuda.CUDAGraph()
+    pool = torch.cuda.graph_pool_handle()
+    with nccl_graph_profiling():
+        with nccl_window_graph_capture(graph, pool):
+            output = reduce()
+        try:
+            graph.replay()
+            torch.cuda.synchronize()
+            assert bool(torch.all(output == 3))
+        finally:
+            graph.reset()
+            release_nccl_window_graph_owner(pool)
+    reject_unowned()
 
 
 @torch.inference_mode()
@@ -45,6 +97,10 @@ def _run_piecewise_nccl(world_size: int, policy: str) -> int:
     assert torch.ops.trtllm.nccl_graph_comm_isolation_enabled() == isolated
     assert torch.ops.trtllm.nccl_graph_transition_sync_enabled() == (policy == "sync")
     assert world_size == 2
+    initial_usage = None
+    if isolated:
+        _check_unowned_capture_profiling(rank)
+        initial_usage = _nccl_communicator_usage()
     comms = NcclGraphCommunicators()
     pool = torch.cuda.graph_pool_handle()
 
@@ -104,6 +160,8 @@ def _run_piecewise_nccl(world_size: int, policy: str) -> int:
                 if initial_owner is None:
                     initial_owner = comms._owner
                 assert comms._owner == initial_owner
+                if initial_usage is not None:
+                    assert _nccl_communicator_usage()[0] == initial_usage[0] + 1
                 graph_keys = {}
                 for runner in runners:
                     for tokens in capture_tokens:
@@ -170,6 +228,8 @@ def _run_piecewise_nccl(world_size: int, policy: str) -> int:
             gc.collect()
             comms.release()
             assert comms._owner is None
+            if initial_usage is not None:
+                assert _nccl_communicator_usage() == initial_usage
     finally:
         set_per_request_prefill_cuda_graph_flag(previous_prefill)
     return rank

@@ -30,7 +30,14 @@ _ROOT = Path(__file__).resolve().parents[3]
 @pytest.fixture
 def runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state = SimpleNamespace(
-        events=[], device=0, retired=True, stack=[], policy="split", next_owner=7, capture_scopes=[]
+        events=[],
+        device=0,
+        retired=True,
+        stack=[],
+        policy="split",
+        next_owner=7,
+        capture_scopes=[],
+        capturing=False,
     )
 
     class Lease:
@@ -65,6 +72,7 @@ def runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         current_device=lambda: state.device,
         synchronize=lambda device: record("sync", device),
         empty_cache=lambda: record("empty_cache"),
+        is_current_stream_capturing=lambda: state.capturing,
     )
     ops = SimpleNamespace(
         nccl_graph_comm_isolation_enabled=lambda: state.policy == "split",
@@ -75,6 +83,8 @@ def runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         pop_nccl_graph_comm_owner=pop,
         lease_nccl_graph_communicators=lease,
         release_nccl_graph_comm_owner=retire,
+        push_nccl_graph_profiling=lambda: record("profile_push"),
+        pop_nccl_graph_profiling=lambda: record("profile_pop"),
     )
     state.torch = SimpleNamespace(cuda=cuda, ops=SimpleNamespace(trtllm=ops))
     spec = importlib.util.spec_from_file_location(
@@ -88,6 +98,35 @@ def runtime(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     state.module = module
     state.owner = module.NcclGraphCommunicators()
     return state
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_profiling_scope_restores_permission_without_waiting(
+    runtime: SimpleNamespace, fail: bool
+) -> None:
+    error = pytest.raises(ValueError, match="profile failed") if fail else contextlib.nullcontext()
+    with error:
+        with runtime.module.nccl_graph_profiling():
+            runtime.events.append(("profile",))
+            if fail:
+                raise ValueError("profile failed")
+    assert runtime.events == [("profile_push",), ("profile",), ("profile_pop",)]
+
+
+def test_profiling_scope_cannot_be_enabled_inside_capture(runtime: SimpleNamespace) -> None:
+    runtime.capturing = True
+    with pytest.raises(RuntimeError, match="outside CUDA capture"):
+        with runtime.module.nccl_graph_profiling():
+            pytest.fail("Must reject before profiling code runs")
+    assert runtime.events == []
+
+
+def test_auto_profiling_scope_does_not_query_cuda(runtime: SimpleNamespace) -> None:
+    runtime.policy = "auto"
+    runtime.torch.cuda.is_current_stream_capturing = lambda: pytest.fail("Unexpected CUDA query")
+    with runtime.module.nccl_graph_profiling():
+        pass
+    assert runtime.events == []
 
 
 def test_preparation_and_capture_restore_nested_scopes(runtime: SimpleNamespace) -> None:
@@ -630,6 +669,57 @@ def _capture_piece(runner: Any) -> Any:
     return runner.entries[1].cuda_graph
 
 
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "unknown_tokens",
+        "empty_buckets",
+        "missing_bucket",
+        "graphs_disabled",
+        "request_graphs_disabled",
+    ],
+)
+def test_piecewise_ineligible_calls_do_not_query_cuda(
+    runtime: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    runner = _piecewise_runner(runtime)
+    if reason == "unknown_tokens":
+        runner.compile_time_num_tokens = None
+    elif reason == "empty_buckets":
+        runner.entries.clear()
+    elif reason == "missing_bucket":
+        runner.compile_time_num_tokens = 2
+    elif reason == "graphs_disabled":
+        monkeypatch.setitem(
+            runner._call.__globals__, "get_piecewise_cuda_graph_flag", lambda: False
+        )
+    else:
+        monkeypatch.setitem(
+            runner._call.__globals__, "get_per_request_prefill_cuda_graph_flag", lambda: False
+        )
+
+    def unexpected_cuda_query() -> bool:
+        pytest.fail("Ineligible piecewise call queried CUDA capture state")
+
+    monkeypatch.setattr(runtime.torch.cuda, "is_current_stream_capturing", unexpected_cuda_query)
+    assert runner() == []
+    assert runtime.events == [("eager_body",)]
+
+
+def test_piecewise_eligible_call_checks_external_capture(runtime: SimpleNamespace) -> None:
+    runner = _piecewise_runner(runtime)
+    output = object()
+    runner.default_callable = lambda: output
+
+    def capturing() -> bool:
+        runtime.events.append(("capture_query",))
+        return True
+
+    runtime.torch.cuda.is_current_stream_capturing = capturing
+    assert runner() is output
+    assert runtime.events == [("capture_query",)]
+
+
 def test_piecewise_capture_owns_comms_and_eager_miss_is_async(runtime: SimpleNamespace) -> None:
     runner = _piecewise_runner(runtime)
     graph = _capture_piece(runner)
@@ -912,3 +1002,55 @@ def test_multimodal_encoder_world_size_controls_split_comms(
     assert runtime.stack == []
     assert sum(event[0] == "eager_body" for event in runtime.events) == 1
     assert sum(event[0] == "captured_body" for event in runtime.events) == 1
+
+
+@pytest.mark.parametrize(
+    "tp_size,attention_dp,expected", [(1, False, 1), (4, False, 4), (4, True, 1)]
+)
+def test_radio_builder_passes_encoder_collective_world_size(
+    tp_size: int, attention_dp: bool, expected: int
+) -> None:
+    source = _ROOT / "tensorrt_llm/_torch/models/modeling_radio.py"
+    cls = next(
+        n
+        for n in ast.parse(source.read_text()).body
+        if isinstance(n, ast.ClassDef) and n.name == "VisionTransformer"
+    )
+    method = next(
+        n
+        for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_build_blocks_graph_runner"
+    )
+    namespace: dict[str, Any] = {
+        "EncoderGraphTensorSpec": lambda **kwargs: kwargs,
+        "_VisionEncoderMetadataProvider": lambda model: model,
+        "MultimodalEncoderGraphRunner": lambda **kwargs: kwargs,
+    }
+    exec(
+        compile(
+            ast.Module(body=[method], type_ignores=[]),
+            str(source),
+            "exec",
+            flags=__future__.annotations.compiler_flag,
+        ),
+        namespace,
+    )
+    model = SimpleNamespace(
+        embed_dim=16,
+        model_config=SimpleNamespace(
+            torch_dtype="bf16",
+            mapping=SimpleNamespace(tp_size=tp_size, enable_attention_dp=attention_dp),
+        ),
+        _encoder_graph_fn=lambda: None,
+    )
+    result = namespace["_build_blocks_graph_runner"](model, object())
+    assert result["world_size"] == expected
+    assert result["encoder_fn"] is model._encoder_graph_fn
+
+
+def test_multimodal_encoder_requires_explicit_collective_world_size(
+    runtime: SimpleNamespace,
+) -> None:
+    runner = _multimodal_runner(runtime)
+    with pytest.raises(TypeError, match="world_size"):
+        type(runner)(encoder_fn=None, metadata_provider=None, config=None)

@@ -375,6 +375,7 @@ enum class GraphCommScope
 thread_local GraphCommScope sGraphCommScope = GraphCommScope::kWarmup;
 thread_local std::vector<GraphCommScope> sGraphCommScopeStack;
 thread_local GraphCommOwner* sGraphCommOwner = nullptr;
+thread_local int sGraphProfilingDepth = 0;
 thread_local int64_t sGraphCommOwnerId = -1;
 thread_local std::vector<std::pair<int64_t, GraphCommOwner*>> sGraphCommOwnerStack;
 
@@ -424,9 +425,22 @@ void popNcclGraphCommOwner()
 std::shared_ptr<ncclComm_t> const& getExecutionComm(
     std::shared_ptr<ncclComm_t> const& eagerComm, std::set<int> const& group, cudaStream_t stream, int minCtas)
 {
-    if (!sGraphCommOwner)
+    if (!sGraphCommOwner || sGraphCommScope == GraphCommScope::kWarmup)
     {
-        return eagerComm;
+        if (group.size() > 1 && common::getEnvNcclGraphPolicy() == common::NcclGraphPolicy::kSplit
+            && sGraphProfilingDepth == 0)
+        {
+            cudaStreamCaptureStatus status;
+            TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+            TLLM_CHECK_WITH_INFO(status == cudaStreamCaptureStatusNone,
+                "NCCL capture under the split policy requires a prepared graph communicator owner and an active "
+                "capture scope; "
+                "wrap graph warmup, capture, and lifetime with NcclGraphCommunicators");
+        }
+        if (!sGraphCommOwner)
+        {
+            return eagerComm;
+        }
     }
     if (sGraphCommScope == GraphCommScope::kCapture)
     {
@@ -438,6 +452,17 @@ std::shared_ptr<ncclComm_t> const& getExecutionComm(
         }
     }
     return sGraphCommOwner->resolve(eagerComm, group, stream, sGraphCommOwnerId, minCtas);
+}
+
+void pushNcclGraphProfiling()
+{
+    ++sGraphProfilingDepth;
+}
+
+void popNcclGraphProfiling()
+{
+    TLLM_CHECK_WITH_INFO(sGraphProfilingDepth > 0, "Unbalanced NCCL graph profiling scope");
+    --sGraphProfilingDepth;
 }
 
 bool releaseNcclGraphCommOwner(int64_t owner)
