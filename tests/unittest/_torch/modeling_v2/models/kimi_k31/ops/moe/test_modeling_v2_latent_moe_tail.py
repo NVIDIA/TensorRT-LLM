@@ -149,7 +149,7 @@ def _rank_cell(spec: dict, seed: int, mailbox: bool) -> dict:
     return dict(rank=rank, shape=tuple(out.shape), element_ulp=element, rms_ulp=rms)
 
 
-CELLS = sample_cells(k31_latent_moe_tail.CELLS, size_key="rows")[:2]
+CELLS = sample_cells([c for c in k31_latent_moe_tail.CELLS if c.spec["world"] == WORLD], size_key="rows")[:2]
 
 
 @pytest.mark.gpu4
@@ -163,7 +163,9 @@ def test_certified_cells(cell, mpi_pool_executor) -> None:
         assert r["element_ulp"] <= ELEMENT_ULP and r["rms_ulp"] <= RMS_ULP, r
 
 
-MAILBOX_CELLS = sample_cells(k31_latent_moe_tail_to_mailbox.CELLS, size_key="rows")[:2]
+MAILBOX_CELLS = sample_cells(
+    [c for c in k31_latent_moe_tail_to_mailbox.CELLS if c.spec["world"] == WORLD], size_key="rows"
+)[:2]
 
 
 @pytest.mark.gpu4

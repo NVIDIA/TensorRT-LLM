@@ -7,10 +7,10 @@
 # https://github.com/vllm-project/vllm/blob/dc2137cd398462c0b1bc5367aeb8d0c56c7ef007/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py
 """One-kernel Kimi K3 latent-MoE tail for up to 8 tokens at TP8 (the "wave" tail, after vLLM's
 ``WaveMoeTail``). Behind routed experts that publish, the kernel takes up to ``MAX_GROUPS`` 8-token
-groups; ``latent_moe_tail`` builds it for one group (8 tokens).
+groups; ``moe_tail_latent`` builds it for one group (8 tokens).
 
 One launch of 112 CTAs (seven 16-CTA clusters, one CTA per SM, 256 threads) replaces the
-collective and the up-projection of ``latent_moe_tail`` and their flags protocol:
+collective and the up-projection of ``moe_tail_latent`` and their flags protocol:
 
 * at entry every thread loads its fragment of the rank's up-projection shard ``[896, 3584]``
   into registers (cluster ``c`` owns output rows ``128 c ..``, CTA ``q`` the latent columns
@@ -73,7 +73,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .primitives import (
+from .moe_tail_primitives import (
     NUM_LAMPORT_BUFFERS,
     finalize_top16_bf16,
     fragment_is_dirty,
@@ -88,6 +88,7 @@ from .primitives import (
     to_cute,
     to_cute_dynamic_m,
 )
+from .moe_tail_routed_output import PublishedRoutedOutput
 
 TP = 8
 LATENT, HIDDEN = 3584, 7168
@@ -900,9 +901,13 @@ class WaveTail:
     def __call__(self, routed, shared, gamma, up_shard) -> None:
         """Launch for ``routed`` (an ``UnfinalizedRoutedOutput``) and this rank's shared-expert
         partial ``[M, 7168]``; the output lands in the mailbox rows ``[0, M)`` on every rank.
-        ``routed.published``: the experts multicast the latent fragment (:meth:`publish_dest`)."""
+        A ``PublishedRoutedOutput``: the experts multicast the latent fragment (:meth:`publish_dest`)."""
         m = routed.expanded_idx_to_permuted_idx.shape[0]
-        compiled = self._compiled_published if routed.published else self._compiled
+        compiled = (
+            self._compiled_published
+            if isinstance(routed, PublishedRoutedOutput)
+            else self._compiled
+        )
         compiled[m](
             *self._args(
                 routed.gemm2_permuted,

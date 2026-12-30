@@ -54,11 +54,16 @@ holds the Lamport sentinel ``0x80000000``. A sender never stores that word (``-0
 a ``-0`` maximum are sent as ``+0``), a reader polls a cell until none of its words is the
 sentinel and puts the sentinels back once it has read it. Nothing else is exchanged, so a merge
 does not depend on the order in which the peers' stores arrive. A cell is never polled before it
-is complete and re-armed while a later call's store to it is in flight: the caller gives
-consecutive calls different ``slot`` values (see :class:`K31HelixValue`), a rank can only push
-call ``n + 2`` once its own call ``n + 1`` has completed, that needs every peer's statistics of
-call ``n + 1``, and a peer pushes those after its ``griddepcontrol.wait``, i.e. after its call
-``n`` has completed, re-arm included.
+is complete and re-armed while a later call's store to it is in flight: consecutive calls take
+different slots (the rotation below), a rank can only push call ``n + 2`` once its own call
+``n + 1`` has completed, that needs every peer's statistics of call ``n + 1``, and a peer pushes
+those after its ``griddepcontrol.wait``, i.e. after its call ``n`` has completed, re-arm included.
+
+Slot rotation: the rotation lives on the device, in a state word of each rank's workspace. Every
+CTA reads it after its ``griddepcontrol.wait`` (the last launch has completed then) and takes the
+slot after the last one; the CTA that completes the count of reads stores that slot. Every rank
+makes the same sequence of launches, so the ranks agree on each slot without the host, and a
+CUDA graph replay rotates the slots as an eager call does.
 
 Progress: a merging CTA spins while it waits, for other ranks' pushes (they run on their GPUs)
 and for its own rank's, which every CTA of this grid stores before it merges (with
@@ -220,6 +225,69 @@ def _ld_u32(addr, *, loc=None, ip=None):
     return Int32(
         _asm(
             T.i32(), [_lv(addr, loc=loc, ip=ip)], "ld.global.u32 $0, [$1];", "=r,l", loc=loc, ip=ip
+        )
+    )
+
+
+@dsl_user_op
+def _ld_relaxed_u32(addr, *, loc=None, ip=None):
+    """A word of the rotation state, read at GPU scope."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_lv(addr, loc=loc, ip=ip)],
+            "ld.relaxed.gpu.global.b32 $0, [$1];",
+            "=r,l",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_relaxed_u32(addr, value, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_lv(addr, loc=loc, ip=ip), _iv(value, loc=loc, ip=ip)],
+        "st.relaxed.gpu.global.b32 [$0], $1;",
+        "l,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _atom_add_acq_rel_u32(addr, value, *, loc=None, ip=None):
+    """``atomicAdd`` at GPU scope with acquire-release order; returns the old value."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [_lv(addr, loc=loc, ip=ip), _iv(value, loc=loc, ip=ip)],
+            "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
+            "=r,l,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _sts_u32(addr, value, *, loc=None, ip=None):
+    _asm(
+        None,
+        [_iv(addr, loc=loc, ip=ip), _iv(value, loc=loc, ip=ip)],
+        "st.shared.b32 [$0], $1;",
+        "r,r",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _lds_u32(addr, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(), [_iv(addr, loc=loc, ip=ip)], "ld.shared.b32 $0, [$1];", "=r,r", loc=loc, ip=ip
         )
     )
 
@@ -412,7 +480,8 @@ class K31HelixValueKernel:
     ``world`` ranks, ``heads`` heads per rank before the exchange (``heads / world`` owned).
     ``has_gate``: multiply by the sigmoid of the gate logits. ``do_push`` / ``do_merge``: only for
     a stand-in of the group on one GPU (a merge that spins there keeps the kernels it waits for
-    from running): a launch that only pushes, or only merges what has been pushed.
+    from running): a launch that only pushes and takes the next slot, or one that only merges
+    what has been pushed, in the slot of the rank's last push (see :meth:`take_slot`).
     ``dedicated_pushers`` (a launch that pushes and merges, with at least two layers of CTAs):
     layer 0 only merges and the layers above it share the whole push (see the module docstring);
     the values are the same.
@@ -455,10 +524,10 @@ class K31HelixValueKernel:
         out_addr: Int64,
         buf_addr: Int64,
         peers_addr: Int64,
+        state_addr: Int64,
         rank: Int32,
         m: Int32,
         rows_max: Int32,
-        slot: Int32,
         tiles: Int32,
         pushers: Int32,
         stream: cuda.CUstream,
@@ -468,6 +537,8 @@ class K31HelixValueKernel:
             # The merged latents of the tile's 16 rows, and their source weights.
             latent: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, ROWS * PITCH], 16]
             scales: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, ROWS * MAX_WORLD], 16]
+            # The launch's slot, as thread 0 read it from the rotation state.
+            slot: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
 
         self.shared_storage = SharedStorage
         self.kernel(
@@ -482,10 +553,10 @@ class K31HelixValueKernel:
             out_addr,
             buf_addr,
             peers_addr,
+            state_addr,
             rank,
             m,
             rows_max,
-            slot,
             tiles,
             pushers,
         ).launch(
@@ -510,10 +581,10 @@ class K31HelixValueKernel:
         out_addr: Int64,  # bf16 [m, owned * 128]
         buf_addr: Int64,  # this rank's receive buffer
         peers_addr: Int64,  # int64 [world]: every rank's receive buffer in this rank's mapping
+        state_addr: Int64,  # int32 [2]: slot of this rank's last exchange, CTAs that read it
         rank: Int32,
         m: Int32,
         rows_max: Int32,
-        slot: Int32,
         tiles: Int32,
         pushers: Int32,
     ):
@@ -522,6 +593,8 @@ class K31HelixValueKernel:
         storage = utils.SmemAllocator().allocate(self.shared_storage)
         latent = storage.latent.data_ptr().toint()
         scales = storage.scales.data_ptr().toint()
+        cell = storage.slot.data_ptr().toint()
+        ctas = tiles * pushers * self.owned
         threads = tiles * pushers * (self.owned * THREADS)
         me = ((pz * tiles + ty) * self.owned + hx) * THREADS + tid
         if cutlass.const_expr(self.dedicated_pushers):
@@ -542,12 +615,14 @@ class K31HelixValueKernel:
                     out_addr,
                     buf_addr,
                     peers_addr,
+                    state_addr,
                     rank,
                     m,
                     rows_max,
-                    slot,
                     latent,
                     scales,
+                    cell,
+                    ctas,
                     me,
                     threads,
                 )
@@ -559,10 +634,12 @@ class K31HelixValueKernel:
                     s_stride,
                     z_addr,
                     peers_addr,
+                    state_addr,
                     rank,
                     m,
                     rows_max,
-                    slot,
+                    cell,
+                    ctas,
                     me,
                     threads,
                 )
@@ -574,13 +651,44 @@ class K31HelixValueKernel:
                 s_stride,
                 z_addr,
                 peers_addr,
+                state_addr,
                 rank,
                 m,
                 rows_max,
-                slot,
+                cell,
+                ctas,
                 me,
                 threads,
             )
+
+    @cute.jit
+    def take_slot(self, state_addr: Int64, cell: Int32, ctas: Int32):
+        """The slot of this launch, from the rank's rotation state ``(slot of the last exchange, CTAs
+        that have read it)``; called by every thread of every CTA after the grid-dependency wait.
+
+        Thread 0 reads the state and hands the slot to its CTA through shared memory. A launch that
+        pushes starts an exchange: it takes the slot after the last one and counts its CTAs' reads;
+        the CTA whose read completes the count stores the new slot and clears the count. A launch
+        that only merges completes the exchange the same rank's push-only launch started: it takes
+        that launch's slot and changes nothing."""
+        tid, _, _ = cute.arch.thread_idx()
+        if tid == 0:
+            last = _ld_relaxed_u32(state_addr)
+            if cutlass.const_expr(self.do_push):
+                _sts_u32(cell, (last + 1) % SLOTS)
+            else:
+                _sts_u32(cell, last)
+        _bar_sync()
+        slot = _lds_u32(cell)
+        if cutlass.const_expr(self.do_push):
+            if tid == 0:
+                # Release: this CTA's read comes before its count. Acquire: the CTA that completes the
+                # count sees every read before it stores the new slot.
+                seen = _atom_add_acq_rel_u32(state_addr + Int64(4), Int32(1))
+                if seen == ctas - 1:
+                    _st_relaxed_u32(state_addr + Int64(4), Int32(0))
+                    _st_relaxed_u32(state_addr, slot)
+        return slot
 
     @cute.jit
     def pushing_cta(
@@ -591,16 +699,19 @@ class K31HelixValueKernel:
         s_stride: Int32,
         z_addr: Int64,
         peers_addr: Int64,
+        state_addr: Int64,
         rank: Int32,
         m: Int32,
         rows_max: Int32,
-        slot: Int32,
+        cell: Int32,
+        ctas: Int32,
         me: Int32,
         threads: Int32,
     ):
         if cutlass.const_expr(self.use_pdl):
             griddepcontrol_wait()
             griddepcontrol_launch_dependents()
+        slot = self.take_slot(state_addr, cell, ctas)
         self.push(
             x_addr,
             x_stride,
@@ -630,12 +741,14 @@ class K31HelixValueKernel:
         out_addr: Int64,
         buf_addr: Int64,
         peers_addr: Int64,
+        state_addr: Int64,
         rank: Int32,
         m: Int32,
         rows_max: Int32,
-        slot: Int32,
         latent: Int32,
         scales: Int32,
+        cell: Int32,
+        ctas: Int32,
         me: Int32,
         threads: Int32,
     ):
@@ -652,6 +765,7 @@ class K31HelixValueKernel:
         if cutlass.const_expr(self.use_pdl):
             griddepcontrol_wait()
             griddepcontrol_launch_dependents()
+        slot = self.take_slot(state_addr, cell, ctas)
         if cutlass.const_expr(self.do_push and not self.dedicated_pushers):
             self.push(
                 x_addr,
@@ -914,10 +1028,10 @@ def _compiled(
         a,
         a,
         a,
+        a,
         Int32(0),
         Int32(1),
         Int32(1),
-        Int32(0),
         Int32(1),
         Int32(1),
         _stream(),
@@ -950,10 +1064,13 @@ class K31HelixValue:
 
     Every 32-bit word this rank has not received holds the sentinel (:meth:`arm` writes them all).
 
-    ``slot`` of a call: consecutive calls of the group must differ in it, and a slot must not be
-    used again before the call after the next one (two alternating slots do; a third one covers a
-    sequence that wraps around with an odd length, see :func:`layer_slot`; :meth:`next_slot`
-    hands them out).
+    ``state`` (int32 ``[2]``, on the device) holds the slot of this rank's last exchange and the
+    count of the current launch's CTAs that have read it. A launch that pushes takes the next slot.
+    It advances the state once all its CTAs have read it (:meth:`K31HelixValueKernel.take_slot`).
+    So two consecutive exchanges never share a slot, and the host passes nothing that depends on
+    the call sequence: a CUDA graph replay rotates the slots as an eager step does. Every rank of
+    the group makes the same sequence of launches, so the ranks agree on each slot. Any number of
+    layer stacks can share the workspace, in any order, with any number of exchanges per step.
 
     ``dedicated_pushers``: push-only CTAs for the whole push of a launch that has the SMs for a
     layer of them more (see :class:`K31HelixValueKernel`); a rank's own choice, the values and
@@ -1003,9 +1120,8 @@ class K31HelixValue:
         self.sms = _sm_count(self.device.index or 0)
         # Rows a launch serves: at most one merging CTA per SM.
         self.rows_served = min(rows_max, rows_per_launch(self.device, self.world, heads))
-        # The slot and the caller's position of the last exchange :meth:`next_slot` handed out.
-        self.last_slot = None
-        self.last_position = None
+        # (slot of the last exchange, CTAs of the current launch that have read it).
+        self.state = torch.tensor([SLOTS - 1, 0], dtype=torch.int32, device=self.device)
         if compile_all:
             for has_gate in (False, True):
                 _compiled(self.world, heads, self.pdl, has_gate, True, True, False)
@@ -1017,31 +1133,11 @@ class K31HelixValue:
         cells = SLOTS * rows_max * (heads // world) * world
         return cells * (LATENT_BYTES + STATS_BYTES)
 
-    def next_slot(self, position: int) -> Optional[int]:
-        """The slot of the next exchange, for a caller whose exchanges of a step come at increasing
-        ``position`` (a layer index): slot 2 for the first exchange of a step (a position not
-        after the last one's), then 1 and 0 in turn, i.e. :func:`layer_slot` of its place in the
-        step. ``None``, with nothing recorded, where that would repeat the last exchange's slot
-        (a step that holds one exchange).
-
-        For one stack of layers (one model) whose layers all take part in a step or none does.
-        A CUDA graph keeps the slots that were handed out while it was captured, and its replays
-        do not come through here: with one stack every captured step holds the step's whole
-        sequence, so a replayed step ends where a recorded one does and the two integers kept
-        here stay valid. Two stacks on one workspace would break that (a graph of one could hold
-        a sequence that starts where the other one stopped), so the caller keeps a workspace per
-        model."""
-        first = self.last_position is None or position <= self.last_position
-        slot = 2 if first else (0 if self.last_slot == 1 else 1)
-        if slot == self.last_slot:
-            return None
-        self.last_slot, self.last_position = slot, position
-        return slot
-
     def arm(self) -> None:
         """Mark every cell of this rank's receive buffer as not received (before any peer pushes
-        into it)."""
+        into it) and restart the slot rotation. Every rank of the group arms at the same point."""
         self.words.fill_(SENTINEL)
+        self.state.copy_(torch.tensor([SLOTS - 1, 0], dtype=torch.int32))
 
     def armed(self) -> bool:
         """Whether every cell of this rank's receive buffer is back to not received (synchronizes)."""
@@ -1113,7 +1209,6 @@ class K31HelixValue:
         zero_rows: Optional[torch.Tensor],
         gate: Optional[torch.Tensor],
         v_weight: torch.Tensor,
-        slot: int,
         *,
         out: Optional[torch.Tensor] = None,
         do_push: bool = True,
@@ -1128,9 +1223,12 @@ class K31HelixValue:
         ``None``) the rows this rank contributes nothing to, ``gate`` (``[rows, heads / W * 128]``,
         rows of contiguous columns, or ``None``) the logits of the sigmoid output gate and
         ``v_weight`` ``[heads / W, 128, 512]`` the V weight of this rank's heads. Every rank of
-        the group launches it for the same step with the same ``slot``."""
+        the group makes the same sequence of launches; the slot of each comes from ``state``.
+
+        ``do_push`` / ``do_merge`` (a stand-in of the group on one GPU): a push-only launch starts
+        an exchange and takes its slot; a merge-only launch completes the exchange that this rank's
+        last push-only launch started."""
         assert self.serves(partial_o, softmax_stats, zero_rows, gate, v_weight)
-        assert 0 <= slot < SLOTS
         rows = partial_o.shape[0]
         if do_merge and out is None:
             out = torch.empty((rows, self.owned * VALUE), dtype=torch.bfloat16, device=self.device)
@@ -1155,23 +1253,15 @@ class K31HelixValue:
             Int64(out.data_ptr() if do_merge else 0),
             Int64(self.base),
             Int64(self.peers.data_ptr()),
+            Int64(self.state.data_ptr()),
             Int32(self.rank),
             Int32(rows),
             Int32(self.rows_max),
-            Int32(slot),
             Int32(tiles),
             Int32(pushers),
             _stream(self.device),
         )
         return out
-
-
-def layer_slot(index: int) -> int:
-    """The slot of the ``index``-th exchange of a step whose exchanges repeat every step: the
-    first one takes slot 2, the others alternate between 1 and 0, so that two consecutive
-    exchanges differ for any number of exchanges per step of at least two, the step boundary
-    included."""
-    return 2 if index == 0 else index % 2
 
 
 def rows_per_launch(device: torch.device, world: int, heads: int) -> int:

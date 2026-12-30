@@ -38,7 +38,7 @@ one CTA per SM (``num_tiles`` read on the device, so the launch is CUDA-graph sa
 
 ``publish`` (FC2): the grid also does the top-16 weighted sum of its rows and
 multicasts this rank's latent fragment into the one-kernel MoE tail's mailbox
-(``kimi_k3_moe_tail.wave_tail``), so the tail needs neither a wait on this grid nor the rows. The
+(``moe_tail_wave``), so the tail needs neither a wait on this grid nor the rows. The
 output buffer holds the Lamport marker (0x80000000 words) between launches and the epilogue never
 stores a BF16 -0 (it stores +0), so a stored word cannot equal the marker. Once a CTA's units are
 done, each of its epilogue warps takes one 64-column line of one token (line ``4 * CTA + warp``:

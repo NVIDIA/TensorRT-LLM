@@ -18,7 +18,7 @@ from ...kernels.moe.moe_tail_latent import (  # noqa: F401
     fused_tail_max_tokens,
     fused_tail_twoshot_only_rows,
 )
-from ...kernels.moe.moe_tail_routed_output import UnfinalizedRoutedOutput
+from ...kernels.moe.moe_tail_routed_output import PublishedRoutedOutput, UnfinalizedRoutedOutput
 
 #: Kimi K3.1's hidden size, routed latent width and RMSNorm epsilon.
 HIDDEN = 7168
@@ -28,13 +28,21 @@ EPS = 1e-5
 
 def _cell(world: int, rows: int, why: str, **extra) -> Cell:
     """``fold``: the routed partial is the routed experts' ``UnfinalizedRoutedOutput``; ``shared_pushed``:
-    :data:`k31_latent_moe_tail_push_shared` stored the shared rows ahead."""
+    :data:`k31_latent_moe_tail_push_shared` stored the shared rows ahead; ``wave``: the tail is built with
+    ``wave=True`` (the one-kernel tail serves the call); ``published``: the routed partial is the
+    ``PublishedRoutedOutput`` of :data:`k31_published_routed_experts`."""
     return Cell(why=why, spec=dict(world=world, rows=rows, eps=EPS, **extra))
 
 
 def _finalized(routed_partial: torch.Tensor | UnfinalizedRoutedOutput) -> torch.Tensor:
     """A rank's routed partial ``[M, 3584]``: an ``UnfinalizedRoutedOutput`` as its top-k weighted sum over the slots
-    this rank owns (FP32 in slot order, rounded once to BF16: the finalize the tail folds), a tensor as it is."""
+    this rank owns (FP32 in slot order, rounded once to BF16: the finalize the tail folds), a tensor as it is.
+    A ``PublishedRoutedOutput`` has no partial to read back: pass the fragment of
+    ``k31_published_routed_experts.reference`` instead."""
+    if isinstance(routed_partial, PublishedRoutedOutput):
+        raise TypeError(
+            "a published routed partial is the fragment k31_published_routed_experts.reference gives"
+        )
     if not isinstance(routed_partial, UnfinalizedRoutedOutput):
         return routed_partial
     rows, weights, slots = routed_partial
@@ -74,6 +82,11 @@ class K31LatentMoeTail(OpWrapper):
     BF16, the (token, slot) -> row map ``[M, 16]`` int32, negative for slots another rank owns); the collective
     forms the sum while it loads the row. ``shared_pushed``: :data:`k31_latent_moe_tail_push_shared`
     already stored this call's shared rows.
+
+    A ``wave=True`` tail at TP 8 serves unfinalized calls of up to 8 rows with one kernel
+    (``moe_tail_wave``). Those calls may also take the ``PublishedRoutedOutput`` of
+    :data:`k31_published_routed_experts`, whose shared rows went first through
+    :data:`k31_latent_moe_tail_push_shared`.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -94,6 +107,19 @@ class K31LatentMoeTail(OpWrapper):
             4, 72, "folded top-k sum: TEP16 B12 verify (72 rows), two-shot collective", fold=True
         ),
         _cell(4, 128, "folded top-k sum: TP4 / TP8 dispatch limit (128 rows)", fold=True),
+        # helix8 (TP 8 over two trays, SM103): the one-kernel tail serves the steps of up to 8 rows.
+        *(
+            _cell(8, rows, f"one-kernel tail: {rows} rows{why}", fold=True, wave=True, **extra)
+            for rows, why, extra in (
+                (1, ", folded top-k sum", {}),
+                (6, ", one request at draft length 5, folded top-k sum", {}),
+                (8, ", folded top-k sum", {}),
+                (1, ", published routed experts", {"published": True}),
+                (6, ", one request at draft length 5, published routed experts", {"published": True}),
+                (8, ", published routed experts", {"published": True}),
+            )
+        ),
+        _cell(8, 9, "wave tail built: 9 rows keep the collective and the up projection", fold=True, wave=True),
         # Under CUDA-graph capture the shared expert's stream pushes the shared rows of two-shot calls ahead.
         _cell(
             4,
@@ -116,7 +142,8 @@ class K31LatentMoeTail(OpWrapper):
     at TP 16 (one-shot collective up to 16 rows, two-shot above), 32 at TP 32 (one-shot only),
     128 at TP 4 / 8 (one-shot up to 32); at TP 32 a second instance (`twoshot_only=True`) takes
     33..384 rows with the two-shot collective, bitwise to the target's unfused path at those rows;
-    `tail.can_run(rows)` says whether a row count is served.
+    `tail.can_run(rows)` says whether a row count is served. A `wave=True` tail at TP 8 on SM103
+    (helix8, two trays) serves folded calls of up to 8 rows with one kernel; its cells are world 8.
     Attention TP only (every rank holds the same rows). One call at a time per group: the
     workspace is a set of Lamport buffers in one MNNVL multicast allocation, rotated per call, so
     every rank of the group must make the same sequence of calls (as the model's layers do).
@@ -212,6 +239,10 @@ class K31LatentMoeTail(OpWrapper):
         assert tail.can_run(m) or 1 <= m <= tail.max_num_tokens, (
             f"rows must be in [1, {tail.max_num_tokens}]"
         )
+        if isinstance(routed_partial, PublishedRoutedOutput):
+            assert tail.publish_dest(m) is not None, (
+                "a published routed output needs a wave=True tail that takes its rows"
+            )
 
 
 k31_latent_moe_tail = K31LatentMoeTail()
@@ -243,6 +274,15 @@ class K31LatentMoeTailToMailbox(OpWrapper):
             shared_pushed=True,
         ),
         _cell(4, 128, "mailbox: TP4 / TP8 dispatch limit (128 rows), folded", fold=True),
+        _cell(8, 1, "mailbox: helix8 one-kernel tail, one row, folded", fold=True, wave=True),
+        _cell(
+            8,
+            6,
+            "mailbox: helix8 one-kernel tail, one request at draft length 5, published",
+            fold=True,
+            wave=True,
+            published=True,
+        ),
     )
     note = K31LatentMoeTail.note
 
@@ -335,14 +375,17 @@ class K31LatentMoeTailPushShared(OpWrapper):
 
     Dispatches ``tail.reduce_shared_ahead`` for eligible one-shot TP16 verification steps
     (``tail.can_reduce_shared_ahead(M)``) and ``tail.push_shared`` for eligible two-shot steps
-    (``tail.pushes_shared_early(M)``). The same stores and sums as the combined call, so the same bits."""
+    (``tail.pushes_shared_early(M)``). The same stores and sums as the combined call, so the same bits.
+    With ``published``, the step's routed experts publish (:data:`k31_published_routed_experts`): the rows go
+    to the one-kernel tail (``tail.push_published_shared``), and the tail call takes the
+    ``PublishedRoutedOutput`` instead of ``shared_pushed``."""
 
     ARCHS = frozenset({Arch.SM_103})
     # The calls whose shared rows the target pushes or reduces ahead.
     CELLS: tuple[Cell, ...] = tuple(
         c
         for c in (*K31LatentMoeTail.CELLS, *K31LatentMoeTailToMailbox.CELLS)
-        if c.spec.get("shared_pushed")
+        if c.spec.get("shared_pushed") or c.spec.get("published")
     )
     note = """
     Only for calls where `tail.can_reduce_shared_ahead(M)` (one-shot TP16 M=8) or
@@ -350,24 +393,31 @@ class K31LatentMoeTailPushShared(OpWrapper):
     only, overlapping the routed experts while keeping peer-polling collectives strictly ordered.
     """
 
-    def __call__(self, shared_partial: torch.Tensor, tail) -> None:
-        if tail.can_reduce_shared_ahead(shared_partial.shape[0]):
+    def __call__(self, shared_partial: torch.Tensor, tail, published: bool = False) -> None:
+        if published:
+            tail.push_published_shared(shared_partial)
+        elif tail.can_reduce_shared_ahead(shared_partial.shape[0]):
             tail.reduce_shared_ahead(shared_partial)
         else:
             tail.push_shared(shared_partial)
 
-    def reference(self, shared_partial: torch.Tensor, tail) -> None:
+    def reference(self, shared_partial: torch.Tensor, tail, published: bool = False) -> None:
         """Nothing returned: the stored/reduced rows show in the next call's output, which
         :meth:`K31LatentMoeTail.reference` states."""
         return None
 
-    def is_valid(self, shared_partial: torch.Tensor, tail) -> None:
+    def is_valid(self, shared_partial: torch.Tensor, tail, published: bool = False) -> None:
         assert shared_partial.dim() == 2 and shared_partial.shape[1] == HIDDEN, "shared [M, 7168]"
         assert shared_partial.dtype == torch.bfloat16 and shared_partial.is_cuda, "BF16 CUDA tensor"
         assert shared_partial.is_contiguous() and shared_partial.data_ptr() % 16 == 0, (
             "contiguous 16-byte aligned BF16 shared partial"
         )
         m = shared_partial.shape[0]
+        if published:
+            assert tail.publish_dest(m) is not None, (
+                f"no one-kernel tail takes a published step of M={m}"
+            )
+            return
         assert tail.can_reduce_shared_ahead(m) or tail.pushes_shared_early(m), (
             f"shared-ahead dispatch is ineligible for M={m}"
         )

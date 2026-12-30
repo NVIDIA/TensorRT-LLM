@@ -77,10 +77,10 @@ def _of(rank, partials, stats, bounds, v_full):
     )
 
 
-def _push_peers(group, case, slot):
+def _push_peers(group, case):
     for r in range(1, WORLD):
         partial, stat, mask, weight = _of(r, *case)
-        group[r].run(partial, stat, mask, None, weight, slot, do_merge=False)
+        group[r].run(partial, stat, mask, None, weight, do_merge=False)
 
 
 def _metadata(bounds, num_contexts=0):
@@ -116,12 +116,13 @@ def _output(rows=ROWS):
     return torch.empty(rows, OWNED * VALUE, dtype=BF, device="cuda")
 
 
-def _untouched(layer, group, packed, recorded):
-    """Nothing was launched, taken or recorded: the generic combine runs with the packed gate still pending."""
+def _untouched(layer, group, packed, state):
+    """Nothing was launched or taken: the generic combine runs with the packed gate still pending, and the rank's
+    slot rotation is where it was (``state``)."""
     assert getattr(layer, PACKED_GATE_OUT) is packed
     assert layer._k31_output_gate_fused is None
-    assert (group[0].last_slot, group[0].last_position) == recorded
     torch.cuda.synchronize()
+    assert torch.equal(group[0].state, state)
     assert group[0].armed()
 
 
@@ -133,10 +134,8 @@ def test_route_runs_the_exchange(with_gate):
     gate = getattr(layer, PACKED_GATE_OUT)[1] if with_gate else None
     output = _output()
 
-    # The first exchange of a step takes slot 2.
-    _push_peers(group, case, 2)
+    _push_peers(group, case)
     assert route(layer, case[0][0], case[1][0], _metadata(case[2][0]), output)
-    assert (group[0].last_slot, group[0].last_position) == (2, layer.layer_idx)
     if with_gate:
         # The kernel took the gate: the output gate passes this input's output through, once.
         assert getattr(layer, PACKED_GATE_OUT) is None
@@ -146,9 +145,9 @@ def test_route_runs_the_exchange(with_gate):
     else:
         assert layer._k31_output_gate_fused is None
 
-    _push_peers(group, case, 0)
+    _push_peers(group, case)
     partial, stat, mask, weight = _of(0, *case)
-    expect = group[0].run(partial, stat, mask, gate, weight, 0)
+    expect = group[0].run(partial, stat, mask, gate, weight)
     torch.testing.assert_close(output, expect, rtol=0, atol=0)
     torch.cuda.synchronize()
     assert group[0].armed()
@@ -172,11 +171,11 @@ def test_route_copies_what_only_this_rank_lays_out_differently():
     output = torch.empty(2 * ROWS, OWNED, VALUE, dtype=BF, device="cuda")[::2]
     assert not output.is_contiguous()
 
-    _push_peers(group, case, 2)
+    _push_peers(group, case)
     assert route(layer, odd_partial, odd_stats, _metadata(case[2][0]), output)
-    _push_peers(group, case, 0)
+    _push_peers(group, case)
     partial, stat, mask, weight = _of(0, *case)
-    expect = group[0].run(partial, stat, mask, None, weight, 0)
+    expect = group[0].run(partial, stat, mask, None, weight)
     torch.testing.assert_close(output.reshape(ROWS, -1), expect, rtol=0, atol=0)
 
 
@@ -186,7 +185,6 @@ def test_route_copies_what_only_this_rank_lays_out_differently():
         "off",
         "too_many_rows",
         "more_rows_than_a_launch_serves",
-        "one_exchange_per_step",
         "context_rows",
         "fp32_partial",
         "other_latent_width",
@@ -203,9 +201,6 @@ def test_route_declines(case_name, monkeypatch):
     metadata = _metadata(case[2][0])
     if case_name == "off":
         layer._k31_helix_value_rows = 0
-    elif case_name == "one_exchange_per_step":
-        # The layer's exchange of the last step was the group's last one.
-        group[0].last_slot, group[0].last_position = 2, layer.layer_idx
     elif case_name == "context_rows":
         metadata.num_contexts = 1
     elif case_name == "fp32_partial":
@@ -217,9 +212,9 @@ def test_route_declines(case_name, monkeypatch):
     elif case_name == "breakable_cuda_graph":
         monkeypatch.setattr(modeling, "is_in_breakable_cuda_graph", lambda: True)
     packed = getattr(layer, PACKED_GATE_OUT)
-    recorded = (group[0].last_slot, group[0].last_position)
+    state = group[0].state.clone()
     assert not route(layer, partial, stat, metadata, _output(rows))
-    _untouched(layer, group, packed, recorded)
+    _untouched(layer, group, packed, state)
 
 
 def test_route_sets_up_the_group_workspace_in_its_first_step(monkeypatch):
@@ -249,17 +244,35 @@ def test_route_sets_up_the_group_workspace_in_its_first_step(monkeypatch):
     assert layer._k31_helix_value_rows == 16 and layer._k31_helix_value is None
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    _push_peers(group, case, 2)
+    _push_peers(group, case)
     assert route(layer, case[0][0], case[1][0], _metadata(case[2][0]), output)
     # The deployment's limit, not this step's rows: every rank asks for the same workspace.
     assert asked[1:] == [
         ("workspace", layer.mapping, HEADS, 16, modeling._K31_HELIX_VALUE_DEDICATED_PUSHERS)
     ]
     assert layer._k31_helix_value is group[0]
-    _push_peers(group, case, 0)
+    _push_peers(group, case)
     partial, stat, mask, weight = _of(0, *case)
-    expect = group[0].run(partial, stat, mask, None, weight, 0)
+    expect = group[0].run(partial, stat, mask, None, weight)
     torch.testing.assert_close(output, expect, rtol=0, atol=0)
+
+
+def test_route_serves_a_step_of_one_exchange():
+    """A layer whose exchange is the only one of each step is served step after step: the slots rotate on the
+    device, so two consecutive exchanges never share one."""
+    group = _group()
+    case = _inputs(ROWS, 4)
+    layer, _ = _layer(group, case[3], gate=False)
+    partial, stat, mask, weight = _of(0, *case)
+    _push_peers(group, case)
+    expect = group[0].run(partial, stat, mask, None, weight)
+    for _ in range(4):
+        output = _output()
+        _push_peers(group, case)
+        assert route(layer, case[0][0], case[1][0], _metadata(case[2][0]), output)
+        torch.testing.assert_close(output, expect, rtol=0, atol=0)
+    torch.cuda.synchronize()
+    assert group[0].armed()
 
 
 def test_route_keeps_the_generic_combine_after_a_failed_setup(monkeypatch):
@@ -270,11 +283,12 @@ def test_route_keeps_the_generic_combine_after_a_failed_setup(monkeypatch):
     asked = []
     monkeypatch.setattr(modeling, "helix_value_workspace", lambda *args: asked.append(args))
     packed = getattr(layer, PACKED_GATE_OUT)
+    state = group[0].state.clone()
     for _ in range(2):
         assert not route(layer, case[0][0], case[1][0], _metadata(case[2][0]), _output())
     # Asked once; the layer is off from then on, on every rank.
     assert len(asked) == 1 and layer._k31_helix_value_rows == 0
-    _untouched(layer, group, packed, (None, None))
+    _untouched(layer, group, packed, state)
 
 
 def test_route_fails_on_a_noop_mask_that_misses_rows():
@@ -284,10 +298,11 @@ def test_route_fails_on_a_noop_mask_that_misses_rows():
     case = _inputs(ROWS, 5)
     layer, _ = _layer(group, case[3])
     packed = getattr(layer, PACKED_GATE_OUT)
+    state = group[0].state.clone()
     metadata = _metadata(case[2][0][: ROWS - 1])
     with pytest.raises(ValueError, match="no-op mask"):
         route(layer, case[0][0], case[1][0], metadata, _output())
-    _untouched(layer, group, packed, (None, None))
+    _untouched(layer, group, packed, state)
     # A step every rank turns down (here: the deployment does not take the exchange) leaves the mask to the
     # generic combine.
     layer._k31_helix_value_rows = 0

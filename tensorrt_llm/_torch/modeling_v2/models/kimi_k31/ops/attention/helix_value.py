@@ -13,7 +13,6 @@ steps of its deployment the exchange serves.
 
 from __future__ import annotations
 
-import weakref
 from typing import Optional
 
 import torch
@@ -34,9 +33,9 @@ V_HEAD_DIM = 128
 #: MNNVL allocation granularity of the group's receive buffers.
 _MNNVL_GRANULARITY = 1 << 21
 
-#: The workspaces of this process's models: (weak reference to a model's Helix mapping, its workspaces by head
-#: count; ``None`` where the group's setup failed).
-_WORKSPACES: list = []
+#: The workspaces of this process by (global ranks of the CP group, CUDA device, head count); ``None`` where the
+#: group's setup failed. Every layer stack over one CP group shares the group's workspace.
+_WORKSPACES: dict = {}
 
 
 def _cell(
@@ -65,9 +64,9 @@ class HelixValueExchange(OpWrapper):
     ``noop_rows`` (bool ``[>= rows]`` or None) marks the rows this rank contributes nothing to, ``gate``
     (``[rows, heads / W * 128]`` BF16, rows of contiguous columns, or None) holds the logits of the output gate,
     ``v_weight`` ``[heads / W, 128, 512]`` BF16 is the V weight of this rank's heads. Every rank of the group makes
-    the call for the same step with the same ``slot``; consecutive calls of the group differ in it
-    (``K31HelixValue.next_slot``). ``out`` (contiguous ``[rows, heads / W * 128]`` BF16) receives the result; None
-    allocates it.
+    the same sequence of calls on the workspace. The kernel takes the slot of each call from the workspace's device
+    state, so a CUDA graph replay rotates the slots as an eager call does. ``out`` (contiguous
+    ``[rows, heads / W * 128]`` BF16) receives the result; None allocates it.
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -104,10 +103,9 @@ class HelixValueExchange(OpWrapper):
         noop_rows: Optional[torch.Tensor],
         gate: Optional[torch.Tensor],
         v_weight: torch.Tensor,
-        slot: int,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        return workspace.run(partial, stats, noop_rows, gate, v_weight, slot, out=out)
+        return workspace.run(partial, stats, noop_rows, gate, v_weight, out=out)
 
     def reference(
         self,
@@ -146,11 +144,9 @@ class HelixValueExchange(OpWrapper):
         noop_rows: Optional[torch.Tensor],
         gate: Optional[torch.Tensor],
         v_weight: torch.Tensor,
-        slot: int,
         out: Optional[torch.Tensor] = None,
     ) -> None:
         assert workspace.serves(partial, stats, noop_rows, gate, v_weight)
-        assert 0 <= slot < _hv.SLOTS
         assert out is None or (
             out.dtype == torch.bfloat16
             and tuple(out.shape) == (partial.shape[0], workspace.owned * V_HEAD_DIM)
@@ -186,43 +182,44 @@ def _device() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device())
 
 
-def _workspaces_of(mapping: Mapping) -> dict:
-    """The workspaces of the model that holds ``mapping``, by head count. A model is the mapping object its layers
-    share, not the mapping's values: a second model with an equal mapping has its own workspaces. The workspaces of
-    a model whose mapping is gone are released at the next lookup."""
-    _WORKSPACES[:] = [entry for entry in _WORKSPACES if entry[0]() is not None]
-    for held, workspaces in _WORKSPACES:
-        if held() is mapping:
-            return workspaces
-    workspaces: dict = {}
-    _WORKSPACES.append((weakref.ref(mapping), workspaces))
-    return workspaces
+def _workspace_key(mapping: Mapping, heads: int) -> tuple:
+    """The key of a CP group's workspace: the global ranks of the group, this rank's CUDA device and the head
+    count. Mappings with the same CP group (the layer stacks of one model, a drafter stack, a copied mapping) map to
+    one workspace."""
+    return tuple(mapping.cp_group), torch.cuda.current_device(), heads
+
+
+def _try(step):
+    """``(step(), None)``, or ``(None, repr of the exception)`` where this rank's ``step`` raised: a rank-local
+    failure becomes a value that the group then converges on."""
+    try:
+        return step(), None
+    except Exception as e:  # converged by the caller, so that no rank is left waiting
+        return None, repr(e)
 
 
 def helix_value_workspace(
     mapping: Mapping, heads: int, rows: int, dedicated_pushers: bool
 ) -> Optional[_hv.K31HelixValue]:
-    """The CP group's workspace (``K31HelixValue``) of a model, for steps of up to ``rows`` rows; None where the
-    group's setup failed.
+    """The CP group's workspace (``K31HelixValue``) for steps of up to ``rows`` rows; None where the group's setup
+    failed.
 
     Collective on first use: every rank of the group calls it in the same step, outside CUDA graph capture. Every
     rank returns with its kernels compiled and its receive buffer armed, or every rank returns None and the group
-    keeps the generic combine: a rank that cannot serve the group says so before any buffer is created, and one
-    whose setup fails says so before any peer pushes.
+    keeps the generic combine. Each setup step that one rank can fail on alone is converged over the group before
+    any rank enters the next group collective: the check that this rank can serve the group, the allocation of the
+    receive buffers, and the views, compilation and arming of the workspace.
 
-    ``mapping`` is the model's Helix mapping (TP 1), the object every layer of the model holds; the workspace spans
-    its CP group. Its layout depends on ``heads`` and ``rows`` only. Every rank passes the same values, so the ranks
-    cannot disagree on it. The receive buffers hold ``rows`` rows. A workspace serves the
-    layers of one model: the layers of another model in the process come with another mapping object and get a
-    workspace of their own, so the slots of two models' exchanges never mix (``K31HelixValue.next_slot``).
+    ``mapping`` is a Helix mapping (TP 1); the workspace spans its CP group, and every mapping of that group gets
+    the same workspace (:func:`_workspace_key`). Every layer stack over the group shares it: the kernel keeps the
+    slot rotation on the device, so stacks can take turns in any order and in any CUDA graph. The layout depends on
+    ``heads`` and ``rows`` only, and every rank passes the same values. The receive buffers hold the ``rows`` of the
+    first call. A later call that asks for more rows gets the same workspace, and the caller declines a step of
+    more than ``K31HelixValue.rows_served`` rows, alike on every rank.
     """
-    workspaces = _workspaces_of(mapping)
-    if heads in workspaces:
-        workspace = workspaces[heads]
-        assert workspace is None or rows <= workspace.rows_max, (
-            f"the workspace holds {workspace.rows_max} rows, {rows} asked"
-        )
-        return workspace
+    key = _workspace_key(mapping, heads)
+    if key in _WORKSPACES:
+        return _WORKSPACES[key]
     from tensorrt_llm._torch.distributed.ops import (
         _get_mnnvl_workspace_comm,
         _make_mnnvl_mcast_buffer,
@@ -234,44 +231,51 @@ def helix_value_workspace(
     group = mapping.repurpose_helix_cp_to_tp()
     world = group.tp_size
     comm = _get_mnnvl_workspace_comm(group)
-    device = _device()
-    problem = None
-    if _hv is None or group.tp_rank != mapping.cp_rank:
-        problem = "the kernel does not serve this group"
-    elif not _hv.can_run(device, world, heads, KV_LORA_RANK, V_HEAD_DIM):
-        problem = "the kernel does not serve this group or these head widths"
-    elif rows > min(_hv.MAX_ROWS, _hv.rows_per_launch(device, world, heads)):
-        problem = (
-            f"a launch serves at most {min(_hv.MAX_ROWS, _hv.rows_per_launch(device, world, heads))} "
-            f"rows on this GPU, {rows} asked"
+
+    def check():
+        device = _device()
+        if _hv is None or group.tp_rank != mapping.cp_rank:
+            raise RuntimeError("the kernel does not serve this group")
+        if not _hv.can_run(device, world, heads, KV_LORA_RANK, V_HEAD_DIM):
+            raise RuntimeError("the kernel does not serve this group or these head widths")
+        served = min(_hv.MAX_ROWS, _hv.rows_per_launch(device, world, heads))
+        if rows > served:
+            raise RuntimeError(f"a launch serves at most {served} rows on this GPU, {rows} asked")
+        size = _hv.K31HelixValue.bytes_needed(rows, heads, world)
+        return -(-size // _MNNVL_GRANULARITY) * _MNNVL_GRANULARITY
+
+    def allocate():
+        # Fabric-handle (MNNVL) memory on one node too: that allocator converges each of its phases over the group,
+        # so a failure on one rank throws on every rank. The NVLS allocator, which McastGPUBuffer takes without
+        # fabric handles, checks its phases on each rank alone: one rank could throw while its peers wait in the
+        # next handle exchange. The Helix MNNVL all-to-all that a deployment with this exchange runs uses fabric
+        # memory already.
+        return _make_mnnvl_mcast_buffer(comm, size, group, True)
+
+    def build():
+        buffers = [handle.get_uc_buffer(r, (size,), torch.uint8, 0) for r in range(world)]
+        # Compiles the kernels: a rank that compiled one in its first step would hold its peers, whose merges
+        # already wait for its pushes, for the length of the compilation.
+        built = _hv.K31HelixValue(
+            buffers, group.tp_rank, rows, heads, dedicated_pushers=dedicated_pushers
         )
+        built.arm()
+        torch.cuda.synchronize()
+        # The buffers are views of the handle's memory: keep it, and the communicator, with the workspace.
+        built.owner = (handle, comm)
+        return built
+
     workspace = None
     # Every rank can serve the group, or no rank goes on to create the buffers.
+    size, problem = _try(check)
     if _mnnvl_workspace_all_succeeded(comm, problem is None):
-        size = _hv.K31HelixValue.bytes_needed(rows, heads, world)
-        size = -(-size // _MNNVL_GRANULARITY) * _MNNVL_GRANULARITY
-        try:
-            handle = _make_mnnvl_mcast_buffer(comm, size, group, group.is_multi_node())
-            buffers = [handle.get_uc_buffer(r, (size,), torch.uint8, 0) for r in range(world)]
-            # Compiles the kernels: a rank that compiled one in its first step would hold its peers, whose merges
-            # already wait for its pushes, for the length of the compilation.
-            workspace = _hv.K31HelixValue(
-                buffers,
-                group.tp_rank,
-                rows,
-                heads,
-                dedicated_pushers=dedicated_pushers,
-            )
-            workspace.arm()
-            torch.cuda.synchronize()
-            # The buffers are views of the handle's memory: keep it, and the communicator, with the workspace.
-            workspace.owner = (handle, comm)
-        except Exception as e:  # converged below, so that no rank is left waiting
-            workspace, problem = None, repr(e)
-        # Every rank has armed its buffer and compiled its kernels before any peer pushes into it; a rank that
-        # could not is known to all of them here.
-        if not _mnnvl_workspace_all_succeeded(comm, workspace is not None):
-            workspace = None
+        handle, problem = _try(allocate)
+        # Every rank holds the buffers, or no rank builds on them.
+        if _mnnvl_workspace_all_succeeded(comm, problem is None):
+            workspace, problem = _try(build)
+            # Every rank has armed its buffer and compiled its kernels before any peer pushes into it.
+            if not _mnnvl_workspace_all_succeeded(comm, problem is None):
+                workspace = None
     if workspace is None:
         where = f"this rank ({problem})" if problem is not None else "another rank"
         logger.warning(
@@ -279,12 +283,12 @@ def helix_value_workspace(
             f"on {where}. The generic combine serves every step."
         )
     else:
-        # Once per model and rank.
+        # Once per CP group and rank.
         logger.info(
             f"Helix fused value exchange on: cp {world}, rank {group.tp_rank}, {heads} heads, <= {rows} rows"
             f"{', dedicated pushers' if workspace.dedicated_pushers else ''}."
         )
-    workspaces[heads] = workspace
+    _WORKSPACES[key] = workspace
     return workspace
 
 

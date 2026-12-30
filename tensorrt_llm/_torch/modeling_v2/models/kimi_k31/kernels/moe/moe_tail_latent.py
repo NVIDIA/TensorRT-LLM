@@ -42,6 +42,11 @@ accumulation order differs from an unsharded GEMM. With ``mnnvl_norm`` (on for
 product follow the MNNVL all-reduce RMSNorm fusion's orders for the row count
 (``mnnvl_norm``), so the normalized latent is bitwise the unfused path's.
 
+With ``wave`` (TP 8 on SM103), steps of up to ``WAVE_MAX_NUM_TOKENS`` tokens of unfinalized routed output
+run one kernel instead of the first two (``moe_tail_wave``). That kernel does the top-k sum, both collectives,
+the RMSNorm, the up-projection and the all-gather store into the same mailbox. It sums the squares and the
+up-projection in another order, so its output is not bitwise the collective path's output.
+
 At TP 32 the default tail is one-shot only (up to 32 rows). A second instance (``twoshot_only``) serves the
 rows above it with the two-shot collective and ``mnnvl_norm``: the routed rows and the shared slices reduce in
 the MNNVL two-shot all-reduce's rank chunks and the up-projection splits K as the unfused path's cuBLAS GEMM
@@ -60,7 +65,7 @@ import torch
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-from .moe_tail_routed_output import UnfinalizedRoutedOutput
+from .moe_tail_routed_output import PublishedRoutedOutput, UnfinalizedRoutedOutput
 
 # Default capacity of the regular tail. The dedicated TP32 two-shot workspace takes its own row bound.
 MAX_NUM_TOKENS = 192
@@ -116,6 +121,9 @@ _TWOSHOT_ONLY_SPLITK_BUCKETS = (384,)
 _LAMPORT_COPY_CTAS = 1024
 _LAMPORT_COPY_THREADS = 128
 _REGION_ALIGN = 4096
+# The one-kernel tail (``moe_tail_wave``, ``wave=True``): 8 ranks, one 8-token MMA group, on SM103.
+_WAVE_TP_SIZE = 8
+WAVE_MAX_NUM_TOKENS = 8
 
 
 def _splitk_bucket(m: int, buckets: tuple = _SPLITK_TOKEN_BUCKETS) -> int:
@@ -137,6 +145,7 @@ class LatentMoETailKey:
     mnnvl_norm: bool = False
     twoshot_only: bool = False
     tep16e2: bool = False
+    wave: bool = False
 
 
 # TP sizes whose unfused path reduces and normalizes the routed latent in the MNNVL all-reduce
@@ -195,6 +204,16 @@ def fused_tail_rows(
     )
 
 
+def fused_tail_wave_supported(
+    tp_size: int, hidden_size: int, latent_size: int, device: torch.device
+) -> bool:
+    """Whether a ``wave=True`` tail builds the one-kernel tail (``moe_tail_wave``) for steps of up to
+    ``WAVE_MAX_NUM_TOKENS`` tokens: 8 ranks, hidden 7168 and latent 3584, on SM103."""
+    if tp_size != _WAVE_TP_SIZE or (hidden_size, latent_size) != (7168, 3584):
+        return False
+    return torch.cuda.get_device_capability(device) == (10, 3)
+
+
 def fused_tail_mnnvl_norm(tp_size: int, twoshot_only: bool = False) -> bool:
     """Whether an instance reproduces the MNNVL all-reduce RMSNorm fusion's numerics by default."""
     return tp_size in MNNVL_NORM_TP_SIZES or twoshot_only
@@ -218,13 +237,17 @@ class KimiK3LatentMoETail:
         mnnvl_norm: Optional[bool] = None,
         twoshot_only: bool = False,
         tep16e2: bool = False,
+        wave: bool = False,
     ) -> "KimiK3LatentMoETail":
         """Collective on the TP group the first time a key is seen.
 
         ``mnnvl_norm`` (default: on for ``MNNVL_NORM_TP_SIZES`` and ``twoshot_only``) makes the routed
         sum and RMSNorm reproduce the MNNVL all-reduce RMSNorm fusion's numerics bit for bit.
         ``twoshot_only``: the instance above a one-shot-only tail's rows
-        (``fused_tail_twoshot_only_rows``), the two-shot collective alone."""
+        (``fused_tail_twoshot_only_rows``), the two-shot collective alone. ``wave``: where
+        ``fused_tail_wave_supported`` is true, the instance also builds the one-kernel tail (``moe_tail_wave``)
+        in its workspace. That tail serves unfinalized routed output of up to ``WAVE_MAX_NUM_TOKENS`` tokens,
+        also from routed experts that publish (``PublishedRoutedOutput``, see :meth:`publish_dest`)."""
         if mnnvl_norm is None:
             mnnvl_norm = fused_tail_mnnvl_norm(mapping.tp_size, twoshot_only)
         key = LatentMoETailKey(
@@ -236,6 +259,7 @@ class KimiK3LatentMoETail:
             mnnvl_norm=bool(mnnvl_norm),
             twoshot_only=bool(twoshot_only),
             tep16e2=tep16e2,
+            wave=bool(wave) and not twoshot_only,
         )
         with cls._lock:
             op = cls._instances.get(key)
@@ -299,7 +323,17 @@ class KimiK3LatentMoETail:
         rs_off = _align(mailbox_off + mailbox_bytes)
         ss_off = _align(rs_off + twoshot["rs"])
         lat_off = _align(ss_off + twoshot["ss"])
-        total_bytes = _align(lat_off + twoshot["lat"])
+        total_bytes = twoshot_end = _align(lat_off + twoshot["lat"])
+        # The one-kernel tail: its latent and shared-shard regions follow the other regions.
+        wave_tokens = 0
+        if key.wave and fused_tail_wave_supported(tp, hidden, latent, device):
+            from .moe_tail_wave import region_bytes as wave_region_bytes
+
+            wave_tokens = min(WAVE_MAX_NUM_TOKENS, max_m)
+            wave_bytes = wave_region_bytes(WAVE_MAX_NUM_TOKENS)
+            wave_lat_off = twoshot_end
+            wave_rs_off = _align(wave_lat_off + wave_bytes["latent"])
+            total_bytes = _align(wave_rs_off + wave_bytes["rs"])
 
         self._comm = _get_mnnvl_workspace_comm(mapping)
         error: Optional[Exception] = None
@@ -340,8 +374,23 @@ class KimiK3LatentMoETail:
         mailbox_mc = buf.get_mc_buffer([1], torch.bfloat16, mailbox_off // 2)
         # Two-shot regions (sentinel-filled as one span: rs, ss and lat are adjacent).
         self._twoshot_region = buf.get_uc_buffer(
-            rank, [(total_bytes - rs_off) // 4], torch.int32, rs_off // 4
+            rank, [(twoshot_end - rs_off) // 4], torch.int32, rs_off // 4
         )
+        self._wave = None
+        wave_ptrs: list[int] = []
+        if wave_tokens:
+            self._wave_latent = buf.get_uc_buffer(
+                rank, [wave_bytes["latent"] // 2], torch.bfloat16, wave_lat_off // 2
+            )
+            self._wave_rs = buf.get_uc_buffer(
+                rank, [wave_bytes["rs"] // 2], torch.bfloat16, wave_rs_off // 2
+            )
+            wave_latent_mc = buf.get_mc_buffer([1], torch.bfloat16, wave_lat_off // 2).data_ptr()
+            wave_rs_peers = [
+                buf.get_uc_buffer(peer, [1], torch.uint8, wave_rs_off).data_ptr()
+                for peer in range(tp)
+            ]
+            wave_ptrs = [wave_latent_mc, *wave_rs_peers]
         rs_peer_ptrs = [
             buf.get_uc_buffer(peer, [1], torch.uint8, rs_off).data_ptr() for peer in range(tp)
         ]
@@ -359,6 +408,7 @@ class KimiK3LatentMoETail:
             or 0 in rs_peer_ptrs
             or 0 in ss_peer_ptrs
             or lat_mc == 0
+            or 0 in wave_ptrs
         ):
             raise RuntimeError("Kimi K3 fused MoE tail: multicast/peer mapping unavailable")
         if oneshot:
@@ -378,6 +428,9 @@ class KimiK3LatentMoETail:
                 )
             AdaptiveUpProjectionKernel.init_mailbox(self._mailbox)
             self._twoshot_region.fill_(-0x80000000)
+            if wave_tokens:
+                self._wave_latent.view(torch.int32).fill_(-0x80000000)
+                self._wave_rs.view(torch.int32).fill_(-0x80000000)
         torch.cuda.synchronize(device)
         # Fence: no rank may publish into a peer that has not cleared its buffers.
         if not _mnnvl_workspace_all_succeeded(self._comm, True):
@@ -522,13 +575,56 @@ class KimiK3LatentMoETail:
             error = exc
         if not _mnnvl_workspace_all_succeeded(self._comm, error is None):
             raise RuntimeError("Kimi K3 fused MoE tail kernel compilation failed") from error
+        if wave_tokens:
+            # Optional: all ranks build it, or no rank uses it (the collective and the up-projection then serve).
+            from .moe_tail_wave import WaveTail
+
+            wave, error = None, None
+            try:
+                wave = WaveTail(
+                    rank=rank,
+                    token_counts=range(1, wave_tokens + 1),
+                    published_counts=range(1, wave_tokens + 1),
+                    capacity=WAVE_MAX_NUM_TOKENS,
+                    latent=self._wave_latent,
+                    rs=self._wave_rs,
+                    latent_mc=wave_latent_mc,
+                    rs_peers=torch.tensor(wave_rs_peers, dtype=torch.int64, device=device),
+                    output_mc=mailbox_mc.data_ptr(),
+                    rms_eps=key.rms_eps,
+                )
+            except Exception as exc:  # converged below so that all ranks take the same path
+                error = exc
+            if _mnnvl_workspace_all_succeeded(self._comm, error is None):
+                self._wave = wave
+            else:
+                wave_tokens = 0
+                reason = f" ({error!r})" if error is not None else ""
+                logger.warning(
+                    f"Kimi K3 fused MoE tail: the one-kernel tail was not built on every rank{reason}; "
+                    "the collective and the up-projection serve all rows"
+                )
+        one_kernel = f", one kernel <= {wave_tokens}" if wave_tokens else ""
         logger.info_once(
             f"Kimi K3 fused latent-MoE tail ready: tp={tp}, tokens "
             f"{self.min_num_tokens}..{self.dispatch_max_tokens} "
-            f"(capacity {max_m}, one-shot <= {oneshot_max}), "
+            f"(capacity {max_m}, one-shot <= {oneshot_max}{one_kernel}), "
             f"workspace {total_bytes / 2**20:.1f} MiB",
             key=f"kimi_k3_fused_moe_tail_ready_{key.twoshot_only}",
         )
+
+    def publish_dest(self, m: int) -> Optional[dict]:
+        """The ``publish`` geometry for routed experts that do the top-k sum of an ``m``-token step and
+        multicast this rank's latent fragment into the one-kernel tail (``k31_w4a8_moe_fc12``). ``None`` where
+        the one-kernel tail does not serve such a step. Such a call passes a ``PublishedRoutedOutput`` and
+        sends its shared rows first with :meth:`push_published_shared`."""
+        return None if self._wave is None else self._wave.publish_dest(m)
+
+    def push_published_shared(self, shared_partial: torch.Tensor) -> None:
+        """Send this rank's shared-expert partial ``[M, hidden]`` of a published step (:meth:`publish_dest`)
+        to the one-kernel tail, on the current stream after the kernel that wrote it. The tail call of the
+        step then takes a ``PublishedRoutedOutput`` and does not send the rows again."""
+        self._wave.push_shared(shared_partial.contiguous())
 
     def can_reduce_shared_ahead(self, m: int) -> bool:
         """Whether the one-shot shared reduce-scatter can finish on the shared expert stream."""
@@ -643,6 +739,21 @@ class KimiK3LatentMoETail:
             raise ValueError(
                 f"fused MoE tail supports {self.min_num_tokens}..{self.max_num_tokens} tokens, got {m}"
             )
+        published = isinstance(routed_partial, PublishedRoutedOutput)
+        if unfinalized and self._wave is not None and self._wave.supports(m, published):
+            # One kernel: the top-k sum (unless the experts published it), both collectives, the RMSNorm,
+            # the up-projection with the shared add and the all-gather store into the mailbox.
+            self._wave(
+                routed_partial,
+                shared_partial.contiguous(),
+                rms_weight,
+                up_weight.narrow(0, self.rank * self.shard_size, self.shard_size),
+            )
+            if stages == 2:
+                return self._mailbox
+            return self._lamport_copy(self._mailbox, m=m).view(m, self.hidden_size)
+        if published:
+            raise ValueError("a published routed output needs the one-kernel tail built for its rows")
         if m <= self._oneshot_max:
             collective = self._collective_topk if unfinalized else self._collective
             if shared_pushed:
@@ -690,10 +801,13 @@ __all__ = [
     "FusedTailRows",
     "KimiK3LatentMoETail",
     "MAX_NUM_TOKENS",
+    "PublishedRoutedOutput",
     "UnfinalizedRoutedOutput",
+    "WAVE_MAX_NUM_TOKENS",
     "fused_tail_max_tokens",
     "fused_tail_mnnvl_norm",
     "fused_tail_rows",
     "fused_tail_skinny_max_tokens",
     "fused_tail_twoshot_only_rows",
+    "fused_tail_wave_supported",
 ]

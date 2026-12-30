@@ -8,7 +8,6 @@ checks the arithmetic, the cell layout, the padded rows and the re-arming; the p
 ``test_modeling_v2_helix_value_mnnvl.py``.
 """
 
-import gc
 import zlib
 from types import SimpleNamespace
 
@@ -106,20 +105,21 @@ def _of(rank, partials, stats, noop, v_full):
     )
 
 
-def _push(group, case, slot, skip=None):
-    """The push-only launches of every rank but ``skip``."""
+def _push(group, case, skip=None):
+    """The push-only launches of every rank but ``skip``: each starts an exchange in its rank's next slot."""
     for r in range(len(group)):
         if r != skip:
             partial, stat, mask, weight = _of(r, *case)
-            group[r].run(partial, stat, mask, None, weight, slot, do_merge=False)
+            group[r].run(partial, stat, mask, None, weight, do_merge=False)
 
 
-def _merge(group, case, gate, slot):
-    """Every rank's value of its own heads from what the group pushed (merge-only launches)."""
+def _merge(group, case, gate):
+    """Every rank's value of its own heads from what the group pushed (merge-only launches, in the slot of each
+    rank's last push)."""
     outs = []
     for r in range(len(group)):
         partial, stat, mask, weight = _of(r, *case)
-        outs.append(group[r].run(partial, stat, mask, gate, weight, slot, do_push=False))
+        outs.append(group[r].run(partial, stat, mask, gate, weight, do_push=False))
     return outs
 
 
@@ -155,17 +155,14 @@ def test_certified_cells(cell, pdl, dedicated_pushers):
         # receive buffers.
         group = _group(world, heads, dedicated_pushers=dedicated_pushers, pdl=pdl)
         *case, gate = _inputs(spec, seed + it)
-        slot = hv.layer_slot(it)
         outs = []
         for logits in (None, gate) if spec["gate"] else (None,):
             # The peers' rows first: on one GPU a merge that waited for them would spin forever.
-            _push(group, case, slot, skip=rank)
+            _push(group, case, skip=rank)
             partial, stat, mask, weight = _of(rank, *case)
             out = torch.empty(rows, owned * VALUE, dtype=BF, device="cuda")
             with validating(helix_value_exchange):
-                got = helix_value_exchange(
-                    group[rank], partial, stat, mask, logits, weight, slot, out
-                )
+                got = helix_value_exchange(group[rank], partial, stat, mask, logits, weight, out)
             assert got is out
             torch.cuda.synchronize()
             # Every cell this rank received is back to "not received".
@@ -201,10 +198,10 @@ def test_dedicated_pushers_change_the_roles_only(rows, noop, sms):
             group[0].sms = sms * owned
         outs[dedicated] = []
         for logits in (None, gate):
-            _push(group, case, 1, skip=0)
+            _push(group, case, skip=0)
             partial, stat, mask, weight = _of(0, *case)
             outs[dedicated].append(
-                helix_value_exchange(group[0], partial, stat, mask, logits, weight, 1)
+                helix_value_exchange(group[0], partial, stat, mask, logits, weight)
             )
             torch.cuda.synchronize()
             assert group[0].armed()
@@ -232,8 +229,8 @@ def test_unusable_statistics_are_an_empty_source():
     }.items():
         stats[rank, 2, head, 0], stats[rank, 2, head, 1] = mx, sm
         partials[rank, 2, head] = float("nan")
-    _push(group, case, 0)
-    out = _merge(group, case, None, 0)
+    _push(group, case)
+    out = _merge(group, case, None)
     torch.cuda.synchronize()
     assert group[0].armed()
     _assert_close(out[0], _reference(case, None, 0), 0.01)
@@ -253,8 +250,8 @@ def test_the_not_received_word_is_never_sent():
     pairs[:, 2, :heads, :, 0], pairs[:, 2, :heads, :, 1] = 0.0, -0.0
     pairs[:, 3, :heads, ::7, 0], pairs[:, 3, :heads, ::7, 1] = 0.0, -0.0
     partials[:, 4, :heads] = -0.0
-    _push(group, case, 1)
-    out = _merge(group, case, None, 1)
+    _push(group, case)
+    out = _merge(group, case, None)
     torch.cuda.synchronize()
     for r in range(world):
         assert group[r].armed()
@@ -262,59 +259,61 @@ def test_the_not_received_word_is_never_sent():
         assert torch.count_nonzero(out[r][2]) == 0 and torch.count_nonzero(out[r][4]) == 0
 
 
-def test_exchange_replays_in_a_cuda_graph():
-    """A captured step repeats its launches, slots included, on the inputs of the replayed step."""
-    spec = dict(CP8, rows=6, noop=True)
-    group = _group(spec["world"], spec["heads"])
-    *case, gate = held = _inputs(spec, 21)
-    slots = [hv.layer_slot(i) for i in range(3)]
+def _assert_rotation(group, exchanges):
+    """Every rank's rotation state: the slot of its last exchange, ``exchanges`` after arming, and no CTA count left
+    behind. The ranks of a real group must agree on it, or their exchanges meet in different slots."""
+    expect = torch.tensor([(hv.SLOTS - 1 + exchanges) % hv.SLOTS, 0], dtype=torch.int32)
+    for g in group:
+        torch.testing.assert_close(g.state.cpu(), expect, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "rows_per_exchange",
+    [(6,), (6, 17, 1, 6)],
+    ids=["one_exchange_per_step", "four_exchanges_of_alternating_rows"],
+)
+def test_exchange_replays_in_a_cuda_graph(rows_per_exchange):
+    """A captured step repeats its launches on the inputs of the replayed step. The slots rotate on the device:
+    replays and eager steps interleave, for more exchanges than there are slots, with one exchange per step or
+    several of alternating row counts, and every rank's rotation state follows every launch."""
+    world, heads = CP8["world"], CP8["heads"]
+    group = _group(world, heads)
+    specs = [dict(CP8, rows=rows, noop=True) for rows in rows_per_exchange]
+    held = [_inputs(spec, 21 + i) for i, spec in enumerate(specs)]
 
     def step():
         outs = []
-        for slot in slots:
-            _push(group, case, slot)
-            outs.append(_merge(group, case, gate, slot))
+        for *case, gate in held:
+            _push(group, case)
+            outs.append(_merge(group, case, gate))
         return outs
 
     step()  # compiles the kernels
     torch.cuda.synchronize()
+    exchanges = len(held)
+    _assert_rotation(group, exchanges)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = step()
+    # Capture launches nothing.
+    _assert_rotation(group, exchanges)
     for it in range(3):
-        for dst, src in zip(held, _inputs(spec, 22 + it)):
-            dst.copy_(src)
+        for i, (spec, tensors) in enumerate(zip(specs, held)):
+            for dst, src in zip(tensors, _inputs(spec, 22 + 10 * it + i)):
+                dst.copy_(src)
         graph.replay()
         torch.cuda.synchronize()
+        exchanges += len(held)
+        _assert_rotation(group, exchanges)
         assert all(g.armed() for g in group)
         replayed = [[out.clone() for out in outs] for outs in captured]
         for outs, expect in zip(replayed, step()):
             for got, want in zip(outs, expect):
                 torch.testing.assert_close(got, want, rtol=0, atol=0)
-
-
-def test_next_slot_follows_the_steps_of_its_callers():
-    def taken(positions):
-        state = SimpleNamespace(last_slot=None, last_position=None)
-        return [hv.K31HelixValue.next_slot(state, p) for p in positions], state
-
-    # A stack of layers, step after step: the static sequence, the step boundary included. No two consecutive
-    # exchanges share a slot.
-    for layers in (2, 3, 24, 25):
-        positions = [3 + 4 * i for i in range(layers)]
-        slots, _ = taken(positions * 3)
-        assert slots == [hv.layer_slot(i) for i in range(layers)] * 3
-        assert all(0 <= s < hv.SLOTS for s in slots)
-        assert all(a != b for a, b in zip(slots, slots[1:]))
-    # A step with one exchange: its second step would repeat the slot, so it is turned down, and nothing is
-    # recorded for it.
-    slots, state = taken([5, 5, 5])
-    assert slots == [2, None, None]
-    assert (state.last_slot, state.last_position) == (2, 5)
-    # Eager exchanges at any positions: no two consecutive ones share a slot.
-    slots, _ = taken(([10, 20, 30] + [0, 1] * 2) * 3 + [10, 20, 30] + [0] * 3)
-    used = [s for s in slots if s is not None]
-    assert all(a != b for a, b in zip(used, used[1:]))
+        exchanges += len(held)
+    torch.cuda.synchronize()
+    assert exchanges > hv.SLOTS
+    _assert_rotation(group, exchanges)
 
 
 def _mapping(**changes):
@@ -346,29 +345,20 @@ def test_rows_are_limited_to_helix_tp1_over_mnnvl():
     assert helix_value_rows(_mapping(), 100, 24) == 0
 
 
-def test_a_model_keeps_its_own_group_workspaces():
-    """A group workspace serves the layers of one model: of the mapping object they share, not of its values."""
-
-    class Held:  # equal by value, like Mapping
-        def __eq__(self, other):
-            return isinstance(other, Held)
-
-        def __hash__(self):
-            return 0
-
-    model, other = Held(), Held()
-    assert model == other
-    workspaces = helix_value_module._workspaces_of(model)
-    assert helix_value_module._workspaces_of(model) is workspaces
-    assert helix_value_module._workspaces_of(other) is not workspaces
-    # What the model's first layer set up is what its other layers get. Nothing of it reaches the other model.
+def test_layer_stacks_of_a_cp_group_share_its_workspace():
+    """A workspace belongs to a CP group, not to a mapping object: every mapping of the group (another layer stack,
+    a copied mapping) gets the workspace that the first one set up, and another group or head count does not."""
+    groups = ([0, 1, 2, 3], [0, 1, 2, 3], [4, 5, 6, 7])
+    stack, copy, other = (SimpleNamespace(cp_group=ranks) for ranks in groups)
+    key = helix_value_module._workspace_key(stack, 96)
+    assert helix_value_module._workspace_key(copy, 96) == key
+    assert helix_value_module._workspace_key(other, 96) != key
+    assert helix_value_module._workspace_key(stack, 32) != key
     workspace = SimpleNamespace(rows_max=24)
-    workspaces[96] = workspace
-    assert helix_value_workspace(model, 96, 24, True) is workspace
-    assert not helix_value_module._workspaces_of(other)
-    # It goes with its model.
-    held = len(helix_value_module._WORKSPACES)
-    del model, workspaces
-    gc.collect()
-    helix_value_module._workspaces_of(other)
-    assert len(helix_value_module._WORKSPACES) == held - 1
+    helix_value_module._WORKSPACES[key] = workspace
+    try:
+        assert helix_value_workspace(stack, 96, 24, True) is workspace
+        # A stack that asks for more rows shares it too: it declines a step of more rows than the workspace serves.
+        assert helix_value_workspace(copy, 96, 48, False) is workspace
+    finally:
+        del helix_value_module._WORKSPACES[key]

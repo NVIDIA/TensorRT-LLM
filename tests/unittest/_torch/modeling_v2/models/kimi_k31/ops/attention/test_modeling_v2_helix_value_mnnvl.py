@@ -5,9 +5,10 @@ of one sm_103 tray, a Helix CP 4 group over its MNNVL workspace.
 
 Every rank creates the group's workspace (collective), regenerates every rank's padded attention outputs from one
 seed and runs whole steps of exchanges back to back through the entry, with no synchronization between them: eagerly,
-and captured in a CUDA graph and replayed on refilled inputs between eager steps. Its values must be the entry's
-reference over all four ranks up to the order of the FP32 sums, the gated output bit for bit the output gate op on
-the ungated one, and its receive buffer re-armed.
+and captured in a CUDA graph of exchanges of alternating row counts and replayed on refilled inputs between eager
+steps. Its values must be the entry's reference over all four ranks up to the order of the FP32 sums, the gated output
+bit for bit the output gate op on the ungated one, and its receive buffer re-armed. A setup step that fails on one
+rank only must turn the exchange off on every rank, with no rank left waiting.
 
 MPI-spawning: under srun the pool hangs, so run it under ``mpirun -n 1`` without the Slurm/PMIx environment.
 """
@@ -31,10 +32,12 @@ pickle_by_value(__name__)
 
 WORLD = 4
 HEADS, PADDED, LATENT, VALUE = 32, 64, 512, 128
-LAYERS = 5  # an odd count: the step boundary repeats no slot either
+LAYERS = 5  # more exchanges per step than slots, and not a multiple of them
 STEPS = 3
 #: The rows up to which the group's workspace is asked to serve a step.
 ROW_LIMIT = 24
+#: Heads of the setup-failure case: a workspace key of its own, apart from the exchange case's.
+FAIL_HEADS = 16
 
 pytestmark = on_ranks(WORLD, 103, cutedsl=True)
 
@@ -66,9 +69,11 @@ def _rank_exchange(row_counts: tuple, dedicated_pushers: bool, seed: int) -> dic
     from mpi4py import MPI
 
     import tensorrt_llm
-    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import helix_value as hv
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.activation.sigmoid_gate_mul import (
         k31_sigmoid_gate_mul,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import (
+        helix_value as helix_value_module,
     )
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.helix_value import (
         helix_value_exchange,
@@ -81,15 +86,21 @@ def _rank_exchange(row_counts: tuple, dedicated_pushers: bool, seed: int) -> dic
     torch.cuda.set_device(rank)
     owned = HEADS // WORLD
     mine = slice(rank * owned, (rank + 1) * owned)
+
+    def helix_mapping():
+        return Mapping(
+            world_size=WORLD,
+            rank=rank,
+            cp_size=WORLD,
+            tp_size=1,
+            cp_config={"cp_type": "HELIX", "use_nccl_for_alltoall": False},
+            gpus_per_node=WORLD,
+        )
+
     # A model's layers share its Helix mapping, and with it the group's workspace.
-    mapping = Mapping(
-        world_size=WORLD,
-        rank=rank,
-        cp_size=WORLD,
-        tp_size=1,
-        cp_config={"cp_type": "HELIX", "use_nccl_for_alltoall": False},
-        gpus_per_node=WORLD,
-    )
+    mapping = helix_mapping()
+    # The pool outlives a case: drop the group's workspace of an earlier case, so this one sets up its own roles.
+    helix_value_module._WORKSPACES.pop(helix_value_module._workspace_key(mapping, HEADS), None)
     problems = []
     limit = helix_value_rows(mapping, HEADS, ROW_LIMIT)
     workspace = helix_value_workspace(mapping, HEADS, limit, dedicated_pushers)
@@ -97,10 +108,13 @@ def _rank_exchange(row_counts: tuple, dedicated_pushers: bool, seed: int) -> dic
         return dict(rank=rank, problems=[f"no workspace (row limit {limit})"])
     if helix_value_workspace(mapping, HEADS, limit, dedicated_pushers) is not workspace:
         problems.append("a second workspace for the same model")
+    # Another layer stack over the same CP group (a mapping object of its own) shares the group's workspace.
+    if helix_value_workspace(helix_mapping(), HEADS, limit, dedicated_pushers) is not workspace:
+        problems.append("a second workspace for another mapping of the same CP group")
     if workspace.dedicated_pushers is not dedicated_pushers:
         problems.append("the workspace's roles")
 
-    def launch(case, use_gate, slot):
+    def launch(case, use_gate):
         partials, stats, noop, v_full, gates = case
         rows = partials.shape[1]
         return helix_value_exchange(
@@ -110,7 +124,6 @@ def _rank_exchange(row_counts: tuple, dedicated_pushers: bool, seed: int) -> dic
             noop[rank],
             gates[rank] if use_gate else None,
             v_full[mine],
-            slot,
         )
 
     def check(out, case, use_gate, where):
@@ -135,10 +148,7 @@ def _rank_exchange(row_counts: tuple, dedicated_pushers: bool, seed: int) -> dic
             plain = None
             for use_gate in (False, True):
                 # Whole steps back to back, with no synchronization between the exchanges.
-                outs = [
-                    launch(case, use_gate, hv.layer_slot(i % LAYERS))
-                    for i, case in enumerate(cases)
-                ]
+                outs = [launch(case, use_gate) for case in cases]
                 torch.cuda.synchronize()
                 for i, (out, case) in enumerate(zip(outs, cases)):
                     check(out, case, use_gate, f"rows {rows} gate {use_gate} exchange {i}")
@@ -156,17 +166,18 @@ def _rank_exchange(row_counts: tuple, dedicated_pushers: bool, seed: int) -> dic
                 problems.append(f"rows {rows}: receive buffer not re-armed")
             MPI.COMM_WORLD.Barrier()
 
-        # One step in a CUDA graph: its launches keep their slots, and its replays read the refilled inputs.
-        rows = row_counts[0]
-        held = [_inputs(rows, seed + 7000 + layer) for layer in range(LAYERS)]
+        # One step in a CUDA graph, its exchanges of alternating row counts: the slots rotate on the device, so
+        # replays and eager steps interleave, and the replays read the refilled inputs.
+        rows_of = [row_counts[layer % len(row_counts)] for layer in range(LAYERS)]
+        held = [_inputs(rows, seed + 7000 + layer) for layer, rows in enumerate(rows_of)]
 
         def refill(step):
-            for layer, case in enumerate(held):
+            for layer, (rows, case) in enumerate(zip(rows_of, held)):
                 for dst, src in zip(case, _inputs(rows, seed + 7000 + 10 * step + layer)):
                     dst.copy_(src)
 
         def step():
-            return [launch(case, True, hv.layer_slot(layer)) for layer, case in enumerate(held)]
+            return [launch(case, True) for case in held]
 
         def check_step(outs, what):
             torch.cuda.synchronize()
@@ -186,6 +197,76 @@ def _rank_exchange(row_counts: tuple, dedicated_pushers: bool, seed: int) -> dic
             check_step(step(), f"eager step after replay {it}")
         if not workspace.armed():
             problems.append("receive buffer not re-armed after the graph steps")
+        # Every rank made the same launches: the ranks' rotation states agree.
+        states = MPI.COMM_WORLD.allgather(workspace.state.tolist())
+        if any(state != states[0] for state in states) or states[0][1] != 0:
+            problems.append(f"rotation states {states}")
+    return dict(rank=rank, problems=problems)
+
+
+def _rank_setup_failure(failing_step: str) -> dict:
+    """One rank's half of the setup-failure case; runs inside an MPI pool worker. Rank 1 fails ``failing_step`` of
+    the workspace setup on its own. The buffers are rank-local memory in place of the MNNVL allocation, so the only
+    group collectives are the setup's own convergence checks: a rank that skipped one would leave its peers waiting
+    in it, and the case would hang."""
+    import tensorrt_llm
+    from tensorrt_llm._torch.distributed import ops
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.attention import helix_value as hv
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention import (
+        helix_value as helix_value_module,
+    )
+    from tensorrt_llm.mapping import Mapping
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    mapping = Mapping(
+        world_size=WORLD,
+        rank=rank,
+        cp_size=WORLD,
+        tp_size=1,
+        cp_config={"cp_type": "HELIX", "use_nccl_for_alltoall": False},
+        gpus_per_node=WORLD,
+    )
+    fails = rank == 1
+
+    class LocalBuffers:
+        """Stands in for the group's MNNVL handle."""
+
+        def __init__(self, size):
+            self.memory = [
+                torch.empty(size, dtype=torch.uint8, device="cuda") for _ in range(WORLD)
+            ]
+
+        def get_uc_buffer(self, peer, shape, dtype, offset):
+            return self.memory[peer]
+
+    def allocate(comm, size, group, use_fabric_handle):
+        if fails and failing_step == "allocate":
+            raise RuntimeError("allocation failed on this rank only")
+        return LocalBuffers(size)
+
+    real_arm = hv.K31HelixValue.arm
+
+    def arm(workspace):
+        if fails and failing_step == "arm":
+            raise RuntimeError("arming failed on this rank only")
+        real_arm(workspace)
+
+    real_allocate = ops._make_mnnvl_mcast_buffer
+    key = helix_value_module._workspace_key(mapping, FAIL_HEADS)
+    ops._make_mnnvl_mcast_buffer = allocate
+    hv.K31HelixValue.arm = arm
+    try:
+        first = helix_value_module.helix_value_workspace(mapping, FAIL_HEADS, ROW_LIMIT, False)
+        # The group's answer is kept: a later layer asks no collective.
+        again = helix_value_module.helix_value_workspace(mapping, FAIL_HEADS, ROW_LIMIT, False)
+    finally:
+        ops._make_mnnvl_mcast_buffer = real_allocate
+        hv.K31HelixValue.arm = real_arm
+        helix_value_module._WORKSPACES.pop(key, None)
+    problems = []
+    if first is not None or again is not None:
+        problems.append("the exchange is on after a failed setup")
     return dict(rank=rank, problems=problems)
 
 
@@ -197,4 +278,14 @@ def test_exchange_on_real_peers(mpi_pool_executor, dedicated_pushers):
     results = run_per_rank(
         mpi_pool_executor, _rank_exchange, (6, 16, 17), dedicated_pushers, 20, world=WORLD
     )
+    assert not any(r["problems"] for r in results), results
+
+
+@pytest.mark.gpu4
+@pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
+@pytest.mark.parametrize("failing_step", ["allocate", "arm"])
+def test_setup_failure_on_one_rank_turns_the_exchange_off_on_every_rank(
+    mpi_pool_executor, failing_step
+):
+    results = run_per_rank(mpi_pool_executor, _rank_setup_failure, failing_step, world=WORLD)
     assert not any(r["problems"] for r in results), results
