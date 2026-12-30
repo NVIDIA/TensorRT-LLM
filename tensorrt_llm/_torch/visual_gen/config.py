@@ -759,6 +759,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                 pretrained_config = SimpleNamespace(_name_or_path=str(checkpoint_path))
                 component_config_dicts[component] = vars(pretrained_config)
                 if "enable" not in torch_compile_cfg.model_fields_set:
+                    # This target requires eager execution.
                     torch_compile_cfg = torch_compile_cfg.model_copy(update={"enable": False})
             elif native_config is not None:
                 if is_native_ltx:

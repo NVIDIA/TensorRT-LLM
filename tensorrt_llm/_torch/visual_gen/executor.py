@@ -964,7 +964,7 @@ class DiffusionExecutor:
             "step_cache": args.cache_config is not None,
             "lora": args.runtime_lora_config is not None,
             "cpu_offload": bool(args.cpu_offload_config.enable),
-            "torch_compile": bool(args.torch_compile_config.enable),
+            "torch_compile": bool(pipeline_config.torch_compile.enable),
             "cuda_graphs": bool(args.cuda_graph_config.enable),
         }
         logger.info(work_log.format_work_record(work_log.ENGINE_TAG, engine))

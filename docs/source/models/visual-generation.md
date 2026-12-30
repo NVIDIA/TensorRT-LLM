@@ -115,7 +115,7 @@ To learn more about VisualGen, see [`examples/visual_gen/`](https://github.com/N
 
 ### Usage with `trtllm-serve`
 
-The `trtllm-serve` command automatically detects diffusion models (by the presence of `model_index.json`) and launches an OpenAI-compatible visual generation server with image and video generation endpoints.
+The `trtllm-serve` command detects Diffusers models from `model_index.json` and starts an OpenAI-compatible server with image and video generation endpoints. Start the server with `--enable_visual_gen` for native LongLive bundles.
 
 See [`examples/visual_gen/serve/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for server launch instructions, example configurations, and API usage.
 

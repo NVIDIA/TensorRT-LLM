@@ -3,6 +3,7 @@
 The reference contains six RGB frames from a 61-frame text-to-video clip.
 The sampled frames include the frames before and after the first chunk boundary.
 The test runs the streaming example and checks both chunks and the sampled frames.
+The [golden metadata](../../../../examples/visual_gen/golden/visual_gen_lpips/longlive_lpips_golden_frames.json) gives the generation settings and LPIPS limits.
 
 Generate the reference with the upstream `CausalDiffusionInferencePipeline` at
 commit `9fe46dbf4166b33f86c22789b4f08d657f55a785`. Load the merged BF16
@@ -28,6 +29,7 @@ Use the upstream `configs/inference.yaml` with these settings.
 
 Run on one H100 NVL. Convert the decoded RGB pixels from `[0,1]` to `uint8`
 after multiplying by `255`. Store `indices` and `frames` in the compressed NumPy archive.
+Put the NumPy archive in `visual_gen_lpips_golden_media_longlive.zip`.
 
 For CI, stage the merged `model_bf16.pt` in `LLM_MODELS_ROOT/LongLive-2.0-5B`.
 Stage the Diffusers Wan components in `LLM_MODELS_ROOT/Wan2.2-TI2V-5B-Diffusers`.

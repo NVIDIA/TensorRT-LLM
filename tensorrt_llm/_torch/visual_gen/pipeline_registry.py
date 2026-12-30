@@ -27,6 +27,7 @@ the pipeline class plus per-family metadata:
                   ``VisualGen.pipeline_config(model)``. Fine-tunes inherit
                   the parent's Diffusers ``_class_name`` and dispatch
                   automatically without needing to appear here.
+  * ``hf_revisions`` — default download revisions keyed by IDs in ``hf_ids``.
   * ``defaults`` — default per-family ``pipeline_config`` knobs
                    (schema-by-example for the strict-validated dict).
   * ``download_patterns`` — optional HuggingFace allow-list for repositories
@@ -148,11 +149,18 @@ def register_pipeline(
     one-positional-arg signature, so callsites that still pass only the
     name continue to work — they just register an entry with empty
     metadata until they are filled in.
+
+    Each key in ``hf_revisions`` must occur in ``hf_ids``.
     """
 
     def decorator(cls: Type["BasePipeline"]) -> Type["BasePipeline"]:
         if name in PIPELINE_REGISTRY:
             raise ValueError(f"Pipeline already registered: {name}")
+        unknown_revisions = (hf_revisions or {}).keys() - set(hf_ids or ())
+        if unknown_revisions:
+            raise ValueError(
+                f"{name} has revisions for unregistered model IDs: {sorted(unknown_revisions)}"
+            )
         PIPELINE_REGISTRY[name] = _PipelineEntry(
             pipeline_cls=cls,
             hf_ids=list(hf_ids or []),

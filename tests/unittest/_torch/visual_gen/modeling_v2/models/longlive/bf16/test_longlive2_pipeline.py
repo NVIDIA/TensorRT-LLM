@@ -63,9 +63,16 @@ def test_open_session_draws_seeded_noise_on_cpu(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("TLLM_VISUALGEN_CPU_RNG", "1")
     draw_noise = Mock(wraps=torch.randn)
     monkeypatch.setattr(torch, "randn", draw_noise)
-    request = DiffusionRequest(
-        0, ["A robot"], VisualGenParams(num_frames=30, width=32, height=32, seed=17)
+    params = VisualGenParams(
+        **{
+            **pipeline.default_generation_params,
+            "num_frames": 30,
+            "width": 32,
+            "height": 32,
+            "seed": 17,
+        }
     )
+    request = DiffusionRequest(0, ["A robot"], params)
 
     state, _ = pipeline.open_session(request, None)
 
