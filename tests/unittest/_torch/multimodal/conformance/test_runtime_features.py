@@ -193,7 +193,14 @@ def _check_media(model, request, expected, begin=0, end=len(_PROMPT)):
 
 
 class TestV2RuntimeFeatures(TestCase):
-    def test_vision_graph_support(self):
+    def test_vision_graph_support(self) -> None:
+        try:
+            from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.modeling import (  # noqa: E501
+                Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2 as fp8_target,
+            )
+        except NoTarget:
+            fp8_target = None
+
         config = ModelConfig(
             pretrained_config=PretrainedConfig(vision_config=PretrainedConfig()),
             multimodal_config=MultimodalConfig(
@@ -202,7 +209,7 @@ class TestV2RuntimeFeatures(TestCase):
         )
         for target in _v2_composites():
             with self.subTest(target=target.__name__):
-                if target.__name__ == "Qwen38FlashNextFp8Sm10xDefaultForConditionalGenerationV2":
+                if target is fp8_target:
                     _check_encoder_features(config, target)
                 else:
                     with pytest.raises(NoTarget) as error:

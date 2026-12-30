@@ -365,7 +365,7 @@ For example, set `multimodal_config.encoder_cuda_graph.vision` to
 `{buckets: [[784, 1]], enable_padding: false}` for one 448 x 448 image.
 A pair specifies the total patch count and the number of frame groups.
 The tower runs eagerly when no bucket fits. The physical limit is 32768 patches.
-With padding, one patch is reserved. Automatic capture respects this limit.
+Padding reserves one of these patches. Automatic capture respects this limit.
 Use at most 32767 real patches per explicit padded bucket.
 
 A composite with `disable_mm_encoder`,

@@ -27,19 +27,12 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.vision.patch_embed_con
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.vision.triton_pos_embed_interpolate import (
     triton_pos_embed_interpolate,
 )
-from tensorrt_llm._torch.models.multimodal_encoder_graph import (
-    EncoderGraphTensorSpec,
-    MultimodalEncoderGraphRunner,
-)
-from tensorrt_llm.llmapi.llm_args import MultimodalEncoderCudaGraphConfig
 
 from .._vision import (
     VISION_CALL_MAX_PATCHES,
     VisionInputs,
-    _frame_args,
-    _FrameMetadata,
-    _FrameMetadataProvider,
     frame_calls,
+    frame_lengths,
     validate_request,
 )
 from . import weights as _weights
@@ -264,23 +257,6 @@ class VisionTower(nn.Module, VisionInputs):
 
     encoder_cuda_graph_modality = "vision"
 
-    def _build_blocks_graph_runner(
-        self, config: MultimodalEncoderCudaGraphConfig
-    ) -> MultimodalEncoderGraphRunner:
-        # The packed adapter reserves one extra patch for an isolated padding context.
-        limit = VISION_CALL_MAX_PATCHES - int(config.enable_padding)
-        if config.buckets is not None:
-            if any(tokens > limit for tokens, _ in config.buckets):
-                raise ValueError(f"Vision graph buckets support at most {limit} real patches")
-        elif config.max_num_tokens > limit:
-            config = config.model_copy(update={"max_num_tokens": limit})
-        rope = EncoderGraphTensorSpec((self.head_dim // 2,), torch.float32)
-        return self._packed_blocks_graph_runner(
-            config,
-            _FrameMetadataProvider(self._w.pos.device),
-            {"x": EncoderGraphTensorSpec((self.hidden,), self.dtype), "cos": rope, "sin": rope},
-        )
-
     def __init__(self, vision_config, dtype: torch.dtype) -> None:
         """`vision_config` is the composite config's vision half, which `check_deployment`
         matched against this checkpoint's; `dtype` the activation dtype the tower runs at."""
@@ -395,8 +371,7 @@ class VisionTower(nn.Module, VisionInputs):
             patch_embed_conv3d(pixel_values, V.patch_w, V.patch_b),
             pos[0] if len(pos) == 1 else torch.cat(pos, 0),
         )
-        lengths = [h * w for t, h, w in grid for _ in range(t)]
-        h = self._run_blocks(h, lengths, cos=cos, sin=sin)
+        h = self._run_blocks(h, frame_lengths(grid), cos, sin)
 
         # Patch merger: norm over `hidden`, then the 4-to-1 reshape (rows in spatial-merge order).
         merged = torch.reshape(
@@ -407,23 +382,13 @@ class VisionTower(nn.Module, VisionInputs):
 
     def _run_blocks_eager(
         self,
-        x: torch.Tensor,
-        attn_metadata: list[int] | _FrameMetadata,
-        *,
+        h: torch.Tensor,
+        attention_args: dict[str, torch.Tensor | int],
+        workspace: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
-        if isinstance(attn_metadata, list):
-            attention_args = _frame_args(attn_metadata, x.device)
-            stream = torch.cuda.current_stream(x.device)
-            if stream not in self._workspaces:
-                self._workspaces[stream] = torch.empty(0, dtype=torch.int8, device=x.device)
-            workspace = self._workspaces[stream]
-        else:
-            attention_args = attn_metadata.args
-            workspace = attn_metadata.workspace
         V = self._w
-        h = x
         num_patches = h.shape[0]
         attn_out = torch.empty([num_patches, self.hidden], dtype=h.dtype, device=h.device)
 
