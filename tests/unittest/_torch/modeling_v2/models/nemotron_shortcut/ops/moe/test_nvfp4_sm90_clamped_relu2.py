@@ -96,10 +96,13 @@ def test_empty_activations_keep_the_family_result() -> None:
 
 
 @pytest.mark.cpu_only
-def test_is_valid_rejects_activations_other_than_bf16() -> None:
-    """The kernel reads BF16 bits; other activations would be read wrong."""
+def test_is_valid_rejects_activations_the_kernel_misreads() -> None:
+    """The kernel reads the stored BF16 bits; other activations would be read wrong."""
     x = torch.zeros((2, 64), dtype=torch.bfloat16)
     nvfp4_sm90_clamped_relu2.is_valid(x, 16.0)
     for dtype in (torch.float16, torch.float32):
         with pytest.raises(ValueError, match="BF16"):
             nvfp4_sm90_clamped_relu2.is_valid(x.to(dtype), 16.0)
+    # A negated view is contiguous, so the op gives the kernel its stored bits as they are.
+    with pytest.raises(AssertionError, match="negated"):
+        nvfp4_sm90_clamped_relu2.is_valid(torch._neg_view(x), 16.0)

@@ -179,7 +179,9 @@ def test_nvfp4_tc_dense_mm_rejects_operands_the_kernels_misread() -> None:
     The kernel reads the stored bits of each tensor on one device, and `contiguous` keeps a
     negated view of `x`. A step outside the kernel without the Marlin layout runs the linear
     W4A16 GEMM, which reads `[N, K/2]` weights and `[N, K/16]` scales. For K=129 these sizes
-    drop a column, and with `max_rows` 0 no kernel check of K applies.
+    drop a column, and with `max_rows` 0 no kernel check of K applies. A large-M step writes
+    its workspace, so a workspace over a linear operand gives a later kernel step a wrong
+    product.
     """
     base = _guard_args()
 
@@ -195,3 +197,20 @@ def test_nvfp4_tc_dense_mm_rejects_operands_the_kernels_misread() -> None:
         check(weight_scale_2=base["weight_scale_2"].to("meta"))
     with pytest.raises(AssertionError):
         nvfp4_tc_dense_mm.is_valid(**_guard_args(k=129, max_rows=0))
+    # The Marlin layout of the 16 x 128 weight and a workspace that holds all its rows.
+    n_pad, k_pad = base["size_n_pad"], base["size_k_pad"]
+    workspace = torch.empty(16 * 128, dtype=torch.bfloat16)
+    large_m = dict(
+        marlin_weight=torch.zeros(k_pad // 16, 2 * n_pad, dtype=torch.int32),
+        marlin_scale=torch.zeros(k_pad // 16, n_pad, dtype=torch.uint8).view(torch.float8_e4m3fn),
+        marlin_global_scale=torch.ones(1, dtype=torch.bfloat16),
+        large_m_rows=65,
+        large_m_workspace=workspace,
+    )
+    check(**large_m)
+    # Each linear operand as a dtype view of the head of the workspace.
+    for name in ("weight", "weight_scale", "weight_scale_2"):
+        t = base[name]
+        shared = workspace.view(t.dtype)[: t.numel()].view_as(t)
+        with pytest.raises(AssertionError, match="linear operands"):
+            check(**large_m, **{name: shared})

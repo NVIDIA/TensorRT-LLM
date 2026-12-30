@@ -26,7 +26,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
-from ..spans import one_device, plain_bits
+from ..spans import one_device, plain_bits, spans_apart
 from .nvfp4_marlin import nvfp4_marlin_mm
 from .nvfp4_sm90_large_m import nvfp4_sm90_large_m_mm
 from .nvfp4_w4a16 import _dequant_linear_reference, nvfp4_w4a16_mm
@@ -198,7 +198,8 @@ class Nvfp4TcDenseSm90(OpWrapper):
     `precompile_tc_dense` of `tc_dense_configs` of the shape done. The Marlin operands are
     all None, or the `repack_marlin_linear` layout of the same weight with its padded sizes.
     `large_m_workspace` is None, or, with the Marlin operands, the workspace and
-    `large_m_rows` the boundary of `nvfp4_sm90_large_m.Nvfp4Sm90LargeMDense`.
+    `large_m_rows` the boundary of `nvfp4_sm90_large_m.Nvfp4Sm90LargeMDense`. The workspace
+    shares no byte with the linear operands.
 
     Selection by shape: a step with 1 to `max_rows` tokens runs the kernel; any other step
     runs Marlin W4A16 with the Marlin operands, or linear W4A16 without them. With a large-M
@@ -387,6 +388,12 @@ class Nvfp4TcDenseSm90(OpWrapper):
                 size_k_pad,
                 large_m_rows,
                 large_m_workspace,
+            )
+            # A large-M step writes the workspace, and a later step of the kernel reads the
+            # linear operands: a shared byte gives that step a wrong product.
+            linear = (weight, weight_scale, weight_scale_2)
+            assert all(spans_apart(large_m_workspace, t) for t in linear), (
+                "the large-M workspace shares no byte with the linear operands"
             )
 
 

@@ -939,8 +939,9 @@ class Nvfp4MarlinExperts(OpWrapper):
             spec=dict(tokens=6, num_local=4, ep_rank=0, topk=2, inter=128, latent=128, padding=2),
         ),
         Cell(
-            why="TC with cancelling slots: expert 1 negates the down weights of expert 0, and the "
-            "second score of a token is 2^-7 larger, so each slot is about 120 times the sum. "
+            why="TC with cancelling slots: expert 1 negates the down weights of expert 0. The "
+            "second score of a token is the first times 1 + 2^-7, so the slots are about 128 "
+            "and 129 times their sum. "
             "A BF16 rounding of each slot before the sum then moves the sum by many ulps. "
             "Clamp 2^30 and global scales of 0.25 keep FC1 and the activation exact",
             spec=dict(
@@ -1117,7 +1118,8 @@ class Nvfp4MarlinExperts(OpWrapper):
     comes from `make_tc_workspace(_TC_MAX_SLOTS, max_inter, device)` with max_inter at or
     above inter; it needs no start value. The kernels write the locks and the TC buffers, so
     these share no byte with each other or with an operand. `clamp` is finite and above zero.
-    `x` and the banks hold finite values: a kernel can drop a NaN that `reference` propagates.
+    `x`, `scores` and the banks hold finite values: a kernel can give a finite value where
+    `reference` gives NaN, as for an infinite score and a zero activation.
     `wgmma` is None or a `Nvfp4MarlinWgmmaMoeConfig` with the EP size of the banks and the SM
     count of the device of `x`.
 
@@ -1464,6 +1466,12 @@ class Nvfp4MarlinExperts(OpWrapper):
                 assert all(spans_apart(buffer, t) for t in (*operands, *buffers[:i])), (
                     "the locks and the TC buffers share no byte with each other or an operand"
                 )
+            # In the split-K reduction of a Marlin MoE GEMM, each CTA waits until its lock
+            # counts the CTAs before it from zero. Another start value makes the CTAs wait
+            # forever or reduce out of order.
+            assert not bool(workspace[: _min_moe_locks(x.device)].any()), (
+                "the Marlin MoE GEMMs start from zeroed locks"
+            )
         if branch == "wgmma":
             # FC1 computes the byte offset of each token row of x in 32-bit signed integers;
             # a larger offset reads another row.

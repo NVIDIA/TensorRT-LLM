@@ -16,7 +16,8 @@ does for the padding rows of a CUDA graph. An expert cell with ``cancel`` makes 
 of each token cancel, as its reason says.
 
 The guard tests of both entries run on the CPU. The guards read shapes, dtypes, devices and
-data pointers only, so CPU and meta tensors stand for the CUDA operands.
+data pointers, and the expert guard also reads the locks, so CPU and meta tensors stand for
+the CUDA operands.
 """
 
 import dataclasses
@@ -528,8 +529,9 @@ def test_nvfp4_marlin_experts_rejects_operands_the_kernels_misread() -> None:
     the weights in 16-byte vectors; the Marlin and WGMMA kernels read the scales in 16 bytes,
     the TC kernels in 8. The TC kernels store and load the activation buffer in 4-byte words.
     The kernels read the stored bits of every tensor on one device, and write the locks and
-    the TC buffers while they read the operands. Meta tensors have no memory, so the guard
-    does not compare their data pointers.
+    the TC buffers while they read the operands. The Marlin MoE GEMMs start from zeroed locks.
+    Meta tensors have no memory, so the guard does not compare their data pointers or read
+    their locks.
     """
     base = _guard_expert_args()
     tc = base["tc_workspace"]
@@ -576,3 +578,6 @@ def test_nvfp4_marlin_experts_rejects_operands_the_kernels_misread() -> None:
         check(workspace=base["expert_ids"].view(-1))
     with pytest.raises(AssertionError, match="share no byte"):
         check(workspace=tc.grp_exp[:4])
+    # The CPU counts as one SM of 4 locks; a last lock of -1 makes the split-K reduction hang.
+    with pytest.raises(AssertionError, match="zeroed locks"):
+        check(workspace=torch.tensor([0, 0, 0, -1], dtype=torch.int32))
