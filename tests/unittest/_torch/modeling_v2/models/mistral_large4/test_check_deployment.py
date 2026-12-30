@@ -1397,14 +1397,23 @@ def test_sm107_modelcore_shells_wire_copy_plan_and_numa_hooks(
     mod = importlib.import_module(f"{_PKG}.{subdir}.modeling")
     shell_cls = getattr(mod, cls_name)
 
+    def _stub_base_init(self, model, **kwargs) -> None:
+        torch.nn.Module.__init__(self)
+        self.epilogue = []
+
     monkeypatch.setattr(mod, inner_name, lambda _mc: SimpleNamespace())
-    monkeypatch.setattr(
-        mod.DecoderModelForCausalLM,
-        "__init__",
-        lambda self, model, **kwargs: torch.nn.Module.__init__(self),
-    )
+    monkeypatch.setattr(mod.DecoderModelForCausalLM, "__init__", _stub_base_init)
     monkeypatch.setattr(mod.DecoderModelForCausalLM, "__post_init__", lambda self: None)
     monkeypatch.setattr(mod.DecoderModelForCausalLM, "__pp_init__", lambda self: None)
+    monkeypatch.setattr(mod, "DraftModel", lambda _shell, _cfg: SimpleNamespace())
+    monkeypatch.setattr(
+        mod,
+        "MistralLarge4DSparkWorker",
+        lambda *_a, **_kw: SimpleNamespace(
+            set_target_model=lambda _m: None,
+            set_draft_model=lambda _d: None,
+        ),
+    )
 
     m = _mapping(layout, world)
     mc = dc_replace(
@@ -1413,6 +1422,11 @@ def test_sm107_modelcore_shells_wire_copy_plan_and_numa_hooks(
         max_batch_size=32,
     )
     mc.pretrained_config.softmax_tanh_gating = 30.0
+    mc.pretrained_config.kv_lora_rank = 512
+    mc.pretrained_config.qk_rope_head_dim = 64
+    mc.pretrained_config.qk_nope_head_dim = 128
+    mc.pretrained_config.v_head_dim = 128
+    mc.pretrained_config.max_position_embeddings = 32768
     shell = shell_cls(mc)
     plan = copy_plan_of(shell)
     hooks = runtime_hooks_of(shell)
@@ -1423,6 +1437,19 @@ def test_sm107_modelcore_shells_wire_copy_plan_and_numa_hooks(
     assert rh._SPEC_RNG_SITES <= plan.merge
     assert hooks.numa_local_pinned_buffers is True
     check_one_copy_path(shell, plan, hooks)
+
+    # Verify spec_config.max_draft_len propagates through the shell: at batch=512,
+    # draft_len=0 stays within 1024 expanded rows (includes RNG sites), while
+    # draft_len=3 expands to 2048 rows and excludes them.
+    large_no_spec_shell = shell_cls(dc_replace(mc, max_batch_size=512, spec_config=None))
+    assert rh._SPEC_RNG_SITES <= copy_plan_of(large_no_spec_shell).merge
+
+    dspark3 = SimpleNamespace(max_draft_len=3, _draft_model_config={"n_layers": 3})
+    large_spec_shell = shell_cls(dc_replace(mc, max_batch_size=512, spec_config=dspark3))
+    large_spec_plan = copy_plan_of(large_spec_shell)
+    assert rh._SPEC_RNG_SITES.isdisjoint(large_spec_plan.merge)
+    assert CopySite.DSA_BLOCK_TABLE in large_spec_plan.merge
+    check_one_copy_path(large_spec_shell, large_spec_plan, runtime_hooks_of(large_spec_shell))
 
     eager_mc = dc_replace(mc, use_cuda_graph=False)
     eager_shell = shell_cls(eager_mc)
