@@ -27,9 +27,27 @@ namespace kernels
 constexpr int kB300SmCount = 148;
 constexpr int kGB300SmCount = 152;
 
-//! Multiply FP8 input [M,5120] by Gate/Up weights [34816,5120] on SM103.
-//! Weights and scales contain all 17408 gate rows followed by the corresponding up rows.
-//! The epilogue writes E4M3 [M,17408] and four UE8M0 scales per column-major uint32_t.
+namespace fp8BlockGateUp
+{
+// The GEMM projects both halves. SwiGLU emits one channel per gate/up pair.
+constexpr uint32_t kHiddenSize = 5120;
+constexpr uint32_t kIntermediateSize = 17408;
+constexpr uint32_t kWeightRows = 2 * kIntermediateSize;
+
+// Each byte of a packed scale word holds one UE8M0 exponent.
+constexpr uint32_t kScaleBlock = 128;
+constexpr uint32_t kChannelsPerWord = kScaleBlock * sizeof(uint32_t);
+static_assert(kHiddenSize % kChannelsPerWord == 0 && kIntermediateSize % kChannelsPerWord == 0);
+constexpr uint32_t kInputScaleCols = kHiddenSize / kChannelsPerWord;
+constexpr uint32_t kOutputScaleCols = kIntermediateSize / kChannelsPerWord;
+
+constexpr uint32_t kTileRows = 128;
+constexpr uint32_t kClusterSize = 2;
+constexpr uint32_t kRowsPerCluster = kTileRows * kClusterSize;
+} // namespace fp8BlockGateUp
+
+//! Multiply FP8 inputs by gate-first weights and quantize the SwiGLU result on SM103.
+//! Weights and scales contain all gate rows followed by the corresponding up rows.
 //! Both activation scale arrays use M rounded up to four as the leading dimension.
 void invokeFp8BlockGateThenUp(void const* input, void const* weight, uint32_t const* inputScale,
     uint32_t const* weightScale, void* output, uint32_t* outputScale, uint32_t rows, uint32_t scaleLeadingDimension,

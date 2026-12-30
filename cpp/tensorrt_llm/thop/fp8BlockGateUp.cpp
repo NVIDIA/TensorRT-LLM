@@ -45,9 +45,10 @@ bool fp8BlockGateUpAvailable(std::optional<int64_t> numSms = std::nullopt)
 std::tuple<at::Tensor, at::Tensor> fp8BlockGateUp(
     at::Tensor const& input, at::Tensor const& inputScale, at::Tensor const& weight, at::Tensor const& weightScale)
 {
+    using namespace kernels::fp8BlockGateUp;
     TORCH_CHECK(fp8BlockGateUpAvailable(), "FP8 block Gate/Up requires BUILD_DEEP_GEMM=ON and SM103 in the build");
-    TORCH_CHECK(input.is_cuda() && input.dim() == 2 && input.size(1) == 5120 && input.is_contiguous(),
-        "input must be contiguous CUDA [M,5120]");
+    TORCH_CHECK(input.is_cuda() && input.dim() == 2 && input.size(1) == kHiddenSize && input.is_contiguous(),
+        "input must be contiguous CUDA [M,", kHiddenSize, "]");
     c10::cuda::CUDAGuard const guard(input.device());
     for (auto const& tensor : {inputScale, weight, weightScale})
     {
@@ -57,17 +58,18 @@ std::tuple<at::Tensor, at::Tensor> fp8BlockGateUp(
     }
     TORCH_CHECK(input.scalar_type() == at::ScalarType::Float8_e4m3fn && weight.scalar_type() == input.scalar_type(),
         "input/weight must be E4M3 FP8");
-    TORCH_CHECK(weight.sizes() == at::IntArrayRef({34816, 5120}) && weight.is_contiguous(),
-        "weight must be contiguous [34816,5120]");
+    TORCH_CHECK(weight.sizes() == at::IntArrayRef({kWeightRows, kHiddenSize}) && weight.is_contiguous(),
+        "weight must be contiguous [", kWeightRows, ",", kHiddenSize, "]");
     int64_t const rows = input.size(0);
-    TORCH_CHECK(rows <= std::numeric_limits<uint32_t>::max() - 255, "too many rows");
+    TORCH_CHECK(rows <= std::numeric_limits<uint32_t>::max() - (kRowsPerCluster - 1), "too many rows");
     int64_t const ld = (rows + 3) / 4 * 4;
-    TORCH_CHECK(inputScale.scalar_type() == at::kInt && inputScale.sizes() == at::IntArrayRef({rows, 10})
+    TORCH_CHECK(inputScale.scalar_type() == at::kInt && inputScale.sizes() == at::IntArrayRef({rows, kInputScaleCols})
             && inputScale.stride(0) == 1 && inputScale.stride(1) == ld,
-        "input scales must be packed column-major UE8M0 [M,10], ld=round_up(M,4)");
-    TORCH_CHECK(weightScale.scalar_type() == at::kInt && weightScale.sizes() == at::IntArrayRef({34816, 10})
-            && weightScale.stride(0) == 1 && weightScale.stride(1) == 34816,
-        "weight scales must be packed column-major UE8M0 [34816,10]");
+        "input scales must be packed column-major UE8M0 [M,", kInputScaleCols, "], ld=round_up(M,4)");
+    TORCH_CHECK(weightScale.scalar_type() == at::kInt
+            && weightScale.sizes() == at::IntArrayRef({kWeightRows, kInputScaleCols}) && weightScale.stride(0) == 1
+            && weightScale.stride(1) == kWeightRows,
+        "weight scales must be packed column-major UE8M0 [", kWeightRows, ",", kInputScaleCols, "]");
     auto const* properties = at::cuda::getDeviceProperties(input.get_device());
     int const numSms = properties->multiProcessorCount;
     TORCH_CHECK(properties->major == 10 && properties->minor == 3 && fp8BlockGateUpAvailable(numSms),
@@ -78,15 +80,15 @@ std::tuple<at::Tensor, at::Tensor> fp8BlockGateUp(
     TORCH_CHECK(cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone,
         "FP8 block Gate/Up is an eager-only operator");
     auto scaleStorage = inputScale;
-    if (inputScale.storage().nbytes() < static_cast<size_t>((inputScale.storage_offset() + ld * 10) * 4))
+    if (inputScale.storage().nbytes() < (inputScale.storage_offset() + ld * kInputScaleCols) * sizeof(uint32_t))
     {
         // A logical strided view may omit trailing padding in its last column.
         // TMA describes the aligned leading dimension, including those rows.
-        scaleStorage = at::zeros({10, ld}, inputScale.options()).transpose(0, 1);
+        scaleStorage = at::zeros({kInputScaleCols, ld}, inputScale.options()).transpose(0, 1);
         scaleStorage.narrow(0, 0, rows).copy_(inputScale);
     }
-    auto output = at::empty({rows, 17408}, input.options());
-    auto scales = at::zeros({34, ld}, inputScale.options()).transpose(0, 1).narrow(0, 0, rows);
+    auto output = at::empty({rows, kIntermediateSize}, input.options());
+    auto scales = at::zeros({kOutputScaleCols, ld}, inputScale.options()).transpose(0, 1).narrow(0, 0, rows);
 #if defined(TLLM_ENABLE_FP8_BLOCK_GATE_UP)
     if (rows != 0)
     {

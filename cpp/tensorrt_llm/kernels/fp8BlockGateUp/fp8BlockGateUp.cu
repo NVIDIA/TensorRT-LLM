@@ -47,15 +47,17 @@ void launchFp8BlockGateUp(void const* input, void const* weight, uint32_t const*
     cudaStream_t stream)
 {
     using namespace deep_gemm;
+    using namespace fp8BlockGateUp;
     using Epilogue = epilogue::transform::EpilogueIdentity;
     // A 128x256 accumulator tile produces 128 SwiGLU channels per row.
     // Each two-CTA cluster advances by the persistent grid size.
-    static_assert(NumSms % 2 == 0);
-    auto const kernel = sm103_fp8_block_gate_up_swiglu_impl<cute::UMMA::Major::K, cute::UMMA::Major::K, 128, 128, 128,
-        0, 34816, 5120, 128, 256, 128, 1, 128, 128, 128, 5, 2, 128, 128, 2, false, NumSms, false, true,
-        GemmType::Normal, false, cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::bfloat16_t, Epilogue>;
-    constexpr uint32_t kN = 34816;
-    constexpr uint32_t kK = 5120;
+    static_assert(NumSms % kClusterSize == 0);
+    constexpr uint32_t kN = kWeightRows;
+    constexpr uint32_t kK = kHiddenSize;
+    auto const kernel = sm103_fp8_block_gate_up_swiglu_impl<cute::UMMA::Major::K, cute::UMMA::Major::K, kScaleBlock,
+        kScaleBlock, kScaleBlock, 0, kN, kK, kTileRows, 2 * kScaleBlock, kScaleBlock, 1, 128, 128, 128, 5, 2, 128, 128,
+        kClusterSize, false, NumSms, false, true, GemmType::Normal, false, cutlass::float_e4m3_t, cutlass::float_e4m3_t,
+        cutlass::bfloat16_t, Epilogue>;
     constexpr uint32_t kSharedMemory = 223232;
     int device = 0;
     TLLM_CUDA_CHECK(cudaGetDevice(&device));
@@ -66,24 +68,25 @@ void launchFp8BlockGateUp(void const* input, void const* weight, uint32_t const*
         sConfiguredDevice = device;
     }
     cute::TmaDescriptor a{}, b{}, sfa{}, sfb{}, result{};
-    uint32_t const inputLd = (rows + 3) / 4 * 4;
-    encodeMap(a, input, CU_TENSOR_MAP_DATA_TYPE_UINT8, kK, rows, kK, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B);
-    encodeMap(b, weight, CU_TENSOR_MAP_DATA_TYPE_UINT8, kK, kN, kK, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B);
-    encodeMap(sfa, inputScale, CU_TENSOR_MAP_DATA_TYPE_UINT32, inputLd, 10, static_cast<uint64_t>(inputLd) * 4, 128, 1,
-        CU_TENSOR_MAP_SWIZZLE_NONE);
-    // Each CTA loads two disjoint 128-row scale tiles from the gate and up halves.
-    encodeMap(sfb, weightScale, CU_TENSOR_MAP_DATA_TYPE_UINT32, kN, 10, static_cast<uint64_t>(kN) * 4, 128, 1,
-        CU_TENSOR_MAP_SWIZZLE_NONE);
     encodeMap(
-        result, output, CU_TENSOR_MAP_DATA_TYPE_UINT8, kN / 2, rows, kN / 2, 128, 128, CU_TENSOR_MAP_SWIZZLE_128B);
+        a, input, CU_TENSOR_MAP_DATA_TYPE_UINT8, kK, rows, kK, kScaleBlock, kTileRows, CU_TENSOR_MAP_SWIZZLE_128B);
+    encodeMap(
+        b, weight, CU_TENSOR_MAP_DATA_TYPE_UINT8, kK, kN, kK, kScaleBlock, kScaleBlock, CU_TENSOR_MAP_SWIZZLE_128B);
+    encodeMap(sfa, inputScale, CU_TENSOR_MAP_DATA_TYPE_UINT32, scaleLeadingDimension, kInputScaleCols,
+        scaleLeadingDimension * sizeof(uint32_t), kTileRows, 1, CU_TENSOR_MAP_SWIZZLE_NONE);
+    // Each CTA loads two disjoint 128-row scale tiles from the gate and up halves.
+    encodeMap(sfb, weightScale, CU_TENSOR_MAP_DATA_TYPE_UINT32, kN, kInputScaleCols, kN * sizeof(uint32_t), kScaleBlock,
+        1, CU_TENSOR_MAP_SWIZZLE_NONE);
+    encodeMap(result, output, CU_TENSOR_MAP_DATA_TYPE_UINT8, kIntermediateSize, rows, kIntermediateSize, kScaleBlock,
+        kTileRows, CU_TENSOR_MAP_SWIZZLE_128B);
     Epilogue epilogue{};
     epilogue.sfd = outputScale;
     epilogue.sfd_stride = scaleLeadingDimension;
     epilogue.shape_m = rows;
-    epilogue.shape_n = kN / 2;
+    epilogue.shape_n = kIntermediateSize;
     cudaLaunchAttribute attribute{};
     attribute.id = cudaLaunchAttributeClusterDimension;
-    attribute.val.clusterDim = {2, 1, 1};
+    attribute.val.clusterDim = {kClusterSize, 1, 1};
     cudaLaunchConfig_t config{};
     config.gridDim = {NumSms, 1, 1};
     config.blockDim = {256, 1, 1};
@@ -91,8 +94,9 @@ void launchFp8BlockGateUp(void const* input, void const* weight, uint32_t const*
     config.stream = stream;
     config.attrs = &attribute;
     config.numAttrs = 1;
-    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, static_cast<int*>(nullptr), (rows + 255) / 256 * 256, kN, kK,
-        rows, static_cast<uint8_t*>(output), outputScale, scaleLeadingDimension, epilogue, a, b, sfa, sfb, result));
+    uint32_t const paddedRows = (rows + kRowsPerCluster - 1) / kRowsPerCluster * kRowsPerCluster;
+    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, static_cast<int*>(nullptr), paddedRows, kN, kK, rows,
+        static_cast<uint8_t*>(output), outputScale, scaleLeadingDimension, epilogue, a, b, sfa, sfb, result));
 }
 } // namespace
 

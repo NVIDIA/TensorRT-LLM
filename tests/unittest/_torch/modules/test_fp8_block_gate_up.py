@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from tensorrt_llm._torch.modules.fp8_block_fusion import HIDDEN_SIZE, INTERMEDIATE_SIZE
 from tensorrt_llm._torch.modules.fp8_block_gate_up import Fp8BlockGateUp
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import (
@@ -66,15 +67,21 @@ def projection(sm103_gate_up: None) -> Linear:
     module.lora = module.bias = None
     module._weights_transformed = True
     module.fp8_low_m_gemm = Fp8BlockScaleLowMGemmRange()
+    weight_rows = 2 * INTERMEDIATE_SIZE
+    scale_cols = HIDDEN_SIZE // 512
     module.weight = nn.Parameter(
-        (torch.randn((34816, 5120), device="cuda", dtype=torch.bfloat16) * 0.02).to(
+        (torch.randn((weight_rows, HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16) * 0.02).to(
             torch.float8_e4m3fn
         ),
         requires_grad=False,
     )
-    exponents = torch.randint(124, 129, (272, 10, 4), device="cuda", dtype=torch.int64)
+    exponents = torch.randint(
+        124, 129, (weight_rows // 128, scale_cols, 4), device="cuda", dtype=torch.int64
+    )
     packed = (exponents << (torch.arange(4, device="cuda") * 8)).sum(-1).to(torch.int32)
-    scale = torch.empty_strided((34816, 10), (1, 34816), device="cuda", dtype=torch.int32)
+    scale = torch.empty_strided(
+        (weight_rows, scale_cols), (1, weight_rows), device="cuda", dtype=torch.int32
+    )
     scale.copy_(packed.repeat_interleave(128, 0))
     module.weight_scale = nn.Parameter(scale, requires_grad=False)
     return module
@@ -101,9 +108,9 @@ class _RecordedDownProjection(nn.Module):
 @torch.inference_mode()
 def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, rows: int) -> None:
     component = Fp8BlockGateUp()
-    x = torch.randn((rows, 5120), device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((rows, HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16)
     ld = (rows + 3) // 4 * 4
-    amplitude = torch.exp2(torch.arange(40, device="cuda").remainder(3).float() - 1)
+    amplitude = torch.exp2(torch.arange(HIDDEN_SIZE // 128, device="cuda").remainder(3).float() - 1)
     x *= amplitude.repeat_interleave(128).to(torch.bfloat16)
     qa, sfa = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(x, False)
     h1 = torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
@@ -113,8 +120,8 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, row
         h1, None, False
     )
     actual, actual_sf = component(projection, x)
-    assert actual.shape == (rows, 17408) and actual.dtype == torch.float8_e4m3fn
-    assert actual_sf.shape == (rows, 34) and actual_sf.stride() == (1, ld)
+    assert actual.shape == (rows, INTERMEDIATE_SIZE) and actual.dtype == torch.float8_e4m3fn
+    assert actual_sf.shape == (rows, INTERMEDIATE_SIZE // 512) and actual_sf.stride() == (1, ld)
     actual_dequant, expected_dequant = _dequant(actual, actual_sf), _dequant(expected, expected_sf)
     # The two GEMM schedules may round BF16 ties differently before the same
     # BF16 SwiGLU and block quantization. Check both local and aggregate error.
@@ -133,7 +140,7 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, row
     mlp.layer_idx = 0
     mlp.fp8_block_gate_up = component
     marker = object()
-    padded_sfa = torch.zeros((10, ld), device="cuda", dtype=torch.int32).T
+    padded_sfa = torch.zeros((HIDDEN_SIZE // 512, ld), device="cuda", dtype=torch.int32).T
     padded_sfa[:rows].copy_(sfa)
     direct, direct_sf = GatedMLP.forward(
         mlp, (qa, padded_sfa[:rows]), final_all_reduce_params=marker
@@ -142,8 +149,8 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, row
     assert torch.equal(direct.view(torch.uint8), actual.view(torch.uint8))
     assert torch.equal(direct_sf, actual_sf)
 
-    offset_scale = torch.empty(ld * 10 + 1, device=sfa.device, dtype=sfa.dtype)
-    offset_scale = offset_scale[1:].view(10, ld).T[:rows]
+    offset_scale = torch.empty(padded_sfa.numel() + 1, device=sfa.device, dtype=sfa.dtype)
+    offset_scale = offset_scale[1:].view(-1, ld).T[:rows]
     offset_scale.copy_(sfa)
     assert offset_scale.stride() == (1, ld) and offset_scale.data_ptr() % 16 == 4
     assert component(projection, (qa, offset_scale)) is None
@@ -158,6 +165,36 @@ def test_native_epilogue_against_gemm_swiglu_block_quant(projection: Linear, row
     )
     assert torch.equal(offset_out.view(torch.uint8), direct.view(torch.uint8))
     assert torch.equal(offset_sf, direct_sf)
+
+
+@torch.inference_mode()
+def test_gate_up_rejects_mismatched_dimensions(projection: Linear) -> None:
+    """Python falls back and direct native calls reject the same unsupported dimensions."""
+    component = Fp8BlockGateUp()
+    native = torch.ops.trtllm.fp8_block_gate_up_swiglu_gate_first
+    rows = 1024
+    x = torch.zeros((rows, HIDDEN_SIZE), device="cuda", dtype=torch.float8_e4m3fn)
+    scales = torch.zeros((HIDDEN_SIZE // 512, rows), device="cuda", dtype=torch.int32).T
+    short = x[:, :-512].contiguous()
+    assert component(projection, (short, scales)) is None
+    with pytest.raises(RuntimeError, match="input must be contiguous CUDA"):
+        native(short, scales, projection.weight, projection.weight_scale)
+
+    assert component(projection, (x, scales[:, :-1])) is None
+    with pytest.raises(RuntimeError, match="input scales must be packed"):
+        native(x, scales[:, :-1], projection.weight, projection.weight_scale)
+
+    weight_scale = projection.weight_scale
+    projection.weight_scale = nn.Parameter(weight_scale[:, :-1], requires_grad=False)
+    assert component(projection, (x, scales)) is None
+    with pytest.raises(RuntimeError, match="weight scales must be packed"):
+        native(x, scales, projection.weight, projection.weight_scale)
+    projection.weight_scale = weight_scale
+
+    projection.weight = nn.Parameter(projection.weight[:-256], requires_grad=False)
+    assert component(projection, (x, scales)) is None
+    with pytest.raises(RuntimeError, match="weight must be contiguous"):
+        native(x, scales, projection.weight, projection.weight_scale)
 
 
 @pytest.mark.cpu_only
