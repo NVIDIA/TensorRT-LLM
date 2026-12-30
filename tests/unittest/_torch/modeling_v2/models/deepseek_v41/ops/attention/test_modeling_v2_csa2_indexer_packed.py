@@ -9,6 +9,8 @@ position set against the tiled `csa2_indexer_topk_prefill` publication (same 97%
 candidates on the score band of `check_consumer_picks`.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from _v41_util import DEV, IS_SM103, check_consumer_picks, overlap, request_index_pools
@@ -73,17 +75,31 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     plan = csa2_indexer_plan(segs, ratio, mp, s.get("budget", BUDGET), DEV)
     want = (8, 50) if s.get("cand") else None
     args = (q, w, vis, pool, table, ratio, TOPK, plan, mp, want)
-    fused = reserve_gvr_v2_prefill(q.device, len(q)) if s.get("fused_prefix") else None
-    with validating(csa2_indexer_topk_packed):
-        got, cand = csa2_indexer_topk_packed(*args, fused_prefix=fused)
-    ref = csa2_indexer_topk_packed.reference(*args, fused_prefix=fused)
-    if fused:
-        assert cand is None
-        assert (got >= 0).all() and (got < vis[:, None]).all()
-        assert (got[:, 1:] > got[:, :-1]).all()
-    assert got.shape == ref.shape
-    assert torch.equal(got < 0, ref < 0)
-    assert overlap(got, ref) > 0.97
+    ref = csa2_indexer_topk_packed.reference(*args)
+
+    def check(workspace):
+        with validating(csa2_indexer_topk_packed):
+            got, cand = csa2_indexer_topk_packed(*args, fused_prefix=workspace)
+        assert got.shape == ref.shape
+        assert torch.equal(got < 0, ref < 0)
+        assert overlap(got, ref) > 0.97
+        if workspace is not None:
+            assert cand is None
+            assert (got >= 0).all() and (got < vis[:, None]).all()
+            assert (got[:, 1:] > got[:, :-1]).all()
+        return cand
+
+    if s.get("fused_prefix"):
+        check(reserve_gvr_v2_prefill(q.device, len(q)))
+        # The dense selector must fill all 17 rows when the workspace refuses the group.
+        small = reserve_gvr_v2_prefill(q.device, 8)
+        assert small.pool.capacity < len(q)
+        with patch.object(small, "try_topk", wraps=small.try_topk) as attempt:
+            check(small)
+        attempt.assert_called_once()
+        return
+
+    cand = check(None)
     if want is None:
         return
     # the candidates as the tiled path publishes them, and a consumer over the packed ones
