@@ -1015,16 +1015,22 @@ class RopeParams:
 
         return rope_params
 
-    def create_rope_const_params(self, interleave: bool = True):
+    def create_rope_const_params(
+        self,
+        interleave: bool = True,
+        device: Union[str, torch.device] = 'cuda',
+    ):
         if self.dim == 0:
             return None, None
 
+        resolved_device = torch.device(device)
         RopeConstParams = namedtuple("RopeConstParams", ["inv_freq", "cos_sin"])
         extra_attrs = get_model_extra_attrs()
         cache = (extra_attrs.setdefault("rope_const_params", {})
                  if extra_attrs is not None else None)
+        cache_key = (self, interleave, resolved_device)
         if cache is not None:
-            rope_const_params = cache.get((self, interleave), None)
+            rope_const_params = cache.get(cache_key, None)
             if rope_const_params is not None and rope_const_params.cos_sin(
             ) is not None:
                 return (
@@ -1078,7 +1084,7 @@ class RopeParams:
             rope_inv_freq = torch.tensor(
                 rope_inv_freq,
                 dtype=torch.float32,
-                device='cuda',
+                device=resolved_device,
             )
         if not interleave:
             rope_cos_sin = rope_cos_sin.reshape(
@@ -1087,10 +1093,10 @@ class RopeParams:
         rope_cos_sin = torch.tensor(
             rope_cos_sin,
             dtype=torch.float32,
-            device='cuda',
+            device=resolved_device,
         )
         if cache is not None:
-            cache[(self, interleave)] = RopeConstParams(
+            cache[cache_key] = RopeConstParams(
                 weakref.ref(rope_inv_freq)
                 if rope_inv_freq is not None else None,
                 weakref.ref(rope_cos_sin),

@@ -225,7 +225,9 @@ class _FlatLayerAdapter:
             required_max_positions,
         )
         if required_max_positions > table_max_positions:
-            self.rotary_inv_freq, self.rotary_cos_sin = self.rope_params.create_rope_const_params()
+            self.rotary_inv_freq, self.rotary_cos_sin = self.rope_params.create_rope_const_params(
+                device=self._device
+            )
 
 
 def clear_thop_fmha_dispatcher_cache() -> None:

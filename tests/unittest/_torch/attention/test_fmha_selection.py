@@ -345,28 +345,28 @@ def test_bypass_fmha_perf_gates_context_env_and_cache_isolation(
         refresh_fmha_perf_gate_bypass_env,
     )
 
-    monkeypatch.delenv(FMHA_BYPASS_PERF_GATE_ENV, raising=False)
-    refresh_fmha_perf_gate_bypass_env()
-    assert is_fmha_perf_gate_bypassed() is False
-
-    with bypass_fmha_perf_gates():
-        assert is_fmha_perf_gate_bypassed() is True
-        assert fmha_manager._is_fmha_cache_enabled() is False
-        with bypass_fmha_perf_gates():
-            assert is_fmha_perf_gate_bypassed() is True
-        assert is_fmha_perf_gate_bypassed() is True
-    assert is_fmha_perf_gate_bypassed() is False
-
-    with bypass_fmha_perf_gates(False):
-        assert is_fmha_perf_gate_bypassed() is False
-
-    monkeypatch.setenv(FMHA_BYPASS_PERF_GATE_ENV, "1")
-    refresh_fmha_perf_gate_bypass_env()
     try:
-        assert is_fmha_perf_gate_bypassed() is True
-        assert fmha_manager._is_fmha_cache_enabled() is False
+        with monkeypatch.context() as mp:
+            mp.delenv(FMHA_BYPASS_PERF_GATE_ENV, raising=False)
+            refresh_fmha_perf_gate_bypass_env()
+            assert is_fmha_perf_gate_bypassed() is False
+
+            with bypass_fmha_perf_gates():
+                assert is_fmha_perf_gate_bypassed() is True
+                assert fmha_manager._is_fmha_cache_enabled() is False
+                with bypass_fmha_perf_gates():
+                    assert is_fmha_perf_gate_bypassed() is True
+                assert is_fmha_perf_gate_bypassed() is True
+            assert is_fmha_perf_gate_bypassed() is False
+
+            with bypass_fmha_perf_gates(False):
+                assert is_fmha_perf_gate_bypassed() is False
+
+            mp.setenv(FMHA_BYPASS_PERF_GATE_ENV, "1")
+            refresh_fmha_perf_gate_bypass_env()
+            assert is_fmha_perf_gate_bypassed() is True
+            assert fmha_manager._is_fmha_cache_enabled() is False
     finally:
-        monkeypatch.delenv(FMHA_BYPASS_PERF_GATE_ENV, raising=False)
         refresh_fmha_perf_gate_bypass_env()
 
 
@@ -3641,9 +3641,9 @@ def test_modeling_v2_dispatch_guards_rope_table_and_no_hotpath_env_reads(
     assert dense_calls == []
     assert len(fallback_calls) == 5
 
-    # #24: _FlatLayerAdapter._ensure_rope_table_size validates caller rotary table and expands when undersized.
-    rope_params = RopeParams(dim=64, max_positions=512)
-    adapter = mv2_fmha._FlatLayerAdapter(
+    # #24: _FlatLayerAdapter._ensure_rope_table_size validates caller rotary table, expands on adapter device,
+    # and preserves _THOP_DISPATCHER_CACHE key identity after growth.
+    dispatcher_kwargs = dict(
         layer_idx=0,
         local_layer_idx=0,
         num_heads=128,
@@ -3661,36 +3661,38 @@ def test_modeling_v2_dispatch_guards_rope_table_and_no_hotpath_env_reads(
         q_scaling=1.0,
         attention_chunk_size=None,
         position_embedding_type=0,
-        rope_params=rope_params,
         skip_correction_threshold=0.0,
+        sparse_params=None,
         device=torch.device("cpu"),
+        fmha_libs=(_DenseOnlyMlaStub,),
+        fmha_selector=None,
+        use_fmha_libs_env=False,
+    )
+    rope_params = RopeParams(dim=64, max_positions=512)
+    adapter, manager = mv2_fmha._get_or_create_thop_dispatcher(
+        rope_params=rope_params, **dispatcher_kwargs
     )
     caller_cos_sin = torch.ones(1024 * 64, dtype=torch.float32)
     adapter.rotary_cos_sin = caller_cos_sin
-    rope_create_calls: list[int] = []
+    adapter._ensure_rope_table_size(1024)
+    assert adapter.rotary_cos_sin is caller_cos_sin
+    assert adapter.rope_params.max_positions == 1024
+    assert rope_params.max_positions == 512
 
-    def _fake_create_rope_const_params(self_rp, *args, **kwargs):
-        rope_create_calls.append(self_rp.max_positions)
-        inv_freq = torch.ones(self_rp.dim // 2, dtype=torch.float32)
-        floats_per_pos = self_rp.dim * (2 if self_rp.duplicate_data else 1)
-        cos_sin = torch.ones(self_rp.max_positions * floats_per_pos, dtype=torch.float32)
-        return inv_freq, cos_sin
+    adapter._ensure_rope_table_size(2048)
+    assert adapter.rope_params.max_positions == 2048
+    assert rope_params.max_positions == 512
+    assert adapter.rotary_inv_freq is not None
+    assert adapter.rotary_inv_freq.device == torch.device("cpu")
+    assert adapter.rotary_cos_sin is not None
+    assert adapter.rotary_cos_sin.device == torch.device("cpu")
+    assert adapter.rotary_cos_sin.numel() >= 2048 * 64
 
-    with monkeypatch.context() as mp:
-        mp.setattr(RopeParams, "create_rope_const_params", _fake_create_rope_const_params)
-        adapter._ensure_rope_table_size(1024)
-        assert adapter.rotary_cos_sin is caller_cos_sin
-        assert rope_create_calls == []
-        assert adapter.rope_params.max_positions == 1024
-        assert rope_params.max_positions == 512
-
-        adapter._ensure_rope_table_size(2048)
-        assert rope_create_calls == [2048]
-        assert adapter.rope_params.max_positions == 2048
-        assert rope_params.max_positions == 512
-        assert adapter.rotary_inv_freq is not None
-        assert adapter.rotary_cos_sin is not None
-        assert adapter.rotary_cos_sin.numel() == 2048 * 64
+    adapter_again, manager_again = mv2_fmha._get_or_create_thop_dispatcher(
+        rope_params=RopeParams(dim=64, max_positions=512), **dispatcher_kwargs
+    )
+    assert adapter_again is adapter
+    assert manager_again is manager
 
     # #25: Hot-path should_dispatch_thop_fmha() and is_fmha_perf_gate_bypassed() never read os.environ.
     def _forbid_env(*args, **kwargs):
