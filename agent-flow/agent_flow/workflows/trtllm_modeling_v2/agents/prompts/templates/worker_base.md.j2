@@ -84,10 +84,11 @@ work and write.
   report before you build it.
 - **A task assigned to register the target's e2e tests in CI** adds the
   generated cases to `tests/integration/test_lists/test-db/` by case ID
-  (`accuracy/modeling_v2/<family>/<target>/test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`),
-  using the whole file only when `e2e_cases.yaml` has at most two cases, and
-  choosing lists whose hardware can run each case. Other tasks leave
-  `test_lists/` untouched.
+  (`accuracy/modeling_v2/<family>/<target>/test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`).
+  Choose a list whose hardware can run the case. For QA accuracy cases, use
+  `tests/integration/test_lists/qa/` instead and always specify the test node.
+  Only `test-db` permits a whole file with at most two cases in `e2e_cases.yaml`.
+  Other tasks leave `test_lists/` untouched.
 - **Delivery runs unit tests from the checkout root with `--timeout=180` per
   test**: keep `tests/unittest/` fast and synthetic or single-slice
   (full-checkpoint `LLM` loads belong in `test_e2e.py`), and resolve optional

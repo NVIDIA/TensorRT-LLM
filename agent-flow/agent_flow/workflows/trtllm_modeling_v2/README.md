@@ -79,14 +79,8 @@ When a family already routes the architecture, start from its closest ModelCore:
    tests.
 
 For a new family, add `models/<family>/routing.py` with `@routes("<Architecture>")`.
+Import the routing module at the top level of `models/__init__.py` to register the route.
 Set `has_builtin=False` on `@routes` if the architecture has no built-in implementation.
-Import the routing module in `models/__init__.py` so the decorator registers the route:
-
-```python
-from .gpt_oss import routing as gpt_oss_routing  # noqa: F401
-```
-
-Replace `gpt_oss` with the new family name in both places.
 
 ### 3. Generate the e2e test
 
@@ -98,9 +92,8 @@ If the task runs a dataset check, this writes `test_e2e.py` and `e2e_cases.yaml`
 `tests/integration/defs/accuracy/modeling_v2/<family>/<model_core>/`. Do not edit them by hand.
 Run the command again after each change to the task.
 
-If the task runs no dataset checks, the command writes neither file. For a task that
-requires a CI test, specify existing pytest nodes in `verification.<feature>.e2e.pytest`
-instead. Check that a test list selects at least one node per feature.
+Without dataset checks, the command writes neither file. If the task requires a CI test,
+use `verification.<feature>.e2e.pytest`. Register at least one selected node per feature.
 
 ### 4. Test on GPUs before you commit
 
@@ -113,12 +106,12 @@ trtllm-modeling-v2 gate e2e --task "$TASK" --unit core --member tp1 \
     --tree "$REPO" --datasets generate --workdir "$RUN/gate"
 ```
 
-This command loads the model at `tp1`, sends the boot prompts and requires a non-empty answer to
-each. It also confirms that each rank loaded the new ModelCore. It usually takes a few minutes.
-It prints the verdict and exits with 0 on a pass.
+For a generated test, `--datasets generate` runs the boot prompts at `tp1`.
+It checks for non-empty answers and confirms that each rank loaded the new ModelCore.
 
 - Add the benchmark with `--datasets generate,gsm8k`, or remove `--datasets` to run the whole
   case.
+- For an existing pytest test, omit `--datasets`. It does not filter the configured pytest nodes.
 - Select another feature with `--unit` and another layout with `--member`.
 
 Repeat until the checks that you need pass. A `gate` result is for debugging only. Delivery needs
@@ -129,14 +122,15 @@ Repeat until the checks that you need pass. A `gate` result is for debugging onl
 Register generated cases by case ID (`.../test_e2e.py::TestModelingV2<Cls>::test_e2e[<case-id>]`)
 in `tests/integration/test_lists/test-db/`. For accuracy cases that run on the QA schedule
 instead, use an explicit test selector in `tests/integration/test_lists/qa/`.
-Commit the code, tests and any generated files with `git commit -s`. Then run `accept` on the clean checkout:
+Commit the code, tests and any generated files with `git commit -s`.
+Then run `accept` on the clean checkout:
 
 ```bash
 trtllm-modeling-v2 accept --task "$TASK" --workspace "$RUN/accept-1"
 ```
 
-`accept` measures each required check once, on a snapshot of HEAD. It confirms that each rank
-loaded the new ModelCore. Then it runs the delivery checks: routing, test registration, commit
+`accept` measures each required check once, on a snapshot of HEAD. For whole-model tests, it checks
+which ModelCore each rank loaded. Then it runs the delivery checks: routing, test registration, commit
 sign-off and the delivered tests at HEAD. It starts no agent. If a check fails, fix the code,
 commit and run `accept` again in a new workspace.
 
