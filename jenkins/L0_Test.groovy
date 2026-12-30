@@ -2115,7 +2115,7 @@ def getMountListForSlurmTest(SlurmCluster cluster, boolean useSbatch = false)
 // Resolves per-application shared cache mounts and launch exports for a Slurm sbatch stage
 // from jenkins/config/shared_cache_registry.yml. Returns null when disabled or not applicable;
 // any unexpected resolution error logs a warning and falls back to cold start.
-def getSharedCacheLaunch(pipeline, SlurmCluster cluster, String clusterName, String stageName, String llmSrcLocal)
+def getSharedCacheLaunch(pipeline, SlurmCluster cluster, String clusterName, String stageName, String llmSrcLocal, String resource)
 {
     if (isInfraDryRun() || !cluster || cluster.containerRuntime.toString() != "ENROOT" || !cluster.scratchPath) {
         return null
@@ -2139,6 +2139,7 @@ def getSharedCacheLaunch(pipeline, SlurmCluster cluster, String clusterName, Str
                 --scratch-path "${escapeShellDoubleQuoted(cluster.scratchPath)}" \
                 --container-runtime "${escapeShellDoubleQuoted(cluster.containerRuntime.toString())}" \
                 --stage-name "${escapeShellDoubleQuoted(stageName)}" \
+                --resource "${resource}" \
                 --post-merge-build-number "${escapeShellDoubleQuoted(postMergeBuildNumber)}" \
                 --job-name "${escapeShellDoubleQuoted(jobName)}" \
                 --disable-shared-cache "${escapeShellDoubleQuoted(disableFlag)}" \
@@ -2148,19 +2149,38 @@ def getSharedCacheLaunch(pipeline, SlurmCluster cluster, String clusterName, Str
             return null
         }
         def parsed = pipeline.readJSON(text: resolvedJson, returnPojo: true)
-        // Registry output is data, never a shell fragment or authorization to write.
-        if (!parsed?.version || !parsed?.policy || !(parsed.version ==~ /[a-zA-Z0-9][a-zA-Z0-9_-]*/) ||
-                !(parsed?.policy ==~ /[A-Za-z0-9+\/=]+/) ||
-                !(cluster.scratchPath ==~ /(\/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)+/)) {
+        if (!parsed?.apps || !(cluster.scratchPath ==~ /(\/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)+/)) {
+            return null
+        }
+        // A registry entry can select an adapter but cannot grant it a writer.
+        def postMerge = globalVars[JOB_TYPE] == 'L0_PostMerge' && !globalVars[GITHUB_PR_API_URL] &&
+                (postMergeBuildNumber ==~ /[1-9][0-9]*/)
+        def apps = []
+        for (def app : parsed.apps) {
+            if (!app.name || !app.version || !app.policy ||
+                    !(app.name ==~ /[a-z][a-z0-9_]*/) || !(app.version ==~ /[a-zA-Z0-9][a-zA-Z0-9_-]*/) ||
+                    !(app.policy ==~ /[A-Za-z0-9+\/=]+/)) {
+                return null
+            }
+            def adapter = "${llmSrcLocal}/jenkins/scripts/shared_cache_adapters/${app.name}.py"
+            if (!pipeline.fileExists(adapter)) {
+                echo "WARNING: Missing shared cache adapter for ${app.name}. Skipping it."
+                continue
+            }
+            def canPublish = postMerge && (app.name in ['kernel_cache'])
+            apps << [
+                name: app.name,
+                root: "${cluster.scratchPath}/users/svc_tensorrt/ci_cache/${app.name}/${app.version}",
+                policy: app.policy,
+                writer: canPublish ? pipeline.readFile(file: adapter, encoding: "Base64") : null,
+            ]
+        }
+        if (!apps) {
             return null
         }
         return [
-            root: "${cluster.scratchPath}/users/svc_tensorrt/ci_cache/kernel_cache/${parsed.version}",
-            policy: parsed.policy,
-            // A manually selected post-merge stage on a PR must stay read-only.
-            postMerge: !globalVars[GITHUB_PR_API_URL] && (postMergeBuildNumber ==~ /[1-9][0-9]*/),
+            apps: apps,
             helper: pipeline.readFile(file: "${llmSrcLocal}/jenkins/scripts/slurm_cache_sbatch.sh"),
-            adapter: pipeline.readFile(file: "${llmSrcLocal}/jenkins/scripts/shared_cache_adapter.py", encoding: "Base64"),
         ]
     } catch (Exception e) {
         echo "WARNING: Failed to resolve shared cache mounts for ${stageName} on ${clusterName}: ${e.message}. Falling back to cold start."
@@ -2755,7 +2775,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 def mounts = getMountListForSlurmTest(cluster, true).join(",")
                 // An existing Slurm retry can recover from a mount failure after the host check.
                 def sharedCache = (retryContext?.attempt ?: 1) == 1 ?
-                    getSharedCacheLaunch(pipeline, cluster, partition.clusterName, stageName, llmSrcLocal) : null
+                    getSharedCacheLaunch(pipeline, cluster, partition.clusterName, stageName, llmSrcLocal, gpuCount > 0 ? 'gpu' : 'cpu') : null
                 if (sharedCache) {
                     mounts += '${sharedCacheMounts}'
                 }
@@ -2937,14 +2957,18 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     "export ${varName}=\"${escapeShellDoubleQuoted(value)}\""
                 }.join('\n')
                 def cacheWriter = ""
+                envExportStatements += "\nunset TRTLLM_CACHE_APPS TRTLLM_CACHE_WRITEBACK TRTLLM_CACHE_POLICY"
                 if (sharedCache) {
-                    // Background servers do not expose a complete rank verdict. Keep those jobs read-only.
-                    def writable = sharedCache.postMerge && !disaggMultiNodeMode && !modelExpress
-                    def role = writable ? "post_merge" : "pre_merge"
-                    envExportStatements += "\n${sharedCache.helper}\ncache_prepare '${sharedCache.root}' '${sharedCache.policy}' ${role}"
-                    if (writable) {
-                        def expectedRanks = aggMultiNodeMode ? '${world_size}' : '${SLURM_NTASKS:-1}'
-                        cacheWriter = "\nset +x\ncache_publish ${expectedRanks} '${sharedCache.adapter}'\n"
+                    envExportStatements += "\n${sharedCache.helper}\ncache_init"
+                    def expectedRanks = aggMultiNodeMode ? '${world_size}' : '${SLURM_NTASKS:-1}'
+                    for (def app : sharedCache.apps) {
+                        // Background servers do not expose a complete rank verdict.
+                        def writable = app.writer && !disaggMultiNodeMode && !modelExpress
+                        def role = writable ? "post_merge" : "pre_merge"
+                        envExportStatements += "\ncache_prepare '${app.name}' '${app.root}' '${app.policy}' ${role}"
+                        if (writable) {
+                            cacheWriter += "\nset +x\ncache_publish ${expectedRanks} '${app.name}' '${app.writer}'\n"
+                        }
                     }
                 }
 

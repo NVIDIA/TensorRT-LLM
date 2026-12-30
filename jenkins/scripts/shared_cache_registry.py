@@ -13,10 +13,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Validate and resolve CI shared cache mounts from shared_cache_registry.yml."""
+"""Validate the registry and select apps for one CI task.
+
+Register supported sub-caches in ADAPTERS. Each shared_cache_adapters/<app>.py
+receives load, usage or store and a base64 JSON request in TRTLLM_CACHE_POLICY.
+The shared mount is /ci-cache/<app>. After loading, publish .loaded.json under
+/tmp/trtllm_shared/<app>/data, even on a cold miss. Each test rank then sources
+the optional <app>.sh with that directory as $1. Writers run standalone Python
+without the test workspace and require separate authorization in L0_Test.
+"""
 
 import argparse
 import base64
+import fnmatch
 import json
 import os
 import re
@@ -29,17 +38,18 @@ DEFAULT_REGISTRY_FILE = os.path.join(
     "shared_cache_registry.yml",
 )
 
-ROOT = "users/svc_tensorrt/ci_cache"
-MOUNT = "/ci-cache/kernel_cache"
-SUB_CACHES = (
-    "triton",
-    "inductor",
-    "flashinfer",
-    "trtllm_cute_dsl",
-    "cuda",
-    "trtllm_gen",
-    "deep_gemm",
-)
+# Adapter names are fixed by CI. Apps without sub-caches use an empty tuple.
+ADAPTERS = {
+    "kernel_cache": (
+        "triton",
+        "inductor",
+        "flashinfer",
+        "trtllm_cute_dsl",
+        "cuda",
+        "trtllm_gen",
+        "deep_gemm",
+    ),
+}
 LIMITS = {"owner", "quota_gb", "max_files", "idle_ttl_days", "max_ttl_days"}
 
 
@@ -51,6 +61,29 @@ def _check_limits(policy: dict, cap: int) -> None:
             raise ValueError(f"Invalid {key}")
     if policy["max_ttl_days"] > cap:
         raise ValueError(f"max_ttl_days exceeds {cap}")
+
+
+def _check_stages(stages: dict) -> None:
+    if not isinstance(stages, dict) or stages.keys() - {"resource", "include", "exclude"}:
+        raise ValueError("Invalid stages fields")
+    if stages.get("resource", "all") not in ("cpu", "gpu", "all"):
+        raise ValueError("Invalid stage resource")
+    for key in ("include", "exclude"):
+        patterns = stages.get(key, [])
+        if not isinstance(patterns, list) or not all(
+            isinstance(pattern, str) and pattern.strip() for pattern in patterns
+        ):
+            raise ValueError(f"Invalid stage {key}")
+
+
+def _matches(policy: dict, stage: str, resource: str) -> bool:
+    stages = policy.get("stages", {})
+    return (
+        policy.get("enabled", True)
+        and stages.get("resource", "all") in ("all", resource)
+        and any(fnmatch.fnmatchcase(stage, p) for p in stages.get("include", ["*"]))
+        and not any(fnmatch.fnmatchcase(stage, p) for p in stages.get("exclude", []))
+    )
 
 
 def load_and_validate_registry(registry_file=DEFAULT_REGISTRY_FILE) -> dict:
@@ -67,12 +100,16 @@ def load_and_validate_registry(registry_file=DEFAULT_REGISTRY_FILE) -> dict:
         if (
             not isinstance(app, dict)
             or not required <= app.keys()
-            or app.keys() - required - LIMITS - {"sub_caches"}
+            or app.keys() - required - LIMITS - {"sub_caches", "stages", "enabled"}
         ):
             raise ValueError("Invalid app fields")
-        if app["name"] != "kernel_cache" or app["name"] in seen:
+        if not isinstance(app["name"], str) or app["name"] not in ADAPTERS or app["name"] in seen:
             raise ValueError("Unsupported or duplicate app")
         seen.add(app["name"])
+        if not isinstance(app.get("enabled", True), bool):
+            raise ValueError("Invalid app switch")
+        _check_stages(app.get("stages", {}))
+        sub_caches = ADAPTERS[app["name"]]
         if not isinstance(app["version"], str) or not re.fullmatch(
             r"[a-zA-Z0-9][a-zA-Z0-9_-]*", app["version"]
         ):
@@ -90,11 +127,12 @@ def load_and_validate_registry(registry_file=DEFAULT_REGISTRY_FILE) -> dict:
             raise ValueError("Expected a sub_caches list")
         overrides = {}
         for child in children:
-            if not isinstance(child, dict) or child.keys() - LIMITS - {"name", "enabled"}:
+            if not isinstance(child, dict) or child.keys() - LIMITS - {"name", "enabled", "stages"}:
                 raise ValueError("Invalid sub-cache fields")
+            _check_stages(child.get("stages", {}))
             name = child.get("name")
             if (
-                name not in SUB_CACHES
+                name not in sub_caches
                 or name in overrides
                 or not isinstance(child.get("enabled", True), bool)
             ):
@@ -102,7 +140,7 @@ def load_and_validate_registry(registry_file=DEFAULT_REGISTRY_FILE) -> dict:
             overrides[name] = child
         defaults = {key: app[key] for key in LIMITS}
         app["sub_caches"] = {}
-        for name in SUB_CACHES:
+        for name in sub_caches:
             policy = dict(defaults, enabled=True)
             policy.update(overrides.get(name, {}))
             _check_limits(policy, app["max_ttl_days"])
@@ -116,6 +154,7 @@ def resolve_stage_caches(
     scratch_path,
     container_runtime,
     stage_name,
+    resource,
     post_merge_build_number="",
     job_name="",
     infra_dry_run=False,
@@ -127,21 +166,29 @@ def resolve_stage_caches(
         infra_dry_run
         or str(disable_shared_cache).lower() in {"1", "true", "yes", "on"}
         or container_runtime != "ENROOT"
+        or resource not in ("cpu", "gpu")
     ):
         return {}
     disabled = {part.strip() for part in disabled_apps.split(",")}
+    root = scratch_path.rstrip("/")
+    if not re.fullmatch(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", root):
+        raise ValueError("Unsafe scratch path")
+    selected = []
     for app in load_and_validate_registry(registry_file)["apps"]:
-        if cluster_name not in app["enabled_clusters"] or app["name"] in disabled:
+        name = app["name"]
+        if (
+            cluster_name not in app["enabled_clusters"]
+            or name in disabled
+            or not _matches(app, stage_name, resource)
+        ):
             continue
-        root = scratch_path.rstrip("/")
-        if not re.fullmatch(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", root):
-            raise ValueError("Unsafe scratch path")
-        for name in SUB_CACHES:
-            if f"kernel_cache.{name}" in disabled:
-                app["sub_caches"][name]["enabled"] = False
-        if not any(c["enabled"] for c in app["sub_caches"].values()):
-            return {}
-        host = f"{root}/{ROOT}/kernel_cache/{app['version']}"
+        children = app["sub_caches"]
+        for child, policy in children.items():
+            policy["enabled"] = f"{name}.{child}" not in disabled and _matches(
+                policy, stage_name, resource
+            )
+        if children and not any(c["enabled"] for c in children.values()):
+            continue
         request = {
             "api_version": 1,
             "app": app,
@@ -150,12 +197,14 @@ def resolve_stage_caches(
             "job": job_name,
             "build": post_merge_build_number,
         }
-        return {
-            "version": app["version"],
-            "mounts": [f"{host}:{MOUNT}:ro"],
-            "policy": base64.b64encode(json.dumps(request).encode()).decode(),
-        }
-    return {}
+        selected.append(
+            {
+                "name": name,
+                "version": app["version"],
+                "policy": base64.b64encode(json.dumps(request).encode()).decode(),
+            }
+        )
+    return {"apps": selected} if selected else {}
 
 
 def main(argv=None):
@@ -173,6 +222,7 @@ def main(argv=None):
     p_res.add_argument("--scratch-path", default="")
     p_res.add_argument("--container-runtime", default="ENROOT")
     p_res.add_argument("--stage-name", required=True)
+    p_res.add_argument("--resource", choices=("cpu", "gpu"), required=True)
     p_res.add_argument("--post-merge-build-number", default="")
     p_res.add_argument("--job-name", default="")
     p_res.add_argument("--infra-dry-run", action="store_true")
@@ -191,6 +241,7 @@ def main(argv=None):
         scratch_path=args.scratch_path,
         container_runtime=args.container_runtime,
         stage_name=args.stage_name,
+        resource=args.resource,
         post_merge_build_number=args.post_merge_build_number,
         job_name=args.job_name,
         infra_dry_run=args.infra_dry_run,

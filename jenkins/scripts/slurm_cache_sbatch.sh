@@ -20,39 +20,45 @@ cache_one_per_node() {
     srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks="$SLURM_JOB_NUM_NODES" --ntasks-per-node=1 --kill-on-bad-exit=1 "$@"
 }
 
+cache_init() {
+    sharedCacheMounts=''
+    cacheWriters=()
+    export TRTLLM_CACHE_APPS=''
+    unset TRTLLM_CACHE_POLICY TRTLLM_CACHE_WRITEBACK
+}
+
 cache_cleanup() {
-    if [[ -n "${cacheLocal:-}" ]]; then
-        cache_one_per_node --time=00:01:00 rm -rf -- "$cacheLocal" || echo "[shared_cache] Local cleanup failed"
-    fi
+    local entry name handoff root policy
+    for entry in "${cacheWriters[@]}"; do
+        IFS=: read -r name handoff root policy <<< "$entry"
+        cache_one_per_node --time=00:01:00 rm -rf -- "$handoff" ||
+            echo "[shared_cache] $name cleanup failed"
+    done
 }
 
 cache_prepare() {
-    sharedCacheMounts=''
-    cacheLocal=''
-    cacheRoot=''
-    unset TRTLLM_CACHE_POLICY TRTLLM_CACHE_WRITEBACK
-    local root=$1
+    local name=$1 root=$2 policy=$3 role=$4
     if ! timeout -k 2s 10s bash -c '
         dir=$1
         [[ -d "$dir" && ! -L "$dir" && -O "$dir" && -r "$dir" && -x "$dir" ]] || exit 1
         mode=$(stat -c %a -- "$dir") || exit 1
         (( (8#$mode & 022) == 0 ))
     ' bash "$root"; then
-        echo "[shared_cache] Host directory check failed. Starting cold."
+        echo "[shared_cache] $name host directory check failed. Starting cold."
         return 0
     fi
-    cacheRoot=$root
-    sharedCacheMounts=",$root:/ci-cache/kernel_cache:ro"
-    export TRTLLM_CACHE_POLICY="$2"
-    [[ "$3" == post_merge && -w "$root" ]] || return 0
-    local localPath="/tmp/trtllm-ci-${SLURM_JOB_ID:?}-${SLURM_RESTART_COUNT:-0}"
-    if ! cache_one_per_node --time=00:01:00 mkdir -m 700 -- "$localPath"; then
-        echo "[shared_cache] Cannot prepare node-local handoff. Read only."
+    # Names and base64 policies contain neither whitespace nor colons.
+    sharedCacheMounts+=",$root:/ci-cache/$name:ro"
+    TRTLLM_CACHE_APPS+=" $name:$policy"
+    [[ "$role" == post_merge && -w "$root" ]] || return 0
+    local handoff="/tmp/trtllm-ci-${SLURM_JOB_ID:?}-${SLURM_RESTART_COUNT:-0}-$name"
+    if ! cache_one_per_node --time=00:01:00 mkdir -m 700 -- "$handoff"; then
+        echo "[shared_cache] Cannot prepare $name handoff. Read only."
         return 0
     fi
-    cacheLocal=$localPath
+    cacheWriters+=("$name:$handoff:$root:$policy")
     trap cache_cleanup EXIT
-    sharedCacheMounts+=",$cacheLocal:/tmp/trtllm_shared:rw"
+    sharedCacheMounts+=",$handoff:/tmp/trtllm_shared/$name:rw"
     export TRTLLM_CACHE_WRITEBACK="${SLURM_JOB_ID}_${SLURM_RESTART_COUNT:-0}"
 }
 
@@ -66,14 +72,20 @@ cache_all_passed() {
 }
 
 cache_publish() {
-    [[ -n "${cacheLocal:-}" && -n "${TRTLLM_CACHE_WRITEBACK:-}" && "${DISABLE_SHARED_CACHE:-0}" != 1 ]] || return 0
+    [[ -n "${TRTLLM_CACHE_WRITEBACK:-}" && "${DISABLE_SHARED_CACHE:-0}" != 1 ]] || return 0
     if ! cache_all_passed "$1"; then
         echo "[shared_cache] Skip writeback: missing or failed rank."
         return 0
     fi
-    # Start an unnamed container without the test workspace or its environment.
-    cache_one_per_node --time=00:25:00 --export=TRTLLM_CACHE_POLICY --container-image="$enrootImagePath" --no-container-mount-home --container-workdir=/tmp \
-        --container-mounts="$cacheLocal:/tmp/trtllm_shared:ro,$cacheRoot:/ci-cache/kernel_cache:rw" \
-        python3 -I -c 'import base64,sys; exec(compile(base64.b64decode(sys.argv.pop()),"shared_cache_adapter.py","exec"))' store "$2" ||
-        echo "[shared_cache] Writer failed. Keeping the test result."
+    local entry name handoff root policy
+    for entry in "${cacheWriters[@]}"; do
+        IFS=: read -r name handoff root policy <<< "$entry"
+        [[ "$name" == "$2" ]] || continue
+        # Each fresh container sees only its own input, policy and writable destination.
+        TRTLLM_CACHE_POLICY="$policy" cache_one_per_node --time=00:25:00 --export=TRTLLM_CACHE_POLICY \
+            --container-image="$enrootImagePath" --no-container-mount-home --container-workdir=/tmp \
+            --container-mounts="$handoff:/tmp/trtllm_shared/$name:ro,$root:/ci-cache/$name:rw" \
+            python3 -I -c 'import base64,sys; exec(compile(base64.b64decode(sys.argv.pop()),"adapter.py","exec"))' store "$3" ||
+            echo "[shared_cache] $name writer failed. Keeping the test result."
+    done
 }

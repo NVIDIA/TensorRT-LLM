@@ -39,7 +39,7 @@ else:
     from backports import zstd
 
 ROOT = Path("/ci-cache/kernel_cache")
-LOCAL = Path("/tmp/trtllm_shared/kernel_cache")
+LOCAL = Path("/tmp/trtllm_shared/kernel_cache/data")
 READY = ".loaded.json"
 
 

@@ -3,12 +3,17 @@
 #
 # Declarative registry for cross-job shared CI caches on Enroot Slurm clusters.
 # Read and validated by jenkins/scripts/shared_cache_registry.py.
+# Optional stages filters apply to apps and sub-caches. Resource defaults to all.
+# Include/exclude globs match the entire stage name. Exclusions win and children only narrow scope.
 # Test mounts are always read-only. Only the post-merge writer can publish.
 apps:
   - name: kernel_cache
     owner: "@chenfeiz0326"
     version: test
     enabled_clusters: [nsc-lhr, nsc-svg]
+    stages:
+      resource: gpu
+      exclude: ["*PerfSanity*"]
     quota_gb: 30
     max_files: 300000
     idle_ttl_days: 10

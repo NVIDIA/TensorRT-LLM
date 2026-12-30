@@ -25,8 +25,8 @@ import pytest
 import yaml
 
 __extra_import_path__ = ["~/jenkins/scripts"]
-import shared_cache_adapter as adapter
 import shared_cache_registry as registry
+from shared_cache_adapters import kernel_cache as adapter
 
 pytestmark = pytest.mark.cpu_only
 SCRIPTS = Path(registry.__file__).parent
@@ -39,6 +39,7 @@ def resolve(**overrides) -> dict:
         scratch_path="/project",
         container_runtime="ENROOT",
         stage_name="GB300",
+        resource="gpu",
     )
     return registry.resolve_stage_caches(**{**args, **overrides})
 
@@ -46,16 +47,17 @@ def resolve(**overrides) -> dict:
 @pytest.mark.parametrize("build", ["", "123"])
 def test_read_only_mount_and_switches(build: str) -> None:
     result = resolve(post_merge_build_number=build, disabled_apps="kernel_cache.triton")
-    assert result["mounts"] == [
-        "/project/users/svc_tensorrt/ci_cache/kernel_cache/test:/ci-cache/kernel_cache:ro"
-    ]
-    app = json.loads(base64.b64decode(result["policy"]))["app"]
+    [entry] = result["apps"]
+    assert entry["name"] == "kernel_cache" and "writer" not in entry
+    app = json.loads(base64.b64decode(entry["policy"]))["app"]
     assert not app["sub_caches"]["triton"]["enabled"]
     assert app["sub_caches"]["flashinfer"]["owner"] == app["owner"]
     for args in (
         {"disable_shared_cache": "1"},
         {"disabled_apps": "kernel_cache"},
         {"cluster_name": "other"},
+        {"resource": "cpu"},
+        {"stage_name": "GB300-PerfSanity"},
         {"container_runtime": "DOCKER"},
         {"infra_dry_run": True},
     ):
@@ -69,6 +71,9 @@ def test_read_only_mount_and_switches(build: str) -> None:
         {"host_mode": "0777"},
         {"post_merge_mode": "rw"},
         {"quota_gb": 0},
+        {"stages": {"resource": "other"}},
+        {"stages": {"include": "GPU*"}},
+        {"sub_caches": [{"name": "triton", "stages": {"exclude": [None]}}]},
         {"sub_caches": [{"name": "unknown"}]},
         {"sub_caches": [{"name": "triton"}] * 2},
         {"max_ttl_days": 10, "sub_caches": [{"name": "triton", "max_ttl_days": 11}]},
@@ -82,6 +87,25 @@ def test_invalid_policy(tmp_path: Path, bad: dict) -> None:
     path.write_text(yaml.safe_dump(reg))
     with pytest.raises(ValueError):
         resolve(registry_file=str(path))
+
+
+def test_stage_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(registry.ADAPTERS, "assets", ())
+    monkeypatch.setitem(registry.ADAPTERS, "kernel_cache", ("triton",))
+    app = yaml.safe_load(Path(registry.DEFAULT_REGISTRY_FILE).read_text())["apps"][0]
+    app["sub_caches"][0]["stages"] = {"include": ["*PyTorch*"], "exclude": ["*Ray*"]}
+    other = dict(app, name="assets", stages={}, sub_caches=[])
+    path = tmp_path / "registry.yml"
+    path.write_text(yaml.safe_dump({"apps": [app, other]}))
+
+    def selected(stage, **kwargs):
+        result = resolve(registry_file=path, stage_name=stage, **kwargs)
+        return [entry["name"] for entry in result["apps"]]
+
+    assert selected("PyTorch") == ["kernel_cache", "assets"]
+    assert selected("PyTorch-Ray") == selected("CPP") == ["assets"]
+    assert selected("PyTorch", resource="cpu") == ["assets"]
+    assert selected("PyTorch", disabled_apps="kernel_cache.triton") == ["assets"]
 
 
 def test_rank_gate_and_writer_mounts(tmp_path: Path) -> None:
@@ -98,33 +122,46 @@ SLURM_JOB_ID=123
 SLURM_JOB_NUM_NODES=2
 enrootImagePath=image
 srun() { echo "$*" >> "$jobWorkspace/calls"; }
-cacheLocal=/tmp/stale
+TRTLLM_CACHE_APPS=stale
+llmSrcNode=$1/../..
 TRTLLM_CACHE_WRITEBACK=stale
-cache_prepare "$jobWorkspace" test pre_merge
-test "$sharedCacheMounts" = ",$jobWorkspace:/ci-cache/kernel_cache:ro"
+cache_init
+cache_prepare assets "$jobWorkspace" other pre_merge
+test "$TRTLLM_CACHE_APPS" = " assets:other"
+test "$sharedCacheMounts" = ",$jobWorkspace:/ci-cache/assets:ro"
 test -z "${TRTLLM_CACHE_WRITEBACK:-}"
-cache_publish 2 code
+cache_publish 2 kernel_cache code
 test ! -e "$jobWorkspace/calls"
-cache_prepare "$jobWorkspace" test post_merge
+cache_prepare kernel_cache "$jobWorkspace" test post_merge
 trap - EXIT
-test "$sharedCacheMounts" = ",$jobWorkspace:/ci-cache/kernel_cache:ro,/tmp/trtllm-ci-123-0:/tmp/trtllm_shared:rw"
+handoff=/tmp/trtllm-ci-123-0-kernel_cache
+localMount="$handoff:/tmp/trtllm_shared/kernel_cache"
+kernelMount="$jobWorkspace:/ci-cache/kernel_cache"
+test "$sharedCacheMounts" = ",$jobWorkspace:/ci-cache/assets:ro,$kernelMount:ro,$localMount:rw"
 rm "$jobWorkspace/calls"
+# A failed adapter should not suppress the next app's load.
+timeout() { echo "$TRTLLM_CACHE_POLICY" >> "$jobWorkspace/policies"; [[ $TRTLLM_CACHE_POLICY != other ]]; }
+SLURM_LOCALID=1 shared_cache_load
+test ! -e "$jobWorkspace/policies"
+SLURM_LOCALID=0 shared_cache_load
+test "$(cat "$jobWorkspace/policies")" = $'other\ntest'
 shared_cache_init
 SLURM_PROCID=0 shared_cache_finish 0
-cache_publish 2 code
+cache_publish 2 kernel_cache code
 test ! -e "$jobWorkspace/calls"
 SLURM_PROCID=1 shared_cache_finish 1
-cache_publish 2 code
+cache_publish 2 kernel_cache code
 test ! -e "$jobWorkspace/calls"
 SLURM_PROCID=1 shared_cache_finish 0
-cache_publish 2 code
+cache_publish 2 assets other
+cache_publish 2 kernel_cache code
 TRTLLM_CACHE_WRITEBACK=123_1
-cache_publish 2 code
+cache_publish 2 kernel_cache code
 test "$(wc -l < "$jobWorkspace/calls")" -eq 1
 grep -q -- '--ntasks-per-node=1' "$jobWorkspace/calls"
 grep -q -- '--export=TRTLLM_CACHE_POLICY ' "$jobWorkspace/calls"
 if grep -q -- '--container-name' "$jobWorkspace/calls"; then exit 1; fi
-grep -Fq -- "--container-mounts=$cacheLocal:/tmp/trtllm_shared:ro,$cacheRoot:/ci-cache/kernel_cache:rw " "$jobWorkspace/calls"
+grep -Fq -- "--container-mounts=$localMount:ro,$kernelMount:rw " "$jobWorkspace/calls"
 """,
             "bash",
             str(SCRIPTS),
@@ -136,7 +173,7 @@ grep -Fq -- "--container-mounts=$cacheLocal:/tmp/trtllm_shared:ro,$cacheRoot:/ci
 
 def test_writer_rejects_writable_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(adapter, "LOCAL", tmp_path / "kernel_cache")
-    monkeypatch.setenv("TRTLLM_CACHE_POLICY", resolve()["policy"])
+    monkeypatch.setenv("TRTLLM_CACHE_POLICY", resolve()["apps"][0]["policy"])
     monkeypatch.setattr("sys.argv", ["adapter", "store"])
     with pytest.raises(ValueError, match="read-only local inputs"):
         adapter.main()
