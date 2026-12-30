@@ -1823,6 +1823,26 @@ class TestInflightPrefixWait:
         available = True
         assert sched.schedule_request([init], set()).fitting_disagg_gen_init_requests == [init]
 
+    def test_source_retry_keeps_the_receive_budget(self):
+        first, last = (make_disagg_request(i, 384, prompt_len=384) for i in (1, 3))
+        source = make_ctx_request(2, 512)
+        source.py_csa2_remote_tail_mode = "source"
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=False,
+            resize_context_fn=lambda req, n: False,
+            prepare_disagg_gen_init_fn=lambda req: req is last,
+        )
+        sched = make_scheduler(mgr, max_batch_size=3, enable_recompute_pause=False)
+        sched.set_prefetch_batch_size(2)
+        # One regular seat remains. Its failed allocation closes surplus admission too.
+        out = sched.schedule_request([first, source, last], set())
+        assert not out.fitting_disagg_gen_init_requests
+        mgr.prepare_disagg_gen_init.assert_called_once_with(first)
+        # A new pass can use the regular seat again.
+        assert sched.schedule_request([source, last], set()).fitting_disagg_gen_init_requests == [
+            last
+        ]
+
     def test_source_only_batch_can_start_a_second_chunked_send(self):
         mgr = make_kv_cache_manager(tokens_per_block=64)
         mgr.can_fit_context_prompts.return_value = False
@@ -1865,6 +1885,14 @@ class TestInflightPrefixWait:
         # The batch has 256 tokens left, but a capped send would keep the receiver waiting.
         out = sched.schedule_request([decode, finishing, init, incoming], set())
         assert out.fitting_disagg_gen_init_requests == [init]
+        assert out.context_requests == ([finishing] if cap == 128 else [finishing, incoming])
+
+        # A landed tail needs the same protection or successive new sends
+        # can keep a partially finished source in every batch.
+        tail = make_ctx_request(3, 140, prompt_len=396)
+        tail.py_csa2_remote_tail_mode = "destination"
+        tail.context_current_position = 256
+        out = sched.schedule_request([finishing, tail, incoming], set())
         assert out.context_requests == ([finishing] if cap == 128 else [finishing, incoming])
 
     def test_mixed_receive_keeps_room_for_the_resident_decode(self):
@@ -5739,17 +5767,21 @@ class TestGenDecodeProgress:
             sched.set_gen_paused_ids(frozenset())
             decodes = [make_gen_request(1), make_gen_request(2)]
             pending = [make_disagg_request(3)]
+            arrivals = [*decodes, make_gen_request(4)]
             if exclusive:
                 source = make_ctx_request(5, 128)
                 source.py_csa2_remote_tail_mode = "source"
                 pending.append(source)
+                arrivals.append(source)
             out = sched.schedule_request([*pending, *decodes], set())
             assert bool(out.fitting_disagg_gen_init_requests) == fits
             assert not out.generation_requests
             # Neither rank dispatched a forward. Give the tail a turn even
             # if the first rank could locally admit the INIT.
-            out = sched.schedule_request([*decodes, make_gen_request(4)], set())
+            sched.decode_retry_votes = Mock(return_value=[(True, False)] * 2)
+            out = sched.schedule_request(arrivals, set())
             assert ids(out.generation_requests) == [2]
+            sched.decode_retry_votes.assert_called_once_with(True, False)
             mgr.try_allocate_generation.side_effect = lambda r: True
             # Overlap can dispatch twice before the sampler updates its cursor.
             for _ in range(2):
@@ -5800,13 +5832,29 @@ class TestGenDecodeProgress:
         received = self._received(1)
         requests = [make_gen_request(0), received]
 
+        cache = mgr.kv_cache_map[received.py_request_id]
+        cache.beam_width = 1
+        cache.is_active = False
+
         def allocate(req):
-            mgr.kv_cache_map[req.py_request_id].is_active = True
-            return req is received
+            if req is not received:
+                return False
+            cache.is_active = True
+            cache.beam_width = 2
+            return True
 
         mgr.try_allocate_generation.side_effect = allocate
+        votes = Mock(side_effect=[[(True, False), (False, False)], [(True, False)] * 2])
+        sched.decode_retry_votes = votes
+        assert not sched.schedule_request(requests, set()).generation_requests
+        votes.assert_not_called()
+        assert not sched.schedule_request(requests, set()).generation_requests
+        votes.assert_called_once_with(True, False)
+        mgr.revert_allocate_generation.assert_called_once_with(received)
+        assert cache.beam_width == 1 and not cache.is_active
         assert not sched.schedule_request(requests, set()).generation_requests
         assert sched.schedule_request(requests, set()).generation_requests == [received]
+        assert cache.beam_width == 2
 
     def test_lockstep_init_refusal_waits_for_the_shared_resume_deadline(self) -> None:
         from tensorrt_llm._torch.pyexecutor.scheduler.gen_preemption import (
@@ -10243,8 +10291,8 @@ class TestGenInitPauseAfterRelease:
 
         # The retry without the source stays in the same paused pass.
         first, retry = loop.call_args_list
-        assert first.kwargs.get("replay_refusals") is None
-        assert retry.kwargs["replay_refusals"] is not None
+        assert first.kwargs.get("source_budget") is None
+        assert retry.kwargs["source_budget"].kv_refusals is not None
         assert first.kwargs["pause_gen_init"] and retry.kwargs["pause_gen_init"]
         assert ids(out.generation_requests) == ([1] if decode_fits else [])
         assert out.context_requests == []

@@ -15,7 +15,11 @@ from itertools import chain
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm._torch.disaggregation import diagnostics as disagg_diagnostics
-from tensorrt_llm._torch.disaggregation.base.transfer import get_unique_rid, logical_request_id
+from tensorrt_llm._torch.disaggregation.base.transfer import (
+    get_unique_rid,
+    get_wire_request_id,
+    logical_request_id,
+)
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import (
     is_disagg_inflight_cancel_enabled,
     is_gen_only_no_context_benchmark,
@@ -62,6 +66,11 @@ _MODEL_IDLE_GEN_STATES = (
     LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
     LlmRequestState.DISAGG_TRANS_ERROR,
 )
+
+
+def _receive_wire_id(request: LlmRequest) -> int:
+    """Match the receiver's session key even when only a context ID is provided."""
+    return get_wire_request_id(request.py_disaggregated_params, request.py_request_id)
 
 
 def uses_async_gen_transfer() -> bool:
@@ -138,7 +147,8 @@ class DisaggTransferCoordinator:
     # Run the local status sweep at least once per 128 idle steps.
     _MAX_SKIPPED_GEN_POLLS = 127
     _skipped_gen_polls = 0
-    _drained_gen_timeouts: Optional[Set[int]] = None
+    # Known timed-out receives. True means this rank has released the transport and its fence.
+    _gen_timeout_drains: dict[int, bool] | None = None
 
     def __init__(
         self,
@@ -203,7 +213,7 @@ class DisaggTransferCoordinator:
             and self.requires_gen_cancellation_consensus
             and not self.supports_group_receive_cancellation
         ):
-            self._drained_gen_timeouts = set()
+            self._gen_timeout_drains = {}
         # Prepared generation requests awaiting publication, in admission
         # order, each with the readiness event its cache admission recorded.
         self._unpublished_gen_receives: Dict[
@@ -416,16 +426,19 @@ class DisaggTransferCoordinator:
 
     def cancel_timed_out_transfer(self, request: LlmRequest) -> bool:
         """Allow retirement only when the receive's KV can leave the shared batch."""
-        drained = self._drained_gen_timeouts
-        if drained and request.py_request_id in drained:
-            return False
-        receiving = drained is not None and request.is_disagg_generation_transmission_in_progress
+        drained = self._gen_timeout_drains
+        rid = request.py_request_id
+        if drained is not None:
+            if drained.get(rid):
+                return False
+            if rid not in drained and request.state in _RECEIVE_STATES:
+                self._stop_gen_receive(request)
         if not self.request_cancellation(request, failed=True):
             return False
-        if drained is not None and receiving:
+        if drained is not None and rid in drained:
             # The transport is idle locally. Keep the request and its pages until
             # all peers report the same at the next CSA2 admission vote.
-            drained.add(request.py_request_id)
+            drained[rid] = True
             return False
         return True
 
@@ -446,7 +459,15 @@ class DisaggTransferCoordinator:
         for request in list(self._registry.active_requests()):
             if not request.is_generation_only_request or self._vote_id(request) in canceled_ids:
                 continue
-            if request.state == LlmRequestState.DISAGG_TRANS_ERROR:
+            # The transport can report a peer's timeout together with the
+            # terminal result, before this rank observes its own deadline.
+            if self._gen_timeout_drains is not None and request.py_kv_transfer_timed_out:
+                if request.py_request_id not in self._gen_timeout_drains:
+                    self._stop_gen_receive(request)
+                if request.is_disagg_generation_transmission_complete:
+                    # Do not replay a late completion while siblings still drain.
+                    request.state = LlmRequestState.DISAGG_TRANS_ERROR
+            elif request.state == LlmRequestState.DISAGG_TRANS_ERROR:
                 continue
             group_failed = (
                 getattr(request, "py_kv_receive_cancel_outcome", None) is ReceiveCancellation.FAILED
@@ -538,6 +559,8 @@ class DisaggTransferCoordinator:
                         timeout_ms=timeout_ms,
                         cancellation_requested=cancel_enabled,
                     )
+            if self._gen_timeout_drains is not None and request.is_generation_only_request:
+                self._stop_gen_receive(request)
             request.py_kv_transfer_timed_out = True
             self._record_transfer_outcome(request, "timeout")
             if (
@@ -674,32 +697,69 @@ class DisaggTransferCoordinator:
                     for request in deferred_requests:
                         disagg_diagnostics.emit_kv_rollback(request, dist=self._dist, reason=reason)
 
-    def _align_gen_timeouts(self, peers: Tuple[Tuple[int, ...], ...]) -> None:
-        """One stopped receiver ends the transfer; only unanimous drain releases KV."""
-        drained = self._drained_gen_timeouts
-        if drained is None or not any(peers):
-            return
+    def _stop_gen_receive(self, request: LlmRequest) -> None:
+        """Stop publication for all prepared sequences sharing a timed-out transfer."""
+        drains = self._gen_timeout_drains
+        assert drains is not None
+        drains.setdefault(request.py_request_id, False)
+        request.py_kv_transfer_timed_out = True
+        if request.is_child or getattr(request, "child_requests", ()):
+            for other in self._registry.active_requests():
+                if (
+                    other.state in _RECEIVE_STATES
+                    and self._vote_id(other) == self._vote_id(request)
+                    and _receive_wire_id(other) == _receive_wire_id(request)
+                ):
+                    other.py_kv_transfer_timed_out = True
+                    drains.setdefault(other.py_request_id, False)
+
+    def _align_gen_timeouts(
+        self, peers: tuple[dict[int, bool], ...], common_ids: set[int]
+    ) -> list[LlmRequest]:
+        """Stop the wire together, then retire only after every live destination drains."""
         expired = set().union(*peers)
-        ready = drained.intersection(*peers)
+        ready = {rid for rid in expired if all(peer.get(rid) for peer in peers)}
+        if not ready and not common_ids and expired.issubset(self._gen_timeout_drains or ()):
+            return []
+        active = self._registry.active_requests()
         canceled = set(self._registry.canceled_request_ids())
-        retired = []
-        for request in self._registry.active_requests():
-            rid = request.py_request_id
-            if rid not in expired or self._vote_id(request) in canceled:
+        stopped = {
+            _receive_wire_id(req): self._vote_id(req)
+            for req in active
+            if req.py_request_id in expired
+        }
+        waiting = set()
+        affected = []
+        for req in active:
+            if not req.is_generation_only_request:
                 continue
-            if rid in ready:
-                retired.append(request)
-            elif not request.py_kv_transfer_timed_out:
-                # A peer has already closed its receive. The local deadline
-                # may be later, or not started while admission waits on CUDA.
-                request.py_kv_transfer_timed_out = True
-                self._record_transfer_outcome(request, "timeout")
-        self.fail_timed_out(retired)
+            wire = _receive_wire_id(req)
+            if wire not in stopped:
+                continue
+            rid = req.py_request_id
+            # Defer a replacement using the same wire until its old owner is gone.
+            common_ids.discard(rid)
+            client = self._vote_id(req)
+            if client != stopped[wire]:
+                continue
+            # A duplicate receive can stay in INIT here while a peer waits
+            # on its admission fence. Both must confirm cancellation.
+            if rid not in expired and req.state not in _RECEIVE_STATES:
+                continue
+            if not req.py_kv_transfer_timed_out:
+                self._stop_gen_receive(req)
+                self._record_transfer_outcome(req, "timeout")
+            if rid not in ready:
+                waiting.add(wire)
+            if client not in canceled:
+                affected.append(req)
+        return [req for req in affected if _receive_wire_id(req) not in waiting]
 
     def _align_gen_requests(
         self, requests: List[LlmRequest], forward_batch: Optional["ScheduledRequests"]
-    ) -> List[LlmRequest]:
-        """Intersect request IDs over the ranks sharing a generation batch."""
+    ) -> tuple[list[LlmRequest], list[LlmRequest] | None]:
+        """Return common admissions and the timed-out sequences to retire."""
+        timed_out = None
         if not self._enable_attention_dp and self._dist.tp_size > 1:
             gather = (
                 self._dist.tp_cp_allgather if self._dist.cp_size > 1 else self._dist.tp_allgather
@@ -707,8 +767,27 @@ class DisaggTransferCoordinator:
         elif self._dist.cp_size > 1:
             gather = self._dist.cp_allgather
         else:
-            return requests
+            return requests, None
         local_ids = [request.py_request_id for request in requests]
+        # Sampling siblings can share a transport ID. Check ownership before
+        # voting so a receive still held on just one rank blocks all peers.
+        aliases = None
+        if self._gen_timeout_drains is not None and requests:
+            aliases = {
+                req.py_request_id: _receive_wire_id(req)
+                for req in requests
+                if req.is_child or getattr(req, "child_requests", ())
+            }
+            if aliases and self._started_gen_receives:
+                busy = {
+                    _receive_wire_id(req)
+                    for req in self._started_gen_receives.values()
+                    if req.state in _RECEIVE_STATES
+                }
+                local_ids = [
+                    rid for rid in local_ids if rid not in aliases or aliases[rid] not in busy
+                ]
+        common_ids = set(local_ids)
         if forward_batch is None:
             admissions = gather(local_ids, small_payload=True)
         else:
@@ -722,9 +801,9 @@ class DisaggTransferCoordinator:
                 tuple(r.py_request_id for r in forward_batch.generation_requests),
                 tuple(r.py_request_id for r in forward_batch.encoder_requests),
             )
-            drained = self._drained_gen_timeouts
-            drained_ids = tuple(drained) if drained else ()
-            votes = gather((local_ids, signature, drained_ids), small_payload=True)
+            drained = self._gen_timeout_drains
+            timeouts = tuple(drained.items()) if drained else ()
+            votes = gather((local_ids, signature, timeouts), small_payload=True)
             admissions, signatures, peer_timeouts = zip(*votes)
             if any(peer != signature for peer in signatures):
                 self.revert_deferred_gen_init(requests, [], reason="tp_reconciliation")
@@ -732,11 +811,21 @@ class DisaggTransferCoordinator:
                     "CSA2 peers disagree on the forward batch before KV handoff "
                     f"(context, generation, encoder by rank): {list(signatures)}"
                 )
-            self._align_gen_timeouts(peer_timeouts)
-        common_ids = set(local_ids)
+            if drained is not None and any(peer_timeouts):
+                timed_out = self._align_gen_timeouts(
+                    tuple(dict(peer) for peer in peer_timeouts), common_ids
+                )
         for peer_ids in admissions:
             common_ids.intersection_update(peer_ids)
-        return [request for request in requests if request.py_request_id in common_ids]
+        if aliases:
+            # Resolve ties in the first peer's order before independent CUDA
+            # readiness can make different sequences own the same receive.
+            owners = {}
+            for rid in admissions[0]:
+                if rid in common_ids and rid in aliases:
+                    if owners.setdefault(aliases[rid], rid) != rid:
+                        common_ids.remove(rid)
+        return [request for request in requests if request.py_request_id in common_ids], timed_out
 
     @property
     def skips_gen_sync(self) -> bool:
@@ -764,13 +853,15 @@ class DisaggTransferCoordinator:
         if self._skip_gen_sync:
             self._check_gen_admission(admitted)
             return admitted
-        aligned = self._align_gen_requests(admitted, forward_batch)
+        aligned, timed_out = self._align_gen_requests(admitted, forward_batch)
         reason = (
             "tp_reconciliation"
             if not self._enable_attention_dp and self._dist.tp_size > 1
             else "cp_reconciliation"
         )
         self.revert_deferred_gen_init(admitted, aligned, reason=reason)
+        if timed_out:
+            self.fail_timed_out(timed_out)
         return aligned
 
     def _check_no_gen_receives(self) -> None:
@@ -1148,7 +1239,7 @@ class DisaggTransferCoordinator:
             if ready is not None and not ready.query():
                 continue
             del self._unpublished_gen_receives[request_id]
-            if self._drained_gen_timeouts is not None and req.py_kv_transfer_timed_out:
+            if self._gen_timeout_drains is not None and req.py_kv_transfer_timed_out:
                 # The peer has stopped. Only the admission fence needed draining.
                 continue
             self._transceiver.request_and_receive_async(req)
@@ -1835,7 +1926,7 @@ class DisaggTransferCoordinator:
             pending = self._unpublished_gen_receives.get(request.py_request_id)
             if (
                 pending is not None
-                and self._drained_gen_timeouts is not None
+                and self._gen_timeout_drains is not None
                 and request.py_kv_transfer_timed_out
             ):
                 # The publication poll still owns the admission fence.
@@ -2050,8 +2141,8 @@ class DisaggTransferCoordinator:
         self._timed_out_gen_cancelled_ids.discard(request_id)
         self._released_ctx_send_ids.discard(request_id)
         self._legacy_retire_retry.pop(request_id, None)
-        if self._drained_gen_timeouts:
-            self._drained_gen_timeouts.discard(request_id)
+        if self._gen_timeout_drains:
+            self._gen_timeout_drains.pop(request_id, None)
         self._context_cancellation_drains.discard(request_id)
         self._unpublished_gen_receives.pop(request_id, None)
         self._pending_gen_cancellation_intents.pop(request_id, None)
@@ -2174,7 +2265,12 @@ class DisaggTransferCoordinator:
 
     def _is_error_cleanup_blocked(self, request: LlmRequest) -> bool:
         """Whether cancellation or transfer resources still hold a failed request."""
-        if self._drained_gen_timeouts and request.py_request_id in self._drained_gen_timeouts:
+        if (
+            self._gen_timeout_drains is not None
+            and request.is_generation_only_request
+            and request.py_kv_transfer_timed_out
+            and self._transceiver.kv_transfer_timeout_ms is not None
+        ):
             return True
         if self._vote_id(request) in self._registry.canceled_request_ids():
             return True

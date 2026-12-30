@@ -1041,6 +1041,12 @@ maximum output length. With PP1 and attention DP off, the worker fails
 before dispatch if differences in free KV pages make TP ranks select
 different forward batches.
 
+A mixed worker can delay a receive until a source finishes its current
+prefill. A receive turn can also leave the forward batch empty under KV
+pressure. With GEN preemption, ranks confirm the KV allocation before
+dispatching a decoder promoted after a stalled pass. If any rank refuses,
+all ranks defer that retry.
+
 With a GPU-only cache, recomputation disabled and no
 completion reservation, concurrent requests can stall or fail if they outgrow
 the pool. Size the pool for concurrent growth, reduce concurrency, or run

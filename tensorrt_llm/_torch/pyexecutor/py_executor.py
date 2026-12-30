@@ -2296,6 +2296,8 @@ class PyExecutor:
             self, getattr(self, "_gen_preemption_settings", None))
         if v2 is not None and self._gen_preemption is not None:
             self._note_decode_forward = v2.note_decode_forward
+            if not v2.recover_lost_kv_per_rank:
+                v2.decode_retry_votes = self._context_votes
         else:
             self._note_decode_forward = None
 
