@@ -28,6 +28,7 @@ import pytest
 import torch
 from _torch.disaggregation.fake_dist import FakeDistGroup
 from _torch.pyexecutor.executor_test_utils import make_partial_executor
+from _torch.pyexecutor.kv_cache.test_kv_cache_v2_capacity_only import _generation_manager
 from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
     make_kv_cache_manager,
     make_scheduler,
@@ -9603,6 +9604,62 @@ def test_prepare_and_schedule_batch_redrain_skips_extra_batch_wait(
     assert ex.num_unscheduled_requests == 0
     assert ex._num_skipped_forward_ctx_chunks == 0
     assert ex._num_reverted_ctx_tokens == 0
+
+
+def test_prepare_and_schedule_batch_redrain_rolls_back_mixed_gen_batch() -> None:
+    """Post-schedule re-drain rolls back and retains an active generation request's KV."""
+    committed_kv = 10
+    gen_manager, gen_cache = _generation_manager(draft_len=0, capacity=committed_kv)
+    gen_cache.history_length = committed_kv
+
+    def resize_with_history(new_capacity, history_length=None):
+        if new_capacity is not None:
+            gen_cache.capacity = new_capacity
+        if history_length is not None:
+            gen_cache.history_length = history_length
+        return True
+
+    gen_cache.resize.side_effect = resize_with_history
+    req2_id: int | None = None
+
+    def prepare_context(req, reuse_limit=None) -> bool:
+        nonlocal req2_id
+        if req2_id is None:
+            req2_id = _enqueue_normal_request(ex)
+        return True
+
+    ex = _make_redrain_executor(
+        max_num_active_requests=4,
+        enable_iter_perf_stats=True,
+        prepare_context_fn=prepare_context,
+        try_allocate_generation_fn=gen_manager.try_allocate_generation,
+    )
+    ex.kv_cache_manager.revert_allocate_generation.side_effect = (
+        gen_manager.revert_allocate_generation
+    )
+    ex.kv_cache_manager.revert_unexecuted_context_chunk.side_effect = (
+        lambda req: ex.kv_cache_manager.kv_cache_map.pop(req.py_request_id, None)
+    )
+    gen_req = _make_logits_request(1, max_new_tokens=4, streaming=True)
+    gen_req.move_to_next_context_chunk()
+    gen_req.state = LlmRequestState.GENERATION_IN_PROGRESS
+    gen_manager.kv_cache_map[gen_req.py_request_id] = gen_cache
+    ex.active_requests = [gen_req]
+    req1_id = _enqueue_normal_request(ex)
+
+    batch, iter_stats = ex._prepare_and_schedule_batch()
+    ex._take_pending_new_active_requests(iter_stats)
+
+    assert batch is not None
+    assert [r.py_request_id for r in batch.context_requests] == [req1_id, req2_id]
+    assert [r.py_request_id for r in batch.generation_requests] == [1]
+    ex.kv_cache_manager.revert_allocate_generation.assert_called_once_with(gen_req)
+    assert gen_cache.history_length == committed_kv
+    assert gen_cache.capacity == committed_kv + 1
+    assert gen_manager._inflight_draft_lens == {1: [0]}
+    assert iter_stats is not None
+    assert iter_stats.num_active_requests == 3
+    assert iter_stats.num_new_active_requests == 2
 
 
 @pytest.mark.parametrize(

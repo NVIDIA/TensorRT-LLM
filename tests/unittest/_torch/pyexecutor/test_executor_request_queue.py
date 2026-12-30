@@ -656,21 +656,33 @@ def test_idle_wait_preserves_batch_fill_after_late_arrival(
 
 def test_has_pending_normal_requests(executor_queue):
     """Normal requests count only when no control or shutdown item sits ahead."""
-    assert executor_queue.has_pending_normal_requests() is False
+
+    def check(expected: bool) -> None:
+        before = list(executor_queue.request_queue.queue)
+        assert executor_queue.has_pending_normal_requests() is expected
+        assert list(executor_queue.request_queue.queue) == before
+
+    check(False)
 
     executor_queue.request_queue.put(
         RequestQueueItem(10, is_canceled_request=True))
-    assert executor_queue.has_pending_normal_requests() is False
+    check(False)
 
     executor_queue.request_queue.put(RequestQueueItem(11, Mock()))
-    assert executor_queue.has_pending_normal_requests() is True
+    check(True)
+
+    # A normal request ahead of a control item still counts.
+    executor_queue.request_queue = queue.Queue()
+    executor_queue.request_queue.put(RequestQueueItem(11, Mock()))
+    executor_queue.enqueue_control_request(drain=False, control_id="ctrl-0")
+    check(True)
 
     executor_queue.request_queue = queue.Queue()
     executor_queue.enqueue_control_request(drain=False, control_id="ctrl-1")
     executor_queue.request_queue.put(RequestQueueItem(12, Mock()))
-    assert executor_queue.has_pending_normal_requests() is False
+    check(False)
 
     executor_queue.request_queue = queue.Queue()
     executor_queue.request_queue.put(RequestQueueItem(SHUTDOWN_REQUEST_ID))
     executor_queue.request_queue.put(RequestQueueItem(13, Mock()))
-    assert executor_queue.has_pending_normal_requests() is False
+    check(False)
