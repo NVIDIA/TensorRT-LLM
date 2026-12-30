@@ -532,6 +532,7 @@ def test_verify_workspace_and_overlap_capacity() -> None:
         max_batch_size=4,
         max_blocks_per_seq=64,
         max_total_input_tokens=128,
+        resolve_shared_limit_bytes=needed,
     ).flush_capacities == (9,)
     with pytest.raises(ValueError, match="int32 limit"):
         batch(needed, 1 << 31)

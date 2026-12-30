@@ -6986,6 +6986,10 @@ def test_sparse_prepare_offload_recovers_after_mid_group_error() -> None:
         manager.fetch_sparse_indices(state, 69, dummy_tensor, dummy_tensor, dummy_tensor)
         assert state.expected_follower is None
         assert state.resolve_stream is None
+        # A completed group keeps row 7 attached for the next step.
+        manager._sparse_batch_prepared = False
+        manager.prepare_sparse_batch([7])
+        batch.remove_kv_cache.assert_called_once_with(cache)
         manager.fetch_sparse_indices(state, 68, dummy_tensor, dummy_tensor, dummy_tensor)
         c8 = Mock(is_active=True, beam_width=1, history_length=2, capacity=6, num_blocks=2)
         c8.cuda_stream = manager._stream.cuda_stream
@@ -7162,11 +7166,17 @@ def test_sparse_verify_config_checks_confidence_scheduling_and_bound_device() ->
     with pytest.raises(ValueError, match="speculative decoding"):
         check(off, kv, m, spec_config=dspark, allow_dspark=True)
     dspark.enable_confidence_scheduling = False
-    dsa = DSACacheManagerV2.__new__(DSACacheManagerV2)
-    dsa._supports_dspark_sparse_offload = True
-    dsa._sparse_verify_tokens, dsa._sparse_max_input_tokens, dsa._sparse_offload_topk = 4, 10, 2048
-    assert dsa._sparse_verify_widths(True, None) == (1, 1)
-    assert dsa._sparse_verify_widths(True, dspark) == (4, 10)
+
+    class _OptInDSAManager(DSACacheManagerV2):
+        _supports_dspark_sparse_offload = True
+        _sparse_verify_tokens = 4
+        _sparse_max_input_tokens = 10
+
+    for spec, expected in ((None, (1, 1)), (dspark, (4, 10))):
+        dsa = _OptInDSAManager.__new__(_OptInDSAManager)
+        vt, mit = dsa._sparse_verify_widths(True, spec)
+        dsa._init_sparse_offload(enabled=True, topk=2048, verify_tokens=vt, max_input_tokens=mit)
+        assert (dsa._sparse_verify_tokens, dsa._sparse_max_input_tokens) == expected
     sm_map = {3: SimpleNamespace(major=10, minor=3), 1: SimpleNamespace(major=9, minor=0)}
     with patch.multiple(torch.cuda, is_available=lambda: True, get_device_properties=sm_map.get):
         with patch("torch.cuda.current_device", return_value=3):
