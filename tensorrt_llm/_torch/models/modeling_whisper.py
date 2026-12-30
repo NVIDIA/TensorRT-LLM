@@ -76,6 +76,10 @@ if TYPE_CHECKING:
 # as `nn.LayerNorm(embed_dim)`, i.e. torch's default.
 _LAYER_NORM_EPS = 1e-5
 
+# Same rule as `Whisper.is_multilingual` in openai/whisper: English-only
+# checkpoints have 51864 tokens, multilingual ones have 51865 or more.
+_MULTILINGUAL_MIN_VOCAB_SIZE = 51865
+
 # ---------------------------------------------------------------------------
 # Config helpers
 # ---------------------------------------------------------------------------
@@ -664,15 +668,17 @@ class WhisperInputProcessor(InputProcessor):
             raise ValueError(
                 "Whisper requires config.decoder_start_token_id to build the decoder prompt."
             )
-        try:
-            # Multilingual checkpoints force <|lang|><|task|>. Defaults are
-            # English transcription; user-facing overrides are a follow-up.
-            forced = self.processor.get_decoder_prompt_ids(
-                language="en", task="transcribe", no_timestamps=True
-            )
-        except ValueError:
-            # English-only checkpoints (*.en) have no language/task tokens.
-            forced = self.processor.get_decoder_prompt_ids(no_timestamps=True)
+        if int(self.config.vocab_size) < _MULTILINGUAL_MIN_VOCAB_SIZE:
+            # English-only checkpoints (*.en) were trained without language/task
+            # tokens. `get_decoder_prompt_ids` would still add them when the
+            # tokenizer config stores a language, so build the prompt directly.
+            no_timestamps_id = self.processor.tokenizer.convert_tokens_to_ids("<|notimestamps|>")
+            return [int(start_id), int(no_timestamps_id)]
+        # Multilingual checkpoints force <|lang|><|task|>. Defaults are
+        # English transcription; user-facing overrides are a follow-up.
+        forced = self.processor.get_decoder_prompt_ids(
+            language="en", task="transcribe", no_timestamps=True
+        )
         return [int(start_id)] + [int(tok) for _, tok in sorted(forced)]
 
     def get_decoder_prefix_len(self) -> int:
