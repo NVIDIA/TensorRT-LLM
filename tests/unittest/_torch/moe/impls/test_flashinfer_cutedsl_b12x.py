@@ -1051,8 +1051,10 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
     quant_algo: QuantAlgo,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Refitting the sole layer owning a pooled buffer preserves the output
-    tensor address across wrapper replacement and still releases it on teardown."""
+    """A refit keeps the address of the pooled output and releases it on teardown.
+
+    The refit replaces the wrapper, so the leaf reports that graph state moved.
+    """
     _install_fake_flashinfer_with_output_buf(monkeypatch)
     _SHARED_MOE_OUTPUT_BUF.clear()
     try:
@@ -1062,6 +1064,7 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
             max_num_tokens=64,
             use_cuda_graph=True,
         )
+        assert not hasattr(leaf, "cuda_graph_state_moved")
         first_wrapper_id = id(leaf.b12x_wrapper)
         old_addr = leaf.b12x_wrapper._moe_output.data_ptr()
         buf_ref = weakref.ref(leaf.b12x_wrapper._moe_output)
@@ -1077,6 +1080,7 @@ def test_shared_output_buffer_keeps_address_across_same_layer_refit(
             leaf.post_load_weights()
 
         assert id(leaf.b12x_wrapper) != first_wrapper_id
+        assert leaf.cuda_graph_state_moved
         assert leaf.b12x_wrapper._moe_output.data_ptr() == old_addr
         assert leaf.b12x_wrapper._moe_output is buf_ref()
         assert len(_SHARED_MOE_OUTPUT_BUF) == 1

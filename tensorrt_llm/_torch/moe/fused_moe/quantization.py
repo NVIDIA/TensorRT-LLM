@@ -4403,6 +4403,11 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
                 # Free the freshly allocated buffer; reuse the existing one.
                 wrapper._moe_output = shared
 
+        # A refit replaces the wrapper, the alphas and the packed weight copies in
+        # FlashInfer. Captured CUDA graphs hold the addresses of this memory.
+        if (getattr(module, "b12x_wrapper", None) is not None
+                and getattr(module, "_b12x_use_cuda_graph", False)):
+            module.cuda_graph_state_moved = True
         module.b12x_wrapper = wrapper
 
         logger.info_once(

@@ -192,6 +192,7 @@ def test_finish_weight_update_invalidates_cache_and_recaptures() -> None:
         model_engine=model_engine,
         resource_manager=resource_manager,
         reset_prefix_cache=MagicMock(),
+        refresh_cuda_graphs_after_refit=MagicMock(),
     )
     extension = WorkerExtension.__new__(WorkerExtension)
     extension.engine = engine
@@ -202,6 +203,36 @@ def test_finish_weight_update_invalidates_cache_and_recaptures() -> None:
     engine.reset_prefix_cache.assert_called_once_with()
     synchronize.assert_called_once_with()
     model_engine.restore_compiled_model_after_refit.assert_called_once_with(resource_manager)
+    engine.refresh_cuda_graphs_after_refit.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "moved,idle,recaptures", [(True, True, 1), (True, False, 0), (False, True, 0)]
+)
+def test_refit_that_moves_graph_state_releases_and_recaptures(
+    moved: bool, idle: bool, recaptures: int
+) -> None:
+    """The executor releases stale graphs and captures them again only when idle."""
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    model_engine = MagicMock()
+    model_engine.take_cuda_graph_state_moved.return_value = moved
+    executor = MagicMock(
+        model_engine=model_engine,
+        active_requests=[] if idle else [object()],
+        dist=SimpleNamespace(world_size=1, mapping=None),
+        warmup_scope=nullcontext,
+        _enable_remote_tail_adp=False,
+    )
+    with (
+        patch("torch.cuda.current_stream"),
+        patch("torch.cuda.stream", return_value=nullcontext()),
+        patch.object(py_executor, "distributed_warmup_guard", return_value=nullcontext()),
+    ):
+        py_executor.PyExecutor.refresh_cuda_graphs_after_refit(executor)
+
+    assert model_engine.release_cuda_graphs_for_refit.call_count == int(moved)
+    assert model_engine.recapture_cuda_graphs_after_refit.call_count == recaptures
 
 
 @torch.no_grad()
@@ -248,6 +279,7 @@ def _make_worker_extension(device_id: int = 0) -> tuple[WorkerExtension, nn.Modu
         control_action=lambda drain=True: nullcontext(),
         invalidate_multimodal_encoder_cache=MagicMock(),
         reset_prefix_cache=MagicMock(),
+        refresh_cuda_graphs_after_refit=MagicMock(),
         resource_manager=object(),
     )
     return extension, model, model_loader

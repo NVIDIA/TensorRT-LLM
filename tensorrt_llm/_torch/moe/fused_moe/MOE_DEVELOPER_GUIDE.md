@@ -413,6 +413,11 @@ in `pre_reload_weights()`. Refresh the destination in place (`copy_`) so
 captured graphs still point at the updated tensors. Check both addresses and
 values: an unchanged `data_ptr()` cannot detect stale scales.
 
+If a backend cannot refresh its tensors in place, set `cuda_graph_state_moved = True`
+on the module during the refit. The engine then releases the captured graphs and
+captures them again when no request is active. The FlashInfer B12x leaves use this
+mark, because FlashInfer keeps packed copies of the weights.
+
 For EPLB migration from host copies, register each migrating weight, block
 scale, scalar and bias via `register_all_parameter_slot_and_to_fix_weight_fns`.
 Size and index host staging by `get_load_expert_ids()`, not the rank's GPU

@@ -1315,6 +1315,56 @@ class ModelEngine:
                 fullgraph=self.llm_args.torch_compile_config.enable_fullgraph,
             )
 
+    def take_cuda_graph_state_moved(self) -> bool:
+        """Read and clear the ``cuda_graph_state_moved`` marks of all modules.
+
+        A module sets this mark when a refit moves memory that captured CUDA
+        graphs address. A module that refits in place does not set it.
+
+        Returns:
+            Whether at least one module set the mark.
+        """
+        moved = False
+        for module in self.model.modules():
+            moved |= bool(module.__dict__.pop("cuda_graph_state_moved", False))
+        return moved
+
+    def release_cuda_graphs_for_refit(self, resource_manager: ResourceManager) -> bool:
+        """Release all captured CUDA graphs and their padding dummies.
+
+        Batches run eagerly until :meth:`recapture_cuda_graphs_after_refit`.
+
+        Args:
+            resource_manager: The resource manager that owns the padding dummies.
+
+        Returns:
+            Whether the engine had captured graphs to release.
+        """
+        runner = self.cuda_graph_runner
+        if runner is None or not runner.graphs:
+            return False
+        torch.cuda.synchronize()
+        # Release the dummies first, because clear() does not free their KV blocks.
+        runner.release_padding_dummies(resource_manager)
+        self._release_model_owned_cuda_graphs()
+        self._release_cuda_graphs()
+        return True
+
+    @warmup_with_kv_cache_cleanup
+    def recapture_cuda_graphs_after_refit(self, resource_manager: ResourceManager) -> None:
+        """Capture the graphs that :meth:`release_cuda_graphs_for_refit` released.
+
+        The capture runs placeholder inputs and fills the KV cache with zeros.
+        No request can be active during the capture.
+
+        Args:
+            resource_manager: The resource manager that supplies the warmup requests.
+        """
+        assert isinstance(self._runner, DecoderRunner)
+        with self.warmup_scope():
+            self._runner.recapture_graphs(resource_manager)
+        self.cuda_graph_runner.preallocate_padding_dummies(resource_manager)
+
     # Back-compat aliases. Callers probe these names with getattr() and fall
     # back to doing nothing, so removing them would silently skip the unwrap
     # and let refit load into a wrapped model again.

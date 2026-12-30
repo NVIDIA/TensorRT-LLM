@@ -17618,6 +17618,43 @@ class PyExecutor:
         if route_capture is not None and not clear_routes_in_manager:
             route_capture.clear_shared()
 
+    def refresh_cuda_graphs_after_refit(self) -> None:
+        """Replace the CUDA graphs that address memory a refit moved.
+
+        The caller must hold the control barrier and reset the prefix cache.
+        All ranks must call this method together.
+
+        The capture fills the KV cache with zeros. If requests stay active
+        across the refit (``drain=False``), the engine releases the graphs and
+        runs batches eagerly.
+        """
+        moved = self.model_engine.take_cuda_graph_state_moved()
+        idle = not self.active_requests
+        if self.dist.world_size > 1:
+            votes = self.dist.allgather((moved, idle))
+            moved = any(vote[0] for vote in votes)
+            idle = all(vote[1] for vote in votes)
+        if not moved or not self.model_engine.release_cuda_graphs_for_refit(
+                self.resource_manager):
+            return
+        if not idle:
+            logger.warning(
+                "The refit moved memory that captured CUDA graphs address while "
+                "requests were in flight. The graphs were released and batches "
+                "now run eagerly; drain requests before a refit to keep them.")
+            return
+        logger.info("Recapturing CUDA graphs after refit")
+        with self.warmup_scope():
+            self.execution_stream.wait_stream(torch.cuda.current_stream())
+            self._reset_adp_packed_sync_for_warmup()
+            with torch.cuda.stream(self.execution_stream), \
+                    distributed_warmup_guard(self.dist, self.dist.mapping):
+                self.model_engine.recapture_cuda_graphs_after_refit(
+                    self.resource_manager)
+                if getattr(self, "_enable_remote_tail_adp", False):
+                    self._initialize_remote_tail_adp()
+            torch.cuda.current_stream().wait_stream(self.execution_stream)
+
     def invalidate_v1_prefix_cache_for_sleep(
             self, tags: List[ExecutorMemoryType]) -> None:
         """Invalidate V1 reuse metadata before destructive KV-cache sleep."""

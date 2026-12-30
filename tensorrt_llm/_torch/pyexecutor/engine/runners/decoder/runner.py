@@ -587,6 +587,18 @@ class DecoderRunner(ScheduledModelRunner):
             # so they do not pin cleared private metadata buffers.
             self._h2d_cache.clear()
 
+    def recapture_graphs(self, resource_manager: ResourceManager) -> None:
+        """Capture the CUDA graphs again after ``release_graphs``.
+
+        This method does not run the other warmup steps.
+
+        Args:
+            resource_manager: The resource manager that supplies the warmup requests.
+        """
+        self._graphs.warmup_and_capture(resource_manager)
+        if self._h2d_cache is not None:
+            self._h2d_cache.clear()
+
     def release_graphs(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._host_uploader is not None:
             self._host_uploader.clear()
