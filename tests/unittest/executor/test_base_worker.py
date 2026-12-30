@@ -1239,6 +1239,9 @@ def test_context_token_worker_admission_and_late_cancel(case: str) -> None:
                      _frontend_id=0,
                      _wire_session_key=None,
                      request_queue=queue)
+        proxy._request_send_stopped.return_value = False
+        proxy._adapt_legacy_whisper_request.side_effect = (
+            GenerationExecutorProxy._adapt_legacy_whisper_request)
         if case == "strict":
             with pytest.raises(DisaggNotSupportedError,
                                match="context_cancellation_token"):
