@@ -32,6 +32,7 @@ Three entries:
 from __future__ import annotations
 
 import dataclasses
+import functools
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Dict, Optional
@@ -299,46 +300,57 @@ class Csa2SharedPlanOp(OpWrapper):
 
 
 @triton.jit
-def _local_window_kernel(
+def _local_window_rows_kernel(
     LOCAL,
     POOL,
     TABLE,
-    HIST,
-    KEEP,
-    H,
-    K,
+    ROWS_OF,
+    N,
     nblk,
     table_stride,
-    ROW: tl.constexpr,
+    WORDS: tl.constexpr,
     PAGE: tl.constexpr,
+    ROWS: tl.constexpr,
     BLOCK: tl.constexpr,
+    HISTORY: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    offs = tl.arange(0, BLOCK)
-    m = offs < ROW
-    if pid < H:  # a history row: pool -> local (zeros when unmapped)
-        r = tl.load(HIST + pid)
-        p = tl.load(HIST + H + pid)
-        dst = tl.load(HIST + 2 * H + pid)
-        blk = p // PAGE
-        ok = (p >= 0) & (blk < nblk)
-        page = tl.load(TABLE + r * table_stride + tl.where(ok, blk, 0), mask=ok, other=-1)
-        ok = ok & (page >= 0)
-        src = page.to(tl.int64) * PAGE + (p - blk * PAGE)
-        v = tl.load(POOL + src * ROW + offs, mask=m & ok, other=0)
-        tl.store(LOCAL + dst * ROW + offs, v, mask=m)
-    else:  # a row that stays in the window: local -> pool (skipped when unmapped)
-        i = pid - H
-        r = tl.load(KEEP + i)
-        p = tl.load(KEEP + K + i)
-        src = tl.load(KEEP + 2 * K + i)
-        blk = p // PAGE
-        ok = (p >= 0) & (blk < nblk)
-        page = tl.load(TABLE + r * table_stride + tl.where(ok, blk, 0), mask=ok, other=-1)
-        ok = ok & (page >= 0)
-        dst = page.to(tl.int64) * PAGE + (p - blk * PAGE)
-        v = tl.load(LOCAL + src * ROW + offs, mask=m)
-        tl.store(POOL + dst * ROW + offs, v, mask=m & ok)
+    """`ROWS` rows of `ROWS_OF` (`[3, N]`: request, position, local row) per program, each as `WORDS` int32 words:
+    history rows pool -> local (zeros when unmapped), or kept rows local -> pool (skipped when unmapped)."""
+    i = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    live = i < N
+    r = tl.load(ROWS_OF + i, mask=live, other=0)
+    p = tl.load(ROWS_OF + N + i, mask=live, other=-1)
+    row = tl.load(ROWS_OF + 2 * N + i, mask=live, other=0)
+    blk = p // PAGE
+    ok = live & (p >= 0) & (blk < nblk)
+    page = tl.load(TABLE + r * table_stride + tl.where(ok, blk, 0), mask=ok, other=-1)
+    ok = ok & (page >= 0)
+    slot = page.to(tl.int64) * PAGE + (p - blk * PAGE)
+    words = tl.arange(0, BLOCK)
+    m = words[None, :] < WORDS
+    pool_at = POOL + slot[:, None] * WORDS + words[None, :]
+    local_at = LOCAL + row.to(tl.int64)[:, None] * WORDS + words[None, :]
+    if HISTORY:
+        v = tl.load(pool_at, mask=ok[:, None] & m, other=0)
+        tl.store(local_at, v, mask=live[:, None] & m)
+    else:
+        v = tl.load(local_at, mask=live[:, None] & m)
+        tl.store(pool_at, v, mask=ok[:, None] & m)
+
+
+# Rows per program of the window copy: their page lookups and loads are in flight together.
+_LOCAL_WINDOW_MAX_ROWS = 16
+
+
+@functools.lru_cache(maxsize=None)
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _local_window_rows(n: int, device_index: int) -> int:
+    """Rows per program for `n` rows: up to 16 while the launch keeps two programs per SM, a power of two."""
+    per = min(_LOCAL_WINDOW_MAX_ROWS, max(1, n // (2 * _sm_count(device_index))))
+    return 1 << (per.bit_length() - 1)
 
 
 class Csa2LocalWindow(OpWrapper):
@@ -350,7 +362,7 @@ class Csa2LocalWindow(OpWrapper):
     tables share a page.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="two requests with histories across page edges, a long chunk and a short one",
@@ -360,42 +372,36 @@ class Csa2LocalWindow(OpWrapper):
             why="a fresh request (no history) and an unmapped history page",
             spec=dict(reqs=[(0, 700), (900, 5)], unmapped=True),
         ),
+        Cell(
+            why="a long chunk: the kept rows span many programs, a partial last one",
+            spec=dict(reqs=[(3000, 2051), (130, 1)]),
+        ),
     )
     note = "A row copy: compared bit for bit with the reference."
 
     def __call__(self, local, swa_pool, swa_table, hist, keep) -> None:
-        H, K = hist.shape[1], keep.shape[1]
+        words = SWA_ROW // 4  # rows move as int32 words
+        local32, pool32 = local.view(torch.int32), swa_pool.view(torch.int32)
         with torch.cuda.device(local.device):
-            if K:  # programs past H copy kept rows: none of the first launch's programs are history rows
-                _local_window_kernel[(K,)](
-                    local,
-                    swa_pool,
-                    swa_table,
-                    hist,
-                    keep,
-                    0,
-                    K,
-                    swa_table.shape[1],
-                    swa_table.stride(0),
-                    ROW=SWA_ROW,
-                    PAGE=_PAGE,
-                    BLOCK=1024,
-                )
-            if H:
-                _local_window_kernel[(H,)](
-                    local,
-                    swa_pool,
-                    swa_table,
-                    hist,
-                    keep,
-                    H,
-                    K,
-                    swa_table.shape[1],
-                    swa_table.stride(0),
-                    ROW=SWA_ROW,
-                    PAGE=_PAGE,
-                    BLOCK=1024,
-                )
+            # kept rows first: history positions precede their request's chunk, so the two only meet on a shared page
+            for rows, history in ((keep, False), (hist, True)):
+                n = rows.shape[1]
+                if n:
+                    per = _local_window_rows(n, local.device.index)
+                    _local_window_rows_kernel[(triton.cdiv(n, per),)](
+                        local32,
+                        pool32,
+                        swa_table,
+                        rows,
+                        n,
+                        swa_table.shape[1],
+                        swa_table.stride(0),
+                        WORDS=words,
+                        PAGE=_PAGE,
+                        ROWS=per,
+                        BLOCK=triton.next_power_of_2(words),
+                        HISTORY=history,
+                    )
 
     def reference(self, local, swa_pool, swa_table, hist, keep) -> tuple:
         """Returns `(local, pool)` updated copies; the arguments are left alone."""

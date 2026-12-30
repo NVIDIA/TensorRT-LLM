@@ -32,6 +32,10 @@ observed release (memory consistency model, release and acquire patterns). The
 ``.acquire.cluster`` qualifier on the wait itself would give the same ordering, but the
 assembler then adds an L1 invalidation after every try of the wait loop; the restricted fence
 after the loop costs nothing in the generated code.
+
+The cluster-scope release is ``fence.release.sync_restrict::shared::cta.cluster`` and then a relaxed
+cluster-scope arrive: a published stage's consumer only touches this CTA's shared memory, and
+``.release.cluster`` on the arrive (ordering every prior memory operation) is slower.
 """
 
 from typing import Union
@@ -96,17 +100,19 @@ def consumer_release_cluster(
 ) -> None:
     """``consumer_release`` for a stage that the publishing CTA will overwrite.
 
-    Arrives on the publisher's empty barrier for ``state`` with ``.release.cluster``
-    semantics, so this CTA's read of the stage is ordered before the publisher's next
-    store into it. ``cluster_size`` may be passed to keep the default arrive for a static
-    single-CTA cluster.
+    Arrives on the publisher's empty barrier for ``state`` at cluster scope with the release
+    pattern (restricted fence, then a relaxed arrive), so this thread's read of the stage is
+    ordered before the publisher's next store into it. ``cluster_size`` may be passed to keep
+    the default arrive for a static single-CTA cluster.
     """
     if cutlass.const_expr(_is_static_single_cta(cluster_size)):
         pipe.sync_object_empty.arrive(state.index, Int32(publisher_cta_rank))
     else:
+        prims.fence_sync_restrict(prims.MemOrder.RELEASE)
         cute.arch.mbarrier_arrive(
             pipe.sync_object_empty.get_barrier(state.index),
             Int32(publisher_cta_rank),
+            relaxed=True,
             scope=_nvvm.MemScopeKind.CLUSTER,
         )
 

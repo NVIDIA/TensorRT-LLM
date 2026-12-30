@@ -251,6 +251,62 @@ def test_draft_block_inputs_match_eager_path():
         assert g.dtype == w.dtype and g.shape == w.shape and torch.equal(g, w)
 
 
+@pytest.mark.parametrize("gens", [1, 2, 5])
+def test_tail_pdl_forms_match_plain_launches(gens, monkeypatch):
+    """At most 64 requests the fused acceptance + prepare (at most two on a 64-thread CTA) and the draft block-input
+    launches run as programmatic dependents; every result is the plain launches' bit for bit, eagerly and replayed."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark import generation_prepare as gp
+
+    hops, vocab, hidden, block, hc, positions = 5, 64, 7168, 5, 4, 128
+    torch.manual_seed(gens + 17)
+    rows = gens * (hops + 1)
+    target = torch.randint(4, vocab, (rows,), dtype=torch.int32, device="cuda")
+    draft = target.view(gens, hops + 1)[:, :hops].clone()
+    draft[:, gens % hops :] += 1
+    args = (
+        target,
+        draft,
+        torch.arange(rows, device="cuda"),
+        torch.arange(gens, device="cuda"),
+        torch.randint(0, 50, (gens + 1,), dtype=torch.int64, device="cuda"),
+        torch.randint(0, 50, (gens + 1,), dtype=torch.int64, device="cuda"),
+        torch.randint(0, 2, (gens + 1,), dtype=torch.bool, device="cuda"),
+    )
+    kw = dict(gen_start=0, num_rows=rows, scratch_slot=gens, window=128, position_cap=None)
+    embedding = torch.randn(vocab, hidden, dtype=torch.bfloat16, device="cuda")
+    freqs = precompute_dspark_freqs_cis(64, positions, device="cuda")
+    bonus = torch.randint(-2, vocab + 2, (gens,), device="cuda")
+    start_pos = torch.randint(0, positions - block, (gens,), device="cuda")
+    block_kw = dict(block_size=block, noise_token_id=vocab - 1, hc_mult=hc, pre_mix=True)
+
+    def flat(out):
+        res = []
+        for t in out:
+            res.extend(t if isinstance(t, tuple) else (t,))
+        return res
+
+    def run():
+        # the slot state (ctx_len, valid_len, initialized) advances in place: every run starts from the same state
+        state = tuple(t.clone() for t in args[4:])
+        return (
+            flat(dspark_accept_prepare(*args[:4], *state, **kw))
+            + list(state)
+            + flat(dspark_draft_block_inputs(bonus, start_pos, embedding, freqs, **block_kw))
+        )
+
+    pdl = run()
+    if torch.cuda.get_device_capability()[0] == 10:
+        assert gp._tail_pdl(gens)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    graph.replay()
+    monkeypatch.setattr(gp, "_tail_pdl", lambda n: False)
+    plain = run()
+    for got, replayed, want in zip(pdl, captured, plain):
+        assert torch.equal(got, want) and torch.equal(replayed, want)
+
+
 def test_capture_mean_matches_torch_mean():
     """The capture mean writes ``torch.mean`` over the mHC streams byte for byte into a strided
     capture slot: mixed magnitudes, cancellations and signed zeros."""

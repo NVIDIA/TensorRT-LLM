@@ -17,6 +17,7 @@ from _torch.speculative.test_dspark_cute_dsl_attention import (
 from tensorrt_llm._torch.attention.kernels.blackwell.dspark import generation_prepare as prepare
 from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as attention
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
 from tensorrt_llm._torch.models import modeling_dspark as dspark
 from tensorrt_llm._torch.models.modeling_dspark_v41 import DSv41DSparkDraftModel
 from tensorrt_llm._torch.modules.mhc.hyper_connection import mHC
@@ -116,13 +117,13 @@ def test_k64_dispatch_and_rounding(edge):
 
 
 def test_k64_compile_failure_falls_back_once_per_mode(monkeypatch):
-    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
     monkeypatch.setattr(attention, "_dspark_k64_cache", {})
     monkeypatch.setattr(attention, "_dspark_attention_kernel_cache", {})
     ordinary = {False: Mock(), True: Mock()}
     attempts = []
 
-    def compile_attention(block, arch, page, heads, use_pdl, *, k64_ctas=0):
+    def compile_attention(block, arch, page, heads, use_pdl, fold_draft=False, *, k64_ctas=0):
         if k64_ctas:
             attempts.append(use_pdl)
             raise RuntimeError("K64 unavailable")
@@ -154,7 +155,7 @@ def test_k64_compile_failure_falls_back_once_per_mode(monkeypatch):
 
 @pytest.mark.parametrize("pdl", [False, True])
 def test_k64_paged_attention(pdl, monkeypatch):
-    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
     monkeypatch.setattr(attention, "_dspark_k64_cache", {})
     inputs = _make_inputs(
         block=1,
@@ -319,6 +320,7 @@ def _local_draft_model(batch, hidden):
     model.block_size = 1
     model.embed_tokens = SimpleNamespace(tp_size=2)
     model._attn_params = {"window_size": 1}
+    model._projection_gemm = None
     ids = torch.arange(batch, device="cuda")
     residual = _bf16(batch, 1, 4, hidden)
     layer = _bf16(batch, 1, hidden)

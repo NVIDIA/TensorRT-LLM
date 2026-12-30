@@ -53,18 +53,18 @@ except ImportError:
 # mixed-cluster kernel is static-only. Use it when another kernel holds SMs,
 # where a static grid runs a second wave.
 _DENSE_GEMM_SCHEDULER_ENV = "TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER"
-_dense_gemm_scheduler_announced = set()
 
 
+@functools.cache
 def _dense_gemm_scheduler_override() -> Optional[str]:
-    """Scheduler pinned by the env var, read at use time; None if unset."""
+    """Scheduler pinned by the env var, or None; read once at the first tactic
+    query, since setup code may pin it after import."""
     value = os.environ.get(_DENSE_GEMM_SCHEDULER_ENV,
                            "").strip().lower() or None
     if value not in (None, "static", "clc_dynamic"):
         raise ValueError(f"{_DENSE_GEMM_SCHEDULER_ENV} must be 'static' or "
                          f"'clc_dynamic', got {value!r}")
-    if value is not None and value not in _dense_gemm_scheduler_announced:
-        _dense_gemm_scheduler_announced.add(value)
+    if value is not None:
         logger.info(
             f"[cute_dsl_custom_ops] {_DENSE_GEMM_SCHEDULER_ENV}={value}: SM107 "
             f"dense GEMM tactics limited to that scheduler")
@@ -13603,7 +13603,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      atom=None,
                      row_heads=0,
                      emit_block_max=False,
-                     tactic=None):
+                     tactic=None,
+                     pad_last_query=False,
+                     scorer=False,
+                     pdl=False):
             """Compile kernel using fake tensors + TVM FFI."""
             key = (compute_block_kv, phys_block_kv, num_heads, head_dim, next_n,
                    num_sms, num_epi_subtiles, epi_dtype, output_dtype,
@@ -13611,6 +13614,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                    emit_seed_counts, seed_packed, emit_cand, cand_cap,
                    emit_cand_bucketed, accept_cap, num_next_n_atoms, atom,
                    row_heads, emit_block_max, tactic)
+            if pad_last_query or scorer or pdl:
+                key += (pad_last_query, scorer, pdl)
             if key in cls.kernel_cache:
                 return
 
@@ -13803,6 +13808,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 row_heads=row_heads,
                 emit_block_max=emit_block_max,
                 tactic=tactic,
+                scorer=scorer,
+                pad_last_query=pad_last_query,
+                pdl=pdl,
             )
 
             compiled = cute.compile(
@@ -13831,7 +13839,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 cand_cur=cand_cur_fake,
                 block_max32=block_max32_fake,
                 row_visible=row_visible_fake,
-                options="--enable-tvm-ffi",
+                options="--opt-level 2 --enable-tvm-ffi",
             )
             cls.kernel_cache[key] = compiled
             logger.debug(f"[compile cute_dsl fp4_paged_mqa_logits] {key}")
@@ -13872,6 +13880,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             block_max32_out: Optional[torch.Tensor] = None,
             row_visible: Optional[torch.Tensor] = None,
             tactic: Optional[Fp4MqaTactic] = None,
+            pad_last_query: bool = False,
+            scorer: bool = False,
+            pdl: bool = False,
         ) -> torch.Tensor:
             """Execute FP4 paged MQA logits kernel.
 
@@ -13894,6 +13905,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     epilogue sub-tile, no emission); block_table rows may be strided.
                     Each H-head row takes one pass over the pages; its rows are
                     reduced in DeepGEMM's add order.
+                pad_last_query: with row_heads, every request's last logits
+                    row is a padding row (zero head weights) the kernel
+                    computes but does not store: the output holds
+                    B * (next_n * H // row_heads - 1) rows (and
+                    ``block_max32_out`` / ``row_visible``, if given, the
+                    same kept rows; block maxima need ``scorer``).
+                scorer: the split-row FP32 scorer schedule (same values in
+                    the same places; the caller decides where it applies,
+                    e.g. on SM107).
                 emit_block_meta: also emit per-128-block metadata for the
                     fused GVR top-k. Requires ``hit_bitmap``
                     [B, >= nb_pad*4] int32 (1 bit per compressed kv
@@ -13928,6 +13948,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         "Split query rows need FP32, one epilogue sub-tile, "
                         "one atom and no GVR emission")
             split_rows = H // row_heads if row_heads else 1
+            if pad_last_query and split_rows <= 1:
+                raise ValueError("pad_last_query needs split rows")
+            # Kept rows' block maxima only (row addresses skip the padding row).
+            if pad_last_query and block_max32_out is not None and not scorer:
+                raise ValueError("pad_last_query with block maxima needs the "
+                                 "scorer epilogue")
             # num_next_n_atoms / atom: in-kernel split, as in the FP8 runner.
             atom, uneven = _validated_atom_split(next_n, H, num_next_n_atoms,
                                                  atom, _fp4_max_n_tile())
@@ -13976,12 +14002,20 @@ if IS_CUTLASS_DSL_AVAILABLE:
             # Use a persistent arena buffer instead of a per-forward torch.empty
             # so the output address stays stable across CUDA-graph replays.
             _reserve = torch.cuda.is_current_stream_capturing()
-            logits = get_memory_buffers().get_buffer(
-                [B * next_n * split_rows, aligned_max_ctx],
-                output_dtype,
-                buffer_name="cute_dsl_mqa_logits",
-                reserve_buffer=_reserve,
-            )
+            if pad_last_query:
+                # A fresh tensor: a later call could rewrite the shared arena buffer
+                # before this call's readers finish.
+                logits = torch.empty(
+                    [B * next_n * split_rows - B, aligned_max_ctx],
+                    dtype=output_dtype,
+                    device=q.device)
+            else:
+                logits = get_memory_buffers().get_buffer(
+                    [B * next_n * split_rows, aligned_max_ctx],
+                    output_dtype,
+                    buffer_name="cute_dsl_mqa_logits",
+                    reserve_buffer=_reserve,
+                )
             logits = logits[:, :max_context_len]
 
             # Block-meta buffers (fused-GVR support). nb_pad mirrors the
@@ -14131,7 +14165,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             assert (row_visible is not None) == emit_block_max, (
                 "block maxima and the rows' visible lengths go together")
             if emit_block_max:
-                rows = B * next_n * split_rows
+                # The kept rows (a padded request's padding row has no maxima).
+                rows = B * next_n * split_rows - (B if pad_last_query else 0)
                 columns = aligned_max_ctx // 32
                 block_max_ok = (not emit_block_meta
                                 and block_max32_out.dtype == torch.float32
@@ -14152,6 +14187,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                    emit_seed_counts, seed_packed, emit_cand, cand_cap,
                    emit_cand_bucketed, accept_cap, num_next_n_atoms, atom,
                    row_heads, emit_block_max, tactic)
+            if pad_last_query or scorer or pdl:
+                key += (pad_last_query, scorer, pdl)
             if key not in cls.kernel_cache:
                 if tactic is not None and _reserve:
                     raise RuntimeError(
@@ -14179,7 +14216,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     atom=atom,
                     row_heads=row_heads,
                     emit_block_max=emit_block_max,
-                    tactic=tactic)
+                    tactic=tactic,
+                    pad_last_query=pad_last_query,
+                    scorer=scorer,
+                    pdl=pdl)
             compiled = cls.kernel_cache[key]
             if tactic is not None and tactic.taper:
                 # A private ticket replaces the static schedule. Capture the
@@ -14237,6 +14277,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
         row_heads: int = 0,
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
+        pad_last_query: bool = False,
+        scorer: bool = False,
+        pdl: bool = False,
     ) -> torch.Tensor:
         """Run the SM100-family CuTe DSL FP4 paged MQA logits kernel.
 
@@ -14342,7 +14385,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 atom=atom,
                 row_heads=row_heads,
                 block_max32_out=block_max32_out,
-                row_visible=row_visible)
+                row_visible=row_visible,
+                pad_last_query=pad_last_query,
+                scorer=scorer,
+                pdl=pdl)
         # with emission on the runner returns a tuple; the op returns
         # logits only (emission buffers are caller-owned)
         return ret[0] if isinstance(ret, tuple) else ret
@@ -14373,6 +14419,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
         row_heads: int = 0,
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
+        pad_last_query: bool = False,
+        scorer: bool = False,
+        pdl: bool = False,
     ) -> torch.Tensor:
         if any(buf is not None
                for buf in (block_max_out, seed_thr, cand_out, cand_idx_out,
@@ -14383,7 +14432,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 "they are written in place outside mutates_args.")
         B = q.shape[0]
         next_n = q.shape[1]
-        rows = B * next_n * (q.shape[2] // row_heads if row_heads else 1)
+        rows = B * next_n * (q.shape[2] // row_heads if row_heads else 1) - (
+            B if pad_last_query else 0)
         return torch.empty(rows,
                            max_context_len,
                            dtype=output_dtype,
@@ -15457,6 +15507,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         from ..kernels.rubin.dense_blockscaled_gemm_persistent import (
             Sm107BlockScaledPersistentDenseGemmKernel,
             Sm107BlockScaledPersistentDenseGemmMixedClustersKernel)
+        from ..kernels.rubin.dense_blockscaled_gemm_swiglu import \
+            Sm107BlockScaledSwigluFp8GemmKernel
         from ..kernels.rubin.dense_gemm_persistent import \
             SM107PersistentDenseGemmKernel
 
@@ -16277,7 +16329,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             mma_inst_shape_k: ClassVar[int]
             allow_unswapped_small_m_fallback: ClassVar[bool]
             raster_order_candidates: ClassVar[Tuple[str, ...]] = ("m", )
-            # Narrowed at use time by TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER, see
+            # Narrowed by TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER (read once), see
             # _dense_gemm_scheduler_modes().
             scheduler_mode_candidates: ClassVar[Tuple[str,
                                                       ...]] = ("static",
@@ -16291,6 +16343,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             # Whether an output_tensor without partition_id is a plain in-place
             # GEMM. Otherwise a missing partition_id is rejected.
             allow_unpartitioned_output: ClassVar[bool] = False
+            # Fillable shared memory (None: capacity); capped runners own a kernel_cache.
+            smem_capacity: ClassVar[Optional[int]] = None
             tuning_config: ClassVar[TuningConfig]
 
             def __init__(self,
@@ -17066,13 +17120,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     max_active_preferred_clusters = get_max_activate_clusters(
                         preferred_cluster_shape_mn[0] *
                         preferred_cluster_shape_mn[1])
+                # A scalar and a one-element vector have different DLPack signatures.
                 cache_key = (kernel_variant, sf_vec_size, mma_tiler_mnk,
                              mma_inst_shape, preferred_cluster_shape_mn,
                              cluster_shape_mn, swap_ab, use_prefetch,
                              raster_order, scheduler_mode, split_k,
                              swizzle_size, fp32_partials,
                              locality_domain_half_gemm, self.use_tvm_ffi,
-                             max_active_preferred_clusters, max_active_clusters)
+                             max_active_preferred_clusters, max_active_clusters,
+                             alpha_tensor.dim())
                 alpha_cute_tensor = cute.runtime.from_dlpack(alpha_tensor)
 
                 # get stream
@@ -17142,6 +17198,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                             split_k=split_k,
                             split_k_partials=fp32_partials,
                         )
+                    if self.smem_capacity is not None:
+                        gemm.smem_capacity = self.smem_capacity
                     # Note: when tvm_ffi fake stream is used, at least one parameter should be tensor type,
                     # so we make alpha as the cute.Tensor type in the jit func.
                     compile_args = [
@@ -17489,6 +17547,177 @@ if IS_CUTLASS_DSL_AVAILABLE:
             ]
             tactic = _mxfp8_prefill_tactic_sm107(runner, inputs)
             return runner(inputs, tactic=tactic) if tactic else None
+
+        def _mxfp8_mixed_tactic_sm107(
+            runner: CuteDSLMXFP8RubinLinear,
+            inputs: list[torch.Tensor],
+            tiler: tuple,
+            instruction: tuple,
+        ) -> Optional[tuple]:
+            """Validate just ``tiler`` on (4, 2) clusters plus (2, 1) clusters, static and N-major without swap or
+            prefetch, as the runner's tactic enumeration offers it."""
+            if (get_sm_version() != 107 or inputs[0].ndim != 2
+                    or inputs[1].ndim != 2):
+                return None
+            m, k = inputs[0].shape
+            n = inputs[1].shape[0]
+            if (k % runner.k_alignment != 0 or n % 8 != 0
+                    or "static" not in _dense_gemm_scheduler_modes(
+                        runner.mixed_scheduler_mode_candidates)):
+                return None
+            preferred, fallback = (4, 2), (2, 1)
+            if not Sm107BlockScaledPersistentDenseGemmMixedClustersKernel.can_implement(
+                (m, n, k, 1),
+                    runner.a_dtype,
+                    runner.b_dtype,
+                    runner.sf_dtype,
+                    cutlass.BFloat16,
+                    "k",
+                    "k",
+                    "n",
+                    runner.sf_vec_size,
+                    tiler,
+                    instruction,
+                    preferred,
+                    fallback,
+            ):
+                return None
+            return ("mixed_clusters", tiler, instruction, preferred, fallback,
+                    False, False, "static", "n")
+
+        # Prefill shared expert GEMMs: 2-CTA (256, 256) tiles on (4, 2) clusters plus (2, 1) clusters on
+        # the rest, two TMEM stages, shared memory capped so the EP dispatch kernel beside them still fits.
+        _SE_PREFILL_SMEM_CAP_SM107 = 228 * 1024
+        _SE_PREFILL_TACTIC_SM107 = ("mixed_clusters", (256, 256,
+                                                       128), (256, 256, 64),
+                                    (4, 2), (2, 1), False, False, "static", "n")
+        # The tile's fit depends on M only below this (its 4x2 cluster needs M > 768).
+        _SE_PREFILL_SHARED_M_SM107 = 1024
+
+        class CuteDSLMXFP8SharedExpertRubinLinear(CuteDSLMXFP8RubinLinear):
+            """The SM107 MXFP8 runner at the prefill shared expert's shared-memory cap."""
+
+            kernel_cache = dict()
+            smem_capacity = _SE_PREFILL_SMEM_CAP_SM107
+
+        _se_prefill_runner_sm107: dict = {}
+        _se_prefill_valid_sm107: dict = {}
+        _se_swiglu_kernels_sm107: dict = {}
+
+        def _se_prefill_runner() -> CuteDSLMXFP8SharedExpertRubinLinear:
+            runner = _se_prefill_runner_sm107.get(None)
+            if runner is None:
+                runner = _se_prefill_runner_sm107[None] = (
+                    CuteDSLMXFP8SharedExpertRubinLinear(
+                        output_dtype=torch.bfloat16))
+            return runner
+
+        def cute_dsl_mxfp8_shared_expert_tile_fits(m: int, n: int, k: int,
+                                                   device) -> bool:
+            """Whether the prefill shared expert's tile takes an MXFP8 ``[m, k] x [n, k]`` GEMM; a scheduler pinned
+            by ``TRTLLM_CUTEDSL_DENSE_GEMM_SCHEDULER`` that rules out its static tile makes it never fit."""
+            key = (m if m < _SE_PREFILL_SHARED_M_SM107 else None, k, n, device,
+                   _dense_gemm_scheduler_override())
+            valid = _se_prefill_valid_sm107.get(key)
+            if valid is None:
+                # Tactic validity reads only the operand shapes.
+                shapes = [
+                    torch.empty(m, k, dtype=torch.float8_e4m3fn, device="meta"),
+                    torch.empty(n, k, dtype=torch.float8_e4m3fn, device="meta")
+                ]
+                valid = _se_prefill_valid_sm107[key] = (
+                    _mxfp8_mixed_tactic_sm107(_se_prefill_runner(), shapes,
+                                              *_SE_PREFILL_TACTIC_SM107[1:3]) ==
+                    _SE_PREFILL_TACTIC_SM107)
+            return valid
+
+        def cute_dsl_mxfp8_shared_expert_gemm_rubin(
+                input: torch.Tensor, weight: torch.Tensor,
+                input_scale: torch.Tensor,
+                weight_scale: torch.Tensor) -> Optional[torch.Tensor]:
+            """BF16 ``input @ weight.T`` of MXFP8 operands with R128c4 UE8M0 scales on the SM107 prefill tile where it
+            fits, else on the prefill shared expert's tile; None when the latter does not fit the shape."""
+            if not cute_dsl_mxfp8_shared_expert_tile_fits(
+                    input.shape[0], weight.shape[0], input.shape[1],
+                    input.device):
+                return None
+            alpha = _get_mxfp8_gemm_alpha(input.device)
+            output = cute_dsl_mxfp8_prefill_gemm_rubin(input, weight,
+                                                       input_scale,
+                                                       weight_scale, alpha)
+            if output is not None:
+                return output
+            inputs = [
+                input, weight,
+                input_scale.view(torch.uint8),
+                weight_scale.view(torch.uint8), alpha
+            ]
+            return _se_prefill_runner()(inputs, tactic=_SE_PREFILL_TACTIC_SM107)
+
+        def cute_dsl_mxfp8_gate_up_swiglu_rubin(
+                input: torch.Tensor, weight: torch.Tensor,
+                input_scale: torch.Tensor, weight_scale: torch.Tensor,
+                swiglu_limit: Optional[float]
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            """``silu_and_mul_fp8_quantize_1x128_packed_ue8m0(input @ weight.T, swiglu_limit, True)`` of a
+            ``[gate; up]`` MXFP8 weight (R128c4 UE8M0 operand scales) in one GEMM on the prefill shared expert's tile."""
+            m, k = input.shape
+            n = weight.shape[0]
+            half = n // 2
+            out = torch.empty(m,
+                              half,
+                              dtype=torch.float8_e4m3fn,
+                              device=input.device)
+            out_sf = torch.empty(pad_up(m, 128) * (half // 32),
+                                 dtype=torch.uint8,
+                                 device=input.device)
+            alpha = _get_mxfp8_gemm_alpha(input.device)
+            tiler, instruction, preferred, fallback = (
+                _SE_PREFILL_TACTIC_SM107[1:5])
+            max_preferred = get_max_activate_clusters(preferred[0] *
+                                                      preferred[1])
+            max_fallback = get_max_activate_clusters(fallback[0] * fallback[1])
+            key = (swiglu_limit, max_preferred, max_fallback)
+            compiled = _se_swiglu_kernels_sm107.get(key)
+            if compiled is None:
+                gemm = Sm107BlockScaledSwigluFp8GemmKernel(
+                    instruction,
+                    tiler,
+                    preferred,
+                    fallback,
+                    swiglu_limit=swiglu_limit,
+                    raster_order="n",
+                    scheduler_type=cutlass.utils.StaticPersistentTileScheduler)
+                gemm.smem_capacity = _SE_PREFILL_SMEM_CAP_SM107
+
+                def ptr(tensor, dtype):
+                    return make_ptr(dtype,
+                                    tensor.data_ptr(),
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=16)
+
+                compiled = cute.compile(
+                    gemm.wrapper_swiglu,
+                    m,
+                    n,
+                    k,
+                    1,
+                    ptr(input, cutlass.Float8E4M3FN),
+                    ptr(weight, cutlass.Float8E4M3FN),
+                    ptr(input_scale, cutlass.Float8E8M0FNU),
+                    ptr(weight_scale, cutlass.Float8E8M0FNU),
+                    ptr(out, cutlass.Float8E4M3FN),
+                    ptr(out_sf, cutlass.Uint8),
+                    cute.runtime.from_dlpack(alpha),
+                    max_preferred,
+                    max_fallback,
+                    cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                    options="--opt-level 2 --enable-tvm-ffi")
+                _se_swiglu_kernels_sm107[key] = compiled
+            compiled(m, n, k, input.data_ptr(), weight.data_ptr(),
+                     input_scale.data_ptr(), weight_scale.data_ptr(),
+                     out.data_ptr(), out_sf.data_ptr(), alpha)
+            return out, out_sf
 
         @torch.library.custom_op(
             "trtllm::cute_dsl_mxfp8_gemm_inplace_rubin",
@@ -23010,8 +23239,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
         except ImportError:
             if not hasattr(cutlass, "tensor_utils"):
                 cutlass.tensor_utils = _cutlass_utils_compat
-        from ..moe.kernels.rubin.rubin_contiguous_grouped_blockscaled_gemm_fused_fc12 import \
-            Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel
+        from ..moe.kernels.rubin.rubin_contiguous_grouped_blockscaled_gemm_fused_fc12 import (
+            Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel,
+            fc12_sfa_block, fc12_sfa_block_available)
 
         class Fc12FusedInputsHelper(GatherGroupedGemmInputsHelper):
             """Autotuning helper for the fused FC12 op.
@@ -23061,6 +23291,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 return (*fc1_prefix, fc2_b, fc2_sfb, fc2_alpha, new_fc2_c,
                         new_routing, new_expanded)
 
+        # Fused FC12 FC1 gather staging (bitwise): blocked SFA (a pre-pass copies each live tile's scales
+        # into 2 KB blocks) and token staging (scheduler-warp index staging); both are in the compile key.
+        _FC12_SFA_BLOCKED = fc12_sfa_block_available()
+        _FC12_TOKEN_SMEM = True
+
         class Sm107BlockScaledContiguousGroupedGemmFusedFc12Runner(
                 TunableRunner):
             """Rubin runner for the fused FC1+FC2 (FC12) NVFP4 MoE kernel.
@@ -23099,7 +23334,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     activation_type: ActivationType = ActivationType.Swiglu,
                     situ_beta: Optional[float] = None,
                     situ_linear_beta: Optional[float] = None,
-                    reserved_sms: int = 0):
+                    reserved_sms: int = 0,
+                    output_zeroed: bool = False,
+                    fc2_row_map: Optional[torch.Tensor] = None):
                 super().__init__()
                 self.num_experts = num_experts
                 self.top_k = top_k
@@ -23116,10 +23353,18 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         f"reserved_sms must be non-negative, got {reserved_sms}"
                     )
                 self.reserved_sms = reserved_sms
+                # The caller zeroed the scatter-add output already: no memset.
+                self.output_zeroed = output_zeroed
+                # FC2 output row of each receive row; None scatters to the receive row.
+                self.fc2_row_map = fc2_row_map
                 # Used only by the in-op output memset (moved here so the memset
                 # is the fused kernel's immediate stream predecessor).
                 self.ep_size = ep_size
                 self.enable_alltoall = enable_alltoall
+                self.sfa_blocked = _FC12_SFA_BLOCKED
+                # Token staging reuses FC2's metadata buffer, ordered only in the 2-CTA kernel
+                # (warp 11 relays every FC1 stage first); the 1-CTA gather keeps its global loads.
+                self.token_smem = _FC12_TOKEN_SMEM and tile_size == 256
                 if (sm_version := get_sm_version()) != 107:
                     raise ValueError(
                         f"{self.__class__.kernel_class.__name__} supports SM 107 "
@@ -23144,7 +23389,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self.situ_beta,
                     self.situ_linear_beta,
                     self.reserved_sms,
-                )
+                ) + (("sfa_blk", ) if self.sfa_blocked else
+                     ()) + (("tok_smem", ) if self.token_smem else ())
 
             def get_valid_tactics(
                 self,
@@ -23340,7 +23586,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # charges a memset to the profiled time.
                 if AutoTuner.get().is_tuning_mode:
                     fc2_c.zero_()
-                else:
+                elif not self.output_zeroed:
                     torch.ops.trtllm.moe_output_memset_inplace(
                         input=fc2_c,
                         tile_idx_to_mn_limit=tile_idx_to_mn_limit,
@@ -23421,6 +23667,32 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 fc2_routing_scales_ptr = make_ptr(cutlass.Float32,
                                                   fc2_routing_scales.data_ptr(),
                                                   cute.AddressSpace.gmem)
+                # Tuning profiles synthetic receive rows, so it keeps them.
+                row_map = (None if AutoTuner.get().is_tuning_mode else
+                           self.fc2_row_map)
+                fc2_row_map_ptr = make_ptr(
+                    cutlass.Int32, (row_map if row_map is not None else
+                                    permuted_idx_to_expanded_idx).data_ptr(),
+                    cute.AddressSpace.gmem)
+                if self.sfa_blocked:
+                    fc1_sfa_blk = torch.empty(m * (k // sf_vec),
+                                              dtype=torch.uint8,
+                                              device=fc1_sfa.device)
+                    fc12_sfa_block(fc1_sfa,
+                                   permuted_idx_to_expanded_idx,
+                                   tile_idx_to_mn_limit,
+                                   num_non_exiting_tiles,
+                                   fc1_sfa_blk,
+                                   top_k=self.top_k,
+                                   tile_size=self.tile_size,
+                                   orig_m=orig_m,
+                                   scale_k=k // sf_vec)
+                    sfa_blk_ptr = make_ptr(cutlass.Float8E4M3FN,
+                                           fc1_sfa_blk.data_ptr(),
+                                           cute.AddressSpace.gmem,
+                                           assumed_align=16)
+                else:
+                    sfa_blk_ptr = fc1_sfa_ptr
 
                 torch_stream = torch.cuda.current_stream()
                 stream = cuda.CUstream(torch_stream.cuda_stream)
@@ -23440,13 +23712,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 # internally) that captures ``gemm`` and takes ptrs + Int64
                 # shapes. Shapes are dynamic so one compile serves all shapes.
                 sf_vec_cx = self.scaling_vector_size
+                sfa_blk_cx = self.sfa_blocked
                 tile_size_cx = self.tile_size
                 top_k_cx = self.top_k
+                row_map_cx = row_map is not None
                 cache_key = (self.scaling_vector_size, self.tile_size,
                              self.top_k, mma_tiler, mma_inst_shape,
                              cluster_shape_mn, max_active_clusters,
                              self.swiglu_limit, int(self.activation_type),
-                             self.situ_beta, self.situ_linear_beta)
+                             self.situ_beta, self.situ_linear_beta,
+                             self.sfa_blocked, self.token_smem, row_map_cx)
                 if cache_key not in self.__class__.kernel_cache:
                     gemm = self.__class__.kernel_class(
                         self.scaling_vector_size,
@@ -23461,7 +23736,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         activation_type=self.activation_type,
                         situ_beta=self.situ_beta,
                         situ_linear_beta=self.situ_linear_beta,
+                        sfa_blocked=self.sfa_blocked,
+                        token_smem=self.token_smem,
                     )
+                    logger.info_once(
+                        f"[FC12] FC1 gather staging: blocked SFA {self.sfa_blocked}, "
+                        f"token indices in shared memory {self.token_smem}",
+                        key="fc12_gather_staging")
 
                     @cute.jit
                     def _fc12_wrapper(
@@ -23485,6 +23766,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         w2_sf_ptr,
                         permuted_ptr,
                         routing_ptr,
+                        row_map_ptr,
+                        sfa_blk_ptr,
                         orig_m: cutlass.Int64,
                         m: cutlass.Int64,
                         fc1_n: cutlass.Int64,
@@ -23575,6 +23858,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                             routing_ptr,
                             layout=cute.make_ordered_layout(
                                 (num_tokens, top_k_cx), order=(1, 0)))
+                        row_map_t = None
+                        if cutlass.const_expr(row_map_cx):
+                            row_map_t = cute.make_tensor(
+                                row_map_ptr,
+                                layout=cute.make_layout((num_tokens, )))
                         gemm(a,
                              b,
                              c,
@@ -23596,7 +23884,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              permuted,
                              routing,
                              max_active_clusters=max_active_clusters,
-                             stream=stream)
+                             stream=stream,
+                             fc2_row_map=row_map_t,
+                             **({
+                                 "fc1_sfa_blk":
+                                 cute.make_tensor(sfa_blk_ptr,
+                                                  layout=cute.make_layout(
+                                                      (m * scale_k, )))
+                             } if sfa_blk_cx else {}))
 
                     compiled_gemm = cute.compile(
                         _fc12_wrapper,
@@ -23620,6 +23915,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         fc2_sfb_ptr,
                         permuted_idx_to_expanded_idx_ptr,
                         fc2_routing_scales_ptr,
+                        fc2_row_map_ptr,
+                        sfa_blk_ptr,
                         orig_m,
                         m,
                         fc1_n,
@@ -23656,6 +23953,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     fc2_sfb_ptr,
                     permuted_idx_to_expanded_idx_ptr,
                     fc2_routing_scales_ptr,
+                    fc2_row_map_ptr,
+                    sfa_blk_ptr,
                     orig_m,
                     m,
                     fc1_n,
@@ -23700,6 +23999,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             situ_beta: float = SITU_BETA_DISABLED,
             situ_linear_beta: float = SITU_BETA_DISABLED,
             reserved_sms: int = 0,
+            output_zeroed: bool = False,
+            fc2_row_map: Optional[torch.Tensor] = None,
         ) -> torch.Tensor:
             tuner = AutoTuner.get()
             runner = Sm107BlockScaledContiguousGroupedGemmFusedFc12Runner(
@@ -23716,6 +24017,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 situ_beta=_canonicalize_situ_beta(situ_beta),
                 situ_linear_beta=_canonicalize_situ_beta(situ_linear_beta),
                 reserved_sms=reserved_sms,
+                output_zeroed=output_zeroed,
+                fc2_row_map=fc2_row_map,
             )
             # Input order matches Fc12FusedInputsHelper (FC1 prefix 0..9 mirrors
             # GatherGroupedGemmInputsHelper; FC2 tensors 10..14; expanded_idx 15
@@ -23786,7 +24089,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             "str? precomputed_tactic=None, "
             f"SymInt activation_type={int(ActivationType.Swiglu)}, "
             "float situ_beta=-1.0, float situ_linear_beta=-1.0, "
-            "SymInt reserved_sms=0) -> ()",
+            "SymInt reserved_sms=0, bool output_zeroed=False, "
+            "Tensor? fc2_row_map=None) -> ()",
             device_types="cuda")
         def cute_dsl_nvfp4_fc12_fused_rubin(
             input: torch.Tensor,
@@ -23819,9 +24123,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
             situ_beta: float = SITU_BETA_DISABLED,
             situ_linear_beta: float = SITU_BETA_DISABLED,
             reserved_sms: int = 0,
+            output_zeroed: bool = False,
+            fc2_row_map: Optional[torch.Tensor] = None,
         ) -> None:
             # In-place: finalize scatter-adds into ``output`` (mutates_args);
             # the op returns nothing so it does not alias its own input.
+            # ``output_zeroed``: the caller zeroed ``output`` already.
+            # ``fc2_row_map``: the output row of each receive row.
             _run_nvfp4_fc12_fused_rubin(
                 input, fc1_weight, input_scale, fc1_weight_scale, fc1_alpha,
                 tile_idx_to_group_idx, tile_idx_to_mn_limit,
@@ -23833,7 +24141,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 ep_size, enable_alltoall,
                 "trtllm::cute_dsl_nvfp4_fc12_fused_rubin",
                 ActivationType(activation_type), situ_beta, situ_linear_beta,
-                reserved_sms)
+                reserved_sms, output_zeroed, fc2_row_map)
 
         @torch.library.register_fake("trtllm::cute_dsl_nvfp4_fc12_fused_rubin")
         def _(
@@ -23867,5 +24175,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             situ_beta: float = SITU_BETA_DISABLED,
             situ_linear_beta: float = SITU_BETA_DISABLED,
             reserved_sms: int = 0,
+            output_zeroed: bool = False,
+            fc2_row_map: Optional[torch.Tensor] = None,
         ) -> None:
             return None

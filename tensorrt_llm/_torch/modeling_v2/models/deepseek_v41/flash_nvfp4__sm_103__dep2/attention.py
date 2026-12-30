@@ -63,10 +63,16 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_shar
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_context import (
     csa2_sparse_context_o_a_input,
+    prepare_csa2_sparse_context,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode import (
     csa2_sparse_decode,
     csa2_sparse_decode_workspace,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode_sc import (
+    csa2_sparse_decode_sc,
+    csa2_sparse_decode_sc_supported,
+    csa2_sparse_decode_sc_workspace,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
     csa2_stock_rope_table,
@@ -75,7 +81,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_stor
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_slots import (
     csa2_swa_slots,
 )
+from tensorrt_llm._utils import get_sm_version
 
+from ..fp8_weights import grouped_o_a_parameters
 from ..swa_tables import swa_table_static
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.
@@ -93,11 +101,43 @@ _WINDOW_ROWS = 128
 # input written by that kernel (inverse RoPE + per-128 quantization) for the grouped block-128 O-A; a graph bucket's
 # body (`live` set) attends with the decode kernel.
 _TILE_ELEMS_CAP = 1 << 28  # fp32 logits elements of one context-chunk indexer tile (1 GiB)
+# Every context pass runs SM107's CuTe sparse context kernel (`csa2_sparse_context_o_a_input`): one arithmetic per size.
+_SPARSE_CONTEXT_CUTE_MIN_ROWS = 1
 _SWA_ONLY = object()  # the staging-group key of the layers without compressed attention
 # Context steps of at least this many rows project the query as stock's fused query path does (`csa2_query_gemm_rope`:
 # stock's `fused_query` from 1024 rows); smaller ones keep `csa2_mxfp8_linear` with a separate RoPE.
 _QUERY_ROPE_GEMM_MIN_ROWS = 1024
+# SM107: eager context steps of these rows that attend with the fused decode (the bounded replay's decoder half) take
+# its combine's grouped O-A input (`mxfp8_out`): the bytes of the separate inverse-RoPE + MXFP8 launch it replaces.
+_DEC_OMX_MIN_ROWS = 17  # the generation target's rule: past the low-M rows
+_DEC_OMX_MAX_ROWS = 8192
+
+
+def _qb_rope_rows(step_cache, pos, rope_q, n, wq_b):
+    """The E4M3 query GEMM's per-row RoPE operand (SM107's TMEM-A Q-B), built by the step's first layer that needs it
+    and shared through `step_cache`, or None when the GEMM reads none; eager context steps only."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+        qb_rope_rows,
+        qb_rope_rows_used,
+    )
+
+    if step_cache is None or not qb_rope_rows_used(n, wq_b.shape[0], wq_b.shape[1]):
+        return None
+    key = ("qb_rope_rows", pos.data_ptr(), rope_q.data_ptr(), n)
+    rows = step_cache.get(key)
+    if rows is None:
+        rows = step_cache[key] = qb_rope_rows(pos, rope_q)
+    return rows
+
+
 _LOGGED = set()  # attention paths already reported (once per process, never on the hot path beyond one set lookup)
+
+
+def bf16_stand_in(x_mxfp8, dim: int) -> torch.Tensor:
+    """A shape-only `[n, dim]` bf16 stand-in (one row, stride 0) for an input the mHC boundary wrote only as MXFP8,
+    passed only to layers whose `reads_bf16_input` is False."""
+    n = x_mxfp8[0].shape[0]
+    return x_mxfp8[0].new_empty((1, dim), dtype=torch.bfloat16).expand(n, dim)
 
 
 def _note(m, ctx, attn: str, store: str):
@@ -142,18 +182,18 @@ def _note(m, ctx, attn: str, store: str):
         )
 
 
-_SPARSE_WS: Dict[
-    int, torch.Tensor
-] = {}  # target-owned scratch of the fused sparse kernel, one per device
+# target-owned scratch of the fused sparse kernels, one per (device, SM107 lineage): the two sizes differ
+_SPARSE_WS: Dict[Tuple[int, bool], torch.Tensor] = {}
 
 
-def _sparse_workspace(device) -> torch.Tensor:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    ws = _SPARSE_WS.get(idx)
+def _sparse_workspace(device, sc: bool = False) -> torch.Tensor:
+    key = (device.index if device.index is not None else torch.cuda.current_device(), sc)
+    ws = _SPARSE_WS.get(key)
     # MV2-EXCEPTION(modelcore): one scratch per device, shared by every layer, allocated at its first use (an eager
     # step: the engine warms up before capturing graphs) and kept; no later step allocates it again.
     if ws is None:
-        ws = _SPARSE_WS[idx] = csa2_sparse_decode_workspace(device)
+        make = csa2_sparse_decode_sc_workspace if sc else csa2_sparse_decode_workspace
+        ws = _SPARSE_WS[key] = make(device)
     return ws
 
 
@@ -417,11 +457,9 @@ class _Attention(nn.Module):
         )
         # wq_a | wkv as one weight (and scale), built at load (`prep_projections`)
         self.w_qkv = None
-        # grouped o_a: E4M3 with 128x128 power-of-two block scales (the engine's O-A kernels' layout)
         od = self.n_heads * self.hd // self.o_groups
-        self.wo_a, self.wo_a_scale = (
-            buf(self.gl * self.o_rank, od, dtype=fp8),
-            buf(self.gl * self.o_rank // 128, od // 128, dtype=torch.float32),
+        self.wo_a, self.wo_a_scale = grouped_o_a_parameters(
+            self.gl * self.o_rank, od, native_k32=get_sm_version() == 107
         )
         self.wo_b, self.wo_b_s = (
             buf(self.dim, self.gl * self.o_rank, dtype=fp8),
@@ -445,6 +483,11 @@ class _Attention(nn.Module):
                 buf(self.index_heads * self.index_hd, self.q_rank // 32, dtype=torch.uint8),
             )
             self.i_wproj = buf(self.index_heads, self.dim)
+        # Only a KV owner's compressor and an index source's weight projection read the bf16 input past its shape;
+        # other layers may take `bf16_stand_in`, so their mHC boundary skips the bf16 rows.
+        self.reads_bf16_input = bool(self.ratio) and (self.is_owner or self.is_index_source)
+        # whether decoder-half context rows take the SM107 lineage's fused O-A input; set when projections are prepared
+        self.dec_omx = False
 
     # ---- helpers -----------------------------------------------------------------
     def prep_projections(self, dev):
@@ -465,9 +508,17 @@ class _Attention(nn.Module):
         od = self.wo_a.shape[1]
         self.o_a_w, self.o_a_sf = (
             self.wo_a.view(self.gl, self.o_rank, od),
-            self.wo_a_scale.view(self.gl, self.o_rank // 128, od // 128),
+            self.wo_a_scale.unflatten(0, (self.gl, -1)),
         )
         self.o_a_mx = csa2_o_a_mxfp8_scales(self.o_a_sf)
+        self.dec_omx = self.gl == 8 and csa2_sparse_decode_sc_supported(self.hl, dev)
+        prepare_csa2_sparse_context(self.wq_a.device)
+        if self.gl == 8 and get_sm_version() == 107:
+            from tensorrt_llm._torch.kernels.rubin.sparse_context_sm107 import (
+                prepare_sparse_context,
+            )
+
+            prepare_sparse_context(self.wq_a.device)
         if self.is_owner and self.ratio == 2:
             self.c_wkvg_bf16 = torch.cat([self.c_wkv, self.c_wgate], 0).to(torch.bfloat16)
 
@@ -577,6 +628,8 @@ class _Attention(nn.Module):
                 (self.cand_block, self.cand_topk) if self.is_cand_source else None,
                 self.prefill_self_sampling,
                 scheds,
+                # a context server's logits widths vary pass by pass: one bounded segment instead of one per width
+                bounded_pool=True,
             )
         else:
             span = -(-max(s[3] for s in ctx.segs) // self.ratio)
@@ -605,10 +658,11 @@ class _Attention(nn.Module):
 
     # ---- forward -----------------------------------------------------------------
     def forward(
-        self, x: torch.Tensor, ctx: StepCtx, out: Optional[torch.Tensor] = None
+        self, x: torch.Tensor, ctx: StepCtx, out: Optional[torch.Tensor] = None, x_mxfp8=None
     ) -> torch.Tensor:
-        """`out`: a contiguous bf16 `[n, dim]` the output projection writes into (returned when given)."""
-        return self._forward_fused(x, ctx, out)
+        """`out`: a contiguous bf16 `[n, dim]` the output projection writes into (returned when given). `x_mxfp8`: `x`
+        already quantized by the mHC boundary, which the q_a | kv GEMM reads instead of quantizing `x`."""
+        return self._forward_fused(x, ctx, out, x_mxfp8)
 
     def _compress(self, ctx, x, pos):
         """Owner layers: this step's pooled latent rows (normalised, not rotated), their index-key projection, the flat
@@ -672,7 +726,7 @@ class _Attention(nn.Module):
         csa2_store_rows(None, main, index, None)
 
     def _forward_fused(
-        self, x: torch.Tensor, ctx: StepCtx, out: Optional[torch.Tensor] = None
+        self, x: torch.Tensor, ctx: StepCtx, out: Optional[torch.Tensor] = None, x_mxfp8=None
     ) -> torch.Tensor:
         """Cache rows are quantized and published by one fused launch, ropes run in place, attention and the indexer use
         the engine's kernels, o_a is one grouped bmm."""
@@ -691,28 +745,56 @@ class _Attention(nn.Module):
         # cannot the shared-bank context kernel reads only an E4M3 query
         # at unit scale (stock's `_unit_scale_context_query`)
         q, kv_raw, index_q = self._project(
-            x, pos, rope_q, rope_c, not ctx.paged and ctx.live is None, shared
+            x, pos, rope_q, rope_c, not ctx.paged and ctx.live is None, shared, ctx.cache, x_mxfp8
         )
         att = self._attend(x, ctx, q, kv_raw, index_q, rope_q, rope_c, shared, out)
         return att if shared else self._output(att, pos, rope_q, out)
 
-    def _project(self, x, pos, rope_q, rope_c, fused_query: bool, fp8_query: bool = False):
+    def _project(
+        self,
+        x,
+        pos,
+        rope_q,
+        rope_c,
+        fused_query: bool,
+        fp8_query: bool = False,
+        step_cache=None,
+        x_mxfp8=None,
+    ):
         """The row-wise projections: `(q [n, hl, hd] rotated, kv_raw, index_q or None)`; they read no step metadata.
         With `fused_query` and `fp8_query` the query is E4M3 at unit
-        scale (only the shared-bank context kernel reads it)."""
+        scale (only the shared-bank context kernel reads it). `step_cache` shares the E4M3 query's RoPE rows across the
+        step's layers; `x_mxfp8` is `x` in MXFP8 for the q_a | kv GEMM."""
         n = x.shape[0]
         # q_a | kv in one projection; the q_norm is folded into q_b's input (and the index q_b's); the query RoPE is
         # applied by q_b's epilogue (small steps) or right after it, so every attention kernel reads a rotated query
+        if x_mxfp8 is not None and "boundary-mxfp8" not in _LOGGED:
+            _LOGGED.add("boundary-mxfp8")
+            from tensorrt_llm.logger import logger
+
+            logger.info(
+                "V41 dep2 attention: the q_a | kv GEMM reads the one-kernel mHC boundary's MXFP8 output"
+            )
         qr_raw, kv_raw = csa2_mxfp8_linear(
-            x, self.w_qkv, self.w_qkv_s, self.sw["qkv"], self.alpha, self.q_rank
+            x, self.w_qkv, self.w_qkv_s, self.sw["qkv"], self.alpha, self.q_rank, x_mxfp8=x_mxfp8
         )
         latent = None  # the normalized q_a latent in MXFP8, when the query path made it (the index q_b reads it too)
         if fused_query and n >= _QUERY_ROPE_GEMM_MIN_ROWS and self.hd == 512 and self.rd == 64:
             # stock's context query path: q_norm + MXFP8 quantization in one launch, Q-B with the RoPE in its epilogue
-            query = csa2_query_gemm_fp8 if fp8_query else csa2_query_gemm_rope
-            q, latent = query(
-                qr_raw, (self.q_norm, self.eps), self.wq_b, self.sw["q_b"], self.alpha, pos, rope_q
+            args = (
+                qr_raw,
+                (self.q_norm, self.eps),
+                self.wq_b,
+                self.sw["q_b"],
+                self.alpha,
+                pos,
+                rope_q,
             )
+            if fp8_query:
+                rows = _qb_rope_rows(step_cache, pos, rope_q, n, self.wq_b)
+                q, latent = csa2_query_gemm_fp8(*args, rope_rows=rows)
+            else:
+                q, latent = csa2_query_gemm_rope(*args)
             q = q.view(n, self.hl, self.hd)
         else:
             q = csa2_mxfp8_linear(
@@ -793,10 +875,26 @@ class _Attention(nn.Module):
         slots = (
             (reads[L], visible[L]) if ctx.paged else (None, _chunk_visible(ctx, self.ratio))
         )  # window rows / visible length
+        # the decoder-half context rows: the combine writes the O-A input on the SM107 lineage (`_DEC_OMX_MIN_ROWS`)
+        o_mx = (
+            self.dec_omx
+            and not ctx.paged
+            and _DEC_OMX_MIN_ROWS <= n <= _DEC_OMX_MAX_ROWS
+            and pos.dtype == torch.int32
+            and pos.is_contiguous()
+        )
+        if o_mx and "dec-omx" not in _LOGGED:
+            _LOGGED.add("dec-omx")
+            from tensorrt_llm.logger import logger
+
+            logger.info(
+                f"V41 dep2 attention: context steps of {_DEC_OMX_MIN_ROWS}..{_DEC_OMX_MAX_ROWS} rows on the fused "
+                "decode write the grouped O-A input (SM107 lineage, MXFP8 output)"
+            )
         # the fused sparse kernel's 64 heads are this rank's (the engine build this target requires has the op: a
         # missing one fails at the call)
-        return csa2_sparse_decode(
-            _sparse_workspace(dev),
+        return (csa2_sparse_decode_sc if o_mx else csa2_sparse_decode)(
+            _sparse_workspace(dev, o_mx),
             q,
             self.attn_sink,
             pos,
@@ -814,12 +912,19 @@ class _Attention(nn.Module):
             *slots,
             floor=ctx.floor,
             req_cs=None if ctx.paged else _req_cs(ctx),
+            mxfp8_out=(pos, rope_q) if o_mx else None,
         )
 
     def _output(
         self, att: torch.Tensor, pos, rope_q, out: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        """The output projection of the attention `[n, hl, hd]` (rotated): `[n, dim]` (into `out` when given)."""
+        """The output projection of the attention `[n, hl, hd]` (rotated): `[n, dim]` (into `out` when given). `att`
+        may be the fused decode's MXFP8 O-A input `(E4M3 [8, n, 4096], scales)` (`mxfp8_out`)."""
+        if isinstance(att, tuple):
+            return csa2_o_projection(
+                None, pos, rope_q, self.o_a_w, self.o_a_sf, self.o_a_mx, self.wo_b, self.sw["o_b"], self.alpha,
+                att_mxfp8=att, out=out,
+            )  # fmt: skip
         n = att.shape[0]
         # inverse RoPE + grouped o_a + o_b over an MXFP8 latent: stock quantizes O-B's input in the O-A epilogue when no
         # TP reduction follows (`_project_output_mxfp8`), which is this target's attention-DP case
@@ -895,7 +1000,16 @@ class _Attention(nn.Module):
             full_swa_window=not self.ratio
             and ctx.nreq == 1
             and has_full_swa_window(ctx.segs, self.window, ctx.swa_read_floor),
+            cute_min_rows=_SPARSE_CONTEXT_CUTE_MIN_ROWS,
         )
         return csa2_o_projection_fp8_in(
-            data, scale, self.o_a_w, self.o_a_sf, self.wo_b, self.sw["o_b"], self.alpha, out
+            data,
+            scale,
+            self.o_a_w,
+            self.o_a_sf,
+            self.wo_b,
+            self.sw["o_b"],
+            self.alpha,
+            out,
+            wo_a_mx=self.o_a_mx,
         )

@@ -509,7 +509,7 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
     runner = SimpleNamespace(
         _model=model,
         _mapping=mapping,
-        runtime_hooks=SimpleNamespace(pack_step_inputs=False),
+        runtime_hooks=SimpleNamespace(pack_step_inputs=False, warmup_placement_side_upload=False),
         cuda_graph_runner=None,
         _copier=None,
         _step_pack=None,

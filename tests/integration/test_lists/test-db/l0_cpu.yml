@@ -413,6 +413,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen3_5/test_runtime_options_fp8_sm120_tp4.py
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_5_27b_fp8__sm_120__tp4
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_routing.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_shared_expert.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_image_input.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_image_remote_tail.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_prefill_cuda_graph.py
@@ -425,6 +426,15 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_modeling_v2_step_keywords.py
   # DeepSeek-V4.1-Flash dep (8 and 32 ranks) MegaMoE build-time decisions (slots, ladder, placement, refusals): synthetic engine configs.
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_config.py
+  # ... and where its MegaMoE takes the NVFP4 combine wire (the SM107 EP16 1024-row bucket only).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_nvfp4_wire.py
+  # ... the MegaMoE weight scale codes (encode / decode round trip, the atom layout's inverse).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_megamoe_scale_codes.py
+  # ... and the draft MoE tactic it honors (the MegaMoE CuteDSL kernels on the draft's MXFP4 experts).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_draft_moe_tactic.py
+  # DeepSeek-V4.1-Flash tep8 TP16 layout: both attention replicas select deterministically (load-time dispatch; its GPU cases run on GR100).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_modeling_v2_tep8_replica_select.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_weights.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__cep2/test_cp_plan.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/engram_table/test_modeling_v2_engram_node_share.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_nvfp4_fc1_scale_fold.py

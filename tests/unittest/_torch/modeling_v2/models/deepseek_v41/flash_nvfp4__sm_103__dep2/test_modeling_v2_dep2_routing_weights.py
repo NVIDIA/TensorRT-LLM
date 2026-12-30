@@ -21,7 +21,9 @@ def _moe():
     moe = object.__new__(modeling._Moe)
     nn.Module.__init__(moe)
     moe.cfg, moe.topk = NS(routed_scaling_factor=1.5), 6
+    moe.placement = None
     moe.weights_dtype = torch.float32
+    moe.router_in_gemm_rows = None
     moe.gate_weight, moe.gate_bias, moe.g1 = torch.zeros(384, 8), torch.zeros(384), torch.ones(1)
     return moe
 

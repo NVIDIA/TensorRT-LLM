@@ -764,7 +764,11 @@ def _fetch_stub(**overrides):
         request_accumulated=[],
         hang_detector=SimpleNamespace(pause=nullcontext),
         executor_request_queue=SimpleNamespace(get_from_request_queue=Mock(return_value=[])),
-        request_broadcaster=SimpleNamespace(broadcast=Mock(side_effect=lambda items, **kw: items)),
+        request_broadcaster=SimpleNamespace(
+            broadcast=Mock(side_effect=lambda items, **kw: items),
+            holds_requests=False,
+            drain=Mock(return_value=[]),
+        ),
         _handle_special_queue_items=lambda items: items,
         _maybe_emit_quiescent_stats=Mock(),
     )

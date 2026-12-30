@@ -1,29 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Test for the csa2_sparse_decode entries (fused kernel on the packed pools) against the plain-torch
-`csa2_sparse_attn` reference.
-
-`csa2_sparse_decode` (64 heads, generation and context-chunk forms) and `csa2_direct_decode` (8 / 64
-heads; rows beyond the kernel's 16 run as chunked launches) accumulate in their own order and round the softmax
-probabilities to bf16 in-kernel; the reference rounds them to bf16 too but sums in fp32 in another order. Gate: max abs
-difference below 0.08 and mean abs difference below 4e-3 on outputs of magnitude ~1 (a bf16 ulp
-of the largest values is 2^-8 ~ 4e-3; the max band is 20 of them).
-
-Also on the same packed pools:
-
-* `csa2_gen_fmha_decode`, stock's `gen_fmha` generation core (E4M3 staging into one bank, GB300 sparse MLA): the query
-  and the staged rows are E4M3 at a shared power-of-two scale and the core's probabilities E4M3, so the gate is
-  FP8-level: relative RMS below 4e-2 against the reference and against `csa2_sparse_decode` (FP8 query, bf16 staging)
-  on outputs of magnitude ~0.1; the MXFP8 epilogue is checked bit for bit against `inverse_rope_mxfp8` of the core's
-  own bf16 output, and a staging group's later layer (reusing the first layer's compaction and staged main rows)
-  against the same layer staged from scratch;
-* `csa2_staged_context`, stock's native FP8 context path of a < 64-head rank (E4M3 staging of every row a query reads,
-  trtllm-gen context FMHA): relative RMS below 6e-2 against the fp32 attention over the dequantized rows (E4M3 Q, K and
-  probabilities: three roundings of ~2.5% each, measured 2.5-4%); its compressed selections map through the owner's
-  page table (`csa2_main_rows`, stock's `_map_global_slots`, checked against a direct page-table walk);
-* `csa2_swa_slots`, the per-step SWA window slots and visible lengths of every layer: integer index arithmetic, bit for
-  bit against the plain-torch reference.
-"""
+"""Tests of the csa2_sparse_decode entries (fused kernel on the packed pools) against `csa2_sparse_attn`."""
 
 import pytest
 import torch
@@ -260,10 +237,24 @@ def test_direct_decode_certified_cells(cell, certifying):  # noqa: F811
     certifying(csa2_direct_decode)
     c = _build(s["reqs"], s["ratio"], s["topk"], gen=True, heads=s["heads"])
     args = _args(c, s["ratio"], None)[1:]
-    got = csa2_direct_decode(*args)
-    ref = csa2_direct_decode.reference(*args)
+    kw = {k: s[k] for k in ("cluster16", "smem_carveout") if k in s}
+    if s.get("o_rope"):
+        kw.update(q_rope=(c["pos"], _rope_table(8192)), o_rope=True)
+    got = csa2_direct_decode(*args, **kw)
+    ref = csa2_direct_decode.reference(*args, **kw)
     assert got.dtype == torch.bfloat16 and got.shape == c["q"].shape
     _check(got, ref)
+
+
+def _rope_table(positions):
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rope import (
+        csa2_rope_table,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
+        csa2_stock_rope_table,
+    )
+
+    return csa2_stock_rope_table(csa2_rope_table(64, positions, 0, 10000.0, 1.0, 32, 1, DEV))
 
 
 def _step_slots(c, ratio):

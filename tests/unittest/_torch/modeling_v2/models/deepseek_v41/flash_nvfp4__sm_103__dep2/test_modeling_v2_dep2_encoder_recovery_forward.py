@@ -44,6 +44,7 @@ def _outer(core):
     outer = object.__new__(modeling.ModelingV2DeepseekV41FlashNvfp4Sm103Dep2)
     nn.Module.__init__(outer)
     outer.model = core
+    outer.spec_worker = None
     outer.lm_head = None
     outer.logits_processor = NS(
         forward=lambda out, head, md, ctx_logits: ("logits", out, ctx_logits)

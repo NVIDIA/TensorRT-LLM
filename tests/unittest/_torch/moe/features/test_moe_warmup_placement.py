@@ -851,6 +851,45 @@ def test_cost_min_batch_passes_and_min_rows(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.cpu_only
+def test_round_splits_an_expert_near_a_rank_of_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An expert with 0.9 of a rank's mean load gets a spare slot in an lpt round, which then
+    balances the ranks; kept whole, it and the eight other slots of its rank are >= 35 % over."""
+    ep_size, spr, num_experts = 8, 9, 64
+    load = np.full(num_experts, 11270, dtype=np.int64)
+    load[5] = 90000
+    settings = MoeWarmupPlacementConfig(start_step=0, interval_steps=1, max_moved_fraction=1.0)
+    ctrl = mwp.WarmupPlacementController(settings, ep_rank=0, ep_size=ep_size)
+    ctrl._comm = MPI.COMM_SELF
+    ctrl._finalized = True
+    ctrl._hist = torch.tensor(load[None], dtype=torch.int32)
+    ctrl._flag = torch.ones(1, dtype=torch.int32)
+    ctrl._bounds = [torch.zeros(1, dtype=torch.int32)]
+    default = [
+        (r * num_experts // ep_size + j) % num_experts for r in range(ep_size) for j in range(spr)
+    ]
+    ctrl.layers = [
+        mwp._Layer(
+            0, num_experts, 1, spr, weakref.ref(ctrl), None, default, replicated=True, movable=True
+        )
+    ]
+    plans = []
+
+    def record(plan, step):
+        plans.append(plan)
+        return 0, 0
+
+    monkeypatch.setattr(ctrl, "apply_plan", record)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    ctrl._round(1)
+    (new,) = plans[0]
+    assert mwp.is_replicated_cover(new, num_experts, spr, ep_size)
+    copies = np.bincount(new, minlength=num_experts)
+    assert copies[5] == 2
+    ranks = np.bincount(np.arange(len(new)) // spr, weights=load[new] / copies[new])
+    assert ranks.max() / ranks.mean() - 1 < 0.05
+
+
+@pytest.mark.cpu_only
 def test_online_drift_rebalance_bijection_and_determinism() -> None:
     """Verify drift extrapolation improvement, EMA immutability under lpt replicated planning,
     exact swap parity on min_gain=0 floating-point ties, bijection/cover invariants, and
@@ -1138,3 +1177,97 @@ def test_count_routing_early_exit_mask_and_cuda_graph(
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(hist, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_live_rows_uploaded_beside_the_forward_count_the_same_rows() -> None:
+    """``set_live_rows`` with ``after``: forwards without host syncs count exactly what the current-stream upload
+    counts (two passes, ``min_pos``, context requests, dummies, ``count_every_steps``-skipped forwards)."""
+    device = torch.device("cuda", 0)
+    draft_len, rows_per_request, ctx_rows = 4, 4, 17
+
+    def controller() -> mwp.WarmupPlacementController:
+        settings = MoeWarmupPlacementConfig(
+            start_step=0, interval_steps=1000, min_pos=2, count_every_steps=1
+        )
+        ctrl = mwp.WarmupPlacementController(settings, ep_rank=0, ep_size=1)
+        ctrl._passes = {"main": 0, "draft": 1}
+        ctrl._rows_per_request = {0: None, 1: rows_per_request}
+        ctrl._live_rows = {p: collections.deque(maxlen=32) for p in (0, 1)}
+        assign = list(range(_NUM_EXPERTS))
+        ctrl.layers = [
+            mwp._Layer(p, _NUM_EXPERTS, _TOP_K, _NUM_EXPERTS, weakref.ref(ctrl), None, assign, p)
+            for p in (0, 1)
+        ]
+        ctrl._finalized = True
+        with torch.inference_mode(False):
+            ctrl._hist = torch.zeros((2, _NUM_EXPERTS), dtype=torch.int32, device=device)
+            ctrl._flag = torch.ones(1, dtype=torch.int32, device=device)
+            ctrl._allocate_live_inputs(device)
+        return ctrl
+
+    def forward_inputs(step: int):
+        gens = 40 + 7 * step
+        generated = [(i + step) % 3 for i in range(gens)]
+        live = [
+            SimpleNamespace(is_dummy=False, max_beam_num_tokens=100 + g, orig_prompt_len=100)
+            for g in generated
+        ]
+        ctx = (
+            [SimpleNamespace(is_dummy=False, context_chunk_size=ctx_rows)] if step % 3 == 2 else []
+        )
+        requests = SimpleNamespace(
+            context_requests=ctx, generation_requests=live + [SimpleNamespace(is_dummy=True)]
+        )
+        gen = torch.Generator(device="cpu").manual_seed(4000 + step)
+        main_rows = len(ctx) * ctx_rows + (gens + 1) * (1 + draft_len)
+        draft_rows = (gens + 1) * rows_per_request
+        ids = [
+            torch.randint(0, _NUM_EXPERTS, (rows, _TOP_K), generator=gen, dtype=torch.int32)
+            for rows in (main_rows, draft_rows)
+        ]
+        return requests, generated, bool(ctx), ids
+
+    steps = 9
+    inputs = [forward_inputs(step) for step in range(steps)]
+    expected = torch.zeros((2, _NUM_EXPERTS), dtype=torch.int64)
+    for step, (_, generated, has_ctx, ids) in enumerate(inputs):
+        if step % 4 == 3:
+            continue
+        off = ctx_rows if has_ctx else 0
+        for i, g in enumerate(generated):
+            if g < 2:
+                continue
+            main = ids[0][off + i * (1 + draft_len) : off + (i + 1) * (1 + draft_len)]
+            expected[0] += torch.bincount(main.reshape(-1).long(), minlength=_NUM_EXPERTS)
+            if not has_ctx:
+                draft = ids[1][i * rows_per_request : (i + 1) * rows_per_request]
+                expected[1] += torch.bincount(draft.reshape(-1).long(), minlength=_NUM_EXPERTS)
+
+    counts = []
+    for side in (False, True):
+        ctrl = controller()
+        device_ids = [[t.to(device) for t in ids] for _, _, _, ids in inputs]
+        torch.cuda.synchronize()
+        for step, (requests, _, _, _) in enumerate(inputs):
+            ctrl._step = step
+            ctrl.settings = ctrl.settings.model_copy(
+                update={"count_every_steps": 4 if step % 4 == 3 else 1}
+            )
+            after = None
+            if side:
+                after = torch.cuda.Event()
+                after.record()
+            # The forward's input preparation, which the side upload runs beside.
+            torch.cuda._sleep(20000)
+            ctrl.set_live_rows(requests, draft_len, after)
+            for p in (0, 1):
+                ids = device_ids[step][p]
+                logits = torch.ones(
+                    (ids.shape[0], _NUM_EXPERTS), dtype=torch.bfloat16, device=device
+                )
+                mwp.count_routing(ids, ctrl.route_counters(p, 0), logits)
+        torch.cuda.synchronize()
+        counts.append(ctrl._hist.cpu().long())
+    assert torch.equal(counts[0], expected)
+    assert torch.equal(counts[1], counts[0])

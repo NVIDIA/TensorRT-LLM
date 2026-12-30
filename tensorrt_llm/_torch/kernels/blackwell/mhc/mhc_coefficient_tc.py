@@ -74,6 +74,8 @@ def lds_v4_f32(addr, *, loc=None, ip=None):
 
 TILE = 128  # tokens per work item and accumulator (UMMA M)
 N = 2 * MIXES  # weight rows: 24 high, 24 low (UMMA N)
+# Weight rows of the exact split of the FP32 mixer: 24 high, 24 middle, 24 low, 8 zero (UMMA N % 16).
+N_EXACT = 80
 BK = 64  # K per stage: one 128-byte swizzle row
 # Work items of one tile and a quarter of K on 40 CTAs: few SMs, so the overlapped sublayer keeps
 # the rest.
@@ -93,15 +95,23 @@ class MhcCoefficientTcKernel(MhcBoundaryKernel):
 
     bk = BK
     stages = STAGES
+    exact_stages = STAGES  # 26 KB each with the exact split's weight rows
 
-    def __init__(self, hidden: int, sinkhorn_iters: int) -> None:
+    def __init__(self, hidden: int, sinkhorn_iters: int, exact: bool = False) -> None:
+        # ``exact``: the weight is the exact three-part split of the FP32 mixer, not TF32 high / low.
+        self.exact = exact
+        self.n = N_EXACT if exact else N
+        if exact:
+            self.stages = self.exact_stages
         # The finalize stages each warp's partials in the idle residual buffers.
         assert EPI_WARPS * SLICES * GROUP * PART_BYTES <= self.stages * TILE * self.bk * 2
         self.hidden = hidden
         self.sinkhorn_iters = sinkhorn_iters
         self.k = MULT * hidden
         self.kb = self.k // (SLICES * self.bk)  # k-blocks per item
-        self.tiler = (TILE, N, self.bk)
+        self.tiler = (TILE, self.n, self.bk)
+        # Two accumulator buffers of n columns, allocated as a power of two.
+        self.tmem_cols = 128 if 2 * self.n <= 128 else 256
 
     @classmethod
     def supports(cls, hidden: int) -> bool:
@@ -132,7 +142,8 @@ class MhcCoefficientTcKernel(MhcBoundaryKernel):
             cute.make_layout((tokens, self.k, 1), stride=(self.k, 1, tokens * self.k)),
         )
         b = cute.make_tensor(
-            weight.iterator, cute.make_layout((N, self.k, 1), stride=(self.k, 1, N * self.k))
+            weight.iterator,
+            cute.make_layout((self.n, self.k, 1), stride=(self.k, 1, self.n * self.k)),
         )
         mma = sm100_utils.make_trivial_tiled_mma(
             cutlass.BFloat16,
@@ -141,7 +152,7 @@ class MhcCoefficientTcKernel(MhcBoundaryKernel):
             OperandMajorMode.K,
             Float32,
             tcgen05.CtaGroup.ONE,
-            (TILE, N),
+            (TILE, self.n),
         )
         sA_l = sm100_utils.make_smem_layout_a(mma, self.tiler, cutlass.BFloat16, self.stages)
         sB_l = sm100_utils.make_smem_layout_b(mma, self.tiler, cutlass.BFloat16, self.stages)
@@ -292,12 +303,11 @@ class MhcCoefficientTcKernel(MhcBoundaryKernel):
             else:
                 sts_f32(s_hcw + i * 4, ldg_f32(base.iterator.toint() + (i - 3) * 4))
         cute.arch.mbarrier_init_fence()
-        # Two accumulator buffers of N columns.
         if warp == MMA_WARP:
-            cute.arch.alloc_tmem(128, tmem_holder)
+            cute.arch.alloc_tmem(self.tmem_cols, tmem_holder)
         cute.arch.sync_threads()
         tmem_ptr = cute.arch.retrieve_tmem_ptr(Float32, 16, tmem_holder)
-        acc_shape = mma.partition_shape_C((TILE, N))
+        acc_shape = mma.partition_shape_C((TILE, self.n))
         tAcc = cute.make_tensor(tmem_ptr, mma.make_fragment_C(cute.append(acc_shape, 2)).layout)
 
         if warp == TMA_WARP:
@@ -333,7 +343,9 @@ class MhcCoefficientTcKernel(MhcBoundaryKernel):
                     s = it % stages
                     cute.arch.mbarrier_wait(empty + s, ((it // stages) & 1) ^ 1)
                     with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(full + s, (TILE + N) * self.bk * 2)
+                        cute.arch.mbarrier_arrive_and_expect_tx(
+                            full + s, (TILE + self.n) * self.bk * 2
+                        )
                     cute.copy(
                         tma_a,
                         tAg[(None, tile, k0 + kb, 0)],
@@ -378,17 +390,20 @@ class MhcCoefficientTcKernel(MhcBoundaryKernel):
                 # No warp stages partials into the pipeline buffers while another still reads them.
                 cute.arch.barrier(barrier_id=1, number_of_threads=EPI_WARPS * 32)
                 cute.arch.mbarrier_wait(acc_full + buf, (j // 2) & 1)
-                tmpl = cute.local_tile(tAcc[(None, None), 0, 0, buf], (TILE, N), (0, 0))
+                tmpl = cute.local_tile(tAcc[(None, None), 0, 0, buf], (TILE, self.n), (0, 0))
                 t2r = tcgen05.make_tmem_copy(atom, tmpl)
                 thr = t2r.get_slice(tidx)
                 acc = cute.make_rmem_tensor_like(
-                    thr.partition_D(cute.make_identity_tensor((TILE, N))), Float32
+                    thr.partition_D(cute.make_identity_tensor((TILE, self.n))), Float32
                 )
                 cute.copy(t2r, thr.partition_S(tmpl), acc)
                 cute.arch.fence_view_async_tmem_load()
                 cute.arch.mbarrier_arrive(acc_empty + buf)
-                # high + low weight rows: the slice's partial of each mix
-                vals = [acc[i] + acc[MIXES + i] for i in range(MIXES)]
+                # the weight parts' rows, smallest first: the slice's partial of each mix
+                if cutlass.const_expr(self.exact):
+                    vals = [(acc[2 * MIXES + i] + acc[MIXES + i]) + acc[i] for i in range(MIXES)]
+                else:
+                    vals = [acc[i] + acc[MIXES + i] for i in range(MIXES)]
                 vals += [sq, Float32(0.0), Float32(0.0), Float32(0.0)]
                 dst = partials.iterator.toint() + (
                     Int64((tile * SLICES + sl) * TILE + tidx) * PART_BYTES
@@ -429,7 +444,7 @@ class MhcCoefficientTcKernel(MhcBoundaryKernel):
         cute.arch.sync_threads()
         if warp == MMA_WARP:
             cute.arch.relinquish_tmem_alloc_permit()
-            cute.arch.dealloc_tmem(tmem_ptr, 128)
+            cute.arch.dealloc_tmem(tmem_ptr, self.tmem_cols)
 
     @cute.jit
     def square_sums(self, smem_a, j, tidx, lane, full, empty):
@@ -622,13 +637,13 @@ SM103_MAX_TOKENS = 32768
 
 @functools.cache
 def _compile(
-    hidden: int, sinkhorn_iters: int, kernel_cls: type[MhcCoefficientTcKernel]
+    hidden: int, sinkhorn_iters: int, kernel_cls: type[MhcCoefficientTcKernel], exact: bool = False
 ) -> Callable[..., None]:
     tokens = cute.sym_int()
     fn = cute.compile(
-        kernel_cls(hidden, sinkhorn_iters),
+        kernel_cls(hidden, sinkhorn_iters, exact),
         _mat(cutlass.BFloat16, tokens, MULT, hidden),
-        _mat(cutlass.BFloat16, N, MULT * hidden),
+        _mat(cutlass.BFloat16, N_EXACT if exact else N, MULT * hidden),
         _mat(Float32, 3),
         _mat(Float32, MIXES),
         _mat(Float32, cute.sym_int()),
@@ -644,7 +659,7 @@ def _compile(
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--opt-level 2 --enable-tvm-ffi",
     )
-    _COMPILED.add((kernel_cls, hidden, sinkhorn_iters))
+    _COMPILED.add((kernel_cls, hidden, sinkhorn_iters, exact))
     return fn
 
 
@@ -652,16 +667,17 @@ def compiled(
     hidden: int,
     sinkhorn_iters: int,
     kernel_cls: type[MhcCoefficientTcKernel] = MhcCoefficientTcKernel,
+    exact: bool = False,
 ) -> bool:
     """Whether ``mhc_coefficients_tc`` is compiled for this variant (not allowed inside graph capture)."""
-    return (kernel_cls, hidden, sinkhorn_iters) in _COMPILED
+    return (kernel_cls, hidden, sinkhorn_iters, exact) in _COMPILED
 
 
-def prewarm(hidden: int, sinkhorn_iters: int) -> int:
+def prewarm(hidden: int, sinkhorn_iters: int, exact: bool = False) -> int:
     """Compile the variable-row TC kernel before graph capture."""
-    if compiled(hidden, sinkhorn_iters):
+    if compiled(hidden, sinkhorn_iters, exact=exact):
         return 0
-    _compile(hidden, sinkhorn_iters, MhcCoefficientTcKernel)
+    _compile(hidden, sinkhorn_iters, MhcCoefficientTcKernel, exact)
     return 1
 
 
@@ -688,7 +704,8 @@ def mhc_coefficients_tc(
     max_ctas: int = CTAS,
 ):
     """``(pre, post, comb)`` of a boundary from its BF16 residual ``[B, 4, hidden]``; ``weight`` is
-    ``prepare_coefficient_weight``'s and ``counters`` ``coefficient_counters``'s.
+    ``prepare_coefficient_weight``'s or ``prepare_coefficient_weight_exact``'s and ``counters``
+    ``coefficient_counters``'s.
     ``kernel_cls`` selects the pipeline. ``max_ctas`` limits its persistent grid size."""
     tokens, mult, hidden = residual.shape
     assert 0 < tokens <= counters.numel() * GROUP
@@ -697,7 +714,7 @@ def mhc_coefficients_tc(
     pre, post = torch.empty(2, tokens, mult, dtype=torch.float32, device=dev)
     comb = torch.empty(tokens, mult * mult, dtype=torch.float32, device=dev)
     partials = torch.empty(items * TILE * PART_BYTES // 4, dtype=torch.float32, device=dev)
-    _compile(hidden, sinkhorn_iters, kernel_cls)(
+    _compile(hidden, sinkhorn_iters, kernel_cls, weight.shape[0] == N_EXACT)(
         residual,
         weight,
         scale,

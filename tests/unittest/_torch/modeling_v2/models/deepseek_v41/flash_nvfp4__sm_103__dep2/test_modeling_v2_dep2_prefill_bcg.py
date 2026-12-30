@@ -53,7 +53,8 @@ def test_decoder_pass_buckets_rejects_nonpositive_window(window: int) -> None:
         ([], None),
     ],
 )
-def test_encoder_select(counts, want):
+def test_encoder_select(counts, want, monkeypatch):
+    monkeypatch.setattr(pg, "_sm107_geometry", lambda: False)  # stock's buckets
     g = pg.EncoderPassGraph(lambda *a: None, pg.PassGraphPool(), 2)
     assert g.select(counts, 32768) == want
     assert g.buckets[-1] == 32768

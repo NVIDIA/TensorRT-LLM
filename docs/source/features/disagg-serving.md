@@ -768,6 +768,16 @@ configurations are rejected at startup. It affects only generation-only
 requests, so it has no effect on context servers or aggregated serving (startup
 logs a warning when the server has no cache transceiver).
 
+A model can ask for the same deferral on context servers
+(`RuntimeHooks.defer_context_only_release`; the DeepSeek-V4.1 DEP2 target sets
+it on SM107 with speculative decoding): the KV cache of a finished context-only
+request (its KV sent, or its transfer failed) is released after the next forward
+is enqueued. A request released while still live (a failed admission, a dropped
+allocation, a preemption) is released at once. When a context allocation runs
+out of pages while released caches are still pending, the scheduler releases
+them and retries that admission once, before it skips the request or gives up a
+started one; the same holds for generation-only deferral.
+
 ### Bounding the graceful stop of a server
 
 A server can still have request handlers running when it is told to stop, for

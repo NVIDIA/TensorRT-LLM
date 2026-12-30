@@ -26,6 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import functools
 from dataclasses import dataclass
 from typing import NamedTuple, Optional, Tuple, Type, Union
 
@@ -72,6 +73,11 @@ from cutlass.pipeline.sm90 import MbarrierArray
 from cutlass.utils.gemm.sm100 import (
     transform_partitioned_tensor_layout,
 )
+
+# FC2 A-operand reuse: one M tile's FC2 A / SFA k-tiles stay in shared memory across this many FC2 N tiles (same MMAs
+# and K order) on the 2-CTA 256-column tile when FC2 K fits the resident ring; other shapes load per N tile.
+FC2_A_REUSE_N_TILES = 10
+FC2_A_RESIDENT_K_TILES = 9
 
 
 # ============================================================================
@@ -476,6 +482,124 @@ def blk_reduce_bf16(dst_gemm, src_smem, size, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
+
+
+def fc12_sfa_block_available() -> bool:
+    """Load-time availability of the blocked-SFA pre-pass (a Triton kernel)."""
+    try:
+        import triton  # noqa: F401
+        import triton.language  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+@functools.cache
+def _fc12_sfa_block_triton():
+    """The blocked-SFA pre-pass kernel, built once on first use (triton is imported lazily)."""
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _fc12_sfa_block_kernel(
+        x_sf_ptr,  # int32 view of the token-major activation scales [orig_m, KT * 4]
+        perm_ptr,  # permuted_idx_to_expanded_idx [m]
+        mn_limit_ptr,  # tile_idx_to_mn_limit [m // tile]
+        num_tiles_ptr,  # num_non_exiting_tiles [1]
+        out_ptr,  # int32 view of the blocked scales [m // ROWS, KT, ROWS, 4]
+        TOPK: tl.constexpr,
+        ROWS: tl.constexpr,
+        R_BLK: tl.constexpr,
+        KT: tl.constexpr,
+        KA: tl.constexpr,  # largest power of two <= KT
+        KB_PAD: tl.constexpr,  # the remaining KT - KA k tiles, padded to a power of two (0: none)
+        CTA_PER_TILE: tl.constexpr,
+    ):
+        # Persistent over (CTA tile, R_BLK-row block) items; 16 B per (row, k tile) on both sides so accesses vectorize,
+        # and the k tiles in two power-of-two groups (no padding lanes for KT = 20).
+        n_items = tl.load(num_tiles_ptr) * (CTA_PER_TILE * (ROWS // R_BLK))
+        r0 = tl.arange(0, R_BLK)
+        ka = tl.arange(0, KA)
+        q = tl.arange(0, 4)
+        for item in range(tl.program_id(0), n_items, tl.num_programs(0)):
+            c = item // (ROWS // R_BLK)
+            r = (item % (ROWS // R_BLK)) * R_BLK + r0
+            rows = c * ROWS + r
+            valid = rows < tl.load(mn_limit_ptr + c // CTA_PER_TILE)
+            tok = (tl.load(perm_ptr + rows, mask=valid, other=0) // TOPK).to(tl.int64)
+            src = x_sf_ptr + tok[:, None, None] * (KT * 4) + q[None, None, :]
+            dst = (
+                out_ptr + c.to(tl.int64) * (KT * ROWS * 4) + r[:, None, None] * 4 + q[None, None, :]
+            )
+            v = tl.load(src + ka[None, :, None] * 4, mask=valid[:, None, None], other=0)
+            tl.store(dst + ka[None, :, None] * (ROWS * 4), v)
+            if KB_PAD > 0:
+                kb = KA + tl.arange(0, KB_PAD)
+                kbm = (kb < KT)[None, :, None]
+                v2 = tl.load(src + kb[None, :, None] * 4, mask=valid[:, None, None] & kbm, other=0)
+                tl.store(dst + kb[None, :, None] * (ROWS * 4), v2, mask=kbm)
+
+    return _fc12_sfa_block_kernel
+
+
+_SFA_CTA_TILE_M = 128  # rows of a fused FC12 CTA tile
+_SFA_TILE_K = 16  # scale bytes of one k tile per row
+
+
+@functools.cache
+def _fc12_sfa_block_grid(device_index: int) -> int:
+    """The pre-pass's persistent grid on a device: 16 programs per SM."""
+    import torch
+
+    return 16 * torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def fc12_sfa_block(
+    x_sf,
+    permuted_idx_to_expanded_idx,
+    tile_idx_to_mn_limit,
+    num_non_exiting_tiles,
+    out,
+    *,
+    top_k,
+    tile_size,
+    orig_m,
+    scale_k,
+):
+    """Byte copy ``out[c, k, i, :] = x_sf[token(c*128+i), k*16:(k+1)*16]`` (zeros for padding rows): the 2 KB blocks per
+    (CTA tile, k tile) that the fused FC12's FC1 gather reads instead of 16 B of each row's scales."""
+    import torch
+
+    m = permuted_idx_to_expanded_idx.numel()
+    assert scale_k % _SFA_TILE_K == 0 and m % _SFA_CTA_TILE_M == 0
+    assert x_sf.numel() >= orig_m * scale_k and x_sf.is_contiguous()
+    assert out.numel() >= m * scale_k and out.dtype == torch.uint8
+    kt = scale_k // _SFA_TILE_K
+    ka = 1 << (kt.bit_length() - 1)
+    kb = kt - ka
+    # Launch config from a sweep over 16K-98K tokens.
+    r_blk = 64
+    n_items_max = (m // _SFA_CTA_TILE_M) * (_SFA_CTA_TILE_M // r_blk)
+    grid = _fc12_sfa_block_grid(
+        out.device.index if out.device.index is not None else torch.cuda.current_device()
+    )
+    kern = _fc12_sfa_block_triton()
+    kern[(max(1, min(n_items_max, grid)),)](
+        x_sf.view(torch.uint8).reshape(-1)[: orig_m * scale_k].view(torch.int32),
+        permuted_idx_to_expanded_idx,
+        tile_idx_to_mn_limit,
+        num_non_exiting_tiles,
+        out.view(torch.int32),
+        TOPK=top_k,
+        ROWS=_SFA_CTA_TILE_M,
+        R_BLK=r_blk,
+        KT=kt,
+        KA=ka,
+        KB_PAD=(1 << (kb - 1).bit_length()) if kb else 0,
+        CTA_PER_TILE=tile_size // _SFA_CTA_TILE_M,
+        num_warps=4,
+    )
+    return out
 
 
 @dataclass(frozen=True)
@@ -1221,6 +1345,10 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
     :param situ_beta: Gate-side SiTU constant; required for ``SiTu`` only.
     :param situ_linear_beta: Linear-side SiTU constant; required for ``SiTu`` only.
     :param scheduler: Persistent work-ID scheduler: ``static`` or ``l2_atomic``.
+    :param sfa_blocked: FC1 SFA from the (CTA tile, k tile)-blocked copy ``fc12_sfa_block`` builds (``fc1_sfa_blk``):
+        the same 16 B per (row, k tile), 2 KB contiguous per CTA stage.
+    :param token_smem: the scheduler warp stages each FC1 tile's permuted->expanded indices in shared memory (FC2's
+        metadata buffer, idle during FC1) with the tile descriptor; the gather warps read them there.
     FC1 B and SFB must already use gate16/up16 order (tile N 128/256).
     FC1 output remains in logical channel order; FC2 weight layout is unchanged.
     """
@@ -1239,8 +1367,14 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         activation_type: ActivationType = ActivationType.Swiglu,
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
+        sfa_blocked: bool = False,
+        token_smem: bool = False,
     ):
         self.sf_vec_size = sf_vec_size
+        self.sfa_blocked = bool(sfa_blocked)
+        self.token_smem = bool(token_smem)
+        self.fc2_a_reuse_n = FC2_A_REUSE_N_TILES
+        self.fc2_a_k_tiles = FC2_A_RESIDENT_K_TILES
         self.topk = topk
         self.acc_dtype = cutlass.Float32
         self.mma_inst_shape = mma_inst_shape
@@ -1287,6 +1421,8 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         )
 
         self.use_2cta_instrs = mma_inst_shape[0] == 256
+        # token staging is ordered only by the 2-CTA warp-11 relay (the scheduler's staging comment)
+        self.token_smem = self.token_smem and self.use_2cta_instrs
         self.cta_group = (
             tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
         )
@@ -1534,21 +1670,33 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             self.fc2_c_layout,
             self.fc2_c_dtype,
         )
-        # FC2 finalize writes one BF16 row-major CTA tile before issuing
-        # cp.reduce.async.bulk. Its size is independent of the FC1 C stage
-        # count, so compute it before selecting fused shared-memory stages.
+        # On a 256-col 2-CTA tile sFC2C splits into two half-width stages, so one half's bulk reduction
+        # overlaps the other's TMEM->SMEM staging within the tail overlay.
         fc2_swizzled_pad = 16 // (self.fc2_c_dtype.width // 8)
+        fc2_epi_m = cute.size(self.fc2_epi_tile[0])
+        fc2_epi_n = cute.size(self.fc2_epi_tile[1])
+        self.fc2_c_num_stages = (
+            2
+            if (
+                self.use_2cta_instrs
+                and self.cta_tile_shape_mnk[1] >= 256
+                and self.cta_tile_shape_mnk[0] == fc2_epi_m
+                and self.cta_tile_shape_mnk[1] % (2 * fc2_epi_n) == 0
+            )
+            else 1
+        )
+        self.fc2_c_chunked = self.fc2_c_num_stages == 2
+        fc2_c_stage_n = self.cta_tile_shape_mnk[1] // self.fc2_c_num_stages
         self.fc2_c_smem_layout_staged = cute.make_layout(
             (
                 self.cta_tile_shape_mnk[0],
-                self.cta_tile_shape_mnk[1],
-                1,
+                fc2_c_stage_n,
+                self.fc2_c_num_stages,
             ),
             stride=(
-                self.cta_tile_shape_mnk[1] + fc2_swizzled_pad,
+                fc2_c_stage_n + fc2_swizzled_pad,
                 1,
-                self.cta_tile_shape_mnk[0]
-                * (self.cta_tile_shape_mnk[1] + fc2_swizzled_pad),
+                self.cta_tile_shape_mnk[0] * (fc2_c_stage_n + fc2_swizzled_pad),
             ),
         )
         fc2_c_smem_bytes = cute.size_in_bytes(
@@ -1672,6 +1820,47 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             separate_phase_layout.mainloop_smem_alloc_bytes
         )
 
+        # FC2-phase SMEM view for A reuse: [A x K2T][SFA x K2T][(B, SFB) pairs x P] in the mainloop region
+        # (FC1 pipelines are drained by their producer_tail before any FC2 load), FC2 C over the FC1 C + FC1 SFA regions.
+        self.fc2_a_reuse = (
+            self.fc2_a_reuse_n > 1
+            and self.use_2cta_instrs
+            and self.overlay_fc2_c_on_fc1_ab_tail
+            and self.fc2_c_chunked
+            and self.cta_tile_shape_mnk[1] == 256
+        )
+        self.fc2_num_a_stage = self.fc2_num_ab_stage
+        if self.fc2_a_reuse:
+            fc2_sfa_one = blockscaled_utils.make_smem_layout_sfa(
+                tiled_mma, self.mma_tiler, self.sf_vec_size, 1
+            )
+            fc2_sfa_stage_bytes = cute.size_in_bytes(self.sf_dtype, fc2_sfa_one)
+
+            def _align(v):
+                a = self.buffer_align_bytes
+                return (v + a - 1) // a * a
+
+            kt = self.fc2_a_k_tiles
+            self.fc2_num_a_stage = kt
+            self.fc2_a_smem_offset_bytes = 0
+            self.fc2_sfa_smem_offset_bytes = _align(
+                kt * self.a_smem_bytes_per_stage
+            )
+            fc2_bsfb_base = _align(
+                self.fc2_sfa_smem_offset_bytes + kt * fc2_sfa_stage_bytes
+            )
+            pair_bytes = separate_phase_layout.b_stage_stride_bytes
+            fit = (self.mainloop_smem_alloc_bytes - fc2_bsfb_base) // pair_bytes
+            want = self.fc2_num_ab_stage
+            if fit < 2 or want > fit:
+                raise ValueError(
+                    f"FC2 A reuse: FC2 B stages {want} do not fit: {fit} pairs of {pair_bytes} B after "
+                    f"A/SFA {fc2_bsfb_base} B in {self.mainloop_smem_alloc_bytes} B"
+                )
+            self.fc2_num_ab_stage = want
+            self.fc2_b_smem_offset_bytes = fc2_bsfb_base
+            self.fc2_sfb_smem_offset_bytes = fc2_bsfb_base + self.b_smem_bytes_per_stage
+
         operand_stages = max(self.fc1_num_ab_stage, self.fc2_num_ab_stage)
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
             tiled_mma,
@@ -1679,6 +1868,14 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             self.a_dtype,
             operand_stages,
         )
+        self.fc2_a_smem_layout_staged = self.a_smem_layout_staged
+        if self.fc2_a_reuse:
+            self.fc2_a_smem_layout_staged = sm100_utils.make_smem_layout_a(
+                tiled_mma,
+                self.mma_tiler,
+                self.a_dtype,
+                self.fc2_num_a_stage,
+            )
         b_outer_stage_one = cute.select(
             b_smem_layout_stage_one.outer,
             mode=list(range(cute.rank(b_smem_layout_stage_one.outer) - 1)),
@@ -1745,14 +1942,15 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             tiled_mma,
             self.mma_tiler,
             self.sf_vec_size,
-            self.fc2_num_ab_stage,
+            self.fc2_num_a_stage,
         )
-        self.sfa_smem_alloc_bytes = max(
-            self.sfa_smem_alloc_bytes,
-            cute.size_in_bytes(
-                self.sf_dtype, self.fc2_sfa_smem_layout_staged
-            ),
-        )
+        if not self.fc2_a_reuse:
+            self.sfa_smem_alloc_bytes = max(
+                self.sfa_smem_alloc_bytes,
+                cute.size_in_bytes(
+                    self.sf_dtype, self.fc2_sfa_smem_layout_staged
+                ),
+            )
 
         self.fc1_c_smem_layout_staged = sm100_utils.make_smem_layout_epi(
             self.fc1_c_dtype,
@@ -1763,6 +1961,18 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         fc1_c_smem_bytes = cute.size_in_bytes(
             self.fc1_c_dtype, self.fc1_c_smem_layout_staged.outer
         )
+        if self.fc2_a_reuse:
+            fc2_pad = 16 // (self.fc2_c_dtype.width // 8)
+            half_n = self.cta_tile_shape_mnk[1] // 2
+            self.fc2_c_num_stages = 1
+            self.fc2_c_smem_layout_staged = cute.make_layout(
+                (self.cta_tile_shape_mnk[0], half_n, 1),
+                stride=(
+                    half_n + fc2_pad,
+                    1,
+                    self.cta_tile_shape_mnk[0] * (half_n + fc2_pad),
+                ),
+            )
         self.fc2_c_smem_bytes = cute.size_in_bytes(
             self.fc2_c_dtype, self.fc2_c_smem_layout_staged
         )
@@ -1775,6 +1985,13 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 >= self.fc2_c_smem_bytes
             )
             self.epilogue_smem_alloc_bytes = fc1_c_smem_bytes
+            if self.fc2_a_reuse:
+                # FC2 C spans the FC1 C region and the FC1 SFA region after it (1 KB-aligned, idle in the FC2 phase).
+                assert self.epilogue_smem_alloc_bytes % self.buffer_align_bytes == 0
+                assert (
+                    self.epilogue_smem_alloc_bytes + self.sfa_smem_alloc_bytes
+                    >= self.fc2_c_smem_bytes
+                ), "FC2 A reuse: FC2 C does not fit over the FC1 C + SFA regions"
         else:
             # Other tile shapes keep the original phase-sequential epilogue
             # alias when the FC1-only operand tail cannot contain FC2 C.
@@ -2022,6 +2239,8 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
         epilogue_op: cutlass.Constexpr = lambda x: x,
+        fc1_sfa_blk: Optional[cute.Tensor] = None,
+        fc2_row_map: Optional[cute.Tensor] = None,
     ):
         """Execute the contiguous grouped GEMM with gather operation and SwiGLU fusion.
 
@@ -2086,6 +2305,8 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         :param permuted_idx_to_expanded_idx: Shared FC1 gather and FC2 scatter
             mapping. Each entry is ``receive_row * topk + topk_slot``.
         :param fc2_routing_scales: Per-token final routing scales
+        :param fc2_row_map: Optional FC2 output row of each receive row (FC2 scatters into
+            ``fc2_c[fc2_row_map[receive_row]]`` instead of ``fc2_c[receive_row]``)
         :param max_active_clusters: Maximum number of active clusters
         :type max_active_clusters: cutlass.Constexpr
         :param stream: CUDA stream for asynchronous execution
@@ -2438,9 +2659,16 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             self.fc1_cta_tile_shape_mnk_c,
             self.cluster_shape_mn,
         )
+        fc2_sched_cta_tile = self.cta_tile_shape_mnk
+        if cutlass.const_expr(self.fc2_a_reuse):
+            fc2_sched_cta_tile = (
+                self.cta_tile_shape_mnk[0],
+                self.cta_tile_shape_mnk[1] * self.fc2_a_reuse_n,
+                self.cta_tile_shape_mnk[2],
+            )
         self.fc2_tile_sched_params = self._compute_tile_sched_params(
             fc2_gemm_shape,
-            self.cta_tile_shape_mnk,
+            fc2_sched_cta_tile,
             self.cluster_shape_mn,
         )
         fc1_ready_expected = cutlass.Int32(
@@ -2468,7 +2696,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 cutlass.Int64, self.fc1_num_ab_stage * 2
             ]
             fc2_a_mbar_ptr: cute.struct.MemRange[
-                cutlass.Int64, self.fc2_num_ab_stage * 2
+                cutlass.Int64, self.fc2_num_a_stage * 2
             ]
             fc2_b_mbar_ptr: cute.struct.MemRange[
                 cutlass.Int64, self.fc2_num_ab_stage * 2
@@ -2547,7 +2775,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 cutlass.Int64, self.fc1_num_ab_stage * 2
             ]
             fc2_a_mbar_ptr: cute.struct.MemRange[
-                cutlass.Int64, self.fc2_num_ab_stage * 2
+                cutlass.Int64, self.fc2_num_a_stage * 2
             ]
             fc2_b_mbar_ptr: cute.struct.MemRange[
                 cutlass.Int64, self.fc2_num_ab_stage * 2
@@ -2631,6 +2859,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             fc2_c,
             permuted_idx_to_expanded_idx,
             fc2_routing_scales,
+            fc2_row_map,
             tma_atom_fc1_c,
             tma_tensor_fc1_c,
             fc1_sfc,
@@ -2647,6 +2876,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             self.cluster_layout_vmnk,
             self.cluster_layout_sfb_vmnk,
             self.a_smem_layout_staged,
+            self.fc2_a_smem_layout_staged,
             self.fc1_b_smem_layout_staged,
             self.fc2_b_smem_layout_staged,
             self.fc1_sfa_smem_layout_staged,
@@ -2662,6 +2892,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             self.fc2_epi_tile,
             self.fc1_tile_sched_params,
             self.fc2_tile_sched_params,
+            fc1_sfa_blk if self.sfa_blocked else None,
             epilogue_op,
         ).launch(
             grid=grid,
@@ -2866,6 +3097,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         mFC2C_mnl: cute.Tensor,
         permuted_idx_to_expanded_idx: cute.Tensor,
         fc2_routing_scales: cute.Tensor,
+        fc2_row_map: Optional[cute.Tensor],
         tma_atom_fc1_c: cute.CopyAtom,
         mFC1C_mnl: cute.Tensor,
         mFC1SFC_mnl: Optional[cute.Tensor],
@@ -2882,6 +3114,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         cluster_layout_vmnk: cute.Layout,
         cluster_layout_sfb_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
+        fc2_a_smem_layout_staged: cute.ComposedLayout,
         fc1_b_smem_layout_staged: cute.ComposedLayout,
         fc2_b_smem_layout_staged: cute.ComposedLayout,
         fc1_sfa_smem_layout_staged: cute.Layout,
@@ -2897,6 +3130,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         fc2_epi_tile: cute.Tile,
         fc1_tile_sched_params: utils.PersistentTileSchedulerParams,
         fc2_tile_sched_params: utils.PersistentTileSchedulerParams,
+        mFC1SFABlk: Optional[cute.Tensor],
         epilogue_op: cutlass.Constexpr,
     ):
         """
@@ -3000,7 +3234,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
 
         fc2_a_pipeline = pipeline.PipelineTmaUmma.create(
             barrier_storage=storage.fc2_a_mbar_ptr.data_ptr(),
-            num_stages=self.fc2_num_ab_stage,
+            num_stages=self.fc2_num_a_stage,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
             consumer_group=pipeline.CooperativeGroup(
                 pipeline.Agent.Thread, self.num_mcast_ctas_a
@@ -3156,6 +3390,9 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             fc2_c_smem_ptr = (
                 sMainloopBytes.iterator + self.fc2_c_smem_offset_bytes
             )
+        if cutlass.const_expr(self.fc2_a_reuse):
+            # FC2 A reuse: FC1 C + FC1 SFA regions (contiguous, idle once the FC1 epilogue / MMAs have drained).
+            fc2_c_smem_ptr = sEpilogueBytes.iterator
         sFC2C = cute.make_tensor(
             cute.recast_ptr(fc2_c_smem_ptr, dtype=self.fc2_c_dtype),
             fc2_c_smem_layout_staged,
@@ -3169,6 +3406,16 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             ),
             a_smem_layout_staged.outer,
         )
+        sFC2A = sA
+        if cutlass.const_expr(self.fc2_a_reuse):
+            sFC2A = cute.make_tensor(
+                cute.recast_ptr(
+                    sMainloopBytes.iterator + self.fc2_a_smem_offset_bytes,
+                    fc2_a_smem_layout_staged.inner,
+                    dtype=self.a_dtype,
+                ),
+                fc2_a_smem_layout_staged.outer,
+            )
         # (MMA, MMA_N, MMA_K, STAGE)
         sFC1B = cute.make_tensor(
             cute.recast_ptr(
@@ -3191,6 +3438,14 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         # FC2 overlays the same raw SFA storage with the standard blockscaled
         # layout expected by TMA and the FC2 MMA descriptor.
         sFC2SFA = storage.sSFAStorage.get_tensor(fc2_sfa_smem_layout_staged)
+        if cutlass.const_expr(self.fc2_a_reuse):
+            sFC2SFA = cute.make_tensor(
+                cute.recast_ptr(
+                    sMainloopBytes.iterator + self.fc2_sfa_smem_offset_bytes,
+                    dtype=self.sf_dtype,
+                ),
+                fc2_sfa_smem_layout_staged,
+            )
         # (granularity_n, repeat_n), (granularity_k, repeat_k), num_scale_stage)
         sFC1SFB = cute.make_tensor(
             cute.recast_ptr(
@@ -3309,6 +3564,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             (None, None, None),
         )
         fc2_k_tile_cnt = cutlass.Int32(cute.size(gFC2A_mkl, mode=[3]))
+        fc2_n_tiles = cutlass.Int32(cute.size(gFC2B_nkl, mode=[2]))
 
         #
         # Partition global tensor for TiledMMA_A/B/C
@@ -3367,7 +3623,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             tma_atom_fc2_a,
             block_in_cluster_coord_vmnk[2],
             a_cta_layout,
-            cute.group_modes(sA, 0, 3),
+            cute.group_modes(sFC2A, 0, 3),
             cute.group_modes(tCgFC2A, 0, 3),
         )
         tFC2AsSFA, tFC2AgSFA = cute.nvgpu.cpasync.tma_partition(
@@ -3401,6 +3657,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
         #
         # (MMA, MMA_M, MMA_K, STAGE)
         tCrA = tiled_mma.make_fragment_A(sA)
+        tCrFC2A = tiled_mma.make_fragment_A(sFC2A)
         # (MMA, MMA_N, MMA_K, STAGE)
         tCrFC1B = tiled_mma.make_fragment_B(sFC1B)
         tCrFC2B = tiled_mma.make_fragment_B(sFC2B)
@@ -3468,6 +3725,18 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                     cur_tile_coord = work_tile.tile_idx
                     expert_idx = tile_idx_to_expert_idx[mma_tile_coord_m]
                     mn_limit = tile_idx_to_mn_limit[mma_tile_coord_m]
+                    if cutlass.const_expr(self.token_smem):
+                        # The tile's permuted->expanded indices, staged with its descriptor for the gather warps.
+                        # 2-CTA only: warp 11 fills FC2's metadata buffer after relaying every FC1 stage (after the
+                        # gather read the last FC1 tile's); the 1-CTA warp 11 skips the relay, so it never stages.
+                        tok_lane = cute.arch.lane_idx()
+                        for tok_i in cutlass.range_constexpr(self.cta_tile_shape_mnk[0] // 32):
+                            tok_row = tok_lane + tok_i * 32
+                            sFC2MetaTokenIdx[(tok_row, tile_info_producer_state.index)] = (
+                                permuted_idx_to_expanded_idx[
+                                    cur_tile_coord[0] * self.cta_tile_shape_mnk[0] + tok_row
+                                ]
+                            )
                     with cute.arch.elect_one():
                         sInfo[(0, tile_info_producer_state.index)] = cur_tile_coord[0]
                         sInfo[(1, tile_info_producer_state.index)] = cur_tile_coord[1]
@@ -3574,32 +3843,40 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                     tiled_mma.thr_id.shape
                 )
                 if fc2_m_tile < num_non_exiting_tiles_value:
-                    tile_info_pipeline.producer_acquire(tile_info_producer_state)
                     expert_idx = tile_idx_to_expert_idx[fc2_m_tile]
                     mn_limit = tile_idx_to_mn_limit[fc2_m_tile]
-                    with cute.arch.elect_one():
-                        sInfo[(0, tile_info_producer_state.index)] = fc2_tile_coord[0]
-                        sInfo[(1, tile_info_producer_state.index)] = fc2_tile_coord[1]
-                        sInfo[(2, tile_info_producer_state.index)] = expert_idx
-                        sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(1)
-                        sInfo[(4, tile_info_producer_state.index)] = mn_limit
-                        sInfo[(5, tile_info_producer_state.index)] = cutlass.Int32(
-                            FC2_PHASE
-                        )
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    self.sched_sync_barrier.arrive_and_wait()
-                    tile_info_pipeline.producer_commit(tile_info_producer_state)
-                    tile_info_producer_state.advance()
+                    fc2_group_n = 1
+                    if cutlass.const_expr(self.fc2_a_reuse):
+                        fc2_group_n = self.fc2_a_reuse_n
+                    # FC2 A reuse: one claim = G consecutive N tiles of this M tile, published in order.
+                    for fc2_j in cutlass.range_constexpr(fc2_group_n):
+                      if fc2_tile_coord[1] * fc2_group_n + fc2_j < fc2_n_tiles:
+                        tile_info_pipeline.producer_acquire(tile_info_producer_state)
+                        with cute.arch.elect_one():
+                            sInfo[(0, tile_info_producer_state.index)] = fc2_tile_coord[0]
+                            sInfo[(1, tile_info_producer_state.index)] = (
+                                fc2_tile_coord[1] * fc2_group_n + fc2_j
+                            )
+                            sInfo[(2, tile_info_producer_state.index)] = expert_idx
+                            sInfo[(3, tile_info_producer_state.index)] = cutlass.Int32(1)
+                            sInfo[(4, tile_info_producer_state.index)] = mn_limit
+                            sInfo[(5, tile_info_producer_state.index)] = cutlass.Int32(
+                                FC2_PHASE
+                            )
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        self.sched_sync_barrier.arrive_and_wait()
+                        tile_info_pipeline.producer_commit(tile_info_producer_state)
+                        tile_info_producer_state.advance()
 
-                    if cutlass.const_expr(self.use_l2_atomic_scheduler):
-                        if is_scheduler_leader_cta:
-                            scheduler_throttle_pipeline.consumer_wait(
-                                scheduler_throttle_consumer_state
-                            )
-                            scheduler_throttle_pipeline.consumer_release(
-                                scheduler_throttle_consumer_state
-                            )
-                            scheduler_throttle_consumer_state.advance()
+                        if cutlass.const_expr(self.use_l2_atomic_scheduler):
+                            if is_scheduler_leader_cta:
+                                scheduler_throttle_pipeline.consumer_wait(
+                                    scheduler_throttle_consumer_state
+                                )
+                                scheduler_throttle_pipeline.consumer_release(
+                                    scheduler_throttle_consumer_state
+                                )
+                                scheduler_throttle_consumer_state.advance()
                 else:
                     fc2_is_continue = cutlass.Boolean(0)
 
@@ -3721,6 +3998,13 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             sfa_tile_k_sf = self.cta_tile_shape_mnk[2] // self.sf_vec_size
             sfa_gather_threads = len(self.gather_a_warp_id) * self.threads_per_warp
             sfa_rows_per_thread = self.cta_tile_shape_mnk[0] // sfa_gather_threads
+            # Per tile: the SFA source rows, read once instead of on every K tile.
+            sfa_row_tensor = cute.make_rmem_tensor(
+                cute.make_layout((sfa_rows_per_thread,)), cutlass.Int32
+            )
+            sfa_predicate_tensor = cute.make_rmem_tensor(
+                cute.make_layout((sfa_rows_per_thread,)), cutlass.Boolean
+            )
             sfa_atom_copy = cute.make_copy_atom(
                 cute.nvgpu.cpasync.CopyG2SOp(
                     cache_mode=cpasync.LoadCacheMode.GLOBAL
@@ -3754,12 +4038,22 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             tile_info = cute.make_rmem_tensor((6,), cutlass.Int32)
             tile_info_pipeline.consumer_wait(tile_info_consumer_state)
             tile_info[0] = sInfo[(0, tile_info_consumer_state.index)]
+            tile_info[1] = sInfo[(1, tile_info_consumer_state.index)]
             tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
             tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
             tile_info[5] = sInfo[(5, tile_info_consumer_state.index)]
             is_valid_tile = (tile_info[3] == 1) and (
                 tile_info[5] == FC1_PHASE
             )
+            if cutlass.const_expr(self.token_smem):
+                for tok_i in cutlass.range_constexpr(self.fc1_a_num_loads):
+                    a_token_offset_tensor[tok_i] = sFC2MetaTokenIdx[
+                        ((tidx_in_warpgroup // 8) + tok_i * 16, tile_info_consumer_state.index)
+                    ]
+                for tok_r in cutlass.range_constexpr(sfa_rows_per_thread):
+                    sfa_row_tensor[tok_r] = sFC2MetaTokenIdx[
+                        (tidx_in_warpgroup + tok_r * sfa_gather_threads, tile_info_consumer_state.index)
+                    ]
             cute.arch.fence_proxy("async.shared", space="cta")
             tile_info_pipeline.consumer_release(tile_info_consumer_state)
             tile_info_consumer_state.advance()
@@ -3768,7 +4062,8 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 gToken_ml_tile = gToken_ml[(None, tile_info[0])]
                 for i in range(self.fc1_a_num_loads):
                     token_ml_tile_offset = (tidx_in_warpgroup // 8) + i * 16
-                    a_token_offset_tensor[i] = gToken_ml_tile[token_ml_tile_offset]
+                    if cutlass.const_expr(not self.token_smem):
+                        a_token_offset_tensor[i] = gToken_ml_tile[token_ml_tile_offset]
                     a_predicate_tensor[i] = (
                         cutlass.Boolean(1)
                         if tile_info[0] * self.cta_tile_shape_mnk[0]
@@ -3782,6 +4077,23 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                         + token_ml_tile_offset
                         < tile_info[4]
                         else 0
+                    )
+                for r in cutlass.range_constexpr(sfa_rows_per_thread):
+                    row_in_cta = tidx_in_warpgroup + r * sfa_gather_threads
+                    tok = gToken_ml_tile[row_in_cta]
+                    if cutlass.const_expr(self.token_smem):
+                        tok = sfa_row_tensor[r]
+                    sfa_row_tensor[r] = (
+                        cutlass.Int32(-1) if tok == -1 else tok // self.topk
+                    )
+                    sfa_predicate_tensor[r] = (
+                        cutlass.Boolean(1)
+                        if (
+                            tile_info[0] * self.cta_tile_shape_mnk[0]
+                            + row_in_cta
+                            < tile_info[4]
+                        )
+                        else cutlass.Boolean(0)
                     )
 
                 tFC1AgA = gFC1A_mkl[(None, None, 0, None, 0)]
@@ -3837,28 +4149,33 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                     # the single producer_commit below covers A and SFA.
                     for r in cutlass.range_constexpr(sfa_rows_per_thread):
                         row_in_cta = tidx_in_warpgroup + r * sfa_gather_threads
-                        tok = gToken_ml_tile[row_in_cta]
-                        sfa_row_id = (
-                            cutlass.Int32(-1) if tok == -1 else tok // self.topk
-                        )
                         sfa_pred = cute.make_rmem_tensor(
                             cute.make_layout((1,)), cutlass.Boolean
                         )
-                        sfa_pred[0] = (
-                            cutlass.Boolean(1)
-                            if (
-                                tile_info[0] * self.cta_tile_shape_mnk[0]
-                                + row_in_cta
-                                < tile_info[4]
-                            )
-                            else cutlass.Boolean(0)
-                        )
-                        tFC1AgSFA_row = gFC1SFA_mkl[(sfa_row_id, None, 0, None, 0)]
+                        sfa_pred[0] = sfa_predicate_tensor[r]
+                        tFC1AgSFA_row = gFC1SFA_mkl[
+                            (sfa_row_tensor[r], None, 0, None, 0)
+                        ]
                         tFC1AgSFA_ktile = tFC1AgSFA_row[(None, k_tile)]
                         tFC1AgSFA_slice = cute.make_tensor(
                             tFC1AgSFA_ktile.iterator,
                             layout=cute.make_layout((sfa_tile_k_sf,)),
                         )
+                        if cutlass.const_expr(self.sfa_blocked):
+                            # From fc12_sfa_block's 2 KB blocks: a warp's 32 rows are 4 cache lines, not 32 sectors.
+                            sfa_blk_src = cute.assume(
+                                (
+                                    (tile_info[0] * k_tile_cnt + k_tile)
+                                    * self.cta_tile_shape_mnk[0]
+                                    + row_in_cta
+                                )
+                                * sfa_tile_k_sf,
+                                divby=16,
+                            )
+                            tFC1AgSFA_slice = cute.make_tensor(
+                                mFC1SFABlk.iterator + sfa_blk_src,
+                                layout=cute.make_layout((sfa_tile_k_sf,)),
+                            )
                         tFC1AsSFA_slice = cute.make_tensor(
                             sFC1SFA_tiled[
                                 (row_in_cta, None, fc1_a_producer_state.index)
@@ -3883,12 +4200,22 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
 
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                 tile_info[0] = sInfo[(0, tile_info_consumer_state.index)]
+                tile_info[1] = sInfo[(1, tile_info_consumer_state.index)]
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
                 tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
                 tile_info[5] = sInfo[(5, tile_info_consumer_state.index)]
                 is_valid_tile = (tile_info[3] == 1) and (
                     tile_info[5] == FC1_PHASE
                 )
+                if cutlass.const_expr(self.token_smem):
+                    for tok_i in cutlass.range_constexpr(self.fc1_a_num_loads):
+                        a_token_offset_tensor[tok_i] = sFC2MetaTokenIdx[
+                            ((tidx_in_warpgroup // 8) + tok_i * 16, tile_info_consumer_state.index)
+                        ]
+                    for tok_r in cutlass.range_constexpr(sfa_rows_per_thread):
+                        sfa_row_tensor[tok_r] = sFC2MetaTokenIdx[
+                            (tidx_in_warpgroup + tok_r * sfa_gather_threads, tile_info_consumer_state.index)
+                        ]
                 cute.arch.fence_proxy("async.shared", space="cta")
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
@@ -3896,7 +4223,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             fc1_a_pipeline.producer_tail(fc1_a_producer_state)
 
             fc2_a_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.fc2_num_ab_stage
+                pipeline.PipelineUserType.Producer, self.fc2_num_a_stage
             )
 
             # The descriptor that ended the FC1 loop is either the first
@@ -3906,7 +4233,13 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             # side never inherits this dependency.
             is_valid_fc2_tile = tile_info[3] == 1
             while is_valid_fc2_tile:
-                if warp_idx == self.gather_a_warp_id[0]:
+                fc2_load_a = cutlass.Boolean(1)
+                if cutlass.const_expr(self.fc2_a_reuse):
+                    # FC2 A reuse: the group's first N tile loads the resident A/SFA k-tiles.
+                    fc2_load_a = ((tile_info[1] % self.fc2_a_reuse_n) == 0) or (
+                        fc2_k_tile_cnt > self.fc2_num_a_stage
+                    )
+                if warp_idx == self.gather_a_warp_id[0] and fc2_load_a:
                     fc2_m_tile = tile_info[0] // cute.size(
                         tiled_mma.thr_id.shape
                     )
@@ -3961,6 +4294,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
 
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                 tile_info[0] = sInfo[(0, tile_info_consumer_state.index)]
+                tile_info[1] = sInfo[(1, tile_info_consumer_state.index)]
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
                 tile_info[5] = sInfo[(5, tile_info_consumer_state.index)]
                 is_valid_fc2_tile = tile_info[3] == 1
@@ -4105,6 +4439,8 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                     )
                     gather_token = token_idx * is_valid_row
                     token_scale = fc2_routing_scales[(gather_token, topk_idx)]
+                    if cutlass.const_expr(fc2_row_map is not None):
+                        token_idx = fc2_row_map[gather_token]
                     sFC2MetaTokenIdx[(row, meta_stage)] = token_idx
                     sFC2MetaScale[(row, meta_stage)] = alpha_val * token_scale
                 cute.arch.fence_proxy("async.shared", space="cta")
@@ -4702,15 +5038,35 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
 
             acc_pipeline.producer_tail(acc_producer_state)
             fc2_a_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.fc2_num_ab_stage
+                pipeline.PipelineUserType.Consumer, self.fc2_num_a_stage
+            )
+            fc2_a_release_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer, self.fc2_num_a_stage
             )
             fc2_b_consumer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.fc2_num_ab_stage
             )
             is_valid_fc2_tile = tile_info[3] == 1
+            fc2_a_base = cutlass.Int32(0)
             while is_valid_fc2_tile:
                 acc_stage_index = acc_producer_state.index
                 tCtAcc = tCtAcc_base[(None, None, None, acc_stage_index)]
+                # FC2 A reuse: A/SFA k-tiles are waited on by the group's first N tile and released by its last; the
+                # resident ring has exactly K2T stages, so k-tile k always sits in stage k.
+                fc2_a_first = cutlass.Boolean(1)
+                fc2_a_last = cutlass.Boolean(1)
+                if cutlass.const_expr(self.fc2_a_reuse):
+                    # A group ends at its G-th N tile or at the M tile's last N tile; K tiles beyond the resident ring
+                    # (or any K when G = 1) run every tile as its own group (the ring is then an ordinary pipeline).
+                    fc2_no_reuse = fc2_k_tile_cnt > self.fc2_num_a_stage
+                    fc2_a_first = (
+                        (tile_info[1] % self.fc2_a_reuse_n) == 0
+                    ) or fc2_no_reuse
+                    fc2_a_last = (
+                        (tile_info[1] % self.fc2_a_reuse_n) == (self.fc2_a_reuse_n - 1)
+                    ) or (tile_info[1] == fc2_n_tiles - 1) or fc2_no_reuse
+                    if fc2_a_first:
+                        fc2_a_base = fc2_a_consumer_state.index
 
                 fc2_a_consumer_state.reset_count()
                 fc2_b_consumer_state.reset_count()
@@ -4720,9 +5076,10 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                     fc2_a_consumer_state.count < fc2_k_tile_cnt
                     and is_leader_cta
                 ):
-                    peek_fc2_a_full = fc2_a_pipeline.consumer_try_wait(
-                        fc2_a_consumer_state
-                    )
+                    if fc2_a_first:
+                        peek_fc2_a_full = fc2_a_pipeline.consumer_try_wait(
+                            fc2_a_consumer_state
+                        )
                     peek_fc2_b_full = fc2_b_pipeline.consumer_try_wait(
                         fc2_b_consumer_state
                     )
@@ -4732,14 +5089,18 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
 
                 for k_tile in cutlass.range(0, fc2_k_tile_cnt, 1, unroll=1):
                     if is_leader_cta:
-                        fc2_a_pipeline.consumer_wait(
-                            fc2_a_consumer_state, peek_fc2_a_full
-                        )
+                        if fc2_a_first:
+                            fc2_a_pipeline.consumer_wait(
+                                fc2_a_consumer_state, peek_fc2_a_full
+                            )
                         fc2_b_pipeline.consumer_wait(
                             fc2_b_consumer_state, peek_fc2_b_full
                         )
 
                         a_stage_idx = fc2_a_consumer_state.index
+                        if cutlass.const_expr(self.fc2_a_reuse):
+                            # k-tile k of the current group sits in ring stage (group base + k) mod stages
+                            a_stage_idx = (fc2_a_base + k_tile) % self.fc2_num_a_stage
                         b_stage_idx = fc2_b_consumer_state.index
                         fc2_sfa_stage_coord = (
                             None,
@@ -4785,7 +5146,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                 tiled_mma,
                                 tCtAcc,
                                 [
-                                    tCrA[a_kblock_coord],
+                                    tCrFC2A[a_kblock_coord],
                                     tCtFC2SFA[sf_kblock_coord],
                                 ],
                                 [
@@ -4795,19 +5156,30 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                                 tCtAcc,
                             )
 
-                        fc2_a_pipeline.consumer_release(fc2_a_consumer_state)
+                        if cutlass.const_expr(self.fc2_a_reuse):
+                            if fc2_a_last:
+                                fc2_a_pipeline.consumer_release(
+                                    fc2_a_release_state
+                                )
+                        else:
+                            fc2_a_pipeline.consumer_release(fc2_a_consumer_state)
                         fc2_b_pipeline.consumer_release(fc2_b_consumer_state)
-                    fc2_a_consumer_state.advance()
+                    if fc2_a_first:
+                        fc2_a_consumer_state.advance()
+                    if cutlass.const_expr(self.fc2_a_reuse):
+                        if fc2_a_last:
+                            fc2_a_release_state.advance()
                     fc2_b_consumer_state.advance()
                     peek_fc2_a_full = cutlass.Boolean(1)
                     peek_fc2_b_full = cutlass.Boolean(1)
                     if (
-                        fc2_a_consumer_state.count < fc2_k_tile_cnt
+                        fc2_b_consumer_state.count < fc2_k_tile_cnt
                         and is_leader_cta
                     ):
-                        peek_fc2_a_full = fc2_a_pipeline.consumer_try_wait(
-                            fc2_a_consumer_state
-                        )
+                        if fc2_a_first:
+                            peek_fc2_a_full = fc2_a_pipeline.consumer_try_wait(
+                                fc2_a_consumer_state
+                            )
                         peek_fc2_b_full = fc2_b_pipeline.consumer_try_wait(
                             fc2_b_consumer_state
                         )
@@ -4817,6 +5189,7 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 acc_producer_state.advance()
 
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
+                tile_info[1] = sInfo[(1, tile_info_consumer_state.index)]
                 tile_info[3] = sInfo[(3, tile_info_consumer_state.index)]
                 tile_info[5] = sInfo[(5, tile_info_consumer_state.index)]
                 is_valid_fc2_tile = tile_info[3] == 1
@@ -4880,6 +5253,9 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             )
             tFC2TR_rC = cute.make_rmem_tensor(
                 tFC2TR_rAcc.shape, self.fc2_c_dtype
+            )
+            tFC2TR_rAcc_next = cute.make_rmem_tensor(
+                tFC2TR_rAcc.shape, self.acc_dtype
             )
             fc2_r2s_atom = cute.make_copy_atom(
                 cute.nvgpu.CopyUniversalOp(), self.fc2_c_dtype
@@ -4975,6 +5351,11 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             tile_info_consumer_state.advance()
 
             num_prev_subtiles = cutlass.Int32(0)
+            has_prev_fc1_tile = cutlass.Boolean(0)
+            prev_fc1_m_tile = cutlass.Int32(0)
+            fc1_subtiles_per_tile = (
+                self.fc1_epi_tile_cnt[0] * self.fc1_epi_tile_cnt[1]
+            )
             while is_valid_tile:
                 mma_tile_coord_mnl = (
                     tile_info[0] // cute.size(tiled_mma.thr_id.shape),
@@ -5274,24 +5655,25 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                             fc1_c_pipeline.producer_acquire()
                         self.epilog_sync_barrier.arrive_and_wait()
 
-                # A readiness release must order the global intermediate, not
-                # merely permit sFC1C reuse. Therefore wait for full TMA S2G
-                # completion (no read=True), synchronize the epilogue warps,
-                # then let one elected lane increment this M tile's counter.
-                cute.arch.cp_async_bulk_wait_group(0)
-                self.epilog_sync_barrier.arrive_and_wait()
-                if warp_idx == self.epilog_warp_id[0]:
-                    with cute.arch.elect_one():
-                        red_add_release_gpu(
-                            fc1_ready,
-                            mma_tile_coord_mnl[0],
-                        )
-
-                #
-                # Async arrive accumulator buffer empty.
-                #
+                # TMEM reads are done: release the accumulator stage before waiting on TMA S2G completion.
+                cute.arch.fence_view_async_tmem_load()
                 acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()
+
+                # Pipeline fc1_ready by one FC1 tile: this tile's TMA S2G stores stay in flight while the
+                # previous tile's retire; its epilog_sync_barrier ordered its SFC stores before warp 0's release.
+                if has_prev_fc1_tile:
+                    if warp_idx == self.epilog_warp_id[0]:
+                        cute.arch.cp_async_bulk_wait_group(
+                            fc1_subtiles_per_tile
+                        )
+                        with cute.arch.elect_one():
+                            red_add_release_gpu(
+                                fc1_ready,
+                                prev_fc1_m_tile,
+                            )
+                prev_fc1_m_tile = mma_tile_coord_mnl[0]
+                has_prev_fc1_tile = cutlass.Boolean(1)
 
                 #
                 # Advance to next tile
@@ -5313,6 +5695,16 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
+            if has_prev_fc1_tile:
+                if warp_idx == self.epilog_warp_id[0]:
+                    cute.arch.cp_async_bulk_wait_group(0)
+                    with cute.arch.elect_one():
+                        red_add_release_gpu(
+                            fc1_ready,
+                            prev_fc1_m_tile,
+                        )
+                self.epilog_sync_barrier.arrive_and_wait()
+
             is_valid_fc2_tile = tile_info[3] == 1
             while is_valid_fc2_tile:
                 tile_m_start = tile_info[0] * self.cta_tile_shape_mnk[0]
@@ -5332,91 +5724,171 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
                 m_iter_cnt = cute.size(tFC2TR_tAcc.shape[3], mode=[0])
                 n_subtile_cnt = cute.size(tFC2TR_tAcc.shape[3], mode=[1])
 
-                for m_iter_idx in cutlass.range(m_iter_cnt):
-                    permuted_row = (
-                        tile_m_start
-                        + m_iter_idx * self.cta_tile_shape_mnk[0]
-                        + epi_tidx
+                if cutlass.const_expr(self.fc2_c_chunked):
+                    subs_per_chunk = n_subtile_cnt // 2
+                    chunk_cols = self.cta_tile_shape_mnk[1] // 2
+                    chunk_bytes = cutlass.Int32(
+                        chunk_cols * self.fc2_c_dtype.width // 8
                     )
+                    fc2_bulk_coord_n = tile_info[1] * self.cta_tile_shape_mnk[1]
+                    permuted_row = tile_m_start + epi_tidx
                     is_valid_row = permuted_row < tile_info[4]
-                    meta_row = (
-                        m_iter_idx * self.cta_tile_shape_mnk[0] + epi_tidx
-                    )
-                    combined_scale = sFC2MetaScale[(meta_row, meta_stage)]
+                    combined_scale = sFC2MetaScale[(epi_tidx, meta_stage)]
+                    token_idx = sFC2MetaTokenIdx[(epi_tidx, meta_stage)]
 
-                    for n_subtile_idx in cutlass.range(n_subtile_cnt):
-                        tFC2TR_tAcc_mn = tFC2TR_tAcc[
-                            (
-                                None,
-                                None,
-                                None,
-                                (m_iter_idx, n_subtile_idx),
+                    fc2_acc_bufs = (tFC2TR_rAcc, tFC2TR_rAcc_next)
+                    cute.copy(
+                        fc2_tiled_copy_t2r,
+                        tFC2TR_tAcc[(None, None, None, (0, 0))],
+                        fc2_acc_bufs[0],
+                    )
+                    for chunk_idx in cutlass.range_constexpr(2):
+                        # Wait for the stage two commits back, keeping the other half's bulk reduction in flight.
+                        cute.arch.cp_async_bulk_wait_group(
+                            self.fc2_c_num_stages - 1, read=True
+                        )
+                        for sub_in_chunk in cutlass.range_constexpr(
+                            subs_per_chunk
+                        ):
+                            n_subtile_idx = (
+                                chunk_idx * subs_per_chunk + sub_in_chunk
                             )
-                        ]
+                            if cutlass.const_expr(
+                                n_subtile_idx + 1 < n_subtile_cnt
+                            ):
+                                cute.copy(
+                                    fc2_tiled_copy_t2r,
+                                    tFC2TR_tAcc[
+                                        (None, None, None, (0, n_subtile_idx + 1))
+                                    ],
+                                    fc2_acc_bufs[(n_subtile_idx + 1) % 2],
+                                )
+                            fc2_acc_vec = fc2_tiled_copy_r2s.retile(
+                                fc2_acc_bufs[n_subtile_idx % 2]
+                            ).load()
+                            tFC2RS_rC.store(
+                                (combined_scale * fc2_acc_vec).to(
+                                    self.fc2_c_dtype
+                                )
+                            )
+                            if is_valid_row:
+                                cute.copy(
+                                    fc2_tiled_copy_r2s,
+                                    tFC2RS_rC[None, 0, 0],
+                                    tFC2RS_sC_grouped[
+                                        (
+                                            None,
+                                            (0, sub_in_chunk),
+                                            chunk_idx % self.fc2_c_num_stages,
+                                        )
+                                    ],
+                                )
+                        if cutlass.const_expr(chunk_idx == 1):
+                            cute.arch.fence_view_async_tmem_load()
+                            acc_pipeline.consumer_release(acc_consumer_state)
+                            acc_consumer_state.advance()
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        if is_valid_row:
+                            blk_reduce_bf16(
+                                cute.domain_offset(
+                                    (
+                                        token_idx,
+                                        fc2_bulk_coord_n
+                                        + chunk_idx * chunk_cols,
+                                        0,
+                                    ),
+                                    mFC2C_mnl,
+                                ),
+                                cute.domain_offset(
+                                    (
+                                        epi_tidx,
+                                        0,
+                                        chunk_idx % self.fc2_c_num_stages,
+                                    ),
+                                    sFC2C,
+                                ),
+                                chunk_bytes,
+                            )
+                        cute.arch.cp_async_bulk_commit_group()
+                else:
+                    # Thread t stages and reduces only its own rows, waiting for its previous tile's reductions to
+                    # finish reading sFC2C just before restaging; scatter-add completion drains at kernel exit.
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+
+                    for m_iter_idx in cutlass.range(m_iter_cnt):
+                        permuted_row = (
+                            tile_m_start
+                            + m_iter_idx * self.cta_tile_shape_mnk[0]
+                            + epi_tidx
+                        )
+                        is_valid_row = permuted_row < tile_info[4]
+                        meta_row = (
+                            m_iter_idx * self.cta_tile_shape_mnk[0] + epi_tidx
+                        )
+                        combined_scale = sFC2MetaScale[(meta_row, meta_stage)]
+
+                        # Load the next subtile from TMEM while this one is converted.
+                        fc2_acc_bufs = (tFC2TR_rAcc, tFC2TR_rAcc_next)
                         cute.copy(
                             fc2_tiled_copy_t2r,
-                            tFC2TR_tAcc_mn,
-                            tFC2TR_rAcc,
+                            tFC2TR_tAcc[(None, None, None, (m_iter_idx, 0))],
+                            fc2_acc_bufs[0],
                         )
-                        fc2_acc_vec = fc2_tiled_copy_r2s.retile(
-                            tFC2TR_rAcc
-                        ).load()
-                        tFC2RS_rC.store(
-                            (combined_scale * fc2_acc_vec).to(
-                                self.fc2_c_dtype
+                        for n_subtile_idx in cutlass.range_constexpr(n_subtile_cnt):
+                            if cutlass.const_expr(n_subtile_idx + 1 < n_subtile_cnt):
+                                cute.copy(
+                                    fc2_tiled_copy_t2r,
+                                    tFC2TR_tAcc[
+                                        (
+                                            None,
+                                            None,
+                                            None,
+                                            (m_iter_idx, n_subtile_idx + 1),
+                                        )
+                                    ],
+                                    fc2_acc_bufs[(n_subtile_idx + 1) % 2],
+                                )
+                            fc2_acc_vec = fc2_tiled_copy_r2s.retile(
+                                fc2_acc_bufs[n_subtile_idx % 2]
+                            ).load()
+                            tFC2RS_rC.store(
+                                (combined_scale * fc2_acc_vec).to(
+                                    self.fc2_c_dtype
+                                )
                             )
-                        )
-                        if is_valid_row:
-                            cute.copy(
-                                fc2_tiled_copy_r2s,
-                                tFC2RS_rC[None, 0, 0],
-                                tFC2RS_sC_grouped[
-                                    (
-                                        None,
-                                        (m_iter_idx, n_subtile_idx),
-                                        0,
-                                    )
-                                ],
+                            if is_valid_row:
+                                cute.copy(
+                                    fc2_tiled_copy_r2s,
+                                    tFC2RS_rC[None, 0, 0],
+                                    tFC2RS_sC_grouped[
+                                        (
+                                            None,
+                                            (m_iter_idx, n_subtile_idx),
+                                            0,
+                                        )
+                                    ],
+                                )
+
+                    cute.arch.fence_view_async_tmem_load()
+                    acc_pipeline.consumer_release(acc_consumer_state)
+                    acc_consumer_state.advance()
+
+                    # Thread t adds its staged row to its token's output row with one bulk reduction, after
+                    # fencing its own shared-memory stores to the async proxy.
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    fc2_bulk_coord_n = tile_info[1] * self.cta_tile_shape_mnk[1]
+                    for m_iter_idx in cutlass.range(m_iter_cnt):
+                        smem_row = m_iter_idx * self.cta_tile_shape_mnk[0] + epi_tidx
+                        if tile_m_start + smem_row < tile_info[4]:
+                            token_idx = sFC2MetaTokenIdx[(smem_row, meta_stage)]
+                            blk_reduce_bf16(
+                                cute.domain_offset(
+                                    (token_idx, fc2_bulk_coord_n, 0), mFC2C_mnl
+                                ),
+                                sFC2C[(smem_row, None, 0)],
+                                cutlass.Int32(self.fc2_c_copy_size),
                             )
-                        cute.arch.fence_proxy("async.shared", space="cta")
-
-                cute.arch.fence_view_async_tmem_load()
-                acc_pipeline.consumer_release(acc_consumer_state)
-                acc_consumer_state.advance()
-
-                for m_iter_idx in cutlass.range(m_iter_cnt):
-                    permuted_row = (
-                        tile_m_start
-                        + m_iter_idx * self.cta_tile_shape_mnk[0]
-                        + epi_tidx
-                    )
-                    is_valid_row = permuted_row < tile_info[4]
-                    if is_valid_row:
-                        meta_row = (
-                            m_iter_idx * self.cta_tile_shape_mnk[0]
-                            + epi_tidx
-                        )
-                        token_idx = sFC2MetaTokenIdx[(meta_row, meta_stage)]
-                        coord_n = tile_info[1] * self.cta_tile_shape_mnk[1]
-                        scatter_out = cute.domain_offset(
-                            (token_idx, coord_n, 0), mFC2C_mnl
-                        )
-                        smem_row = (
-                            m_iter_idx * self.cta_tile_shape_mnk[0]
-                            + epi_tidx
-                        )
-                        blk_reduce_bf16(
-                            scatter_out,
-                            sFC2C[(smem_row, None, 0)],
-                            cutlass.Int32(self.fc2_c_copy_size),
-                        )
-
-                # The next FC2 tile may reuse sFC2C once the async reduce has
-                # finished reading it. Global scatter-add completion is
-                # drained once at kernel exit.
-                cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(0, read=True)
-                self.epilog_sync_barrier.arrive_and_wait()
+                    cute.arch.cp_async_bulk_commit_group()
 
                 meta_pipeline.consumer_release(meta_consumer_state)
                 meta_consumer_state.advance()
@@ -6126,3 +6598,10 @@ class Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel:
             fc1_c_major,
             fc2_c_major,
         )
+
+
+Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel.kernel.set_name_prefix(
+    Sm107BlockScaledContiguousGroupedGemmFusedFc12Kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

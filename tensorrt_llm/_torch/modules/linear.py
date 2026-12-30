@@ -42,6 +42,8 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.functional import \
     preprocess_weights_for_mixed_gemm
 from tensorrt_llm.quantization.mode import QuantAlgo
+from tensorrt_llm.quantization.utils.fp8_block_scales import (pack_k32_scales,
+                                                              ue8m0_codes)
 from tensorrt_llm.quantization.utils.fp8_utils import (
     Fp8BlockScaleWeightSliceCache, per_token_quant_and_transform,
     resmooth_to_fp8_e8m0, transform_k128_scales_to_cutedsl_mxfp8_layout,
@@ -1695,6 +1697,7 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
 
 class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
 
+    weight_block_size: ClassVar[int] = 128
     # fp8_block_scaling_gemm does not support writing into an NCCL window buffer.
     supports_nccl_symmetric_memory_window_output: ClassVar[bool] = False
 
@@ -1727,10 +1730,12 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
         module.weight = Parameter(torch.empty(weight_shape,
                                               dtype=torch.float8_e4m3fn),
                                   requires_grad=False)
-        scale_shape = (math.ceil(out_features / 128),
-                       math.ceil(in_features / 128))
+        block = self.weight_block_size
+        scale_shape = (math.ceil(out_features / block),
+                       math.ceil(in_features / block))
+        scale_dtype = torch.uint8 if block == 32 else torch.float32
         module.weight_scale = Parameter(torch.empty(scale_shape,
-                                                    dtype=torch.float32),
+                                                    dtype=scale_dtype),
                                         requires_grad=False)
         # Not really used for Gemm now.
         # Only used to quantize output of FP8 attention.
@@ -1944,7 +1949,10 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
             if full_weight_scale.dim() == 4:
                 full_weight_scale = full_weight_scale.squeeze(1).squeeze(-1)
 
-            weight_scale = module.load_shard(full_weight_scale, scale_span=128)
+            weight_scale = module.load_shard(full_weight_scale,
+                                             scale_span=self.weight_block_size)
+            if self.weight_block_size == 32:
+                weight_scale = ue8m0_codes(weight_scale)
             copy_weight(module.weight_scale, weight_scale)
         if "input_scale" in weights[0]:
             copy_weight(module.input_scale, weights[0]["input_scale"])
@@ -2017,16 +2025,18 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
             for s in full_scales
         ]
         scales = [
-            module.load_shard(s, scale_span=128, name=name)
+            module.load_shard(s, scale_span=self.weight_block_size, name=name)
             if s is not None else None
             for s, name in zip(full_scales_squeezed, ('gate', 'up'))
         ]
 
         processed_mapping = self.remap_fused_shard_indices_by_divisible_factor(
-            module.fused_weight_shard_indices_mapping, 128)
+            module.fused_weight_shard_indices_mapping, self.weight_block_size)
         for shard_key, scale in zip(processed_mapping.keys(), scales):
             if scale is not None:
                 shard_offset, shard_size = processed_mapping[shard_key]
+                if self.weight_block_size == 32:
+                    scale = ue8m0_codes(scale)
                 copy_weight_shard(module.weight_scale, scale, shard_offset,
                                   shard_size)
 
@@ -2114,6 +2124,76 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
                 module, "weight_scale",
                 nn.Parameter(weight_scale, requires_grad=False),
                 module.rebuild_tensor_metadata)
+
+
+class FP8BlockScalesK32LinearMethod(FP8BlockScalesLinearMethod):
+    """Keep the 32x32 UE8M0 grid for refit and derive the GEMM scales after sharding."""
+
+    weight_block_size = 32
+
+    def create_weights(self, module: Linear, in_features: int,
+                       out_features: int, bias: bool,
+                       dtype: torch.dtype) -> None:
+        if in_features % 128 or out_features % 32:
+            raise ValueError("K32 FP8 requires K aligned to 128 and N to 32")
+        if module.weights_loading_config.weight_mode == WeightMode.FUSED_QKV_LINEAR:
+            raise ValueError("K32 FP8 does not support fused QKV")
+        if ((module.use_cute_dsl_blockscaling_mm or module.disable_deep_gemm)
+                and not _fp8_block_scales_uses_cute_dsl_sm107(module)):
+            raise ValueError("K32 FP8 requires Rubin CuTe DSL or DeepGEMM")
+        super().create_weights(module, in_features, out_features, bias, dtype)
+        module.register_buffer("packed_weight_scale", None, persistent=False)
+
+    def cache_derived_state(self, module: Linear) -> None:
+        if _fp8_block_scales_uses_cute_dsl_sm107(module):
+            rows = module.weight_scale.repeat_interleave(32, dim=0)
+            packed = torch.ops.trtllm.block_scale_interleave(rows)
+        else:
+            packed = pack_k32_scales(module.weight_scale)
+        if module.packed_weight_scale is None:
+            module.packed_weight_scale = packed
+        else:
+            module.packed_weight_scale.copy_(packed)
+
+    def transform_weights(self, module: Linear) -> None:
+        self.cache_derived_state(module)
+
+    def prepare_output_slice(self, module: Linear, start: int,
+                             end: int) -> None:
+        raise NotImplementedError("K32 FP8 does not support output slices")
+
+    def apply(self, module: Linear,
+              input: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+              bias: Optional[torch.Tensor]) -> torch.Tensor:
+        packed = module.packed_weight_scale
+        use_r128c4 = packed.dtype == torch.uint8
+        if isinstance(input, tuple):
+            x, scales = input
+            if x.dtype != torch.float8_e4m3fn or scales.dtype != packed.dtype:
+                raise ValueError(
+                    "K32 FP8 input must match the GEMM scale layout")
+            shape = x.shape
+        else:
+            shape = input.shape
+            x = input.reshape(-1, shape[-1])
+            if x.dtype == torch.float8_e4m3fn:
+                x = x.to(torch.bfloat16) * module.input_scale
+            x, scales = torch.ops.trtllm.fp8_quantize_1x128_packed_ue8m0(
+                x.contiguous(), use_r128c4)
+        if use_r128c4:
+            output = torch.ops.trtllm.cute_dsl_mxfp8_gemm_rubin(
+                x, module.weight, scales, packed)
+        else:
+            output = torch.ops.trtllm.fp8_prequantized_swap_ab_gemm(
+                x,
+                scales,
+                module.weight,
+                packed,
+                disable_ue8m0_cast=True,
+                weight_k=32)
+        if bias is not None:
+            output = output + bias
+        return output.reshape(*shape[:-1], output.shape[-1])
 
 
 class NVFP4LinearMethod(LinearMethodBase):
@@ -4370,6 +4450,7 @@ class MXFP8LinearMethod(LinearMethodBase):
                                               dtype=torch.float8_e4m3fn),
                                   requires_grad=False)
         if self.use_cutlass:
+            module.register_buffer("_lowm_scale_lin", None, persistent=False)
             # Reuse an initialized, immutable alpha across PDL GEMM launches.
             module.register_buffer("_mxfp8_alpha",
                                    torch.ones(1, dtype=torch.float32),
@@ -5032,6 +5113,10 @@ class Linear(nn.Module):
     def get_quant_method(self, quant_config: Optional[QuantConfig] = None):
         quant_method = get_quant_method(quant_config)
         method_type = type(quant_method)
+        if (method_type is FP8BlockScalesLinearMethod
+                and quant_config is not None and quant_config.group_size == 32
+                and get_sm_version() == 107):
+            return FP8BlockScalesK32LinearMethod()
         if method_type is W4A16NVFP4LinearMethod:
             # Marlin by default on SM120/121, explicit opt-in elsewhere.
             if MarlinNVFP4LinearMethod.is_enabled(self):

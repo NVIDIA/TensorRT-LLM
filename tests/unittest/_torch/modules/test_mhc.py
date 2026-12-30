@@ -2774,6 +2774,76 @@ def _check_delivered_boundary(
 
 @skip_pre_blackwell
 @requires_cuda
+@pytest.mark.parametrize(
+    "num_tokens,with_post", [(6, True), (150, True), (384, True), (2048, False)]
+)
+def test_stored_fp32_mixer_rounds_in_kernel_as_at_load(num_tokens: int, with_post: bool):
+    """The boundary and coefficient kernels given the stored FP32 mixer (SM107's prepared weight, a reordering of
+    ``fn``) round it to TF32 themselves: every output equals the one from the mixer rounded at load, bit for bit."""
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
+    if module._boundary_weight is None:
+        pytest.skip("the mHC boundary kernels need SM100/SM103/SM107 and the CuTe DSL")
+    hidden = V41_REAL_HIDDEN_SIZE
+    kernel = hyper_connection._boundary_kernel(torch.device("cuda"), hidden)
+    stored = kernel.prepare_boundary_weight(module.fn, fp32=True)
+    assert torch.equal(stored.flatten().sort().values, module.fn.detach().flatten().sort().values)
+    if torch.cuda.get_device_capability() == (10, 7):
+        assert torch.equal(module._boundary_weight, stored)
+    rounded = kernel.prepare_boundary_weight(module.fn)
+    residual_prev = _residual(num_tokens, hidden, seed=1)
+    x_prev = _residual(num_tokens, hidden, seed=4)[:, 0, :].contiguous() if with_post else None
+    pre_prev, post_prev, comb_prev = (
+        t.reshape(num_tokens, -1).contiguous() for t in module.hc_coeffs(residual_prev)
+    )
+    norm_w = (torch.rand(hidden, device="cuda") + 0.5).bfloat16()
+
+    def boundary(weight):
+        return kernel.mhc_boundary(
+            x_prev,
+            residual_prev,
+            post_prev if with_post else None,
+            comb_prev if with_post else None,
+            pre_prev,
+            weight,
+            module.scale,
+            module.base,
+            norm_w,
+            module.norm_eps,
+            module.eps,
+            module.sinkhorn_eps,
+            module.post_mult_value,
+            1e-6,
+            module.sinkhorn_iters,
+        )
+
+    for got, want in zip(boundary(stored), boundary(rounded)):
+        assert (got is None and want is None) or torch.equal(got, want)
+    if num_tokens > 1023:
+        return
+    counters = kernel.coefficient_counters(residual_prev.device)
+
+    def coefficients(weight, wide):
+        return kernel.mhc_coefficients(
+            residual_prev,
+            weight,
+            module.scale,
+            module.base,
+            module.norm_eps,
+            module.eps,
+            module.sinkhorn_eps,
+            module.post_mult_value,
+            module.sinkhorn_iters,
+            counters,
+            wide=wide,
+        )
+
+    for wide in (False, True):
+        for got, want in zip(coefficients(stored, wide), coefficients(rounded, wide)):
+            assert torch.equal(got, want)
+
+
+@skip_pre_blackwell
+@requires_cuda
 def test_single_pass_boundary_weight_follows_weight_updates():
     """The single-pass boundary's prepared weight follows weight updates, in place."""
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
@@ -2852,7 +2922,7 @@ def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     with torch.cuda.graph(graph):
         # Long-context prewarm compiles only the variable-row kernel.
         with monkeypatch.context() as cold:
-            key = (tc.MhcCoefficientTcKernel, module.hidden_size, module.sinkhorn_iters)
+            key = (tc.MhcCoefficientTcKernel, module.hidden_size, module.sinkhorn_iters, False)
             cold.setattr(tc, "_COMPILED", {key})
             assert module.coefficient_kernel_ready(2048)
             small = module.lagged_coefficients(residual[:2048])
@@ -2902,8 +2972,9 @@ def test_prewarm_boundary_covers_every_eager_size(monkeypatch: pytest.MonkeyPatc
         pytest.skip("the single-pass mHC boundary needs SM100/SM103 and the CuTe DSL")
     module.prewarm_boundary(1023)
     sizes = (1, 98, 99, 126, 127, 147, 148, 168, 169, 196, 197, 1023)
+    fp32 = module._boundary_weight.dtype == torch.float32
     assert all(
-        mhc_boundary.compiled(V41_REAL_HIDDEN_SIZE, with_post, sinkhorn_iters, tokens)
+        mhc_boundary.compiled(V41_REAL_HIDDEN_SIZE, with_post, sinkhorn_iters, tokens, fp32=fp32)
         for tokens in sizes
         for with_post in (False, True)
     )
@@ -3235,6 +3306,72 @@ def test_plain_mxfp8_vector_selection(monkeypatch) -> None:
     monkeypatch.setattr(mhc_lowm, "_sm_count", lambda: 152)
     monkeypatch.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
     assert mhc_lowm._vectors(768, 5120, allow_rms_reorder=True) == 4
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("residual_after_wait", [False, True])
+@pytest.mark.parametrize("rows", [637, 768, 1020, 1023, 2048])
+def test_post_collapse_norm_staged4_is_bitwise(
+    rows: int, residual_after_wait: bool, monkeypatch
+) -> None:
+    """On SM107 above three tokens per SM the critical half of a plain or (routed, shared) pair input stages its
+    residual where faster, at either CTA bound: every output equals the unstaged kernel's, bit for bit."""
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+    from tensorrt_llm._utils import get_sm_version
+
+    if get_sm_version() != 107:
+        pytest.skip("the staged critical half runs on SM107")
+    if rows <= 3 * mhc_lowm._sm_count():
+        pytest.skip("at most three tokens per SM on this device")
+    torch.manual_seed(rows)
+    hidden = V41_REAL_HIDDEN_SIZE
+    x, res, post, comb, pre, weight = _split_inputs(rows)
+    pair = mhc_lowm.MoeSharedAdd(
+        shared=x, routed=torch.randn(rows, hidden, device="cuda").to(torch.bfloat16)
+    )
+    scale = torch.tensor([37.25], device="cuda")
+    eps = V41_RMS_NORM_EPS
+    index = _mxfp8_scale_index(rows, hidden)
+    compiled = mhc_lowm._compiled_post_collapse_norm
+    staged = []
+
+    def spy(*args, **kwargs):
+        staged.append(kwargs.get("staged_ctas", 0))
+        return compiled(*args, **kwargs)
+
+    monkeypatch.setattr(mhc_lowm, "_compiled_post_collapse_norm", spy)
+
+    def run():
+        late = residual_after_wait
+        plain = mhc_post_collapse_norm(
+            x, res, post, comb, pre, weight, eps, residual_after_wait=late
+        )
+        res1, li1, (q1, sf1) = mhc_post_collapse_norm(
+            x, res, post, comb, pre, weight, eps, mxfp8=True, residual_after_wait=late
+        )
+        res2, li2, (q2, sf2) = mhc_post_collapse_norm(
+            x, res, post, comb, pre, weight, eps, nvfp4_scale=scale, residual_after_wait=late
+        )
+        res3, li3, (q3, sf3) = mhc_post_collapse_norm(
+            pair, res, post, comb, pre, weight, eps, mxfp8=True, residual_after_wait=late
+        )
+        collapse = mhc_post_collapse_norm(None, res, None, None, pre, weight, eps)
+        torch.cuda.synchronize()
+        flat = [*plain, res1, li1, q1, sf1[index], res2, li2, q2, sf2]
+        flat += [res3, li3, q3, sf3[index], *collapse]
+        return [t.clone() for t in flat]
+
+    assert mhc_lowm._staged4(rows, hidden) and mhc_lowm._vectors(rows, hidden) == 4
+    got = run()
+    assert any(staged)
+    monkeypatch.setattr(mhc_lowm, "_staged4", lambda m, h: False)
+    staged.clear()
+    ref = run()
+    assert not any(staged)
+    for i, (a, b) in enumerate(zip(got, ref)):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), (
+            f"output {i} differs at {rows} rows"
+        )
 
 
 @skip_pre_blackwell
@@ -4164,7 +4301,9 @@ def test_split_boundary_replicated_coefficients_one_launch() -> None:
 
 @skip_pre_blackwell
 @requires_cuda
-@pytest.mark.parametrize("num_tokens", [768, 960])
+# 768 / 960: the vector-width cases; 204 / 255 / 765 / 1020: DEP16 decode rows of the draft and the
+# target at 51 and 255 requests per rank (four- and three-token drafts), the attention-DP split on SM107.
+@pytest.mark.parametrize("num_tokens", [204, 255, 765, 768, 960, 1020])
 def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) -> None:
     """Above 64 rows the split boundary's coefficient half is one CuTe DSL launch with the stream
     boundary's coefficients, up to the FP32 summation order on tcgen05 (from 512 rows on
@@ -4196,12 +4335,13 @@ def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) 
         compile_norm = Mock(wraps=mhc_lowm._compiled_post_collapse_norm)
         mp.setattr(mhc_lowm, "_compiled_post_collapse_norm", compile_norm)
         split = module.split_hc_lagged(*args, mxfp8=True, allow_rms_reorder=True)
-        assert compile_norm.call_args.kwargs["vectors"] == (2 if num_tokens == 768 else 4)
-        mp.setattr(module, "replicated", True)
-        replica = module.split_hc_lagged(*args, mxfp8=True, allow_rms_reorder=True)
-        assert compile_norm.call_args.kwargs["vectors"] == 4
-        assert torch.equal(split[0], replica[0])
-        _assert_bf16_within_one_ulp(split[4], replica[4], "replicated layer_input")
+        if num_tokens in (768, 960):
+            assert compile_norm.call_args.kwargs["vectors"] == (2 if num_tokens == 768 else 4)
+            mp.setattr(module, "replicated", True)
+            replica = module.split_hc_lagged(*args, mxfp8=True, allow_rms_reorder=True)
+            assert compile_norm.call_args.kwargs["vectors"] == 4
+            assert torch.equal(split[0], replica[0])
+            _assert_bf16_within_one_ulp(split[4], replica[4], "replicated layer_input")
         if num_tokens == 768:
             mp.setattr(module, "replicated", False)
             add = mhc_lowm.MoeSharedAdd(x_prev, torch.zeros_like(x_prev))
@@ -4259,6 +4399,73 @@ def test_split_boundary_above_low_m_matches_fused(num_tokens: int, monkeypatch) 
     assert torch.equal(scales.view(-1)[index], ref_scales.view(-1)[index])
     for got, want in zip(entry[1:4], split[1:4]):
         assert torch.equal(got, want)
+
+
+@skip_pre_blackwell
+@requires_cuda
+@pytest.mark.parametrize("num_tokens", [255, 1020])
+def test_split_boundary_above_low_m_cuda_graph(num_tokens: int) -> None:
+    """Above 64 rows the split boundary with its coefficients on a side stream replays the eager
+    split boundary bit for bit under graph capture."""
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
+    if not module.coefficient_kernel_ready(num_tokens):
+        pytest.skip("the CuTe DSL mHC coefficient kernel needs SM100/SM103/SM107")
+    torch.manual_seed(5)
+    x, res, post, comb, pre, weight = _split_inputs(num_tokens)
+    side = torch.cuda.Stream()
+    events = (torch.cuda.Event(), torch.cuda.Event())
+
+    def run():
+        out = module.split_hc_lagged(
+            x, res, post, comb, pre, weight, V41_RMS_NORM_EPS, coeff_stream=side, events=events
+        )
+        torch.cuda.current_stream().wait_event(out[-1])
+        return out
+
+    expected = [t.clone() for t in run()[:5]]
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(capture_stream):
+        run()
+    torch.cuda.current_stream().wait_stream(capture_stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    graph.replay()
+    torch.cuda.synchronize()
+    for got, want in zip(out[:5], expected):
+        assert torch.equal(got, want)
+
+
+@skip_pre_blackwell
+@requires_cuda
+# 6: a decode step's rows; 204 / 765 / 1020: DEP16 draft and target rows at 51 and 255 requests per rank
+@pytest.mark.parametrize("num_tokens", [6, 204, 765, 1020])
+def test_post_update_folds_shared_add_bitwise(num_tokens: int) -> None:
+    """The CuTe post update gives the C++ post mapping's bits, and with a `MoeSharedAdd` its fold gives those of
+    `torch.add(shared, routed)` followed by the post mapping, eager and in a CUDA graph."""
+    from tensorrt_llm._torch.modules.mhc.mhc_cuda import mhc_post_mapping_cuda
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeSharedAdd, mhc_post_update
+
+    torch.manual_seed(13)
+    hidden, mult = V41_REAL_HIDDEN_SIZE, V41_HC_MULT
+    _, res, post, comb, _, _ = _split_inputs(num_tokens)
+    shared = torch.randn(num_tokens, hidden, device="cuda").to(torch.bfloat16)
+    routed = torch.randn(num_tokens, hidden, device="cuda").to(torch.bfloat16)
+    routed[:, :8] = -0.0  # signed zeros: torch.add keeps -0 + -0 = -0
+    shared[:, :8] = -0.0
+    want = mhc_post_mapping_cuda(res, shared + routed, post, comb, mult)
+    assert torch.equal(mhc_post_update(shared + routed, res, post, comb), want.view(res.shape))
+    got = mhc_post_update(MoeSharedAdd(shared=shared, routed=routed), res, post, comb)
+    assert torch.equal(got, want.view(res.shape))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = mhc_post_update(MoeSharedAdd(shared=shared, routed=routed), res, post, comb)
+    routed.copy_(torch.randn_like(routed))
+    graph.replay()
+    torch.cuda.synchronize()
+    want = mhc_post_mapping_cuda(res, shared + routed, post, comb, mult)
+    assert torch.equal(out, want.view(res.shape))
 
 
 @skip_pre_blackwell

@@ -47,3 +47,7 @@ def test_context_decoder_batching_requires_a_complete_final_window_draft(
     )
     batcher = install_ctx_decoder_batch(executor)
     assert (batcher is not None) == eligible
+
+
+WINDOW = 140
+UNIT = 128

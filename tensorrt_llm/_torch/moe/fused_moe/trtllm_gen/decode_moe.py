@@ -120,7 +120,8 @@ _CUTE_FC2_OPTIONS = {
 #: The same for the MXFP4 x MXFP8 runner's FC2 cubins (``moe_lowm_fc2`` with ``mx``): M128 N8 K32 MMAs.
 _CUTE_FC2_MX_OPTIONS = {**_CUTE_FC2_OPTIONS, "dtypeA": "MxE2m1", "dtypeB": "MxE4m3", "mmaK": "32"}
 
-# The K128 cubin is bitwise qualified for the DeepSeek-V4.1 NVFP4 FC2 shape on SM107.
+# SM107: the CuTe FC2 stands in for the bitwise-qualified K128 cubin below, with the same K-128 MMA.
+SM107_MMA_K = 128
 _SM107_FC2_CUBIN = (
     "bmm_Bfloat16_E2m1E2m1_Fp32_Ab16_Bb16_t128x8x256_s9_et128x8_m128x8x128"
     "_c1x1x1_rM_TN_transOut_schPd2x1x2x3_biasFp32M_bN_rgTma_clmp_dynB_sm107a"
@@ -1249,6 +1250,8 @@ def _run_fc2(
             cubin_k_tile=cubin_tile_k,
             mx=mx,
             k_valid=valid_intermediate_size,
+            # SM107: the only FC2 cubin the CuTe FC2 stands in for is the K128 one (`fc2_cubin_tile_k`)
+            mma_k=SM107_MMA_K if not mx and get_sm_version() == 107 else 0,
         )
     if record:
         state = _capture_state()

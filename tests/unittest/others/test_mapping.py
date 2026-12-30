@@ -193,6 +193,50 @@ def test_split_tp_with_context_parallel_needs_one_rank_per_group():
         mapping.split_tp(3)
 
 
+@pytest.mark.parametrize("offset", [0, 4, 16])
+def test_split_tp_replicas_keep_all_layers_and_local_collectives(
+        offset) -> None:
+    from tensorrt_llm._torch.speculative.head16 import replica_layout
+
+    for rank in range(16):
+        model = MpiTopology(world_size=16,
+                            rank=offset + rank,
+                            gpus_per_node=4,
+                            mpi_rank_offset=offset,
+                            tp_size=16,
+                            moe_tp_size=4,
+                            moe_ep_size=4)
+        group = model.split_tp_replicas(2, moe_tp_size=4, moe_ep_size=2)
+        replica, local = divmod(rank, 8)
+        base = offset + replica * 8
+        pair = offset + rank // 2 * 2
+        assert (group.world_size, group.rank,
+                group.gpus_per_node) == (16, offset + rank, 4)
+        assert (group.pp_rank, group.tp_rank) == (replica, local)
+        assert group.tp_group == list(range(base, base + 8))
+        assert group.moe_tp_group == list(range(base + rank % 2, base + 8, 2))
+        assert group.moe_ep_group == [pair, pair + 1]
+        assert not group.has_pp() and not group.has_cp()
+        assert group.is_first_pp_rank() and group.is_last_pp_rank()
+        assert not group.is_second_last_pp_rank()
+        assert group.prev_pp_rank() == group.next_pp_rank() == offset + rank
+        assert group.pp_layers(43) == list(range(43))
+        assert all(group.pp_rank_of_layer(i, 43) == replica for i in range(43))
+        assert model.tp_group == list(range(offset, offset + 16))
+        assert model.moe_ep_size == 4
+        # The TEP16 verify head's 16-rank exchange over both replicas.
+        head_replica, head_tp_rank, world = replica_layout(group)
+        assert (head_replica, head_tp_rank) == (replica, local)
+        assert world.tp_rank == rank
+        assert world.tp_group == list(range(offset, offset + 16))
+
+        fields = group.to_dict()
+        restored = Mapping.from_dict(fields)
+        assert fields == group.to_dict()
+        assert restored == group and hash(restored) == hash(group)
+        assert restored.tp_group == group.tp_group and not restored.has_pp()
+
+
 # Each caller below used to build its own sub-mapping. These are the old
 # constructions, copied as they were, to check that split_tp gives the same
 # mapping field by field.

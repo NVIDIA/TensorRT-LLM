@@ -1201,7 +1201,7 @@ def create_phase_interleaved_fc12_mapping_state(
 @cute.jit
 def _owner_owns_slot(mapping_state, slot: Int32) -> Boolean:
     """expert_half: resolve the load-sorted slot to its expert, then test the owner's half
-    ``[owner * E / 2, (owner + 1) * E / 2)`` (the half the host placed on that die)."""
+    (``owner == 2 * e // E``: die 0 takes the larger part of an odd count; the host places it on that die)."""
     expert = mapping_state.expert_remap[slot]
     return (expert * Int32(mapping_state.owner_count)) // Int32(mapping_state.expert_count) == Int32(
         mapping_state.owner_index

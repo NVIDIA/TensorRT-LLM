@@ -251,7 +251,58 @@ _GEN_B_BALANCER = {
     ),
 }  # fmt: skip
 
+_CTX_WARMUP = dict(num_slots=384, warmup_placement=dict(start_step=0, interval_steps=30))
+_SM107 = (10, 7)
+_DEP16 = dict(world_size=16, tp_size=16, moe_ep_size=16, gpus_per_node=4)
+_TEP16 = dict(world_size=16, tp_size=16, moe_ep_size=4, gpus_per_node=4)
+_EMBEDDED = object()
+
 CASES = [
+    _case("sm107-dep2", "dep2", spec=_EMBEDDED, sm=_SM107, model=dict(moe_backend="CUTEDSL"),
+          args=dict(moe_config={"backend": "CUTEDSL"})),
+    _case("sm107-dep2-fc12", "dep2", spec=_EMBEDDED, sm=_SM107, model=dict(moe_backend="CUTEDSL_FC12"),
+          args=dict(moe_config={"backend": "CUTEDSL_FC12"})),
+    _case("sm107-dep2-no-finalize", "dep2", "fused finalization", sm=_SM107,
+          model=dict(moe_backend="CUTEDSL_FC12"),
+          args=dict(moe_config={"backend": "CUTEDSL_FC12", "disable_finalize_fusion": True})),
+    _case("sm107-dep2-backend-mismatch", "dep2", "requested CUTEDSL_FC12", sm=_SM107,
+          model=dict(moe_backend="CUTEDSL"), args=dict(moe_config={"backend": "CUTEDSL_FC12"})),
+    _case("sm103-dep2-no-fc12", "dep2", "moe_config.backend CUTEDSL_FC12",
+          args=dict(moe_config={"backend": "CUTEDSL_FC12"})),
+    _case("sm107-dep2-warmup", "dep2", spec=_EMBEDDED, sm=_SM107,
+          model=dict(moe_backend="CUTEDSL", moe_load_balancer=MoeLoadBalancerConfig(**_CTX_WARMUP)),
+          args=dict(moe_config={"backend": "CUTEDSL", "load_balancer": _CTX_WARMUP})),
+    _case("sm107-dep2-map", "dep2", "initial_global_assignments", sm=_SM107,
+          model=dict(moe_backend="CUTEDSL", moe_load_balancer=MoeLoadBalancerConfig(
+              **_CTX_WARMUP, initial_global_assignments={0: list(range(384))}))),
+    _case("sm107-dep2-replicas", "dep2", "one slot per expert", sm=_SM107,
+          model=dict(moe_backend="CUTEDSL",
+                     moe_load_balancer=MoeLoadBalancerConfig(**dict(_CTX_WARMUP, num_slots=386)))),
+    _case("sm107-dep2-decode-mask", "dep2", "min_pos=0", sm=_SM107, model=dict(moe_backend="CUTEDSL"),
+          args=dict(moe_config={"backend": "CUTEDSL", "load_balancer": dict(_GEN_B_BALANCER, num_slots=384)})),
+    _case("sm107-dep16", "dep8", spec=_EMBEDDED, mapping=_DEP16, sm=_SM107,
+          model=dict(moe_backend="MEGAMOE_CUTEDSL"), args=_megamoe()),
+    _case("sm107-dep16-unresolved", "dep8", "resolved MEGAMOE_CUTEDSL", spec=None, mapping=_DEP16,
+          sm=_SM107, model=dict(moe_backend="TRTLLM"), args=_megamoe()),
+    _case("sm107-tep16", "tep8", spec=_EMBEDDED, mapping=_TEP16, sm=_SM107),
+    _case("sm107-dep16-fused-shared", "dep8", "separate shared expert", spec=None,
+          mapping=_DEP16, sm=_SM107, model=dict(moe_backend="MEGAMOE_CUTEDSL"),
+          args=_megamoe(megamoe_fuse_shared_expert=True)),
+    _case("sm107-wrong-backend", "dep8", "Unsupported SM107", spec=None, mapping=_DEP16,
+          sm=_SM107, args=dict(moe_config={"backend": "TRTLLM"})),
+    _case("sm107-no-fallthrough", "dep8", "Unsupported SM107", spec=None, sm=_SM107),
+    _case("sm107-unbound-draft", "tep8", "embedded DSpark", mapping=_TEP16, sm=_SM107),
+    _case("sm107-dense-reblock", "dep2", "32x32 UE8M0", sm=_SM107,
+          pretrained=lambda: _config(dict(quantization_config={"weight_block_size": [128, 128]}))),
+    _case("sm107-scale-format", "dep2", "32x32 UE8M0", sm=_SM107,
+          pretrained=lambda: _config(dict(quantization_config={"scale_fmt": "float32"}))),
+    _case("sm107-gen-manual-map", "dep8", "initial_global_assignments", spec=None, mapping=_DEP16,
+          sm=_SM107, args=_megamoe(),
+          model=dict(moe_backend="MEGAMOE_CUTEDSL", moe_load_balancer=MoeLoadBalancerConfig(
+              num_slots=384, initial_global_assignments={0: list(range(384))}))),
+    _case("sm107-gen-combine", "dep8", "use_low_precision_moe_combine on SM107 MegaMoE", spec=None,
+          mapping=_DEP16, sm=_SM107,
+          model=dict(moe_backend="MEGAMOE_CUTEDSL"), args=_megamoe(use_low_precision_moe_combine=True)),
     # ---- the deployments each target serves --------------------------------------------------------------------
     _case("dep2", "dep2", modes=("unset", "auto", "require")),
     _case("empty-engram-config", "dep2", args=dict(engram_config={})),
@@ -510,7 +561,7 @@ def _model_config(case) -> ModelConfig:
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_routing(case, monkeypatch):
+def test_routing(case, monkeypatch, tmp_path):
     # route as if this were the case's GPU (a GB300 unless the case says otherwise), wherever the test actually runs
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: case["sm"])
@@ -521,6 +572,21 @@ def test_routing(case, monkeypatch):
     monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
     for name, value in case["env"].items():
         monkeypatch.setenv(name, value)
+    if case["sm"] == _SM107:
+        monkeypatch.setattr("tensorrt_llm._utils.mpi_disabled", lambda: False)
+        monkeypatch.setattr("tensorrt_llm.mapping.mpi_disabled", lambda: False)
+        monkeypatch.setattr(
+            "tensorrt_llm._torch.cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE", True
+        )
+    if case["spec"] is _EMBEDDED:
+        (tmp_path / "model.safetensors.index.json").write_text(
+            '{"weight_map": {"mtp.0.norm.weight": "model.safetensors"}}'
+        )
+        spec = DSparkDecodingConfig(max_draft_len=4, speculative_model=str(tmp_path))
+        quant = QuantConfig(
+            quant_algo=QuantAlgo.FP8_BLOCK_SCALES, kv_cache_quant_algo=QuantAlgo.FP8
+        )
+        case = dict(case, spec=spec, model=dict(case["model"], quant_config=quant))
     config = _model_config(case)
 
     def resolve(mode):

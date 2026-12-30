@@ -15,11 +15,12 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.kernels.blackwell.utils import (
+    TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
     griddepcontrol_wait,
 )
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.math_utils import ceil_div
 
 try:
@@ -38,6 +39,15 @@ _LOGIT_DTYPES = {
     torch.float16: cutlass.Float16,
 }
 _INT64_MIN = -(2**63)
+#: Most requests of a step whose acceptance + prepare and draft block-input launches are programmatic dependents;
+#: larger batches keep stream order.
+_TAIL_PDL_MAX_REQUESTS = 64
+
+
+def _tail_pdl(num_gens: int) -> bool:
+    """Whether a step of ``num_gens`` requests launches its DSpark tail kernels as programmatic dependents: an SM100
+    family GPU with ``TRTLLM_ENABLE_PDL`` and at most ``_TAIL_PDL_MAX_REQUESTS`` requests (the same results)."""
+    return TRTLLM_ENABLE_PDL and is_sm_100f() and 0 < num_gens <= _TAIL_PDL_MAX_REQUESTS
 
 
 @dsl_user_op
@@ -137,7 +147,8 @@ class DSparkStrictAcceptKernel:
     The natural count is one plus the number of leading draft matches.
     Rows outside ``real_draft_rows`` keep that count. Eligible rows use the forced
     base in mode 1. Mode 2 adds one if the pool draw is below ``frac``.
-    The count cannot exceed ``draft_len + 1``.
+    The count cannot exceed ``draft_len + 1``. With ``advance`` the draws read the counter plus one (its caller writes
+    that value back).
     """
 
     def __init__(
@@ -149,6 +160,7 @@ class DSparkStrictAcceptKernel:
         counter_stride: int,
         slot_stride: int,
         pool_mask: int,
+        advance: bool = False,
     ):
         self.draft_len = draft_len
         self.chunks = chunks
@@ -157,6 +169,7 @@ class DSparkStrictAcceptKernel:
         self.counter_stride = counter_stride
         self.slot_stride = slot_stride
         self.pool_mask = pool_mask
+        self.advance = advance
 
     @cute.jit
     def __call__(
@@ -233,8 +246,11 @@ class DSparkStrictAcceptKernel:
         if cutlass.const_expr(self.force == 1):
             count = Int32(self.force_base)
         if cutlass.const_expr(self.force == 2):
+            draw = Int64(counter[0])
+            if cutlass.const_expr(self.advance):
+                draw = draw + Int64(1)
             index = (
-                Int64(counter[0]) * Int64(self.counter_stride) + Int64(g) * Int64(self.slot_stride)
+                draw * Int64(self.counter_stride) + Int64(g) * Int64(self.slot_stride)
             ) & Int64(self.pool_mask)
             count = Int32(self.force_base)
             if Float32(pool[index]) < frac:
@@ -773,15 +789,24 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
     """``DSparkStrictAcceptKernel`` and ``DSparkGenerationPrepareKernel`` in one CTA of up to
     ``threads`` requests: thread ``g`` reads request ``g``'s slot state while warp ``w`` accepts
     requests ``w``, ``w + 32``, ... and thread 0 resets the scratch slot; thread ``g`` then
-    prepares request ``g`` from its count and bonus token in shared memory."""
+    prepares request ``g`` from its count and bonus token in shared memory.
+
+    ``use_pdl``: a programmatic dependent of its producer that reads nothing before ``griddepcontrol.wait``."""
 
     threads = 1024
     requests_per_cta = 0
     use_pdl = False
 
-    def __init__(self, strict: DSparkStrictAcceptKernel, window: int, position_cap: Optional[int]):
+    def __init__(
+        self,
+        strict: DSparkStrictAcceptKernel,
+        window: int,
+        position_cap: Optional[int],
+        use_pdl: bool = False,
+    ):
         super().__init__(strict.draft_len, window, position_cap)
         self.strict = strict
+        self.use_pdl = use_pdl
 
     @cute.jit
     def __call__(
@@ -877,6 +902,8 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
         smem = SmemAllocator()
         counts = smem.allocate_tensor(Int32, cute.make_layout(self.threads), 16)
         tokens = smem.allocate_tensor(Int32, cute.make_layout(self.threads), 16)
+        if cutlass.const_expr(self.use_pdl):
+            griddepcontrol_wait()
         # Thread g prepares request g. Its slot state does not depend on the acceptance, so it is
         # read first; the scratch slot reads as reset, as after thread 0 resets it.
         slot = Int32(0)
@@ -902,6 +929,9 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
             valid_len[scratch] = Int64(0)
             initialized[scratch] = Uint8(0)
         cute.arch.barrier()
+        if cutlass.const_expr(self.strict.force == 2 and self.strict.advance):
+            if tid == 0:  # every draw above read the counter before the barrier
+                counter[0] = Int64(counter[0]) + Int64(1)
         start = Int64(0)
         if tid < gens:
             count = counts[tid]
@@ -939,6 +969,13 @@ class DSparkAcceptPrepareKernel(DSparkGenerationPrepareKernel):
             if slot == scratch:
                 valid = valid_len[slot]
             valid_out[tid] = valid
+
+
+class DSparkAcceptPrepareKernel64(DSparkAcceptPrepareKernel):
+    """``DSparkAcceptPrepareKernel`` on a 64-thread CTA (two warps), for at most two requests: the same per-request
+    work, fewer warps to launch and synchronize."""
+
+    threads = 64
 
 
 class DSparkAcceptPrepareMultiCTAKernel(DSparkAcceptPrepareKernel):
@@ -1061,6 +1098,8 @@ def _compile_accept_prepare(
     positions_dtype: torch.dtype,
     multi_cta: bool = False,
     use_pdl: bool = False,
+    small: bool = False,
+    advance: bool = False,
 ):
     gens = cute.sym_int()
     num_slots = cute.sym_int()
@@ -1069,12 +1108,13 @@ def _compile_accept_prepare(
         if chunks
         else _compact(_INDEX_DTYPES[target_dtype], (cute.sym_int(),))
     )
-    strict = DSparkStrictAcceptKernel(draft_len, chunks, force, force_base, *rng)
-    kernel = (
-        DSparkAcceptPrepareMultiCTAKernel(strict, window, position_cap, use_pdl)
-        if multi_cta
-        else DSparkAcceptPrepareKernel(strict, window, position_cap)
-    )
+    assert not (advance and multi_cta), "only a single-CTA launch advances the counter itself"
+    strict = DSparkStrictAcceptKernel(draft_len, chunks, force, force_base, *rng, advance=advance)
+    if multi_cta:
+        kernel = DSparkAcceptPrepareMultiCTAKernel(strict, window, position_cap, use_pdl)
+    else:
+        kernel_cls = DSparkAcceptPrepareKernel64 if small else DSparkAcceptPrepareKernel
+        kernel = kernel_cls(strict, window, position_cap, use_pdl=use_pdl)
     return cute.compile(
         kernel,
         target,
@@ -1126,14 +1166,17 @@ def dspark_accept_prepare(
     rng_counter: Optional[torch.Tensor] = None,
     rng: tuple = (0, 0, 0),
     warmup_force: bool = False,
+    advance_counter: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Fuse ``dspark_strict_accept`` and ``dspark_generation_prepare`` for real requests.
 
     Accepted tokens and counts come first. With ``warmup_force=True``, compile
     the requested forced specialization but run natural acceptance without
-    advancing the RNG counter. Padding rows sharing the scratch slot
+    advancing the RNG counter. ``advance_counter``: ``rng_counter`` advances by one before the
+    fractional forced draws. Padding rows sharing the scratch slot
     can differ from the two-launch path. The multi-CTA kernel returns each
     padding row's own valid length and leaves the shared scratch state cleared.
+    Up to ``_TAIL_PDL_MAX_REQUESTS`` requests launch as a programmatic dependent (same results).
     """
     num_gens, draft_len = draft.shape
     # Limit automatic dispatch to the measured SM103 draft lengths.
@@ -1142,7 +1185,11 @@ def dspark_accept_prepare(
         and draft_len in (1, 3)
         and torch.cuda.get_device_capability(draft.device) == (10, 3)
     )
-    if not multi_cta and num_gens > DSparkAcceptPrepareKernel.threads:
+    force = 0 if force_base is None else 2 if force_frac > 0.0 else 1
+    single_cta = not multi_cta and num_gens <= DSparkAcceptPrepareKernel.threads
+    if advance_counter and force == 2 and not warmup_force and not single_cta:
+        rng_counter += 1
+    if not single_cta and not multi_cta:
         accepted = dspark_strict_accept(
             target,
             draft,
@@ -1179,10 +1226,10 @@ def dspark_accept_prepare(
         2, num_gens, draft_len, dtype=torch.int64, device=device
     )
     interim_valid = torch.empty(num_gens, draft_len, dtype=torch.bool, device=device)
-    force = 0 if force_base is None else 2 if force_frac > 0.0 else 1
     if target.dim() == 2:
         target = dspark_argmax_partials(target)
     chunks = target.shape[1] if target.dim() == 2 else 0
+    tail_pdl = not multi_cta and _tail_pdl(num_gens)
     signature = (
         rng,
         real_draft_rows is not None,
@@ -1192,12 +1239,17 @@ def dspark_accept_prepare(
         position_cap,
         position_ids.dtype,
         multi_cta,
-        multi_cta and get_env_enable_pdl(),
+        (multi_cta and TRTLLM_ENABLE_PDL) or tail_pdl,
     )
-    compiled = _compile_accept_prepare(draft_len, chunks, force, force_base or 0, *signature)
+    # One request per warp: more requests would loop on the CTA's two warps, which is slower.
+    small = tail_pdl and num_gens <= DSparkAcceptPrepareKernel64.threads // 32
+    advance = advance_counter and force == 2 and single_cta
+    compiled = _compile_accept_prepare(
+        draft_len, chunks, force, force_base or 0, *signature, small=small, advance=advance
+    )
     if warmup_force:
         force = 0
-        compiled = _compile_accept_prepare(draft_len, chunks, 0, 0, *signature)
+        compiled = _compile_accept_prepare(draft_len, chunks, 0, 0, *signature, small=small)
     compiled(
         target,
         draft,
@@ -1243,6 +1295,8 @@ class DSparkDraftBlockInputsKernel:
     embedding row (zero for an id outside the table) is written ``hc_mult`` times. The
     row also copies its RoPE phase at ``start_pos[g] + 1 + j`` (row ``j == 0`` also the
     phase at ``start_pos[g]``) and the one-hot input mix on residual stream 0.
+
+    ``use_pdl``: a noise row's static embedding loads before ``griddepcontrol.wait``, everything else after it.
     """
 
     threads = 128
@@ -1250,13 +1304,20 @@ class DSparkDraftBlockInputsKernel:
     freq_vec = 4
 
     def __init__(
-        self, block_size: int, noise_token_id: int, hc_mult: int, hidden: int, rope_dim: int
+        self,
+        block_size: int,
+        noise_token_id: int,
+        hc_mult: int,
+        hidden: int,
+        rope_dim: int,
+        use_pdl: bool = False,
     ):
         self.block_size = block_size
         self.noise_token_id = noise_token_id
         self.hc_mult = hc_mult
         self.vectors = hidden // (self.vec * self.threads)
         self.freq_vectors = rope_dim // self.freq_vec
+        self.use_pdl = use_pdl
 
     @cute.jit
     def __call__(
@@ -1292,6 +1353,7 @@ class DSparkDraftBlockInputsKernel:
             grid=[bonus.shape[0] * self.block_size, 1, 1],
             block=[self.threads, 1, 1],
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -1314,8 +1376,6 @@ class DSparkDraftBlockInputsKernel:
         g = row // self.block_size
         j = row - g * self.block_size
         token = Int64(self.noise_token_id)
-        if j == 0:
-            token = bonus[g]
 
         weight_v = cute.logical_divide(weight, (None, self.vec))
         values = []
@@ -1323,12 +1383,39 @@ class DSparkDraftBlockInputsKernel:
             value = cute.make_rmem_tensor(cute.make_layout((self.vec,)), BFloat16)
             value.fill(0.0)
             values.append(value)
-        if token >= Int64(0):
-            if token < Int64(weight.shape[0]):
-                for k in cutlass.range_constexpr(self.vectors):
-                    cute.copy(
-                        copy_x, weight_v[Int32(token), (None, tid + k * self.threads)], values[k]
-                    )
+        if cutlass.const_expr(self.use_pdl):
+            # The noise rows' embedding is static: loaded under the producer's tail.
+            if j != 0:
+                if token >= Int64(0):
+                    if token < Int64(weight.shape[0]):
+                        for k in cutlass.range_constexpr(self.vectors):
+                            cute.copy(
+                                copy_x,
+                                weight_v[Int32(token), (None, tid + k * self.threads)],
+                                values[k],
+                            )
+            griddepcontrol_wait()
+            if j == 0:
+                token = bonus[g]
+                if token >= Int64(0):
+                    if token < Int64(weight.shape[0]):
+                        for k in cutlass.range_constexpr(self.vectors):
+                            cute.copy(
+                                copy_x,
+                                weight_v[Int32(token), (None, tid + k * self.threads)],
+                                values[k],
+                            )
+        else:
+            if j == 0:
+                token = bonus[g]
+            if token >= Int64(0):
+                if token < Int64(weight.shape[0]):
+                    for k in cutlass.range_constexpr(self.vectors):
+                        cute.copy(
+                            copy_x,
+                            weight_v[Int32(token), (None, tid + k * self.threads)],
+                            values[k],
+                        )
 
         warp = tid // cute.arch.WARP_SIZE
         lane = tid % cute.arch.WARP_SIZE
@@ -1367,7 +1454,13 @@ class DSparkDraftBlockInputsKernel:
 
 @functools.cache
 def _compile_block_inputs(
-    block_size: int, noise_token_id: int, hc_mult: int, hidden: int, rope_dim: int, pre_mix: bool
+    block_size: int,
+    noise_token_id: int,
+    hc_mult: int,
+    hidden: int,
+    rope_dim: int,
+    pre_mix: bool,
+    use_pdl: bool = False,
 ):
     gens = cute.sym_int()
     rows = cute.sym_int()
@@ -1377,7 +1470,9 @@ def _compile_block_inputs(
             dtype, (num_rows, columns), stride_order=(1, 0), assumed_align=16
         )
 
-    kernel = DSparkDraftBlockInputsKernel(block_size, noise_token_id, hc_mult, hidden, rope_dim)
+    kernel = DSparkDraftBlockInputsKernel(
+        block_size, noise_token_id, hc_mult, hidden, rope_dim, use_pdl=use_pdl
+    )
     return cute.compile(
         kernel,
         cute.runtime.make_fake_compact_tensor(Int64, (gens,), stride_order=(0,)),
@@ -1440,7 +1535,9 @@ def dspark_draft_block_inputs(
         if pre_mix
         else None
     )
-    compiled = _compile_block_inputs(block_size, noise_token_id, hc_mult, hidden, 2 * half, pre_mix)
+    compiled = _compile_block_inputs(
+        block_size, noise_token_id, hc_mult, hidden, 2 * half, pre_mix, use_pdl=_tail_pdl(gens)
+    )
     compiled(
         bonus,
         start_pos,

@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test for the csa2_indexer_split_row entries (block selection, grouped consumer top-k): each entry on its CELLS
 against its reference, bit for bit (both kernels are exact, lowest-column ties); the block selection's publication is
-`publish_candidates`' over the same logits.
+`publish_candidates`' over the same logits. The block selection's K4B cells (the SM107 dep16 decode's shapes) run on
+SM107, its other cells on SM103. The consumer top-k runs on SM103 and SM107 (where above 64 rows it is the grouped
+kernel); its `ties` cells draw scores on a coarse grid.
 """
 
 import pytest
@@ -20,8 +22,12 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_inde
     csa2_sparse_logits_topk,
 )
 
-pytestmark = pytest.mark.skipif(
-    not IS_SM103, reason="the CSA2 decode-indexer kernels are certified on sm_103 only"
+SM103 = pytest.mark.skipif(
+    not IS_SM103, reason="the CSA2 block selection is certified on sm_103 only"
+)
+SM107 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="the K4B block selection is the SM107 dep16 decode's",
 )
 TOPK = 512
 
@@ -38,11 +44,12 @@ def _set_agreement(a, b):
 _PRIME = 1000003  # above every cell's padded width
 
 
-def _select_inputs(rows, width, gen):
-    """Logits with 256-column aligned rows, visible lengths (some short), page validity with holes, and the
-    split-row kernel's 32-column maxima of the visible columns. Each row's logits are a random permutation of
-    distinct exact fp32 values (`(a * column + b) mod p`, scaled by 2^-20), so no two blocks tie at a block
-    maximum: random normal logits do, and the publication's two selectors break such ties differently."""
+def _select_inputs(rows, width, gen, page=64):
+    """Logits with 256-column aligned rows, visible lengths (some short), page validity with holes (drawn per `page`
+    columns: a table block of 128 // ratio keys), and the split-row kernel's 32-column maxima of the visible columns.
+    Each row's logits are a random permutation of distinct exact fp32 values (`(a * column + b) mod p`, scaled by
+    2^-20), so no two blocks tie at a block maximum: random normal logits do, and the publication's two selectors
+    break such ties differently."""
     ld = -(-width // 256) * 256
     assert ld < _PRIME
     a = torch.randint(1, _PRIME, (rows, 1), generator=gen, device=DEV)
@@ -53,7 +60,9 @@ def _select_inputs(rows, width, gen):
     visible[::5] = torch.randint(
         1, 600, (len(visible[::5]),), generator=gen, device=DEV, dtype=torch.int32
     )
-    valid = torch.rand(rows, -(-width // 64) + 3, generator=gen, device=DEV) > 0.05
+    valid = (
+        torch.rand(rows, -(-width // page) + 3, generator=gen, device=DEV) > 0.05
+    ).repeat_interleave(page // 64, dim=1)
     cols = torch.arange(width, device=DEV)
     masked = logits.masked_fill(cols >= visible.long().unsqueeze(-1), float("-inf"))
     masked = torch.nn.functional.pad(masked, (0, ld - width), value=float("-inf"))
@@ -62,7 +71,11 @@ def _select_inputs(rows, width, gen):
 
 
 @pytest.mark.parametrize(
-    "cell", csa2_block_select.CELLS, ids=[c.why[:40] for c in csa2_block_select.CELLS]
+    "cell",
+    [
+        pytest.param(c, marks=SM107 if c.spec.get("k4") else SM103, id=c.why[:40])
+        for c in csa2_block_select.CELLS
+    ],
 )
 def test_block_select_cells(cell, certifying, monkeypatch):  # noqa: F811
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import block_select, sm103_support
@@ -75,7 +88,7 @@ def test_block_select_cells(cell, certifying, monkeypatch):  # noqa: F811
         if not block_select.sm103_block_select_available(torch.device(DEV)):
             pytest.skip("This cell requires a build with native SM103 BlockSelect")
     certifying(csa2_block_select)
-    logits, bm, valid, visible = _select_inputs(rows, width, gen)
+    logits, bm, valid, visible = _select_inputs(rows, width, gen, 128 // s.get("ratio", 2))
     pub = None
     if pk:
         cw = 8 * pk
@@ -101,6 +114,10 @@ def test_block_select_cells(cell, certifying, monkeypatch):  # noqa: F811
     )
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="the consumer top-k is certified on sm_103 and sm_107",
+)
 @pytest.mark.parametrize(
     "cell", csa2_sparse_logits_topk.CELLS, ids=[c.why[:40] for c in csa2_sparse_logits_topk.CELLS]
 )
@@ -108,7 +125,12 @@ def test_sparse_logits_topk_cells(cell, certifying):  # noqa: F811
     certifying(csa2_sparse_logits_topk)
     s, gen = cell.spec, gen_for(cell)
     rows, width = s["rows"], s["width"]
-    scores = torch.randn(rows, width, generator=gen, device=DEV).bfloat16()
+    if s.get("ties"):  # a coarse grid: many equal scores at the k-th place
+        scores = (
+            torch.randint(-300, 300, (rows, width), generator=gen, device=DEV).float() / 16
+        ).bfloat16()
+    else:
+        scores = torch.randn(rows, width, generator=gen, device=DEV).bfloat16()
     hi = 1200 if s.get("short") else width + 1
     counts = torch.randint(1, hi, (rows,), generator=gen, device=DEV, dtype=torch.int32)
     positions = torch.sort(

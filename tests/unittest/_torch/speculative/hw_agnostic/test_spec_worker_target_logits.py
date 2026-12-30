@@ -198,6 +198,9 @@ def test_the_spec_model_hands_the_workers_target_logits_to_its_forward():
     class Worker:
         reads_lm_head_dtype_logits = False
 
+        def before_verify_head(self, *args):
+            pass
+
         def takes_vocab_sharded_target_logits(self, *args):
             return False
 
@@ -242,6 +245,7 @@ def test_verify_row_gather_preserves_rows_and_only_bypasses_identity(
     )
     worker = SimpleNamespace(
         reads_lm_head_dtype_logits=False,
+        before_verify_head=lambda *_: None,
         takes_vocab_sharded_target_logits=lambda *_: False,
         target_logits=Mock(return_value="logits"),
     )

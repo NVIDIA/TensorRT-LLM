@@ -3817,21 +3817,26 @@ def _qs_jobs(which, gen):
 @pytest.mark.parametrize(
     "which", ["swa+main+index", "swa_fp8+main+index+split", "main+index+split"]
 )
+# (rows per thread, packed scales): the base vector kernel, the multi-row kernel, and the SM107 form (`_vec_form`)
+# with 2 and 4 rows a thread
+@pytest.mark.parametrize("form", [(1, False), (2, False), (2, True), (4, True)], ids=str)
 @torch.inference_mode()
-def test_vectorized_quantize_scatter_writes_the_same_bytes(monkeypatch, which):
+def test_vectorized_quantize_scatter_writes_the_same_bytes(monkeypatch, which, form):
     """Sixteen channels per thread (large launches of aligned 128/512-channel rows) write the
-    bytes of the four-channel kernel, alone and in multi-job launches."""
+    bytes of the four-channel kernel, alone and in multi-job launches; so do its multi-row form
+    (rows per thread) and its packed-scale form (vector norm-weight loads, packed scale words)."""
     import dataclasses
 
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel
     from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import quantize_scatter_jobs
 
     monkeypatch.setattr(kernel, "_QUANTIZE_VEC_MIN_ELEMENTS", 0)
+    monkeypatch.setattr(kernel, "_vec_form", lambda index: form)
 
     results = []
     for vec in (False, True):
         jobs, outputs = _qs_jobs(which.split("+"), torch.Generator().manual_seed(7))
-        assert all(job.vec_ok for job in jobs)
+        assert all(job.vec_ok and job.packed_scales_ok for job in jobs)
         # Inputs referenced only by the jobs stay allocated until the launch.
         garbage = [
             torch.full((size,), 0x5A, dtype=torch.uint8, device="cuda")
@@ -3845,6 +3850,47 @@ def test_vectorized_quantize_scatter_writes_the_same_bytes(monkeypatch, which):
         results.append([output.clone() for output in outputs])
     for index, (plain, vectorized) in enumerate(zip(*results)):
         assert torch.equal(plain, vectorized), f"output {index} differs"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="the packed-scale vector quantize kernel from the first row is SM107's",
+)
+@pytest.mark.parametrize(
+    "which", ["swa+main+index", "swa_fp8+main+index+split", "main+index+split", "split"]
+)
+@pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
+@torch.inference_mode()
+def test_packed_scale_quantize_scatter_writes_the_same_bytes(which, graph):
+    """`packed_scale_stores` (16-byte norm-weight loads, four groups' UE8M0 bytes as one 32-bit store, from the first
+    row) writes the scalar kernel's bytes, alone and in multi-job launches, eager and in a CUDA graph."""
+    import dataclasses
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.kernel import quantize_scatter_jobs
+
+    results = []
+    for wide in (False, True):
+        jobs, outputs = _qs_jobs(which.split("+"), torch.Generator().manual_seed(11))
+        assert all(job.packed_scales_ok for job in jobs)
+        if not wide:
+            jobs = [dataclasses.replace(job, vec_ok=False) for job in jobs]
+            quantize_scatter_jobs(jobs)
+        elif graph:
+            snapshot = [output.clone() for output in outputs]
+            quantize_scatter_jobs(jobs, packed_scale_stores=True)  # compiled eagerly
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                quantize_scatter_jobs(jobs, packed_scale_stores=True)
+            for output, before in zip(outputs, snapshot):
+                output.copy_(before)
+            g.replay()
+        else:
+            quantize_scatter_jobs(jobs, packed_scale_stores=True)
+        torch.cuda.synchronize()
+        results.append([output.clone() for output in outputs])
+    for index, (plain, widened) in enumerate(zip(*results)):
+        assert torch.equal(plain, widened), f"output {index} differs"
 
 
 @pytest.mark.cpu_only

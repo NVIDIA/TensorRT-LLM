@@ -8,7 +8,7 @@ TRTLLM fp4 path of `modeling.py` (`_Moe`). This file assembles the family's entr
 `ops/moe/cute_dsl_megamoe_nvfp4`; each module's docstring states its contract) and the shared catalog's `cublas_mm`:
 
 * `resolve_megamoe_config` (pure python, runs in the constructor): the deployment facts from the engine's config
-  (EP size, slot count, bucket cap, fused shared expert, combine format). A static placement only: see below.
+  (EP size, slot count, bucket cap, fused shared expert, combine format and the buckets of the NVFP4 combine wire).
 * `build_megamoe` (collective, runs at the start of weight loading, every rank, same order): the EP process group,
   every launch bucket's symmetric regions, the top-k index buffers and the shared expert's MXFP8 buffers. Nothing
   collective happens in a forward or a CUDA-graph capture.
@@ -20,6 +20,11 @@ TRTLLM fp4 path of `modeling.py` (`_Moe`). This file assembles the family's entr
 * `prime`: every bucket's kernel is compiled and fenced once at build time with zero live rows (what the engine's
   `_prime_ladder` does at its first launch), so no first launch lands inside a graph capture or a serving step.
 
+Combine: BF16. With `moe_config.use_low_precision_moe_combine` on SM107 (DeepSeek-V4.1-Flash at EP16, 384 or 400
+slots, a ladder with the 1024-row bucket; routing refuses it elsewhere) the 1024-row bucket alone takes the NVFP4
+combine wire, bound at load for its workspace, priming, capture and replay alike; every other bucket stays BF16.
+On SM107 the 1024-row bucket's generation-phase launches (BF16 combine) run two epilogue warpgroups: the same bits.
+
 Placement: every layer starts from the placement the engine starts from (`initial_global_assignments` of the layer
 when configured, else the default: rank `r` holds `num_slots // ep` consecutive experts from `r * E // ep`, wrapping;
 with extra slots a replicated cover whose copies the slot table spreads a hot expert's rows over). With
@@ -28,6 +33,12 @@ MoE layers do (`ops/moe/megamoe_placement`): the routing launch counts the picks
 step boundaries (moving the per-slot tensors in place) and the layer rewrites its slot table in place. The outputs are
 the same function under any placement; only the rank balance changes. The online and the per-layer dynamic balancers
 are not implemented: routing declines them (`limits.dep_refused`).
+
+Weight scale codes (SM107): when every bucket of the ladder runs the generation-phase kernel and every rank's routed
+weight scales are pair-equal powers of two (an MXFP4-derived checkpoint), each layer keeps them as 4-bit exponent
+codes with the base exponent folded into its alphas (`ops/moe/megamoe_scale_codes`), decided once at load for every
+launch; the result is the same bits as with the plain scales. The codes are per-slot state the warmup placement moves
+with their slot.
 """
 
 from dataclasses import dataclass
@@ -60,6 +71,16 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_expert_
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_placement import (
     megamoe_placement_register,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_polled_reduce import (
+    MegaMoePolledRows,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_scale_codes import (
+    encode as encode_scale_codes,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_scale_codes import (
+    fold_base,
+    unblock_scales,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_shared_expert import (
     megamoe_shared_activation_buffers,
 )
@@ -74,11 +95,15 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.megamoe_workspa
     megamoe_token_buckets,
     megamoe_topk_idx_buffer,
 )
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
+
+from ..limits import MEGAMOE_NVFP4_WIRE_BUCKET
 
 BACKEND = "MEGAMOE_CUTEDSL"
 _SF_VEC = 16  # NVFP4 activation scale group
-_SM_VERSION = 103
+# Two epilogue warpgroups at this bucket only: its launches end in the FC2 epilogues' combine push.
+_TWO_EPILOGUE_WARPGROUP_BUCKET = 1024
 
 
 @dataclass(frozen=True)
@@ -99,13 +124,16 @@ class MegaMoeConfig:
     initial_assignments: Optional[
         Dict[int, List[int]]
     ]  # layer -> slot -> expert, when the config carries them
+    wire_buckets: frozenset = (
+        frozenset()
+    )  # buckets that take the NVFP4 combine wire (SM107, see the module doc)
 
     @property
     def local_slots(self) -> int:
         return self.num_slots // self.ep_size
 
 
-def resolve_megamoe_config(model_config, cfg) -> Optional[MegaMoeConfig]:
+def resolve_megamoe_config(model_config, cfg, *, sm_version: int = 103) -> Optional[MegaMoeConfig]:
     """The MegaMoE deployment of this engine, or None when the backend is not `MEGAMOE_CUTEDSL`.
 
     Raises `NoTarget` (on every rank alike, so `modeling_v2: auto` falls back to the built-in model) for a layout the
@@ -143,7 +171,7 @@ def resolve_megamoe_config(model_config, cfg) -> Optional[MegaMoeConfig]:
             "this target implements "
             f"the static placement and the warmup placement (warmup_placement), not the online balancer"
         )
-    combine = megamoe_combine_format(model_config, cfg)
+    combine = megamoe_combine_format(model_config, cfg, sm_version=sm_version)
     hidden, inter = cfg.hidden_size, cfg.moe_intermediate_size
     fused = bool(getattr(model_config, "megamoe_fuse_shared_expert", False))
     if fused and combine != "bf16":
@@ -176,6 +204,10 @@ def resolve_megamoe_config(model_config, cfg) -> Optional[MegaMoeConfig]:
     if engine_cap > 0:
         cap = min(cap, engine_cap) if cap > 0 else engine_cap
     initial = getattr(balancer, "initial_global_assignments", None)
+    wire_buckets = frozenset()
+    if model_config.use_low_precision_moe_combine and sm_version == 107:
+        # where the wire does not apply the target refuses the request (`limits._megamoe_refused`)
+        wire_buckets = frozenset({MEGAMOE_NVFP4_WIRE_BUCKET})
     return MegaMoeConfig(
         ep_size=ep,
         ep_rank=mapping.moe_ep_rank,
@@ -189,6 +221,7 @@ def resolve_megamoe_config(model_config, cfg) -> Optional[MegaMoeConfig]:
         fused_shared=fused,
         max_tokens=cap,
         initial_assignments={int(k): list(v) for k, v in initial.items()} if initial else None,
+        wire_buckets=wire_buckets,
     )
 
 
@@ -213,11 +246,24 @@ class MegaMoeBuild:
     def __init__(self, mc: MegaMoeConfig, mapping, device):
         self.mc = mc
         pg = megamoe_ep_process_group(mapping)
-        self.buckets = megamoe_token_buckets(mc.max_tokens, _SM_VERSION)
+        self.buckets = megamoe_token_buckets(mc.max_tokens, get_sm_version())
+        # Every launch takes the weight scale codes, or none does: all buckets must run the generation-phase kernel.
+        self.scale_codes = False
+        if get_sm_version() == 107:
+            from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+                megamoe_weight_scale_codes_supported,
+            )
+
+            shape = (mc.hidden, mc.inter, mc.top_k)
+            self.scale_codes = all(
+                megamoe_weight_scale_codes_supported(b, shape) for b in self.buckets
+            )
         self.regions, self.idx, self.x8 = {}, {}, {}
+        # The generation-phase kernel's buckets: there a launch may leave its polled top-k reduce to the caller.
+        self.genphase_buckets: set = set()
         # Collective and ordered: every rank walks the same buckets in the same order.
         for b in self.buckets:
-            shared_bytes, _ = megamoe_shared_workspace_bytes(
+            shared_bytes, genphase = megamoe_shared_workspace_bytes(
                 world_size=mc.ep_size,
                 num_topk=mc.top_k,
                 num_experts_per_rank=mc.local_slots,
@@ -226,7 +272,10 @@ class MegaMoeBuild:
                 max_tokens_per_rank=b,
                 gate_up_clamp=mc.clamp,
                 combine_format=mc.combine_format,
+                fc2_wire_nvfp4=b in mc.wire_buckets,
             )
+            if genphase and get_sm_version() == 107:
+                self.genphase_buckets.add(b)
             self.regions[b] = megamoe_symm_regions(
                 process_group=pg,
                 world_size=mc.ep_size,
@@ -240,11 +289,24 @@ class MegaMoeBuild:
             self.idx[b] = megamoe_topk_idx_buffer(b, mc.top_k, device)
             if mc.fused_shared:
                 self.x8[b] = megamoe_shared_activation_buffers(b, mc.hidden, device)
+        # The NVFP4 combine wire's store and a fused shared expert's epilogue run on one epilogue warpgroup.
+        self.two_epilogue_warpgroup_buckets = frozenset(
+            b
+            for b in self.genphase_buckets
+            if b == _TWO_EPILOGUE_WARPGROUP_BUCKET
+            and b not in mc.wire_buckets
+            and not mc.fused_shared
+        )
         logger.info(
             f"modeling_v2 deepseek_v41: MegaMoE built: ep={mc.ep_size} slots={mc.num_slots} "
             f"({mc.local_slots}/rank) buckets={self.buckets} combine={mc.combine_format} "
-            f"fused_shared={mc.fused_shared}"
+            f"fused_shared={mc.fused_shared} scale_codes={self.scale_codes} "
+            f"nvfp4_wire_buckets={sorted(mc.wire_buckets)} "
+            f"two_epilogue_warpgroup_buckets={sorted(self.two_epilogue_warpgroup_buckets)}"
         )
+        # The NVFP4 wire's dispatch proof: bucket -> layers that launched it (host-only; filled at warmup / capture).
+        self.wire_launched: Dict[int, set] = {b: set() for b in mc.wire_buckets}
+        self.num_layers = 0
 
 
 class _MegaMoe(nn.Module):
@@ -268,6 +330,7 @@ class _MegaMoe(nn.Module):
         self.register_parameter("gate_bias_vl", None)
         self.build: Optional[MegaMoeBuild] = None
         self.shared_pack: Optional[dict] = None
+        self.scale_codes = False  # set at load (set_experts) when the codes serve every launch
         # The engine's warmup placement (when configured) learns this layer: registered in layer order on every rank.
         self.placement = megamoe_placement_register(
             self,
@@ -303,6 +366,35 @@ class _MegaMoe(nn.Module):
             megamoe_slot_table(self.assignments, self.mc.num_experts, self.mc.ep_rank, device),
             persistent=False,
         )
+        self.scale_codes = False
+        if self.build is not None and self.build.scale_codes:
+            codes = self._encode_scale_codes()
+            if codes is not None:
+                # per-slot state like the scales they encode (megamoe_placement.SLOT_NAMES)
+                for name, t in codes.items():
+                    self.register_buffer(f"codes_{name}", t, persistent=False)
+                self.scale_codes = True
+
+    def _encode_scale_codes(self) -> Optional[Dict[str, torch.Tensor]]:
+        """The routed weights' scales as 4-bit exponent codes with their folded alphas, or None unless every rank's
+        scales are representable (a collective: every rank calls it for every layer, in layer order)."""
+        import torch.distributed as dist
+
+        mc = self.mc
+        fc1 = encode_scale_codes(unblock_scales(self.fc1_sf, 2 * mc.inter, mc.hidden // _SF_VEC))
+        fc2 = encode_scale_codes(unblock_scales(self.fc2_sf, mc.hidden, mc.inter // _SF_VEC))
+        codes = None
+        if fc1 is not None and fc2 is not None:
+            codes = dict(
+                fc1=fc1[0].contiguous(),
+                fc2=fc2[0].contiguous(),
+                fc1_alpha=fold_base(self.fc1_alpha, fc1[1]).contiguous(),
+                fc2_alpha=fold_base(self.fc2_alpha, fc2[1]).contiguous(),
+            )
+        ok = torch.tensor([0 if codes is None else 1], dtype=torch.int32, device=self.fc1_sf.device)
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        return codes if int(ok.item()) else None
 
     def set_shared(self, pack: dict) -> None:
         for name in ("fc1_weight", "fc1_weight_sf", "fc2_weight", "fc2_weight_sf"):
@@ -328,17 +420,30 @@ class _MegaMoe(nn.Module):
         x: torch.Tensor,
         all_rank_num_tokens: Sequence[int],
         image: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """x [n, H] bf16 -> [n, H] bf16 (routed experts, plus the shared expert when fused)."""
+        polled: bool = False,
+    ):
+        """x [n, H] bf16 -> [n, H] bf16 (routed experts, plus the shared expert when fused); `polled` (SM107
+        generation-phase buckets): the unreduced `MegaMoePolledRows` for the consumer to reduce and clear."""
         assert all_rank_num_tokens is not None, (
             "MegaMoE picks its launch bucket from every rank's row count"
         )
         bucket = megamoe_pick_bucket(self.build.buckets, max(int(c) for c in all_rank_num_tokens))
-        return self.run(x, bucket, image)
+        polled = bool(
+            polled
+            and x.shape[0] > 0
+            and self.shared_pack is None
+            and bucket in self.build.genphase_buckets
+            and bucket not in self.mc.wire_buckets
+        )
+        return self.run(x, bucket, image, polled=polled)
 
     def run(
-        self, x: torch.Tensor, bucket: int, image: Optional[torch.Tensor] = None
-    ) -> torch.Tensor:
+        self,
+        x: torch.Tensor,
+        bucket: int,
+        image: Optional[torch.Tensor] = None,
+        polled: bool = False,
+    ):
         mc, bd = self.mc, self.build
         n, hidden, dev = x.shape[0], mc.hidden, x.device
         r = bd.regions[bucket]
@@ -347,7 +452,7 @@ class _MegaMoe(nn.Module):
             # One launch routes, quantizes (NVFP4, and MXFP8 for the fused shared expert) and writes the bucket's inputs
             # (expert slots, weights, activation rows); rows past `n` get slot -1 and weight 0.
             x = x.contiguous()
-            # fp32 K-chunk partials (one launch) at 65..1280 rows, which the route launch sums as it loads them
+            # fp32 K-chunk partials at 65..1280 rows; each route launch below is a PDL dependent that waits first
             logits = dsv4_router_logits(x, self.gate_weight, partials=True)
             counters = None if self.placement is None else self.placement.counters()
             replicas = self.table.numel() > mc.num_experts
@@ -380,7 +485,7 @@ class _MegaMoe(nn.Module):
                     self.cfg.routed_scaling_factor, torch.float32,
                     staged=(bd.idx[bucket], r.topk_weights, r.activation, r.activation_sf),
                     slot_of_expert=self.table, replicas=replicas,
-                    mxfp8=None, counters=img_counters,
+                    mxfp8=None, counters=img_counters, pdl=True,
                 )  # fmt: skip
                 image_slots = bd.idx[bucket][:n].clone()
                 image_weights = r.topk_weights[:n].clone()
@@ -389,7 +494,7 @@ class _MegaMoe(nn.Module):
                     self.cfg.routed_scaling_factor, torch.float32,
                     staged=(bd.idx[bucket], r.topk_weights, r.activation, r.activation_sf),
                     slot_of_expert=self.table, replicas=replicas,
-                    mxfp8=bd.x8[bucket] if fused else None, counters=txt_counters,
+                    mxfp8=bd.x8[bucket] if fused else None, counters=txt_counters, pdl=True,
                 )  # fmt: skip
                 image_rows_select(
                     bd.idx[bucket][:n], r.topk_weights[:n], image_slots, image_weights, image
@@ -400,7 +505,7 @@ class _MegaMoe(nn.Module):
                     self.cfg.routed_scaling_factor, torch.float32,
                     staged=(bd.idx[bucket], r.topk_weights, r.activation, r.activation_sf),
                     slot_of_expert=self.table, replicas=replicas,
-                    mxfp8=bd.x8[bucket] if fused else None, counters=counters,
+                    mxfp8=bd.x8[bucket] if fused else None, counters=counters, pdl=True,
                 )  # fmt: skip
         else:  # an idle rank still takes part in every launch
             slots = torch.empty((0, self.topk), dtype=torch.int32, device=dev)
@@ -429,19 +534,54 @@ class _MegaMoe(nn.Module):
                 shared_intermediate_size=self.shared_pack["intermediate_size"],
                 shared_gate_up_clamp=self.shared_pack["gate_up_clamp"],
             )
-        return cute_dsl_megamoe_nvfp4(
+        if self.scale_codes:
+            fc1_alpha, fc2_alpha = self.codes_fc1_alpha, self.codes_fc2_alpha
+            shared.update(fc1_scale_codes=self.codes_fc1, fc2_scale_codes=self.codes_fc2)
+        else:
+            fc1_alpha, fc2_alpha = self.fc1_alpha, self.fc2_alpha
+        if bucket in mc.wire_buckets:
+            shared.update(fc2_wire_nvfp4=True)
+            _note_wire_launch(bd, self.layer_idx, bucket, mc.ep_rank)
+        if bucket in bd.two_epilogue_warpgroup_buckets:
+            shared.update(epilogue_warpgroups=2)
+        if polled:
+            shared.update(topk_reduce=False)
+        out = cute_dsl_megamoe_nvfp4(
             r.activation, r.activation_sf, bd.idx[bucket], r.topk_weights,
             self.fc1, self.fc1_sf, self.fc2, self.fc2_sf,
-            self.fc1_alpha, self.fc2_alpha, self.fc1_norm_const,
+            fc1_alpha, fc2_alpha, self.fc1_norm_const,
             r.shared_workspace, r.peer_offsets,
             world_size=mc.ep_size, local_rank=mc.ep_rank, max_tokens_per_rank=bucket, num_tokens=n,
             gate_up_clamp=mc.clamp, combine_format=mc.combine_format, **shared,
         )  # fmt: skip
+        if not polled:
+            return out
+        from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+            megamoe_unreduced_views,
+        )
+
+        cells, _ = megamoe_unreduced_views(r.shared_workspace)
+        return MegaMoePolledRows(cells[:n], bd.idx[bucket][:n], mc.num_slots, out)
+
+
+def _note_wire_launch(build: MegaMoeBuild, layer_idx: int, bucket: int, rank: int) -> None:
+    """Host-side record of the NVFP4 wire's launches (warmup / capture: a replayed graph runs no Python); one line once
+    every MoE layer of this rank has launched the wire at the bucket."""
+    seen = build.wire_launched.get(bucket)
+    if seen is None or len(seen) >= build.num_layers:
+        return
+    seen.add(layer_idx)
+    if len(seen) == build.num_layers:
+        logger.info(
+            f"modeling_v2 deepseek_v41: rank {rank} bucket {bucket}: {len(seen)}/{build.num_layers} MegaMoE layers "
+            "launched the NVFP4 combine wire"
+        )
 
 
 def attach_build(core) -> None:
     """Collective, first thing in weight loading: build the shared state and hand it to every layer."""
     build = MegaMoeBuild(core.mega_cfg, core.mapping, torch.device("cuda"))
+    build.num_layers = len(core.layers)
     core.mega_build = build
     for layer in core.layers:
         layer.moe.build = build

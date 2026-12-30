@@ -688,7 +688,7 @@ class _Attention(nn.Module):
                 publish_done=self._cand_event if side is not None else None,
                 mask_unmapped=not self.uses_cands,  # as the engine: unallocated pages masked before the top-k
                 cand_decode_topk=True,
-                # the built-in attention-TP selection chain (#22366): the DeepGEMM-masked page table (no mask launch)
+                # the built-in attention-TP selection chain: the DeepGEMM-masked page table (no mask launch)
                 # and the per-row cluster GVR that also finalizes the selection
                 tp_chain=self.tp > 1,
                 masked_blocks=None if self.uses_cands else ctx.cache.get(("masked", o)),

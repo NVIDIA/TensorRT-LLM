@@ -356,3 +356,42 @@ def test_fused_dspark_rmsnorm_rope_rejects_missing_weight() -> None:
     x, _, freqs = _make_inputs(2, 5, 512, 64, 1, seed=12)
     with pytest.raises(ValueError, match="needs a weight when apply_weight is set"):
         cute_dsl_dspark_rmsnorm_rope(x, None, freqs, 1, 64, 1e-6, True, True, False)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() != 107 or not IS_CUTLASS_DSL_AVAILABLE,
+    reason="the SM107 NVRTC draft-block kernel against the CuTe DSL op",
+)
+@pytest.mark.parametrize("block", [1, 5, 8])
+def test_sm107_draft_block_matches_the_cute_op(block):
+    """The attention-TP draft's SM107 draft-block RMSNorm + RoPE: the CuTe DSL op's rows within one BF16 rounding (its
+    sum of squares runs in another order), zero padding rows, the same bits eagerly and replayed from a CUDA graph."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.dspark.rmsnorm_rope_fused_sm107 import (
+        dspark_draft_block_sm107,
+    )
+    from tensorrt_llm._torch.custom_ops.dspark_rmsnorm_rope_custom_op import (
+        cute_dsl_dspark_rmsnorm_rope_draft_block,
+    )
+
+    g = 3
+    torch.manual_seed(block)
+    x = (torch.randn(g, block, 512, device="cuda") * 3).bfloat16()
+    weight = (1 + 0.1 * torch.randn(512, device="cuda")).bfloat16()
+    angle = torch.rand(g * block, 32, device="cuda") * 6.283
+    freqs = torch.stack([angle.cos(), angle.sin()], dim=-1).contiguous()
+    got = dspark_draft_block_sm107(x, weight, freqs, 1e-6)
+    want = cute_dsl_dspark_rmsnorm_rope_draft_block(x, weight, freqs, 1e-6)
+    assert got is not None and got.shape == want.shape == (g, 8, 512)
+    assert torch.count_nonzero(got[:, block:]) == 0
+    ga = got[:, :block].contiguous().view(torch.int16).to(torch.int32)
+    wa = want[:, :block].contiguous().view(torch.int16).to(torch.int32)
+    # the monotone integer order of BF16 bit patterns: neighbours differ by one
+    ga = torch.where(ga < 0, -32768 - ga, ga)
+    wa = torch.where(wa < 0, -32768 - wa, wa)
+    assert int((ga - wa).abs().max()) <= 1
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = dspark_draft_block_sm107(x, weight, freqs, 1e-6)
+    x.copy_((torch.randn_like(x.float()) * 3).bfloat16())
+    graph.replay()
+    assert torch.equal(captured, dspark_draft_block_sm107(x, weight, freqs, 1e-6))

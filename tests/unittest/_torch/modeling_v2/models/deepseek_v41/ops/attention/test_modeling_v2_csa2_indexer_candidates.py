@@ -76,7 +76,11 @@ def test_publish_certified_cells(cell, certifying):  # noqa: F811
     s = cell.spec
     c = _setup(s)
     args = (c["logits"], c["table"], c["rid"], s["ratio"], c["c_len"], s["block"], s["blocks"])
-    positions, ids, counts = publish_candidates(*args)
+    kw = dict(decode_topk=s.get("decode_topk", False), deterministic=s.get("deterministic", False))
+    positions, ids, counts = publish_candidates(*args, **kw)
+    if kw["deterministic"]:  # the TP replicas' build publishes the same bits on every call
+        for a, b in zip((positions, ids, counts), publish_candidates(*args, **kw)):
+            assert torch.equal(a, b)
     mask = publish_candidates.reference(*args)
     n, width = mask.shape
     assert positions.dtype == ids.dtype == counts.dtype == torch.int32
@@ -102,13 +106,18 @@ def test_consume_certified_cells(cell, certifying):  # noqa: F811
     certifying(consume_candidates)
     s = cell.spec
     c = _setup(s)
+    det = dict(deterministic=True) if s.get("deterministic") else {}
     cand = publish_candidates(
-        c["logits"], c["table"], c["rid"], s["ratio"], c["c_len"], s["block"], s["blocks"]
+        c["logits"], c["table"], c["rid"], s["ratio"], c["c_len"], s["block"], s["blocks"], **det
     )
     q2 = _qdq(torch.randn_like(c["q"].float()).bfloat16())
     topk = s.get("topk", TOPK)
     args = (q2, c["w"], c["rid"], c["pool"], c["table"], s["ratio"], topk, cand, c["c_len"])
-    got = consume_candidates(*args)
+    got = consume_candidates(*args, **det)
+    if det:  # the TP replicas' build: the same picks on every call, in the one-launch and the two-launch form
+        assert torch.equal(got, consume_candidates(*args, **det))
+        two = consume_candidates(*args, fused=False, **det)
+        assert torch.equal(two, consume_candidates(*args, fused=False, **det))
     ref = consume_candidates.reference(*args)
     assert got.dtype == torch.int32 and got.shape == ref.shape
     with true_fp32_matmul():

@@ -61,14 +61,14 @@ Everything behind the wire sees slots only.
 """
 
 import dataclasses
-from typing import ClassVar, Optional, Tuple
+from typing import ClassVar, Optional
 
 import cuda.bindings.driver as cuda
-
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils
 from cutlass import pipeline
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.typing import AddressSpace
 from cutlass.cutlass_dsl import Int32, Int64, T
 from cutlass.utils.blockscaled_layout import tile_atom_to_shape_SF
@@ -83,6 +83,7 @@ from .....helpers.iket_compat import iket
 from .....helpers.ptx_helpers import (
     cp_async_bulk_s2g,
     exit,
+    nanosleep,
     red_add_relaxed_sys_s32,
     red_async_add_release_gpu_s32,
     tma_load_1d,
@@ -90,9 +91,14 @@ from .....helpers.ptx_helpers import (
 from .....helpers.smem_workspace import SmemWorkspace
 from .....helpers.utils import ceil_div, padded_expert_rows, round_up
 from .....quant_def import QuantKind
-
-from cutlass._mlir.dialects import llvm
 from .genphase_tail import GenphaseTail
+
+# sort_local_bases: SMEM tables of the sort CTAs that compute their own segment bases (_sort_local_segment_bases).
+_SLB_COUNTS = "genphase.token_comm.smem.slb_counts"
+_SLB_TOTALS = "genphase.token_comm.smem.slb_totals"
+_SLB_SLOT_LOAD = "genphase.token_comm.smem.slb_slot_load"
+_SLB_SLOT_EXPERT = "genphase.token_comm.smem.slb_slot_expert"
+_SLB_DATA_BASE = "genphase.token_comm.smem.slb_data_base"
 
 
 @cute.jit
@@ -215,6 +221,23 @@ def _warp_inclusive_sum(value: Int32, lane_idx: Int32) -> Int32:
     return inclusive
 
 
+# Scale-factor pusher CTAs: LL-word builds keep 8; plain-SF builds use more, as 8 pushers serialize the plane's rounds.
+SF_PUSHER_CTAS_LL = 8
+SF_PUSHER_CTAS_PLAIN = 24
+
+
+def sf_pusher_cta_count(sf_plain_transport: bool, ll_sf_pusher_ctas: Optional[int] = None) -> int:
+    """Scale-factor pusher CTAs of a build: 24 when the SFs travel as one plain plane, else ``ll_sf_pusher_ctas``
+    (default 8)."""
+    if sf_plain_transport:
+        return SF_PUSHER_CTAS_PLAIN
+    if ll_sf_pusher_ctas is None:
+        return SF_PUSHER_CTAS_LL
+    if not 0 < int(ll_sf_pusher_ctas) <= 64:
+        raise ValueError(f"sf_pusher_ctas must be in 1..64, got {ll_sf_pusher_ctas}.")
+    return int(ll_sf_pusher_ctas)
+
+
 @dataclasses.dataclass(frozen=True)
 class GenphaseTokenCommArgs:
     """Caller-owned tensors the communication kernel reads.
@@ -242,12 +265,15 @@ class GenphaseTokenCommArgs:
 class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     """One-round-trip token dispatch for generation-phase MegaMoE.
 
-    Owns a standalone kernel launch. ``griddepcontrol_launch_dependents`` fires at
-    entry so the dependent main kernel becomes eligible immediately and streams
-    weights while the payload is still in flight; the two kernels are expected to
-    be co-resident, which the host must budget SMs for.
+    Owns a standalone kernel launch, a programmatic dependent of the kernel before it
+    (the routing launch). ``griddepcontrol_launch_dependents`` fires at entry, once
+    that kernel is complete, so the dependent main kernel becomes eligible
+    immediately and streams weights while the payload is still in flight; the two
+    kernels are expected to be co-resident, which the host must budget SMs for.
     """
 
+    # The launch overlaps the previous kernel's end; the kernel waits for it before any global access.
+    programmatic_launch: ClassVar[bool] = True
     threads_per_cta: ClassVar[int] = 256
     # Route rounds whose LL words one sort thread loads before testing any tag
     # (bounds the registers the batched poll holds for very large route planes).
@@ -319,7 +345,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     # [0] calls of this kernel completed, [1] CTA arrivals of the running one. Each call waits at
     # entry until the main kernel's tail of the previous call has run (epoch == [0]).
     call_sync_region: ClassVar[str] = "genphase.token_comm.call_sync"
-    # Data-pusher CTAs whose bulk writes have completed; the single publisher waits for all.
+    # Data-pusher CTAs whose bulk writes have completed; the peers are flagged once all have.
     pushers_done_region: ClassVar[str] = "genphase.token_comm.pushers_done"
 
     # SMEM regions, grouped into mutually exclusive role lifetimes.
@@ -344,6 +370,8 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     # Above this max_tokens_per_rank the start prefetch cost more than it saved (A/B: t32 +1.2%, t128 +0.9%, t512
     # -1.7%), so the pinning (and the FC12 start prefetch, which follows `pins_experts`) is off there.
     pin_max_tokens_per_rank: ClassVar[int] = 128
+    # The largest max_tokens_per_rank the token comm serves (16-bit route offsets); the tactic table picks the kernel.
+    max_tokens_per_rank_limit: ClassVar[int] = 4096
 
     @property
     def pins_experts(self) -> int:
@@ -406,6 +434,12 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             "refine_output_stages": int,
             "smem_limit_bytes": OptionalRequirement(int),
             "sf_plain_transport": OptionalRequirement(bool),
+            # LL-word builds' SF pusher CTAs (sf_pusher_cta_count); the launching kernel sizes its grid the same.
+            "sf_pusher_ctas": OptionalRequirement(int),
+            # Sort CTAs derive their segment bases from the count words, not the helper's prefix tables.
+            "sort_local_bases": OptionalRequirement(bool),
+            # The last data pusher to finish flags the peers itself (never-reset ready counters only).
+            "last_pusher_publishes": OptionalRequirement(bool),
             # > 0: the caller's ids are this many experts' ids, mapped to slots (and counted) on the sending rank by
             # the adaptive route (communication/nvlink_domain/adaptive_route.py). 0 (the default) reads them as slot ids.
             "adaptive_route_experts": OptionalRequirement(int),
@@ -425,9 +459,18 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         self.quant_kind = QuantKind(problem_desc["quant_kind"])
         self.topk_index_dtype = problem_desc["topk_index_dtype"]
         self.apply_topk_at_fc1 = problem_desc["apply_topk_at_fc1"]
+        # the sort CTAs' own segment bases need the in-warp load ranking (<= 32 buckets); before the SMEM plan
+        self.sort_local_bases = (
+            bool(impl_desc.get("sort_local_bases", False))
+            and round_up(self.expert_count // self.world_size, 4) <= 32
+            and not impl_desc.get("adaptive_route_experts", 0)
+        )
 
         self.token_padding_block = impl_desc["token_padding_block"]
         self.sf_padding_block = impl_desc["sf_padding_block"]
+        # Scale factors as a flag-gated bulk-copied plane instead of tagged LL words (wide SF rows, many tokens).
+        self.sf_plain_transport = impl_desc.get("sf_plain_transport", False)
+        self.sf_pusher_cta_count = sf_pusher_cta_count(self.sf_plain_transport, impl_desc.get("sf_pusher_ctas"))
         self.pusher_cta_count = impl_desc["pusher_cta_count"]
         if self.pusher_cta_count <= self.sf_pusher_cta_count:
             # The first sf_pusher_cta_count pushers carry the scale factors; at least one more pushes data.
@@ -435,13 +478,13 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         self.refine_participant_groups = impl_desc["refine_participant_groups"]
         self.refine_output_stages = impl_desc["refine_output_stages"]
         self.smem_limit_bytes = impl_desc.get("smem_limit_bytes", self.default_smem_limit_bytes)
-        # Scale factors as a bulk-copied plane gated by a flag (the refine then waits for the metadata
-        # and the flag) instead of tagged LL words; faster where the SF rows are wide and the token count high.
-        self.sf_plain_transport = impl_desc.get("sf_plain_transport", False)
         # Standalone-reduce builds: the cross-rank ready counters are never reset (alternating slots, see
         # ``ready_counter_slot``). In-kernel-reduce builds keep the original protocol: the counters are in the
         # tail-reset span and the pushers wait for every rank's done signal (``wait_previous_done``) before adding.
         self.ready_counters_never_reset = not impl_desc.get("reduce_topk_in_kernel", False)
+        self.last_pusher_publishes = bool(impl_desc.get("last_pusher_publishes", False))
+        if self.last_pusher_publishes and not self.ready_counters_never_reset:
+            raise ValueError("last_pusher_publishes needs the standalone reduce's never-reset ready counters.")
 
         self._validate_configuration()
         # The exchange stages the caller's whole top-k plane (and scores) in SMEM next
@@ -509,9 +552,10 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             raise ValueError(f"topk must not exceed expert_count, got {self.topk} and {self.expert_count}.")
         if not 0 <= self.adaptive_route_experts <= self.expert_count:
             raise ValueError("An adaptive route maps at most as many experts as there are slots.")
-        if self.max_tokens_per_rank > 1024:
+        if self.max_tokens_per_rank > self.max_tokens_per_rank_limit:
             raise ValueError(
-                f"Genphase token comm requires max_tokens_per_rank <= 1024, got {self.max_tokens_per_rank}."
+                f"Genphase token comm requires max_tokens_per_rank <= {self.max_tokens_per_rank_limit}, "
+                f"got {self.max_tokens_per_rank}."
             )
         if self.topk_index_dtype not in (cutlass.Int32, cutlass.Int64):
             raise ValueError(f"topk_index_dtype must be Int32 or Int64, got {self.topk_index_dtype}.")
@@ -813,10 +857,9 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     def metadata_ready_target(self) -> int:
         return self.world_size
 
-    # Pusher CTAs that carry only the scale-factor plane. Their system fence then
-    # covers a few hundred KB instead of the whole activation payload, so the SF
-    # flag -- which gates the refine -- lands well before the data flag.
-    sf_pusher_cta_count: ClassVar[int] = 8
+    # Pusher CTAs carrying only the scale-factor plane (sf_pusher_cta_count), so the SF flag that gates the refine lands
+    # before the data flag; set per build in __init__.
+    sf_pusher_cta_count: int
 
     @property
     def data_pusher_cta_count(self) -> int:
@@ -973,7 +1016,12 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
 
     def _register_local_regions(self, workspace: DeviceWorkspace) -> None:
         workspace.register(
-            self.call_sync_region, cutlass.Int32, (2,), buffer_space="local", byte_alignment=16, reset="zero_on_first_allocate"
+            self.call_sync_region,
+            cutlass.Int32,
+            (3,),
+            buffer_space="local",
+            byte_alignment=16,
+            reset="zero_on_first_allocate",
         )
         workspace.register(
             self.expert_sizes_region, cutlass.Int32, (self.experts_per_rank,), buffer_space="local", reset="tail_reset"
@@ -1060,12 +1108,15 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         )
         for region_name in (
             self.sizes_ready_region,
-            self.prefix_ready_region,
             self.metadata_ready_region,
             self.refine_block_total_region,
             self.pushers_done_region,
         ):
             workspace.register(region_name, cutlass.Int32, (1,), buffer_space="local", reset="tail_reset")
+        # Monotonic count (+1 per call) so a refine CTA arriving after the tail still observes its call's count.
+        workspace.register(
+            self.prefix_ready_region, cutlass.Int32, (1,), buffer_space="local", reset="zero_on_first_allocate"
+        )
         # Owned by the helper, not the tail reset: a refine group's last (losing) claim is ordered
         # after nothing the main kernel waits for, so a tail-time reset could race it; the helper
         # zeroes it before publishing prefix_ready, which every claim acquires first. This leaves
@@ -1133,6 +1184,17 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         sort.register_tensor(
             self.sort_warp_totals_region, cutlass.Int32, (self.threads_per_cta // 32,), byte_alignment=16
         )
+        if self.sort_local_bases:
+            # the helper's count matrix and the slot-order tables, private to each sort CTA
+            sort.register_tensor(
+                _SLB_COUNTS,
+                cutlass.Int32,
+                (self.world_size, self.local_expert_bucket_count),
+                stride=(self.local_expert_bucket_count, 1),
+                byte_alignment=16,
+            )
+            for region_name in (_SLB_TOTALS, _SLB_SLOT_LOAD, _SLB_SLOT_EXPERT, _SLB_DATA_BASE):
+                sort.register_tensor(region_name, cutlass.Int32, (self.local_expert_bucket_count,), byte_alignment=16)
 
         helper = overlay.add_lifetime("helper")
         helper.register_tensor(
@@ -1400,6 +1462,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             block=[self.threads_per_cta, 1, 1],
             min_blocks_per_mp=1,
             stream=stream,
+            use_pdl=self.programmatic_launch,
         )
 
     @cute.kernel
@@ -1424,8 +1487,9 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     ) -> None:
         """Dispatch CTA roles.
 
-        The dependent main kernel is released before anything else so its weight
-        streaming overlaps the whole payload transfer.
+        The dependent main kernel is released as soon as the previous kernel and the
+        previous call's tail are complete, so its weight streaming overlaps the whole
+        payload transfer.
 
         Every role takes the launch context explicitly rather than through
         instance attributes: the component is shared by all CTAs, and stashing
@@ -1448,18 +1512,19 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         # Cluster padding: these CTAs hold no role and are counted by no readiness
         # target, so they leave before allocating anything rather than falling
         # through the whole body. The predicate is CTA-uniform and no barrier here
-        # is cluster-scoped, so the cluster peer is unaffected; the dependent grid
-        # was released above.
+        # is cluster-scoped, so the cluster peer is unaffected.
         if linear_cta_idx >= Int32(self.grid_cta_count):
             exit()
 
+        # The dependents released below also read the routes and activation: wait before any global access or release.
+        cute.arch.griddepcontrol_wait()
 
         storage = cutlass.utils.SmemAllocator().allocate(self._smem_workspace.storage_class())
         smem_base = storage.buffer.data_ptr()
 
         device_workspace.assign_device_members(local_workspace, shared_workspace)
         # Order after the previous call's tail before touching anything: the standalone top-k
-        # reduce of the previous call may end (and this plain launch start) before the main
+        # reduce of the previous call may end (and this launch start) before the main
         # kernel's last CTA has reset the tail-reset counters and advanced the epoch. The tail
         # releases the epoch behind a gpu-scope fence, this acquire pairs with it, and every role
         # reads its counters only after the CTA barrier below. The number of calls this kernel
@@ -1468,13 +1533,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         # the time the next MoE call starts, so this normally costs one load. Released dependents
         # come after it, so the main kernel of this call is ordered after that tail too.
         if thread_idx == Int32(0):
-            calls_done = cute.arch.load(device_workspace.ptr(self.call_sync_region), Int32, sem="relaxed", scope="gpu")
-            spin_wait(
-                device_workspace.ptr(GenphaseTail.epoch_region),
-                lambda value: value == calls_done,
-                scope="gpu",
-                sleep_cycles=64,
-            )
+            self._wait_call_turn(device_workspace)
         cute.arch.sync_threads()
         cute.arch.griddepcontrol_launch_dependents()
 
@@ -1529,6 +1588,24 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         device_workspace.remove_device_members()
 
     @cute.jit
+    def _wait_call_turn(self, device_workspace: DeviceWorkspace) -> None:
+        """Order each CTA behind both the previous call's last leaver and its main-kernel tail."""
+        sync = device_workspace.ptr(self.call_sync_region)
+        entry = cute.arch.atomic_add(sync + Int32(2), Int32(1), sem="relaxed", scope="gpu")
+        calls_done = cute.arch.load(sync, Int32, sem="relaxed", scope="gpu")
+        epoch = cute.arch.load(device_workspace.ptr(GenphaseTail.epoch_region), Int32, sem="relaxed", scope="gpu")
+        if (entry & Int32(0xFFFF)) == Int32(self.grid_cta_count - 1):
+            cute.arch.atomic_add(sync + Int32(2), Int32(0x10000 - self.grid_cta_count), sem="relaxed", scope="gpu")
+        call = (entry >> Int32(16)) & Int32(0xFFFF)
+        behind = ((calls_done & Int32(0xFFFF)) - call) | ((epoch & Int32(0xFFFF)) - call)
+        while behind != Int32(0):
+            nanosleep(64)
+            calls_done = cute.arch.load(sync, Int32, sem="relaxed", scope="gpu")
+            epoch = cute.arch.load(device_workspace.ptr(GenphaseTail.epoch_region), Int32, sem="relaxed", scope="gpu")
+            behind = ((calls_done & Int32(0xFFFF)) - call) | ((epoch & Int32(0xFFFF)) - call)
+        cute.arch.fence_acq_rel_gpu()
+
+    @cute.jit
     def _leave(self, device_workspace: DeviceWorkspace, thread_idx: Int32) -> None:
         """Last of the ``grid_cta_count`` role CTAs to leave counts the call complete.
 
@@ -1542,6 +1619,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             if arrived == Int32(self.grid_cta_count - 1):
                 cute.arch.store(sync + Int32(1), Int32(0), sem="relaxed", scope="gpu")
                 calls_done = cute.arch.load(sync, Int32, sem="relaxed", scope="gpu")
+                cute.arch.fence_acq_rel_gpu()
                 cute.arch.store(sync, calls_done + Int32(1), sem="relaxed", scope="gpu")
 
     # ------------------------------------------------------------------
@@ -1733,24 +1811,29 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         for route_round in cutlass.range_constexpr(route_rounds):
             route = Int32(route_round * self.threads_per_cta) + thread_idx
             if route < Int32(self.routes_per_rank):
-                value = Int64(route_words[route_round]) & Int64(0xFFFFFFFF)
+                rw = route_words[route_round]
+                value = Int64(rw) & Int64(0xFFFFFFFF)
                 st_relaxed_sys_b64(index_slab_address + Int64(route) * Int64(8), tag_high | value)
                 if cutlass.const_expr(self.apply_topk_at_fc1):
-                    score_value = Int64(score_bits[route]) & Int64(0xFFFFFFFF)
-                    st_relaxed_sys_b64(score_slab_address + Int64(route) * Int64(8), tag_high | score_value)
+                    if rw != Int32(self.route_word_invalid):
+                        score_value = Int64(score_bits[route]) & Int64(0xFFFFFFFF)
+                        st_relaxed_sys_b64(score_slab_address + Int64(route) * Int64(8), tag_high | score_value)
         cute.arch.sync_threads()
         iket.range_pop()
 
     @cute.jit
-    def _call_tag(self, device_workspace: DeviceWorkspace) -> Int32:
-        """Nonzero per-call LL tag: the kernel tail's epoch (calls completed so far) plus one.
+    def _call_index(self, device_workspace: DeviceWorkspace) -> Int32:
+        """Stable call index ([0] of call_sync), unchanged until this call's last CTA leaves."""
+        return cute.arch.load(device_workspace.ptr(self.call_sync_region), Int32, sem="relaxed", scope="gpu")
 
-        Every rank runs the same sequence of calls, so every rank derives the same tag;
-        the epoch only advances after this call's tail barrier, and the next call reads
-        it after the main kernel has completed.
-        """
-        epoch = cute.arch.load(device_workspace.ptr(GenphaseTail.epoch_region), Int32, sem="relaxed", scope="gpu")
-        tag = epoch + Int32(1)
+    @cute.jit
+    def _call_tag(self, device_workspace: DeviceWorkspace) -> Int32:
+        """Nonzero per-call LL tag derived from the stable call index."""
+        return self._tag_for(self._call_index(device_workspace))
+
+    @cute.jit
+    def _tag_for(self, call_index: Int32) -> Int32:
+        tag = call_index + Int32(1)
         # A zero tag would make a never-written (zero-initialized) word look present. The 32-bit
         # epoch wraps after 2^32 calls (about two weeks of continuous decode), and the call at
         # the wrap needs another nonzero tag. Some inboxes (plain_sf_ll, refine_row_source_ll)
@@ -2076,10 +2159,11 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                     previous_done,
                 )
                 iket.range_pop()
-            if pusher_idx == Int32(0):
-                if warp_idx == Int32(0):
-                    self._publish_payload_once(device_workspace, peer_rank_ptr_mapper, lane_idx)
-                cute.arch.sync_threads()
+            if cutlass.const_expr(not self.last_pusher_publishes):
+                if pusher_idx == Int32(0):
+                    if warp_idx == Int32(0):
+                        self._publish_payload_once(device_workspace, peer_rank_ptr_mapper, lane_idx)
+                    cute.arch.sync_threads()
         else:
             role_warp_count = self.data_pusher_cta_count * self.pusher_warp_count
             data_warp_idx = global_warp_idx - Int32(self.sf_pusher_cta_count * self.pusher_warp_count)
@@ -2114,10 +2198,14 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             # rank, in the publisher, instead of in every data-pusher CTA.
             cute.arch.cp_async_bulk_wait_group(0)
             cute.arch.sync_threads()
-            if thread_idx == Int32(0):
-                cute.arch.atomic_add(
-                    device_workspace.ptr(self.pushers_done_region), Int32(1), sem="release", scope="gpu"
-                )
+            if cutlass.const_expr(self.last_pusher_publishes):
+                if warp_idx == Int32(0):
+                    self._publish_if_last_pusher(device_workspace, peer_rank_ptr_mapper, lane_idx)
+            else:
+                if thread_idx == Int32(0):
+                    cute.arch.atomic_add(
+                        device_workspace.ptr(self.pushers_done_region), Int32(1), sem="release", scope="gpu"
+                    )
 
     @cute.jit
     def _push_sf_ll(
@@ -2139,50 +2227,95 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         the receiver needs neither a fence here nor a flag: these few hundred
         bytes per token no longer wait behind the activation traffic's system
         fence, and the refine is gated by the routing metadata alone.
+
+        The rows load before the first store, so their loads share one round trip, and
+        the loop visits only the ranks in a token's mask, so the code size does not grow
+        with the world size.
         """
         pairs = self.sf_ll_live_pairs
+        rounds = int(ceil_div(self.max_tokens_per_rank, role_warp_count))
         call_tag = self._call_tag(device_workspace)
         tag_high = Int64(call_tag) << Int64(32)
         own_plane_address = self._ll_half_address(device_workspace, self.plain_sf_ll_region, call_tag)
-        values = cute.make_rmem_tensor((self.sf_ll_pairs_per_lane,), cutlass.Int64)
+        values = cute.make_rmem_tensor((rounds, self.sf_ll_pairs_per_lane), cutlass.Int64)
 
-        for token_round in cutlass.range_constexpr(int(ceil_div(self.max_tokens_per_rank, role_warp_count))):
+        for token_round in cutlass.range_constexpr(rounds):
             token = role_warp_idx + Int32(token_round * role_warp_count)
-            any_destination = destination_masks[token_round, 0]
-            for word in cutlass.range_constexpr(1, self.destination_mask_words):
-                any_destination = any_destination | destination_masks[token_round, word]
-
-            if any_destination != cutlass.Uint32(0):
+            for pair_round in cutlass.range_constexpr(self.sf_ll_pairs_per_lane):
+                values[token_round, pair_round] = Int64(0)
+            if self._any_destination(destination_masks, token_round) != cutlass.Uint32(0):
                 # The caller's row stride is the padded one, a multiple of sixteen
                 # bytes, so every word read is aligned: `launch` checks a static
                 # stride, the kernel entry a dynamic one.
                 source_row_address = activation_sf[token, None].iterator.toint()
                 for pair_round in cutlass.range_constexpr(self.sf_ll_pairs_per_lane):
                     pair_idx = Int32(pair_round * 32) + lane_idx
-                    values[pair_round] = Int64(0)
                     if pair_idx < Int32(pairs):
-                        values[pair_round] = cute.arch.load(
+                        values[token_round, pair_round] = cute.arch.load(
                             cute.make_ptr(
                                 Int64, source_row_address + Int64(pair_idx) * Int64(8), AddressSpace.gmem, assumed_align=8
                             ),
                             Int64,
                         )
-                row_address = own_plane_address + Int64(local_rank * Int32(self.max_tokens_per_rank) + token) * Int64(
-                    self.sf_ll_row_words * 8
-                )
-                for destination_rank in cutlass.range_constexpr(self.world_size):
-                    mask_word = destination_rank // 32
-                    peer_bit = cutlass.Uint32(1 << (destination_rank % 32))
-                    if (destination_masks[token_round, mask_word] & peer_bit) != cutlass.Uint32(0):
-                        peer_row_address = peer_rank_ptr_mapper.map(row_address, Int32(destination_rank), Int64(0))
-                        for pair_round in cutlass.range_constexpr(self.sf_ll_pairs_per_lane):
-                            pair_idx = Int32(pair_round * 32) + lane_idx
-                            if pair_idx < Int32(pairs):
-                                st_relaxed_sys_v2_b64(
-                                    peer_row_address + Int64(pair_idx) * Int64(16),
-                                    tag_high | (values[pair_round] & Int64(0xFFFFFFFF)),
-                                    tag_high | ((values[pair_round] >> Int64(32)) & Int64(0xFFFFFFFF)),
-                                )
+
+        for token_round in cutlass.range_constexpr(rounds):
+            token = role_warp_idx + Int32(token_round * role_warp_count)
+            row_address = own_plane_address + Int64(local_rank * Int32(self.max_tokens_per_rank) + token) * Int64(
+                self.sf_ll_row_words * 8
+            )
+            for mask_word in cutlass.range_constexpr(self.destination_mask_words):
+                pending = Int32(destination_masks[token_round, mask_word])
+                while pending != Int32(0):
+                    lowest = pending & (Int32(0) - pending)
+                    destination_rank = Int32(mask_word * 32) + Int32(cute.arch.popc(lowest - Int32(1)))
+                    pending = pending ^ lowest
+                    peer_row_address = peer_rank_ptr_mapper.map(row_address, destination_rank, Int64(0))
+                    for pair_round in cutlass.range_constexpr(self.sf_ll_pairs_per_lane):
+                        pair_idx = Int32(pair_round * 32) + lane_idx
+                        if pair_idx < Int32(pairs):
+                            st_relaxed_sys_v2_b64(
+                                peer_row_address + Int64(pair_idx) * Int64(16),
+                                tag_high | (values[token_round, pair_round] & Int64(0xFFFFFFFF)),
+                                tag_high | ((values[token_round, pair_round] >> Int64(32)) & Int64(0xFFFFFFFF)),
+                            )
+
+    @cute.jit
+    def _any_destination(self, destination_masks: cute.Tensor, token_round: int) -> cutlass.Uint32:
+        """Nonzero when the token of ``token_round`` goes to at least one rank."""
+        any_destination = destination_masks[token_round, 0]
+        for word in cutlass.range_constexpr(1, self.destination_mask_words):
+            any_destination = any_destination | destination_masks[token_round, word]
+        return any_destination
+
+    @cute.jit
+    def _send_row(
+        self,
+        peer_rank_ptr_mapper: SymmetricBufferDevice,
+        destination_masks: cute.Tensor,
+        token_round: int,
+        destination_address: Int64,
+        element_type: type,
+        source: cute.Pointer,
+        row_bytes: int,
+    ) -> None:
+        """Bulk-copy one staged row to every rank set in its token's destination mask."""
+        for mask_word in cutlass.range_constexpr(self.destination_mask_words):
+            pending = Int32(destination_masks[token_round, mask_word])
+            while pending != Int32(0):
+                lowest = pending & (Int32(0) - pending)
+                destination_rank = Int32(mask_word * 32) + Int32(cute.arch.popc(lowest - Int32(1)))
+                pending = pending ^ lowest
+                with cute.arch.elect_one():
+                    cp_async_bulk_s2g(
+                        cute.make_ptr(
+                            element_type,
+                            peer_rank_ptr_mapper.map(destination_address, destination_rank, Int64(0)),
+                            AddressSpace.gmem,
+                            assumed_align=16,
+                        ),
+                        source,
+                        Int32(row_bytes),
+                    )
 
     @cute.jit
     def _preload_first_row(
@@ -2247,13 +2380,9 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
 
         for token_round in cutlass.range_constexpr(int(ceil_div(self.max_tokens_per_rank, role_warp_count))):
             token = global_warp_idx + Int32(token_round * role_warp_count)
-            any_destination = destination_masks[token_round, 0]
-            for word in cutlass.range_constexpr(1, self.destination_mask_words):
-                any_destination = any_destination | destination_masks[token_round, word]
-
             # Round 0's row was preloaded by `_preload_first_row` for every in-range
             # token, so that round consumes its slot whatever the destinations.
-            uses_slot = any_destination != cutlass.Uint32(0)
+            uses_slot = self._any_destination(destination_masks, token_round) != cutlass.Uint32(0)
             if cutlass.const_expr(token_round == 0):
                 uses_slot = token < Int32(self.max_tokens_per_rank)
             if uses_slot:
@@ -2271,23 +2400,15 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                 iket.range_pop()
 
                 iket.range_push("pusher.out_of_smem")
-                for destination_rank in cutlass.range_constexpr(self.world_size):
-                    mask_word = destination_rank // 32
-                    peer_bit = cutlass.Uint32(1 << (destination_rank % 32))
-                    peer_offset = peer_rank_ptr_mapper.map(Int64(0), Int32(destination_rank), Int64(0))
-                    destination_row = destination_plane[local_rank, token, None]
-                    if (destination_masks[token_round, mask_word] & peer_bit) != cutlass.Uint32(0):
-                        with cute.arch.elect_one():
-                            cp_async_bulk_s2g(
-                                cute.make_ptr(
-                                    destination_plane.element_type,
-                                    destination_row.iterator.toint() + peer_offset,
-                                    AddressSpace.gmem,
-                                    assumed_align=16,
-                                ),
-                                slot_stage.iterator,
-                                Int32(row_bytes),
-                            )
+                self._send_row(
+                    peer_rank_ptr_mapper,
+                    destination_masks,
+                    token_round,
+                    destination_plane[local_rank, token, None].iterator.toint(),
+                    destination_plane.element_type,
+                    slot_stage.iterator,
+                    row_bytes,
+                )
                 cute.arch.cp_async_bulk_commit_group()
                 stage_state.advance()
                 iket.range_pop()
@@ -2324,7 +2445,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             # them for the previous call before this call's increments land.
             epoch = Int32(0)
             if cutlass.const_expr(self.ready_counters_never_reset):
-                epoch = self._tail.read_epoch(device_workspace)
+                epoch = self._call_index(device_workspace)
             else:
                 self._tail.wait_previous_done(device_workspace, previous_done)
             counter_address = device_workspace.ptr(self.token_data_ready_region).toint()
@@ -2334,6 +2455,38 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                     peer_rank_ptr_mapper.map(counter_address, peer, Int64(self.ready_counter_slot(epoch) * Int32(4))),
                     self.ready_counter_delta(epoch),
                 )
+
+    @cute.jit
+    def _publish_if_last_pusher(
+        self,
+        device_workspace: DeviceWorkspace,
+        peer_rank_ptr_mapper: SymmetricBufferDevice,
+        lane_idx: Int32,
+    ) -> None:
+        """One warp of each data pusher counts it done; the last count acquires every earlier pusher's release, fences
+        at system scope and flags every peer (``_publish_payload_once``'s chain without a waiting publisher)."""
+        last = Int32(0)
+        if lane_idx == Int32(0):
+            arrived = cute.arch.atomic_add(
+                device_workspace.ptr(self.pushers_done_region), Int32(1), sem="acq_rel", scope="gpu"
+            )
+            if arrived == Int32(self.data_pusher_cta_count - 1):
+                last = Int32(1)
+        last = Int32(cute.arch.shuffle_sync(last, Int32(0)))
+        if last != Int32(0):
+            if lane_idx == Int32(0):
+                cute.arch.fence_acq_rel_sys()
+            cute.arch.sync_warp()
+            if lane_idx < Int32(self.world_size):
+                epoch = self._call_index(device_workspace)
+                counter_address = device_workspace.ptr(self.token_data_ready_region).toint()
+                for peer in cutlass.range(lane_idx, self.world_size, 32):
+                    red_add_relaxed_sys_s32(
+                        peer_rank_ptr_mapper.map(
+                            counter_address, peer, Int64(self.ready_counter_slot(epoch) * Int32(4))
+                        ),
+                        self.ready_counter_delta(epoch),
+                    )
 
     @cute.jit
     def _publish_payload_flags(
@@ -2363,7 +2516,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         if thread_idx < Int32(self.world_size):
             epoch = Int32(0)
             if cutlass.const_expr(self.ready_counters_never_reset):
-                epoch = self._tail.read_epoch(device_workspace)
+                epoch = self._call_index(device_workspace)
             else:
                 self._tail.wait_previous_done(device_workspace, previous_done)
             counter_address = device_workspace.ptr(region_name).toint()
@@ -2443,21 +2596,32 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                     offsets[chunk_begin + j] = route_word & Int32(0xFFFF)
         iket.range_pop()
 
-        iket.range_push("sort.wait_prefix")
-        if thread_idx == Int32(0):
-            spin_wait(device_workspace.ptr(self.prefix_ready_region), lambda value: value == Int32(1), scope="gpu")
-        cute.arch.sync_threads()
-        iket.range_pop()
+        if cutlass.const_expr(self.sort_local_bases):
+            # the bases from the count words, here: no prefix_ready wait, no source_expert_base load
+            iket.range_push("sort.local_bases")
+            self._sort_local_segment_bases(
+                device_workspace, local_rank, smem_base, source_rank, thread_idx, call_tag, base_row
+            )
+            iket.range_pop()
+            iket.range_push("sort.scatter")
+        else:
+            iket.range_push("sort.wait_prefix")
+            if thread_idx == Int32(0):
+                prefix_target = self._call_index(device_workspace) + Int32(1)
+                spin_wait(
+                    device_workspace.ptr(self.prefix_ready_region), lambda value: value == prefix_target, scope="gpu"
+                )
+            cute.arch.sync_threads()
+            iket.range_pop()
 
-        iket.range_push("sort.scatter")
-        # This source's segment start inside each expert, staged once: every thread
-        # needs it for up to `route_rounds` unrelated buckets.
-        source_expert_base = device_workspace.tensor(self.source_expert_base_region)
-        for bucket_round in cutlass.range_constexpr(ceil_div(self.local_expert_bucket_count, self.threads_per_cta)):
-            bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
-            if bucket < Int32(self.local_expert_bucket_count):
-                base_row[bucket] = source_expert_base[source_rank, bucket]
-        cute.arch.sync_threads()
+            iket.range_push("sort.scatter")
+            # This source's segment start inside each expert, staged once for every thread's `route_rounds` buckets.
+            source_expert_base = device_workspace.tensor(self.source_expert_base_region)
+            for bucket_round in cutlass.range_constexpr(ceil_div(self.local_expert_bucket_count, self.threads_per_cta)):
+                bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
+                if bucket < Int32(self.local_expert_bucket_count):
+                    base_row[bucket] = source_expert_base[source_rank, bucket]
+            cute.arch.sync_threads()
 
         gather_index = device_workspace.tensor(self.gather_index_region)
         if cutlass.const_expr(not self.sf_plain_transport):
@@ -2508,6 +2672,81 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         if thread_idx == Int32(0):
             red_async_add_release_gpu_s32(device_workspace.ptr(self.metadata_ready_region), Int32(1))
         iket.range_pop()
+
+    @cute.jit
+    def _sort_local_segment_bases(
+        self,
+        device_workspace: DeviceWorkspace,
+        local_rank: Int32,
+        smem_base: cute.Pointer,
+        source_rank: Int32,
+        thread_idx: Int32,
+        call_tag: Int32,
+        base_row: cute.Tensor,
+    ) -> None:
+        """This source's segment start inside every expert, recomputed from the count words with the helper's integer
+        arithmetic; only ``base_row`` (SMEM) is written, and the self-validating count words need no flag."""
+        lane_idx = thread_idx % Int32(32)
+        warp_idx = cute.arch.make_warp_uniform(thread_idx // Int32(32))
+        counts = self._smem_workspace.tensor(_SLB_COUNTS, smem_base)
+        totals = self._smem_workspace.tensor(_SLB_TOTALS, smem_base)
+        slot_load = self._smem_workspace.tensor(_SLB_SLOT_LOAD, smem_base)
+        slot_expert = self._smem_workspace.tensor(_SLB_SLOT_EXPERT, smem_base)
+        data_base = self._smem_workspace.tensor(_SLB_DATA_BASE, smem_base)
+        count_inbox_address = self._ll_half_address(device_workspace, self.count_ll_inbox_region, call_tag)
+        for bucket_round in cutlass.range_constexpr(ceil_div(self.local_expert_bucket_count, self.threads_per_cta)):
+            bucket = Int32(bucket_round * self.threads_per_cta) + thread_idx
+            if bucket < Int32(self.local_expert_bucket_count):
+                count_words = cute.make_rmem_tensor((self.world_size,), Int64)
+                count_addresses = cute.make_rmem_tensor((self.world_size,), Int64)
+                for peer in cutlass.range_constexpr(self.world_size):
+                    count_addresses[peer] = (
+                        count_inbox_address
+                        + Int64(peer * self.local_expert_bucket_count) * Int64(8)
+                        + Int64(bucket) * Int64(8)
+                    )
+                    count_words[peer] = load_ll_word(count_addresses[peer])
+                poll_ll_words(count_words, count_addresses, self.world_size, call_tag)
+                expert_total = Int32(0)
+                for peer in cutlass.range_constexpr(self.world_size):
+                    peer_count = Int32(count_words[peer] & Int64(0xFFFFFFFF))
+                    counts[Int32(peer), bucket] = peer_count
+                    expert_total = expert_total + peer_count
+                totals[bucket] = expert_total
+        cute.arch.sync_threads()
+        if warp_idx == Int32(0):
+            own_load = Int32(0)
+            if lane_idx < Int32(self.local_expert_bucket_count):
+                own_load = totals[lane_idx]
+            own_key = own_load
+            if cutlass.const_expr(self.pins_experts > 0):
+                if (own_load > Int32(0)) & (lane_idx < Int32(self.pins_experts)):
+                    own_key = Int32(0x40000000) - lane_idx
+            slot = Int32(0)
+            for other in cutlass.range_constexpr(self.local_expert_bucket_count):
+                other_key = Int32(cute.arch.shuffle_sync(own_key, Int32(other)))
+                if (other_key > own_key) | ((other_key == own_key) & (Int32(other) < lane_idx)):
+                    slot = slot + Int32(1)
+            if lane_idx < Int32(self.local_expert_bucket_count):
+                slot_load[slot] = own_load
+                slot_expert[slot] = lane_idx
+            cute.arch.sync_warp()
+            padded = Int32(0)
+            if lane_idx < Int32(self.local_expert_bucket_count):
+                padded = padded_expert_rows(slot_load[lane_idx], self.token_padding_block)
+            inclusive = _warp_inclusive_sum(padded, lane_idx)
+            if lane_idx < Int32(self.local_expert_bucket_count):
+                data_base[slot_expert[lane_idx]] = inclusive - padded
+            cute.arch.sync_warp()
+            if lane_idx < Int32(self.local_expert_bucket_count):
+                segment_begin = data_base[lane_idx]
+                position = (source_rank - local_rank + Int32(self.world_size)) % Int32(self.world_size)
+                for ring_position in cutlass.range_constexpr(self.world_size):
+                    ring_source = (local_rank + Int32(ring_position)) % Int32(self.world_size)
+                    if Int32(ring_position) < position:
+                        segment_begin = segment_begin + counts[ring_source, lane_idx]
+                base_row[lane_idx] = segment_begin
+        cute.arch.sync_threads()
 
     @cute.jit
     def _run_helper(
@@ -2934,7 +3173,8 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         # staged word whose tag is stale is re-polled where it lands. The expert
         # table and the first claim depend only on the helper's prefix tables, so
         # they run ahead of the metadata; only the row sources wait for it.
-        sf_tag = self._call_tag(device_workspace)
+        call_index = self._call_index(device_workspace)
+        sf_tag = self._tag_for(call_index)
         if cutlass.const_expr(self.adaptive_route_experts > 0):
             # Pusher CTAs wrote and read pusher_route_table_region through the generic proxy; order those
             # shared-memory accesses for the async proxy ahead of the CTA barrier before refine reuses the overlay.
@@ -2942,15 +3182,14 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         iket.range_push("refine.wait_prefix")
         if thread_idx == Int32(0):
             if cutlass.const_expr(self.sf_plain_transport):
-                # Everything up to the first block's row sources depends only on the
-                # routing metadata, so it runs ahead of the scale-factor flag.
-                spin_wait(
-                    device_workspace.ptr(self.metadata_ready_region),
-                    lambda value: value == Int32(self.metadata_ready_target),
-                    scope="gpu",
+                self._wait_flag_unless_tail(
+                    device_workspace, self.metadata_ready_region, Int32(self.metadata_ready_target), call_index, "gpu"
                 )
             else:
-                spin_wait(device_workspace.ptr(self.prefix_ready_region), lambda value: value == Int32(1), scope="gpu")
+                prefix_target = call_index + Int32(1)
+                spin_wait(
+                    device_workspace.ptr(self.prefix_ready_region), lambda value: value == prefix_target, scope="gpu"
+                )
         cute.arch.sync_threads()
         iket.range_pop()
 
@@ -2986,15 +3225,21 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
             )
             iket.range_push("refine.wait_sf")
             if thread_idx == Int32(0):
-                epoch = Int32(0)
                 if cutlass.const_expr(self.ready_counters_never_reset):
-                    epoch = self._tail.read_epoch(device_workspace)
-                sf_target = self.ready_counter_target(epoch, self.sf_ready_target)
-                spin_wait(
-                    device_workspace.ptr(self.token_sf_plain_ready_region) + self.ready_counter_slot(epoch),
-                    lambda value: value == sf_target,
-                    scope="sys",
-                )
+                    sf_target = self.ready_counter_target(call_index, self.sf_ready_target)
+                    spin_wait(
+                        device_workspace.ptr(self.token_sf_plain_ready_region) + self.ready_counter_slot(call_index),
+                        lambda value: value == sf_target,
+                        scope="sys",
+                    )
+                else:
+                    self._wait_flag_unless_tail(
+                        device_workspace,
+                        self.token_sf_plain_ready_region,
+                        self.ready_counter_target(Int32(0), self.sf_ready_target),
+                        call_index,
+                        "sys",
+                    )
             cute.arch.sync_threads()
             iket.range_pop()
         else:
@@ -3057,6 +3302,23 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
                     thread_in_group,
                     sf_tag,
                 )
+
+    @cute.jit
+    def _wait_flag_unless_tail(
+        self, device_workspace: DeviceWorkspace, flag_region: str, target: Int32, call_index: Int32, scope: str
+    ) -> None:
+        """Spin until a tail-reset flag reaches ``target`` or the main-kernel epoch moves past ``call_index``."""
+        flag = device_workspace.ptr(flag_region)
+        epoch_pointer = device_workspace.ptr(GenphaseTail.epoch_region)
+        pending = Int32(1)
+        while pending != Int32(0):
+            pending = Int32(0)
+            if cute.arch.load(flag, Int32, sem="acquire", scope=scope) != target:
+                pending = Int32(1)
+                if cute.arch.load(epoch_pointer, Int32, sem="acquire", scope="gpu") != call_index:
+                    pending = Int32(0)
+            if pending != Int32(0):
+                nanosleep(150)
 
     @cute.jit
     def _block_row_source(

@@ -518,12 +518,14 @@ def executor_for_preemption(p, reqs, scheduler):
         kv_cache_transceiver=None,
         _cancelled_disagg_model_request_ids=lambda: set(),
         ctx_decoder_batcher=None,
+        ctx_pass_pairer=None,
         adp_prefill_sync=None,
         is_encoder_decoder=False,
         enable_attention_dp=False,
         enable_batch_waiting=False,
         _cap_context_by_total_kv_len=lambda requests: requests,
         _maybe_record_hang_diagnostic_phase=Mock(),
+        _lean_request_loops=False,
     )
     executor._cancelled_disagg_model_request_ids = MethodType(
         PyExecutor._cancelled_disagg_model_request_ids, executor

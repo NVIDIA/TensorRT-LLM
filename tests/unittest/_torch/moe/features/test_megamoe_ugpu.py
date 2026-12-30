@@ -232,7 +232,7 @@ def test_expert_half_preserves_standard_layout_and_reports_partial_boundary_page
 
 @pytest.mark.parametrize(
     "shape,mode",
-    [((3, 256, 64), "expert_half"), ((4, 255, 64), "n_split"), ((2, 512, 64), "bad")],
+    [((2, 16, 64), "expert_half"), ((4, 255, 64), "n_split"), ((2, 512, 64), "bad")],
 )
 def test_layout_rejects_unsafe_shapes_before_cuda(shape, mode):
     with pytest.raises(ValueError):

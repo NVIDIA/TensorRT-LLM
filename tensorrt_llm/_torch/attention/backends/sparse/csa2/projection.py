@@ -1476,6 +1476,7 @@ class _GroupedOutputTactic(NamedTuple):
     min_rows: int = 1
     max_rows: int | None = None
     require_quantized: bool = False
+    use_sm107_mma: bool = False
 
 
 # Curated Low-M / Mid-M / High-M grouped O-A persistent CuTe DSL tactics.
@@ -1502,6 +1503,32 @@ _GROUPED_OUTPUT_TACTICS: tuple[_GroupedOutputTactic, ...] = (
         (256, 256), (2, 2), 1, True, True, 2, 0, min_rows=129, require_quantized=True
     ),
 )
+
+
+# SM107 grouped O-A (8 groups of rank 1024 over 4096 channels) row bands that beat the autotuned K32 tactics:
+# (first row, last row, tile, cluster, K64 MMA); K64 changes only the MMA's K step; other rows keep the autotuner.
+_SM107_OA_SHAPE = (8, 1024, 4096)
+_SM107_OA_BANDS = (
+    (129, 256, (256, 128), (2, 1), True),
+    (257, 384, (128, 128), (1, 1), False),  # one wave of 1-CTA tiles, the K32 bits
+    (641, 768, (256, 256), (2, 1), True),  # one wave of 2x1 clusters
+    (769, 1100, (256, 192), (2, 1), True),
+    (1101, 1536, (256, 256), (2, 1), True),
+    (2049, 2304, (256, 256), (2, 1), True),
+    (2305, 2880, (256, 192), (2, 1), True),
+)
+# The most band rows that release their dependents early: the decode steps of attention-DP ranks.
+_SM107_OA_EARLY_RELEASE_MAX_ROWS = 256
+
+
+def _sm107_grouped_output_tactic(rows: int, groups: int, rank: int, depth: int):
+    """The SM107 band's grouped O-A tactic for ``rows``, else None (the autotuned tactics serve the rows)."""
+    if (groups, rank, depth) != _SM107_OA_SHAPE or get_sm_version() != 107:
+        return None
+    for lo, hi, tile, cluster, k64 in _SM107_OA_BANDS:
+        if lo <= rows <= hi:
+            return _GroupedOutputTactic(tile, cluster, use_sm107_mma=k64)
+    return None
 
 
 def _default_grouped_output_tactic(rows: int) -> _GroupedOutputTactic:
@@ -1538,6 +1565,7 @@ def _grouped_output_cache_key(
         groups,
         quantize_output,
         active,
+        tactic.use_sm107_mma,
     )
 
 
@@ -1658,6 +1686,7 @@ def _run_grouped_output_mxfp8(
             early_pdl=tactic.early_pdl_mode > 0,
             early_pdl_mode=tactic.early_pdl_mode if tactic.early_pdl_mode > 0 else 1,
             pdl_prefetch_b=tactic.pdl_prefetch_b,
+            use_sm107_mma=tactic.use_sm107_mma,
         )
         store[key] = cute.compile(
             kernel.wrapper_grouped,
@@ -1796,6 +1825,12 @@ def grouped_output_mxfp8_ready(
     """Whether ``grouped_output_mxfp8`` can run without compiling during CUDA graph capture."""
     if not torch.cuda.is_current_stream_capturing():
         return True
+    band = _sm107_grouped_output_tactic(rows, *weight.shape)
+    if band is not None:
+        _, key = _grouped_output_lookup(
+            device.index, band, weight.shape[1], weight.shape[2], weight.shape[0], quantize_output
+        )
+        return key is not None and key in _COMPILED
     return (
         _select_grouped_output_tactic(
             device.index,
@@ -1822,6 +1857,7 @@ def grouped_output_mxfp8(
     prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     raster_along_m: bool | None = None,
     tune: bool | None = None,
+    early_release: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     """Grouped O-A of BF16 attention output with inverse RoPE, as MXFP8 GEMMs.
 
@@ -1834,6 +1870,7 @@ def grouped_output_mxfp8(
     a graph capture would have to compile the GEMM.
     ``raster_along_m`` sets the persistent tile order of the 2-CTA kernel (same bits); by
     default N-major from ``_MXFP8_N_MAJOR_MIN_ROWS`` rows.
+    ``early_release`` (every reader waits for this grid): small SM107 band steps release dependents after the last load.
     """
     rows = output.shape[0]
     groups, rank, depth = weight.shape
@@ -1860,9 +1897,17 @@ def grouped_output_mxfp8(
     ):
         raise ValueError("CSA2 grouped MXFP8 O-A projection got an unsupported input")
     capturing = torch.cuda.is_current_stream_capturing()
-    if raster_along_m is not None:
-        cfg = _default_grouped_output_tactic(rows)
-        if rows > 128:
+    band = (
+        _sm107_grouped_output_tactic(rows, groups, rank, depth) if raster_along_m is None else None
+    )
+    if band is not None and early_release and rows <= _SM107_OA_EARLY_RELEASE_MAX_ROWS:
+        from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
+
+        if TRTLLM_ENABLE_PDL:
+            band = band._replace(early_pdl_mode=1)
+    if raster_along_m is not None or band is not None:
+        cfg = band if band is not None else _default_grouped_output_tactic(rows)
+        if band is None and rows > 128:
             cfg = cfg._replace(raster_along_m=raster_along_m)
         if capturing:
             _, key = _grouped_output_lookup(
@@ -2016,6 +2061,9 @@ _DENSE_TILE, _DENSE_CLUSTER = (256, 256), (2, 2)
 # streaming the input once per column tile (same bits). GB300, O-B (N 5120, K 8192), cold weights:
 # 16K rows 484 -> 460 us, 32K rows 982 -> 917 us; equal at 8K rows, slower at 4K.
 _DENSE_N_MAJOR_MIN_BYTES = 128 << 20  # 128 MiB
+# SM107: very wide outputs take 2x1 clusters where 2x2 would need an extra wave (same tile and K order, same bits).
+_DENSE_WIDE_PAIR_MIN_COLUMNS = 16384
+_DENSE_WIDE_PAIR_ROWS = (1, 1023)
 
 
 _DENSE_OB_SCHEDULE = (_DENSE_TILE, (2, 1), True)
@@ -2025,12 +2073,33 @@ def _sm103_ob_weight(device: torch.device, columns: int, depth: int) -> bool:
     return (columns, depth) == (5120, 8192) and is_sm103_device(device)
 
 
+def _dense_wide_pair(device: torch.device, columns: int, rows: int) -> bool:
+    """Whether SM107 runs this very wide output on 2x1 clusters (`_DENSE_WIDE_PAIR_ROWS`)."""
+    if (
+        columns < _DENSE_WIDE_PAIR_MIN_COLUMNS
+        or not _DENSE_WIDE_PAIR_ROWS[0] <= rows <= _DENSE_WIDE_PAIR_ROWS[1]
+        or get_sm_version() != 107
+    ):
+        return False
+    if rows > _DENSE_TILE[0]:
+        return True
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    tiles = triton.cdiv(columns, _DENSE_TILE[1])
+    pairs = cached_max_active_clusters(index, 2)
+    quads = cached_max_active_clusters(index, 4)
+    return (
+        pairs is not None and quads is not None and tiles <= pairs and triton.cdiv(tiles, 2) > quads
+    )
+
+
 def _dense_schedule(device: torch.device, columns: int, depth: int, rows: int) -> tuple:
     """Select the tile, cluster shape and M-major order for the dense MXFP8 projection."""
     if 3584 < rows <= 3840 and _sm103_ob_weight(device, columns, depth):
         return _DENSE_OB_SCHEDULE
     if rows * depth >= _DENSE_N_MAJOR_MIN_BYTES:
         return _DENSE_TILE, (2, 1), False
+    if _dense_wide_pair(device, columns, rows):
+        return _DENSE_TILE, (2, 1), True
     return _DENSE_TILE, _DENSE_CLUSTER, True
 
 

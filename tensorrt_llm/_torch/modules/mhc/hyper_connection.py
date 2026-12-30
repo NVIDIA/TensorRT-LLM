@@ -262,8 +262,8 @@ class mHC(nn.Module):
         # with a prepared copy of `fn` that the post-load hooks build and refresh.
         self.single_pass_boundary = single_pass_boundary
         self._boundary_weight: Optional[torch.Tensor] = None
-        # Arrival counters of the CuTe DSL coefficient kernels (split boundaries from 17 rows,
-        # SM100/SM103).
+        # Arrival counters of the CuTe DSL coefficient kernels (split boundaries from 17 rows on
+        # SM100/SM103, from 65 rows on SM107).
         self._coeff_counters: Optional[torch.Tensor] = None
         # The weight and arrival counters of the tcgen05 coefficient kernel (split boundaries from
         # ``_tc_min_rows()`` rows), built by ``prewarm_boundary`` or ``coefficient_kernel_ready``.
@@ -299,8 +299,9 @@ class mHC(nn.Module):
         kernel = self.single_pass_boundary and _boundary_kernel(self.fn.device, self.hidden_size)
         if not kernel or self.mult != kernel.MULT:
             return
-        prepared = kernel.prepare_boundary_weight(self.fn)
-        if self._coeff_counters is None and is_blackwell_datacenter():
+        # SM107 keeps the stored FP32 mixer; its kernels round it to TF32 themselves, with the same bits.
+        prepared = kernel.prepare_boundary_weight(self.fn, fp32=get_sm_version() == 107)
+        if self._coeff_counters is None and (is_blackwell_datacenter() or get_sm_version() == 107):
             self._coeff_counters = kernel.coefficient_counters(self.fn.device)
         if self._boundary_weight is None:
             self._boundary_weight = prepared
@@ -320,7 +321,11 @@ class mHC(nn.Module):
         """Build the tcgen05 coefficient kernel's weight and counters; False where it cannot run."""
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
 
-        if self._coeff_counters is None or not tc.MhcCoefficientTcKernel.supports(self.hidden_size):
+        if (
+            self._coeff_counters is None
+            or not is_blackwell_datacenter()
+            or not tc.MhcCoefficientTcKernel.supports(self.hidden_size)
+        ):
             return False
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
         weight = kernel.prepare_coefficient_weight(self.fn)
@@ -349,7 +354,12 @@ class mHC(nn.Module):
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
         if kernel is None:
             return 0
-        count = kernel.prewarm(self.hidden_size, self.sinkhorn_iters, max_tokens)
+        count = kernel.prewarm(
+            self.hidden_size,
+            self.sinkhorn_iters,
+            max_tokens,
+            fp32=self._boundary_weight.dtype == torch.float32,
+        )
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
 
         if (
@@ -396,7 +406,13 @@ class mHC(nn.Module):
         if not 0 < tokens <= limit or (
             capturing
             and not kernel.compiled(
-                self.hidden_size, x_prev is not None, self.sinkhorn_iters, tokens, deferred, mxfp8
+                self.hidden_size,
+                x_prev is not None,
+                self.sinkhorn_iters,
+                tokens,
+                deferred,
+                mxfp8,
+                self._boundary_weight.dtype == torch.float32,
             )
         ):
             return None
@@ -774,7 +790,11 @@ class mHC(nn.Module):
         if self._coeff_counters is None:
             return False
         kernel = _boundary_kernel(self._coeff_counters.device, self.hidden_size)
-        return not capturing or kernel.coefficients_compiled(self.hidden_size, self.sinkhorn_iters)
+        return not capturing or kernel.coefficients_compiled(
+            self.hidden_size,
+            self.sinkhorn_iters,
+            fp32=self._boundary_weight is not None and self._boundary_weight.dtype == torch.float32,
+        )
 
     def _small_coefficients_ready(self, num_tokens: int) -> bool:
         """Whether :meth:`lagged_coefficients` runs ``num_tokens`` rows as one small-batch launch
@@ -1396,7 +1416,7 @@ class mHC(nn.Module):
         residual_flat = residual.view(-1, n, hidden)
         B = residual_flat.shape[0]
 
-        if self._coeff_counters is not None and do_multi_stream():
+        if self._coeff_counters is not None and is_blackwell_datacenter() and do_multi_stream():
             from .mhc_lowm import LOWM_MAX_TOKENS, mhc_post_update, split_max_tokens
 
             # Decode batches that take split boundaries above low M: one CuTe DSL launch, the same

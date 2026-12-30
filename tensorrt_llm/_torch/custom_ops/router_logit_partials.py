@@ -14,7 +14,7 @@ from typing import List, Sequence
 
 import torch
 
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
 
 # Token counts served by partials (up to the hi GEN batch, 320 requests x 4 rows); the router GEMM keeps its
 # other paths outside them.
@@ -23,6 +23,8 @@ MIN_ROWS = 65
 # warp-MMA router GEMM is faster.
 SMALL_M_MIN_ROWS = 12
 MAX_ROWS = 1280
+# SM107 takes 4 K chunks past this many logits: route+quant reads every partial, and 8 chunks gain the GEMM little.
+SM107_FOUR_SPLITS_MIN = 212 * 384
 
 
 class RouterLogitPartials:
@@ -53,9 +55,12 @@ class RouterLogitPartials:
 
 def num_splits(num_tokens: int, num_experts: int) -> int:
     """K chunks: the fastest strided-batched GEMM plus route+quant on GB300 for K = 5120; fewer as the logits
-    grow, since route+quant reads all ``S x M x N`` partials."""
+    grow, since route+quant reads all ``S x M x N`` partials. SM107 takes 4 chunks from
+    ``SM107_FOUR_SPLITS_MIN`` logits. Only the FP32 grouping of the K sum changes with ``S``."""
     num_logits = num_tokens * num_experts
-    return 8 if num_logits <= 256 * 384 else 4 if num_logits <= 768 * 384 else 2
+    if num_logits <= 256 * 384:
+        return 4 if num_logits > SM107_FOUR_SPLITS_MIN and get_sm_version() == 107 else 8
+    return 4 if num_logits <= 768 * 384 else 2
 
 
 def applies(x: torch.Tensor, weight: torch.Tensor, small_m: bool = False) -> bool:

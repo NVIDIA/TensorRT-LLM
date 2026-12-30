@@ -56,18 +56,18 @@ def fp4_grid(q: torch.Tensor) -> torch.Tensor:
     ).view_as(q)
 
 
-def request_index_pools(ratio: int, lens, seed: int = 0):
+def request_index_pools(ratio: int, lens, seed: int = 0, fill: int = 0):
     """Index-key pool and page table of several requests (`lens[r]` tokens each), keys random, pages shuffled.
 
-    Built with the entries' own callables for addressing and packing, like `index_pool`. Returns
-    `(pool [pages, 128 // ratio, 68] uint8, table int32 [requests, blocks])`.
+    Built with the entries' own callables for addressing and packing, like `index_pool`; every byte no key
+    writes holds `fill`. Returns `(pool [pages, 128 // ratio, 68] uint8, table int32 [requests, blocks])`.
     """
     torch.manual_seed(seed)
     rpp = 128 // ratio
     nreq = len(lens)
     nkeys = [n // ratio + 1 for n in lens]
     nb = max(nkeys) // rpp + 2
-    pool = torch.zeros(nreq * nb + 2, rpp, 68, dtype=torch.uint8, device=DEV)
+    pool = torch.full((nreq * nb + 2, rpp, 68), fill, dtype=torch.uint8, device=DEV)
     table = torch.arange(nreq * nb, dtype=torch.int32, device=DEV).view(nreq, nb).flip(1) + 1
     for r in range(nreq):
         rows = torch.arange(nkeys[r], device=DEV)

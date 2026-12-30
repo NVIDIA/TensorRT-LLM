@@ -5,7 +5,7 @@ with the tensor-parallel all-reduce of the previous sub-layer's output in the sa
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -16,6 +16,30 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post_ma
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre import hc_pre
 
 MAX_ROWS = 4096  # the split boundary's range (`split_max_tokens`; an attention entry with a post update stops at 1023)
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeSharedAdd
+
+
+def shared_add_pair(routed: torch.Tensor, shared: torch.Tensor) -> "MoeSharedAdd":
+    """An FFN's routed and shared outputs left unsummed (the engine's `MoeSharedAdd`, no device work): the next split
+    boundary adds them as it loads them; `shared_add_sum` gives the sum to any other consumer."""
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeSharedAdd
+
+    return MoeSharedAdd(shared=shared, routed=routed)
+
+
+def _is_pair(x) -> bool:
+    if x is None or isinstance(x, torch.Tensor):
+        return False
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import MoeSharedAdd
+
+    return isinstance(x, MoeSharedAdd)
+
+
+def shared_add_sum(x):
+    """`x` as a tensor: a `shared_add_pair` summed as `torch.add(routed, shared)` would (one launch), else as is."""
+    return x.finalize() if _is_pair(x) else x
 
 
 def _norm(h: torch.Tensor, norm_weight: torch.Tensor, norm_eps: float) -> torch.Tensor:
@@ -34,9 +58,13 @@ class HcPostCollapseNorm(OpWrapper):
     boundary's own mixes are not computed here (`hc_coefficients` does, off the critical path). With `mxfp8` the same
     launch also writes `h` as `mxfp8_quantize(h, True)` gives it (E4M3 rows, swizzled UE8M0 scales; the scale tiles'
     padding rows, which no product reads, are left unwritten), for the quantized q_a | kv GEMM past the low-M rows.
+
+    `x_prev` may also be an FFN's routed and shared outputs left unsummed (`shared_add_pair`): the launch adds the two
+    BF16 rows in FP32 as it loads them and rounds once to nearest, the bits of `torch.add(routed, shared)` (the sign
+    of zero included: an IEEE add, not a sum from +0), so the outputs are those of the summed input, one launch fewer.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(why="decode rows 6 with the post update", spec=dict(n=6, d=5120, post=True)),
         Cell(why="decode rows 24 with the post update", spec=dict(n=24, d=5120, post=True)),
@@ -66,12 +94,24 @@ class HcPostCollapseNorm(OpWrapper):
             why="dep8 batch 320: an FFN boundary of 1280 rows",
             spec=dict(n=1280, d=5120, post=True),
         ),
+        Cell(
+            why="dep16 decode rows 6, the FFN's (routed, shared) pair, MXFP8 copy",
+            spec=dict(n=6, d=5120, post=True, mxfp8=True, pair=True),
+        ),
+        Cell(
+            why="dep16 MID decode rows 255, the FFN's (routed, shared) pair, MXFP8 copy",
+            spec=dict(n=255, d=5120, post=True, mxfp8=True, pair=True),
+        ),
+        Cell(
+            why="dep16 HI decode rows 1020, the FFN's (routed, shared) pair, MXFP8 copy",
+            spec=dict(n=1020, d=5120, post=True, mxfp8=True, pair=True),
+        ),
     )
     note = "Allocates its outputs only and syncs nothing; the kernel is JIT-compiled per row count on first use."
 
     def __call__(
         self,
-        x_prev: Optional[torch.Tensor],
+        x_prev: Optional[torch.Tensor | MoeSharedAdd],
         residual: torch.Tensor,
         post_prev: Optional[torch.Tensor],
         comb_prev: Optional[torch.Tensor],
@@ -97,7 +137,7 @@ class HcPostCollapseNorm(OpWrapper):
 
     def reference(
         self,
-        x_prev: Optional[torch.Tensor],
+        x_prev: Optional[torch.Tensor | MoeSharedAdd],
         residual: torch.Tensor,
         post_prev: Optional[torch.Tensor],
         comb_prev: Optional[torch.Tensor],
@@ -107,6 +147,7 @@ class HcPostCollapseNorm(OpWrapper):
         mxfp8: bool = False,
         residual_after_wait: bool = False,
     ) -> tuple:
+        x_prev = shared_add_sum(x_prev)
         cur = (
             residual
             if x_prev is None
@@ -119,7 +160,7 @@ class HcPostCollapseNorm(OpWrapper):
 
     def is_valid(
         self,
-        x_prev: Optional[torch.Tensor],
+        x_prev: Optional[torch.Tensor | MoeSharedAdd],
         residual: torch.Tensor,
         post_prev: Optional[torch.Tensor],
         comb_prev: Optional[torch.Tensor],
@@ -137,7 +178,16 @@ class HcPostCollapseNorm(OpWrapper):
         assert (x_prev is None) == (post_prev is None) == (comb_prev is None), (
             "x_prev, post_prev, comb_prev go together"
         )
-        if x_prev is not None:
+        if _is_pair(x_prev):
+            assert x_prev.shared.shape == (n, d) and x_prev.shared.dtype == torch.bfloat16, (
+                "the pair's shared output is [n, d] bf16"
+            )
+            assert (
+                x_prev.routed.dtype == torch.bfloat16
+                and x_prev.routed.numel() == n * d
+                and x_prev.routed.device == x_prev.shared.device
+            ), "the pair's routed output is n * d bf16 elements beside the shared output"
+        elif x_prev is not None:
             assert x_prev.shape == (n, d) and x_prev.dtype == torch.bfloat16
         assert (
             pre_mix.shape == (n, 4)

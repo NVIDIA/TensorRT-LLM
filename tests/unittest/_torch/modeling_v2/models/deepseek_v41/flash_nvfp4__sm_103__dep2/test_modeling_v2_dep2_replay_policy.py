@@ -7,6 +7,8 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
 modeling = importlib.import_module(
     "tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.modeling"
 )
@@ -57,7 +59,14 @@ def test_switch_off(monkeypatch):
     "cfg,mc",
     [
         (_cfg(), _mc(pp=2)),
-        (_cfg(), _mc(spec=object())),  # speculative workers keep full prefill
+        (
+            _cfg(),
+            _mc(
+                spec=NS(
+                    spec_dec_mode=SpeculativeDecodingMode.DSPARK, draft_is_embedded_in_target=False
+                )
+            ),
+        ),
         (_cfg(kv_source_layer_ids=[]), _mc()),
         (_cfg(kv_source_layer_ids=[2, 8, 14, 18]), _mc()),  # the last source is pooled (ratio 2)
         (_cfg(engram_layer_ids=[1, 24]), _mc()),  # an engram layer in the decoder half

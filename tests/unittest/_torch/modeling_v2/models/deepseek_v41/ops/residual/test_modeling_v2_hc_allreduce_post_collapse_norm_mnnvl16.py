@@ -1,0 +1,161 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The hc_allreduce_post_collapse_norm entry's 16-rank fabric cells against the rank-order sum and the plain boundary.
+
+One MPI job of 16 ranks, four per tray: `srun -N 4 --ntasks-per-node 4 --mpi pmix python -m pytest <this file>`.
+"""
+
+import traceback
+
+import pytest
+import torch
+from mpi4py import MPI
+from test_modeling_v2_hc_allreduce_post_collapse_norm import (
+    D,
+    _agree,
+    _fused_ob,
+    _operands,
+    _partial,
+    _rank_order_sum,
+    _refresh,
+    _same_on_every_rank,
+)
+
+from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_allreduce_post_collapse_norm import (  # noqa: E501
+    hc_allreduce_post_collapse_norm,
+)
+from tensorrt_llm._torch.modules.mhc.mhc_lowm import (
+    MnnvlLamportAllReduce,
+    MoeUnfinalized,
+    mhc_lamport_allreduce,
+)
+from tensorrt_llm.mapping import Mapping
+
+pytestmark = [
+    pytest.mark.threadleak(enabled=False),
+    pytest.mark.skipif(
+        not torch.cuda.is_available()
+        or torch.cuda.device_count() < 4
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7))
+        or MPI.COMM_WORLD.Get_size() != 16,
+        reason="an MPI job of 16 SM100/SM103/SM107 ranks, four per tray "
+        "(srun -N 4 --ntasks-per-node 4 --mpi pmix)",
+    ),
+]
+
+_MNNVL16_CELLS = [c for c in hc_allreduce_post_collapse_norm.CELLS if c.spec["world"] == 16]
+
+
+def _poison_unnamed(x: MoeUnfinalized) -> MoeUnfinalized:
+    """The same MoE partial with NaN in every FC2 row no (token, k) names and in the routing weight of every slot
+    whose expert is on another rank (perm -1): the boundary must read neither."""
+    named = torch.zeros(x.fc2.shape[0], dtype=torch.bool, device=x.fc2.device)
+    named[x.perm[x.perm >= 0].long()] = True
+    fc2 = x.fc2.clone()
+    fc2[~named] = float("nan")
+    scales = x.scales.clone()
+    scales[x.perm < 0] = float("nan")
+    return MoeUnfinalized(shared=x.shared, fc2=fc2, scales=scales, perm=x.perm)
+
+
+def _mnnvl16_rank_body(world, n, moe, tp=None, ob_k=0):
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post_collapse_norm import (  # noqa: E501
+        hc_post_collapse_norm,
+    )
+
+    tp = tp or world
+    rank = MPI.COMM_WORLD.Get_rank()
+    comm = MPI.COMM_WORLD.Split(rank // tp, rank)  # the TP group: 16 ranks, or 8 over two trays
+    gpn = torch.cuda.device_count()
+    torch.cuda.set_device(rank % gpn)
+    mapping = Mapping(
+        world_size=world, tp_size=tp, pp_size=world // tp, rank=rank, gpus_per_node=gpn
+    )
+    assert mapping.is_multi_node(), "a group over trays"
+    lamport = mhc_lamport_allreduce(mapping, AllReduceStrategy.MNNVL)
+    assert isinstance(lamport, MnnvlLamportAllReduce) and lamport.nranks == tp
+    lamport.reference_sum = lambda t: _rank_order_sum(comm, t)
+    library = AllReduce(mapping=mapping, strategy=AllReduceStrategy.MNNVL, dtype=torch.bfloat16)
+
+    def fused(*a, **k):
+        return hc_allreduce_post_collapse_norm(*a, lamport, **k)
+
+    def ref(x, *a):
+        return hc_post_collapse_norm(_rank_order_sum(comm, _partial(x, moe)), *a)
+
+    def agree(got, want):
+        _agree(got, want, fused_ob)
+
+    def library_ok(got, want):
+        """The library's sum need not be the rank-order one bit for bit; it must stay a correct sum (one bf16 step)
+        while the boundary's launches interleave with it."""
+        torch.testing.assert_close(got.float(), want.float(), rtol=2**-7, atol=1e-3)
+        return torch.equal(got, want)
+
+    args = _operands(n, 5, rank, moe, ob_k)
+    hc_allreduce_post_collapse_norm.is_valid(*args, lamport)
+    fused_ob = _fused_ob(args[0], lamport)
+    agree(fused(*args), ref(*args))
+    assert _same_on_every_rank(comm, fused(*args))
+    # SM107 takes the SM100-family schedule of the boundary kernel (cluster mbarrier exchange, hand-over warp, early
+    # MoE rows); the stock SM107 schedule computes the same bits
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    with patch.object(mhc_lowm, "_boundary_schedule_sm", lambda: False):
+        agree(fused(*args), ref(*args))
+    # the library's MNNVL all-reduce of the same group, on its own workspace, interleaved with the boundary's
+    y = torch.randn(
+        n, D, generator=torch.Generator(device="cuda").manual_seed(77 + rank), device="cuda"
+    )
+    y = y.bfloat16()
+    lib_bitwise = library_ok(library(y), _rank_order_sum(comm, y))
+    agree(fused(*args), ref(*args))
+    if moe:
+        agree(fused(_poison_unnamed(args[0]), *args[1:]), ref(*args))
+    # CUDA-graph replays on new data, each rank arriving late by its own (rank, step) delay
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        fused(*args)
+        library(y)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = fused(*args)
+        lib_out = library(y)
+    for step in range(16):
+        gx = torch.Generator(device="cuda").manual_seed(1000 * (step + 1) + rank % tp)
+        _refresh(args[0], moe, gx)
+        y.copy_(torch.randn(y.shape, generator=gx, device="cuda"))
+        torch.cuda.synchronize()
+        comm.Barrier()
+        torch.cuda._sleep(((rank * 7 + step * 5) % 16) * 4000)  # up to ~60 us of skew
+        graph.replay()
+        torch.cuda.synchronize()
+        agree(out, ref(*args))
+        lib_bitwise = library_ok(lib_out, _rank_order_sum(comm, y)) and lib_bitwise
+        assert _same_on_every_rank(comm, out)
+    if rank == 0:
+        print(
+            f"mnnvl16 n {n} moe {moe} ob_k {ob_k}: library MNNVL sum == rank-order sum bit for bit: "
+            f"{lib_bitwise}"
+        )
+    return True
+
+
+@pytest.mark.parametrize("cell", _MNNVL16_CELLS, ids=[c.why[:40] for c in _MNNVL16_CELLS])
+def test_mnnvl16_cells(cell):
+    """The 16-rank fabric cells (and the TP16 layout's 8-rank attention groups over two trays), on this MPI job's 16
+    ranks."""
+    s = cell.spec
+    assert s["world"] == MPI.COMM_WORLD.Get_size() and s["d"] == D
+    try:
+        assert (
+            _mnnvl16_rank_body(s["world"], s["n"], s["moe"], s.get("tp"), s.get("ob_k", 0)) is True
+        )
+    except Exception:
+        traceback.print_exc()
+        raise

@@ -39,7 +39,8 @@ class HcBoundary(OpWrapper):
     *previous* `pre`. `pre`, `post`, `comb` are fp32, `h` and `residual_cur` bf16.
 
     `boundary_weight` is `prepare_weight(hc_fn)`, a load-time rearrangement of `hc_fn` into the kernel's MMA
-    fragments (TF32 products reduced in a fixed order); the caller keeps it next to `hc_fn`.
+    fragments (TF32 products reduced in a fixed order); the caller keeps it next to `hc_fn`. On SM107 it holds the
+    stored FP32 values, which the kernel rounds to TF32 itself (the same bits).
     """
 
     ARCHS = frozenset({Arch.SM_103})
@@ -78,7 +79,12 @@ class HcBoundary(OpWrapper):
         """Load-time: `hc_fn [24, 4 * d]` fp32 -> the kernel's weight fragments."""
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary
 
-        return mhc_boundary.prepare_boundary_weight(hc_fn)
+        return mhc_boundary.prepare_boundary_weight(hc_fn, fp32=HcBoundary.fp32_weight())
+
+    @staticmethod
+    def fp32_weight() -> bool:
+        """Whether the fragments keep the stored FP32 mixer (SM107, a load-time capability) rather than a TF32 copy."""
+        return torch.cuda.get_device_capability() == (10, 7)
 
     @staticmethod
     def supported(hidden: int) -> bool:
@@ -110,7 +116,7 @@ class HcBoundary(OpWrapper):
         if not 0 < n <= (MAX_ROWS_WITH_POST if with_post else MAX_ROWS_NO_POST):
             return False
         return not torch.cuda.is_current_stream_capturing() or mhc_boundary.compiled(
-            hidden, with_post, sinkhorn_iters, n, deferred, mxfp8
+            hidden, with_post, sinkhorn_iters, n, deferred, mxfp8, HcBoundary.fp32_weight()
         )
 
     def __call__(
@@ -255,7 +261,9 @@ class HcBoundary(OpWrapper):
         assert hc_fn.shape == (mix, hc_mult * d) and hc_fn.dtype == torch.float32
         assert hc_scale.shape == (3,) and hc_scale.dtype == torch.float32
         assert hc_base.shape == (mix,) and hc_base.dtype == torch.float32
-        assert boundary_weight.dtype == torch.int32, "boundary_weight is prepare_weight(hc_fn)"
+        assert boundary_weight.dtype == (
+            torch.float32 if HcBoundary.fp32_weight() else torch.int32
+        ), "boundary_weight is prepare_weight(hc_fn)"
         assert sinkhorn_iters >= 1 and post_mult == 2.0, (
             "the reference entries fix the post scale at 2"
         )
@@ -299,12 +307,15 @@ def hc_boundary_prewarm(
         scale, base = torch.ones(3, **f32), torch.zeros(mix, **f32)
         norm = torch.ones(hidden, dtype=torch.bfloat16, device=device)
         weight = HcBoundary.prepare_weight(fn)
+        fp32 = weight.dtype == torch.float32
         runs = []
         for tile in kernel.TILES:
             r = tile * kernel.CLUSTERS
             for with_post in (False, True):
                 for mxfp8 in (False, True):
-                    if kernel.compiled(hidden, with_post, sinkhorn_iters, r, mxfp8=mxfp8):
+                    if kernel.compiled(
+                        hidden, with_post, sinkhorn_iters, r, mxfp8=mxfp8, fp32=fp32
+                    ):
                         continue
                     hc_boundary(
                         x[:r] if with_post else None,

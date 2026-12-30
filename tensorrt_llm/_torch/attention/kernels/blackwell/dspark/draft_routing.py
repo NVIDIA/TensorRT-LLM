@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """DeepSeek-V4 DSpark draft MoE routing: FP32 sqrt-softplus scores, then top-k or hashed experts;
-optionally also the MXFP8 MoE input and, up to eight tokens, a rank's TRTLLM-Gen routing tables."""
+optionally also the MXFP8 MoE input, a rank's TRTLLM-Gen routing tables (up to eight tokens) or warmup pick counts."""
 
 import functools
 from typing import Optional
@@ -29,7 +29,7 @@ from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import (
     _rcp_approx_ftz,
     _to_e4m3x4,
 )
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import is_sm_100f
 
 try:
     from cuda.bindings import driver as cuda
@@ -96,7 +96,8 @@ class DSparkDraftRoutingKernel:
     ``hidden`` the launch's other CTAs also quantize the CTA's tokens to MXFP8 as
     ``mxfp8_quantize(x, False)`` does, a thread per 32-value block. With ``tiles`` one CTA routes
     all tokens and lays out the local experts' routing tables. With ``use_pdl`` only the bias is
-    read before ``griddepcontrol.wait``, and every CTA releases the dependents right after it."""
+    read before ``griddepcontrol.wait``, and every CTA releases the dependents right after it. With
+    ``count_picks`` each warp also counts its picks as ``moe_warmup_placement.count_routing`` does."""
 
     def __init__(
         self,
@@ -108,12 +109,16 @@ class DSparkDraftRoutingKernel:
         tiles: tuple = (),
         num_local: int = 0,
         use_pdl: bool = False,
+        count_picks: bool = False,
+        count_mask: bool = False,
     ):
         if num_experts % cute.arch.WARP_SIZE != 0 or top_k != 3 or hidden % MXFP8_BLOCK:
             raise ValueError(
                 f"expected top-3 over a multiple of 32 experts and hidden divisible by "
                 f"{MXFP8_BLOCK}; got {top_k}, {num_experts}, {hidden}"
             )
+        if count_picks and tiles:
+            raise ValueError("counts are not supported with routing tables")
         self.tiles = tuple(tiles)
         self.num_local = num_local
         self.warps_per_cta = ROUTING_TABLES_MAX_TOKENS if self.tiles else 4
@@ -126,6 +131,8 @@ class DSparkDraftRoutingKernel:
         self.blocks = hidden // MXFP8_BLOCK
         self.quant_ctas = (self.warps_per_cta * self.blocks + self.threads - 1) // self.threads
         self.use_pdl = use_pdl
+        self.count_picks = count_picks
+        self.count_mask = count_mask
 
     @cute.jit
     def __call__(
@@ -141,10 +148,30 @@ class DSparkDraftRoutingKernel:
         x_sf: Optional[cute.Tensor],
         tables: Optional[cute.Tensor],
         local_start: cutlass.Int32,
+        count_hist: Optional[cute.Tensor],
+        count_flag: Optional[cute.Tensor],
+        count_bound: Optional[cute.Tensor],
+        count_rows: Optional[cute.Tensor],
+        count_row_offset: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
-            logits, bias, input_ids, tid2eid, indices, weights, x, x_fp8, x_sf, tables, local_start
+            logits,
+            bias,
+            input_ids,
+            tid2eid,
+            indices,
+            weights,
+            x,
+            x_fp8,
+            x_sf,
+            tables,
+            local_start,
+            count_hist,
+            count_flag,
+            count_bound,
+            count_rows,
+            count_row_offset,
         ).launch(
             grid=[
                 (logits.shape[0] + self.warps_per_cta - 1) // self.warps_per_cta,
@@ -184,6 +211,11 @@ class DSparkDraftRoutingKernel:
         x_sf: Optional[cute.Tensor],
         tables: Optional[cute.Tensor],
         local_start: cutlass.Int32,
+        count_hist: Optional[cute.Tensor],
+        count_flag: Optional[cute.Tensor],
+        count_bound: Optional[cute.Tensor],
+        count_rows: Optional[cute.Tensor],
+        count_row_offset: cutlass.Int32,
     ):
         thread, _, _ = cute.arch.thread_idx()
         cta, part, _ = cute.arch.block_idx()
@@ -208,7 +240,20 @@ class DSparkDraftRoutingKernel:
                 self.lay_out_tables(picks, tables, logits.shape[0], local_start, thread)
             else:
                 self.route(
-                    logits, lane_bias, input_ids, tid2eid, indices, weights, cta, thread, None
+                    logits,
+                    lane_bias,
+                    input_ids,
+                    tid2eid,
+                    indices,
+                    weights,
+                    cta,
+                    thread,
+                    None,
+                    count_hist,
+                    count_flag,
+                    count_bound,
+                    count_rows,
+                    count_row_offset,
                 )
         else:
             self.wait_and_release()
@@ -252,15 +297,23 @@ class DSparkDraftRoutingKernel:
         cta,
         thread,
         picks: Optional[cute.Tensor],
+        count_hist: Optional[cute.Tensor] = None,
+        count_flag: Optional[cute.Tensor] = None,
+        count_bound: Optional[cute.Tensor] = None,
+        count_rows: Optional[cute.Tensor] = None,
+        count_row_offset: cutlass.Int32 = 0,
     ):
         lane = thread % cute.arch.WARP_SIZE
         row = cta * self.warps_per_cta + thread // cute.arch.WARP_SIZE
         if row < logits.shape[0]:
             scores = []
+            nonzero = cutlass.Int32(0)
             for v in cutlass.range_constexpr(self.experts_per_lane):
-                scores.append(
-                    self.score(cutlass.Float32(logits[row, lane * self.experts_per_lane + v]))
-                )
+                logit = cutlass.Float32(logits[row, lane * self.experts_per_lane + v])
+                if cutlass.const_expr(self.count_picks):
+                    if _abs(logit) > cutlass.Float32(0.0):
+                        nonzero = cutlass.Int32(1)
+                scores.append(self.score(logit))
             picked = []
             if cutlass.const_expr(self.hashed):
                 token = input_ids[row]
@@ -293,6 +346,18 @@ class DSparkDraftRoutingKernel:
                     for v in cutlass.range_constexpr(self.experts_per_lane):
                         if lane * self.experts_per_lane + v == best_expert:
                             keys[v] = cutlass.Float32(float("-inf"))
+            if cutlass.const_expr(self.count_picks):
+                self.add_picks(
+                    picked,
+                    row,
+                    lane,
+                    nonzero,
+                    count_hist,
+                    count_flag,
+                    count_bound,
+                    count_rows,
+                    count_row_offset,
+                )
             # The mixture weights come from the unbiased scores of the picked experts.
             weights_k = []
             for k in cutlass.range_constexpr(self.top_k):
@@ -317,6 +382,50 @@ class DSparkDraftRoutingKernel:
                         * self.routed_scaling_factor
                     )
                     weights[row, k] = weight.to(weights.element_type)
+
+    @cute.jit
+    def add_picks(
+        self,
+        picked: list,
+        row,
+        lane,
+        nonzero,
+        count_hist: cute.Tensor,
+        count_flag: cute.Tensor,
+        count_bound: cute.Tensor,
+        count_rows: Optional[cute.Tensor],
+        count_row_offset: cutlass.Int32,
+    ):
+        """Lane ``k`` adds pick ``k`` when the row counts: flag set, a non-zero logit, below the live-row
+        bound (-1: none) and, with a row mask, its byte set."""
+        counted = cute.arch.warp_redux_sync(nonzero, "max")
+        if cutlass.Int32(count_flag[0]) == cutlass.Int32(0):
+            counted = cutlass.Int32(0)
+        g = row + count_row_offset
+        bound = cutlass.Int32(count_bound[0])
+        if bound >= cutlass.Int32(0):
+            if g >= bound:
+                counted = cutlass.Int32(0)
+        if cutlass.const_expr(self.count_mask):
+            if g < count_rows.shape[0]:
+                if cutlass.Int32(count_rows[g]) == cutlass.Int32(0):
+                    counted = cutlass.Int32(0)
+            else:
+                counted = cutlass.Int32(0)
+        if counted != cutlass.Int32(0):
+            if lane < self.top_k:
+                expert = picked[0]
+                for k in cutlass.range_constexpr(1, self.top_k):
+                    if lane == k:
+                        expert = picked[k]
+                if expert >= cutlass.Int32(0):
+                    if expert < self.num_experts:
+                        cute.arch.atomic_add(
+                            count_hist.iterator + expert,
+                            cutlass.Int32(1),
+                            sem="relaxed",
+                            scope="gpu",
+                        )
 
     @cute.jit
     def lay_out_tables(self, picks, tables, num_tokens, local_start, thread):
@@ -388,6 +497,8 @@ def _compile(
     tiles: tuple = (),
     num_local: int = 0,
     use_pdl: bool = False,
+    count_picks: bool = False,
+    count_mask: bool = False,
 ):
     hashed = ids_dtype is not None
     rows = cute.sym_int()
@@ -430,8 +541,30 @@ def _compile(
         if tiles
         else None
     )
+    count_hist = count_flag = count_bound = count_rows = None
+    if count_picks:
+        count_hist = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (num_experts,), stride_order=(0,)
+        )
+        count_flag, count_bound = (
+            cute.runtime.make_fake_compact_tensor(cutlass.Int32, (1,), stride_order=(0,))
+            for _ in range(2)
+        )
+        if count_mask:
+            count_rows = cute.runtime.make_fake_compact_tensor(
+                cutlass.Int8, (cute.sym_int(),), stride_order=(0,)
+            )
     kernel = DSparkDraftRoutingKernel(
-        num_experts, top_k, routed_scaling_factor, hashed, hidden, tiles, num_local, use_pdl
+        num_experts,
+        top_k,
+        routed_scaling_factor,
+        hashed,
+        hidden,
+        tiles,
+        num_local,
+        use_pdl,
+        count_picks,
+        count_mask,
     )
     return cute.compile(
         kernel,
@@ -446,6 +579,11 @@ def _compile(
         x_sf,
         tables,
         cutlass.Int32(0),
+        count_hist,
+        count_flag,
+        count_bound,
+        count_rows,
+        cutlass.Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--opt-level 2 --enable-tvm-ffi",
     )
@@ -458,14 +596,31 @@ def dspark_draft_routing(
     tid2eid: torch.Tensor | None,
     top_k: int,
     routed_scaling_factor: float,
+    counters: Optional[tuple] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Route ``[tokens, experts]`` logits; ``bias`` is None exactly when the gate is hashed."""
+    """Route ``[tokens, experts]`` logits; ``bias`` is None exactly when the gate is hashed. The warmup
+    placement's ``counters`` (``RouteCounters``) get the counted rows' picks as ``count_routing`` adds them."""
     num_tokens, num_experts = logits.shape
     indices = torch.empty(num_tokens, top_k, dtype=torch.int32, device=logits.device)
     weights = torch.empty(num_tokens, top_k, dtype=torch.float32, device=logits.device)
     if num_tokens == 0:
         return indices, weights
     hashed = bias is None
+    hist = flag = bound = mask = None
+    row_offset = 0
+    if counters is not None:
+        hist, flag, bound, mask, row_offset = counters
+        for name, value, size in (
+            ("histogram", hist, num_experts),
+            ("flag", flag, 1),
+            ("bound", bound, 1),
+        ):
+            if value.dtype != torch.int32 or value.shape != (size,) or not value.is_contiguous():
+                raise ValueError(f"the counters' {name} must be a contiguous int32 [{size}] tensor")
+        if mask is not None and (
+            mask.dtype != torch.int8 or mask.dim() != 1 or not mask.is_contiguous()
+        ):
+            raise ValueError("the counters' row mask must be a contiguous int8 vector")
     compiled = _compile(
         num_experts,
         top_k,
@@ -473,8 +628,27 @@ def dspark_draft_routing(
         logits.dtype,
         input_ids.dtype if hashed else None,
         tid2eid.dtype if hashed else None,
+        count_picks=counters is not None,
+        count_mask=mask is not None,
     )
-    compiled(logits, bias, input_ids, tid2eid, indices, weights, None, None, None, None, 0)
+    compiled(
+        logits,
+        bias,
+        input_ids,
+        tid2eid,
+        indices,
+        weights,
+        None,
+        None,
+        None,
+        None,
+        0,
+        hist,
+        flag,
+        bound,
+        mask,
+        int(row_offset),
+    )
     return indices, weights
 
 
@@ -530,6 +704,24 @@ def dspark_draft_route_mxfp8(
             hidden,
             tiles,
             count,
-            tables is not None and TRTLLM_ENABLE_PDL and is_blackwell_datacenter(),
-        )(logits, bias, None, None, indices, weights, x, x_fp8, x_sf, tables, first)
+            # Only the bias (a checkpoint weight) is read before the wait.
+            tables is not None and TRTLLM_ENABLE_PDL and is_sm_100f(),
+        )(
+            logits,
+            bias,
+            None,
+            None,
+            indices,
+            weights,
+            x,
+            x_fp8,
+            x_sf,
+            tables,
+            first,
+            None,
+            None,
+            None,
+            None,
+            0,
+        )
     return indices, weights, x_fp8.view(torch.float8_e4m3fn), x_sf, tables

@@ -114,7 +114,9 @@ def executor() -> PyExecutor:
     engine._disable_mpi = False
     engine._has_pending_connector_transfers = Mock(return_value=False)
     engine.hang_detector = SimpleNamespace(pause=nullcontext)
-    engine.request_broadcaster = SimpleNamespace(broadcast=lambda requests, **kwargs: requests)
+    engine.request_broadcaster = SimpleNamespace(
+        broadcast=lambda requests, **kwargs: requests, holds_requests=False
+    )
     engine.enable_iter_perf_stats = False
     engine.num_fetch_requests = 0
     engine.should_exclude_last_generation_logits = False

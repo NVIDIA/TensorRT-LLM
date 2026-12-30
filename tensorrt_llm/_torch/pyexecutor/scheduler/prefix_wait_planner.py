@@ -15,11 +15,12 @@
 """Keep a new context request queued while another request prefills a prefix it shares."""
 
 import hashlib
-from collections import defaultdict
-from typing import Dict, List, Optional, Sequence, Tuple
+from collections import OrderedDict, defaultdict
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ..conversation_activity import request_conversation_key
 from ..llm_request import LlmRequest
 
 # Prompt prefixes are compared in units of this many cache blocks.
@@ -28,6 +29,28 @@ PREFIX_UNIT_BLOCKS = 8
 MIN_GAIN_BLOCKS = 64
 # Scheduler passes a request may wait in total.
 MAX_WAIT_PASSES = 128
+# Token ids of the conversations' last prompts kept to digest only the new
+# units of a later turn, in bytes per planner (least recently seen go first).
+CONVERSATION_PREFIX_BYTES = 1 << 30
+
+
+class _ConversationPrefix(NamedTuple):
+    """A conversation's last prompt: its reuse scope, full-unit token ids and unit digests."""
+
+    scope: bytes
+    tokens: np.ndarray
+    fingerprints: List[bytes]
+
+
+def _common_units(known: np.ndarray, tokens: np.ndarray, unit: int) -> int:
+    """How many leading ``unit``-token units ``known`` and ``tokens`` share exactly."""
+    length = min(len(known), len(tokens)) // unit * unit
+    if length == 0:
+        return 0
+    head, known_head = tokens[:length], known[:length]
+    if np.array_equal(head, known_head):
+        return length // unit
+    return int(np.argmax(head != known_head)) // unit
 
 
 class PrefixWaitPlanner:
@@ -45,7 +68,11 @@ class PrefixWaitPlanner:
     at most ``MAX_WAIT_PASSES`` passes in total.
 
     Prefixes are compared by chained digests of ``PREFIX_UNIT_BLOCKS``-block
-    units of the prompt, seeded with the request's reuse scope. Multimodal
+    units of the prompt, seeded with the request's reuse scope. A later turn of
+    a conversation (``request_conversation_key``) extends its last prompt, so
+    the digests of the units it shares exactly with that prompt, compared token
+    by token, are taken from it and only the remaining units are digested: the
+    digests are the ones the whole prompt gives. Multimodal
     prompts are left out: their placeholder tokens do not identify the content.
     Decisions depend only on the requests and the cache manager's reuse tree,
     and each rank schedules once per executor iteration, so ranks that schedule
@@ -66,6 +93,9 @@ class PrefixWaitPlanner:
         self._owners_by_digest: Dict[bytes, set[int]] = defaultdict(set)
         # Passes each candidate of the last pass has waited.
         self._wait_passes: Dict[int, int] = {}
+        # Each conversation's last prompt, within CONVERSATION_PREFIX_BYTES.
+        self._conversation_prefixes: "OrderedDict[tuple, _ConversationPrefix]" = OrderedDict()
+        self._conversation_prefix_bytes = 0
 
     def plan(self, requests: Sequence[LlmRequest]) -> Dict[int, Optional[int]]:
         """Context requests to keep queued in this pass.
@@ -163,15 +193,48 @@ class PrefixWaitPlanner:
         num_units = max(len(tokens) - 1, 0) // unit
         array = np.asarray(tokens[: num_units * unit], dtype=np.int32)
         scope = repr((req.lora_task_id, req.cache_salt)).encode()
-        digest = hashlib.blake2b(scope, digest_size=16).digest()
-        fingerprints = []
-        for start in range(0, num_units * unit, unit):
+        conversation = request_conversation_key(req)
+        known = self._conversation_prefixes.get(conversation) if conversation is not None else None
+        # Digest k depends only on the scope and the first k units, so the
+        # units equal to the conversation's last prompt keep its digests.
+        reused = (
+            _common_units(known.tokens, array, unit)
+            if known is not None and known.scope == scope
+            else 0
+        )
+        if reused:
+            fingerprints = known.fingerprints[:reused]
+            digest = fingerprints[-1]
+        else:
+            fingerprints = []
+            digest = hashlib.blake2b(scope, digest_size=16).digest()
+        for start in range(reused * unit, num_units * unit, unit):
             digest = hashlib.blake2b(
                 digest + array[start : start + unit].tobytes(), digest_size=16
             ).digest()
             fingerprints.append(digest)
         self._fingerprints[request_id] = fingerprints
+        if conversation is not None:
+            self._remember_prefix(conversation, scope, array, fingerprints)
         return fingerprints
+
+    def _remember_prefix(
+        self, conversation: tuple, scope: bytes, array: np.ndarray, fingerprints: List[bytes]
+    ) -> None:
+        """Keep ``array`` and its digests as the conversation's last prompt."""
+        previous = self._conversation_prefixes.pop(conversation, None)
+        if previous is not None:
+            self._conversation_prefix_bytes -= previous.tokens.nbytes
+        if not array.size:
+            # No full unit to reuse; an entry without bytes would never count against the budget.
+            return
+        # A copy: the view's tokens belong to the request, which ends.
+        tokens = np.array(array, dtype=np.int32, copy=True)
+        self._conversation_prefixes[conversation] = _ConversationPrefix(scope, tokens, fingerprints)
+        self._conversation_prefix_bytes += tokens.nbytes
+        while self._conversation_prefix_bytes > CONVERSATION_PREFIX_BYTES:
+            _, evicted = self._conversation_prefixes.popitem(last=False)
+            self._conversation_prefix_bytes -= evicted.tokens.nbytes
 
     def _deepest_owner(self, fingerprints: List[bytes]) -> Tuple[Optional[LlmRequest], int]:
         """The owner that shares the most units with ``fingerprints``, and that count."""
@@ -216,6 +279,7 @@ class PrefixWaitPlanner:
         if owner is None:
             return None
         shared = units * self._unit_tokens
+        # A wait pays only if shared - reusable >= MIN_GAIN, and reusable >= 0.
         if shared < self._min_gain_tokens:
             return None
         # Only the part of the prefix the request may claim counts: a spec
@@ -225,6 +289,18 @@ class PrefixWaitPlanner:
             shared = min(shared, limit)
             if shared < self._min_gain_tokens:
                 return None
+        # Only the first ``shared`` tokens decide shared - reusable: a walk
+        # capped there (as a claim cap caps it) matches the full walk below
+        # ``shared`` and stays at most ``shared`` otherwise, so the capped gain
+        # decides as the full one would.
+        reusable = self._kv_cache_manager.probe_context_reuse(req, max_depth=shared) or 0
+        if limit is not None:
+            reusable = min(reusable, limit)
+        if shared - reusable < self._min_gain_tokens:
+            return None
+        # A cache that reuses only some depths (SWA windows kept at chunk ends or
+        # branch points) can stop the capped walk short of ``shared`` while the
+        # full walk reuses deeper; a wait is therefore confirmed by the full walk.
         reusable = self._kv_cache_manager.probe_context_reuse(req) or 0
         if limit is not None:
             reusable = min(reusable, limit)

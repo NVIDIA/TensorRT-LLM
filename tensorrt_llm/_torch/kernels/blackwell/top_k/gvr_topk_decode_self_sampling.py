@@ -3214,6 +3214,15 @@ def _tie_seg_count(
 
 
 @cute.jit
+def _row_put(row, pos, value, remote: cutlass.Constexpr = False):
+    """``row[pos] = value``; ``remote``: ``row`` is the DSMEM address of another CTA's Int32 row list."""
+    if cutlass.const_expr(remote):
+        _st_shared_cluster_i32(row + pos * Int32(4), value)
+    else:
+        row[pos] = value
+
+
+@cute.jit
 def _tie_seg_write(
     x_addr,
     n,
@@ -3235,11 +3244,13 @@ def _tie_seg_write(
     packed16: cutlass.Constexpr = False,
     index_base=0,
     cluster_stage: cutlass.Constexpr = False,
+    remote_row: cutlass.Constexpr = False,
 ):
     """Second pass after ``_tie_seg_count`` (same thr, tie_m): the keys above ``thr`` land at
     out_row[p] for p < n_a (``stage``: as key << 32 | idx at s_stg[p] for p < n_a) and the ties
     at out_row[base2 + p] for p < n_t, p being the rank in the class by index. Only the segments
-    holding such positions are read."""
+    holding such positions are read. ``remote_row``: ``out_row`` is the DSMEM address of the
+    cluster's row list (a folded finalize's, in rank 0)."""
     NW = blk // 32
     wid = tidx >> Int32(5)
     VE = 8 if packed16 else 4
@@ -3304,12 +3315,12 @@ def _tie_seg_write(
                                         else:
                                             s_stg[q1] = word
                                     else:
-                                        out_row[q1] = index_base + e
+                                        _row_put(out_row, q1, index_base + e, remote_row)
                                 q1 = q1 + Int32(1)
                             if tie_m != Int32(0):
                                 if ku == thr:
                                     if q2 < e2:
-                                        out_row[base2 + q2] = index_base + e
+                                        _row_put(out_row, base2 + q2, index_base + e, remote_row)
                                     q2 = q2 + Int32(1)
                     p1 = p1 + cute.arch.shuffle_sync(i1, Int32(31))
                     p2 = p2 + cute.arch.shuffle_sync(i2, Int32(31))
@@ -3884,6 +3895,7 @@ def _tie_candidate_row(
     hint_have=None,
     hint_key=None,
     dtype=None,
+    remote_row: cutlass.Constexpr = False,
 ):
     """Verify a candidate on contiguous rank slices and emit the smallest boundary indices.
 
@@ -3891,7 +3903,10 @@ def _tie_candidate_row(
     the slice. Prefix sums of the CTA counts then locate them in the row. A failed check
     leaves the output alone for the full radix selection. A negative result tells a cluster
     how many greater keys were staged for its existing rank-zero refinement.
+    ``remote_row`` (FP32): ``out_row`` is the DSMEM address of the cluster's row list (a folded
+    finalize's, in rank 0), which every rank writes its slice into.
     """
+    assert not (remote_row and packed16), "a remote row list serves the FP32 rows"
     VE = 8 if packed16 else 4
     VU = 4 if packed16 else 1
     SEG_MAX = min(2048, (stg_bytes - 16) // 8 - 1)
@@ -4000,10 +4015,12 @@ def _tie_candidate_row(
             if total_eq == n:
                 j = rank * Int32(blk) + tidx
                 while j < k:
-                    out_row[j] = j
+                    _row_put(out_row, j, j, remote_row)
                     j = j + Int32(blk * cs)
             else:
-                if cutlass.const_expr(cs > 1):
+                if cutlass.const_expr(remote_row):
+                    dest = out_row + before_gt * Int32(4)
+                elif cutlass.const_expr(cs > 1):
                     dest = cute.make_tensor(out_row.iterator + before_gt, out_row.layout)
                 else:
                     dest = out_row
@@ -4027,6 +4044,7 @@ def _tie_candidate_row(
                     VU,
                     packed16,
                     first,
+                    remote_row=remote_row,
                 )
         elif cutlass.const_expr(packed16 and low_scratch is not None):
             if gt >= k and gt <= Int32(LOCAL_CAP):
@@ -4102,6 +4120,7 @@ def _tie_candidate_row(
                     packed16,
                     first,
                     True,
+                    remote_row,
                 )
                 handled = -total_gt
     cute.arch.barrier()
@@ -19706,9 +19725,15 @@ class GvrClusKernel:
     - ``async_refine_bf16`` (BFloat16 only): rows with mc <= QUADC_CLUS send their
       crossing candidates to rank 0 with st.async on rank 0's mbarrier.
 
+    With ``det`` on (FP32), ``fused_merge``, ``push_merge``, ``pdl`` and ``fin`` keep their
+    meaning: the merges add the same integer histograms, the rank prefix per bin reads the
+    pushed copies, and with ``fin`` every write of the row's selection (the emission and the
+    tie paths of every rank) lands in rank 0's row list over DSMEM, so the selected set and
+    the folded row are the deterministic build's.
+
     BF16 rows that make no plain DSMEM store after the merge (whole rows,
     async-refine rows) arrive relaxed at the exit barrier and skip it under
-    ``push_merge``; FP32 whole rows without ``fin`` also skip it under
+    ``push_merge``; FP32 whole rows without ``fin`` or ``det`` also skip it under
     ``push_merge``; other rows keep the releasing cluster sync.
     """
 
@@ -19740,8 +19765,12 @@ class GvrClusKernel:
     ) -> None:
         self.det = bool(det)
         self.wave_sms = int(wave_sms)  # route() wave budget of the big-occupancy flag
+        # The deterministic build (FP32) also takes the push / fused merges: both add the same
+        # integer histograms, and its rank prefix per bin (s_prebin) reads the pushed copies.
         allow_merge_opt = (
-            dtype in (cutlass.BFloat16, cutlass.Float32) and not self.det and nbs == 256
+            dtype in (cutlass.BFloat16, cutlass.Float32)
+            and (not self.det or dtype is cutlass.Float32)
+            and nbs == 256
         )
         self.push_merge = bool(push_merge) and allow_merge_opt
         self.sample_floor = 256 if dtype is cutlass.Float32 and cs != 3 else int(sample_floor)
@@ -19764,7 +19793,8 @@ class GvrClusKernel:
         self.fin_page = int(fin_page)
         if self.fin:
             # The host folds FP32 rows only; BF16 rows may skip the exit cluster barrier it needs.
-            assert varlen and not det and dtype is cutlass.Float32, (
+            # The deterministic build folds too: its row writes then land in rank 0's row list.
+            assert varlen and dtype is cutlass.Float32, (
                 "the finalize fold serves the FP32 varlen decode engine"
             )
             assert fin_k % 2 == 0 and fin_k <= 1024, "fold: even k <= 1024 (two keys per thread)"
@@ -21872,9 +21902,17 @@ class GvrClusKernel:
                             q3_ = cutlass.Int32(0)
                             for r_ in cutlass.range_constexpr(CS - 1):
                                 if cutlass.Int32(r_) < rank:
-                                    h0_, h1_, h2_, h3_ = C._ld_shared_cluster_v4_u32(
-                                        C._mapa_shared_cluster_addr(hoff_, cutlass.Int32(r_))
-                                    )
+                                    if cutlass.const_expr(self.push_merge):
+                                        # rank r_'s counts as it pushed them (s_recv slot r_)
+                                        rb_ = cutlass.Int32(r_ * NBS) + tb_ * cutlass.Int32(4)
+                                        h0_ = s_recv[rb_]
+                                        h1_ = s_recv[rb_ + cutlass.Int32(1)]
+                                        h2_ = s_recv[rb_ + cutlass.Int32(2)]
+                                        h3_ = s_recv[rb_ + cutlass.Int32(3)]
+                                    else:
+                                        h0_, h1_, h2_, h3_ = C._ld_shared_cluster_v4_u32(
+                                            C._mapa_shared_cluster_addr(hoff_, cutlass.Int32(r_))
+                                        )
                                     q0_ = q0_ + h0_
                                     q1_ = q1_ + h1_
                                     q2_ = q2_ + h2_
@@ -22096,7 +22134,14 @@ class GvrClusKernel:
                             if jj_ >= wcnt_:
                                 bq_ = cutlass.Int32(-1)
                             if bq_ > bacc_:
-                                out_row[p1b] = ix_
+                                if cutlass.const_expr(self.fin):
+                                    # into rank 0's row list, after its ck64c (as _p5_emit)
+                                    C._st_shared_cluster_i32(
+                                        rk64 + cutlass.Int32(self.cmp * 8) + p1b * cutlass.Int32(4),
+                                        ix_,
+                                    )
+                                else:
+                                    out_row[p1b] = ix_
                                 p1b = p1b + cutlass.Int32(1)
                             if bq_ == bcrs_:
                                 if p2b < CMP:
@@ -22239,7 +22284,17 @@ class GvrClusKernel:
                                 ma_ = C.ballot(bq_ > bacc_)
                                 mc_ = C.ballot(bq_ == bcrs_)
                                 if bq_ > bacc_:
-                                    out_row[p1b + cutlass.Int32(C.popc(ma_ & lt_))] = ii_
+                                    if cutlass.const_expr(self.fin):
+                                        # into rank 0's row list over DSMEM
+                                        C._st_shared_cluster_i32(
+                                            rk64
+                                            + cutlass.Int32(self.cmp * 8)
+                                            + (p1b + cutlass.Int32(C.popc(ma_ & lt_)))
+                                            * cutlass.Int32(4),
+                                            ii_,
+                                        )
+                                    else:
+                                        out_row[p1b + cutlass.Int32(C.popc(ma_ & lt_))] = ii_
                                 if bq_ == bcrs_:
                                     sl_ = p2b + cutlass.Int32(C.popc(mc_ & lt_))
                                     if sl_ < CMP:
@@ -22267,7 +22322,17 @@ class GvrClusKernel:
                                 ma_ = C.ballot(bq_ > bacc_)
                                 mc_ = C.ballot(bq_ == bcrs_)
                                 if bq_ > bacc_:
-                                    out_row[p1b + cutlass.Int32(C.popc(ma_ & lt_))] = ii_
+                                    if cutlass.const_expr(self.fin):
+                                        # into rank 0's row list over DSMEM
+                                        C._st_shared_cluster_i32(
+                                            rk64
+                                            + cutlass.Int32(self.cmp * 8)
+                                            + (p1b + cutlass.Int32(C.popc(ma_ & lt_)))
+                                            * cutlass.Int32(4),
+                                            ii_,
+                                        )
+                                    else:
+                                        out_row[p1b + cutlass.Int32(C.popc(ma_ & lt_))] = ii_
                                 if bq_ == bcrs_:
                                     sl_ = p2b + cutlass.Int32(C.popc(mc_ & lt_))
                                     if sl_ < CMP:
@@ -22349,7 +22414,13 @@ class GvrClusKernel:
                     if prefix == n:
                         j = rank * cutlass.Int32(BLK) + tidx
                         while j < k:
-                            out_row[j] = j
+                            if cutlass.const_expr(self.fin):
+                                # into rank 0's row list over DSMEM
+                                C._st_shared_cluster_i32(
+                                    rk64 + cutlass.Int32(self.cmp * 8) + j * cutlass.Int32(4), j
+                                )
+                            else:
+                                out_row[j] = j
                             j = j + cutlass.Int32(BLK * CS)
                         degen = cutlass.Int32(2)
                     elif (prefix & cutlass.Int32(~3)) > (
@@ -22362,23 +22433,44 @@ class GvrClusKernel:
                             - ((k + cutlass.Int32(3)) & cutlass.Int32(~3))
                         )
                     else:
-                        result = _tie_candidate_row(
-                            x_addr,
-                            n,
-                            k,
-                            out_row,
-                            s_hist,
-                            sbase,
-                            tidx,
-                            lane,
-                            rank,
-                            BLK,
-                            CS,
-                            self.cbuf_bytes,
-                            stage_cap=self.cmp,
-                            hint_have=s_res[6],
-                            hint_key=cutlass.Uint32(s_res[7]),
-                        )
+                        if cutlass.const_expr(self.fin):
+                            # every rank writes its slice of the row into rank 0's row list
+                            result = _tie_candidate_row(
+                                x_addr,
+                                n,
+                                k,
+                                rk64 + cutlass.Int32(self.cmp * 8),
+                                s_hist,
+                                sbase,
+                                tidx,
+                                lane,
+                                rank,
+                                BLK,
+                                CS,
+                                self.cbuf_bytes,
+                                stage_cap=self.cmp,
+                                hint_have=s_res[6],
+                                hint_key=cutlass.Uint32(s_res[7]),
+                                remote_row=True,
+                            )
+                        else:
+                            result = _tie_candidate_row(
+                                x_addr,
+                                n,
+                                k,
+                                out_row,
+                                s_hist,
+                                sbase,
+                                tidx,
+                                lane,
+                                rank,
+                                BLK,
+                                CS,
+                                self.cbuf_bytes,
+                                stage_cap=self.cmp,
+                                hint_have=s_res[6],
+                                hint_key=cutlass.Uint32(s_res[7]),
+                            )
                         if result == cutlass.Int32(1):
                             degen = cutlass.Int32(2)
                         elif result < cutlass.Int32(0):
@@ -22418,9 +22510,11 @@ class GvrClusKernel:
                     else:
                         C._cluster_arrive_aligned()
                     C._cluster_wait_aligned()
-            elif cutlass.const_expr(self.push_merge and not self.fin):
+            elif cutlass.const_expr(self.push_merge and not self.fin and not self.det):
                 # Whole rows make no DSMEM store after the merge, and every peer
-                # push into this CTA completed on s_hmbar before the merge.
+                # push into this CTA completed on s_hmbar before the merge. (A
+                # deterministic whole row may still take the tie paths, which read
+                # peer shared memory after the merge: it keeps the sync.)
                 if whole == cutlass.Int32(0):
                     C._cluster_sync_aligned()  # ==== clus.sync (exit) ====
             else:
@@ -23250,7 +23344,7 @@ def get_compiled__clus(
     """
     if det:
         assert dtype == "f32", "deterministic mode is fp32-only"
-    allow_merge_opt = dtype in ("bf16", "f32") and not det and tpl[3] == 256
+    allow_merge_opt = dtype in ("bf16", "f32") and (not det or dtype == "f32") and tpl[3] == 256
     fused_merge_opt = bool(fused_merge) and allow_merge_opt
     push_merge_opt = bool(push_merge) and allow_merge_opt
     key = (

@@ -35,14 +35,15 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.dsv4_route_tabl
     dsv4_route_nvfp4_quant_tables,
     dsv4_route_tables,
     dynamic_ep_applies,
+    dynamic_ep_of,
     fp4_moe_runner_tables,
     routing_table_max_ctas,
     table_permutation,
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
-    reason="sm_103 (GB300)",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="sm_103 (GB300) or sm_107 (VR200)",
 )
 H, TOPK, SCALE = 5120, 6, 2.5
 TILES = [8, 16, 32]
@@ -140,6 +141,10 @@ def test_dynamic_ep_rule():
     assert dynamic_ep_applies(1, 6, False, 2, 4)
     assert not dynamic_ep_applies(1, 9, False, 2, 4)  # past the route launch's tables
     assert not dynamic_ep_applies(1, 6, True, 2, 4)  # attention DP
+    # four ranks only for a caller that passes `(rank, N)` on (the tep8 target's TP16 layout)
+    assert not dynamic_ep_applies(1, 6, False, 4, 4)
+    assert dynamic_ep_applies(1, 6, False, 4, 4, sizes=(2, 4))
+    assert not dynamic_ep_applies(1, 6, False, 8, 2, sizes=(2, 4))
 
 
 _EXPERTS, _LOCAL, _OFF, _INTER = 256, 128, 128, 128
@@ -196,8 +201,10 @@ def test_runner_cute_dynamic_cells(cell, big_layer, certifying):  # noqa: F811
     if dyn is None:  # the static window of EP rank 1
         off, local = 192, 192
         ops = {k: v[off : off + local] for k, v in full.items()}
-    else:
-        off, local, ops = 192 * dyn, 192, full
+    else:  # the static window of the split's rank beside every expert
+        rank, size = dynamic_ep_of(dyn)
+        local = _BIG_EXPERTS // size
+        off, ops = local * rank, full
     held = ops["gemm1_weights"].shape[0]
     ids, w, tables = dsv4_route_tables(logits, bias, TOPK, SCALE, H, off, local, TILES, dyn)
     s1, sg, s2 = scalars(held, float(g), 1.0 / 32.0)

@@ -11,14 +11,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-
-try:
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2 import (
-        attention,
-    )
-except NoTarget as error:  # a build without this target's library; a broken library still fails
-    pytest.skip(str(error), allow_module_level=True)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_replay_compression import (
+    csa2_replay_compression_batch,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -57,7 +52,7 @@ def _expected(segs, hist, ratio=2):
     ids=["repeated-prompt", "mixed", "short"],
 )
 def test_replay_batch_starts_at_the_global_end_group(segs, hist):
-    rows, starts, cu_seq, cu_comp, out, max_outputs = attention._replay_compression_batch(
+    rows, starts, cu_seq, cu_comp, out, max_outputs = csa2_replay_compression_batch(
         _ctx(segs, hist), 2
     )
     e_rows, e_starts, e_out = _expected(segs, hist)
@@ -72,8 +67,8 @@ def test_replay_batch_starts_at_the_global_end_group(segs, hist):
 
 
 def test_no_replay_keeps_the_plan_batch():
-    assert attention._replay_compression_batch(_ctx([(0, 141, 0, 34816)], (0,)), 2) is None
-    assert attention._replay_compression_batch(_ctx([(0, 8, 0, 40)], (32,)), 2) is None
+    assert csa2_replay_compression_batch(_ctx([(0, 141, 0, 34816)], (0,)), 2) is None
+    assert csa2_replay_compression_batch(_ctx([(0, 8, 0, 40)], (32,)), 2) is None
     ctx = _ctx([(0, 141, 0, 34816)], (34815,))
     ctx.hist_rows = None
-    assert attention._replay_compression_batch(ctx, 2) is None
+    assert csa2_replay_compression_batch(ctx, 2) is None

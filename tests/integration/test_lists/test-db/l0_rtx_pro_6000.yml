@@ -75,6 +75,7 @@ l0_rtx_pro_6000:
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_store_rows.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_swa_slots.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_compressor.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_replay_compression.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_q_norm.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/test_modeling_v2_engram_ll_allgather.py
   - test_e2e.py::test_ptp_quickstart_bert[TRTLLM-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]

@@ -132,13 +132,14 @@ def test_dep2_loader_shares_the_larger_fc1_scale(monkeypatch):
     """dep2 `load_experts` (CuTe-DSL grouped GEMMs): `o1_gate` from the larger scale."""
     wts = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__dep2.weights")
 
-    def layout(up_w, up_s, gate_w, gate_s, down_w, down_s):  # plain [up | gate], no CuTe-DSL tiling
+    def layout(up_w, up_s, gate_w, gate_s, down_w, down_s, *, kernel=None):  # plain [up | gate]
         return torch.cat([up_w, gate_w]), torch.cat([up_s, gate_s]), down_w, down_s
 
     monkeypatch.setattr(wts, "cute_dsl_moe_layout", layout)
     inter_t = wts.padded_inter(INTER, 1)
     ck = _checkpoint(1)
     moe = _runner_moe(inter_t)
+    moe.kernel = None  # dep2's grouped-GEMM kernel, which the plain layout ignores
     wts.load_experts(moe, ck, PREFIX, DEV)
 
     ws13 = torch.tensor([max(p) for p in PAIRS], device=DEV)

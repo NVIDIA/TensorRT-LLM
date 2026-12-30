@@ -202,13 +202,13 @@ class LowLatencyAllGather:
             and 2 * (x0.numel() * x0.element_size() // 4) <= self.max_shard_words
         )
 
-    def gather(self, x: torch.Tensor) -> Optional[torch.Tensor]:
-        """``[rows, nranks * width]``: every rank's ``[rows, width]`` shard in rank order, or None
-        when the shard is unsupported (then no rank may launch: the shapes agree across ranks)."""
+    def gather(self, x: torch.Tensor, max_programs: Optional[int] = None) -> Optional[torch.Tensor]:
+        """``[rows, nranks * width]``: every rank's ``[rows, width]`` shard in rank order (``max_programs`` caps the
+        grid), or None when the shard is unsupported (then no rank may launch: the shapes agree across ranks)."""
         if not self.supports(x):
             return None
         out = self._output(x)
-        self._launch(x, out, x, out, pair=False)
+        self._launch(x, out, x, out, pair=False, max_programs=max_programs)
         return out
 
     def gather_pair(

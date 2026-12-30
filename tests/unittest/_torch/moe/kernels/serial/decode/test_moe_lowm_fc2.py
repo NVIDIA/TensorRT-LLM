@@ -258,6 +258,46 @@ def test_fc1_only_then_cute_fc2_is_bitwise(m, shape, kind):
         _assert_same_expert_rows(got, ref)
 
 
+# MV2-EXCEPTION(unit-test): regression test; on SM107 the CuTe FC2 stood in for the K128 FC2 cubin with the K64 MMA
+# (a different block-scaled accumulation, 1-2 bf16 ulp on full-range scales).
+_TEP8_WINDOW = _ALL_LOCAL._replace(local=192, local_picks=3)
+
+
+@pytest.mark.skipif(not _SM107, reason="SM107: the K128 FC2 cubin the CuTe FC2 stands in for")
+@pytest.mark.parametrize("kind", ["random", "signed_zeros", "full_sf"])
+@pytest.mark.parametrize("m", [1, 2, 6, 8, 12, 16])
+def test_sm107_cute_fc2_every_k128_tactic_is_bitwise(m, kind):
+    """Every tile-8 tactic of the SM107 FC2 cubin at the tep8 operand: the runner's FC1-only run then the CuTe FC2 gives
+    the full run's expert rows bit for bit."""
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+
+    runner = _runner()
+    shape = _TEP8_WINDOW
+    ids, w, ins = _inputs(m, shape, kind)
+    fc2_args = SimpleNamespace(
+        gemm2_weights=ins[5], gemm2_weights_scale=ins[6], output2_scale_scalar=ins[8]
+    )
+    configs = runner.get_valid_configs(shape.top_k, shape.hidden, shape.inter, shape.local, m)
+    tactics = [
+        [tile, config]
+        for tile, config in configs
+        if tile == _TILE
+        and runner.get_gemm2_kernel_name(tile, config) == decode_moe._SM107_FC2_CUBIN
+    ]
+    assert tactics, "the qualified SM107 FC2 cubin must be available"
+    for tactic in tactics:
+        common = _common(shape, ins, ids, w, tactic)
+        ref = runner.run_moe(*common)
+        got = decode_moe.run_cute_fc2(
+            runner.run_moe_fc1(*decode_moe.fc1_only_args(common)),
+            fc2_args,
+            None,
+            cubin_tile_k=decode_moe.fc2_cubin_tile_k(runner, 0, tactic),
+        )
+        torch.cuda.synchronize()
+        _assert_same_expert_rows(got, ref)
+
+
 @_datacenter_fc2
 def test_fc1_only_requires_unfinalized():
     from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import fc1_only_args

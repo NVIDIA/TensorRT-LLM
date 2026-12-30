@@ -158,9 +158,8 @@ def _layer(L):
         elif p.dtype.is_floating_point:
             p.data.normal_(0, 0.02)
     m.attn_sink.data.normal_(0, 1)
-    m.wo_a_scale.data.fill_(
-        2.0**-6
-    )  # the grouped o_a's 128x128 block multipliers are powers of two
+    if m.wo_a_scale.dtype == torch.float32:  # SM107's K32 codes took 121 (2^-6) above
+        m.wo_a_scale.data.fill_(2.0**-6)  # the 128x128 block multipliers are powers of two
     for nm in ("q_norm", "kv_norm", "c_norm", "i_knorm"):
         if hasattr(m, nm):
             getattr(m, nm).data.fill_(1.0)
@@ -173,6 +172,16 @@ def _layer(L):
 def _bf16(m, name):
     w, s = getattr(m, name), getattr(m, name + "_s")
     return (w.float() * torch.exp2(s.float() - 127).repeat_interleave(32, 1)).to(torch.bfloat16)
+
+
+def _o_a_bf16(m):
+    """The grouped o_a `[G*R, D]` in bf16, from SM107's per-row K32 UE8M0 codes or SM103's block-128 multipliers."""
+    s = m.wo_a_scale
+    if s.dtype == torch.uint8:
+        s = torch.exp2(s.float() - 127).repeat_interleave(32, 1)
+    else:
+        s = s.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    return (m.wo_a.float() * s).to(torch.bfloat16)
 
 
 def _rope(m, ctx, x, pos, inverse=False):
@@ -295,10 +304,7 @@ def _torch_forward(m, x, ctx):
         ctx.floor,
     )
     a = _rope(m, ctx, a, pos, inverse=True).reshape(n, m.gl, -1)
-    # the grouped o_a dequantized to bf16 `[G*R, D]`
-    wo_a = (m.wo_a.float() * m.wo_a_scale.repeat_interleave(128, 0).repeat_interleave(128, 1)).to(
-        torch.bfloat16
-    )
+    wo_a = _o_a_bf16(m)
     parts = [
         cublas_mm(a[:, g].contiguous(), wo_a[g * m.o_rank : (g + 1) * m.o_rank].t())
         for g in range(m.gl)
@@ -373,7 +379,7 @@ def test_shared_context_matches_torch_and_decode_kernel(L, nreq, qlen, base):
     assert rel_pair < 0.08, rel_pair  # measured 0.055-0.060 over these cells
 
 
-def _ctx_chunks(lens, bases):
+def _ctx_chunks(lens, bases, ctx_cls=att.StepCtx):
     """A context step of several requests: (rows `lens[r]` starting at position `bases[r]`)."""
     pos = torch.cat([base + torch.arange(n, device=DEV) for n, base in zip(lens, bases)]).int()
     rid = torch.cat([torch.full((n,), r, device=DEV) for r, n in enumerate(lens)])
@@ -394,7 +400,7 @@ def _ctx_chunks(lens, bases):
         "INDEX",
     ):  # the pools are random on first use: fix their contents whatever the call order
         kvm.pool(20, role)
-    return att.StepCtx(
+    return ctx_cls(
         pos=pos, rid=rid, cs=cs, ce=ce, segs=segs, kvm=kvm, rope=rope, nreq=len(lens), paged=False
     )
 
@@ -433,7 +439,7 @@ def test_bounded_replay_boundary_matches_truncated_full_layer():
         saved_seq_lens=torch.tensor(lens), saved_num_cached=[], replay_prompt_lens=[], saved_prompt_lens=[],
         num_encoder_tokens=sum(lens), swa_floors=floors,
     )  # fmt: skip
-    ctx = _ctx_chunks(lens, bases)
+    ctx = _ctx_chunks(lens, bases, modeling._LayerContext)  # the core's per-pass context
     boundary = NS(publish_global=lambda h, pre_mix, c: attn.publish_global(h, c))
     h_sub, _, dctx, kept = modeling.ModelingV2Core._enter_decoder(
         None, boundary, x, torch.zeros(sum(lens), 4, device=DEV), ctx, plan

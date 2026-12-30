@@ -17,6 +17,7 @@
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaDriverWrapper.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/kernels/csa2SparseContext/csa2SparseContext.h"
 #include "tensorrt_llm/kernels/csa2SparseContext/csa2SparseContextKernel.cuh"
 #include "tensorrt_llm/kernels/csa2SparseContext/csa2SparseMlaSm103Kernel.cuh"
@@ -42,7 +43,7 @@ CUtensorMap encodeTensorMap(int rank, uint64_t const* dims, uint64_t const* stri
     void const* base, CUtensorMapDataType dataType, CUtensorMapSwizzle swizzle, CUtensorMapL2promotion l2Promotion)
 {
     CUtensorMap tensorMap{};
-    uint32_t const elementStrides[3] = {1, 1, 1};
+    uint32_t const elementStrides[5] = {1, 1, 1, 1, 1};
     auto const driver = common::CUDADriverWrapper::getInstance();
     TLLM_CU_CHECK(driver->cuTensorMapEncodeTiled(&tensorMap, dataType, rank, const_cast<void*>(base), dims, strideBytes,
         box, elementStrides, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, l2Promotion, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE));
@@ -71,6 +72,19 @@ CUtensorMap makeTokenMap(void const* base, int64_t tokens, int64_t tokenStride, 
         effTokenStride * static_cast<uint64_t>(elementBytes)};
     uint32_t const box[3] = {boxChannels, boxHeads, 1};
     return encodeTensorMap(3, dims, strides, box, base, dataType, swizzle, l2Promotion);
+}
+
+// The FP8 o_a input [groups][tokens][8 heads][4 blocks][128] of the four-slot ring's TMA stores: one box is block b of
+// 8 heads x 4 groups (an epilogue warp's 32 heads) for one token.
+CUtensorMap makeFp8OutMap(Csa2SparseContextParams const& p)
+{
+    uint64_t const dims[5] = {128, 4, static_cast<uint64_t>(p.headsPerGroup),
+        static_cast<uint64_t>(kNumHeads / p.headsPerGroup), static_cast<uint64_t>(p.numTokens)};
+    uint64_t const strides[4]
+        = {128, kHeadDim, static_cast<uint64_t>(p.fp8GroupStride), static_cast<uint64_t>(p.fp8TokenStride)};
+    uint32_t const box[5] = {128, 1, 8, 4, 1};
+    return encodeTensorMap(5, dims, strides, box, p.fp8Out, CU_TENSOR_MAP_DATA_TYPE_UINT8, CU_TENSOR_MAP_SWIZZLE_128B,
+        CU_TENSOR_MAP_L2_PROMOTION_NONE);
 }
 
 bool isAligned(void const* pointer, size_t alignment)
@@ -161,10 +175,13 @@ void checkParams(Csa2SparseContextParams const& p, OutputMode mode)
                 && kNumHeads % p.headsPerGroup == 0 && p.fp8TokenStride % 32 == 0 && p.fp8GroupStride % 32 == 0
                 && nonOverlapping2D(groups, p.fp8GroupStride, p.numTokens, p.fp8TokenStride, rowBytes),
             "CSA2 sparse context FP8 output must be 32-B aligned with non-overlapping 32-B multiple strides");
+        TLLM_CHECK_WITH_INFO(p.fp8ScaleTokenStride == 1 || p.fp8ScaleBlockStride == 1,
+            "CSA2 sparse context FP8 output scales need a unit token or block stride");
         int const blocksPerGroup = p.headsPerGroup * 4;
-        TLLM_CHECK_WITH_INFO(p.fp8Scale != nullptr && p.fp8ScaleRows == (p.numTokens + 3) / 4 * 4
-                && nonOverlapping2D(
-                    groups, p.fp8ScaleGroupStride, blocksPerGroup, p.fp8ScaleBlockStride, p.fp8ScaleRows)
+        bool const scalesDisjoint = p.fp8ScaleTokenStride == 1
+            ? nonOverlapping2D(groups, p.fp8ScaleGroupStride, blocksPerGroup, p.fp8ScaleBlockStride, p.fp8ScaleRows)
+            : nonOverlapping2D(groups, p.fp8ScaleGroupStride, p.fp8ScaleRows, p.fp8ScaleTokenStride, blocksPerGroup);
+        TLLM_CHECK_WITH_INFO(p.fp8Scale != nullptr && p.fp8ScaleRows == (p.numTokens + 3) / 4 * 4 && scalesDisjoint
                 && p.positions != nullptr && p.ropeCosSin != nullptr && isAligned(p.ropeCosSin, 16)
                 && p.ropeCosSinRows > 0,
             "CSA2 sparse context FP8 output needs non-overlapping scales, positions and non-empty RoPE cos/sin");
@@ -227,6 +244,66 @@ void ensureDynamicSmemAttribute(size_t smemBytes)
     int device = 0;
     uint64_t const ctxId = currentContextId(device);
     ensureDynamicSmemAttribute<KernelFn>(smemBytes, device, ctxId);
+}
+
+// The kernel needs more than the default 48 KB of dynamic shared memory; the attributes are set once per CUDA context
+// generation of a device. The four-slot ring also needs the oversized shared memory mode, set through the driver API
+// (some CUDA runtimes reject the attribute); returns false when the device or driver refuses it.
+template <bool kBf16Q, bool kFp8Out, int kSlots>
+bool ensureSharedMemoryAttribute()
+{
+    constexpr auto fn = &csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots>;
+    if constexpr (kSlots == 3)
+    {
+        ensureDynamicSmemAttribute<fn>(detail::kSmemBytes<kSlots>);
+        return true;
+    }
+    else
+    {
+        static std::array<std::atomic<uint64_t>, kMaxDevices> setCtx{};
+        static std::array<std::atomic<uint64_t>, kMaxDevices> refusedCtx{};
+        int device = 0;
+        uint64_t const ctxId = currentContextId(device);
+        if (device >= 0 && device < kMaxDevices)
+        {
+            if (setCtx[device].load(std::memory_order_acquire) == ctxId)
+            {
+                return true;
+            }
+            if (refusedCtx[device].load(std::memory_order_acquire) == ctxId)
+            {
+                return false;
+            }
+        }
+        // CU_DEVICE_ATTRIBUTE 150: the oversized shared memory available to one block; CU_FUNC_ATTRIBUTE 17: the shared
+        // memory mode, 3 = allow oversized (the maximum dynamic size stays at the opt-in; launches may exceed it).
+        constexpr auto kOversizedPerBlock = static_cast<CUdevice_attribute>(150);
+        constexpr auto kSharedMemoryMode = static_cast<CUfunction_attribute>(17);
+        constexpr int kAllowOversized = 3;
+        auto const driver = common::CUDADriverWrapper::getInstance();
+        cudaFuncAttributes attributes{};
+        CUdevice cuDevice = 0;
+        int oversized = 0;
+        CUfunction function = nullptr;
+        TLLM_CUDA_CHECK(cudaFuncGetAttributes(&attributes, fn));
+        TLLM_CUDA_CHECK(cudaGetFuncBySymbol(&function, reinterpret_cast<void const*>(fn)));
+        bool const ok = driver->cuCtxGetDevice(&cuDevice) == CUDA_SUCCESS
+            && driver->cuDeviceGetAttribute(&oversized, kOversizedPerBlock, cuDevice) == CUDA_SUCCESS
+            && attributes.sharedSizeBytes + detail::kSmemBytes<kSlots> <= static_cast<size_t>(oversized)
+            && driver->cuFuncSetAttribute(
+                   function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, common::getMaxSharedMemoryPerBlockOptin())
+                == CUDA_SUCCESS
+            && driver->cuFuncSetAttribute(function, kSharedMemoryMode, kAllowOversized) == CUDA_SUCCESS;
+        if (!ok)
+        {
+            TLLM_LOG_WARNING("CSA2 sparse context: oversized shared memory unavailable; using the three-slot ring");
+        }
+        if (device >= 0 && device < kMaxDevices)
+        {
+            (ok ? setCtx : refusedCtx)[device].store(ctxId, std::memory_order_release);
+        }
+        return ok;
+    }
 }
 
 bool isSm103EngineSupportedImpl(int& device, uint64_t& ctxId)
@@ -313,6 +390,7 @@ KernelParams makeKernelParams(Csa2SparseContextParams const& p)
     kp.fp8Scale = p.fp8Scale;
     kp.fp8ScaleGroupStride = p.fp8ScaleGroupStride;
     kp.fp8ScaleBlockStride = p.fp8ScaleBlockStride;
+    kp.fp8ScaleTokenStride = p.fp8ScaleTokenStride;
     kp.fp8ScaleRows = p.fp8ScaleRows;
     kp.headsPerGroup = p.headsPerGroup;
     kp.positions = p.positions;
@@ -385,22 +463,43 @@ void launchSm103(
     }
 }
 
-template <bool kBf16Q, bool kFp8Out>
+template <bool kBf16Q, bool kFp8Out, int kSlots>
 void launchLegacySm100(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cudaStream_t stream)
 {
-    constexpr auto fn = &csa2SparseContextKernel<kBf16Q, kFp8Out>;
-    ensureDynamicSmemAttribute<fn>(detail::kSmemBytes);
     CUtensorMap const tmapBank = makeBankMap(p.bank, p.bankRows, 1);
     CUtensorMap const tmapTile = makeBankMap(p.bank, p.bankRows, detail::kBlockKeys);
-    // The FP8 output leaves through plain stores; its launches pass the bank map in the unused output slot.
-    CUtensorMap const tmapOut = kFp8Out
-        ? tmapBank
-        : makeTokenMap(p.out, p.numTokens, p.outTokenStride, p.outHeadStride, 2, 32, 32,
+    // The three-slot FP8 output leaves through plain stores; its launches pass the bank map in the unused output slot.
+    CUtensorMap tmapOut = tmapBank;
+    if constexpr (kSlots == 4)
+    {
+        tmapOut = makeFp8OutMap(p);
+    }
+    else if constexpr (!kFp8Out)
+    {
+        tmapOut = makeTokenMap(p.out, p.numTokens, p.outTokenStride, p.outHeadStride, 2, 32, 32,
             CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+    }
     KernelParams const kp = makeKernelParams(p);
     int const grid = std::min(p.numTokens, common::getMultiProcessorCount());
-    fn<<<grid, detail::kNumThreads, detail::kSmemBytes, stream>>>(tmapBank, tmapQ, tmapTile, tmapOut, kp);
+    csa2SparseContextKernel<kBf16Q, kFp8Out, kSlots>
+        <<<grid, detail::kNumThreads<kBf16Q, kSlots>, detail::kSmemBytes<kSlots>, stream>>>(
+            tmapBank, tmapQ, tmapTile, tmapOut, kp);
     TLLM_CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool kBf16Q>
+void launchFp8Output(Csa2SparseContextParams const& p, CUtensorMap const& tmapQ, cudaStream_t stream)
+{
+    // Queries of several KV blocks wait on their row gathers; SM107's oversized shared memory holds a fourth ring slot
+    // for them. Single-block (sliding-window only) launches keep three slots.
+    if (p.maxKeys > detail::kBlockKeys && p.headsPerGroup == 8 && common::getSMVersion() == 107
+        && ensureSharedMemoryAttribute<kBf16Q, true, 4>())
+    {
+        launchLegacySm100<kBf16Q, true, 4>(p, tmapQ, stream);
+        return;
+    }
+    ensureSharedMemoryAttribute<kBf16Q, true, 3>();
+    launchLegacySm100<kBf16Q, true, 3>(p, tmapQ, stream);
 }
 
 template <bool kBf16Q>
@@ -409,11 +508,12 @@ void launchLegacyOutput(
 {
     if (mode == OutputMode::kFp8Block128)
     {
-        launchLegacySm100<kBf16Q, true>(p, tmapQ, stream);
+        launchFp8Output<kBf16Q>(p, tmapQ, stream);
     }
     else
     {
-        launchLegacySm100<kBf16Q, false>(p, tmapQ, stream);
+        ensureSharedMemoryAttribute<kBf16Q, false, 3>();
+        launchLegacySm100<kBf16Q, false, 3>(p, tmapQ, stream);
     }
 }
 
@@ -442,11 +542,12 @@ bool isSupported()
     bool supported = false;
     if (common::isSM100Family())
     {
+        // The family builds carry no image for some members; ask the runtime for one.
         cudaFuncAttributes attributes{};
-        cudaError_t const status = cudaFuncGetAttributes(&attributes, csa2SparseContextKernel<true, false>);
+        cudaError_t const status = cudaFuncGetAttributes(&attributes, csa2SparseContextKernel<true, false, 3>);
         if (status == cudaSuccess)
         {
-            supported = attributes.sharedSizeBytes + detail::kSmemBytes
+            supported = attributes.sharedSizeBytes + detail::kSmemBytes<3>
                 <= static_cast<size_t>(common::getMaxSharedMemoryPerBlockOptin());
         }
         else if (status == cudaErrorInvalidDeviceFunction || status == cudaErrorNoKernelImageForDevice)
@@ -468,6 +569,29 @@ bool isSupported()
 #endif
 }
 
+bool prepare()
+{
+#if defined(PLACEHOLDER_KERNELS)
+    return false;
+#else
+    if (!isSupported())
+    {
+        return false;
+    }
+    ensureSharedMemoryAttribute<true, false, 3>();
+    ensureSharedMemoryAttribute<false, false, 3>();
+    ensureSharedMemoryAttribute<true, true, 3>();
+    ensureSharedMemoryAttribute<false, true, 3>();
+    if (common::getSMVersion() != 107)
+    {
+        return false;
+    }
+    bool const bf16Q = ensureSharedMemoryAttribute<true, true, 4>();
+    bool const fp8Q = ensureSharedMemoryAttribute<false, true, 4>();
+    return bf16Q && fp8Q;
+#endif
+}
+
 bool isSm103EngineSupported()
 {
     int device = 0;
@@ -485,10 +609,12 @@ void run(Csa2SparseContextParams const& params, cudaStream_t stream)
     OutputMode const mode = resolveOutputMode(params);
     checkParams(params, mode);
 
-    // Preserve the projection format. Full grouped-FP8 and BF16 context keep the overlapped rescale kernel.
+    // Preserve the projection format. Full grouped-FP8 and BF16 context keep the overlapped rescale kernel, and so do
+    // grouped-FP8 scales stored token-major (the SM103 engine writes them with unit token stride).
     TLLM_CHECK_WITH_INFO(params.zeroOnEmpty || mode != OutputMode::kMxfp8 || params.maxKeys <= detail::kBlockKeys,
         "CSA2 sparse context MXFP8 output requires at most 128 keys");
-    bool const useSm103Context = mode != OutputMode::kBf16 && params.maxKeys <= detail::kBlockKeys;
+    bool const useSm103Context = mode != OutputMode::kBf16 && params.maxKeys <= detail::kBlockKeys
+        && (mode != OutputMode::kFp8Block128 || params.fp8ScaleTokenStride == 1);
     int device = 0;
     uint64_t ctxId = 0;
     if (!params.qBf16 && (params.zeroOnEmpty || useSm103Context) && isSm103EngineSupportedImpl(device, ctxId))

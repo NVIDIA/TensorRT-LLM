@@ -290,7 +290,11 @@ def test_numa_hook_covers_steady_mtp_inputs_and_rng(enabled: bool) -> None:
     selected, unused = (numa, native) if enabled else (native, numa)
     unused.assert_not_called()
     options = {"enabled": True} if enabled else {}
-    slab = call(inputs._steady_mtp.slab_capacity, dtype=torch.int32, pin_memory=True, **options)
+    # Zero-copy slabs carry the packed launch arguments in front of the staged words.
+    header = steady_spec_prepare.DECODE_HEADER_INT32 if inputs._steady_mtp.packed_args else 0
+    slab = call(
+        header + inputs._steady_mtp.slab_capacity, dtype=torch.int32, pin_memory=True, **options
+    )
     rng = call(2 * config.max_batch_size, dtype=torch.int64, pin_memory=True, **options)
     depth = steady_spec_prepare._RING
     assert selected.call_args_list == [slab] * depth + [rng] * depth

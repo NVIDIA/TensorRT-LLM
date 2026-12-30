@@ -23,19 +23,17 @@ import os
 from typing import ClassVar, Optional, Tuple, Union
 
 import cuda.bindings.driver as cuda
-
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
-from cutlass.cutlass_dsl import Float32, Int32, Int64, T
 from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import Float32, Int32, Int64, T
 
 from ..quant_def import CombineFormat
-from .live_rows import live_rows_at
 from .constants import Nvfp4E2M1RcpLimit
 from .dsl_helpers import mark_alignment
+from .live_rows import live_rows_at
 from .ptx_helpers import nanosleep, stg_v8_b32
-
 
 # ---------------------------------------------------------------------------
 # fp4 (e2m1) -> fp32 register decode.
@@ -359,13 +357,19 @@ class TopkReduce:
         internode: Optional[Tuple[int, int, int]] = None,
         shared_term: bool = False,
         outlive_producer: bool = False,
+        early_clear: bool = False,
+        entry_trigger: bool = False,
     ) -> None:
         """``internode = (experts_per_rank, ranks_per_node, remote_node_slots)`` enables the ordered reduce
         with one BF16 node partial per remote node (design invariant I11): a token's local top-k cells
         stay separate terms; the first top-k slot that names an expert of remote node ``n`` contributes
         that node's returned partial once and the node's other slots contribute nothing.
         ``outlive_producer`` keeps the polled reduce from completing before its producer grid, for producers
-        that also write outputs the reduce does not poll."""
+        that also write outputs the reduce does not poll.
+        ``early_clear`` (the polled bf16 reduce only): zero the consumed cells right after the poll, before the
+        shared-term wait and the output store, so those stores drain beside the producer's tail. The same loads,
+        arithmetic and stores; only their order changes.
+        ``entry_trigger`` (polled bf16 reduce): release dependents at entry; they wait for this grid before reading."""
         self.hidden = int(hidden)
         self.num_topk = int(num_topk)
         self.num_experts = None if num_experts is None else int(num_experts)
@@ -441,6 +445,8 @@ class TopkReduce:
         # index is outside [0, num_experts): the comm drops such routes (padding rows are
         # all -1), so no producer ever writes their cell.
         self.ll_encoded = bool(ll_encoded)
+        self.early_clear = bool(early_clear and self.ll_encoded)
+        self.entry_trigger = bool(entry_trigger and self.ll_encoded)
         if self.ll_encoded:
             if self.num_experts is None or num_topk > 31:
                 raise ValueError("The polled bf16 reduce needs num_experts and at most 31 top-k slots.")
@@ -799,6 +805,22 @@ class TopkReduce:
                 mark_alignment(dst, hidden_per_thread * out_dtype.width // 8),
             )
 
+    @cute.jit
+    def _clear_cells(
+        self,
+        terms: cute.Tensor,
+        valid_slots: Int32,
+        num_topk: cutlass.Constexpr[int],
+        hidden_per_thread: cutlass.Constexpr[int],
+    ) -> None:
+        """Zero this thread's 16-byte cell of every valid top-k slot (the polled reduce's consumer reset)."""
+        cleared = cute.make_rmem_tensor((hidden_per_thread,), cutlass.BFloat16)
+        cleared.fill(0.0)
+        cell_store = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128)
+        for k in cutlass.range_constexpr(num_topk):
+            if (valid_slots >> Int32(k)) & Int32(1) != Int32(0):
+                cute.copy(cell_store, cleared, mark_alignment(terms[k, None], hidden_per_thread * 2))
+
     @cute.kernel
     def _reduce_bf16_ll(
         self,
@@ -834,6 +856,8 @@ class TopkReduce:
         out_dtype = reduced_output.element_type
         if cutlass.const_expr(hidden_per_thread * cutlass.BFloat16.width != 128):
             raise ValueError("The polled bf16 reduce reads one 16-byte cell per top-k slot.")
+        if cutlass.const_expr(self.entry_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
 
         worker_idx = cute.arch.block_idx()[0] * Int32(threads) + cute.arch.thread_idx()[0]
         token_idx = worker_idx // hidden_tiles
@@ -916,6 +940,10 @@ class TopkReduce:
                 words[i] = words[i] ^ Int64(-1)
             values = cute.recast_tensor(words, cutlass.BFloat16)
 
+            if cutlass.const_expr(self.early_clear):
+                # Consumer reset first: the cells are final and held in registers.
+                self._clear_cells(terms, valid_slots, num_topk, hidden_per_thread)
+
             acc = cute.make_rmem_tensor((hidden_per_thread,), cutlass.Float32)
             for k in cutlass.range_constexpr(0, num_topk, 1):
                 if cutlass.const_expr(topk_score is not None and not prefetch):
@@ -962,12 +990,8 @@ class TopkReduce:
 
             # Consumer reset: the next call's producers find zeroed cells. They write
             # this rank's cells only for tokens this rank pushes after this launch.
-            cleared = cute.make_rmem_tensor((hidden_per_thread,), cutlass.BFloat16)
-            cleared.fill(0.0)
-            cell_store = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128)
-            for k in cutlass.range_constexpr(num_topk):
-                if (valid_slots >> Int32(k)) & Int32(1) != Int32(0):
-                    cute.copy(cell_store, cleared, mark_alignment(terms[k, None], hidden_per_thread * 2))
+            if cutlass.const_expr(not self.early_clear):
+                self._clear_cells(terms, valid_slots, num_topk, hidden_per_thread)
         if cutlass.const_expr(self.outlive_producer and shared_term is None):
             # Only the last CTA waits, so the reduce completes after the producer grid without holding its earlier waves.
             if (cute.arch.block_idx()[0] == cute.arch.grid_dim()[0] - Int32(1)) & (cute.arch.thread_idx()[0] == Int32(0)):

@@ -567,9 +567,11 @@ Restart workers after changing the setting to refresh graph nodes and workspace 
 The FP4 schedules preserve the FP32 reduction order. Each 32-head row doubles
 the first 24 ReLU values and halves their weights, including on the static path.
 
-The same switch also disables incremental page-table updates across batch sizes,
-packed uploads of changed rows, and the attention-DP unchanged-page check.
-The cache manager reads this switch when it creates the page tables.
+On SM103 and SM107 the cache manager updates page tables incrementally across
+batch sizes, uploads changed rows packed and off the model's stream, copies only
+the changed rows of the owner tables, and checks attention-DP batches for
+unchanged page storage. The same switch disables these on both; the cache
+manager reads it when it creates the page tables.
 
 The Modeling V2 DeepSeek-V4.1 indexer keeps its existing scoring and selection.
 The built-in bucketed Top-K also checks the logits width during graph capture,

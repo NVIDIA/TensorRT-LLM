@@ -38,10 +38,13 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="sm_103 (GB300)",
 )
+_SM103_CELLS = [c for c in csa2_indexer_topk_decode.CELLS if not c.spec.get("k4")]  # K4B is SM107's
 
 
 @pytest.mark.parametrize(
-    "cell", [c for c in csa2_indexer_topk_decode.CELLS if c.spec["cand"]], ids=lambda c: c.why[:44]
+    "cell",
+    [c for c in csa2_indexer_topk_decode.CELLS if c.spec["cand"] and not c.spec.get("k4")],
+    ids=lambda c: c.why[:44],
 )
 def test_candidate_options(cell):
     """The candidate source and its consumers with the target's options pick as the default call: the source
@@ -88,7 +91,7 @@ def test_candidate_options(cell):
     assert torch.equal(picks, ref)
 
 
-@pytest.mark.parametrize("cell", csa2_indexer_topk_decode.CELLS, ids=lambda c: c.why[:44])
+@pytest.mark.parametrize("cell", _SM103_CELLS, ids=lambda c: c.why[:44])
 def test_logits_schedule_built_ahead(cell):
     s = cell.spec
     (pool, table, pos, rid, q, w), mp = _decode_cell(s)
@@ -107,7 +110,7 @@ def test_logits_schedule_built_ahead(cell):
         assert all(torch.equal(a, b) for a, b in zip(cand, pcand))
 
 
-@pytest.mark.parametrize("cell", csa2_indexer_topk_decode.CELLS, ids=lambda c: c.why[:44])
+@pytest.mark.parametrize("cell", _SM103_CELLS, ids=lambda c: c.why[:44])
 def test_rows_per_request_shares_the_block_table(cell):
     """`rows_per_request = L`: a request's L rows read its keys once (engine's next_n grouping) -- the same logits, so
     the exact radix top-k picks bit for bit as per-row; the self-sampling GVR top-k grouped per request (next_n = L, the

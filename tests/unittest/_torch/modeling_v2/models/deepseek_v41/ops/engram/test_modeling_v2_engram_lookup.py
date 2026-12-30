@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the Engram table lookups: `engram_lookup` (the engine's FP8 gather kernel) against the float64
 dequantizing reference, `engram_lookup_packed` bit for bit against its byte-copy reference, and
-`engram_packed_projection` within a relative RMS of 1e-2 of the float64 product of the exact operands.
+`engram_packed_projection` within a relative RMS of 1e-2 of the float64 product of the exact operands, and on SM107
+`engram_wkv_k64` (the K64 MXFP8 GEMM over the unpacked operand) within the same band, its unpacked operand bit for bit
+the packed rows' bytes, and the projection entry routing to it from `WKV_K64_MIN_ROWS` tokens.
 
 The gather kernel multiplies an E4M3 value by a power of two (exact in fp32) and rounds once to bf16, as the reference
 does, so the two must agree bit for bit. MXFP4 tables (every byte value, so every E2M1 code pair) go through the same
@@ -25,8 +27,12 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_looku
     engram_lookup,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_packed import (
+    WKV_K64_MIN_ROWS,
     engram_lookup_packed,
     engram_packed_projection,
+    engram_packed_to_mxfp8,
+    engram_wkv_k64,
+    engram_wkv_k64_applies,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -36,6 +42,11 @@ pytestmark = pytest.mark.skipif(
 _SM103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="SM103 kernels",
+)
+
+_SM107 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 K64 MXFP8 GEMM",
 )
 
 DIM, BLOCK = 128, 32
@@ -206,3 +217,83 @@ def test_projection_cells(cell, certifying):  # noqa: F811
     ref = engram_packed_projection.reference(rows, weight, scale, None, alpha)
     assert got.shape == (s["m"], s["n"]) and got.dtype == torch.bfloat16
     assert _rel(got, ref) < 1e-2, _rel(got, ref)
+
+
+def _projection_inputs(s, cell):
+    gen = gen_for(cell)
+    k = s["heads"] * s["dim"]
+    local_k = k // s["sources"]
+    rb = packed_row_bytes(s["heads"] // s["sources"], s["dim"], BLOCK)
+    total = 2 * s["m"] if s.get("slice") else s["m"]
+    packed = torch.zeros(s["sources"], total, rb, dtype=torch.uint8, device=DEV)
+    vals = (torch.randn(s["sources"], total, local_k, generator=gen, device=DEV) * 4).to(
+        torch.float8_e4m3fn
+    )
+    packed[:, :, :local_k] = vals.view(torch.uint8)
+    packed[:, :, local_k : local_k + local_k // BLOCK] = torch.randint(
+        120,
+        130,
+        (s["sources"], total, local_k // BLOCK),
+        generator=gen,
+        device=DEV,
+        dtype=torch.uint8,
+    )
+    rows = packed[:, s["m"] : 2 * s["m"]] if s.get("slice") else packed
+    weight = (torch.randn(s["n"], k, generator=gen, device=DEV) * 2).to(torch.float8_e4m3fn)
+    scale = torch.randint(
+        118, 126, (s["n"], k // BLOCK), generator=gen, device=DEV, dtype=torch.uint8
+    )
+    return rows, weight, scale, torch.ones(1, dtype=torch.float32, device=DEV)
+
+
+@_SM107
+@pytest.mark.parametrize(
+    "cell", engram_wkv_k64.CELLS, ids=[c.why[:44] for c in engram_wkv_k64.CELLS]
+)
+def test_wkv_k64_cells(cell, certifying):  # noqa: F811
+    certifying(engram_wkv_k64)
+    s = cell.spec
+    rows, weight, scale, alpha = _projection_inputs(s, cell)
+    k = weight.shape[1]
+    # the unpacked operand: the packed rows' E4M3 bytes and their UE8M0 codes in the CUTLASS 128x4 swizzle
+    values, codes = engram_packed_to_mxfp8(rows, k)
+    want_v = torch.cat([rows[i, :, : k // s["sources"]] for i in range(s["sources"])], 1)
+    want_c = torch.cat(
+        [
+            rows[i, :, k // s["sources"] : k // s["sources"] + k // s["sources"] // BLOCK]
+            for i in range(s["sources"])
+        ],
+        1,
+    )
+    assert torch.equal(values.view(torch.uint8), want_v)
+    swz = mxfp8_swizzled_scales(want_c.contiguous())
+    assert torch.equal(codes[: swz.numel()], swz.reshape(-1)[: codes.numel()])
+    got = engram_wkv_k64(rows, weight, scale, mxfp8_swizzled_scales(scale), alpha)
+    assert got is not None and got.shape == (s["m"], s["n"]) and got.dtype == torch.bfloat16
+    ref = engram_wkv_k64.reference(rows, weight, scale, None, alpha)
+    assert _rel(got, ref) < 1e-2, _rel(got, ref)
+    # against the packed-row kernel it replaces on the same packed rows (the 3d65 dep2 path on SM107): the same E4M3
+    # operands and 1x32 UE8M0 scales, only the FP32 summation order of the MMAs differs
+    from tensorrt_llm._torch.kernels.blackwell.engram.packed_projection import (
+        engram_packed_projection as packed_row_kernel,
+    )
+
+    base = packed_row_kernel(
+        rows, weight, mxfp8_swizzled_scales(scale), alpha, out=torch.empty_like(got)
+    )
+    rel, frac = _rel(got, base), float((got != base).float().mean())
+    print(
+        f"[wkv-k64 vs packed-row kernel] m={s['m']} rel_rms={rel:.3e} frac_diff={frac:.3e} "
+        f"rel_to_fp64: k64={_rel(got, ref):.3e} packed={_rel(base, ref):.3e}"
+    )
+    # another FP32 summation order: close to the packed kernel and at least as close to fp64
+    assert rel < 1e-4, (rel, frac)
+    assert _rel(got, ref) <= 1.1 * _rel(base, ref) + 1e-6, (_rel(got, ref), _rel(base, ref))
+    # the projection entry routes here from WKV_K64_MIN_ROWS tokens (eager)
+    assert engram_wkv_k64_applies(s["m"], k, s["sources"], rows.device) == (
+        s["m"] >= WKV_K64_MIN_ROWS
+    )
+    if s["m"] >= WKV_K64_MIN_ROWS:
+        assert torch.equal(
+            engram_packed_projection(rows, weight, scale, mxfp8_swizzled_scales(scale), alpha), got
+        )

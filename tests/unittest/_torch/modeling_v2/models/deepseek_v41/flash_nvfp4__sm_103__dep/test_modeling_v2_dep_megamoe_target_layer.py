@@ -18,8 +18,8 @@ from _v41_launch import run_launcher  # noqa: E402
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.device_count() < 4
-    or torch.cuda.get_device_capability() != (10, 3),
-    reason="the MegaMoE layer matrix runs the sm_103 targets: 4 GB300 GPUs (EP4 over NVLink)",
+    or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+    reason="the MegaMoE layer matrix runs the dep target on 4 GB300 or VR200 GPUs (EP4 over NVLink)",
 )
 
 _LAUNCHER = Path(__file__).resolve().parents[1] / "_megamoe_target_layer_matrix.py"

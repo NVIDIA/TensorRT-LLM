@@ -32,7 +32,6 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_chun
     csa2_chunk_window,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compressor import (
-    csa2_compressor_project,
     csa2_owner_slots,
     owner_slot_descriptors,
 )
@@ -66,6 +65,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_quer
     csa2_query_gemm_fp8,
     csa2_query_gemm_rope,
     csa2_query_gemm_rope_prewarm,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_replay_compression import (
+    csa2_replay_compress,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
     csa2_rms_norm_mxfp8,
@@ -218,6 +220,9 @@ class StepCtx:
     # [nreq] int32: an unconsumed Encoder replay's Global end per request (0 without one), context steps only. The
     # request's rows below it are historical: they rebuild the Encoder working state but publish no compressed rows
     hist_end: Optional[torch.Tensor] = None
+    # `hist_end` on the host (one int per request row), set with it: the ratio-2 owners' compression batch of the step
+    # (`csa2_replay_compression_batch`) is built from it without a device read
+    hist_rows: Optional[Tuple[int, ...]] = None
     swa_read_floor: int = 0  # Host read floor for single-request SWA scheduling.
 
 
@@ -858,9 +863,11 @@ class _Attention(nn.Module):
         else:
             src = csa2_bf16_lowm_proj(x, self.c_wkv)
             state, starts, ends, cu_comp = (None,) * 4, plan["ends"], plan["ends"], plan["cu_seq"]
-        lat, k_raw = csa2_compressor_project(
+        # (an Encoder-replay step's ratio-2 batch starts at each request's Global-end group: `csa2_replay_compress`)
+        lat, k_raw = csa2_replay_compress(
+            ctx,
             src,
-            *state,
+            state,
             ends,
             starts,
             plan["cu_seq"],

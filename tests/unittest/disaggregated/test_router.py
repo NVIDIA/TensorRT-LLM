@@ -191,7 +191,10 @@ async def test_coordinator_select_retries_transport_error():
 
 
 @pytest.mark.asyncio
-async def test_coordinator_select_retry_is_bounded():
+async def test_coordinator_select_retry_is_bounded(monkeypatch):
+    # Without a retry budget only the fixed attempts remain.
+    monkeypatch.setattr(
+        "tensorrt_llm.serve.router.COORDINATOR_SELECT_RETRY_BUDGET_S", 0.0)
     router = _delegating_router()
 
     session = mock.MagicMock()

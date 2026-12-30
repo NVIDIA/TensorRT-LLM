@@ -7,7 +7,9 @@ row-tiled context form) against the dense per-request oracle.
 The kernels score with DeepGEMM's FP4 paged MQA logits in their own accumulation order, so the gate is
 the one the paged indexer entry uses: the unreachable (-1) picks agree exactly and more than 97% of the
 reference's picks are in the op's set. The candidate source is gated on its position set against the
-oracle's block mask (same 97%), the consumer on the score band of `check_consumer_picks`.
+oracle's block mask (same 97%), the consumer on the score band of `check_consumer_picks`. On SM107 the decode
+entry's K4B cells (the dep16 decode: five-row requests padded to six, split-row logits and block selection, some
+with unmapped pages) are checked against the same oracle with the same gates.
 
 Also here: `csa2_indexer_descriptors` (the step's block tables, lengths and page validity: integer index arithmetic,
 bit for bit against its reference) and `csa2_consumer_schedule` (the candidate consumers' sparse-logits schedule, once
@@ -38,10 +40,12 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_pack
     csa2_unpack_rows,
 )
 
-pytestmark = pytest.mark.skipif(
+IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
+SM103 = pytest.mark.skipif(
     not IS_SM103, reason="the paged FP4 MQA-logits kernels are certified on sm_103 only"
 )
-HEADS, TOPK = 32, 64
+SM107 = pytest.mark.skipif(not IS_SM107, reason="the K4B decode is SM107's")
+HEADS, TOPK, K4_TOPK = 32, 64, 512
 
 
 def _qdq(q):
@@ -51,8 +55,8 @@ def _qdq(q):
     )
 
 
-def _inputs(ratio, positions_per_req, lens, seed=0):
-    pool, table = request_index_pools(ratio, lens, seed)
+def _inputs(ratio, positions_per_req, lens, seed=0, fill=0):
+    pool, table = request_index_pools(ratio, lens, seed, fill)
     pos = torch.tensor([p for ps in positions_per_req for p in ps], device=DEV, dtype=torch.int32)
     rid = torch.tensor([r for r, ps in enumerate(positions_per_req) for _ in ps], device=DEV)
     q = _qdq(torch.randn(len(pos), HEADS, 128, device=DEV).bfloat16())
@@ -73,25 +77,88 @@ def _decode_cell(spec):
     return _inputs(ratio, pp, lens, seed=5 if spec["cand"] else 0), max(lens) // ratio + 8
 
 
+def _check_k4_cell(s):
+    """A K4B cell as the dep16 target decodes on SM107: the step's descriptors, five rows a request, split rows and
+    block selection, top-512. Every pool byte no key fills is 0xFF, which no visible column may read; a `holes`
+    cell instead unmaps a page inside the visible range of its first requests, which no pick or candidate may hit."""
+    ratio, nreq, rows, holes = s["ratio"], s["nreq"], s["rows"], s.get("holes", 0)
+    base = 24000 if s["cand"] else 9000
+    lens = [
+        (base + 1311 * ((7 * i) % nreq)) * ratio for i in range(nreq)
+    ]  # spread lengths, shuffled
+    pp = [[ln - rows + j for j in range(rows)] for ln in lens]
+    pool, table, pos, rid, q, w = _inputs(
+        ratio, pp, lens, seed=ratio + 7 * s["cand"] + nreq, fill=0 if holes else 0xFF
+    )
+    rpp = 128 // ratio
+    for r in range(holes):
+        table[r, max(1, (lens[r] // ratio + 1) // rpp // 2)] = -1
+
+    def on_hole(p):
+        return (table[rid.long()].gather(1, p.clamp(min=0).long() // rpp) < 0) & (p >= 0)
+
+    mp = max(lens) // ratio + 8
+    desc = csa2_indexer_descriptors(
+        table, rid.long().contiguous(), ((pos.long() + 1) // ratio).contiguous(), ratio
+    )
+    want = (8, 2048) if s["cand"] else None
+    args = (q, w, pos, rid, pool, table, ratio, K4_TOPK, mp)
+    kw = dict(rows_per_request=rows, split_rows=True, mask_unmapped=True, cand_decode_topk=True)
+    kw["logits_pdl"] = s.get("pdl", False)
+    with validating(csa2_indexer_topk_decode):
+        got, cand = csa2_indexer_topk_decode(*args, None, want, desc, True, **kw)
+    again, again_cand = csa2_indexer_topk_decode(*args, None, want, desc, True, **kw)
+    assert torch.equal(got, again), "the exact selection repeats"
+    ref, ref_masks = csa2_indexer_topk_decode.reference(*args, None, want, desc, True, **kw)
+    k = min(got.shape[1], ref.shape[1])
+    assert got.shape[0] == ref.shape[0]
+    assert torch.equal(got[:, :k] < 0, ref[:, :k] < 0), "unreachable picks must agree exactly"
+    assert overlap(got[:, :k], ref[:, :k]) > 0.97
+    assert not on_hole(got).any(), "a pick on an unmapped page"
+    if not s["cand"]:
+        return
+    assert all(torch.equal(a, b) for a, b in zip(cand, again_cand))
+    assert not on_hole(cand[0]).any(), "a candidate on an unmapped page"
+    positions, agree, total = cand[0], 0, 0
+    for r, mask in enumerate(ref_masks):  # [rows, span] per request
+        for j in range(rows):
+            a = set(positions[rows * r + j][positions[rows * r + j] >= 0].tolist())
+            b = set(torch.nonzero(mask[j]).flatten().tolist())
+            agree += len(a & b)
+            total += len(b)
+    assert agree / total > 0.97
+
+
 @pytest.mark.parametrize(
-    "cell", csa2_indexer_topk_decode.CELLS, ids=[c.why[:44] for c in csa2_indexer_topk_decode.CELLS]
+    "cell",
+    [
+        pytest.param(c, marks=SM107 if c.spec.get("k4") else SM103, id=c.why[:44])
+        for c in csa2_indexer_topk_decode.CELLS
+    ],
 )
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(csa2_indexer_topk_decode)
     s = cell.spec
+    if s.get("k4"):
+        _check_k4_cell(s)
+        return
     (pool, table, pos, rid, q, w), mp = _decode_cell(s)
     ratio = s["ratio"]
     want = (8, 40) if s["cand"] else None
     args = (q, w, pos, rid, pool, table, ratio, TOPK, mp)
-    got, cand = csa2_indexer_topk_decode(*args, None, want)
+    det = dict(deterministic=True) if s.get("deterministic") else {}
+    got, cand = csa2_indexer_topk_decode(*args, None, want, **det)
     ref, ref_masks = csa2_indexer_topk_decode.reference(*args, None, want)
     # the owner's per-step descriptors (as the targets pass them) give the same picks and candidates
     desc = csa2_indexer_descriptors(
         table, rid.long().contiguous(), ((pos.long() + 1) // ratio).contiguous(), ratio
     )
     with validating(csa2_indexer_topk_decode):
-        got_d, cand_d = csa2_indexer_topk_decode(*args, None, want, desc)
+        got_d, cand_d = csa2_indexer_topk_decode(*args, None, want, desc, **det)
     assert torch.equal(got_d, got)
+    if det:  # the TP replicas' build: the same bits on a repeated call, the heuristic (GVR) engine included
+        again, _ = csa2_indexer_topk_decode(*args, None, want, desc, True, **det)
+        assert torch.equal(again, csa2_indexer_topk_decode(*args, None, want, desc, True, **det)[0])
     if s["cand"]:
         assert all(torch.equal(a, b) for a, b in zip(cand_d, cand))
     k = min(got.shape[1], ref.shape[1])
@@ -122,6 +189,7 @@ def test_certified_cells(cell, certifying):  # noqa: F811
         check_consumer_picks(cref, q2, w, rid, pool, table, ratio, TOPK, positions, c_len, span)
 
 
+@SM103
 @pytest.mark.parametrize(
     "cell",
     csa2_indexer_topk_prefill.CELLS,
@@ -146,8 +214,11 @@ def test_prefill_certified_cells(cell, certifying):  # noqa: F811
         table = table[:, : -(-(hist + n) // 128)]
         desc = csa2_indexer_descriptors(table, rid, ((pos.long() + 1) // ratio).contiguous(), ratio)
     args = (q, w, pos, rid, pool, table, ratio, TOPK, mp)
+    det = dict(deterministic=True) if s.get("deterministic") else {}
     with validating(csa2_indexer_topk_prefill):
-        got, cand = csa2_indexer_topk_prefill(*args, None, want, tile, desc)
+        got, cand = csa2_indexer_topk_prefill(*args, None, want, tile, desc, **det)
+    if det:
+        assert torch.equal(got, csa2_indexer_topk_prefill(*args, None, want, tile, desc, **det)[0])
     ref, _ = csa2_indexer_topk_prefill.reference(*args, None, want, tile, desc)
     k = min(got.shape[1], ref.shape[1])
     assert overlap(got[:, :k], ref[:, :k]) > 0.97
@@ -161,6 +232,7 @@ def test_prefill_certified_cells(cell, certifying):  # noqa: F811
         check_consumer_picks(picks, q2, w, rid, pool, table, ratio, TOPK, cand[0], c_len, mp)
 
 
+@SM103
 def test_paged_prefill_respects_logits_budget(monkeypatch):
     from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention import (
         csa2_indexer_decode,
@@ -184,6 +256,7 @@ def test_paged_prefill_respects_logits_budget(monkeypatch):
     assert tile_rows == [len(pos)]
 
 
+@SM103
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("gvr", [False, True])
 def test_deepgemm_masked_table_replaces_the_mask_launch(ratio, gvr):
@@ -196,6 +269,9 @@ def test_deepgemm_masked_table_replaces_the_mask_launch(ratio, gvr):
     pool, table, pos, rid, q, w = _inputs(ratio, pp, lens, seed=3)
     table = table.clone()
     table[0, 2:9:3] = -1  # unallocated pages below the visible length
+    if gvr:
+        # A zero score from an unmapped page would outrank negative scores from live keys.
+        w = -w
     mp = lens[0] // ratio + 8
     visible = ((pos.long() + 1) // ratio).contiguous()
     full = csa2_indexer_descriptors(table, rid.long().contiguous(), visible, ratio, masked=True)
@@ -232,6 +308,7 @@ def _descriptor_inputs(spec, gen):
     return table.contiguous(), rid, ((pos + 1) // ratio).long(), ratio, spec.get("masked", False)
 
 
+@SM103
 @pytest.mark.parametrize(
     "cell", csa2_indexer_descriptors.CELLS, ids=[c.why[:48] for c in csa2_indexer_descriptors.CELLS]
 )
@@ -248,6 +325,7 @@ def test_indexer_descriptors_cells(cell, certifying):  # noqa: F811
     assert not got[3].all() or cell.spec["unmapped"] == 0, "the cell must exercise unmapped pages"
 
 
+@SM103
 @pytest.mark.parametrize(
     "cell", csa2_consumer_schedule.CELLS, ids=[c.why[:48] for c in csa2_consumer_schedule.CELLS]
 )
@@ -268,8 +346,11 @@ def test_consumer_schedule_cells(cell, certifying):  # noqa: F811
     assert got.shape == ref.shape and got.dtype == ref.dtype and got.device == ref.device
 
 
+@SM103
 @pytest.mark.parametrize(
-    "cell", [c for c in csa2_indexer_topk_decode.CELLS if c.spec["cand"]], ids=lambda c: c.why[:44]
+    "cell",
+    [c for c in csa2_indexer_topk_decode.CELLS if c.spec["cand"] and not c.spec.get("k4")],
+    ids=lambda c: c.why[:44],
 )
 def test_side_publication_and_shared_schedule(cell):
     s = cell.spec

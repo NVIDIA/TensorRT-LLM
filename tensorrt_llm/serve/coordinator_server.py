@@ -51,17 +51,17 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._telemetry import create_uvicorn_server, serve_uvicorn
 from tensorrt_llm.serve.cluster_storage import HttpClusterStorageServer
 from tensorrt_llm.serve.coordinator_auth import CoordinatorAuthMiddleware
-from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+from tensorrt_llm.serve.disagg_coordinator import (
+    COORDINATOR_UDS_BACKLOG,
+    DisaggCoordinatorService,
+    coordinator_uds_backlog,
+)
 from tensorrt_llm.serve.output_length_predictor import MAX_TOKENS, RECORD_BATCH_MAX, is_token_count
 from tensorrt_llm.serve.router import ReservationNotFoundError, ServerPreparationPending
 from tensorrt_llm.serve.seat_pool import NoGenerationSeatError
 from tensorrt_llm.version import __version__ as VERSION
 
 TIMEOUT_KEEP_ALIVE = 10  # seconds
-# Accept queue of the fleet UNIX socket: a burst opens one connect per concurrent
-# /select, and a connect to a full queue fails with ENOTCONN on its first send.
-# The kernel caps the value at net.core.somaxconn.
-COORDINATOR_UDS_BACKLOG = 16384
 # uvicorn's default accept queue: a cap at or above it is only logged, not warned about.
 UVICORN_DEFAULT_BACKLOG = 2048
 MSGPACK_MEDIA_TYPE = "application/msgpack"
@@ -103,15 +103,6 @@ async def _until_disconnect(raw_req: Request, selection: Awaitable[_T]) -> _T:
         watching.cancel()
         # Also when this handler itself is cancelled.
         selecting.cancel()
-
-
-def _effective_uds_backlog() -> int:
-    """COORDINATOR_UDS_BACKLOG as capped by net.core.somaxconn, where Linux exposes it."""
-    try:
-        with open("/proc/sys/net/core/somaxconn") as f:
-            return min(COORDINATOR_UDS_BACKLOG, int(f.read()))
-    except (OSError, ValueError):
-        return COORDINATOR_UDS_BACKLOG
 
 
 _UNSET: Any = object()
@@ -445,7 +436,7 @@ class CoordinatorServer:
             # uvicorn.Config binds uds XOR host:port, so run two Servers: UDS for
             # the fleet (hot path) and TCP for health/external clients.
             await self._coordinator.start()
-            backlog = _effective_uds_backlog()
+            backlog = coordinator_uds_backlog()
             if backlog < COORDINATOR_UDS_BACKLOG:
                 log = logger.warning if backlog < UVICORN_DEFAULT_BACKLOG else logger.info
                 log(

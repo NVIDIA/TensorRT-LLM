@@ -51,7 +51,7 @@ from tensorrt_llm._torch.kernels.blackwell.engram.lookup import (
     compile_engram_lookup,
     packed_row_bytes,
 )
-from tensorrt_llm._utils import CUASSERT, is_blackwell_datacenter, prefer_pinned
+from tensorrt_llm._utils import CUASSERT, is_sm_100f, prefer_pinned
 from tensorrt_llm.logger import logger
 
 from ._fabric import FabricShard
@@ -893,7 +893,7 @@ class EngramHashProvider:
         record = self._decode_row_map
         multipliers = self._multiplier_stack
         if (
-            not is_blackwell_datacenter()
+            not is_sm_100f()
             or history is None
             or record is None
             or multipliers is None
@@ -1121,11 +1121,9 @@ class EngramHashProvider:
         # Repeated IDs (CUDA graph padding) share one row; each distinct ID needs a row of its own.
         unique_ids = len(set(request_ids))
         scatter_first = unique_ids != len(request_ids) or len(request_ids) != input_ids.numel()
-        # Off SM100/SM103 repeated IDs in dense rows keep the Torch scatter.
+        # Off the SM100 family repeated IDs in dense rows keep the Torch scatter.
         torch_scatter = (
-            unique_ids != len(request_ids)
-            and not is_blackwell_datacenter()
-            and not self._use_ring_history
+            unique_ids != len(request_ids) and not is_sm_100f() and not self._use_ring_history
         )
         rows = self._reserve_history_rows(request_ids, max_seq_len, input_ids.device, num_tokens)
         if len(set(rows)) != unique_ids:
@@ -1156,7 +1154,7 @@ class EngramHashProvider:
             tokens_per_cta -= tokens_per_cta % lengths[0]
         elif not scatter_first or num_output_tokens > DECODE_REFRESH_MAX_ROWS:
             tokens_per_cta = 0
-        if tokens_per_cta and stack is not None and is_blackwell_datacenter():
+        if tokens_per_cta and stack is not None and is_sm_100f():
             if self._multiplier_stack is None or self._multiplier_stack.device != input_ids.device:
                 self._multiplier_stack = torch.stack(
                     [self._multipliers[layer_id] for layer_id in self.config.layer_ids]

@@ -115,6 +115,9 @@ POOLED_RESERVATION_TIMEOUT_S = 6 * 3600.0
 COORDINATOR_RESERVATION_LOCK_STRIPES = 256
 COORDINATOR_STATE_SYNC_INTERVAL_S = 3.0
 COORDINATOR_READINESS_TIMEOUT_S = 5.0
+# How long a fleet worker keeps its last cluster snapshot while its coordinator polls
+# fail in transport (a connect to a full accept queue, a timeout under a burst).
+COORDINATOR_READINESS_GRACE_S = 10.0
 
 GEN_ONLY_BENCHMARK_ENV = "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"
 # Number of metadata refresh intervals `servers` may go un-refreshed before
@@ -1229,6 +1232,34 @@ COORDINATOR_UDS_SCHEME = "unix:"
 # so the CLIENT always closes an idle connection first; see
 # ``make_coordinator_session``. Mirrors ``openai_client``'s worker-facing pool.
 COORDINATOR_KEEPALIVE_TIMEOUT_S = 1
+# Accept queue of the fleet UNIX socket: a burst opens one connect per concurrent /select, and a
+# connect to a full queue fails (ENOTCONN); the kernel caps it at net.core.somaxconn.
+COORDINATOR_UDS_BACKLOG = 16384
+# Part of that queue the fleet's /select connects may fill; the rest stays free for
+# /finish, /renew and /cluster_info.
+COORDINATOR_SELECT_QUEUE_SHARE = 0.75
+COORDINATOR_MIN_INFLIGHT_SELECTS = 32
+
+
+def coordinator_uds_backlog() -> int:
+    """``COORDINATOR_UDS_BACKLOG`` as capped by net.core.somaxconn, where Linux exposes it."""
+    try:
+        with open("/proc/sys/net/core/somaxconn") as f:
+            return min(COORDINATOR_UDS_BACKLOG, int(f.read()))
+    except (OSError, ValueError):
+        return COORDINATOR_UDS_BACKLOG
+
+
+def coordinator_select_slots(remote_url: str, num_workers: int) -> int:
+    """The in-flight /select bound of one delegating router (0: unbounded).
+
+    A share of the fleet UNIX socket's accept queue, whose connects fail once it is
+    full; a TCP coordinator stays unbounded (a full backlog only delays a connect).
+    """
+    if not remote_url.startswith(COORDINATOR_UDS_SCHEME):
+        return 0
+    share = int(coordinator_uds_backlog() * COORDINATOR_SELECT_QUEUE_SHARE)
+    return max(COORDINATOR_MIN_INFLIGHT_SELECTS, share // (2 * max(1, num_workers)))
 
 
 def coordinator_base_url(remote_url: str) -> str:
@@ -1329,6 +1360,8 @@ class CoordinatorClient(DisaggCoordinator):
         self._refresh_task: Optional[asyncio.Task[bool]] = None
         self._stopping = False
         self._is_ready = False
+        # The last /cluster_info snapshot and when it arrived (time.monotonic()).
+        self._last_cluster_info: Optional[Tuple[float, Dict[str, Any]]] = None
         if config.disagg_cluster_config is not None:
             self._state_sync_interval_s = config.disagg_cluster_config.heartbeat_interval_sec
         elif metadata_config is not None:
@@ -1354,6 +1387,7 @@ class CoordinatorClient(DisaggCoordinator):
             require_context_cancellation=self._context_cancellation_enabled,
             context_auth_key=config.internal_request_auth_key,
         )
+        self._max_inflight_selects = coordinator_select_slots(remote_url, config.num_workers)
         self._ctx_router = self._maybe_delegate(ctx_router, "context")
         self._gen_router = self._maybe_delegate(gen_router, "generation")
 
@@ -1387,6 +1421,7 @@ class CoordinatorClient(DisaggCoordinator):
                 role,
                 self._request_timeout_s,
                 session_provider=lambda: self.session,
+                max_inflight_selects=self._max_inflight_selects,
             )
         return local_router
 
@@ -1473,7 +1508,9 @@ class CoordinatorClient(DisaggCoordinator):
                         logger.info(
                             f"CoordinatorClient: coordinator reachable at {self._remote_url}"
                         )
-                        return msgpack.unpackb(await resp.read(), raw=False)
+                        return self._remember_cluster_info(
+                            msgpack.unpackb(await resp.read(), raw=False)
+                        )
                     last_err = f"HTTP {resp.status}"
             except CoordinatorAuthError:
                 raise
@@ -1711,20 +1748,44 @@ class CoordinatorClient(DisaggCoordinator):
             await router.remove_server(server)
 
     async def cluster_info(self) -> Dict[str, Any]:
+        """The coordinator's cluster snapshot, or a not-ready one when it cannot be had.
+
+        A poll that fails in transport says nothing about the cluster, so it returns the
+        last snapshot while that is younger than ``COORDINATOR_READINESS_GRACE_S``; any
+        other answer than HTTP 200 (such as a 401 refusal) drops that snapshot.
+        """
         try:
             async with self.session.get(
                 self._cluster_info_url, timeout=self._request_timeout_s
             ) as resp:
                 if resp.status == 200:
-                    return msgpack.unpackb(await resp.read(), raw=False)
+                    return self._remember_cluster_info(
+                        msgpack.unpackb(await resp.read(), raw=False)
+                    )
+                self._last_cluster_info = None
                 if resp.status == 401:
                     logger.warning(
                         f"CoordinatorClient cluster_info refused by {self._remote_url}: "
                         "check internal_request_auth_key and the clocks of both nodes"
                     )
+        except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
+            if self._last_cluster_info is not None:
+                received_at, info = self._last_cluster_info
+                age_s = time.monotonic() - received_at
+                if age_s < COORDINATOR_READINESS_GRACE_S:
+                    logger.warning(
+                        f"CoordinatorClient cluster_info failed: {e}; keeping the "
+                        f"snapshot of {age_s:.1f}s ago"
+                    )
+                    return info
+            logger.warning(f"CoordinatorClient cluster_info failed: {e}")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"CoordinatorClient cluster_info failed: {e}")
         return {"is_ready": False}
+
+    def _remember_cluster_info(self, info: Dict[str, Any]) -> Dict[str, Any]:
+        self._last_cluster_info = (time.monotonic(), info)
+        return info
 
     async def proxy_cluster_storage_request(
         self,

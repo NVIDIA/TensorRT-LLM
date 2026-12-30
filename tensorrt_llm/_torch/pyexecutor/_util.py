@@ -6129,6 +6129,23 @@ def compute_max_num_sequences(mapping: Mapping,
     return max_batch_size * num_micro_batches + gen_preemption_headroom
 
 
+def resolve_v2_decode_batch(max_batch_size: int,
+                            graph_batch_sizes: Sequence[int]) -> int:
+    """Requests one KV cache manager V2 pass may run with ``decode_batch_at_graph_cap``: the largest
+    decode graph batch if below ``max_batch_size`` (still sizing the residency), else the latter."""
+    top = max(graph_batch_sizes, default=0)
+    return top if 0 < top < max_batch_size else max_batch_size
+
+
+def v2_scheduler_budget(max_batch_size: int, decode_batch: int,
+                        attention_dp: bool) -> int:
+    """Requests one KV cache manager V2 pass may schedule: ``decode_batch``, plus a row at a one-request residency so
+    an attention-DP dummy cannot hold off generation init (a batch below the residency admits those when full)."""
+    if attention_dp and decode_batch == 1 == max_batch_size:
+        return 2
+    return decode_batch
+
+
 def resolve_max_num_sequences(model_engine,
                               mapping: Mapping,
                               max_batch_size: int,
@@ -6488,8 +6505,24 @@ def create_py_executor_resources(
     # filtering, so its budget should be based on max_batch_size, not
     # max_num_sequences (which includes the pp_size multiplier).
     v2_scheduler_capacity = max_batch_size
-    if v2_scheduler_capacity == 1 and mapping.enable_attention_dp and kv_cache_manager:
-        v2_scheduler_capacity += 1
+    # RuntimeHooks.decode_batch_at_graph_cap: a disaggregated generation server decodes at most
+    # its largest CUDA graph's batch per step; max_batch_size then bounds only the residency.
+    if (isinstance(kv_cache_manager, KVCacheManagerV2) and is_disagg
+            and _disagg_role(llm_args) == "generation"
+            and runtime_hooks_of(model_engine.model).decode_batch_at_graph_cap
+            and mapping.pp_size == 1
+            and not (scheduler_config is not None
+                     and scheduler_config.gen_preemption.enabled)):
+        v2_scheduler_capacity = resolve_v2_decode_batch(
+            max_batch_size, model_engine.cuda_graph_batch_sizes)
+        if v2_scheduler_capacity < max_batch_size:
+            logger.info(
+                f"Decode batch of at most {v2_scheduler_capacity} requests "
+                f"(the largest decode CUDA graph) with up to {max_batch_size} "
+                "resident per rank (RuntimeHooks.decode_batch_at_graph_cap)")
+    v2_scheduler_capacity = v2_scheduler_budget(
+        max_batch_size, v2_scheduler_capacity,
+        bool(mapping.enable_attention_dp and kv_cache_manager))
 
     context_scheduling_policy = (scheduler_config.context_scheduling_policy
                                  if scheduler_config is not None else
@@ -6555,6 +6588,7 @@ def create_py_executor_resources(
             peft_cache_manager=peft_cache_manager.impl
             if peft_cache_manager is not None else None,
             scheduler_capacity=v2_scheduler_capacity,
+            max_resident_requests=max_batch_size,
             draft_kv_cache_manager=draft_kv_cache_manager,
             cross_kv_cache_manager=cross_kv_cache_manager,
             no_schedule_until_state=no_schedule_until_state,

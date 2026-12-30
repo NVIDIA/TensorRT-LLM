@@ -348,8 +348,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 per-M-tile cache with zero shared-memory overhead).
         """
 
-        if use_sm107_mma and (not q_rope_fusion or sf_vec_size != 32):
-            raise ValueError("SM107 MMA requires an MXFP8 query projection")
+        if use_sm107_mma and sf_vec_size != 32:
+            raise ValueError(
+                "SM107 MMA requires MXFP8 operands (32-element scale blocks)")
         if a_evict_first and b_evict_first:
             raise ValueError(
                 "a_evict_first and b_evict_first are mutually exclusive")

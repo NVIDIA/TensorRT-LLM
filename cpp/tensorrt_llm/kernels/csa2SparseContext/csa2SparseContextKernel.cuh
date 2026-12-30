@@ -16,7 +16,8 @@
 
 // CSA2 sparse context attention over the shared FP8 KV bank for the SM100 family (tcgen05, TMA gather4).
 //
-// One persistent 512-thread CTA per SM processes one query token (64 heads) per work item, in 128-key blocks:
+// One persistent CTA per SM (512 threads, 640 for E4M3 Q with four slots) processes one query token (64 heads) per
+// work item, in 128-key blocks:
 //   S = Q K^T  tcgen05.mma.ws M=64 N=128 kind::f8f6f4. A = Q in TMEM, duplicated into both lane halves (lanes h and
 //              h + 64 hold head h); B = the key block in shared memory (K-major, 128-byte swizzle). Lanes 0-63
 //              receive keys 0-63 of the block, lanes 64-127 keys 64-127.
@@ -28,21 +29,24 @@
 // and rounded to E4M3 for the PV product, FP32 row sums of the unrounded P, and the sink in the denominator.
 //
 // Warp roles:
-//   warps 0-3            softmax, one thread per TMEM lane
-//   warps 4-7            O rescale between blocks, then the epilogue (TMEM -> BF16 -> TMA store, or -> the o_a
-//                        projection's E4M3 input with the inverse RoPE applied)
+//   warps 0-3            softmax, one thread per TMEM lane; between blocks the thread of lane t also rescales lane t
+//                        of O, which holds its head (t & 63)
+//   warps 4-7            epilogue (TMEM -> BF16 -> TMA store, or -> the o_a projection's E4M3 input with the inverse
+//                        RoPE applied, stored directly or, with four ring slots, through TMA stores)
 //   warp 8               QK issue (Q copy into TMEM, S = Q K^T)
 //   warp 12              PV issue
-//   warps 9-11, 13-15    producers: Q items and KV blocks through one 3-slot ring. KV rows are TMA-gathered four at
-//                        a time; a block of 128 consecutive bank rows (an SWA window) is loaded as four tiles. BF16 Q
-//                        is quantized to E4M3 in its ring slot by the producers.
+//   warps 9-11, 13-15    producers: KV blocks through one ring of kSlots (3, or 4 on SM107) slots, and Q through
+//                        the ring too, except E4M3 Q with four slots, which has its own buffer. KV rows are
+//                        TMA-gathered four at a time; a block of 128 consecutive bank rows (an SWA window) is loaded as
+//                        four tiles. BF16 Q is quantized to E4M3 in its ring slot by the producers.
+//   warps 16-19          more producers in the 640-thread launch of E4M3 Q with four slots, where the gather
+//                        issue sets the pace of the KV blocks
 //
 // Barrier phases are tracked by parity. No barrier may complete two phases ahead of one of its waiters, so every
-// arrive that could otherwise run ahead is ordered after a wait on the consumer of the phase before (alphaEmpty,
-// statsEmpty, and the PV wait in the O-rescale skip path). The ring slots have six waiters (the producer warps) but
+// arrive that could otherwise run ahead is ordered after a wait on the consumer of the phase before (statsEmpty, and
+// the softmax thread's pEmpty wait before its oReady arrive). The ring slots have six waiters (the producer warps) but
 // some items are loaded by warp 9 alone, so every producer warp also arrives on the slot's last chunk barrier after
 // its slotEmpty wait: a slot cannot be filled, consumed and released again before each producer warp has waited on it.
-// The O-rescale warps also wait on every pvDone phase.
 
 #pragma once
 
@@ -81,14 +85,22 @@ constexpr int kHeads = 64;
 constexpr int kDim = 512;
 constexpr int kBlockKeys = 128;
 constexpr int kNumSlots = 3;
-constexpr int kSlotBytes = kBlockKeys * kDim;   //!< One KV block (E4M3) or one BF16 Q item: 64 KB.
+constexpr int kSlotBytes = kBlockKeys * kDim; //!< One KV block (E4M3) or one BF16 Q item: 64 KB.
+//! The four-slot ring needs oversized shared memory (SM107) and stages the FP8 output for TMA stores: per epilogue
+//! warp, 32 heads x 128 E4M3 channels.
+constexpr int kOutStageBytes = 4 * 32 * 128;
+//! With four slots, E4M3 Q has its own buffer outside the ring, so every ring slot holds a KV block.
+constexpr int kQBufferBytes = kHeads * kDim;
 constexpr int kKvChunkBytes = kBlockKeys * 128; //!< 128 channels of a KV block.
 constexpr int kQChunkBytes = kHeads * 128;      //!< 128 E4M3 channels (or 64 BF16 channels) of Q.
 constexpr int kPBytes = kHeads * kBlockKeys;
 constexpr int kStageBytes = 32 * 32 * 2;        //!< Epilogue staging tile of one warp: 32 heads x 32 BF16.
-constexpr int kNumThreads = 512;
-constexpr int kNumProducerWarps = 6;
-constexpr int kNumProducerThreads = kNumProducerWarps * 32;
+//! Threads of an instance: E4M3 Q with four slots adds a warpgroup of producers.
+template <bool kBf16Q, int kSlots>
+constexpr int kNumThreads = kSlots == 4 && !kBf16Q ? 640 : 512;
+//! Warps 0-7 (softmax, epilogue) and the two MMA-issue warps; the rest produce.
+template <bool kBf16Q, int kSlots>
+constexpr int kNumProducerWarps = kNumThreads<kBf16Q, kSlots> / 32 - 10;
 constexpr int kQPrefetchItems = 2;                //!< Q tiles are prefetched into L2 this many items ahead.
 constexpr uint32_t kTmemCols = 512;
 constexpr uint32_t kTmemO = 0;                    //!< 256 columns: O, two N=256 halves of 64 lanes x 2.
@@ -100,35 +112,45 @@ constexpr float kLog2e = 1.4426950408889634F;
 // Named barriers (0 is __syncthreads): the softmax pairs exchanging row maxima, and the producers.
 constexpr int kSoftmaxBarrier = 2;
 constexpr int kProducerBarrier = 4;
+constexpr int kEpilogueBarrier = 6; //!< The four epilogue warps, exchanging a token's FP8 output scales.
 
+template <int kSlots>
 struct SharedStorage
 {
-    uint8_t slot[kNumSlots][kSlotBytes]; // 1024-B aligned
+    uint8_t slot[kSlots][kSlotBytes];                // 1024-B aligned
     uint8_t p[2][kPBytes];
-    uint8_t stage[4][kStageBytes];
+    uint8_t stage[kSlots == 4 ? 1 : 4][kStageBytes]; // the four-slot (FP8 output) epilogue uses only stage[0]
     float rowMax[2][128];
-    float alpha[2][64];
     float rowSum[2][128];
     float rowMaxFinal[2][64];
-    uint64_t slotFull[kNumSlots][4]; // per 128-byte channel chunk, so QK starts on the first chunk; the last
-                                     // chunk's barrier also takes one arrival per other producer warp
-    uint64_t slotEmpty[kNumSlots];
-    uint64_t qRaw[4];                // BF16 Q: channel chunk c (BF16 boxes 2c, 2c + 1) has landed
+    uint64_t slotFull[kSlots][4]; // per 128-byte channel chunk, so QK starts on the first chunk; the last
+                                  // chunk's barrier also takes one arrival per other producer warp
+    uint64_t slotEmpty[kSlots];
+    uint64_t qRaw[4];             // BF16 Q: channel chunk c (BF16 boxes 2c, 2c + 1) has landed
     uint64_t sFull[2];
     uint64_t sEmpty[2];
     uint64_t pFull[2];
     uint64_t pEmpty[2];
-    uint64_t alphaFull[2];  // row rescale factors of block g published (right after the row max)
-    uint64_t alphaEmpty[2]; // the rescale warps have read them
     uint64_t oReady[2][2];  // [parity][O half]: O may take PV of the block (every block but a query's first)
     uint64_t pvDone[2][2];  // [block parity][O half]
-    uint64_t oEmpty;        // the epilogue has read O of a query
+    uint64_t oEmpty[2];     // [O half]: the epilogue has read that half of a query's O
     uint64_t statsFull[2];  // row statistics of a query published
     uint64_t statsEmpty[2]; // the epilogue has read them
+    uint64_t qFull[4];      // Q buffer (four slots, E4M3 Q): channel chunk c has landed
+    uint64_t qEmpty;        // Q buffer: copied into TMEM
     uint32_t tmemBase;
 };
 
-constexpr size_t kSmemBytes = sizeof(SharedStorage) + 1024;
+//! With four slots, the Q buffer and then the FP8 output staging follow the storage, 1024-B aligned.
+template <int kSlots>
+constexpr size_t kQBufferOffset = (sizeof(SharedStorage<kSlots>) + 1023) / 1024 * 1024;
+
+template <int kSlots>
+constexpr size_t kOutStageOffset = kQBufferOffset<kSlots> + kQBufferBytes;
+
+template <int kSlots>
+constexpr size_t kSmemBytes
+    = (kSlots == 4 ? kOutStageOffset<kSlots> + kOutStageBytes : sizeof(SharedStorage<kSlots>)) + 1024;
 
 } // namespace detail
 
@@ -156,6 +178,7 @@ struct KernelParams
     float* fp8Scale;
     int64_t fp8ScaleGroupStride;
     int64_t fp8ScaleBlockStride;
+    int64_t fp8ScaleTokenStride;
     int fp8ScaleRows;
     int headsPerGroup;
     void const* positions;
@@ -266,12 +289,15 @@ __device__ __forceinline__ void namedBarrierSync(int id, int threads)
     asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(threads) : "memory");
 }
 
-//! Shared-memory matrix descriptor for a 128-byte swizzled operand (SM100: version 1, layout SWIZZLE_128B).
+//! Shared-memory matrix descriptor for a 128-byte swizzled operand (SM100: version 1, layout SWIZZLE_128B). kWide: the
+//! SM107 format, whose 15-bit start address and leading byte offset reach operands past 256 KB (oversized memory).
+template <bool kWide = false>
 __device__ __forceinline__ uint64_t smemDescriptor(uint32_t address, uint32_t leadingBytes, uint32_t strideBytes)
 {
+    constexpr uint32_t kMask = kWide ? 0x7FFF : 0x3FFF;
     uint64_t desc = 0;
-    desc |= static_cast<uint64_t>((address >> 4) & 0x3FFF);
-    desc |= static_cast<uint64_t>((leadingBytes >> 4) & 0x3FFF) << 16;
+    desc |= static_cast<uint64_t>((address >> 4) & kMask);
+    desc |= static_cast<uint64_t>((leadingBytes >> 4) & kMask) << 16;
     desc |= static_cast<uint64_t>((strideBytes >> 4) & 0x3FFF) << 32;
     desc |= uint64_t{1} << 46;
     desc |= uint64_t{2} << 61;
@@ -374,6 +400,14 @@ __device__ __forceinline__ void tmaGather4(CUtensorMap const* map, uint64_t* bar
         "%5, %6}], [%7];" ::"r"(smemAddress(dst)),
         "l"(map), "r"(col), "r"(rows.x), "r"(rows.y), "r"(rows.z), "r"(rows.w), "r"(smemAddress(bar))
         : "memory");
+}
+
+__device__ __forceinline__ void tmaStore5d(
+    CUtensorMap const* map, void const* src, int c0, int c1, int c2, int c3, int c4)
+{
+    asm volatile("cp.async.bulk.tensor.5d.global.shared::cta.bulk_group [%0, {%1, %2, %3, %4, %5}], [%6];" ::"l"(map),
+                 "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(c4), "r"(smemAddress(src))
+                 : "memory");
 }
 
 __device__ __forceinline__ void tmaStore3d(CUtensorMap const* map, void const* src, int c0, int c1, int c2)
@@ -525,6 +559,73 @@ __device__ __forceinline__ int64_t ropePosition(KernelParams const& p, int token
     return (pos < 0 || pos >= p.ropeCosSinRows) ? 0 : pos;
 }
 
+//! Writes 128-channel block `block` of `head` (an epilogue thread's unnormalized FP32 O columns) as the o_a
+//! projection's E4M3 input with scale max(amax, 1e-12) / 448 (amax of |O * oScale|, NaN ignored), saturating; kRope
+//! first rotates the head's 64 RoPE channels back in GPT-J pairs. Matches inverseRopeFp8Quant up to the BF16 output's
+//! rounding and returns the scale for the caller to write. kStaged writes into the swizzled TMA store tile stageRow.
+template <bool kRope, bool kStaged = false>
+__device__ __forceinline__ float storeFp8Output(KernelParams const& p, float (&o)[128], float oScale, int head,
+    int block, int token, float const* cosSin, uint8_t* stageRow = nullptr, int stageSwizzle = 0)
+{
+    int const group = head / p.headsPerGroup;
+    int const headInGroup = head - group * p.headsPerGroup;
+    uint8_t* const data = p.fp8Out + group * p.fp8GroupStride + token * p.fp8TokenStride + headInGroup * kDim;
+    if constexpr (kRope)
+    {
+#pragma unroll
+        for (int i = 0; i < 32; i += 4)
+        {
+            float4 const c4 = __ldg(reinterpret_cast<float4 const*>(cosSin + i));
+            float4 const s4 = __ldg(reinterpret_cast<float4 const*>(cosSin + 32 + i));
+            float const c[4] = {c4.x, c4.y, c4.z, c4.w};
+            float const sn[4] = {s4.x, s4.y, s4.z, s4.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+            {
+                float2 const r = inverseRopePair(o[64 + 2 * (i + k)], o[65 + 2 * (i + k)], c[k], sn[k]);
+                o[64 + 2 * (i + k)] = r.x;
+                o[65 + 2 * (i + k)] = r.y;
+            }
+        }
+    }
+    float m0 = 0.F;
+    float m1 = 0.F;
+#pragma unroll
+    for (int i = 0; i < 128; i += 2)
+    {
+        m0 = fmaxf(m0, fabsf(o[i]));
+        m1 = fmaxf(m1, fabsf(o[i + 1]));
+    }
+    float const blockMax = fmaxf(fmaxf(m0, m1) * oScale, 1e-12F);
+    float const mult = oScale * __fdividef(448.F, blockMax);
+    float2 const mult2 = make_float2(mult, mult);
+#pragma unroll
+    for (int w = 0; w < 4; ++w)
+    {
+        uint32_t q[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            float2 const a = mulF32x2(make_float2(o[32 * w + 4 * j], o[32 * w + 4 * j + 1]), mult2);
+            float2 const b = mulF32x2(make_float2(o[32 * w + 4 * j + 2], o[32 * w + 4 * j + 3]), mult2);
+            q[j] = toE4m3x2(a.x, a.y) | (toE4m3x2(b.x, b.y) << 16);
+        }
+        if constexpr (kStaged)
+        {
+            *reinterpret_cast<uint4*>(stageRow + ((2 * w) ^ stageSwizzle) * 16) = make_uint4(q[0], q[1], q[2], q[3]);
+            *reinterpret_cast<uint4*>(stageRow + ((2 * w + 1) ^ stageSwizzle) * 16)
+                = make_uint4(q[4], q[5], q[6], q[7]);
+        }
+        else
+        {
+            asm volatile("st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(data + block * 128 + 32 * w),
+                         "r"(q[0]), "r"(q[1]), "r"(q[2]), "r"(q[3]), "r"(q[4]), "r"(q[5]), "r"(q[6]), "r"(q[7])
+                         : "memory");
+        }
+    }
+    return blockMax * (1.F / 448.F);
+}
+
 //! Writes 128-channel block 2 * kHalf + oHalf of `head` (64 BF16 pairs in `v`) as the o_a projection's E4M3 input,
 //! exactly as inverseRopeFp8Quant writes it from the BF16 output. Block 3 ends with the head's 64 RoPE channels,
 //! rotated back in GPT-J pairs with the token's cos/sin row (cosSin) first. A block's scale is max(amax, 1e-12) / 448,
@@ -608,11 +709,11 @@ __device__ __forceinline__ void storeFp8Block128(
     }
 }
 
-template <int kHalf>
-__device__ __forceinline__ void storeFp8Output(
-    KernelParams const& p, uint32_t const (&packed)[128], int head, int oHalf, int token, float const* cosSin)
+//! The FP8 output scale of 128-channel block `scaleBlock` (headInGroup * 4 + block) of group `group` for `token`.
+__device__ __forceinline__ float& fp8ScaleAt(KernelParams const& p, int group, int scaleBlock, int token)
 {
-    storeFp8Block128<kHalf>(p, packed + 64 * kHalf, head, oHalf, token, cosSin);
+    return p
+        .fp8Scale[group * p.fp8ScaleGroupStride + scaleBlock * p.fp8ScaleBlockStride + token * p.fp8ScaleTokenStride];
 }
 
 //! Zeroes the scales of the padding rows numTokens .. fp8ScaleRows - 1, as inverseRopeFp8Quant does; t in [0, 128).
@@ -624,82 +725,54 @@ __device__ __forceinline__ void zeroFp8ScalePadding(KernelParams const& p, int t
     {
         int const row = p.numTokens + i / (kHeads * 4);
         int const block = i % (kHeads * 4);
-        p.fp8Scale[(block / blocksPerGroup) * p.fp8ScaleGroupStride + (block % blocksPerGroup) * p.fp8ScaleBlockStride
-            + row]
-            = 0.F;
+        fp8ScaleAt(p, block / blocksPerGroup, block % blocksPerGroup, row) = 0.F;
     }
 }
 
-//! Rescale-warp step of block k of a query (block g overall): observe the block's row rescale factors, rescale O when
-//! any changed, and let PV of the block proceed (oReady; r counts the blocks that take it). kChunked keeps 32 O columns
-//! in registers instead of 128, for steps taken while an epilogue holds half of its output in registers.
-template <bool kChunked>
-__device__ __forceinline__ void rescaleStep(SharedStorage& sm, uint32_t oBase, int head, int k, int& g, int& r)
+//! O rescale of block g (not a query's first) by the softmax thread of TMEM lane t: after PV(g - 1) it scales lane t of
+//! both O halves by its head's alpha, then PV(g) may take them (oReady; r counts these blocks). When no head of the
+//! warp changed nothing waits: P(g) was stored after the pEmpty(g - 2) wait, so the PV issuer is past this phase.
+template <int kSlots>
+__device__ __forceinline__ void rescaleOwnLane(SharedStorage<kSlots>& sm, uint32_t oBase, float alpha, int g, int& r)
 {
-    int const sb = g & 1;
-    // Observe every alphaFull phase (a skipped phase would alias the parity of the next wait).
-    mbarWait(&sm.alphaFull[sb], (g >> 1) & 1);
-    bool rescale = false;
-    float a = 1.0F;
-    if (k > 0)
+    if (__any_sync(0xFFFFFFFFU, alpha != 1.0F))
     {
-        a = sm.alpha[sb][head];
-        rescale = __any_sync(0xFFFFFFFFU, a != 1.0F);
-    }
-    mbarArrive(&sm.alphaEmpty[sb]);
-    if (rescale)
-    {
-        float2 const a2 = make_float2(a, a);
+        float2 const a2 = make_float2(alpha, alpha);
 #pragma unroll
         for (int h = 0; h < 2; ++h)
         {
-            // O half h is final for PV(g - 1) once its half-h MMAs completed.
             mbarWait(&sm.pvDone[(g - 1) & 1][h], ((g - 1) >> 1) & 1);
             tcFenceAfter();
-            constexpr int kCols = kChunked ? 32 : 128;
+            float o[128];
 #pragma unroll
-            for (int c0 = 0; c0 < 128; c0 += kCols)
+            for (int c = 0; c < 128; c += 32)
             {
-                float o[kCols];
+                tmemLoad32(oBase + 128 * h + c, o + c);
+            }
+            tmemLoadWait();
 #pragma unroll
-                for (int c = 0; c < kCols; c += 32)
-                {
-                    tmemLoad32(oBase + 128 * h + c0 + c, o + c);
-                }
-                tmemLoadWait();
+            for (int j = 0; j < 128; j += 2)
+            {
+                float2 const v = mulF32x2(make_float2(o[j], o[j + 1]), a2);
+                o[j] = v.x;
+                o[j + 1] = v.y;
+            }
 #pragma unroll
-                for (int j = 0; j < kCols; j += 2)
-                {
-                    float2 const v = mulF32x2(make_float2(o[j], o[j + 1]), a2);
-                    o[j] = v.x;
-                    o[j + 1] = v.y;
-                }
-#pragma unroll
-                for (int c = 0; c < kCols; c += 32)
-                {
-                    tmemStore32(oBase + 128 * h + c0 + c, o + c);
-                }
+            for (int c = 0; c < 128; c += 32)
+            {
+                tmemStore32(oBase + 128 * h + c, o + c);
             }
             tmemStoreWait();
             tcFenceBefore();
             mbarArrive(&sm.oReady[r & 1][h]);
         }
-        ++r;
     }
-    else if (k >= 1)
+    else
     {
         mbarArrive(&sm.oReady[r & 1][0]);
         mbarArrive(&sm.oReady[r & 1][1]);
-        ++r;
-        // Nothing above waited for PV(g - 1). Without this wait, oReady of the next block taking it (the
-        // parity of block g - 1's) could complete while the PV issuer still waits on its phase for block
-        // g - 1, and that parity wait would alias and deadlock; PV(g - 1) completing proves the PV issuer
-        // has passed it. Waiting here, like the rescale path's wait before its loads, also observes every
-        // pvDone phase; the phase of a query's last block is observed by its epilogue.
-        mbarWait(&sm.pvDone[(g - 1) & 1][0], ((g - 1) >> 1) & 1);
-        mbarWait(&sm.pvDone[(g - 1) & 1][1], ((g - 1) >> 1) & 1);
     }
-    ++g;
+    ++r;
 }
 
 __device__ __forceinline__ int keyCount(KernelParams const& p, int token)
@@ -719,27 +792,48 @@ __device__ __forceinline__ int blockCount(int keys)
 
 //! kBf16Q: Q is BF16 and quantized to E4M3 (x qScale) on load; otherwise Q is E4M3 already.
 //! kFp8Out: the epilogue writes the o_a projection's E4M3 input (storeFp8Output) instead of the BF16 output.
-template <bool kBf16Q, bool kFp8Out>
-__global__ void __launch_bounds__(detail::kNumThreads, 1)
+//! kSlots: KV ring slots; 4 needs oversized shared memory and the SM107 descriptor format (FP8 output only, written
+//! through TMA stores so that the epilogue does not depend on the then 8 KB L1).
+template <bool kBf16Q, bool kFp8Out, int kSlots = 3>
+__global__ void __launch_bounds__(detail::kNumThreads<kBf16Q, kSlots>, 1)
     csa2SparseContextKernel(__grid_constant__ CUtensorMap const tmapBank, __grid_constant__ CUtensorMap const tmapQ,
         __grid_constant__ CUtensorMap const tmapTile, __grid_constant__ CUtensorMap const tmapOut,
         __grid_constant__ KernelParams const p)
 {
 #if defined(CSA2_SPARSE_CONTEXT_ARCH_SUPPORTED)
     using namespace detail;
+    constexpr int kThreads = kNumThreads<kBf16Q, kSlots>;
+    constexpr int kProducerWarps = kNumProducerWarps<kBf16Q, kSlots>;
+    constexpr int kProducerThreads = kProducerWarps * 32;
+    // setmaxnreg targets of the softmax, epilogue and MMA-issue + producer warpgroups; they share the launch's pool.
+    constexpr uint32_t kLaunchRegisters = 65536 / kThreads / 8 * 8;
+    constexpr uint32_t kSoftmaxRegisters = kThreads == 640 ? 168 : 176;
+    constexpr uint32_t kEpilogueRegisters = kThreads == 640 ? 192 : 224;
+    constexpr uint32_t kIssueRegisters = kThreads == 640 ? 40 : 56;
+    static_assert(128 * (kSoftmaxRegisters + kEpilogueRegisters) + (kThreads - 256) * kIssueRegisters
+            <= kLaunchRegisters * kThreads,
+        "setmaxnreg targets exceed the register pool");
+    static_assert(kSoftmaxRegisters >= kLaunchRegisters && kEpilogueRegisters >= kLaunchRegisters
+            && kIssueRegisters <= kLaunchRegisters,
+        "setmaxnreg.inc only raises and setmaxnreg.dec only lowers the launch count");
     extern __shared__ __align__(1024) uint8_t smemRaw[];
-    SharedStorage& sm = *reinterpret_cast<SharedStorage*>(smemRaw + ((1024U - (smemAddress(smemRaw) & 1023U)) & 1023U));
+    static_assert(kSlots == 3 || (kSlots == 4 && kFp8Out));
+    constexpr bool kWide = kSlots == 4;
+    // BF16 Q is quantized in a 64 KB ring slot, so only E4M3 Q uses the 32 KB Q buffer.
+    constexpr bool kQBuffer = kSlots == 4 && !kBf16Q;
+    uint8_t* const smemAligned = smemRaw + ((1024U - (smemAddress(smemRaw) & 1023U)) & 1023U);
+    SharedStorage<kSlots>& sm = *reinterpret_cast<SharedStorage<kSlots>*>(smemAligned);
     int const tid = threadIdx.x;
     int const warp = tid / 32;
     int const lane = tid % 32;
 
     if (tid == 0)
     {
-        for (int i = 0; i < kNumSlots; ++i)
+        for (int i = 0; i < kSlots; ++i)
         {
             for (int c = 0; c < 4; ++c)
             {
-                mbarInit(&sm.slotFull[i][c], c == 3 ? kNumProducerWarps : 1);
+                mbarInit(&sm.slotFull[i][c], c == 3 ? kProducerWarps : 1);
             }
             mbarInit(&sm.slotEmpty[i], 1);
         }
@@ -753,8 +847,6 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
             mbarInit(&sm.sEmpty[i], 128);
             mbarInit(&sm.pFull[i], 128);
             mbarInit(&sm.pEmpty[i], 1);
-            mbarInit(&sm.alphaFull[i], 128);
-            mbarInit(&sm.alphaEmpty[i], 128);
             mbarInit(&sm.oReady[i][0], 128);
             mbarInit(&sm.oReady[i][1], 128);
             mbarInit(&sm.pvDone[i][0], 1);
@@ -762,7 +854,16 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
             mbarInit(&sm.statsFull[i], 128);
             mbarInit(&sm.statsEmpty[i], 128);
         }
-        mbarInit(&sm.oEmpty, 128);
+        mbarInit(&sm.oEmpty[0], 128);
+        mbarInit(&sm.oEmpty[1], 128);
+        if constexpr (kQBuffer)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                mbarInit(&sm.qFull[c], 1);
+            }
+            mbarInit(&sm.qEmpty, 1);
+        }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     if (warp == 0)
@@ -790,13 +891,15 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
     if (warp < 4)
     {
         // ======================================================================================== softmax
-        setMaxRegistersInc<176>();
+        setMaxRegistersInc<kSoftmaxRegisters>();
         int const t = tid; // TMEM lane
         int const head = t & 63;
         int const keyHalf = t >> 6;
         uint32_t const laneOffset = static_cast<uint32_t>(32 * warp) << 16;
         float const scaleLog2 = __ldg(p.bmm1Scale + 1);
+        uint32_t const oBase = tmemBase + laneOffset + kTmemO;
         int g = 0;
+        int r = 0; // blocks after a query's first (the only ones that take oReady)
         int item = 0;
         for (int token = blockIdx.x; token < p.numTokens; token += gridDim.x, ++item)
         {
@@ -856,18 +959,9 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                 float const mNew = fmaxf(mRun, mx);
                 float const alpha = exp2Approx(mRun - mNew);
                 lRun *= alpha;
-                if (g >= 2)
-                {
-                    mbarWait(&sm.alphaEmpty[sb], ((g >> 1) - 1) & 1);
-                }
-                if (keyHalf == 0)
-                {
-                    sm.alpha[sb][head] = alpha;
-                }
-                mbarArrive(&sm.alphaFull[sb]);
                 // p * 448 = exp2(s * scale - m + log2(448)); l is kept in units of 448. The exponent is clamped at
-                // log2(448): with |m| >= 2^15 the rounding of log2(448) - m could otherwise lift p above 448, where
-                // E4M3 saturates while the row sum would keep the unsaturated value.
+                // log2(448): with |m| >= 2^15 the rounding of log2(448) - m could otherwise lift
+                // p above 448, where E4M3 saturates while the row sum would keep the unsaturated value.
                 float const negM = kLog2PScale - mNew;
                 uint32_t packed[16];
                 // The running sums of the score pairs (j, j + 1) and (j + 2, j + 3).
@@ -903,6 +997,10 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                 }
                 fenceProxyAsyncSmem();
                 mbarArrive(&sm.pFull[sb]);
+                if (k > 0)
+                {
+                    rescaleOwnLane(sm, oBase, alpha, g, r);
+                }
                 mRun = mNew;
             }
             // Row statistics for the epilogue (both key halves share mRun).
@@ -920,8 +1018,8 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
     }
     else if (warp < 8)
     {
-        // ======================================================================================== O rescale + epilogue
-        setMaxRegistersInc<224>();
+        // ======================================================================================== epilogue
+        setMaxRegistersInc<kEpilogueRegisters>();
         int const t = tid - 128; // TMEM lane
         int const head = t & 63;
         int const oHalf = t >> 6;
@@ -943,15 +1041,15 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
             }
         }
         int g = 0;
-        int r = 0;      // blocks after a query's first (the only ones that take oReady)
         int item = 0;
-        int served = 0; // blocks of this query already stepped in the previous query's epilogue
-        int blocks = blockCount(keyCount(p, blockIdx.x));
-        int nextBlocks = 0;
-        for (int token = blockIdx.x; token < p.numTokens; token += gridDim.x, ++item, blocks = nextBlocks)
+        // kFp8Out with four slots and scales stored token-major (unit block stride): each token's scales gather in two
+        // alternating 1 KB halves of the first epilogue warp's staging tile, which only the BF16 output uses. The
+        // three-slot epilogue stores them directly, without the per-token barrier of the gather.
+        bool const scalesByToken = kFp8Out && kSlots == 4 && p.fp8ScaleBlockStride == 1;
+        float* const tokenScales = reinterpret_cast<float*>(sm.stage[0]);
+        for (int token = blockIdx.x; token < p.numTokens; token += gridDim.x, ++item)
         {
             int const next = token + static_cast<int>(gridDim.x);
-            nextBlocks = next < p.numTokens ? blockCount(keyCount(p, next)) : 0;
             float const* cosSin = nullptr;
             if constexpr (kFp8Out)
             {
@@ -964,11 +1062,7 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                     }
                 }
             }
-            for (int k = served; k < blocks; ++k)
-            {
-                rescaleStep<false>(sm, oBase, head, k, g, r);
-            }
-            served = 0;
+            g += blockCount(keyCount(p, token));
             // Epilogue of this query: wait for its last PV and the softmax row statistics.
             int const gLast = g - 1;
             mbarWait(&sm.statsFull[item & 1], (item >> 1) & 1);
@@ -987,83 +1081,141 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
             float const m = sm.rowMaxFinal[item & 1][head];
             mbarArrive(&sm.statsEmpty[item & 1]);
             float const oScale = bmm2 / (l + kPScale * exp2Approx(sinkLog2 - m));
-            uint32_t packed[128];
-            // O in two batches of 128 columns, one TMEM load wait each.
-#pragma unroll
-            for (int half = 0; half < 2; ++half)
-            {
-                // PV commits each half separately. Read the first half while the second is still in flight.
-                // Both phases are observed before oEmpty lets the next query overwrite O.
-                if constexpr (kWaitPerHalf)
-                {
-                    mbarWait(&sm.pvDone[gLast & 1][half], (gLast >> 1) & 1);
-                    tcFenceAfter();
-                }
-                float o[128];
-#pragma unroll
-                for (int c = 0; c < 4; ++c)
-                {
-                    tmemLoad32(oBase + 128 * half + 32 * c, o + 32 * c);
-                }
-                tmemLoadWait();
-#pragma unroll
-                for (int j = 0; j < 64; ++j)
-                {
-                    float2 const x = mulF32x2(make_float2(o[2 * j], o[2 * j + 1]), make_float2(oScale, oScale));
-                    __nv_bfloat162 const b2 = __floats2bfloat162_rn(x.x, x.y);
-                    packed[64 * half + j] = *reinterpret_cast<uint32_t const*>(&b2);
-                }
-            }
-            tcFenceBefore();
-            mbarArrive(&sm.oEmpty);
             if constexpr (kFp8Out)
             {
                 if (oHalf == 1 && next < p.numTokens)
                 {
                     position = ropePosition(p, next);
                 }
-                storeFp8Output<0>(p, packed, head, oHalf, token, cosSin);
-                // The next query's second PV waits for the rescale of its first block's O, which these warps owe:
-                // step its first two blocks between the two halves of this epilogue instead of after it.
-                if (nextBlocks >= 2)
+#pragma unroll 1
+                for (int half = 0; half < 2; ++half)
                 {
-                    rescaleStep<true>(sm, oBase, head, 0, g, r);
-                    rescaleStep<true>(sm, oBase, head, 1, g, r);
-                    served = 2;
-                }
-                storeFp8Output<1>(p, packed, head, oHalf, token, cosSin);
-                continue;
-            }
-            // O leaves through a per-warp staging tile (32 heads x 32 channels, 64-byte swizzle) and TMA stores. Lane
-            // half oHalf holds channels [oHalf * 128, +128) (TMEM columns 0-127) and [256 + oHalf * 128, +128)
-            // (columns 128-255).
-            uint8_t* const stage = sm.stage[warp - 4];
+                    // PV commits each half separately: read the first half while the second is still in flight.
+                    if constexpr (kWaitPerHalf)
+                    {
+                        mbarWait(&sm.pvDone[gLast & 1][half], (gLast >> 1) & 1);
+                        tcFenceAfter();
+                    }
+                    float o[128];
 #pragma unroll
-            for (int c = 0; c < 8; ++c)
-            {
-                if (c > 0 || item > 0)
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        tmemLoad32(oBase + 128 * half + 32 * c, o + 32 * c);
+                    }
+                    tmemLoadWait();
+                    tcFenceBefore();
+                    mbarArrive(&sm.oEmpty[half]);
+                    int const block = 2 * half + oHalf;
+                    bool const rope = half == 1 && oHalf == 1;
+                    float scale = 0.F;
+                    if constexpr (kSlots == 4)
+                    {
+                        // This warp's tile (32 heads x 128 channels of block 2 * half + oHalf); its previous store, the
+                        // other O half's, must have read it.
+                        uint8_t* const tile = smemAligned + kOutStageOffset<kSlots> + (warp - 4) * 4096;
+                        if (lane == 0)
+                        {
+                            asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+                        }
+                        __syncwarp();
+                        uint8_t* const row = tile + (head & 31) * 128;
+                        scale = rope
+                            ? storeFp8Output<true, true>(p, o, oScale, head, block, token, cosSin, row, head & 7)
+                            : storeFp8Output<false, true>(p, o, oScale, head, block, token, cosSin, row, head & 7);
+                        fenceProxyAsyncSmem();
+                        __syncwarp();
+                        if (lane == 0)
+                        {
+                            tmaStore5d(&tmapOut, tile, 0, block, 0, 4 * ((warp - 4) & 1), token);
+                            asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+                        }
+                    }
+                    else
+                    {
+                        scale = rope ? storeFp8Output<true>(p, o, oScale, head, block, token, cosSin)
+                                     : storeFp8Output<false>(p, o, oScale, head, block, token, cosSin);
+                    }
+                    if (scalesByToken)
+                    {
+                        tokenScales[256 * (item & 1) + 4 * head + block] = scale;
+                    }
+                    else
+                    {
+                        int const group = head / p.headsPerGroup;
+                        fp8ScaleAt(p, group, (head - group * p.headsPerGroup) * 4 + block, token) = scale;
+                    }
+                }
+                if (scalesByToken)
                 {
-                    // The previous TMA store from this staging tile must have read it.
+                    // The token's 256 scales, [head][block] = [group][block of the group], leave 32 consecutive per
+                    // store: each warp writes 64 of them.
+                    namedBarrierSync(kEpilogueBarrier, 128);
+                    int const blocksPerGroup = 4 * p.headsPerGroup;
+#pragma unroll
+                    for (int j = 0; j < 2; ++j)
+                    {
+                        int const f = 64 * (warp - 4) + 32 * j + lane;
+                        int const group = f / blocksPerGroup;
+                        fp8ScaleAt(p, group, f - group * blocksPerGroup, token) = tokenScales[256 * (item & 1) + f];
+                    }
+                }
+            }
+            else
+            {
+                uint32_t packed[128];
+                // O in two batches of 128 columns, one TMEM load wait each.
+#pragma unroll
+                for (int half = 0; half < 2; ++half)
+                {
+                    float o[128];
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        tmemLoad32(oBase + 128 * half + 32 * c, o + 32 * c);
+                    }
+                    tmemLoadWait();
+#pragma unroll
+                    for (int j = 0; j < 64; ++j)
+                    {
+                        float2 const x = mulF32x2(make_float2(o[2 * j], o[2 * j + 1]), make_float2(oScale, oScale));
+                        __nv_bfloat162 const b2 = __floats2bfloat162_rn(x.x, x.y);
+                        packed[64 * half + j] = *reinterpret_cast<uint32_t const*>(&b2);
+                    }
+                }
+                tcFenceBefore();
+                mbarArrive(&sm.oEmpty[0]);
+                mbarArrive(&sm.oEmpty[1]);
+                // O leaves through a per-warp staging tile (32 heads x 32 channels, 64-byte swizzle) and TMA stores.
+                // Lane half oHalf holds channels [oHalf * 128, +128) (TMEM columns 0-127) and [256 + oHalf * 128, +128)
+                // (columns 128-255).
+                uint8_t* const stage = sm.stage[warp - 4];
+#pragma unroll
+                for (int c = 0; c < 8; ++c)
+                {
+                    if (c > 0 || item > 0)
+                    {
+                        // The previous TMA store from this staging tile must have read it.
+                        if (lane == 0)
+                        {
+                            asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+                        }
+                        __syncwarp();
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                    {
+                        *reinterpret_cast<uint4*>(stage + lane * 64 + ((j ^ ((lane >> 1) & 3)) * 16))
+                            = make_uint4(packed[16 * c + 4 * j], packed[16 * c + 4 * j + 1], packed[16 * c + 4 * j + 2],
+                                packed[16 * c + 4 * j + 3]);
+                    }
+                    fenceProxyAsyncSmem();
+                    __syncwarp();
                     if (lane == 0)
                     {
-                        asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+                        int const channel = (c >> 2) * 256 + oHalf * 128 + (c & 3) * 32;
+                        tmaStore3d(&tmapOut, stage, channel, head & ~31, token);
+                        asm volatile("cp.async.bulk.commit_group;" ::: "memory");
                     }
-                    __syncwarp();
-                }
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                {
-                    *reinterpret_cast<uint4*>(stage + lane * 64 + ((j ^ ((lane >> 1) & 3)) * 16))
-                        = make_uint4(packed[16 * c + 4 * j], packed[16 * c + 4 * j + 1], packed[16 * c + 4 * j + 2],
-                            packed[16 * c + 4 * j + 3]);
-                }
-                fenceProxyAsyncSmem();
-                __syncwarp();
-                if (lane == 0)
-                {
-                    int const channel = (c >> 2) * 256 + oHalf * 128 + (c & 3) * 32;
-                    tmaStore3d(&tmapOut, stage, channel, head & ~31, token);
-                    asm volatile("cp.async.bulk.commit_group;" ::: "memory");
                 }
             }
         }
@@ -1075,8 +1227,9 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
     }
     else
     {
-        // Warpgroups 2 and 3 mix MMA-issue and producer warps; setmaxnreg must be one instruction per warpgroup.
-        setMaxRegistersDec<56>();
+        // Warpgroups 2 and 3 mix MMA-issue and producer warps (warpgroup 4 only produces); setmaxnreg must be one
+        // instruction per warpgroup.
+        setMaxRegistersDec<kIssueRegisters>();
         if (warp == 8)
         {
             // ======================================================================================== QK issue
@@ -1087,24 +1240,45 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                 constexpr int kQChunkStride = kBf16Q ? 2 * kQChunkBytes : kQChunkBytes;
                 int it = 0; // ring item
                 int g = 0;  // global block
-                for (int token = blockIdx.x; token < p.numTokens; token += gridDim.x)
+                int q = 0;  // query (parity of the Q buffer barriers)
+                for (int token = blockIdx.x; token < p.numTokens; token += gridDim.x, ++q)
                 {
                     int const blocks = blockCount(keyCount(p, token));
+                    // Q: shared memory -> TMEM, duplicated into both lane halves; in order after this thread's last QK,
+                    // so the previous query's S no longer reads TMEM Q.
+                    if constexpr (kQBuffer)
                     {
-                        // Q item: shared memory -> TMEM, duplicated into both lane halves; in order after this thread's
-                        // last QK, so the previous query's S no longer reads TMEM Q.
-                        int const slot = it % kNumSlots;
-                        uint32_t const qAddress = smemAddress(sm.slot[slot]);
+                        // Opaque per query, so the 32 copy descriptors are not all kept live across the loop.
+                        uint32_t qAddress = smemAddress(smemAligned + kQBufferOffset<kSlots>);
+                        asm volatile("" : "+r"(qAddress));
 #pragma unroll
                         for (int c = 0; c < 4; ++c)
                         {
-                            mbarWait(&sm.slotFull[slot][c], (it / kNumSlots) & 1);
+                            mbarWait(&sm.qFull[c], q & 1);
                             tcFenceAfter();
 #pragma unroll
                             for (int s = 0; s < 8; ++s)
                             {
                                 tmemCopy64x128Dup(tmemBase + kTmemQ + 32 * c + 4 * s,
-                                    smemDescriptor(qAddress + c * kQChunkStride + s * 16, 16, 1024));
+                                    smemDescriptor<kWide>(qAddress + c * kQChunkBytes + s * 16, 16, 1024));
+                            }
+                        }
+                        tcCommit(&sm.qEmpty);
+                    }
+                    else
+                    {
+                        int const slot = it % kSlots;
+                        uint32_t const qAddress = smemAddress(sm.slot[slot]);
+#pragma unroll
+                        for (int c = 0; c < 4; ++c)
+                        {
+                            mbarWait(&sm.slotFull[slot][c], (it / kSlots) & 1);
+                            tcFenceAfter();
+#pragma unroll
+                            for (int s = 0; s < 8; ++s)
+                            {
+                                tmemCopy64x128Dup(tmemBase + kTmemQ + 32 * c + 4 * s,
+                                    smemDescriptor<kWide>(qAddress + c * kQChunkStride + s * 16, 16, 1024));
                             }
                         }
                         tcCommit(&sm.slotEmpty[slot]);
@@ -1112,20 +1286,20 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                     }
                     for (int k = 0; k < blocks; ++k, ++g)
                     {
-                        int const slot = it % kNumSlots;
+                        int const slot = it % kSlots;
                         int const sb = g & 1;
                         mbarWait(&sm.sEmpty[sb], ((g >> 1) & 1) ^ 1);
                         uint32_t const kAddress = smemAddress(sm.slot[slot]);
 #pragma unroll
                         for (int c = 0; c < 4; ++c)
                         {
-                            mbarWait(&sm.slotFull[slot][c], (it / kNumSlots) & 1);
+                            mbarWait(&sm.slotFull[slot][c], (it / kSlots) & 1);
                             tcFenceAfter();
 #pragma unroll
                             for (int j = 0; j < 4; ++j)
                             {
                                 mmaWsTmemA(tmemBase + kTmemS + 64 * sb, tmemBase + kTmemQ + 32 * c + 8 * j,
-                                    smemDescriptor(kAddress + c * kKvChunkBytes + j * 32, 16, 1024), kQkDesc,
+                                    smemDescriptor<kWide>(kAddress + c * kKvChunkBytes + j * 32, 16, 1024), kQkDesc,
                                     (c | j) ? 1U : 0U);
                             }
                         }
@@ -1150,25 +1324,28 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                 for (int token = blockIdx.x; token < p.numTokens; token += gridDim.x, ++item)
                 {
                     int const blocks = blockCount(keyCount(p, token));
-                    ++it; // Q item
+                    if constexpr (!kQBuffer)
+                    {
+                        ++it; // Q item
+                    }
                     for (int k = 0; k < blocks; ++k, ++g)
                     {
-                        int const slot = it % kNumSlots;
+                        int const slot = it % kSlots;
                         int const sb = g & 1;
                         bool const first = k == 0;
                         mbarWait(&sm.pFull[sb], (g >> 1) & 1);
-                        if (first && item > 0)
-                        {
-                            mbarWait(&sm.oEmpty, (item - 1) & 1);
-                        }
                         uint32_t const pAddress = smemAddress(sm.p[sb]);
                         uint32_t const vAddress = smemAddress(sm.slot[slot]);
 #pragma unroll
                         for (int h = 0; h < 2; ++h)
                         {
-                            // A query's first PV overwrites O, which the previous epilogue has read (oEmpty above);
+                            // A query's first PV of an O half overwrites it once the previous epilogue has read it;
                             // later ones wait for the O rescale. So the first PV does not wait for the previous
-                            // epilogue's stores, which run on the rescale warps.
+                            // epilogue's stores, which run on the epilogue warps.
+                            if (first && item > 0)
+                            {
+                                mbarWait(&sm.oEmpty[h], (item - 1) & 1);
+                            }
                             if (!first)
                             {
                                 mbarWait(&sm.oReady[r & 1][h], (r >> 1) & 1);
@@ -1177,8 +1354,8 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
 #pragma unroll
                             for (int j = 0; j < 4; ++j)
                             {
-                                uint64_t const aDesc = smemDescriptor(pAddress + j * 32, 16, 1024);
-                                uint64_t const bDesc = smemDescriptor(
+                                uint64_t const aDesc = smemDescriptor<kWide>(pAddress + j * 32, 16, 1024);
+                                uint64_t const bDesc = smemDescriptor<kWide>(
                                     vAddress + (2 * h) * kKvChunkBytes + j * 4096, kKvChunkBytes, 1024);
                                 mmaWsSmemA(
                                     tmemBase + kTmemO + 128 * h, aDesc, bDesc, kPvDesc, (first && j == 0) ? 0U : 1U);
@@ -1199,9 +1376,9 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
             // ======================================================================================== producers
             int const pw = warp < 12 ? warp - 9 : warp - 10;
             int const producerThread = pw * 32 + lane;
-            // Gather instruction i = lane * kNumProducerWarps + pw covers row group i % 32 (4 keys) and channel chunk
+            // Gather instruction i = lane * kProducerWarps + pw covers row group i % 32 (4 keys) and channel chunk
             // i / 32.
-            int const gatherIndex = lane * kNumProducerWarps + pw;
+            int const gatherIndex = lane * kProducerWarps + pw;
             bool const gathers = gatherIndex < 128;
             int const rowGroup = gatherIndex & 31;
             int const chunk = gatherIndex >> 5;
@@ -1237,7 +1414,7 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
             // lane has waited on the slot; otherwise a lagging lane's parity wait would match the following phase.
             auto waitSlotEmpty = [&](int slot)
             {
-                mbarWait(&sm.slotEmpty[slot], ((it / kNumSlots) & 1) ^ 1);
+                mbarWait(&sm.slotEmpty[slot], ((it / kSlots) & 1) ^ 1);
                 __syncwarp();
             };
             auto arriveOtherWarp = [&](int slot)
@@ -1248,6 +1425,7 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                 }
             };
             [[maybe_unused]] int qItem = 0; // BF16 Q items converted (parity of the qRaw barriers)
+            [[maybe_unused]] int q = 0;     // queries loaded into the Q buffer (parity of its barriers)
             // Current block (token, k) with `keys` keys; the next block is prefetched into nextRows.
             int token = blockIdx.x;
             int k = 0;
@@ -1267,10 +1445,39 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                 }
                 int4 const nextRows
                     = nextToken < p.numTokens ? loadRows(nextToken, nextK, nextKeys) : make_int4(0, 0, 0, 0);
-                if (k == 0)
+                if constexpr (kQBuffer)
+                {
+                    // Q into its own buffer once the previous query's Q is in TMEM; warp 9 alone uses that buffer.
+                    if (k == 0 && pw == 0)
+                    {
+                        mbarWait(&sm.qEmpty, (q & 1) ^ 1);
+                        if (lane == 0)
+                        {
+                            uint8_t* const qBuffer = smemAligned + kQBufferOffset<kSlots>;
+#pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                mbarArriveExpectTx(&sm.qFull[c], kQChunkBytes);
+                                tmaLoad3d(&tmapQ, &sm.qFull[c], qBuffer + c * kQChunkBytes, 128 * c, 0, token);
+                            }
+                            int const prefetchToken = token + kQPrefetchItems * gridDim.x;
+                            if (prefetchToken < p.numTokens)
+                            {
+#pragma unroll
+                                for (int c = 0; c < 4; ++c)
+                                {
+                                    tmaPrefetch3d(&tmapQ, 128 * c, 0, prefetchToken);
+                                }
+                            }
+                        }
+                        __syncwarp();
+                    }
+                    q += k == 0 ? 1 : 0;
+                }
+                else if (k == 0)
                 {
                     // Q item.
-                    int const slot = it % kNumSlots;
+                    int const slot = it % kSlots;
                     waitSlotEmpty(slot);
                     int const prefetchToken = token + kQPrefetchItems * gridDim.x;
                     if constexpr (kBf16Q)
@@ -1298,14 +1505,14 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                         // 256 (chunk, row) items over the producer threads; each converts one row of one chunk in
                         // place. Converting here, before the first KV block is issued, uses the time the producers
                         // would otherwise wait for that block's slot.
-                        for (int i = producerThread; i < 4 * kHeads; i += kNumProducerThreads)
+                        for (int i = producerThread; i < 4 * kHeads; i += kProducerThreads)
                         {
                             int const c = i / kHeads;
                             mbarWait(&sm.qRaw[c], qItem & 1);
                             quantizeQRow(sm.slot[slot], c, i % kHeads, qScale);
                         }
                         fenceProxyAsyncSmem();
-                        namedBarrierSync(kProducerBarrier, kNumProducerThreads);
+                        namedBarrierSync(kProducerBarrier, kProducerThreads);
                         if (producerThread == 0)
                         {
 #pragma unroll
@@ -1342,7 +1549,7 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                     ++it;
                 }
                 {
-                    int const slot = it % kNumSlots;
+                    int const slot = it % kSlots;
                     int4 r = rows;
                     r.x = (r.x < 0 || r.x >= p.bankRows) ? 0 : r.x;
                     r.y = (r.y < 0 || r.y >= p.bankRows) ? 0 : r.y;

@@ -469,6 +469,31 @@ _NO_CI_STAGE = {
         "4, 8 or 16 ranks on sm_107 (MNNVL histogram top-k); CI has only the single-GPU GR100 "
         "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
     ),
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/"
+        "flash_nvfp4__sm_103__dep2/test_modeling_v2_dep2_pull_combine_2gpu.py"
+    ): (
+        "2 ranks on sm_107 (the EP2 pull combine); CI has only the single-GPU GR100 stage "
+        "(auto:gr100-x1)"
+    ),
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/"
+        "flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_genphase.py"
+    ): (
+        "4 ranks on sm_107 (EP4 MegaMoE generation phase); CI has only the single-GPU GR100 "
+        "stage (auto:gr100-x1)"
+    ),
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/"
+        "ops/residual/test_modeling_v2_hc_allreduce_post_collapse_norm_mnnvl16.py"
+    ): "16 ranks over four trays (MNNVL fabric cells); no CI stage runs 16 ranks",
+    (
+        "unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/"
+        "ops/residual/test_modeling_v2_tep8_hc_allreduce_rsar.py"
+    ): (
+        "16 ranks over four nodes on sm_107 (TP16 all-reduce); CI has only the single-GPU GR100 "
+        "stage (auto:gr100-x1)"
+    ),
 }
 
 

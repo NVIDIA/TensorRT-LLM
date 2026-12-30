@@ -18,6 +18,7 @@ Managers are mocked. Native-prefix tests use real nanobind requests.
 No GPU required.
 """
 
+import threading
 from collections import deque
 from collections.abc import Callable, Hashable
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+from tensorrt_llm._torch.pyexecutor.scheduler.ctx_pass_pairing import CtxPassPairer, pass_cost
 from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
     MAX_WAIT_PASSES,
     MIN_GAIN_BLOCKS,
@@ -1321,7 +1323,7 @@ class TestInflightPrefixWait:
             tokens_per_block=self.TOKENS_PER_BLOCK, prepare_context_fn=claim, **kwargs
         )
         mgr.can_share_inflight_prefix = True
-        mgr.probe_context_reuse.side_effect = lambda req: 0
+        mgr.probe_context_reuse.side_effect = lambda req, max_depth=None: 0
         mgr.request_prefix_snapshot.return_value = True
         return mgr
 
@@ -2346,6 +2348,83 @@ class TestDeferredClosesBeforeEviction:
 
         assert ids(out.paused_requests) == [2]
         assert ids(out.generation_requests) == [0, 1]
+
+
+class TestDeferredClosesBeforeContextAllocationFails:
+    """Deferred closes (RuntimeHooks.defer_context_only_release) are flushed when a context allocation runs out of
+    pages, and the admission is retried once, before the scheduler skips the request or gives up a started one."""
+
+    @staticmethod
+    def _run(chunked: bool, first_chunk: bool, flush_results, resize_ok, held=False):
+        mgr = make_kv_cache_manager()
+        calls = {"resize": 0}
+
+        def resize(req, n):
+            calls["resize"] += 1
+            return resize_ok(calls["resize"])
+
+        mgr.resize_context.side_effect = resize
+        mgr.flush_deferred_closes.side_effect = list(flush_results)
+        sched = make_scheduler(
+            mgr, max_num_tokens=1024, ctx_chunk_config=(None, 64) if chunked else None
+        )
+        req = make_ctx_request(7, 256, is_first_context_chunk=first_chunk)
+        req.py_multimodal_data = None
+        req.py_ced_replay = None
+        req.py_ctx_decoder_holds = 0
+        if held:
+            # A decoder-tail hold pass: the first attempt cuts the chunk back before it fails.
+            req.py_return_context_logits = False
+            req.py_additional_outputs = None
+            sched.set_ctx_decoder_hold(140)
+        preempt = Mock(return_value=False)
+        action, tokens, _ = sched._try_schedule_context(req, BudgetTracker(1024, 8), preempt)
+        return mgr, sched, req, preempt, action, calls["resize"]
+
+    @pytest.mark.parametrize("chunked", [False, True])
+    @pytest.mark.parametrize("first_chunk", [False, True])
+    def test_a_flush_that_makes_room_schedules_the_request(self, chunked, first_chunk):
+        mgr, _, _, preempt, action, resizes = self._run(
+            chunked, first_chunk, flush_results=[True], resize_ok=lambda n: n >= 2
+        )
+        assert action is ScheduleAction.SCHEDULED
+        assert resizes == 2
+        mgr.flush_deferred_closes.assert_called_once_with()
+        preempt.assert_not_called()
+        # The retry goes back through preparation.
+        assert mgr.prepare_context.call_count == 2
+
+    @pytest.mark.parametrize("chunked", [False, True])
+    def test_without_pending_closes_a_failure_is_unchanged(self, chunked):
+        mgr, _, _, preempt, action, resizes = self._run(
+            chunked, True, flush_results=[False], resize_ok=lambda n: False
+        )
+        assert action is ScheduleAction.SKIP
+        assert resizes == 1
+        mgr.flush_deferred_closes.assert_called_once_with()
+        preempt.assert_called_once()
+
+    @pytest.mark.parametrize("chunked", [False, True])
+    def test_the_admission_is_retried_once(self, chunked):
+        mgr, _, _, preempt, action, resizes = self._run(
+            chunked, True, flush_results=[True, True], resize_ok=lambda n: False
+        )
+        assert action is ScheduleAction.SKIP
+        assert resizes == 2
+        mgr.flush_deferred_closes.assert_called_once_with()
+        # The second failure takes the usual path.
+        preempt.assert_called_once()
+
+    def test_the_retry_counts_a_decoder_tail_hold_once(self):
+        _, sched, req, _, action, resizes = self._run(
+            True, True, flush_results=[True], resize_ok=lambda n: n >= 2, held=True
+        )
+        assert action is ScheduleAction.SCHEDULED
+        assert resizes == 2
+        # The chunk [0, 256) is cut back to [0, 64) before the final window, by the retry alone.
+        assert req.context_chunk_size == 64
+        assert req.py_ctx_decoder_holds == 1
+        assert sched._num_ctx_decoder_held_requests == 1
 
 
 class TestUnpairedDraftAdmission:
@@ -9063,3 +9142,111 @@ class TestGenerationAdmissionResumeRollback:
         assert requests[1].py_batch_idx is None
         if native_prefix:
             assert results == [(0, 0, 1)]
+
+
+# Context Pass Pairing
+
+
+class TestContextPassPairing:
+    """Two attention-DP context ranks run the pair of their next passes of closest cost (ctx_pass_pairing.py): the
+    same queues, scheduled pass by pass by two real schedulers, with and without the pairer."""
+
+    NEW = 1024  # tokens every request prefills; four fill a pass
+    LONG = 1 << 20  # cached tokens of a long conversation
+
+    def _rank(self, cached_tokens):
+        mgr = make_kv_cache_manager(tokens_per_block=128, enable_block_reuse=True)
+
+        def prepare(req, reuse_limit=None):
+            mgr.kv_cache_map[req.py_request_id]  # the request now holds a cache
+            req.context_remaining_length = self.NEW
+            req.context_current_position = req.prompt_len - self.NEW
+            return True
+
+        mgr.prepare_context.side_effect = prepare
+        off = {"TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS": "0", "TLLM_V2_CTX_DEMOTE_MAX_ITERS": "0"}
+        with patch.dict("os.environ", off):
+            sched = make_scheduler(mgr, max_num_tokens=4 * self.NEW, ctx_chunk_config=(None, 128))
+        reqs = []
+        for request_id, cached in enumerate(cached_tokens):
+            req = make_ctx_request(request_id, cached + self.NEW, prompt_len=cached + self.NEW)
+            req.py_uncached_prefill_tokens = self.NEW
+            req.py_ctx_pair_moves = 0
+            req.is_attention_dp_dummy = False
+            req.is_dummy = False
+            req.is_context_only_request = True
+            reqs.append(req)
+        return sched, reqs
+
+    def _run(self, pair):
+        """Per pass, both ranks' scheduled context cost; rank 0 queues long conversations first, rank 1 last."""
+        ranks = [
+            self._rank([self.LONG] * 4 + [0] * 4),
+            self._rank([0] * 4 + [self.LONG] * 4),
+        ]
+        barrier = threading.Barrier(2, timeout=60)
+        rows = [None, None]
+
+        class Dist:
+            tp_size, pp_size = 2, 1
+
+            def __init__(self, rank):
+                self.tp_rank = rank
+
+            def tp_allgather_int64(self, row):
+                rows[self.tp_rank] = list(row)
+                barrier.wait()
+                gathered = torch.tensor(rows, dtype=torch.int64)
+                barrier.wait()
+                return gathered
+
+        pairers = [
+            CtxPassPairer(SimpleNamespace(dist=Dist(rank)), sched) if pair else None
+            for rank, (sched, _) in enumerate(ranks)
+        ]
+        passes, scheduled = [], [[], []]
+        while any(reqs for _, reqs in ranks):
+            outputs, errors = [None, None], []
+
+            def step(rank):
+                sched, reqs = ranks[rank]
+                try:
+                    if pairers[rank] is not None:
+                        pairers[rank].before_schedule(reqs, set())
+                    outputs[rank] = sched.schedule_request(reqs, set())
+                    if pairers[rank] is not None:
+                        pairers[rank].after_schedule()
+                except Exception as error:  # noqa: BLE001 - re-raised on the test thread
+                    errors.append(error)
+                    barrier.abort()
+
+            threads = [threading.Thread(target=step, args=(rank,)) for rank in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            if errors:
+                raise errors[0]
+            costs = []
+            for rank, (sched, reqs) in enumerate(ranks):
+                done = outputs[rank].context_requests
+                assert all(req.context_chunk_size == self.NEW for req in done)
+                costs.append(pass_cost([(req.prompt_len - self.NEW, self.NEW) for req in done]))
+                scheduled[rank] += ids(done)
+                ranks[rank] = (sched, [req for req in reqs if req not in done])
+            passes.append(costs)
+            assert len(passes) <= 4, "context requests stopped making progress"
+        return passes, scheduled
+
+    def test_paired_passes_cost_the_same_on_both_ranks(self):
+        plain, plain_ids = self._run(pair=False)
+        paired, paired_ids = self._run(pair=True)
+        # Every request runs once either way; pairing changes only which pass runs it.
+        for ids_ in plain_ids + paired_ids:
+            assert sorted(ids_) == list(range(8))
+        assert [a == b for a, b in plain] == [False, False]
+        assert [a == b for a, b in paired] == [True, True]
+        # A pass waits for its slower rank: the paired passes take less time in all.
+        assert sum(max(p) for p in paired) < sum(max(p) for p in plain)
+        # Rank 1 ran its long conversations first; its short ones waited one pass.
+        assert paired_ids[1][:4] == [4, 5, 6, 7]

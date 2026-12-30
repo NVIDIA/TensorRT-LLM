@@ -22,13 +22,14 @@ slabs and does not support MRoPE. New requests precede the requests that verify 
 The slab carries the new tokens and updated prompt lengths. Context rows, attention-DP dummies and
 incompatible layouts take the full pass. A mixed batch leaves the Engram refresh to the replay hook.
 
-With ``stage_rng`` (``RuntimeHooks.pack_spec_rng_uploads``) and zero-copy slabs the same kernel also writes the
-step's Philox state for sampling (``SpecMetadata.request_seeds`` / ``request_offsets`` / ``seeds`` /
-``offsets``) from a second pinned ring, instead of four host-to-device copies on the critical stream. The host
-computes the same values and advances the same offset windows (``SpecMetadata._populate_request_rng_state``); only
-the delivery changes.
+With ``stage_rng`` (``RuntimeHooks.steady_stage_rng`` or ``pack_spec_rng_uploads``) and zero-copy slabs the same
+kernel also writes the step's Philox state for sampling (``SpecMetadata.request_seeds`` / ``request_offsets`` /
+``seeds`` / ``offsets``) from a second pinned ring, instead of four host-to-device copies on the critical stream. The
+host computes the same values and advances the same offset windows (``SpecMetadata._populate_request_rng_state``);
+only the delivery changes.
 """
 
+import operator
 import types
 from dataclasses import dataclass, field
 from functools import partial
@@ -40,7 +41,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.kernels.blackwell.engram.steady_refresh import scatter_and_hash_decode_rows
-from tensorrt_llm._utils import current_cuda_stream, is_blackwell_datacenter, prefer_pinned
+from tensorrt_llm._utils import current_cuda_stream, is_sm_100f, prefer_pinned
 from tensorrt_llm.logger import logger
 
 from ..attention.backends.interface import AttentionMetadata
@@ -140,9 +141,130 @@ class _SteadyCopySite(device_copy.CopySiteEnum):
     ENGRAM_ROWS = ("steady.engram_rows", device_copy.Direction.D2D)
 
 
+# The packed decode launch reads its arguments from int64 words in front of a zero-copy slab: those of
+# _steady_decode_stage_kernel after the slab, in order, with a pointer's element type (None: an integer).
+_DECODE_WORDS = (
+    ("next_new_tokens", torch.int32),
+    ("nnt_tok_stride", None),
+    ("nnt_slot_stride", None),
+    ("next_drafts", torch.int32),
+    ("nd_slot_stride", None),
+    ("nd_col_stride", None),
+    ("new_lens", torch.int32),
+    ("input_ids", torch.int32),
+    ("draft_tokens", torch.int32),
+    ("prev_batch_idx", torch.int32),
+    ("prev_pos_idx", torch.int32),
+    ("prev_pos_offsets", torch.int32),
+    ("prev_kv_offsets", torch.int32),
+    ("positions", torch.int32),
+    ("mrope_positions", torch.int32),
+    ("mrope_axis_stride", None),
+    ("gather_ids", torch.int32),
+    ("kv_lens_out", torch.int32),
+    ("prompt_lens_out", torch.int32),
+    ("static_ids", torch.int32),
+    ("static_pos", torch.int32),
+    ("static_pos_axis_stride", None),
+    ("rng_slab", torch.int64),
+    ("req_seeds_out", torch.int64),
+    ("req_offsets_out", torch.int64),
+    ("seeds_out", torch.int64),
+    ("offsets_out", torch.int64),
+    ("rng_span", None),
+    ("B", None),
+    ("B_ALL", None),
+    ("host_rows", None),
+    ("hook_pos", torch.int32),
+    ("rows", torch.int64),
+    ("lookup", torch.int64),
+    ("history", torch.int32),
+    ("history_columns", None),
+    ("lookup_max", None),
+    ("pad_id", None),
+    ("dead", None),
+    ("multipliers", torch.int64),
+    ("moduli", torch.int64),
+    ("hashes", torch.int64),
+    ("hash_rows", None),
+    ("num_seeds", None),
+)
+# Header words: even, so the int32 slab after them stays 16-byte aligned.
+DECODE_HEADER_INT32 = 2 * (len(_DECODE_WORDS) + len(_DECODE_WORDS) % 2)
+_DECODE_HEADER_INT32 = tl.constexpr(DECODE_HEADER_INT32)
+# Tensors usually another object at every launch (the previous step's outputs, the prompt lens target, the hook
+# positions view, the Philox ring slot); the stable pointers' addresses are re-read only when one of them changes.
+_DECODE_VOLATILE = {
+    "next_new_tokens",
+    "next_drafts",
+    "new_lens",
+    "prompt_lens_out",
+    "rng_slab",
+    "hook_pos",
+}
+_DECODE_INTS = [k for k, (_, dtype) in enumerate(_DECODE_WORDS) if dtype is None]
+_DECODE_VOLATILE_PTRS = [
+    k
+    for k, (name, dtype) in enumerate(_DECODE_WORDS)
+    if dtype is not None and name in _DECODE_VOLATILE
+]
+_DECODE_STABLE_PTRS = [
+    k
+    for k, (name, dtype) in enumerate(_DECODE_WORDS)
+    if dtype is not None and name not in _DECODE_VOLATILE
+]
+_decode_ints = operator.itemgetter(*_DECODE_INTS)
+_decode_volatile = operator.itemgetter(*_DECODE_VOLATILE_PTRS)
+_decode_stable = operator.itemgetter(*_DECODE_STABLE_PTRS)
+
+
+class DecodeStageHeader:
+    """Writes the packed decode launch's header words. The stable pointers' addresses are read again only
+    when one of their tensors (by identity) changes; it holds the stable tensors whose addresses it wrote."""
+
+    def __init__(self) -> None:
+        # False once a pointer argument is not a tensor of its word's element type: launches take the
+        # argument kernel from then on.
+        self.ok = True
+        self._stable: tuple | None = None
+        self._stable_addresses: list[int] = []
+
+    def _check(self, indices: list[int], tensors: tuple, stand_ins: tuple) -> bool:
+        for k, tensor in zip(indices, tensors):
+            if any(tensor is s for s in stand_ins):
+                continue
+            name, dtype = _DECODE_WORDS[k]
+            if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype:
+                logger.warning(
+                    f"steady staging: {name} is not a {dtype} tensor; launching the argument kernel"
+                )
+                self.ok = False
+                return False
+        return True
+
+    def write(self, words: np.ndarray, args: tuple, stand_ins: tuple) -> bool:
+        """Write the launch's ``args`` (the argument kernel's after the slab) into ``words``; False when the
+        launch must take the argument kernel. ``stand_ins`` are the tensors passed for unread pointers."""
+        if not self.ok:
+            return False
+        stable = _decode_stable(args)
+        if self._stable is None or not all(map(operator.is_, stable, self._stable)):
+            if not self._check(_DECODE_STABLE_PTRS, stable, stand_ins):
+                return False
+            self._stable = stable
+            self._stable_addresses = [tensor.data_ptr() for tensor in stable]
+        volatile = _decode_volatile(args)
+        if not self._check(_DECODE_VOLATILE_PTRS, volatile, stand_ins):
+            return False
+        words[_DECODE_STABLE_PTRS] = self._stable_addresses
+        words[_DECODE_VOLATILE_PTRS] = [tensor.data_ptr() for tensor in volatile]
+        words[_DECODE_INTS] = _decode_ints(args)
+        return True
+
+
 def steady_glue_enabled(enable_attention_dp: bool) -> bool:
-    """The staging launch also does the Engram pre-replay refresh: attention TP on SM100/SM103."""
-    return not enable_attention_dp and is_blackwell_datacenter()
+    """The staging launch also does the Engram pre-replay refresh: attention TP on the SM100 family."""
+    return not enable_attention_dp and is_sm_100f()
 
 
 def _stage_jit(**kwargs):
@@ -239,13 +361,10 @@ def _steady_stage_kernel(
     tl.store(draft_tokens + i, dval, mask=drf)
 
 
-# The staging kernel of a model with steady_decode_prepare: also padding rows, first steps from the
+# The staging body of a model with steady_decode_prepare: also padding rows, first steps from the
 # host, the previous step's output rows and the Engram refresh, with every load before the stores.
-@_stage_jit(
-    do_not_specialize=_DECODE_STAGE_INT_ARGS,
-    do_not_specialize_on_alignment=_DECODE_STAGE_PTR_ARGS,
-)
-def _steady_decode_stage_kernel(
+@triton.jit
+def _steady_decode_stage_body(
     slab,  # int32 [slots (B) | positions (B_ALL*T) | kv lens (B_ALL, HAS_KV) | tokens (host_rows*T) | prompt
     # lengths (B_ALL, HAS_PROMPT) | history rows (B) and seeds (4 x num_seeds) (GLUE and FROM_HOST)]
     # The previous step's next-step input tokens [>= T, num_slots, 1], drafts [num_slots, >= D] and
@@ -500,6 +619,238 @@ def _steady_decode_stage_kernel(
         )
 
 
+@_stage_jit(
+    do_not_specialize=_DECODE_STAGE_INT_ARGS,
+    do_not_specialize_on_alignment=_DECODE_STAGE_PTR_ARGS,
+)
+def _steady_decode_stage_kernel(
+    slab,
+    next_new_tokens,
+    nnt_tok_stride,
+    nnt_slot_stride,
+    next_drafts,
+    nd_slot_stride,
+    nd_col_stride,
+    new_lens,
+    input_ids,
+    draft_tokens,
+    prev_batch_idx,
+    prev_pos_idx,
+    prev_pos_offsets,
+    prev_kv_offsets,
+    positions,
+    mrope_positions,
+    mrope_axis_stride,
+    gather_ids,
+    kv_lens_out,
+    prompt_lens_out,
+    static_ids,
+    static_pos,
+    static_pos_axis_stride,
+    rng_slab,
+    req_seeds_out,
+    req_offsets_out,
+    seeds_out,
+    offsets_out,
+    rng_span,
+    B,
+    B_ALL,
+    host_rows,
+    hook_pos,
+    rows,
+    lookup,
+    history,
+    history_columns,
+    lookup_max,
+    pad_id,
+    dead,
+    multipliers,
+    moduli,
+    hashes,
+    hash_rows,
+    num_seeds,
+    T: tl.constexpr,
+    D: tl.constexpr,
+    HAS_MROPE: tl.constexpr,
+    HAS_KV: tl.constexpr,
+    HAS_PROMPT: tl.constexpr,
+    HAS_STATIC: tl.constexpr,
+    HAS_RNG: tl.constexpr,
+    GLUE: tl.constexpr,
+    FROM_HOST: tl.constexpr,
+    MIXED: tl.constexpr,
+    BY_ROW: tl.constexpr,
+    N_HEAD: tl.constexpr,
+    MAX_NGRAM: tl.constexpr,
+    NUM_LAYERS: tl.constexpr,
+    BLOCK_HEAD: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BLOCK_NGRAM: tl.constexpr,
+    BLOCK_LAYERS: tl.constexpr,
+    BLOCK_ORDERS: tl.constexpr,
+):
+    """The staging body with its arguments passed to the launch."""
+    _steady_decode_stage_body(
+        slab,
+        next_new_tokens,
+        nnt_tok_stride,
+        nnt_slot_stride,
+        next_drafts,
+        nd_slot_stride,
+        nd_col_stride,
+        new_lens,
+        input_ids,
+        draft_tokens,
+        prev_batch_idx,
+        prev_pos_idx,
+        prev_pos_offsets,
+        prev_kv_offsets,
+        positions,
+        mrope_positions,
+        mrope_axis_stride,
+        gather_ids,
+        kv_lens_out,
+        prompt_lens_out,
+        static_ids,
+        static_pos,
+        static_pos_axis_stride,
+        rng_slab,
+        req_seeds_out,
+        req_offsets_out,
+        seeds_out,
+        offsets_out,
+        rng_span,
+        B,
+        B_ALL,
+        host_rows,
+        hook_pos,
+        rows,
+        lookup,
+        history,
+        history_columns,
+        lookup_max,
+        pad_id,
+        dead,
+        multipliers,
+        moduli,
+        hashes,
+        hash_rows,
+        num_seeds,
+        T,
+        D,
+        HAS_MROPE,
+        HAS_KV,
+        HAS_PROMPT,
+        HAS_STATIC,
+        HAS_RNG,
+        GLUE,
+        FROM_HOST,
+        MIXED,
+        BY_ROW,
+        N_HEAD,
+        MAX_NGRAM,
+        NUM_LAYERS,
+        BLOCK_HEAD,
+        BLOCK,
+        BLOCK_NGRAM,
+        BLOCK_LAYERS,
+        BLOCK_ORDERS,
+    )
+
+
+@triton.jit
+def _steady_decode_stage_packed_kernel(
+    slab,  # int32: the int64 header words (_DECODE_WORDS), then the slab of _steady_decode_stage_kernel
+    T: tl.constexpr,
+    D: tl.constexpr,
+    HAS_MROPE: tl.constexpr,
+    HAS_KV: tl.constexpr,
+    HAS_PROMPT: tl.constexpr,
+    HAS_STATIC: tl.constexpr,
+    HAS_RNG: tl.constexpr,
+    GLUE: tl.constexpr,
+    FROM_HOST: tl.constexpr,
+    MIXED: tl.constexpr,
+    BY_ROW: tl.constexpr,
+    N_HEAD: tl.constexpr,
+    MAX_NGRAM: tl.constexpr,
+    NUM_LAYERS: tl.constexpr,
+    BLOCK_HEAD: tl.constexpr,
+    BLOCK: tl.constexpr,
+    BLOCK_NGRAM: tl.constexpr,
+    BLOCK_LAYERS: tl.constexpr,
+    BLOCK_ORDERS: tl.constexpr,
+):
+    """The staging body with every argument after the slab read from the header words."""
+    header = slab.to(tl.pointer_type(tl.int64))
+    _steady_decode_stage_body(
+        slab + _DECODE_HEADER_INT32,
+        tl.load(header + 0).to(tl.pointer_type(tl.int32)),  # next_new_tokens
+        tl.load(header + 1).to(tl.int32),  # nnt_tok_stride
+        tl.load(header + 2).to(tl.int32),  # nnt_slot_stride
+        tl.load(header + 3).to(tl.pointer_type(tl.int32)),  # next_drafts
+        tl.load(header + 4).to(tl.int32),  # nd_slot_stride
+        tl.load(header + 5).to(tl.int32),  # nd_col_stride
+        tl.load(header + 6).to(tl.pointer_type(tl.int32)),  # new_lens
+        tl.load(header + 7).to(tl.pointer_type(tl.int32)),  # input_ids
+        tl.load(header + 8).to(tl.pointer_type(tl.int32)),  # draft_tokens
+        tl.load(header + 9).to(tl.pointer_type(tl.int32)),  # prev_batch_idx
+        tl.load(header + 10).to(tl.pointer_type(tl.int32)),  # prev_pos_idx
+        tl.load(header + 11).to(tl.pointer_type(tl.int32)),  # prev_pos_offsets
+        tl.load(header + 12).to(tl.pointer_type(tl.int32)),  # prev_kv_offsets
+        tl.load(header + 13).to(tl.pointer_type(tl.int32)),  # positions
+        tl.load(header + 14).to(tl.pointer_type(tl.int32)),  # mrope_positions
+        tl.load(header + 15).to(tl.int32),  # mrope_axis_stride
+        tl.load(header + 16).to(tl.pointer_type(tl.int32)),  # gather_ids
+        tl.load(header + 17).to(tl.pointer_type(tl.int32)),  # kv_lens_out
+        tl.load(header + 18).to(tl.pointer_type(tl.int32)),  # prompt_lens_out
+        tl.load(header + 19).to(tl.pointer_type(tl.int32)),  # static_ids
+        tl.load(header + 20).to(tl.pointer_type(tl.int32)),  # static_pos
+        tl.load(header + 21).to(tl.int32),  # static_pos_axis_stride
+        tl.load(header + 22).to(tl.pointer_type(tl.int64)),  # rng_slab
+        tl.load(header + 23).to(tl.pointer_type(tl.int64)),  # req_seeds_out
+        tl.load(header + 24).to(tl.pointer_type(tl.int64)),  # req_offsets_out
+        tl.load(header + 25).to(tl.pointer_type(tl.int64)),  # seeds_out
+        tl.load(header + 26).to(tl.pointer_type(tl.int64)),  # offsets_out
+        tl.load(header + 27).to(tl.int32),  # rng_span
+        tl.load(header + 28).to(tl.int32),  # B
+        tl.load(header + 29).to(tl.int32),  # B_ALL
+        tl.load(header + 30).to(tl.int32),  # host_rows
+        tl.load(header + 31).to(tl.pointer_type(tl.int32)),  # hook_pos
+        tl.load(header + 32).to(tl.pointer_type(tl.int64)),  # rows
+        tl.load(header + 33).to(tl.pointer_type(tl.int64)),  # lookup
+        tl.load(header + 34).to(tl.pointer_type(tl.int32)),  # history
+        tl.load(header + 35).to(tl.int32),  # history_columns
+        tl.load(header + 36).to(tl.int32),  # lookup_max
+        tl.load(header + 37).to(tl.int32),  # pad_id
+        tl.load(header + 38).to(tl.int32),  # dead
+        tl.load(header + 39).to(tl.pointer_type(tl.int64)),  # multipliers
+        tl.load(header + 40).to(tl.pointer_type(tl.int64)),  # moduli
+        tl.load(header + 41).to(tl.pointer_type(tl.int64)),  # hashes
+        tl.load(header + 42).to(tl.int32),  # hash_rows
+        tl.load(header + 43).to(tl.int32),  # num_seeds
+        T,
+        D,
+        HAS_MROPE,
+        HAS_KV,
+        HAS_PROMPT,
+        HAS_STATIC,
+        HAS_RNG,
+        GLUE,
+        FROM_HOST,
+        MIXED,
+        BY_ROW,
+        N_HEAD,
+        MAX_NGRAM,
+        NUM_LAYERS,
+        BLOCK_HEAD,
+        BLOCK,
+        BLOCK_NGRAM,
+        BLOCK_LAYERS,
+        BLOCK_ORDERS,
+    )
+
+
 def stage_steady_inputs(
     slab: torch.Tensor,
     b: int,
@@ -532,6 +883,7 @@ def stage_steady_inputs(
     prompt_lens_cuda: torch.Tensor | None = None,
     num_seeds: int = 0,
     rows: "StepOutputRows | None" = None,
+    packed: "tuple[DecodeStageHeader, np.ndarray, torch.Tensor] | None" = None,
 ) -> None:
     """One launch of the steady staging kernel.
 
@@ -576,6 +928,9 @@ def stage_steady_inputs(
             the slab carries the prompt lengths.
         rows: The previous step's forward outputs for these requests in order, read instead of
             ``new_tensors_device`` (int32, at least ``t`` tokens and ``t - 1`` drafts per row).
+        packed: With ``loads_first`` and a pinned ``slab``: the header writer, the int64 header words in
+            front of ``slab`` and the pinned tensor holding both. The launch then passes only that tensor
+            and the kernel reads every other argument from the header (same values, same body).
     """
     d = t - 1
     num_rows = b if num_rows is None else num_rows
@@ -701,8 +1056,7 @@ def stage_steady_inputs(
             BLOCK_LAYERS=1,
             BLOCK_ORDERS=1,
         )
-    _steady_decode_stage_kernel[(1,)](
-        slab,
+    args = (
         *previous,
         input_ids,
         draft_tokens,
@@ -729,6 +1083,8 @@ def stage_steady_inputs(
         num_rows,
         b if from_host else (num_new or 0),
         *glue_args,
+    )
+    constants = dict(
         T=t,
         D=d,
         HAS_MROPE=has_mrope,
@@ -742,9 +1098,15 @@ def stage_steady_inputs(
         BY_ROW=rows is not None,
         BLOCK=block,
         **glue_constants,
-        # Tiles of 32 rows or more run faster on eight warps.
-        num_warps=8 if block >= 32 else 4,
     )
+    # Tiles of 32 rows or more run faster on eight warps.
+    num_warps = 8 if block >= 32 else 4
+    if packed is not None:
+        writer, words, headed = packed
+        if writer.write(words, args, (gather_ids, slab, positions)):
+            _steady_decode_stage_packed_kernel[(1,)](headed, **constants, num_warps=num_warps)
+            return
+    _steady_decode_stage_kernel[(1,)](slab, *args, **constants, num_warps=num_warps)
 
 
 @dataclass
@@ -883,11 +1245,19 @@ class SteadyMtpPrepare:
             host_zeros = partial(numa_pinned_zeros, enabled=True)
         else:
             host_zeros = torch.zeros
-        self.host_slabs = [
-            host_zeros(self.slab_capacity, dtype=torch.int32, pin_memory=self.zero_copy)
+        # A loads-first launch from a zero-copy slab reads its arguments from int64 words in front of the slab.
+        self.packed_args = steady_decode_prepare and self.zero_copy
+        header = DECODE_HEADER_INT32 if self.packed_args else 0
+        self.host_headed_slabs = [
+            host_zeros(header + self.slab_capacity, dtype=torch.int32, pin_memory=self.zero_copy)
             for _ in range(_RING)
         ]
+        self.host_slabs = [slab[header:] for slab in self.host_headed_slabs]
         self.host_views = [slab.numpy() for slab in self.host_slabs]
+        self.host_headers = [
+            slab[:header].view(torch.int64).numpy() for slab in self.host_headed_slabs
+        ]
+        self.stage_header = DecodeStageHeader()
         self.slab_events: list[torch.cuda.Event | None] = [None] * _RING
         self.device_slab = (
             None
@@ -996,17 +1366,19 @@ class SteadyMtpPrepare:
                 for metadata in (dummy, None):
                     mixed = dict(buffers, kv_lens_cuda=metadata, prompt_lens_cuda=metadata)
                     for rng_kwargs in rng_variants:
-                        stage_steady_inputs(
-                            dummy,
-                            0,
-                            width,
-                            previous,
-                            **mixed,
-                            **static,
-                            **rng_kwargs,
-                            loads_first=True,
-                            num_new=0,
-                        )
+                        for slab, packed in ((dummy, None), *self._warm_packed()):
+                            stage_steady_inputs(
+                                slab,
+                                0,
+                                width,
+                                previous,
+                                **mixed,
+                                **static,
+                                **rng_kwargs,
+                                loads_first=True,
+                                num_new=0,
+                                packed=packed,
+                            )
         for from_host, by_row in ((False, None), (False, rows), (True, None)):
             variant = dict(
                 loads_first=True,
@@ -1022,25 +1394,48 @@ class SteadyMtpPrepare:
                 and self.glue_runner.keep_steady_graphs
             )
             for rng_kwargs in rng_variants:
-                if engram is not None:
-                    for width in widths if capture_rows else (t,):
-                        stage_steady_inputs(
-                            dummy,
-                            0,
-                            width,
-                            previous,
-                            **buffers,
-                            **variant,
-                            mrope_positions=None,
-                            static_input_ids=dummy,
-                            static_position_ids=dummy.view(1, 1),
-                            hook_positions=dummy,
-                            engram=engram,
-                            **rng_kwargs,
-                        )
-                stage_steady_inputs(
-                    dummy, 0, t, previous, **buffers, **static, **variant, **rng_kwargs
-                )
+                # The argument kernel (any slab), then the packed one (the pinned slab) where steps take it.
+                for slab, packed in ((dummy, None), *self._warm_packed()):
+                    if engram is not None:
+                        # A captured stage launches the argument kernel at every scheduled width.
+                        for width in widths if capture_rows and packed is None else (t,):
+                            stage_steady_inputs(
+                                slab,
+                                0,
+                                width,
+                                previous,
+                                **buffers,
+                                **variant,
+                                mrope_positions=None,
+                                static_input_ids=dummy,
+                                static_position_ids=dummy.view(1, 1),
+                                hook_positions=dummy,
+                                engram=engram,
+                                **rng_kwargs,
+                                packed=packed,
+                            )
+                    stage_steady_inputs(
+                        slab,
+                        0,
+                        t,
+                        previous,
+                        **buffers,
+                        **static,
+                        **variant,
+                        **rng_kwargs,
+                        packed=packed,
+                    )
+
+    def _warm_packed(self) -> tuple:
+        """The packed launch's warm-up slab and header (ring slot 0, rewritten by its first step), if any."""
+        if not self.packed_args:
+            return ()
+        return (
+            (
+                self.host_slabs[0],
+                (DecodeStageHeader(), self.host_headers[0], self.host_headed_slabs[0]),
+            ),
+        )
 
     def rng_rows(self) -> int | None:
         """Logits rows per request when this stager writes the step's Philox state (``stage_rng``),
@@ -1604,6 +1999,11 @@ class SteadyMtpPrepare:
             num_new=num_new if dynamic is not None else None,
             num_seeds=num_seeds,
             rows=rows,
+            packed=(
+                (self.stage_header, self.host_headers[k], self.host_headed_slabs[k])
+                if self.packed_args
+                else None
+            ),
         )
         graph_rows = None
         if (
@@ -1618,6 +2018,8 @@ class SteadyMtpPrepare:
             graph_rows = self._bind_graph_rows(k, plan.rows)
         if graph_rows is not None:
             kwargs["graph_rows"] = graph_rows
+            # A cached stage graph replays without rewriting a packed header: it takes the argument kernel.
+            kwargs["packed"] = None
             launch = partial(stage_steady_inputs, slab, b, t, new_tensors_device, **kwargs)
             # Only the captured preprocessing may consume the staged KV lengths.
             # All outputs have fixed layouts. The previous sampler rows can be strided views.

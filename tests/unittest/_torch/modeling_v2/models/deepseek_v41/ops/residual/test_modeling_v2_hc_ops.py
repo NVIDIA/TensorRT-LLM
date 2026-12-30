@@ -26,6 +26,9 @@ from _validating import assert_within_ulp, certifying, validating  # noqa: E402,
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_collapse import hc_collapse
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_mixes import hc_mixes
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post import hc_post
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post_collapse_norm import (
+    shared_add_pair,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_post_mapping import (
     hc_post_mapping,
 )
@@ -120,14 +123,24 @@ def test_hc_post_cells(cell, certifying):  # noqa: F811
     "cell", hc_post_mapping.CELLS, ids=[c.why[:44] for c in hc_post_mapping.CELLS]
 )
 def test_hc_post_mapping_cells(cell, certifying):  # noqa: F811
+    """With an FFN's (routed, shared) pair, also the bits of `torch.add` followed by the C++ post mapping."""
     certifying(hc_post_mapping)
     s = cell.spec
-    args = _post_inputs(s["n"], s["hc"], s["d"], torch.bfloat16, gen_for(cell))
+    gen = gen_for(cell)
+    args = _post_inputs(s["n"], s["hc"], s["d"], torch.bfloat16, gen)
+    if s.get("pair"):
+        if torch.cuda.get_device_capability()[0] != 10:
+            pytest.skip("the pair's one-launch post update is an sm_10x kernel")
+        routed = torch.randn(s["n"], s["d"], generator=gen, device=DEV).bfloat16()
+        summed = hc_post_mapping(torch.add(routed, args[0]), *args[1:])
+        args = (shared_add_pair(routed, args[0]), *args[1:])
     got, ref = hc_post_mapping(*args), hc_post_mapping.reference(*args)
     assert got.dtype == torch.bfloat16 and got.shape == args[1].shape
     if s["n"] == 0:
         return
     assert_within_ulp(got, ref, element_ulp=2.0, rms_ulp=0.2)
+    if s.get("pair"):
+        assert torch.equal(got, summed)
 
 
 @pytest.mark.parametrize(

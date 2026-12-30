@@ -1053,8 +1053,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_cand(
 @skip_not_sm100
 @pytest.mark.parametrize("phys_block_kv", [64, 128])
 def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv):
-    """Verify FP4MQALogitsKernel emits griddepcontrol.launch_dependents only when use_pdl=True
-    and emits L2::evict_first (0x12F0000000000000) on every KV TMA load in both TMA warps."""
+    """FP4MQALogitsKernel emits the PDL trigger and wait only under PDL, and L2::evict_first on every KV TMA load."""
     import re
 
     import cutlass
@@ -1072,7 +1071,9 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv
     remove_online_sf_transpose = phys_block_kv == 128
     kv_row_bytes = phys_block_kv * (half_d + 4)
 
-    def _compile_and_read_ptx(use_pdl: bool, subdir: str, scheduled: bool = False) -> str:
+    def _compile_and_read_ptx(
+        use_pdl: bool, subdir: str, pdl: bool = False, scheduled: bool = False
+    ) -> str:
         dump_dir = tmp_path / subdir
         dump_dir.mkdir(parents=True, exist_ok=True)
         dtype = cutlass.Float32 if scheduled else cutlass.BFloat16
@@ -1090,6 +1091,7 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv
             tactic=FP4_MQA_TACTICS[(64, 2)][1] if scheduled else None,
             remove_online_sf_transpose=remove_online_sf_transpose,
             use_pdl=use_pdl,
+            pdl=pdl,
         )
         kv_fake = cute.runtime.make_fake_tensor(
             cutlass.Uint8,
@@ -1148,9 +1150,12 @@ def test_cute_dsl_fp4_paged_mqa_logits_pdl_and_evict_ptx(tmp_path, phys_block_kv
 
     ptx_pdl = _compile_and_read_ptx(use_pdl=True, subdir="pdl")
     ptx_no_pdl = _compile_and_read_ptx(use_pdl=False, subdir="no_pdl")
+    ptx_dependent = _compile_and_read_ptx(use_pdl=True, subdir="dependent", pdl=True)
 
     assert "griddepcontrol.launch_dependents" in ptx_pdl
     assert "griddepcontrol.launch_dependents" not in ptx_no_pdl
+    assert "griddepcontrol.wait" in ptx_dependent
+    assert "griddepcontrol.wait" not in ptx_pdl and "griddepcontrol.wait" not in ptx_no_pdl
 
     expected_evict_hints = 2 * (block_kv // phys_block_kv)
     evict_pat = r"mov\.b64\s+%rd\d+,\s*1364590687093260288;"

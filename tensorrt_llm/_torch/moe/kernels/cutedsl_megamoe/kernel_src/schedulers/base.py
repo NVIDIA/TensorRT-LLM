@@ -15,7 +15,6 @@ from ...api import ImplDesc, KernelComponent, ProblemDesc
 from ...helpers.device_workspace import DeviceWorkspace
 from ...helpers.smem_workspace import SmemWorkspace
 
-
 WorkIdAcquisitionMode = Literal["grid_stride", "atomic_counter", "cluster_launch_control"]
 
 
@@ -185,6 +184,7 @@ class SchedulerBase(KernelComponent):
             )
         result = type(self).__new__(type(self))
         result.num_scheduler_consumer_threads = self.num_scheduler_consumer_threads
+        # A per-instance ring depth must reach the rebuilt consumers, or they cycle too few stages and deadlock.
         result.num_scheduler_stages = self.num_scheduler_stages
         result.work_tile_type = self.work_tile_type
         result._pipeline = self._pipeline

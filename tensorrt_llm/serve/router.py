@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import heapq
 import importlib
 import inspect
 import math
+import random
 import secrets
 import sys
 import threading
@@ -69,6 +71,10 @@ _MSGPACK_HEADERS = {"Content-Type": "application/msgpack"}
 # idempotent per req_id (see _post_select), so a replay is safe.
 COORDINATOR_SELECT_MAX_ATTEMPTS = 4
 COORDINATOR_SELECT_RETRY_DELAY_S = 0.05
+# Past those attempts, a /select that never reached the coordinator is retried
+# with capped, jittered backoff until this long after its first attempt.
+COORDINATOR_SELECT_RETRY_BUDGET_S = 10.0
+COORDINATOR_SELECT_RETRY_MAX_DELAY_S = 1.0
 COORDINATOR_FINISH_MAX_ATTEMPTS = 3
 COORDINATOR_FINISH_RETRY_DELAY_S = 0.1
 COORDINATOR_FINISH_TIMEOUT_S = 5.0
@@ -3870,6 +3876,16 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 self._remove_content_load(*pending)
 
 
+def _select_never_reached_coordinator(error: BaseException) -> bool:
+    """Whether a failed /select probably never ran on the coordinator.
+
+    Connect failures, ENOTCONN sends, resets and server disconnects qualify; a read
+    timeout does not: the coordinator is then overloaded rather than unreachable.
+    """
+    return isinstance(error, aiohttp.ClientConnectionError) and not isinstance(
+        error, aiohttp.ServerTimeoutError)
+
+
 class _CoordinatorFinishError(RuntimeError):
     """A non-200 ``/finish`` reply; a 4xx (malformed request) is not retried for pooled seats."""
 
@@ -3913,8 +3929,8 @@ class CoordinatorDelegatingRouter(Router):
             local_router: KeyedRouter,
             role: str,
             request_timeout_s: float = 5.0,
-            session_provider: Optional[Callable[[],
-                                                CoordinatorSession]] = None):
+            session_provider: Optional[Callable[[], CoordinatorSession]] = None,
+            max_inflight_selects: int = 0):
         # Intentionally NOT calling Router.__init__: this is a thin proxy whose
         # server-pool state lives on the wrapped local router (see __getattr__).
         # coordinator_url may be a TCP URL or unix:/path (UDS avoids the TCP
@@ -3934,6 +3950,20 @@ class CoordinatorDelegatingRouter(Router):
                                   if self.pooled else request_timeout_s)
         # Ask /select for the output-length prediction (output_length_prediction).
         self._predict_output_length = False
+        # A pooled /select waits in the coordinator for a seat and may hold one
+        # whose reply was lost, so it keeps the fixed attempts, unbounded.
+        self._select_retry_budget_s = (0.0 if self.pooled else
+                                       COORDINATOR_SELECT_RETRY_BUDGET_S)
+        self._max_inflight_selects = 0 if self.pooled else max_inflight_selects
+        self._select_slots: Optional[asyncio.Semaphore] = None
+        if self._max_inflight_selects > 0:
+            self._select_slots = asyncio.Semaphore(self._max_inflight_selects)
+        self._select_retries = 0
+        logger.info(
+            f"CoordinatorDelegatingRouter[{role}]: "
+            f"{self._max_inflight_selects or 'unbounded'} /select in flight, "
+            f"connection-error retries for {self._select_retry_budget_s:g}s "
+            f"(backoff cap {COORDINATOR_SELECT_RETRY_MAX_DELAY_S:g}s)")
         self._session: Optional[CoordinatorSession] = None
         # The coordinator session of the owner, which signs the requests with the
         # owner's key and closes the session; without one this router opens and
@@ -4210,33 +4240,58 @@ class CoordinatorDelegatingRouter(Router):
         it. Only connection errors retry: an error status from the coordinator
         is a real placement failure and must propagate, and a timeout means it
         is already overloaded, so retrying would only add load.
+
+        Past the first ``COORDINATOR_SELECT_MAX_ATTEMPTS`` attempts, a failure
+        that never reached the coordinator is retried with capped, jittered
+        backoff until the router's retry budget after the first attempt. Each
+        attempt holds one of the router's in-flight slots (if bounded) while it
+        talks to the coordinator, never while it backs off.
         """
         data = msgpack.packb(payload, use_bin_type=True)
-        for attempt in range(1, COORDINATOR_SELECT_MAX_ATTEMPTS + 1):
+        slots = (self._select_slots if self._select_slots is not None else
+                 contextlib.nullcontext())
+        first = time.monotonic()
+        attempt = 0
+        while True:
+            attempt += 1
             try:
-                async with self.session.post(
-                        f"{self._coordinator_url}/select",
-                        data=data,
-                        headers=_MSGPACK_HEADERS,
-                        timeout=self._select_timeout_s) as resp:
-                    body = msgpack.unpackb(await resp.read(), raw=False)
-                    if resp.status != 200:
-                        message = (f"coordinator /select returned "
-                                   f"{resp.status}: {body.get('error', body)}")
-                        if body.get("no_generation_seat"):
-                            raise NoGenerationSeatError(message)
-                        if body.get("context_preparation_pending"):
-                            raise ServerPreparationPending(message)
-                        raise ValueError(message)
+                async with slots:
+                    async with self.session.post(
+                            f"{self._coordinator_url}/select",
+                            data=data,
+                            headers=_MSGPACK_HEADERS,
+                            timeout=self._select_timeout_s) as resp:
+                        body = msgpack.unpackb(await resp.read(), raw=False)
+                        if resp.status != 200:
+                            message = (
+                                f"coordinator /select returned "
+                                f"{resp.status}: {body.get('error', body)}")
+                            if body.get("no_generation_seat"):
+                                raise NoGenerationSeatError(message)
+                            if body.get("context_preparation_pending"):
+                                raise ServerPreparationPending(message)
+                            raise ValueError(message)
                 return body
             except aiohttp.ClientConnectionError as e:
-                if attempt == COORDINATOR_SELECT_MAX_ATTEMPTS:
-                    raise
-                logger.warning(
-                    f"CoordinatorDelegatingRouter select attempt {attempt} "
-                    f"failed: {e}; retrying")
-                await asyncio.sleep(COORDINATOR_SELECT_RETRY_DELAY_S *
-                                    (2**(attempt - 1)))
+                delay = COORDINATOR_SELECT_RETRY_DELAY_S * (2**min(
+                    attempt - 1, 16))
+                if attempt >= COORDINATOR_SELECT_MAX_ATTEMPTS:
+                    left = (first + self._select_retry_budget_s -
+                            time.monotonic())
+                    if left <= 0 or not _select_never_reached_coordinator(e):
+                        raise
+                    delay = min(delay, COORDINATOR_SELECT_RETRY_MAX_DELAY_S,
+                                left)
+                    # Equal jitter, so failed selects do not return in step.
+                    delay = delay / 2 + random.uniform(0, delay / 2)
+                self._select_retries += 1
+                if (attempt < COORDINATOR_SELECT_MAX_ATTEMPTS
+                        or self._select_retries % 100 == 1):
+                    logger.warning(
+                        f"CoordinatorDelegatingRouter select attempt {attempt} "
+                        f"failed: {e}; retrying in {delay:.3f}s "
+                        f"({self._select_retries} retries by this router)")
+                await asyncio.sleep(delay)
 
     async def finish_request(self,
                              request: OpenAIRequest,

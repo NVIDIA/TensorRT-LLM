@@ -44,6 +44,7 @@ from tensorrt_llm._utils import (
     TensorWrapper,
     convert_to_torch_tensor,
     current_cuda_stream,
+    get_sm_version,
     is_blackwell_datacenter,
     maybe_pin_memory,
     nvtx_range,
@@ -301,6 +302,22 @@ def _cache_size_layer_components(
                 windows.append(2 + reserve)
                 scratch_groups.append(encoder_policy.value)
     return sizes, windows, scratch_groups
+
+
+def _sm100_family_tables() -> bool:
+    """Whether this device takes the page-table forms validated on SM100 / SM103 / SM107: rows converted up to their
+    column bound (past it both sides hold BAD_PAGE_INDEX) and, under attention TP, reuse for unchanged page storage."""
+    return is_blackwell_datacenter() or get_sm_version() == 107
+
+
+def _delta_tables(device: torch.device) -> bool:
+    """Whether ``device`` takes the incremental page-table forms (SM103, SM107; off with the SM103 CSA2 switch)."""
+    if sm103_support.is_sm103_device(device):
+        return True
+    return (
+        torch.cuda.get_device_capability(device) == (10, 7)
+        and not sm103_support.sm103_indexer_disabled()
+    )
 
 
 class CSA2CacheRole(Enum):
@@ -1524,7 +1541,13 @@ class CSA2CacheManager(KVCacheManagerV2):
 
     def _upload_changed_rows(self, host: torch.Tensor) -> torch.Tensor:
         """Upload the int32 base rows and bounds before the eager conversion reads them."""
-        site = _PageCopySite.CHANGED_ROWS
+        return self.upload_for_next_launch(host, _PageCopySite.CHANGED_ROWS)
+
+    def upload_for_next_launch(
+        self, host: torch.Tensor, site: device_copy.CopySiteEnum
+    ) -> torch.Tensor:
+        """Device copy of ``host`` for the next launch on this stream: merged by an active copier, else issued
+        off-stream (``HostUploader``); uploads of one ``site`` reuse two staging slots."""
         device = self._device_batch_rows.device
         if device_copy.current() is not None:
             staged = torch.empty_like(host, device=device)
@@ -1600,7 +1623,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             BAD_PAGE_INDEX,
             low_out=None if swa_out is None else swa_out[..., : min(written, width)],
             dst_rows=rows_and_bounds[:count],
-            row_columns=rows_and_bounds[count:] if is_blackwell_datacenter() else None,
+            row_columns=rows_and_bounds[count:] if _sm100_family_tables() else None,
         )
         self._changed_rows_read.record(stream)
 
@@ -1668,7 +1691,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             scratch_ranges,
             scratch_slots,
             low_out=None if swa_out is None else swa_out[..., :written],
-            row_columns=device_rows[count:] if is_blackwell_datacenter() else None,
+            row_columns=device_rows[count:] if _sm100_family_tables() else None,
         )
 
     def _live_columns(self, caches, scratch) -> np.ndarray:
@@ -2122,7 +2145,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         if -(-self.max_seq_len // self.tokens_per_block) > self.max_blocks_per_seq:
             raise ValueError("CSA2 page tables must cover max_seq_len")
         device = torch.device("cuda", torch.cuda.current_device())
-        self._use_delta_tables = sm103_support.is_sm103_device(device)
+        self._use_delta_tables = _delta_tables(device)
         capacity = self.host_kv_cache_block_offsets.shape[1]
         self._batch_page_index = {spec: i for i, spec in enumerate(specs)}
         self._batch_page_params = params
@@ -2176,9 +2199,9 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._device_scratch = {}
         self._batch_conversion_inputs = None
         self._table_writes = np.zeros(capacity, dtype=np.int64)
-        # SM103 also checks attention-DP generation batches for unchanged page storage.
+        # SM103 and SM107 also check attention-DP generation batches for unchanged page storage.
         self._unchanged_page_exit = self._use_delta_tables or (
-            not self.mapping.enable_attention_dp and is_blackwell_datacenter()
+            not self.mapping.enable_attention_dp and _sm100_family_tables()
         )
         # Per table row, the columns that may differ from BAD_PAGE_INDEX: of the
         # tables every conversion writes, and of the SWA tables when they stay here.

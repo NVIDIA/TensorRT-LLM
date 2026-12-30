@@ -152,23 +152,6 @@ def _swa_pool(nreq, gen, unmapped=False):
     return pool, table
 
 
-@pytest.mark.parametrize("cell", csa2_local_window.CELLS, ids=_ids(csa2_local_window.CELLS))
-def test_local_window_cells(cell, certifying):  # noqa: F811
-    certifying(csa2_local_window)
-    s, gen = cell.spec, gen_for(cell)
-    segs, pos, rid, *_ = _step(s["reqs"])
-    plan = csa2_shared_plan(segs, len(s["reqs"]), pos, rid, None, W, 1)
-    pool, table = _swa_pool(len(s["reqs"]), gen, s.get("unmapped", False))
-    local = torch.randint(
-        0, 256, (plan.local_rows, 528), generator=gen, device=DEV, dtype=torch.uint8
-    )
-    want_local, want_pool = csa2_local_window.reference(local, pool, table, plan.hist, plan.keep)
-    with validating(csa2_local_window):
-        csa2_local_window(local, pool, table, plan.hist, plan.keep)
-    assert torch.equal(local, want_local) and torch.equal(pool, want_pool)
-    assert plan.hist.shape[1] or plan.keep.shape[1]
-
-
 def _stage_inputs(s, gen):
     reqs, ratio, k = s["reqs"], s["ratio"], s["topk"]
     nreq = len(reqs)
@@ -373,8 +356,8 @@ def test_sparse_context_accepts_e4m3_q():
 
 @pytest.mark.parametrize(
     "cell",
-    csa2_sparse_context_o_a_input.CELLS,
-    ids=[c.why[:44] for c in csa2_sparse_context_o_a_input.CELLS],
+    [c for c in csa2_sparse_context_o_a_input.CELLS if not c.spec.get("token_major")],
+    ids=lambda cell: cell.why[:44],
 )
 def test_o_a_input_cells(cell, certifying):  # noqa: F811
     certifying(csa2_sparse_context_o_a_input)

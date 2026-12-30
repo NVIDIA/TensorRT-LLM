@@ -26,6 +26,10 @@ Two backends share the ``MoESchedulerKind.FUSED_COMM`` contract:
   into ``tensorrt_llm/_torch/moe/kernels/cutedsl_megamoe``;
   ``NVFP4MegaMoECuteDslMethod`` owns the NVFP4 weight tensors, MegaMoE-format
   derived buffers, and per-expert scale tensors consumed by the kernel ABI.
+
+:class:`TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl` runs the same CuteDSL kernels
+on MXFP4 weights as loaded with MXFP8 activations (``QuantKind.mxfp4_mxfp8``,
+SM107); ``W4A8MXFP4MXFP8MegaMoECuteDslMethod`` owns its weights.
 """
 
 from ..quantization import NVFP4MegaMoECuteDslMethod, W4A8MXFP4MXFP8MegaMoEDeepGemmMethod
@@ -35,6 +39,10 @@ from .mega_moe_cute_dsl import (
     MegaMoECuteDslWeightView,
     TrtllmCutedslMegaMoeNvfp4Impl,
     is_megamoe_cute_dsl_runtime_available,
+)
+from .mega_moe_cute_dsl_mxfp4 import (
+    TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl,
+    W4A8MXFP4MXFP8MegaMoECuteDslMethod,
 )
 from .mega_moe_deepgemm import DeepgemmCudaW4a8Mxfp4Mxfp8Impl, MegaMoEDeepGemm
 
@@ -46,6 +54,8 @@ __all__ = [
     "MegaMoEDeepGemm",
     "NVFP4MegaMoECuteDslMethod",
     "TrtllmCutedslMegaMoeNvfp4Impl",
+    "TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl",
+    "W4A8MXFP4MXFP8MegaMoECuteDslMethod",
     "W4A8MXFP4MXFP8MegaMoEDeepGemmMethod",
     "is_megamoe_cute_dsl_runtime_available",
 ]

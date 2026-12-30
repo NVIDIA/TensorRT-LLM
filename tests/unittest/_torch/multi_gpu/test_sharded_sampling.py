@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Target sampling from a column-parallel LM head's shards equals sampling its gather: the
-argmax for greedy rows, the same Gumbel-max draw for temperature-only rows. Steps whose requests
-post-process the logits keep the gathered full-vocabulary logits.
+argmax for greedy rows, the same Gumbel-max draw for temperature-only rows, also with the head
+fused into the sampling (SM107). Steps whose requests post-process the logits keep the gathered
+full-vocabulary logits.
 
 Also an MPI program for groups across nodes (``srun -n 8 python3 <this file>``), where the
 exchange crosses trays over MNNVL fabric memory.
@@ -138,7 +139,14 @@ def _run(tp_size: int) -> bool:
         assert sampler is not None
 
         def both(hidden):
-            return sampler.sample(head.local_logits(hidden)), torch.argmax(head(hidden), -1)
+            got = [sampler.sample(head.local_logits(hidden))]
+            if sampler.supports_head(head.weight, hidden.shape[0]):
+                got.append(sampler.sample_head(hidden, head.weight))
+                # the TEP16 replica sampler's L2 evict-first head loads: the same tokens
+                sampler.head_evict_first = True
+                got.append(sampler.sample_head(hidden, head.weight))
+                sampler.head_evict_first = False
+            return got, torch.argmax(head(hidden), -1)
 
         for step, rows in enumerate((6, 12, 1, 6, 12, 256, 5, 6)):
             hidden = _hidden(rows, step)
@@ -146,7 +154,7 @@ def _run(tp_size: int) -> bool:
             if rows > 2:
                 hidden[2] = float("nan")
             got, want = both(hidden)
-            results.append(torch.equal(got, want))
+            results.extend(torch.equal(g, want) for g in got)
 
         # The model contract: DeepSeek-V4.1's target logits (final norm, then the head) through
         # the worker's fused acceptance, on this rank's columns vs on the gathered logits.
@@ -276,7 +284,7 @@ def _check_temperature_only(mapping, head, norm, processor, worker):
         )
         spec_metadata.runtime_draft_len = DRAFT_LEN
         spec_metadata.samples_from_vocab_shards = True
-        # AgentX requests send no sampling fields (temperature 1); a second row at 0.7.
+        # requests without sampling fields (temperature 1); a second row at 0.7.
         requests = [_request(0, 1.0, None), _request(1, 0.7, seed)][:num_gens]
         spec_metadata.populate_sampling_params_for_one_model(requests)
         assert spec_metadata.is_all_temperature_only == (seed is None or num_gens == 1)

@@ -103,23 +103,78 @@ _INDEXER_PACKED_LOGITS_ELEM_BUDGET = int(
 # with another in-process executor replaying a CUDA graph that runs Python host functions
 # on the same GPU.
 _MQA_LOGITS_POOLS: dict[int, torch.cuda.MemPool] = {}
+# Per-device (pool, segment bytes) of the bounded form of that pool (``num_queries`` given).
+_MQA_BOUNDED_POOLS: dict[int, Tuple[torch.cuda.MemPool, int]] = {}
+_MQA_POOL_GRANULE = 256 << 20
 _MQA_LOGITS_POOLS_LOCK = Lock()
 
 
+def _granules(nbytes: int) -> int:
+    return -(-nbytes // _MQA_POOL_GRANULE) * _MQA_POOL_GRANULE
+
+
+def _bounded_mqa_logits_pool(
+    device: torch.device, max_seqlen_k: int, num_queries: int
+) -> torch.cuda.MemPool:
+    """One ``use_on_oom`` segment per device for the FP32 logits of ``num_queries`` rows, regrown geometrically (up to
+    the logits budget) only when a call needs more; an out-of-memory allocation elsewhere may use its free bytes."""
+    key = device.index if device.index is not None else torch.cuda.current_device()
+    needed = _granules(num_queries * (-(-max_seqlen_k // 256) * 256 + 256) * 4)
+    entry = _MQA_BOUNDED_POOLS.pop(key, None)
+    if entry is not None and needed <= entry[1]:
+        _MQA_BOUNDED_POOLS[key] = entry
+        return entry[0]
+    size = needed
+    if entry is not None:
+        budget = _granules(4 * _INDEXER_MQA_LOGITS_ELEM_BUDGET)
+        size = max(needed, _granules(min(entry[1] + entry[1] // 4, budget)))
+    # The smaller segment returns to the device once nothing references its pool.
+    del entry
+    if size > needed and torch.cuda.mem_get_info(device)[0] < size:
+        size = needed  # a larger seed would only flush the allocator's cache
+    pool = torch.cuda.MemPool(use_on_oom=True)
+    from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
+
+    monitor_pools.register_pool(pool.id, "dsa_mqa_logits")
+    seeded = 0
+    for nbytes in dict.fromkeys((size, needed)):
+        try:
+            with torch.cuda.use_mem_pool(pool, device=device):
+                torch.empty(nbytes, dtype=torch.uint8, device=device)
+            seeded = nbytes
+            break
+        except torch.OutOfMemoryError:
+            continue
+    # Unseeded (out of memory): the pool grows on demand, as the unbounded one does.
+    _MQA_BOUNDED_POOLS[key] = (pool, seeded or needed)
+    logger.debug(
+        f"MQA logits pool on cuda:{key}: one {seeded / (1 << 30):.2f} GiB segment "
+        f"({num_queries} rows x {max_seqlen_k} columns)"
+    )
+    return pool
+
+
 def _run_mqa_logits(
-    device: torch.device, max_seqlen_k: int, run: Callable[[], torch.Tensor]
+    device: torch.device,
+    max_seqlen_k: int,
+    run: Callable[[], torch.Tensor],
+    num_queries: int = 0,
 ) -> torch.Tensor:
-    """Reuse a pool for varying compressed-logit widths, with one retry on device OOM."""
+    """Reuse a pool for varying compressed-logit widths, with one retry on device OOM: ``_bounded_mqa_logits_pool``
+    with ``num_queries`` (the logits rows), else a segment per larger width seen."""
     if max_seqlen_k <= 0 or torch.cuda.is_current_stream_capturing():
         return run()
     device_index = torch.cuda.current_device() if device.index is None else device.index
     with _MQA_LOGITS_POOLS_LOCK:
-        pool = _MQA_LOGITS_POOLS.get(device_index)
-        if pool is None:
-            pool = _MQA_LOGITS_POOLS[device_index] = torch.cuda.MemPool()
-            from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
+        if num_queries > 0:
+            pool = _bounded_mqa_logits_pool(device, max_seqlen_k, num_queries)
+        else:
+            pool = _MQA_LOGITS_POOLS.get(device_index)
+            if pool is None:
+                pool = _MQA_LOGITS_POOLS[device_index] = torch.cuda.MemPool()
+                from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
 
-            monitor_pools.register_pool(pool.id, "dsa_mqa_logits")
+                monitor_pools.register_pool(pool.id, "dsa_mqa_logits")
     try:
         with torch.cuda.use_mem_pool(pool, device=device):
             return run()
@@ -129,6 +184,8 @@ def _run_mqa_logits(
     with _MQA_LOGITS_POOLS_LOCK:
         if _MQA_LOGITS_POOLS.get(device_index) is pool:
             del _MQA_LOGITS_POOLS[device_index]
+        if _MQA_BOUNDED_POOLS.get(device_index, (None, 0))[0] is pool:
+            del _MQA_BOUNDED_POOLS[device_index]
     del pool
     logger.warning_once(
         "Indexer logits pool ran out of device memory. Retrying with the default allocator.",

@@ -32,7 +32,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_chun
     csa2_chunk_window,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compressor import (
-    csa2_compressor_project,
+    COMPRESS_DECODE_MAX_ROWS,
     csa2_owner_slots,
     owner_slot_descriptors,
 )
@@ -47,6 +47,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_gen_
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_decode import (
     csa2_indexer_topk_decode,
     csa2_indexer_topk_prefill,
+    csa2_split_row_schedule,
+    k4_padded_rows,
+    split_rows_possible,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_descriptors import (
     csa2_indexer_descriptors,
@@ -58,6 +61,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp
     mxfp8_swizzled_scales,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (
+    csa2_o_a_mxfp8,
     csa2_o_a_mxfp8_scales,
     csa2_o_projection,
     csa2_o_projection_fp8_in,
@@ -66,6 +70,10 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_quer
     csa2_query_gemm_fp8,
     csa2_query_gemm_rope,
     csa2_query_gemm_rope_prewarm,
+    csa2_query_rope_rows,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_replay_compression import (
+    csa2_replay_compress,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_rms_norm_mxfp8 import (  # noqa: E501
     csa2_rms_norm_mxfp8,
@@ -91,18 +99,26 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_spar
     csa2_sparse_decode_supported,
     csa2_sparse_decode_workspace,
 )
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_sparse_decode_sc import (
+    csa2_sparse_decode_sc,
+    csa2_sparse_decode_sc_supported,
+    csa2_sparse_decode_sc_workspace,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_store_rows import (
     csa2_stock_rope_table,
     csa2_store_rows,
+    k4_pad_slots_ready,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_slots import (
     csa2_swa_slots,
 )
 from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture_active
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import get_sm_version, maybe_pin_memory
 
+from ..fp8_weights import grouped_o_a_parameters
 from ..swa_tables import swa_table_static
+from .ops.residual.ob_mhc_kplane import OB_MHC_KPLANE_MAX_ROWS, OB_MHC_KPLANE_MIN_ROWS
 
 # `(role names)` of the manager's pools this module reads; spelled as in `CSA2CacheRole`.
 SWA, GLOBAL, INDEX, COMP_KV, COMP_SCORE = (
@@ -132,6 +148,11 @@ _FP8_QUERY_MIN_ROWS = 32
 # shared-bank kernel); smaller ones keep `csa2_mxfp8_linear` with a separate RoPE.
 _QUERY_ROPE_GEMM_MIN_ROWS = 1024
 _SWA_ONLY = object()  # the staging-group key of the layers without compressed attention
+# SM107: ratio-2 owners' decode steps of up to these rows compress in one launch (`csa2_compressor_project`'s
+# `fuse_max_rows`); ratio 1 and context chunks keep the engine's 64.
+_COMPRESS_FUSE_MAX_ROWS_SM107 = 384
+# SM107: decode steps of up to these rows rotate the index queries inside the fused store, not in a launch of their own.
+_STORE_ROPE_Q_MAX_ROWS = 384
 _LOGGED = set()  # attention paths already reported (once per process, never on the hot path beyond one set lookup)
 
 
@@ -171,16 +192,17 @@ def _note(m, ctx, attn: str, store: str):
         )
 
 
-_SPARSE_WS: Dict[
-    int, torch.Tensor
-] = {}  # target-owned scratch of the fused sparse kernel, one per device
+# Target-owned scratch of the fused sparse kernels, one per (device, SM107 lineage): the two sizes differ.
+_SPARSE_WS: Dict[Tuple[int, bool], torch.Tensor] = {}
 
 
-def _sparse_workspace(device) -> torch.Tensor:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    ws = _SPARSE_WS.get(idx)
+def _sparse_workspace(device, sc: bool) -> torch.Tensor:
+    """The fused sparse kernel's scratch on `device` (`sc`: the SM107 lineage's), allocated at its first use."""
+    key = (device.index if device.index is not None else torch.cuda.current_device(), sc)
+    ws = _SPARSE_WS.get(key)
     if ws is None:  # first use is an eager step (the engine warms up before capturing graphs)
-        ws = _SPARSE_WS[idx] = csa2_sparse_decode_workspace(device)
+        make = csa2_sparse_decode_sc_workspace if sc else csa2_sparse_decode_workspace
+        ws = _SPARSE_WS[key] = make(device)
     return ws
 
 
@@ -221,6 +243,8 @@ class StepCtx:
     # [nreq] int32: an unconsumed Encoder replay's Global end per request (0 without one), context steps only. The
     # request's rows below it are historical: they rebuild the Encoder working state but publish no compressed rows
     hist_end: Optional[torch.Tensor] = None
+    # `hist_end` on the host, so `csa2_replay_compression_batch` builds the step's batch without a device read
+    hist_rows: Optional[Tuple[int, ...]] = None
     swa_read_floor: int = 0  # Host read floor for single-request SWA scheduling.
 
 
@@ -459,6 +483,14 @@ def _per_rows(ctx: StepCtx, key, make):
     return hit[1]
 
 
+def _index_q_positions(ctx: StepCtx, heads: int) -> torch.Tensor:
+    """Each row's position repeated per index head (int32 `[n * heads]`), once per step: the fused store's rotation of
+    the index queries reads one position per query row and head."""
+    return _per_rows(
+        ctx, ("index_q_pos", heads), lambda: ctx.pos[:, None].expand(-1, heads).reshape(-1)
+    )
+
+
 def _chunk_visible(ctx: StepCtx, ratio: int):
     """Context chunks: compressed rows each row sees at `ratio` (int64
     `[n]`), once per step and ratio (None at ratio 0)."""
@@ -600,6 +632,7 @@ def _mixed_tiles(ctx: StepCtx) -> Tuple[StepCtx, StepCtx]:
             cache={},
             floor=None if fl is None else fl[:nc],
             hist_end=None if ctx.hist_end is None else ctx.hist_end[:r0],
+            hist_rows=None if ctx.hist_rows is None else ctx.hist_rows[:r0],
             **tile,
         )
         g = replace(
@@ -617,6 +650,7 @@ def _mixed_tiles(ctx: StepCtx) -> Tuple[StepCtx, StepCtx]:
             cache={},
             floor=None if fl is None else fl[nc:].contiguous(),
             hist_end=None,
+            hist_rows=None,
             **tile,
         )
         hit = ctx.cache[key] = (c, g)
@@ -715,6 +749,19 @@ class _Attention(nn.Module):
         self.tp_rank = 0
         self.hl = self.n_heads
         self.gl = self.o_groups
+        # the FFN-entry boundary may take this layer's O-B (SM107 FP32 K-planes, `ob_mhc_kplane`): its shape
+        self.kplane_ob = (
+            get_sm_version() == 107 and self.dim == 5120 and self.gl * self.o_rank == 8192
+        )
+        # SM107 with PDL: the split-row index logits and the separate in-place RoPE launch as programmatic dependents
+        from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+        self.logits_pdl = get_sm_version() == 107 and get_env_enable_pdl()
+        self.rope_pdl = self.logits_pdl
+        # SM107: wide steps quantize their cache rows with the engine's packed-scale vector kernel (`csa2_store_rows`)
+        self.packed_scale_stores = get_sm_version() == 107
+        # SM107: the fused store rotates the index queries of decode steps up to `_STORE_ROPE_Q_MAX_ROWS` rows
+        self.store_rope_q = get_sm_version() == 107
         self.scale = self.hd**-0.5
 
         def buf(*shape, dtype=torch.bfloat16):
@@ -738,11 +785,9 @@ class _Attention(nn.Module):
             buf(self.hd, self.dim // 32, dtype=torch.uint8),
         )
         self.w_qkv = None  # wq_a | wkv as one weight (and scale), built on first use
-        # grouped o_a: E4M3 with 128x128 power-of-two block scales (the engine's O-A kernels' layout)
         od = self.n_heads * self.hd // self.o_groups
-        self.wo_a, self.wo_a_scale = (
-            buf(self.gl * self.o_rank, od, dtype=fp8),
-            buf(self.gl * self.o_rank // 128, od // 128, dtype=torch.float32),
+        self.wo_a, self.wo_a_scale = grouped_o_a_parameters(
+            self.gl * self.o_rank, od, native_k32=get_sm_version() == 107
         )
         self.wo_b, self.wo_b_s = (
             buf(self.dim, self.gl * self.o_rank, dtype=fp8),
@@ -778,8 +823,17 @@ class _Attention(nn.Module):
         )
         # whether the direct decode serves this layer's heads at all; a step of 1.._DIRECT_MAX_ROWS rows then takes it
         self.direct_decode = csa2_direct_decode_supported(self.hl, 1, dev)
+        # the fused decode of steps past the direct decode's rows: SM107's lineage where it serves the layer, else stock
+        self.sc_decode = csa2_sparse_decode_sc_supported(self.hl, dev)
+        self.sparse_decode = csa2_sparse_decode_sc if self.sc_decode else csa2_sparse_decode
         # whether the `gen_fmha` core serves this layer's heads and selection width here
         self.gen_fmha_core = csa2_gen_fmha_supported(self.hl, self.index_topk, dev)
+        # the most rows of a decode step this owner compresses in one launch
+        self.compress_fuse_rows = (
+            _COMPRESS_FUSE_MAX_ROWS_SM107
+            if self.ratio == 2 and torch.cuda.get_device_capability(dev) == (10, 7)
+            else COMPRESS_DECODE_MAX_ROWS
+        )
         csa2_indexer_topk_decode.prepare_block_select(self.wq_a.device)
         self.w_qkv = torch.cat([self.wq_a, self.wkv], 0)
         self.w_qkv_s = torch.cat([self.wq_a_s, self.wkv_s], 0)
@@ -795,7 +849,7 @@ class _Attention(nn.Module):
         od = self.wo_a.shape[1]
         self.o_a_w, self.o_a_sf = (
             self.wo_a.view(self.gl, self.o_rank, od),
-            self.wo_a_scale.view(self.gl, self.o_rank // 128, od // 128),
+            self.wo_a_scale.unflatten(0, (self.gl, -1)),
         )
         self.o_a_mx = csa2_o_a_mxfp8_scales(self.o_a_sf)
 
@@ -820,16 +874,69 @@ class _Attention(nn.Module):
             )
         return ctx.cache[key]
 
-    def _index_weights(self, x):
+    def _split_sched(self, ctx, desc) -> tuple:
+        """The split-row logits' schedule, built once per owner and step on the descriptor stream and cached for its
+        index layers. Returns the new tensors for the caller to record on the layer's stream, () without split rows."""
+        rpr = _rows_per_request(ctx)
+        context = desc[1]
+        if not split_rows_possible(context.shape[0], rpr, self.index_heads):
+            return ()
+        pre = csa2_split_row_schedule(context, rpr)
+        ctx.cache[("lsched", self.owner)] = pre
+        return (pre[2], pre[3])
+
+    def _padded_requests(self, ctx, n: int) -> int:
+        """The requests of a five-row decode step whose index queries and weights are written straight into the padded
+        split-row logits' six-row layout, else 0; once per layer and step, so the weights' stream and store agree."""
+        key = ("k4pad", self.layer)
+        b = ctx.cache.get(key)
+        if b is None:
+            takes = bool(
+                ctx.paged
+                and self.ratio
+                and self.is_index_source
+                and not self.uses_cands
+                and n > 0
+                and k4_padded_rows(n, _rows_per_request(ctx), self.index_heads)
+            )
+            # MV2-EXCEPTION(target): the store's destination-row map is built at the first eager step of these rows; a
+            # capture of rows no eager step prepared keeps the copies.
+            ready = takes and (
+                not torch.cuda.is_current_stream_capturing()
+                or k4_pad_slots_ready(n, self.index_heads, 5, self.i_wproj.device)
+            )
+            b = n // 5 if ready else 0
+            ctx.cache[key] = b
+        return b
+
+    def _index_weights(self, x, pad_b: int = 0, bf16: bool = False):
         # the engine's index weights: bf16 projection (low-M kernel up to
-        # 64 rows), then `(proj * scale).float()` in one launch
-        return csa2_bf16_lowm_proj(x, self.i_wproj, self.index_hd**-0.5 * self.index_heads**-0.5)
+        # 64 rows), then `(proj * scale).float()` in one launch; `bf16` stores the product as bf16 (rounded either way)
+        scale = self.index_hd**-0.5 * self.index_heads**-0.5
+        if pad_b:
+            # the same scale launch into rows 0-4 of each request's six-row buffer (row 5 unwritten)
+            y = csa2_bf16_lowm_proj(x, self.i_wproj)
+            h = y.shape[1]
+            w6 = torch.empty(pad_b, 6, h, dtype=torch.float32, device=y.device)
+            torch.mul(y.view(pad_b, 5, h), scale, out=w6[:, :5])
+            return w6
+        return csa2_bf16_lowm_proj(
+            x, self.i_wproj, scale, out_dtype=torch.bfloat16 if bf16 else torch.float32
+        )
 
     def _index_topk(self, ctx, x, qr, pos, w=None):
         o = self.owner
         q = qr  # (data, scales): the fused store already quantized the index queries
+        padded = None
+        pad_b = ctx.cache.get(("k4pad", self.layer), 0) if ctx.paged else 0
         if w is None:
-            w = self._index_weights(x)
+            w = self._index_weights(x, pad_b=pad_b)
+        if pad_b:
+            # the padded split-row logits read `padded`; every other path reads `q` / `w`, views of the real rows
+            n = pos.shape[0]
+            padded = (qr[0], qr[1], w)
+            q = (qr[0][:n], qr[1][:n])
+            w = w.view(pad_b * 6, -1)[:n]
         if ctx.paged:
             desc = self._index_desc(ctx)
             sched = None
@@ -882,6 +989,10 @@ class _Attention(nn.Module):
                 publish_done=self._cand_event if side is not None else None,
                 mask_unmapped=not self.uses_cands,  # as the engine: unallocated pages masked before the top-k
                 cand_decode_topk=True,
+                # the owner's split-row schedule, built beside its descriptors (`_split_sched`)
+                split_sched=ctx.cache.get(("lsched", o)),
+                k4_padded=padded,
+                logits_pdl=self.logits_pdl,
             )  # as the engine at decode: the multi-CTA block top-k of the candidates (<= 64 rows)
             if side is not None:
                 desc[0].record_stream(
@@ -918,13 +1029,14 @@ class _Attention(nn.Module):
         ctx.topk = idx
 
     # ---- forward -----------------------------------------------------------------
-    def forward(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None, *, defer_ob: bool = False):
         """`x_mxfp8`: `x` already quantized by its producer (the mHC boundary), for the quantized q_a | kv GEMM. The
-        engine's kernels only (all 64 heads on every rank under attention DP)."""
+        engine's kernels only (all 64 heads on every rank under attention DP). `defer_ob`: with `kplane_ob`, a decode
+        step returns the O-A's MXFP8 latent `(data, scales)` for the FFN-entry boundary to apply the O-B."""
         n = x.shape[0]
         if not ctx.paged and 0 < ctx.nctx < n:
             return self._forward_mixed(x, ctx, x_mxfp8)
-        return self._forward_fused(x, ctx, x_mxfp8)
+        return self._forward_fused(x, ctx, x_mxfp8, defer_ob=defer_ob)
 
     def _forward_mixed(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
         """A mixed step (context rows first, then generation rows) as the engine's CSA2 module runs it: project every
@@ -957,6 +1069,7 @@ class _Attention(nn.Module):
                 0,
                 (pos, rope_q.view(-1, 2, self.rd // 2), self.hd),
                 (self.q_norm, self.eps),
+                rope_pdl=self.rope_pdl,
             )
         q = q.view(n, self.hl, self.hd)
         index_q = w = src = None
@@ -972,6 +1085,7 @@ class _Attention(nn.Module):
                 (pos, rope_c.view(-1, 2, self.rd // 2), self.index_hd),
                 None if qn is not None else (self.q_norm, self.eps),
                 qn,
+                rope_pdl=self.rope_pdl,
             ).view(n, self.index_heads, self.index_hd)
             w = self._index_weights(x)
         if self.ratio and self.is_owner and not ctx.published:
@@ -1039,7 +1153,9 @@ class _Attention(nn.Module):
                 (self.i_knorm, self.eps),
                 (first, rope_c, self.rd),
             )
-        packed_q = csa2_store_rows(swa, main, index, index_q)
+        packed_q = csa2_store_rows(
+            swa, main, index, index_q, packed_scale_stores=self.packed_scale_stores
+        )
         if stage is not None:
             csa2_scatter_rows(_pool(t, L, SWA), swa_addr, stage, keep)
         if plan is not None:
@@ -1055,8 +1171,8 @@ class _Attention(nn.Module):
             return self._shared_context(t, q, plan, swa_target, main_pool, main_table, topk, rope_q)
         _note(self, t, "sparse_decode", "fused-rows")
         slots = (reads[L], visible[L]) if t.paged else (None, None)
-        return csa2_sparse_decode(
-            _sparse_workspace(dev),
+        return self.sparse_decode(
+            _sparse_workspace(dev, self.sc_decode),
             q,
             self.attn_sink,
             pos,
@@ -1095,9 +1211,11 @@ class _Attention(nn.Module):
             )
         else:
             state, starts, ends, cu_comp = (None,) * 4, plan["ends"], plan["ends"], plan["cu_seq"]
-        lat, k_raw = csa2_compressor_project(
+        # (an Encoder-replay step's ratio-2 batch starts at each request's Global-end group: `csa2_replay_compress`)
+        lat, k_raw = csa2_replay_compress(
+            ctx,
             src,
-            *state,
+            state,
             ends,
             starts,
             plan["cu_seq"],
@@ -1107,6 +1225,7 @@ class _Attention(nn.Module):
             self.eps,
             self.i_wk,
             self.ratio,
+            fuse_max_rows=self.compress_fuse_rows if ctx.paged else COMPRESS_DECODE_MAX_ROWS,
         )
         if ctx.hist_end is not None:  # an Encoder replay's historical groups publish nothing
             slots = _unpublished_history(slots, first, cu_comp, ctx.hist_end, self.ratio)
@@ -1135,9 +1254,9 @@ class _Attention(nn.Module):
             (self.i_knorm, self.eps),
             (first, rope_c, self.rd),
         )
-        csa2_store_rows(None, main, index, None)
+        csa2_store_rows(None, main, index, None, packed_scale_stores=self.packed_scale_stores)
 
-    def _forward_fused(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None) -> torch.Tensor:
+    def _forward_fused(self, x: torch.Tensor, ctx: StepCtx, x_mxfp8=None, defer_ob: bool = False):
         """The layer's math (the plain-torch oracle is the attention-context test's); cache rows are quantized and
         published by one fused launch, ropes run in place, attention and the
         indexer use the engine's kernels, o_a is one grouped bmm."""
@@ -1186,7 +1305,15 @@ class _Attention(nn.Module):
             self.ratio and self.is_owner and not ctx.published
         )  # (the replay boundary published its rows)
         full = bool(self.ratio and (owns or self.is_index_source))
-        side_w = comp = None
+        side_w = comp = q_pos = None
+        # the fused store rotates this decode step's index queries (their projection leaves the RoPE out)
+        rope_q_in_store = bool(
+            self.store_rope_q
+            and ctx.paged
+            and self.ratio
+            and self.is_index_source
+            and 0 < n <= _STORE_ROPE_Q_MAX_ROWS
+        )
         # the index weights on a stream of their own, so an owner's
         # compressor starts at once (the engine's weights stream)
         w_stream = (
@@ -1205,10 +1332,14 @@ class _Attention(nn.Module):
                 with torch.cuda.stream(_extra_stream(dev, 1)):
                     w_fork.wait()
                     desc_side = self._index_desc(ctx)
+                    # the owner's split-row schedule, from the same descriptors
+                    desc_side = (*desc_side, *self._split_sched(ctx, desc_side))
                     self._desc_event.record()
             with torch.cuda.stream(w_stream):
                 w_fork.wait()
-                side_w = self._index_weights(x)
+                side_w = self._index_weights(
+                    x, pad_b=self._padded_requests(ctx, n), bf16=self.uses_cands
+                )
                 if desc_side:
                     self._desc_event.wait()
                 w_done.record()
@@ -1218,8 +1349,14 @@ class _Attention(nn.Module):
             with torch.cuda.stream(side):
                 fork.wait()
                 if w_stream is None:
-                    side_w = self._index_weights(x) if self.is_index_source else None
+                    side_w = (
+                        self._index_weights(x, pad_b=self._padded_requests(ctx, n))
+                        if self.is_index_source
+                        else None
+                    )
                 comp = self._compress(ctx, x, pos) if owns else None
+                if rope_q_in_store:  # (built once per step, beside the projections)
+                    q_pos = _index_q_positions(ctx, self.index_heads)
                 done.record()
         # q_a | kv in one projection; the q_norm is folded into q_b's input (and the index q_b's); the query RoPE is
         # applied by q_b's epilogue (small steps) or right after it, so every attention kernel reads a rotated query
@@ -1243,13 +1380,6 @@ class _Attention(nn.Module):
         # workspace: they stay on this stream, one after the other.
         share = side is not None and self.ratio and self.is_index_source and n > SMALL_M_ROWS
         late = self.query_stream if share and n <= _LATE_QUERY_MAX_ROWS else None
-        qn = csa2_rms_norm_mxfp8(qr_raw, self.q_norm, self.eps) if share else None
-        if late is not None:
-            self._query_events[0].record()
-        if side_q:
-            fork, done = self._side_events
-            fork.record()
-        q_stream = side if side_q else late
         fast = (
             ctx.paged
             and sparse
@@ -1276,6 +1406,19 @@ class _Attention(nn.Module):
         # eager step, which runs before its capture): only such a step reads it; kept, never reallocated.
         if gen_fmha and fp8_q and self._q_word is None:
             self._q_word = torch.zeros(1, dtype=torch.int32, device=dev)
+        # the step's RoPE rows (once per step and table) and the q_b norm on this stream, before the query streams fork
+        qb_rope = (
+            csa2_query_rope_rows(ctx.cache, pos, rope_q, n, self.wq_b)
+            if fp8_q and not gen_fmha
+            else None
+        )
+        qn = csa2_rms_norm_mxfp8(qr_raw, self.q_norm, self.eps) if share else None
+        if late is not None:
+            self._query_events[0].record()
+        if side_q:
+            fork, done = self._side_events
+            fork.record()
+        q_stream = side if side_q else late
         with torch.cuda.stream(q_stream) if q_stream is not None else contextlib.nullcontext():
             if side_q:
                 fork.wait()
@@ -1294,8 +1437,7 @@ class _Attention(nn.Module):
                     rope_q,
                 )
                 q = q.view(n, self.hl, self.hd)
-            # the engine's FP8 decode query: unit-scale E4M3 with the RoPE in the epilogue, never stored in bf16 (the
-            # graph warm-up's eager steps compile each tile before its capture)
+            # FP8 decode query (E4M3, RoPE in the epilogue); on its own stream it releases early: the attention joins it
             elif fp8_q:
                 q = csa2_query_gemm_fp8(
                     qr_raw,
@@ -1307,6 +1449,8 @@ class _Attention(nn.Module):
                     rope_q,
                     x_mxfp8=qn,
                     amax=self._q_word if gen_fmha else None,
+                    rope_rows=qb_rope,
+                    early_release=q_stream is not None,
                 )[0].view(n, self.hl, self.hd)
             else:
                 q = csa2_mxfp8_linear(
@@ -1319,6 +1463,7 @@ class _Attention(nn.Module):
                     None if rope_in_decode else (pos, rope_q.view(-1, 2, self.rd // 2), self.hd),
                     None if qn is not None else (self.q_norm, self.eps),
                     qn,
+                    rope_pdl=self.rope_pdl,
                 ).view(n, self.hl, self.hd)
             if side_q:
                 done.record()
@@ -1346,11 +1491,6 @@ class _Attention(nn.Module):
             swa_slots, swa_target = torch.arange(n, device=dev), stage
         swa = (swa_target, swa_slots, kv_raw, (self.kv_norm, self.eps), (pos, rope_q, self.rd))
         main = index = index_q = None
-        if side is not None and full:
-            torch.cuda.current_stream().wait_event(self._side_events[1])
-            for t in ((None if w_stream is not None else side_w), *(comp or ())):
-                if t is not None:
-                    t.record_stream(torch.cuda.current_stream())
         if owns:
             lat, k_raw, addr, first = comp if comp is not None else self._compress(ctx, x, pos)
             main = (_pool(ctx, L, GLOBAL).view(-1, 288), addr, lat, None, (first, rope_c, self.rd))
@@ -1369,15 +1509,30 @@ class _Attention(nn.Module):
                 self.sw["i_q_b"],
                 self.alpha,
                 0,
-                (pos, rope_c.view(-1, 2, self.rd // 2), self.index_hd),
+                None if rope_q_in_store else (pos, rope_c.view(-1, 2, self.rd // 2), self.index_hd),
                 None if qn is not None else (self.q_norm, self.eps),
                 qn,
+                rope_pdl=self.rope_pdl,
             ).view(n, self.index_heads, self.index_hd)
-        packed_q = csa2_store_rows(swa, main, index, index_q)
+        if side is not None and full:
+            # join the side stream at its first reader, the cache-row store, so the index Q-B above does not wait
+            torch.cuda.current_stream().wait_event(self._side_events[1])
+            for t in ((None if w_stream is not None else side_w), *(comp or ()), q_pos):
+                if t is not None:
+                    t.record_stream(torch.cuda.current_stream())
+        if rope_q_in_store and q_pos is None:
+            q_pos = _index_q_positions(ctx, self.index_heads)
+        packed_q = csa2_store_rows(
+            swa,
+            main,
+            index,
+            index_q,
+            index_q_pad=5 if index_q is not None and self._padded_requests(ctx, n) else 0,
+            packed_scale_stores=self.packed_scale_stores,
+            index_q_rope=(q_pos, rope_c, self.rd) if rope_q_in_store else None,
+        )
         if side_q:
             torch.cuda.current_stream().wait_event(self._side_events[1])
-        if late is not None:
-            torch.cuda.current_stream().wait_event(self._query_events[1])
         if stage is not None:  # keep the window's last rows for the following steps
             csa2_scatter_rows(_pool(ctx, L, SWA), swa_addr, stage, keep)
         if (
@@ -1410,6 +1565,9 @@ class _Attention(nn.Module):
             "gen_fmha" if gen_fmha else "sparse_decode" if sparse else "direct_decode",
             "fused-rows",
         )
+        # only the attention reads q: join the late q_b here (the GEMM releases its dependents early)
+        if late is not None:
+            torch.cuda.current_stream().wait_event(self._query_events[1])
         slots = (
             (reads[L], visible[L]) if ctx.paged else (None, None)
         )  # window rows / visible length of this layer
@@ -1447,8 +1605,8 @@ class _Attention(nn.Module):
                     mxfp8_out=(pos, rope_q),
                 )
             else:
-                att = csa2_sparse_decode(
-                    _sparse_workspace(dev),
+                att = self.sparse_decode(
+                    _sparse_workspace(dev, self.sc_decode),
                     q,
                     self.attn_sink,
                     pos,
@@ -1487,6 +1645,31 @@ class _Attention(nn.Module):
                 *slots,
                 q_rope=(pos, rope_q) if rope_in_decode else None,
             )
+        # the grouped o_a releases early: its one reader (the o_b GEMM or the K-plane boundary) waits for it first
+        if defer_ob and self.kplane_ob and OB_MHC_KPLANE_MIN_ROWS <= n <= OB_MHC_KPLANE_MAX_ROWS:
+            # inverse RoPE + grouped o_a only: the FFN-entry boundary runs o_b on FP32 K-planes (`ob_mhc_kplane`)
+            if att is None:  # the combine's MXFP8 O-A input
+                return csa2_o_a_mxfp8(
+                    None,
+                    pos,
+                    rope_q,
+                    self.o_a_w,
+                    self.o_a_sf,
+                    self.o_a_mx,
+                    self.alpha,
+                    att_mxfp8=att_mx,
+                    early_release=True,
+                )
+            return csa2_o_a_mxfp8(
+                att.view(n, -1),
+                pos,
+                rope_q,
+                self.o_a_w,
+                self.o_a_sf,
+                self.o_a_mx,
+                self.alpha,
+                early_release=True,
+            )
         # inverse RoPE + grouped o_a + o_b over an MXFP8 latent (the engine's decode projection)
         if att is None:  # the combine's MXFP8 O-A input
             out = csa2_o_projection(
@@ -1500,6 +1683,7 @@ class _Attention(nn.Module):
                 self.sw["o_b"],
                 self.alpha,
                 att_mxfp8=att_mx,
+                early_release=True,
             )
         else:
             out = (
@@ -1513,6 +1697,7 @@ class _Attention(nn.Module):
                     self.wo_b,
                     self.sw["o_b"],
                     self.alpha,
+                    early_release=True,
                 )
                 if n
                 else att.new_empty(0, self.dim)
@@ -1580,5 +1765,12 @@ class _Attention(nn.Module):
             and has_full_swa_window(ctx.segs, self.window, ctx.swa_read_floor),
         )
         return csa2_o_projection_fp8_in(
-            data, scale, self.o_a_w, self.o_a_sf, self.wo_b, self.sw["o_b"], self.alpha
+            data,
+            scale,
+            self.o_a_w,
+            self.o_a_sf,
+            self.wo_b,
+            self.sw["o_b"],
+            self.alpha,
+            wo_a_mx=self.o_a_mx,
         )

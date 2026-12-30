@@ -517,3 +517,104 @@ def test_sm103_reindex_select_and_mapped_radix_cl22_bitwise_exact(monkeypatch, r
         decode_select.select_mapped_consumer_topk_(scores, counts, positions, out_ref)
         assert len(mr_calls) == 1
     assert torch.equal(out_cl22, out_ref)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(
+    not _sparse_kernels_available() or get_sm_version() != 107,
+    reason="the SM107 fast ReindexSelect",
+)
+@pytest.mark.parametrize("next_n", [6, 1, 8])
+@torch.inference_mode()
+def test_sm107_reindex_select_is_bitwise(monkeypatch, next_n):
+    """SM107 decode rows of one request take ReindexSelectSm107Kernel: ReindexSelectKernel's picks bit for bit, with and
+    without the PDL hoist, eagerly and replayed."""
+    torch.manual_seed(5107 + next_n)
+    requests, rows = 1, next_n
+    page, width = 128, 24576
+    layout = _sparse_candidate_layout(NBLK, SB, topk=TOP_K)
+    manager = _StridedOwner(
+        layout, pack_rows(torch.randn(width, 128, device="cuda", dtype=torch.bfloat16), "index")
+    )
+    setattr(manager, "max_total_draft_tokens", next_n - 1)
+    q, _, weights = _projected(rows)
+    metadata = CSA2TrtllmMetadata(max_num_requests=requests, max_num_tokens=rows)
+    metadata.kv_cache_manager = manager
+    metadata.mapping = Mapping()
+    metadata.is_cuda_graph = True
+    metadata.csa2_kv_sources = {0: 0, 1: 0}
+    metadata.csa2_num_context_requests = 0
+    metadata.csa2_request_query_ranges = [(0, next_n)]
+    metadata.csa2_request_start_positions = [width - next_n - 512]
+    metadata.csa2_request_lengths = [next_n]
+    metadata.csa2_global_max_positions = {0: width}
+    metadata.csa2_global_page_sizes = {0: page}
+    table = torch.randperm(width // page, device="cuda").to(torch.int32).view(1, -1)
+    row_req = torch.zeros(rows, dtype=torch.int64, device="cuda")
+    visible = torch.tensor(
+        [width - 512 - next_n + i + 1 for i in range(next_n)], device="cuda", dtype=torch.int32
+    )
+    metadata.csa2_global_page_tables = {0: table}
+    metadata.csa2_visible_lengths = {0: visible, 1: visible}
+    metadata.csa2_token_requests = row_req
+    metadata.csa2_decode_row_requests = row_req.to(torch.int32)
+    metadata.csa2_indices = {}
+    metadata.csa2_candidates = {}
+    metadata.csa2_candidate_blocks = {}
+    metadata.csa2_candidate_counts = {}
+    metadata.indexer_max_chunk_size = 16
+    metadata.indexer_q_split_threshold = -1
+    _plan_indexer(metadata)
+    state = CSA2ForwardState(
+        metadata=metadata,
+        swa_kv=torch.zeros(rows, 512, device="cuda", dtype=torch.bfloat16),
+        index_q=q,
+        index_weights=weights,
+    )
+    source = CSA2Indexer(layout, 0, 32, 128)
+    consumer = CSA2Indexer(layout, 1, 32, 128)
+    calls: list[tuple] = []
+    original = rs.reindex_select_
+
+    def record(*args, **kwargs):
+        calls.append(args[:10])
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rs, "reindex_select_", record)
+        metadata._csa2_forward_serial = 1
+        source(state, 0, rows)
+        consumer(state, 0, rows)
+    assert len(calls) == 1, "the consumer's decode rows take the one-launch select"
+    args = calls[0]
+    out = args[9]
+
+    def run(hoist=False, fast=True):
+        with monkeypatch.context() as patch:
+            if not fast:
+                patch.setattr(rs, "_sm107_applies", lambda *a: False)
+            o = torch.full_like(out, -7)
+            assert rs.reindex_select_(*args[:9], o, pdl_hoist=hoist)
+            torch.cuda.synchronize()
+            return o
+
+    base = run(fast=False)
+    assert int((base >= 0).sum()) == rows * TOP_K
+    fast = run()
+    hoisted = run(hoist=True)
+    assert any(k[3] is False for k in rs._SM107_COMPILED) and any(k[3] for k in rs._SM107_COMPILED)
+    assert torch.equal(fast, base) and torch.equal(hoisted, base)
+    # replayed behind a PDL predecessor (a plain copy of the queries' scales), the hoisted form follows new queries
+    sf_q = args[1]
+    o = torch.full_like(out, -7)
+    rs.reindex_select_(*args[:9], o, pdl_hoist=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        sf_q.copy_(sf_q.clone())
+        rs.reindex_select_(*args[:9], o, pdl_hoist=True)
+    for trial in range(3):
+        data = args[0].view(torch.uint8)
+        data.copy_(torch.randint_like(data, 0, 256))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(o, run(fast=False)), trial

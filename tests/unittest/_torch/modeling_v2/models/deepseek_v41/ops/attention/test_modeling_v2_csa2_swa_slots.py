@@ -15,8 +15,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_swa_
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (12, 0)),
-    reason="the slot kernel is certified on sm_103 and sm_120",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 3), (10, 7), (12, 0)),
+    reason="the slot kernel is certified on sm_103, sm_107 (one row per CTA up to 16 rows) and sm_120",
 )
 
 
@@ -67,7 +68,7 @@ def test_swa_slots_cells(cell, certifying):  # noqa: F811
     certifying(csa2_swa_slots)
     pos, rid, tables, ratios, floors, window = _slot_inputs(cell.spec, gen_for(cell))
     desc = csa2_swa_table_descriptors(tables)
-    args = (pos, rid, tables, desc, ratios, floors, window, 128)
+    args = (pos, rid, tables, desc, ratios, floors, window, 128, cell.spec.get("row_cta_rows", 0))
     with validating(csa2_swa_slots):
         got = csa2_swa_slots(*args)
     ref = csa2_swa_slots.reference(*args)

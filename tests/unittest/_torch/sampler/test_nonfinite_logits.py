@@ -532,8 +532,10 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
     ]
 
 
-def test_captured_speculative_steps_flag_each_replays_own_rows() -> None:
-    """The check runs inside the captured worker step: every replay flags the rows of that replay."""
+@pytest.mark.parametrize("check", ["inline", "beside_passes", "beside_declined", "beside_own_rows"])
+def test_captured_speculative_steps_flag_each_replays_own_rows(check: str) -> None:
+    """Every replay of the captured worker step flags its own rows: check inline, beside the passes (with an exchange,
+    a declined one, or an attention-DP group's own rows); the peer rank flags the first request's second row."""
     hidden = torch.zeros(4, 8, device="cuda")
     spec_metadata = SpecMetadata(
         max_num_requests=2,
@@ -543,26 +545,53 @@ def test_captured_speculative_steps_flag_each_replays_own_rows() -> None:
         skip_verify_row_gather=True,
         runtime_tokens_per_gen_step=2,
     )
+    tp = check != "inline"
     attn_metadata = SimpleNamespace(
-        num_contexts=0, num_tokens=4, has_spec_dec_saved_state=False, mapping=Mapping()
+        num_contexts=0,
+        num_tokens=4,
+        has_spec_dec_saved_state=False,
+        mapping=Mapping(world_size=2, tp_size=2, enable_attention_dp=check == "beside_own_rows")
+        if tp
+        else Mapping(),
     )
     outputs = {
         "new_tokens": torch.zeros((2, 2), dtype=torch.int32, device="cuda"),
         "new_tokens_lens": torch.ones(2, dtype=torch.int32, device="cuda"),
     }
-    worker = _Worker(outputs)
+    main_stream = torch.cuda.Stream()
+
+    class _BusyWorker(_Worker):
+        def _forward_impl(self, *args: object, **kwargs: object) -> dict:
+            assert torch.cuda.current_stream() == main_stream
+            torch.cuda._sleep(1 << 20)
+            return self.outputs
+
+    worker = _BusyWorker(outputs)
+    peer = torch.tensor([False, True, False, False], device="cuda")
+
+    def exchange(flags: torch.Tensor) -> torch.Tensor | None:
+        return None if check == "beside_declined" else flags | peer
+
+    def allgather(flags: torch.Tensor, mapping: Mapping, dim: int) -> torch.Tensor:
+        assert check == "beside_declined" and torch.cuda.current_stream() == main_stream
+        return torch.cat((flags, peer), dim)
+
+    if tp:
+        worker.enable_nonfinite_flags_op(
+            None if check == "beside_own_rows" else exchange, beside_passes=True
+        )
 
     def step() -> None:
         worker(hidden_states=hidden, attn_metadata=attn_metadata, spec_metadata=spec_metadata)
 
-    side_stream = torch.cuda.Stream()
-    side_stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side_stream):
-        step()
-    torch.cuda.current_stream().wait_stream(side_stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        step()
+    main_stream.wait_stream(torch.cuda.current_stream())
+    with patch("tensorrt_llm._torch.distributed.ops.allgather", allgather):
+        with torch.cuda.stream(main_stream):
+            step()
+        torch.cuda.current_stream().wait_stream(main_stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=main_stream):
+            step()
 
     flags = []
     for bad_row in (1, 2):
@@ -570,7 +599,9 @@ def test_captured_speculative_steps_flag_each_replays_own_rows() -> None:
         hidden[bad_row, 0] = float("nan")
         graph.replay()
         flags.append(outputs[NONFINITE_REQUEST_FLAGS_KEY].tolist())
-    assert flags == [[True, False], [False, True]]
+    shared = tp and check != "beside_own_rows"
+    expected = [[True, False], [True, True]] if shared else [[True, False], [False, True]]
+    assert flags == expected
 
 
 @pytest.mark.parametrize("case", ["identity", "padded", "context_only", "ragged_mismatch"])

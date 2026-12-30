@@ -6,12 +6,17 @@ With bounded decoder replay, the layers from the replay boundary run only on the
 each prompt that ends in a pass, and every attention-DP rank runs them at the largest rank's rows.
 They stream every local expert's weights once per pass whatever the rows, and a pass in which no
 rank has final-window rows skips them. While every rank has at least one token budget of context
-work queued beyond the pass, a pass whose final windows all fit ``HOLD_MAX_ROWS`` holds them to the
+work queued beyond the pass, a pass whose final windows all fit the policy's ``max_rows``
+(``CtxDecoderHoldPolicy``, which the model may declare in its ``RuntimeHooks``) holds them to the
 next pass: each finishing chunk is cut back to the start of its final window (in chunk units), or
 its request is held whole; the freed budget goes to the next requests, no rank has decoder rows,
-and the held windows run with the next pass's own. A request is held at most once, and requests
-that need every context row are never held. Every rank plans its batch without allocating, and one
-small all-gather per pass gives all ranks the same decision. Scheduling only.
+and the held windows run with the next pass's own. A request is held at most ``max_times`` passes,
+and requests that need every context row are never held. Every rank plans its batch without
+allocating, and one small all-gather per pass gives all ranks the same decision. Scheduling only:
+no output length is read.
+
+Under forced chunking (branch snapshots), a hold the policy allows cuts in chunk units and moves no
+expected snapshot point to a later pass: snapshot points end the same chunks as without holds.
 """
 
 from __future__ import annotations
@@ -22,12 +27,13 @@ from typing import TYPE_CHECKING, Optional, Sequence
 from tensorrt_llm.logger import logger
 
 from ..ced_replay import requires_full_decoder_prefill
+from ..runtime_hooks import CtxDecoderHoldPolicy, runtime_hooks_of
 
 if TYPE_CHECKING:
     from .scheduler_v2 import KVCacheV2Scheduler
 
-# The largest rank's final-window rows a pass may hold; the next pass runs them with its own.
-HOLD_MAX_ROWS = 1536
+# The engine's bounds, for a model that declares none.
+DEFAULT_POLICY = CtxDecoderHoldPolicy()
 
 
 def window_rows(pos: int, chunk: int, prompt_len: int, window: int) -> int:
@@ -46,14 +52,24 @@ def hold_chunk(pos: int, chunk: int, prompt_len: int, window: int, unit: int) ->
     return min(cut, chunk) if cut >= unit else 0
 
 
-def holdable(req) -> bool:
-    """A request is held at most once, and never one that needs every context row or a remote
-    tail."""
+def holdable(req, max_times: int = 1) -> bool:
+    """A request is held at most ``max_times`` passes, and never one that needs every context row or
+    a remote tail."""
     return (
-        not req.py_ctx_decoder_held
+        req.py_ctx_decoder_holds < max_times
         and not requires_full_decoder_prefill(req)
         and req.py_csa2_remote_tail_mode is None
     )
+
+
+def forced_hold_keeps_snapshots(req, pos: int, chunk: int, window: int, unit: int) -> bool:
+    """Under forced chunking, whether holding the chunk ``[pos, pos + chunk)`` keeps every expected
+    snapshot point a chunk end (none inside ``[cut, prompt end)``, no in-step snapshot)."""
+    if isinstance(getattr(req, "py_midchunk_snapshot_alignment", None), int):
+        return False
+    prompt_len = int(req.prompt_len)
+    cut = pos + hold_chunk(pos, chunk, prompt_len, window, unit)
+    return not any(cut < int(point) < prompt_len for point in (req.expect_snapshot_points or ()))
 
 
 @dataclass
@@ -66,12 +82,16 @@ class ContextPassPlan:
     backlog: int = 0
 
 
-def hold_pass(gathered: Sequence[Sequence[int]], min_backlog: int) -> bool:
+def hold_pass(
+    gathered: Sequence[Sequence[int]],
+    min_backlog: int,
+    max_rows: int = DEFAULT_POLICY.max_rows,
+) -> bool:
     """Every rank's decision from the gathered ``(active, rows, holdable rows, backlog, ...)``."""
     rows = [int(row[1]) for row in gathered]
     return (
         all(int(row[0]) == 1 for row in gathered)
-        and 0 < max(rows) <= HOLD_MAX_ROWS
+        and 0 < max(rows) <= max_rows
         and all(int(row[2]) == int(row[1]) for row in gathered)
         and all(int(row[3]) >= min_backlog for row in gathered)
     )
@@ -82,11 +102,19 @@ class CtxDecoderBatcher:
     context server: the first pass in which a rank holds a request that is not context-only, or
     cannot hold at all, retires it on every rank."""
 
-    def __init__(self, executor, scheduler: "KVCacheV2Scheduler", window: int):
+    def __init__(
+        self,
+        executor,
+        scheduler: "KVCacheV2Scheduler",
+        window: int,
+        policy: CtxDecoderHoldPolicy = DEFAULT_POLICY,
+    ):
         self.executor = executor
         self.scheduler = scheduler
         self.window = window
+        self.policy = policy
         self.retired = False
+        scheduler.set_ctx_decoder_policy(policy)
 
     def before_schedule(self, active_requests, inflight_ids) -> None:
         if self.retired:
@@ -116,7 +144,7 @@ class CtxDecoderBatcher:
                 "decoder rows"
             )
             return
-        hold = hold_pass(gathered, self.scheduler.max_num_tokens or 0)
+        hold = hold_pass(gathered, self.scheduler.max_num_tokens or 0, self.policy.max_rows)
         self.scheduler.set_ctx_decoder_hold(self.window if hold else 0)
 
     def after_schedule(self) -> None:
@@ -147,16 +175,26 @@ def install_ctx_decoder_batch(executor) -> Optional[CtxDecoderBatcher]:
     final_window_draft = callable(supports_final_window) and supports_final_window(
         scheduler.kv_cache_manager
     )
+    policy = runtime_hooks_of(engine.model).ctx_decoder_hold or DEFAULT_POLICY
+    forced = scheduler.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
+    speculative = engine.spec_config is not None
     if not (
         executor.dist.tp_size > 1
         and executor.dist.pp_size == 1
         and scheduler.chunking_enabled
-        and scheduler.chunking_policy != ContextChunkingPolicy.FORCE_CHUNK
+        and (not forced or policy.forced_chunking)
         and getattr(model, "decoder_replay_split", None) is not None
         and isinstance(window, int)
         and window > 0
-        and (engine.spec_config is None or final_window_draft)
+        and (not speculative or final_window_draft)
     ):
         return None
-    logger.info(f"Context decoder-tail batching: holds up to {HOLD_MAX_ROWS} rows, window {window}")
-    return CtxDecoderBatcher(executor, scheduler, window)
+    mode = ", with speculative decoding" if speculative else ""
+    if forced:
+        mode += ", forced chunking (holds keep snapshot points)"
+    times = f", up to {policy.max_times} times per request" if policy.max_times > 1 else ""
+    logger.info(
+        f"Context decoder-tail batching: holds up to {policy.max_rows} rows, window {window}"
+        f"{mode}{times}"
+    )
+    return CtxDecoderBatcher(executor, scheduler, window, policy)

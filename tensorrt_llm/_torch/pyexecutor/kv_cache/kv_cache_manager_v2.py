@@ -273,6 +273,16 @@ _GUARD_PAGE_REQUEST_ID = CUDA_GRAPH_DUMMY_REQUEST_ID - _CUDA_GRAPH_DUMMY_RESERVE
 # Caches the manager holds for itself rather than for a request. Anything that
 # reasons about "no request is active" has to exclude these.
 _RESERVED_REQUEST_IDS = frozenset({_GUARD_PAGE_REQUEST_ID})
+# States of a done context-only request (its KV sent or its transfer failed, or the request complete): the only ones
+# whose close a context-only deferral (enable_deferred_close(context_only=True)) moves past the next forward launch.
+_DEFERRED_CONTEXT_CLOSE_STATES = frozenset(
+    state.value
+    for state in (
+        LlmRequestState.DISAGG_CONTEXT_COMPLETE,
+        LlmRequestState.DISAGG_TRANS_ERROR,
+        LlmRequestState.GENERATION_COMPLETE,
+    )
+)
 
 # Storage dtypes accepted as the history half of a mixed-precision KV cache.
 _MIXED_PRECISION_LOW_DTYPES = {"nvfp4": DataType.NVFP4}
@@ -3080,6 +3090,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # __init__ gives each instance its own queue.
     _defer_close_enabled: bool = False
     _deferred_closes: "deque[tuple[int, _KVCache]] | tuple[()]" = ()
+    # Which finished requests a deferred close covers (enable_deferred_close).
+    _defer_gen_close: bool = True
+    _defer_ctx_close: bool = False
     # Local layer id -> storage of the draft-owned layers a subclass appends
     # after the layers it describes itself (KimiK3HybridCacheManager).
     # Empty when ``layer_specs`` describes every layer.
@@ -9866,19 +9879,22 @@ class KVCacheManagerV2(BaseResourceManager):
         """Page priority callback for a context request's new cache; None keeps the default."""
         return None
 
-    def probe_context_reuse(self, req: LlmRequest) -> int | None:
+    def probe_context_reuse(self, req: LlmRequest, max_depth: int | None = None) -> int | None:
         """Reusable prefix depth for this pool, without claiming pages.
 
         The lookup includes this pool's prompt lookahead as evidence, and the core
         applies ``reuse_match_backoff`` in the same match. A paired caller takes
         the common usable depth. ``None``: nothing to probe -- reuse is off, or the
         request already holds a settled cache claim.
+
+        ``max_depth`` bounds the walk like a claim cap: the result equals the unbounded probe
+        below ``max_depth`` and is at most ``max_depth`` otherwise.
         """
         if not self.enable_block_reuse or req.py_request_id in self.kv_cache_map:
             return None
         return self.impl.probe_reuse(
             ReuseScope(lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt)),
-            self._context_reuse_tokens(req),
+            self._context_reuse_tokens(req, reuse_limit=max_depth),
         )
 
     def probe_connector_prefix(self, req: LlmRequest, num_computed_tokens: int) -> int | None:
@@ -13848,12 +13864,22 @@ class KVCacheManagerV2(BaseResourceManager):
 
             publish_donation_failure(planned, error)
 
-    def enable_deferred_close(self, enabled: bool) -> None:
-        """Turn the deferred close of finished generation-only requests on or off
-        (the overlap executor's switch). Turning it off runs any closes still pending."""
+    def enable_deferred_close(
+        self, enabled: bool, *, generation_only: bool = True, context_only: bool = False
+    ) -> None:
+        """Turn the deferred close of finished requests on or off: generation-only ones and, with
+        ``context_only``, context-only ones; turning it off runs any closes still pending."""
         if not enabled:
             self.flush_deferred_closes()
         self._defer_close_enabled = bool(enabled) and not self.is_draft
+        self._defer_gen_close = bool(generation_only)
+        self._defer_ctx_close = bool(context_only)
+        if self._defer_close_enabled and self._defer_ctx_close:
+            logger.info_once(
+                "KV cache manager V2: deferred KV cache close of finished context-only requests "
+                "(RuntimeHooks.defer_context_only_release)",
+                key="kvcm2_defer_ctx_close",
+            )
 
     def _defer_remove_kv_cache(self, request_id: int) -> bool:
         """`_remove_kv_cache` except for the close, which `flush_deferred_closes` runs later.
@@ -13869,6 +13895,10 @@ class KVCacheManagerV2(BaseResourceManager):
         self._early_freed_index_requests.discard(request_id)
         self.kv_cache_map.pop(request_id, None)
         kv_cache.discard_pending_stats()
+        # The per-id bookkeeping `_remove_kv_cache` does before its close.
+        self._mixed_precision_low_prefix_len.pop(request_id, None)
+        if self.num_locality_domains > 1:
+            self._locality_domain_load[kv_cache.locality_domain_id] -= 1
         if isinstance(self._deferred_closes, tuple):
             self._deferred_closes = deque()
         self._deferred_closes.append((request_id, kv_cache))
@@ -13955,10 +13985,18 @@ class KVCacheManagerV2(BaseResourceManager):
         self._disagg_receive_ready.pop(request.py_request_id, None)
         self._on_allocation_stream.discard(request.py_request_id)
         self._allocation_ready.pop(request.py_request_id, None)
-        # Dummies reuse request ids, so their closes stay immediate.
+        # Dummies reuse request ids, so their closes stay immediate; a context-only request defers only once
+        # done (sent, failed or complete), since a live request's released pages must return at once.
         if (
             self._defer_close_enabled
-            and request.is_generation_only_request
+            and (
+                (self._defer_gen_close and request.is_generation_only_request)
+                or (
+                    self._defer_ctx_close
+                    and request.is_context_only_request
+                    and request.state_value in _DEFERRED_CONTEXT_CLOSE_STATES
+                )
+            )
             and not pin_on_release
             and not request.is_dummy
             # Host history reservations back admission; keep their release with the close.

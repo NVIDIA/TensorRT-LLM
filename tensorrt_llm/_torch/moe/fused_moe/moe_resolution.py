@@ -70,7 +70,11 @@ from .impl_identity import (
 )
 from .interface import MoE
 from .marlin import MarlinCudaNvfp4Impl, MarlinCudaW4a16Nvfp4Impl
-from .mega_moe import DeepgemmCudaW4a8Mxfp4Mxfp8Impl, TrtllmCutedslMegaMoeNvfp4Impl
+from .mega_moe import (
+    DeepgemmCudaW4a8Mxfp4Mxfp8Impl,
+    TrtllmCutedslMegaMoeNvfp4Impl,
+    TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl,
+)
 from .moe_load_balancer import get_moe_load_balancer
 from .trtllm_gen import (
     TrtllmTrtllmGenBf16Impl,
@@ -113,6 +117,8 @@ IMPL_PRIORITY: Tuple[MoEImplClass, ...] = (
     FlashinferCutedslW4a16Nvfp4Impl,
     DeepgemmCudaW4a8Mxfp4Mxfp8Impl,  # ahead of plain CuteDSL / DeepGEMM: better perf when eligible
     TrtllmCutedslMegaMoeNvfp4Impl,
+    # SM107 MXFP4 weights; behind DeepGEMM's MXFP4 MegaMoE, so ``mega_moe`` keeps naming that one.
+    TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl,
     # Disjoint ``quant`` segments, so the order between them does not matter.
     TrtllmCutedslGroupedGemmNvfp4Impl,
     TrtllmCutedslGroupedGemmNvfp4PlusImpl,
@@ -181,7 +187,9 @@ BACKEND_FAMILY: Dict[str, FrozenSet[MoEImplClass]] = {
     ),
     "TRITON": frozenset({TritonFusedMoE}),
     "MEGAMOE_DEEPGEMM": frozenset({DeepgemmCudaW4a8Mxfp4Mxfp8Impl}),
-    "MEGAMOE_CUTEDSL": frozenset({TrtllmCutedslMegaMoeNvfp4Impl}),
+    "MEGAMOE_CUTEDSL": frozenset(
+        {TrtllmCutedslMegaMoeNvfp4Impl, TrtllmCutedslMegaMoeW4a8Mxfp4Mxfp8Impl}
+    ),
 }
 
 # Catch table drift at import time.

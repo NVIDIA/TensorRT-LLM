@@ -86,16 +86,18 @@ struct Csa2SparseContextParams
     int64_t outTokenStride{0};       //!< In elements; a multiple of 8.
     int64_t outHeadStride{0};        //!< In elements; a multiple of 8.
 
-    //! OutputMode::kFp8Block128: the o_a projection's input, the bytes inverseRopeFp8Quant writes from out. Per head
-    //! and 128-channel block an FP32 scale max(amax, 1e-12) / 448 and E4M3 values; the last 64 channels of a head are
-    //! rotated back in GPT-J pairs at the token's position first. Head h is head h % headsPerGroup of group
-    //! h / headsPerGroup.
+    //! OutputMode::kFp8Block128: the o_a projection's E4M3 input (inverseRopeFp8Quant of out, quantized from the FP32
+    //! output) with one FP32 scale max(amax, 1e-12) / 448 per head and 128-channel block. Head h is head
+    //! h % headsPerGroup of group h / headsPerGroup.
     void* fp8Out{nullptr};     //!< E4M3 [groups, numTokens, headsPerGroup * 512], unit channel stride, 32-B aligned.
     int64_t fp8GroupStride{0}; //!< In bytes; a multiple of 32.
     int64_t fp8TokenStride{0}; //!< In bytes; a multiple of 32.
-    float* fp8Scale{nullptr};  //!< FP32 [groups, headsPerGroup * 4, fp8ScaleRows], unit token stride.
+    //! FP32 [groups, headsPerGroup * 4, fp8ScaleRows] with unit token stride, or unit block stride (token-major
+    //! storage, written a token at a time).
+    float* fp8Scale{nullptr};
     int64_t fp8ScaleGroupStride{0};   //!< In elements.
     int64_t fp8ScaleBlockStride{0};   //!< In elements.
+    int64_t fp8ScaleTokenStride{1};   //!< In elements.
     int fp8ScaleRows{0};              //!< numTokens rounded up to 4; the rows past numTokens are zeroed.
     int headsPerGroup{0};
     void const* positions{nullptr};   //!< int32 or int64 [numTokens] RoPE positions.
@@ -110,6 +112,11 @@ struct Csa2SparseContextParams
 
 //! Whether this build carries the kernel for the current device (an SM100-family GPU with a matching image).
 bool isSupported();
+
+//! Sets the kernel's shared-memory attributes on the current device ahead of its first launch (a launch sets them
+//! once otherwise). Returns whether the four-slot KV ring is available: on SM107 it needs the oversized shared-memory
+//! mode, which the driver may refuse; launches then run three slots, which write the same bytes.
+bool prepare();
 
 //! Whether the SM103 exact-softmax Sparse MLA engine is available on the current device.
 bool isSm103EngineSupported();

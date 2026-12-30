@@ -28,6 +28,7 @@ class _StubRequest:
     py_prompt_embeds: Optional[object] = None
     lora_task_id: Optional[int] = None
     cache_salt: Optional[str] = None
+    py_conversation_params: Optional[object] = None
 
     def get_tokens_view(self, beam: int) -> np.ndarray:
         del beam
@@ -56,9 +57,10 @@ class _StubKVCacheManager:
         self.limit_by_req: Dict[int, int] = {}
         self.probe_calls = 0
 
-    def probe_context_reuse(self, req: _StubRequest) -> int:
+    def probe_context_reuse(self, req: _StubRequest, max_depth: Optional[int] = None) -> int:
         self.probe_calls += 1
-        return self.reusable_by_req.get(req.py_request_id, 0)
+        reusable = self.reusable_by_req.get(req.py_request_id, 0)
+        return reusable if max_depth is None else min(reusable, max_depth)
 
     def context_reuse_claim_limit(self, req: _StubRequest) -> Optional[int]:
         return self.limit_by_req.get(req.py_request_id)
@@ -104,7 +106,8 @@ def test_prefix_wait_planner_root_tail_and_binary_search_parity() -> None:
     counting.lookups = 0
     assert planner.plan([full]) == {21: None}
     assert counting.lookups == 2
-    assert mgr.probe_calls == 1
+    # A wait is decided by the walk capped at the shared prefix, then confirmed by the full walk.
+    assert mgr.probe_calls == 2
 
     # Partial prefix match above MIN_GAIN_BLOCKS: O(log B) lookups and exact wait decision.
     min_units = MIN_GAIN_BLOCKS // PREFIX_UNIT_BLOCKS
@@ -122,7 +125,7 @@ def test_prefix_wait_planner_root_tail_and_binary_search_parity() -> None:
             assert mgr.probe_calls == before_probes
         else:
             assert res == {cand.py_request_id: None}
-            assert mgr.probe_calls == before_probes + 1
+            assert mgr.probe_calls == before_probes + 2
 
 
 @pytest.mark.cpu_only

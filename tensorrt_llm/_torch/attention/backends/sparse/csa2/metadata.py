@@ -90,6 +90,14 @@ _SPLIT_ROW_MIN_REQUESTS = 4
 # CuTe block selection pays off above this many source rows, or from the FULL floor without publication.
 BLOCK_SELECT_SOURCE_MIN_ROWS = 64
 BLOCK_SELECT_FULL_MIN_ROWS = 256
+# SM107's FULL layers block-select from this many rows: there selection beats mask + Top-K + finalize below 256 too.
+BLOCK_SELECT_FULL_MIN_ROWS_SM107 = 180
+
+
+def _sm100_family_forms() -> bool:
+    """Whether this device takes the decode forms validated on SM100 / SM103 / SM107: row-bounded table copies, and
+    under attention TP the SWA slot refresh forked to a side stream."""
+    return is_blackwell_datacenter() or get_sm_version() == 107
 
 
 def _indexer_sm_version(device: torch.device | None) -> int:
@@ -111,13 +119,14 @@ def block_select_batch(
     backend = block_select_backend(rows, width, top_k, publish_k, device)
     if backend == "sm103":
         return True
+    sm = _indexer_sm_version(device)
+    full_min_rows = BLOCK_SELECT_FULL_MIN_ROWS_SM107 if sm == 107 else BLOCK_SELECT_FULL_MIN_ROWS
     if (
         backend is None
         or rows <= BLOCK_SELECT_SOURCE_MIN_ROWS
-        or (publish_k == 0 and rows < BLOCK_SELECT_FULL_MIN_ROWS)
+        or (publish_k == 0 and rows < full_min_rows)
     ):
         return False
-    sm = _indexer_sm_version(device)
     return is_blackwell_datacenter(sm) or sm == 107
 
 
@@ -479,6 +488,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     _csa2_swa_fork: tuple | None = None
     # A decode forward's SWA slot refresh launches at its first CSA2 layer's start.
     _csa2_swa_fork_armed: bool = False
+    # The stream a captured step's next live-endpoint refresh runs on (``fork_live_endpoint_refresh``).
+    _csa2_live_fork_stream: torch.cuda.Stream | None = None
+    # That refresh's done event, until the model takes it (``take_live_endpoint_fork``).
+    _csa2_live_fork: torch.cuda.Event | None = None
     # Set by ``_allocate``: (the allocation, the extra pool's first 512-element row) when both staging
     # pools are one bank for the ``gen_fmha`` core.
     gen_fmha_bank: tuple[torch.Tensor, int] | None = None
@@ -2381,8 +2394,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         tracked: PageTableBounds, targets, lives, rows: int
     ) -> np.ndarray | None:
         """Per row, the columns a copy of ``lives``-bounded sources into ``targets`` must cover (both
-        sides hold BAD_PAGE_INDEX past them); None when a side is unknown or off SM100/SM103."""
-        if not is_blackwell_datacenter():
+        sides hold BAD_PAGE_INDEX past them); None when a side is unknown or off SM100/SM103/SM107."""
+        if not _sm100_family_forms():
             return None
         bound = np.zeros(rows, dtype=np.int64)
         for target, live in zip(targets, lives):
@@ -2457,15 +2470,19 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     width = min(max_columns, int(bounds.max(initial=0)))
                     if dirty is not None:
                         bounds = np.concatenate((dirty.astype(np.int32), bounds))
-                    columns = self._get_csa2_buffer(
-                        "steady_table_copy_columns", (capacity,), torch.int32
-                    )[: len(bounds)]
                     site = device_copy.CopySite.CSA2_STEADY_TABLE_COLUMNS
-                    device_copy.copy(
-                        site, columns, torch.from_numpy(bounds), snapshot=maybe_pin_memory
-                    )
-                    if device_copy.CHECK_MODE:
-                        device_copy.expect_landed(site, columns)
+                    if writes is not None:
+                        # Row serials: the incremental page-table forms, whose uploads leave the stream.
+                        columns = manager.upload_for_next_launch(torch.from_numpy(bounds), site)
+                    else:
+                        columns = self._get_csa2_buffer(
+                            "steady_table_copy_columns", (capacity,), torch.int32
+                        )[: len(bounds)]
+                        device_copy.copy(
+                            site, columns, torch.from_numpy(bounds), snapshot=maybe_pin_memory
+                        )
+                        if device_copy.CHECK_MODE:
+                            device_copy.expect_landed(site, columns)
                     if dirty is not None:
                         indices, columns = columns[: len(dirty)], columns[len(dirty) :]
                 kernel.copy_tables_(
@@ -3543,7 +3560,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """Launch a captured attention-TP decode forward's SWA slot refresh on a side stream after
         the model stream's work so far; the model stream's first ``_ensure_swa_slots`` joins it."""
         from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
-        from tensorrt_llm._utils import is_blackwell_datacenter
 
         from . import kernel
 
@@ -3552,7 +3568,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             positions is None
             or not positions.is_cuda
             or (self.mapping is not None and self.mapping.enable_attention_dp)
-            or not is_blackwell_datacenter()
+            or not _sm100_family_forms()
         ):
             return
         side = csa2_side_stream(positions.device, SWA_REFRESH_STREAM)
@@ -3589,6 +3605,18 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 torch.cuda.current_stream().wait_event(fork[0])
             self._csa2_swa_fork = None
 
+    def fork_live_endpoint_refresh(self, stream: torch.cuda.Stream) -> None:
+        """Run a captured step's next live-endpoint refresh (query positions, owner slots) on ``stream``, after the
+        current stream's work so far; every reader of its outputs joins ``take_live_endpoint_fork()`` first."""
+        self._csa2_live_fork_stream = stream
+        self._csa2_live_fork = None
+
+    def take_live_endpoint_fork(self) -> torch.cuda.Event | None:
+        """The done event of the forked live-endpoint refresh, once (None when it ran on the current stream)."""
+        done = self._csa2_live_fork
+        self._csa2_live_fork_stream = self._csa2_live_fork = None
+        return done
+
     def on_update_kv_lens(self) -> None:
         """Refresh query/cache addresses after device-side acceptance correction.
 
@@ -3606,6 +3634,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """Recompute positions and owner slots; SWA slots follow in the next forward."""
         from . import kernel
 
+        side, self._csa2_live_fork_stream = self._csa2_live_fork_stream, None
         self._csa2_swa_resolved = False
         if self._csa2_pending_owner_tables is not None:
             # Deferred owner slots resolve from the live ends too.
@@ -3618,13 +3647,24 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             and kernel.dsl_available()
             and self._csa2_owner_descriptors is not None
         ):
-            kernel.refresh_owner_slots(
-                self.kv_lens_cuda,
-                self._csa2_query_lengths,
-                self._csa2_query_base,
-                *self._csa2_owner_descriptors,
-                positions=(self.csa2_positions, self.csa2_token_requests, self._csa2_query_offsets),
-            )
+            fork = side is not None and torch.cuda.is_current_stream_capturing()
+            if fork:
+                side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side) if fork else nullcontext():
+                kernel.refresh_owner_slots(
+                    self.kv_lens_cuda,
+                    self._csa2_query_lengths,
+                    self._csa2_query_base,
+                    *self._csa2_owner_descriptors,
+                    positions=(
+                        self.csa2_positions,
+                        self.csa2_token_requests,
+                        self._csa2_query_offsets,
+                    ),
+                )
+            if fork:
+                self._csa2_live_fork = torch.cuda.Event()
+                self._csa2_live_fork.record(side)
             return
         _, _, positions = self._refresh_query_positions(
             self.kv_lens_cuda,
@@ -4530,8 +4570,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """
         if min(request_capacity, query_capacity, max_positions, topk, num_sms, num_owners) < 0:
             raise ValueError("CSA2 workspace capacities must be nonnegative")
-        from tensorrt_llm._utils import is_blackwell_datacenter
-
         pages_per_request = max(1, (max_positions + 63) // 64)
         # Per query: int32 block table (and with attention TP on SM100/SM103 its masked-page copy
         # for DeepGEMM) and one validity byte per page, context and visible lengths, the split-row

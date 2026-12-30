@@ -9,9 +9,9 @@ register footprint that fits ``CTAS_PER_SM`` CTAs per SM.
 (8 rows) of local expert ``e`` (``mx``: no ``scale``). Operands and routing tables are the trtllm-gen MoE runner's
 buffers (``moe_lowm_fc2``): ``w2`` rows shuffled in 32-row blocks with 128x4 scales, the FC1 output with 8x4 scales.
 
-Bit-exactness: the cubin's MMA (``tcgen05.mma.kind::mxf4nvf4.block_scale.scale_vec::4X``, M 128, N 8, K 64; ``mx``:
-``kind::mxf8f6f4``, K 32) in its K order, the +0 of the cubin's zero-filled K tail where the kernel has none of its own,
-one FP32 ``mul.rn`` by ``scale[e]`` and ``cvt.rn.satfinite.bf16x2.f32``.
+Bit-exactness: the cubin's MMA (``tcgen05.mma.kind::mxf4nvf4.block_scale.scale_vec::4X``, M 128, N 8, K 64; SM107's
+NVFP4 cubins: K 128, ``mma_k``; ``mx``: ``kind::mxf8f6f4``, K 32) in its K order, the +0 of the cubin's zero-filled K
+tail where the kernel has none of its own, one FP32 ``mul.rn`` by ``scale[e]`` and ``cvt.rn.satfinite.bf16x2.f32``.
 
 Work: a persistent grid walks the (m tile, token tile) pairs. Warp 0 streams weights by TMA before the PDL wait, warp 1
 activations after it, warp 2 issues the MMAs into two TMEM accumulators, warp 3 L2-prefetches later tiles' weights and
@@ -119,9 +119,19 @@ def _scale_pack_bf16x2_tail(lo, hi, s) -> Int32:
     )
 
 
+def _append_mn_broadcast_mode(smem_layout: cute.Layout) -> cute.Layout:
+    """``(MMA, MMA_MN, MMA_K, STAGE)`` scale layout with a stride-0 MN mode of 4 appended to its atom."""
+    mn = cute.append(cute.get(smem_layout, mode=[0, 0]), cute.make_layout((4), stride=(0)))
+    layout = cute.append(cute.group_modes(mn, 0), cute.get(smem_layout, mode=[0, 1]))
+    layout = cute.append(cute.group_modes(layout, 0), cute.get(smem_layout, mode=[1]))
+    layout = cute.append(layout, cute.get(smem_layout, mode=[2]))
+    return cute.append(layout, cute.get(smem_layout, mode=[3]))
+
+
 class MoeLowMFc2:
     """Routed NVFP4 (``mx``: MXFP4 x MXFP8) FC2, tile 128 (hidden) x 8 (rows) x ``tile_k``, with the cubins'
-    block-scaled MMAs (M128 N8 K64; ``mx``: K32) in their K order, ``num_stages`` K stages per CTA."""
+    block-scaled MMAs (M128 N8 K64, ``mma_k`` 128 on SM107; ``mx``: K32) in their K order, ``num_stages`` K stages
+    per CTA."""
 
     def __init__(
         self,
@@ -131,11 +141,13 @@ class MoeLowMFc2:
         zero_tail: bool,
         num_stages: int,
         use_pdl: bool = True,
+        mma_k: int = 0,
     ):
         self.mx = mx
         self.tile_k = MX_TILE_K if mx else TILE_K
         self.sf_vec = MX_SF_VEC if mx else SF_VEC
         self.use_pdl = use_pdl
+        self.mma_k = mma_k  # 0: the SM100 helper's instruction K
         self.k_tiles = k_tiles
         self.k_groups = k_groups  # 4-scale groups per activation row (I / (4 sf_vec))
         self.zero_tail = zero_tail
@@ -153,17 +165,40 @@ class MoeLowMFc2:
         mt = t % m_tiles
         return y, mt
 
-    def _setup_attributes(self):
-        self.tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
+    def _blockscaled_mma(self, cta_group, tile_mn):
+        """Block-scaled tiled MMA: the SM107 instruction of K ``mma_k`` when set, else SM100's."""
+        if self.mma_k:
+            import cutlass.utils.rubin_helpers as sm107_utils
+
+            return sm107_utils.make_blockscaled_trivial_tiled_mma(
+                self.a_dtype,
+                self.b_dtype,
+                self.a_major_mode,
+                self.b_major_mode,
+                self.sf_dtype,
+                self.sf_vec,
+                cta_group,
+                (*tile_mn, self.mma_k),
+            )
+        return sm100_utils.make_blockscaled_trivial_tiled_mma(
             self.a_dtype,
             self.b_dtype,
             self.a_major_mode,
             self.b_major_mode,
             self.sf_dtype,
             self.sf_vec,
-            self.cta_group,
-            (TILE_M, TILE_N),
+            cta_group,
+            tile_mn,
         )
+
+    def _sf_tmem_tiler(self, tiled_mma):
+        """Tiler of the scales' TMEM layouts: a K128 MMA's take the whole K tile, as its staged scales do."""
+        if self.mma_k:
+            return (TILE_M, TILE_N, self.tile_k)
+        return tiled_mma.shape_mnk
+
+    def _setup_attributes(self):
+        self.tiled_mma = self._blockscaled_mma(self.cta_group, (TILE_M, TILE_N))
         mma_inst_k = cute.size(self.tiled_mma.shape_mnk, mode=[2])
         self.mma_inst_tile_k = self.tile_k // mma_inst_k
         self.num_sfa_tmem_cols = (TILE_M // 32) * self.mma_inst_tile_k
@@ -187,19 +222,37 @@ class MoeLowMFc2:
             self.tiled_mma, tiler, self.sf_vec, self.num_stages
         )
         self.mma_tiler_sfb = (TILE_M, self.sfb_n, self.tile_k)
-        self.tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.a_dtype,
-            self.b_dtype,
-            self.a_major_mode,
-            self.b_major_mode,
-            self.sf_dtype,
-            self.sf_vec,
-            tcgen05.CtaGroup.ONE,
-            (TILE_M, self.sfb_n),
-        )
+        self.tiled_mma_sfb = self._blockscaled_mma(tcgen05.CtaGroup.ONE, (TILE_M, self.sfb_n))
         self.sfb_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
             self.tiled_mma_sfb, self.mma_tiler_sfb, self.sf_vec, self.num_stages
         )
+        if self.mma_k:
+            # The scale columns of a K128 MMA: sized from the TMEM layouts (32-bit columns).
+            for name, make, smem in (
+                (
+                    "num_sfa_tmem_cols",
+                    blockscaled_utils.make_tmem_layout_sfa,
+                    self.sfa_smem_layout_staged,
+                ),
+                (
+                    "num_sfb_tmem_cols",
+                    blockscaled_utils.make_tmem_layout_sfb,
+                    self.sfb_smem_layout_staged,
+                ),
+            ):
+                layout = make(
+                    self.tiled_mma,
+                    self._sf_tmem_tiler(self.tiled_mma),
+                    self.sf_vec,
+                    cute.slice_(smem, (None, None, None, 0)),
+                )
+                cols = cute.cosize(cute.recast_layout(32, self.sf_dtype.width, layout)) & 0xFFFF
+                setattr(self, name, cols)
+            total = NUM_ACC * TILE_N + self.num_sfa_tmem_cols + self.num_sfb_tmem_cols
+            cols = 32
+            while cols < total:
+                cols *= 2
+            self.num_tmem_cols = cols
 
     @cute.jit
     def __call__(
@@ -689,6 +742,23 @@ class MoeLowMFc2:
                         cute.arch.mbarrier_arrive(ab_full + st.index)
                     st.advance()
 
+    def _s2t(self, sSF: cute.Tensor, tSF: cute.Tensor):
+        """``s2t_copy`` of the block scales, whose K128 source also takes the MN broadcast mode of its TMEM side."""
+        if not self.mma_k:
+            return s2t_copy(sSF, tSF, self.cta_group, self.sf_dtype)
+        tCsSF_compact = cute.filter_zeros(sSF)
+        tCtSF_compact = cute.filter_zeros(tSF)
+        copy_atom_s2t = cute.make_copy_atom(tcgen05.Cp4x32x128bOp(self.cta_group), self.sf_dtype)
+        tiled_copy_s2t = tcgen05.make_s2t_copy(copy_atom_s2t, tCtSF_compact)
+        thr_copy_s2t = tiled_copy_s2t.get_slice(0)
+        tCsSF_compact = cute.make_tensor(
+            tCsSF_compact.iterator, _append_mn_broadcast_mode(tCsSF_compact.layout)
+        )
+        tCsSF_compact_s2t_ = thr_copy_s2t.partition_S(tCsSF_compact)
+        tCsSF_compact_s2t = tcgen05.get_s2t_smem_desc_tensor(tiled_copy_s2t, tCsSF_compact_s2t_)
+        tCtSF_compact_s2t = thr_copy_s2t.partition_D(tCtSF_compact)
+        return tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t
+
     @cute.jit
     def mma(
         self,
@@ -721,13 +791,13 @@ class MoeLowMFc2:
         sfb_col = sfa_col + self.num_sfa_tmem_cols
         tCtSFA_layout = blockscaled_utils.make_tmem_layout_sfa(
             tiled_mma,
-            tiled_mma.shape_mnk,
+            self._sf_tmem_tiler(tiled_mma),
             self.sf_vec,
             cute.slice_(sfa_smem_layout_staged, (None, None, None, 0)),
         )
         tCtSFB_layout = blockscaled_utils.make_tmem_layout_sfb(
             tiled_mma,
-            tiled_mma.shape_mnk,
+            self._sf_tmem_tiler(tiled_mma),
             self.sf_vec,
             cute.slice_(sfb_smem_layout_staged, (None, None, None, 0)),
         )
@@ -737,8 +807,8 @@ class MoeLowMFc2:
         tCtSFB = cute.make_tensor(
             cute.recast_ptr(tmem_ptr + sfb_col, dtype=self.sf_dtype), tCtSFB_layout
         )
-        copy_sfa, tCsSFA_s2t, tCtSFA_s2t = s2t_copy(sSFA, tCtSFA, self.cta_group, self.sf_dtype)
-        copy_sfb, tCsSFB_s2t, tCtSFB_s2t = s2t_copy(sSFB, tCtSFB, self.cta_group, self.sf_dtype)
+        copy_sfa, tCsSFA_s2t, tCtSFA_s2t = self._s2t(sSFA, tCtSFA)
+        copy_sfb, tCsSFB_s2t, tCtSFB_s2t = self._s2t(sSFB, tCtSFB)
         num_kphases = cute.size(tCrA, mode=[2])
         ab_st = make_pipeline_state(PipelineUserType.Consumer, self.num_stages)
         acc_st = make_pipeline_state(PipelineUserType.Producer, NUM_ACC)
@@ -902,8 +972,10 @@ def moe_lowm_fc2(
     cubin_k_tile: Optional[int] = None,
     mx: bool = False,
     k_valid: Optional[int] = None,
+    mma_k: int = 0,
 ) -> torch.Tensor:
-    """FC2 of the trtllm-gen MoE path, bit for bit the FC2 cubin of tile K ``cubin_k_tile`` (None: the kernel's).
+    """FC2 of the trtllm-gen MoE path, bit for bit the FC2 cubin of tile K ``cubin_k_tile`` (None: the kernel's)
+    and MMA K ``mma_k`` (0: the SM100 one).
     ``act`` [rows, I/2] uint8 (E2M1 x2; ``mx``: [rows, I] E4M3), ``act_sf`` 8x4 E4M3 (``mx``: UE8M0) scales (uint8),
     ``w2`` [E, H, I/2] uint8, ``w2_sf`` [E, H, I/16] (``mx``: I/32) 128x4 scales, ``scale`` [E] fp32 (``mx``: None),
     tables int32 (``cta_batch`` / ``cta_limit`` per token tile, ``num_non_exiting`` [1]), ``out`` [padded rows, H] bf16
@@ -952,7 +1024,7 @@ def moe_lowm_fc2(
     problem = (Int32(h), Int32(k), Int32(e), Int32(rows), Int32(k_valid))
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     use_pdl = get_env_enable_pdl()
-    key = (mx, k, k_tiles, zero_tail, use_pdl)
+    key = (mx, k, k_tiles, zero_tail, use_pdl, mma_k)
     fn = _COMPILED.get(key)
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
@@ -964,6 +1036,7 @@ def moe_lowm_fc2(
             zero_tail,
             MX_NUM_STAGES if mx else NUM_STAGES,
             use_pdl,
+            mma_k,
         )
         fn = cute.compile(kern, *ptrs, *addrs, problem, Int32(grid_ctas), stream)
         _COMPILED[key] = fn

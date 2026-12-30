@@ -13,7 +13,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, ReusePolicy
 
 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from ..modules.multi_stream_utils import private_stream
+from ..modules.multi_stream_utils import do_multi_stream, private_stream
 from ..pyexecutor import device_copy
 from .dspark import DSparkSpecMetadata, DSv4DSparkWorker
 
@@ -115,6 +115,44 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             and not self.mapping.enable_attention_dp
             and draft_model.dspark_model._tp_attention_ready
         )
+
+    def before_verify_head(self, attn_metadata, spec_metadata) -> None:
+        """Under attention DP, project every verified row for the draft's back-fill on a side stream
+        beside the verify head; the draft step takes the result (``_take_prep_fork``)."""
+        if (
+            self._context_kv_only
+            or not self._prep_fork_model
+            or not do_multi_stream()
+            or attn_metadata.num_contexts != 0
+        ):
+            return
+        draft_model = self._prep_fork_model[0]
+        num_gens = spec_metadata.num_generations
+        width = spec_metadata.runtime_draft_len + 1
+        if (
+            num_gens == 0
+            or width != self.max_draft_len + 1
+            or attn_metadata.num_tokens != num_gens * width
+            or spec_metadata.is_ragged_verify
+            or spec_metadata.request_ids is None
+            or len(spec_metadata.request_ids) != num_gens
+        ):
+            return
+        num_tokens = num_gens * width
+        captured = spec_metadata.get_hidden_states(num_tokens)
+        if captured is None or not draft_model.forks_backfill_dp(captured, self._draft_kv_buffers):
+            return
+        self._join_prep_fork()
+        side = private_stream(captured.device.index, "dspark_prep_fork")
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            rows = torch.arange(num_tokens, device=captured.device).view(num_gens, width)
+            main_x, kv = draft_model.project_backfill_rows(
+                captured, rows, all_rows=self._can_backfill_main_kv(draft_model)
+            )
+            done = torch.cuda.Event()
+            done.record(side)
+        self._prep_fork = (spec_metadata, num_gens, width, main_x, kv, done)
 
     def prepare_managed_draft_cache(
         self,
@@ -647,6 +685,13 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
                     else:
                         self._private_context_history.pop(rid, None)
             first = last
+
+    def _context_draft_cache(self, rows: torch.Tensor) -> dict:
+        return {
+            "kv_pages": self._draft_kv_buffers,
+            "block_tables": self._draft_block_tables.index_select(0, rows),
+            "capacities": self._draft_capacities.index_select(0, rows),
+        }
 
     def _follow_target_step(
         self,

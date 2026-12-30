@@ -12,8 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""DSpark draft prep under TP: the forked back-fill projection on its own all-reduce workspace equals
-the inline one."""
+"""DSpark draft prep: the forked back-fill projection equals the inline one, under TP on its own all-reduce
+workspace and under attention DP (no collective) beside the verify head."""
 
 import os
 import pickle
@@ -35,7 +35,11 @@ from tensorrt_llm._torch.distributed import (
     AllReduceParams,
     AllReduceStrategy,
 )
-from tensorrt_llm._torch.models.modeling_dspark import DSv4DSparkDraftModel, _private_allreduce
+from tensorrt_llm._torch.models.modeling_dspark import (
+    DSv4DSparkDraftModel,
+    _mxfp8_weight,
+    _private_allreduce,
+)
 from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm._torch.nccl_window_graph import nccl_window_graph_capture
@@ -106,17 +110,21 @@ def _check(rank: int, tp_size: int, strategy: str) -> None:
 
     captured = torch.randn(40, CAPTURES * HIDDEN, generator=gen, device="cuda").bfloat16()
     rows = torch.arange(12, device="cuda").view(2, 6)
+    # one request: its back-fill rows take two tiles on SM107
+    one = torch.arange(6, device="cuda").view(1, 6)
     same_kernel = shared.mnnvl_allreduce is not None
 
-    def inline(all_rows=False):
-        main_x = model.project_captured_rows(captured, rows)
-        width = 6 if all_rows else 5
-        kv = mxfp8_lowm_linear(main_x[:, :width].reshape(2 * width, -1), *model._backfill_wkv_fp8)
+    def inline(all_rows=False, req_rows=rows):
+        main_x = model.project_captured_rows(captured, req_rows)
+        gens, width = req_rows.shape[0], 6 if all_rows else 5
+        kv = mxfp8_lowm_linear(
+            main_x[:, :width].reshape(gens * width, -1), *model._backfill_wkv_fp8
+        )
         assert isinstance(kv, torch.Tensor)
-        return main_x, kv.view(2, width, -1)
+        return main_x, kv.view(gens, width, -1)
 
-    def matches_inline(forked, all_rows=False):
-        want = inline(all_rows)
+    def matches_inline(forked, all_rows=False, req_rows=rows):
+        want = inline(all_rows, req_rows)
         if same_kernel:
             return all(torch.equal(a, b) for a, b in zip(forked, want))
         return all(error(a, b) < 1e-2 for a, b in zip(forked, want))
@@ -129,6 +137,7 @@ def _check(rank: int, tp_size: int, strategy: str) -> None:
             matches_inline(model.project_backfill_rows(captured, rows, all_rows=all_rows), all_rows)
             for all_rows in (False, True)
         ]
+        results.append(matches_inline(model.project_backfill_rows(captured, one), req_rows=one))
     side = torch.cuda.Stream()
     other = torch.randn(6, HIDDEN, generator=gen, device="cuda").bfloat16()
     params = AllReduceParams(
@@ -192,3 +201,64 @@ def test_forked_backfill_projection_matches_inline(mpi_pool_executor, strategy):
     results = mpi_pool_executor.map(_run, *zip(*[(tp_size, strategy)] * tp_size))
     for result in results:
         assert result is True
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() not in (100, 103, 107),
+    reason="needs an SM100, SM103 or SM107 GPU",
+)
+@pytest.mark.parametrize("gens, width", [(51, 5), (255, 4)])
+@torch.inference_mode()
+def test_attention_dp_forked_backfill_matches_the_draft_step(gens, width):
+    """Attention DP: the back-fill projection forked on a side stream (eager and CUDA-graph replay on
+    new captures) is the draft step's own bonus row and intermediate-row KV, bit for bit."""
+    gen = torch.Generator(device="cuda").manual_seed(gens)
+    main_proj, main_scale = _fp8(gen, HIDDEN, CAPTURES * HIDDEN)
+    model = DSv4DSparkDraftModel.__new__(DSv4DSparkDraftModel)
+    nn.Module.__init__(model)
+    stage0 = nn.Module()
+    stage0.main_norm = RMSNorm(hidden_size=HIDDEN, eps=1e-6, dtype=torch.bfloat16)
+    stage0.main_norm.weight.copy_(
+        1 + 0.1 * torch.randn(HIDDEN, generator=gen, device="cuda").bfloat16()
+    )
+    model.mtp_layers = nn.ModuleList([stage0]).cuda()
+    model._main_proj_mxfp8 = _mxfp8_weight(main_proj, main_scale, 32)
+    assert model._main_proj_mxfp8 is not None and model._main_proj_shard is None
+    model._backfill_wkv_weight = (
+        torch.randn(KV, HIDDEN, generator=gen, device="cuda") * 0.02
+    ).bfloat16()
+
+    captured = torch.empty(gens * width, CAPTURES * HIDDEN, device="cuda", dtype=torch.bfloat16)
+    rows = torch.arange(gens * width, device="cuda").view(gens, width)
+    accepted = torch.randint(0, width, (gens,), generator=gen, device="cuda")
+    main_rows = torch.arange(gens, device="cuda") * width + accepted
+    row_index = torch.cat((rows[:, : width - 1], main_rows.unsqueeze(1)), dim=1)
+
+    def draft_step():
+        projected = model.project_captured_rows(captured, row_index)
+        return projected[:, width - 1], model._project_backfill_kv(projected[:, : width - 1])
+
+    side = torch.cuda.Stream()
+
+    def forked():
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            main_x, kv = model.project_backfill_rows(captured, rows)
+        torch.cuda.current_stream().wait_stream(side)
+        return main_x.flatten(0, 1).index_select(0, main_rows), kv
+
+    def new_captures():
+        captured.copy_(torch.randn(captured.shape, generator=gen, device="cuda").bfloat16())
+
+    new_captures()
+    eager = forked()
+    assert all(torch.equal(a, b) for a, b in zip(eager, draft_step()))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = forked()
+    for _ in range(2):
+        new_captures()
+        graph.replay()
+        want = draft_step()
+        torch.cuda.synchronize()
+        assert all(torch.equal(a, b) for a, b in zip(replayed, want))

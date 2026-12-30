@@ -1653,6 +1653,82 @@ def test_live_endpoint_refreshes_query_slots_and_compressed_groups(
     )
 
 
+@skip_pre_blackwell
+@pytest.mark.parametrize("ratio", [1, 2])
+@torch.inference_mode()
+def test_live_endpoint_refresh_forked_under_capture(monkeypatch, ratio):
+    """A captured step's live-endpoint refresh run on a side stream (`fork_live_endpoint_refresh`) writes, replay after
+    replay, the positions, write slots and compressed groups the refresh on the capturing stream writes."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import kernel
+
+    if not kernel.dsl_available():
+        pytest.skip("the one-launch refresh is the CuTe DSL kernel")
+    monkeypatch.setattr(TrtllmAttentionMetadata, "on_update_kv_lens", lambda self: None)
+    width, base = 6, 4000
+    i32 = dict(dtype=torch.int32, device="cuda")
+
+    def build():
+        metadata = CSA2TrtllmMetadata.__new__(CSA2TrtllmMetadata)
+        metadata._csa2_ready_for_kv_update = True
+        metadata.is_cuda_graph = True
+        metadata.kv_cache_manager = SimpleNamespace(
+            tokens_per_block=128, layout=SimpleNamespace(window_size=128, compress_ratios=(ratio,))
+        )
+        metadata._csa2_query_lengths = torch.tensor([width], **i32)
+        metadata._csa2_query_base = torch.tensor([base], **i32)
+        metadata._csa2_query_offsets = torch.arange(width, **i32)
+        metadata.kv_lens_cuda = torch.tensor([base + width], **i32)
+        metadata.csa2_token_requests = torch.zeros(width, dtype=torch.int64, device="cuda")
+        metadata.csa2_positions = torch.empty(width, **i32)
+        metadata._csa2_source_geometry = {
+            0: (torch.tensor([base], **i32), torch.tensor([width], **i32))
+        }
+        metadata.csa2_main_write_slots = {0: torch.empty(width, dtype=torch.int64, device="cuda")}
+        metadata._csa2_compressed_positions = {0: torch.empty(width, **i32)}
+        metadata.csa2_global_page_sizes = {0: 128 // ratio}
+        metadata.csa2_global_page_tables = {0: torch.arange(64, **i32).flip(0).view(1, 64)}
+        metadata._csa2_compression = {}
+        if ratio == 2:
+            none = torch.empty(0, **i32)
+            metadata._csa2_compression[0] = CSA2CompressionBatch(
+                none, none, none, none, torch.empty(1, **i32), torch.empty(1, **i32),
+                torch.tensor([0, width], **i32), torch.empty(2, **i32), width, 64, width,
+            )  # fmt: skip
+        metadata._csa2_buffers = {}  # prepare's buffer bank, which exists before it builds descriptors
+        metadata._csa2_owner_descriptors = metadata._owner_slot_descriptors()
+        return metadata
+
+    def outputs(metadata):
+        out = [
+            metadata.csa2_positions,
+            metadata.csa2_main_write_slots[0],
+            metadata._csa2_compressed_positions[0],
+        ]
+        batch = metadata._csa2_compression.get(0)
+        if batch is not None:
+            out += [batch.start_positions, batch.kv_lengths, batch.cu_compressed_lengths]
+        return torch.cat([t.long() for t in out])
+
+    plain, forked = build(), build()
+    plain.on_update_kv_lens()  # the refresh compiles outside the capture, as the engine's warm-up runs it
+    forked.on_update_kv_lens()
+    torch.cuda.synchronize()
+    side = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        forked.fork_live_endpoint_refresh(side)
+        forked.on_update_kv_lens()
+        done = forked.take_live_endpoint_fork()
+        torch.cuda.current_stream().wait_event(done)  # the reader joins the refresh first
+        got = outputs(forked)
+    for accepted in (0, 1, 3, 5):  # the KV end after each acceptance correction
+        for metadata in (plain, forked):
+            metadata.kv_lens_cuda.fill_(base + 1 + accepted)
+        graph.replay()
+        plain.on_update_kv_lens()
+        assert torch.equal(got, outputs(plain))
+
+
 def test_paged_owner_mapping_and_request_reordering():
     pages = _page_metadata(
         torch.tensor([[2, 0], [1, -1]], dtype=torch.int32), torch.tensor([1, 0]), 2, 4

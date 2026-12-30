@@ -40,8 +40,8 @@ pytestmark = [
     pytest.mark.skipif(
         not torch.cuda.is_available()
         or torch.cuda.device_count() < 4
-        or torch.cuda.get_device_capability() != (10, 3),
-        reason="needs 4 SM103 GPUs",
+        or torch.cuda.get_device_capability() not in ((10, 3), (10, 7)),
+        reason="needs 4 SM103 or SM107 GPUs",
     ),
 ]
 

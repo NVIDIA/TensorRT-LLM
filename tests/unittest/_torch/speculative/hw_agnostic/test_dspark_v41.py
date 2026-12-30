@@ -38,6 +38,7 @@ from tensorrt_llm._torch.speculative.dspark import DSv4DSparkWorker
 from tensorrt_llm._torch.speculative.group_sharded_draft_head import GroupShardedDraftHead
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.speculative.utils import _build_spec_metadata
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -262,9 +263,11 @@ def test_paged_warmup_prepares_only_the_tp_pdl_variant(monkeypatch, arch):
     from contextlib import nullcontext
 
     from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as op
+    from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
 
     cache = {}
-    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    # the import-time PDL switch the launch reads
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(op, "_get_dspark_arch_str", lambda: arch)
@@ -279,9 +282,10 @@ def test_paged_warmup_prepares_only_the_tp_pdl_variant(monkeypatch, arch):
 
     op.warmup_paged_dspark(torch.device("cuda", 0), 256, 1, 1e-6, 5, {16, 128}, tp_heads={16})
 
-    expected = {(5, heads, 256, arch, False) for heads in (16, 128)}
-    if arch != "sm_107":
-        expected.add((5, 16, 256, arch, True))
+    # keys (block, heads, page, arch, pdl, fold_draft): SM107 folds the draft keys into one softmax pass
+    fold = arch == "sm_107"
+    expected = {(5, heads, 256, arch, False, fold) for heads in (16, 128)}
+    expected.add((5, 16, 256, arch, True, fold))
     assert set(cache) == expected
 
 
@@ -347,6 +351,40 @@ def test_v41_remap_keeps_all_stages_and_maps_markov_factors():
         remapped["mtp_layers.2.markov_head.markov_w1.weight"]
         is weights["mtp.2.markov_head.embed.weight"]
     )
+
+
+@pytest.mark.cpu_only
+def test_v41_remap_preserves_native_k32_draft_projections():
+    """Keep each stage's E4M3 weights and its 32x32 scale grid intact."""
+    projections = {
+        "attn.wo_a": "self_attn.o_a_proj",
+        "ffn.shared_experts.w1": "mlp.shared_experts.gate_proj",
+        "ffn.shared_experts.w2": "mlp.shared_experts.down_proj",
+        "ffn.shared_experts.w3": "mlp.shared_experts.up_proj",
+    }
+    weights = {}
+    expected = {}
+    for stage in range(3):
+        for index, (source, target) in enumerate(projections.items()):
+            seed = stage * len(projections) + index
+            rng = torch.Generator().manual_seed(seed)
+            shape = (96, 64) if source.endswith("w2") else (64, 96)
+            data = torch.randint(1, 127, shape, dtype=torch.uint8, generator=rng)
+            scales = torch.arange(6, dtype=torch.uint8).view(shape[0] // 32, -1) + 115 + seed
+            weights[f"mtp.{stage}.{source}.weight"] = data.view(torch.float8_e4m3fn)
+            weights[f"mtp.{stage}.{source}.scale"] = scales.view(torch.float8_e8m0fnu)
+            prefix = f"mtp_layers.{stage}.{target}"
+            key = prefix if source == "attn.wo_a" else f"{prefix}.weight"
+            expected[key] = data.clone()
+            expected[f"{prefix}.weight_scale_inv"] = scales.clone()
+
+    remapped = remap_dspark_v41_draft_keys(weights, 3, 4, native_k32=True)
+    assert remapped.keys() == expected.keys()
+    for key, data in expected.items():
+        assert remapped[key].dtype == (
+            torch.float8_e8m0fnu if key.endswith("weight_scale_inv") else torch.float8_e4m3fn
+        )
+        torch.testing.assert_close(remapped[key].view(torch.uint8), data)
 
 
 def test_v41_remap_rejects_missing_stage():
@@ -491,6 +529,53 @@ def test_v41_draft_top3_routing_cuda_graph_replay():
     torch.testing.assert_close(weights, expected_weights)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_sm_100f(),
+    reason="The draft bank's routing kernel runs on SM100-family GPUs",
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_v41_draft_routing_counts_the_warmup_placement_rows(dtype):
+    """``apply_counted``: ``apply``'s routes bit for bit, and the counts of the separate ``count_routing`` launch
+    (live-row bound, row offset, row mask, an all-zero row, the flag), also replayed in a CUDA graph."""
+    from tensorrt_llm._torch.moe.fused_moe import moe_warmup_placement as mwp
+
+    torch.manual_seed(43)
+    rows, offset = 204, 6
+    logits = torch.randn(rows, 128, dtype=dtype, device="cuda")
+    logits[17] = 0.0  # an attention-DP dummy's row never counts
+    routing = _draft_routing(torch.linspace(-1, 1, 128, device="cuda"))
+    row_mask = (torch.arange(4096, device="cuda") % 5 != 0).to(torch.int8)
+
+    def counters(mask):
+        return mwp.RouteCounters(
+            hist=torch.zeros(128, dtype=torch.int32, device="cuda"),
+            flag=torch.ones(1, dtype=torch.int32, device="cuda"),
+            bound=torch.full((1,), offset + 180, dtype=torch.int32, device="cuda"),
+            mask=mask,
+            row_offset=offset,
+        )
+
+    want_ids, want_weights = routing.apply(logits)
+    for mask in (row_mask, None):
+        fused, separate = counters(mask), counters(mask)
+        ids, weights = routing.apply_counted(logits, fused)
+        mwp.count_routing(want_ids, separate, logits)
+        torch.cuda.synchronize()
+        assert torch.equal(ids, want_ids) and torch.equal(weights, want_weights)
+        assert torch.equal(fused.hist, separate.hist) and int(fused.hist.sum()) > 0
+    fused, separate = counters(row_mask), counters(row_mask)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        routing.apply_counted(logits, fused)
+    for _ in range(2):
+        graph.replay()
+        mwp.count_routing(want_ids, separate, logits)
+    fused.flag.zero_()  # frozen: the replay still routes but counts nothing
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(fused.hist, separate.hist)
+
+
 def test_v41_block32_dequant_uses_each_tile_scale():
     weight = torch.ones(64, 64).to(torch.float8_e4m3fn)
     scales = torch.tensor([[1.0, 2.0], [4.0, 8.0]])
@@ -631,6 +716,7 @@ def test_v41_context_draft_constructs_without_moe(monkeypatch):
     model = _DSv41DSparkContextDraftModel(
         SimpleNamespace(
             pretrained_config=config,
+            quant_config=None,
             skip_create_weights_in_init=True,
             max_seq_len=512,
             mapping=SimpleNamespace(tp_size=1, enable_attention_dp=False),
@@ -730,7 +816,7 @@ def test_v41_draft_uses_smaller_expert_bank_without_changing_target(monkeypatch)
         candidate_source_layer_id=20,
         candidate_topk_blocks=2048,
     )
-    model = DSv41DSparkDraftModel(SimpleNamespace(pretrained_config=target), {}, 3, 5)
+    model = DSv41DSparkDraftModel(ModelConfig(pretrained_config=target), {}, 3, 5)
     draft = captured["config"]
     assert (draft.n_routed_experts, draft.num_experts_per_tok) == (128, 3)
     assert (target.n_routed_experts, target.num_experts_per_tok) == (384, 6)
@@ -831,6 +917,8 @@ def test_v41_stage_collapses_with_previous_not_current_mix(monkeypatch, batched)
     )
     model = SimpleNamespace(
         _attn_params={"window_size": 4, "head_dim": 2},
+        _pair_post_max_rows=modeling_dspark._PAIR_POST_MAX_ROWS,
+        _projection_gemm=None,
         model_config=SimpleNamespace(mapping=SimpleNamespace(enable_attention_dp=False, tp_size=1)),
     )
     attention = Mock(return_value=attention_output)
@@ -969,6 +1057,8 @@ def test_v41_mxfp8_load_preserves_scalar_ring_attention(monkeypatch):
     scale = torch.full((1, 1), 0.5)
     weights = {f"mtp.0.attn.{name}.weight": w for name, w in fp8_weights.items()}
     weights.update({f"mtp.0.attn.{name}.scale": scale for name in fp8_weights})
+    weights["mtp.0.attn.wo_a.scale"] = scale.to(torch.float8_e8m0fnu).view(torch.uint8)
+    weights["mtp.0.attn.wkv.scale"] = scale.to(torch.float8_e8m0fnu)
     weights["mtp.0.attn.q_norm.weight"] = torch.ones(32)
     weights["mtp.0.attn.kv_norm.weight"] = torch.ones(32)
     weights["mtp.0.attn.attn_sink"] = torch.ones(1)
@@ -1013,6 +1103,16 @@ def test_v41_mxfp8_load_preserves_scalar_ring_attention(monkeypatch):
     assert stage._dspark_attn_mxfp8 is mxfp8
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     torch.testing.assert_close(window, expected_window, rtol=0, atol=0)
+
+    # Keep the original views to check the operands a captured graph would read.
+    original = dict(stage._dspark_attn)
+    weights["mtp.0.attn.wo_a.scale"] = torch.tensor([[125]], dtype=torch.uint8)
+    weights["mtp.0.attn.wkv.weight"] = (-fp8_weights["wkv"].float()).to(torch.float8_e4m3fn)
+    weights["mtp.0.attn.kv_norm.weight"] = torch.full((32,), 2.0)
+    model._bind_bf16_attn_projections(weights)
+    torch.testing.assert_close(original["wo_a"], (fp8_weights["wo_a"].float() / 4).bfloat16())
+    torch.testing.assert_close(original["wkv"], (-fp8_weights["wkv"].float() / 2).bfloat16())
+    torch.testing.assert_close(original["kv_norm_w"], torch.full_like(original["kv_norm_w"], 2))
 
 
 def test_v41_draft_csa2_layout_has_no_target_cache_sources(monkeypatch):
@@ -1100,7 +1200,9 @@ def test_v41_draft_real_config_keeps_outer_and_text_geometry_in_sync(
     monkeypatch.setattr(modeling_dspark.DSv4DSparkDraftModel, "__init__", fake_init)
     DSv41DSparkDraftModel(
         SimpleNamespace(
-            pretrained_config=target, sparse_attention_config=CSA2SparseAttentionConfig()
+            pretrained_config=target,
+            sparse_attention_config=CSA2SparseAttentionConfig(),
+            quant_config=None,
         ),
         {},
         3,
@@ -1250,7 +1352,8 @@ def test_v41_explicit_draft_backend_preserves_nvfp4_conversion(monkeypatch):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "role,has_eplb", [("context", False), ("context", True), ("generation", False)]
+    "role,has_eplb",
+    [("context", False), ("context", True), ("generation", False), ("context", "warmup")],
 )
 def test_v41_context_draft_uses_target_spec_when_draft_config_clears_it(
     monkeypatch, role, has_eplb
@@ -1288,8 +1391,17 @@ def test_v41_context_draft_uses_target_spec_when_draft_config_clears_it(
         spec_config=None,
         moe_load_balancer=object() if has_eplb else None,
     )
+    if has_eplb == "warmup":
+        from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+
+        monkeypatch.setattr(modeling_dspark_v41, "get_sm_version", lambda: 107)
+        draft.pretrained_config.n_routed_experts = 384
+        draft.mapping = SimpleNamespace(moe_ep_size=2, world_size=2)
+        draft.moe_load_balancer = MoeLoadBalancerConfig(
+            num_slots=384, warmup_placement=dict(start_step=0, interval_steps=10)
+        )
     wrapper = modeling_dspark._build_dspark_draft(target, draft, None, SimpleNamespace())
-    slim = role == "context" and not has_eplb
+    slim = role == "context" and (not has_eplb or has_eplb == "warmup")
     expected = modeling_dspark_v41._DSv41DSparkContextDraftModel if slim else DSv41DSparkDraftModel
     selected_draft.assert_called_once_with(expected)
     assert wrapper.is_dspark_context_worker is (role == "context")

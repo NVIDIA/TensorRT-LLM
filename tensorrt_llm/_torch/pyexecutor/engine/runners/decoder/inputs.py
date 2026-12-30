@@ -492,6 +492,8 @@ class HostInputs:
     remote_tail_modes: set[Any] = field(default_factory=set)
     spec_all_rank_counts: list[list[int]] | None = None
     virtual_num_tokens: int = 0
+    # Context requests the worker drafts for in this pass (DSparkSpecMetadata.context_draft_ids).
+    context_draft_ids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1192,7 +1194,7 @@ class DecoderInputPreparer:
             and not self._dspark_trims_submitted_tokens
         ):
             stage_rng = False
-            if self.runtime_hooks.pack_spec_rng_uploads:
+            if self.runtime_hooks.pack_spec_rng_uploads or self.runtime_hooks.steady_stage_rng:
                 stage_rng = True
             numa_local_pinned_buffers = False
             if self.runtime_hooks.numa_local_pinned_buffers:
@@ -1688,8 +1690,17 @@ class DecoderInputPreparer:
             next_draft_tokens_device,
             enable_spec_decode,
         )
+        if (
+            self.runtime_hooks.dspark_context_draft
+            and spec_config is not None
+            and runtime_draft_len > 0
+            and scheduled_requests.context_requests_last_chunk
+        ):
+            host.context_draft_ids = self._context_draft_ids(scheduled_requests)
         if self._mark_real_drafts and spec_config is not None:
-            self._mark_real_draft_rows(host, scheduled_requests, spec_config, runtime_draft_len)
+            self._mark_real_draft_rows(
+                host, scheduled_requests, spec_config, runtime_draft_len, host.context_draft_ids
+            )
         self._prepare_helix_state(host, kv_cache_manager)
 
         if not self._config.disable_overlap_scheduler and spec_config is not None:
@@ -2303,17 +2314,30 @@ class DecoderInputPreparer:
                 generation_requests.append(request)
         extend_requests += extend_dummy_requests
 
+    def _context_draft_ids(self, scheduled_requests: ScheduledRequests) -> frozenset[int]:
+        """IDs of the context requests whose drafts this pass's worker makes: those completing prefill
+        outside disaggregated serving, when the worker drafts at context."""
+        drafts = getattr(self._get_spec_worker(), "drafts_context_requests", None)
+        if drafts is None or drafts() is not True:
+            return frozenset()
+        return frozenset(
+            request.py_request_id
+            for request in scheduled_requests.context_requests_last_chunk
+            if not request.is_context_only_request and not request.is_generation_only_request
+        )
+
     @staticmethod
     def _mark_real_draft_rows(
         host: HostInputs,
         scheduled_requests: ScheduledRequests,
         spec_config: DecodingBaseConfig,
         runtime_draft_len: int,
+        context_draft_ids: frozenset[int] = frozenset(),
     ) -> None:
         """Force a row only when its previous draft width covers this step.
 
         Extend rows precede generation rows. A wider step must not force padding.
-        Parallel drafters supply placeholders for context rows.
+        Parallel drafters supply placeholders for context rows outside ``context_draft_ids``.
         """
         rows = host.lists.real_draft_rows
         for requests in (host.lists.extend_requests, host.lists.generation_requests):
@@ -2329,11 +2353,12 @@ class DecoderInputPreparer:
                 host.lists.draft_prob_lens.append(min(previous, runtime_draft_len))
                 request.py_real_draft_len = runtime_draft_len
                 request.py_received_draft_len = None
-        context_len = (
-            runtime_draft_len if spec_config.spec_dec_mode.drafts_context_requests() else 0
-        )
+        drafts_all = spec_config.spec_dec_mode.drafts_context_requests()
         for request in scheduled_requests.context_requests:
-            request.py_real_draft_len = context_len
+            drafted = drafts_all or (
+                bool(context_draft_ids) and request.py_request_id in context_draft_ids
+            )
+            request.py_real_draft_len = runtime_draft_len if drafted else 0
 
     def _prepare_helix_state(
         self, host: HostInputs, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
@@ -4044,6 +4069,7 @@ class DecoderInputPreparer:
                     for req in scheduled_requests.context_requests_chunking
                     if not req.is_dummy
                 )
+                spec_metadata.context_draft_ids = host.context_draft_ids
             spec_metadata.gather_ids = self._gather_ids_buffer.tensor[: len(host.lists.gather_ids)]
             # num_generations / num_tokens / seq_lens are set above, before the
             # attention-DP allgather that must agree with prepare().

@@ -55,6 +55,8 @@ def _make_stub_executor(rank=0, queued_items=None):
     stub.request_broadcaster = Mock()
     # Echo rank 0's requests back, mirroring a world broadcast.
     stub.request_broadcaster.broadcast = Mock(side_effect=lambda reqs, **kw: list(reqs))
+    # No probe holds announced requests; a bare Mock attribute would read as truthy.
+    stub.request_broadcaster.holds_requests = False
     stub._handle_special_queue_items = Mock(side_effect=lambda reqs: reqs)
     # No KV-cache transceiver: the idle wait is unbounded (MPI) or the Ray
     # heartbeat; tests for the transfer-bounded idle wait set these.

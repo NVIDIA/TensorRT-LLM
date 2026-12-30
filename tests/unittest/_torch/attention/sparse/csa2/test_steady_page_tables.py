@@ -13,12 +13,7 @@ import numpy as np
 import pytest
 import torch
 
-from tensorrt_llm._torch.attention.backends.sparse.csa2 import (
-    cache_manager,
-    host_prep,
-    kernel,
-    sm103_support,
-)
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import cache_manager, host_prep, kernel
 from tensorrt_llm._torch.attention.backends.sparse.csa2.cache_manager import (
     BAD_PAGE_INDEX,
     CSA2CacheManager,
@@ -41,7 +36,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequestState,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
 from tensorrt_llm.bindings import DataType, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, KvCacheConfig
@@ -56,9 +51,10 @@ skip_pre_blackwell = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0),
     reason="This test requires Blackwell or newer",
 )
-requires_sm103 = pytest.mark.skipif(
-    not torch.cuda.is_available() or not sm103_support.is_sm103_device(torch.cuda.current_device()),
-    reason="SM103 CSA2 page-table path",
+requires_delta_tables = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not cache_manager._delta_tables(torch.device("cuda", torch.cuda.current_device())),
+    reason="CSA2 incremental page-table path (SM103, SM107)",
 )
 
 
@@ -1407,7 +1403,7 @@ def test_row_bounded_page_tables_match_full_width(monkeypatch, attention_dp):
             _assert_identical(observed, expected, step)
             _accept_pending(manager, active, pending)
             pending.update((r.py_request_id, rng.randrange(DRAFT_LEN + 1)) for r in active)
-        if is_blackwell_datacenter():
+        if is_blackwell_datacenter() or get_sm_version() == 107:
             assert narrowed["convert"] > 20 and narrowed["copy"] > 20, narrowed
         if manager._use_delta_tables:
             assert narrowed["indexed"] > 0
@@ -1465,7 +1461,7 @@ def test_dynamic_batch_view_and_serial_misses() -> None:
     assert np.array_equal(bounds.changed_rows(targets, live), [])
 
 
-@requires_sm103
+@requires_delta_tables
 @torch.inference_mode()
 def test_dynamic_batch_adp_changed_rows_across_streams(monkeypatch: pytest.MonkeyPatch) -> None:
     manager = _manager(True, False, False, draft_stages=1)
@@ -1533,7 +1529,7 @@ def test_dynamic_batch_adp_changed_rows_across_streams(monkeypatch: pytest.Monke
         manager.shutdown()
 
 
-@requires_sm103
+@requires_delta_tables
 @torch.inference_mode()
 def test_dynamic_batch_owner_copy_after_intervening_conversion() -> None:
     manager = _manager(True, False, False)

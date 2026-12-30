@@ -218,11 +218,29 @@ def test_csa2_sparse_context_without_sinks_short_and_invalid_rows():
     assert _bitwise(again, out)
 
 
+def _dequant_o_a(data, scale, tokens):
+    """The o_a projection input [groups, tokens, channels] times its per-128-channel scales."""
+    scales = scale[:, :, :tokens].transpose(1, 2).repeat_interleave(128, dim=2)
+    return data[:, :tokens].float() * scales
+
+
+def _exact_o_a(case, positions, cos_sin):
+    """The FP64 attention output, last 64 channels rotated back in GPT-J pairs, as [groups, tokens, channels]."""
+    out = _reference(case, emulate=False)
+    cos = cos_sin[positions.long(), :32][:, None, :]
+    sin = cos_sin[positions.long(), 32:][:, None, :]
+    a, b = out[..., DIM - 64 :: 2].clone(), out[..., DIM - 63 :: 2].clone()
+    out[..., DIM - 64 :: 2] = a * cos + b * sin
+    out[..., DIM - 63 :: 2] = b * cos - a * sin
+    return out.view(out.shape[0], 8, 8 * DIM).transpose(0, 1)
+
+
+@pytest.mark.parametrize("token_major_scales", [False, True])
 @pytest.mark.parametrize("tokens", [2501])
 @torch.inference_mode()
-def test_csa2_sparse_context_fp8_output_matches_inverse_rope_quantizer(tokens):
-    """The o_a projection input written by the kernel is the inverse-RoPE FP8 quantizer's output for its BF16
-    output, bit for bit, including all-zero outputs and the zeroed scale rows past a token count not divisible by 4."""
+def test_csa2_sparse_context_fp8_output_matches_inverse_rope_quantizer(tokens, token_major_scales):
+    """The kernel's o_a input is as close to an FP64 reference as the inverse-RoPE FP8 quantizer of its BF16 output;
+    zero outputs and padded scale rows match bit for bit."""
     case = _case(tokens, 23 + tokens)
     case["idx"][:20] = 0
     positions = torch.randint(0, 4096, (tokens,), device="cuda", dtype=torch.int32)
@@ -232,6 +250,8 @@ def test_csa2_sparse_context_fp8_output_matches_inverse_rope_quantizer(tokens):
     )
     fused_data = torch.empty_like(data)
     fused_scale = torch.full_like(scale, float("nan"))
+    if token_major_scales:
+        fused_scale = fused_scale.transpose(1, 2).contiguous().transpose(1, 2)
     torch.ops.trtllm.csa2_sparse_context(
         case["bank"],
         case["q"],
@@ -247,8 +267,101 @@ def test_csa2_sparse_context_fp8_output_matches_inverse_rope_quantizer(tokens):
         cos_sin,
     )
     _wait("FP8 output")
-    assert torch.equal(fused_data.view(torch.uint8), data.view(torch.uint8))
-    assert torch.equal(fused_scale.view(torch.int32), scale.view(torch.int32))
+    assert torch.equal(fused_data[:, :20].view(torch.uint8), data[:, :20].view(torch.uint8))
+    assert torch.equal(fused_scale[..., :20].view(torch.int32), scale[..., :20].view(torch.int32))
+    assert torch.equal(
+        fused_scale[..., tokens:].view(torch.int32), scale[..., tokens:].view(torch.int32)
+    )
+    # The FP8 output is quantized from the FP32 attention output rather than from its BF16 rounding, so it is held to
+    # the BF16 path's accuracy rather than to that path's bytes.
+    exact = _exact_o_a(case, positions, cos_sin)
+    fused_error = (_dequant_o_a(fused_data, fused_scale, tokens) - exact).abs().mean()
+    path_error = (_dequant_o_a(data, scale, tokens) - exact).abs().mean()
+    assert fused_error <= 1.1 * path_error, (float(fused_error), float(path_error))
+
+
+@pytest.mark.parametrize("tokens", [2501])
+@torch.inference_mode()
+def test_csa2_sparse_context_fp8_output_e4m3_q_matches_bf16_q(tokens):
+    """The o_a projection input from E4M3 Q, which has its own shared-memory buffer when the kernel runs four ring
+    slots (SM107), is bit for bit the one from BF16 Q quantized in the kernel, which goes through the ring."""
+    case = _case(tokens, 31 + tokens)
+    positions = torch.randint(0, 4096, (tokens,), device="cuda", dtype=torch.int32)
+    cos_sin = torch.randn(4096, 64, device="cuda")
+    outputs = []
+    for e4m3 in (False, True):
+        data = torch.empty(8, tokens, 8 * DIM, device="cuda", dtype=E4M3)
+        scale = torch.full((8, 32, (tokens + 3) // 4 * 4), float("nan"), device="cuda")
+        torch.ops.trtllm.csa2_sparse_context(
+            case["bank"],
+            _quantize(case["q"], case["q_scale"]) if e4m3 else case["q"],
+            None if e4m3 else case["q_scale"],
+            case["idx"],
+            case["lens"],
+            case["bmm1"],
+            case["bmm2"],
+            case["sinks"],
+            data,
+            scale,
+            positions,
+            cos_sin,
+        )
+        _wait(f"FP8 output, E4M3 Q {e4m3}")
+        outputs.append((data, scale))
+    (data, scale), (data8, scale8) = outputs
+    assert torch.equal(data8.view(torch.uint8), data.view(torch.uint8))
+    assert torch.equal(scale8.view(torch.int32), scale.view(torch.int32))
+
+
+def _o_a_per_head(data, scale, tokens):
+    """The o_a projection input as (E4M3 bytes [tokens, 64, 512], scales [tokens, 64, 4]), whatever the grouping."""
+    groups, _, width = data.shape
+    per_group = width // DIM
+    values = data.view(torch.uint8).view(groups, tokens, per_group, DIM).permute(1, 0, 2, 3)
+    scales = scale[:, :, :tokens].reshape(groups, per_group, 4, tokens).permute(3, 0, 1, 2)
+    return values.reshape(tokens, HEADS, DIM), scales.reshape(tokens, HEADS, 4)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="the four-slot ring is SM107's",
+)
+@pytest.mark.parametrize("e4m3", [False, True])
+@pytest.mark.parametrize("tokens", [2501])
+@torch.inference_mode()
+def test_csa2_sparse_context_four_slot_matches_three_slot(tokens, e4m3):
+    """Eight heads per group run the four-slot ring (more than one KV block per query), four per group the
+    three-slot one that also serves when the driver refuses the oversized shared memory: the same bytes per head."""
+    assert torch.ops.trtllm.csa2_sparse_context_prepare()
+    case = _case(tokens, 41 + tokens, lens=torch.full((tokens,), WIDTH, device="cuda"))
+    positions = torch.randint(0, 4096, (tokens,), device="cuda", dtype=torch.int32)
+    cos_sin = torch.randn(4096, 64, device="cuda")
+    outputs = []
+    for groups in (8, 16):
+        per_group = HEADS // groups
+        data = torch.empty(groups, tokens, per_group * DIM, device="cuda", dtype=E4M3)
+        scale = torch.full(
+            (groups, per_group * 4, (tokens + 3) // 4 * 4), float("nan"), device="cuda"
+        )
+        torch.ops.trtllm.csa2_sparse_context(
+            case["bank"],
+            _quantize(case["q"], case["q_scale"]) if e4m3 else case["q"],
+            None if e4m3 else case["q_scale"],
+            case["idx"],
+            case["lens"],
+            case["bmm1"],
+            case["bmm2"],
+            case["sinks"],
+            data,
+            scale,
+            positions,
+            cos_sin,
+        )
+        _wait(f"FP8 output, {groups} groups")
+        outputs.append(_o_a_per_head(data, scale, tokens))
+    (values4, scales4), (values3, scales3) = outputs
+    assert torch.equal(values4, values3)
+    assert torch.equal(scales4.view(torch.int32), scales3.view(torch.int32))
 
 
 def _hang_case(name, tokens):

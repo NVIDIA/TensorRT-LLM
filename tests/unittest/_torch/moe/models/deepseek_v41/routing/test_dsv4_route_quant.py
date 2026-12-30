@@ -327,8 +327,8 @@ def test_one_cluster_route_matches_the_cute_kernel(scope, num_tokens, monkeypatc
         dsv4_route_nvfp4_quant,
     )
 
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
-        pytest.skip("the one-cluster route kernel targets SM100/SM103")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("the one-cluster route kernel targets SM100/SM103/SM107")
     kwargs, local_start = {}, 0
     if scope.startswith("ep_rank"):
         local_start = int(scope[-1]) * (NUM_EXPERTS // 2)
@@ -805,6 +805,66 @@ def test_route_only_runs_a_deferred_router_gemm(num_tokens):
     ids, weights, tables = dsv4_route(deferred, bias, TOP_K, SCALING, torch.float32, HIDDEN)
     assert tables is None
     _assert_equal((ids, weights), expected)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107: the route launch after the router GEMM's partials",
+)
+@pytest.mark.parametrize("num_tokens, bucket", [(255, 256), (1020, 1024)])
+@torch.inference_mode()
+def test_sm107_route_after_router_partials_launches_as_a_programmatic_dependent(
+    num_tokens, bucket, monkeypatch
+):
+    """SM107: a MegaMoE bucket's route + quant launch, as a programmatic dependent of the router GEMM's K-chunk partials
+    (``pdl=True``), writes the plain launch's bytes, eager and replayed in a CUDA graph on changed inputs."""
+    from tensorrt_llm._torch.custom_ops import router_logit_partials as rlp
+    from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
+
+    if not TRTLLM_ENABLE_PDL:
+        pytest.skip("PDL is off")
+    gen = torch.Generator(device="cuda").manual_seed(num_tokens)
+    x = torch.empty(num_tokens, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    weight = (torch.randn(NUM_EXPERTS, HIDDEN, device="cuda", generator=gen) * 0.02).bfloat16()
+    bias = torch.randn(NUM_EXPERTS, device="cuda", generator=gen) * 0.5
+    global_scale = torch.tensor([448.0 * 6.0 / 20.0], device="cuda")
+    slots = torch.randperm(NUM_EXPERTS, dtype=torch.int32, device="cuda", generator=gen)
+
+    def bucket_rows():
+        return (
+            torch.full((bucket, TOP_K), 99, dtype=torch.int32, device="cuda"),
+            torch.full((bucket, TOP_K), 7.0, dtype=torch.float32, device="cuda"),
+            torch.zeros((bucket, HIDDEN // 2), dtype=torch.uint8, device="cuda"),
+            torch.zeros((bucket, HIDDEN // 16), dtype=torch.uint8, device="cuda"),
+        )
+
+    def route(staged, pdl):
+        partials = rlp.router_logit_partials(x, weight)
+        rq.dsv4_route_nvfp4_quant(
+            partials, bias, x, global_scale, TOP_K, SCALING, torch.float32,
+            staged=staged, slot_of_expert=slots, pdl=pdl,
+        )  # fmt: skip
+
+    def new_inputs(seed):
+        source = torch.Generator(device="cuda").manual_seed(seed)
+        x.copy_(torch.randn(x.shape, device="cuda", generator=source) * 3)
+
+    plain, dependent = bucket_rows(), bucket_rows()
+    new_inputs(1)
+    route(plain, False)
+    route(dependent, True)
+    torch.cuda.synchronize()
+    _assert_equal(dependent, plain)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        route(dependent, True)
+    for seed in (2, 3):
+        new_inputs(seed)
+        graph.replay()
+        route(plain, False)
+        torch.cuda.synchronize()
+        _assert_equal(dependent, plain)
 
 
 @pytest.mark.skipif(

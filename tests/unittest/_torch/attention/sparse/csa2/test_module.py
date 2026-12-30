@@ -1105,6 +1105,8 @@ def test_native_mxfp8_projection_checkpoint_and_atomic_load(monkeypatch, q_lora_
     weights["wkv.weight"] = torch.zeros_like(weights["wkv.weight"])
     model.load_hf_weights(weights)
     assert not bool(model._fused_qkv_weight[q_lora_rank:].view(torch.uint8).any())
+    graph.replay()
+    torch.testing.assert_close(outputs[2], torch.zeros_like(outputs[2]), atol=0, rtol=0)
 
 
 @skip_pre_blackwell
@@ -1277,7 +1279,12 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
         model._o_a_mxfp8_scale = None
     # Without a TP reduction O-B takes the latent quantized by the O-A epilogue.
     model.o_b_proj.reduce_output = path != "mxfp8_latent"
-    names = ("mxfp8_mxfp8_gemm", "fused_inv_rope_fp8_quant_vllm_port", "cute_dsl_fp8_bmm_blackwell")
+    bmm_op = (
+        "cute_dsl_fp8_bmm_rubin"
+        if torch.cuda.get_device_capability() == (10, 7)
+        else "cute_dsl_fp8_bmm_blackwell"
+    )
+    names = ("mxfp8_mxfp8_gemm", "fused_inv_rope_fp8_quant_vllm_port", bmm_op)
     calls = []
     for name in names:
         original = getattr(torch.ops.trtllm, name)
@@ -1293,10 +1300,10 @@ def test_native_grouped_output_paths_and_replay(monkeypatch, block, path):
         model._project_output(values.clone(), positions)
     if path in ("small_m", "mxfp8", "mxfp8_latent"):
         assert "fused_inv_rope_fp8_quant_vllm_port" not in calls
-        assert "cute_dsl_fp8_bmm_blackwell" not in calls
+        assert bmm_op not in calls
     elif block == 128:
         assert "fused_inv_rope_fp8_quant_vllm_port" in calls
-        assert "cute_dsl_fp8_bmm_blackwell" in calls
+        assert bmm_op in calls
         # The fused context kernel's FP8 projection input replaces the separate quantizer exactly.
         prequantized = torch.ops.trtllm.fused_inv_rope_fp8_quant_vllm_port(
             values,
@@ -5629,6 +5636,125 @@ def test_dense_mxfp8_gemm_matches_native(rows, columns, depth):
         activation, activation_scale, weight, weight_scale, alpha, torch.bfloat16
     )
     torch.testing.assert_close(actual.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 wide-output cluster rule",
+)
+@pytest.mark.parametrize("rows", [128, 255, 264, 384, 1023])
+@torch.inference_mode()
+def test_dense_mxfp8_gemm_wide_pair_clusters_keep_the_bytes(rows, monkeypatch):
+    """SM107 wide outputs on 2x1 clusters give the 2x2 form's bytes."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+    from tensorrt_llm._torch.modules.mxfp8_swapab import cached_max_active_clusters
+
+    columns, depth = 25600, 6144
+    if rows <= 256:
+        device = torch.cuda.current_device()
+        tiles = columns // 256
+        if not (
+            tiles <= cached_max_active_clusters(device, 2)
+            and (tiles + 1) // 2 > cached_max_active_clusters(device, 4)
+        ):
+            pytest.skip(
+                "on this GPU 2x1 clusters do not take the one-tile WKV in fewer waves than 2x2"
+            )
+    assert projection._dense_schedule(torch.device("cuda"), columns, depth, rows)[1] == (2, 1)
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    x = (torch.randn(rows, depth, device="cuda", generator=gen) * 3).to(torch.bfloat16)
+    activation, activation_scale = torch.ops.trtllm.mxfp8_quantize(x, True)
+    weight = (torch.randn(columns, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    weight_scale = torch.ops.trtllm.block_scale_interleave(
+        torch.randint(
+            118, 124, (columns, depth // 32), device="cuda", dtype=torch.uint8, generator=gen
+        )
+    ).reshape(-1)
+    alpha = torch.ones(1, device="cuda")
+    pair = projection.dense_mxfp8_gemm(
+        activation, activation_scale.view(-1), weight, weight_scale, alpha
+    )
+    monkeypatch.setattr(projection, "_DENSE_WIDE_PAIR_ROWS", (0, 0))
+    assert projection._dense_schedule(torch.device("cuda"), columns, depth, rows)[1] == (2, 2)
+    quad = projection.dense_mxfp8_gemm(
+        activation, activation_scale.view(-1), weight, weight_scale, alpha
+    )
+    assert torch.equal(pair.view(torch.int16), quad.view(torch.int16))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="SM107 grouped O-A row bands",
+)
+@pytest.mark.parametrize("rows", [200, 255, 300, 768, 1020, 1400])
+@torch.inference_mode()
+def test_grouped_output_mxfp8_sm107_bands(rows):
+    """SM107's grouped O-A row bands: the 128x128 band writes the K32 default tile's bytes, the K64 bands differ in
+    FP32 summation order only, an early-release launch writes its plain launch's bytes, and a band row replays."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
+
+    groups, rank, depth = projection._SM107_OA_SHAPE
+    band = projection._sm107_grouped_output_tactic(rows, groups, rank, depth)
+    assert band is not None
+    assert band.use_sm107_mma == (not 257 <= rows <= 384)
+    assert projection._sm107_grouped_output_tactic(rows, groups, rank // 2, depth) is None
+    assert projection._sm107_grouped_output_tactic(500, groups, rank, depth) is None
+    gen = torch.Generator(device="cuda").manual_seed(rows * 31)
+    weight = (torch.randn(groups, rank, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    scale = torch.exp2(
+        torch.randint(
+            -9, -4, (groups, rank // 128, depth // 128), device="cuda", generator=gen
+        ).float()
+    )
+    weight_scale = projection.mxfp8_weight_scale(scale)
+    assert weight_scale is not None
+    cos_sin = (torch.rand(256, 2, 32, device="cuda", generator=gen) * 2 - 1).contiguous()
+    output = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+    positions = torch.randint(0, 256, (rows,), device="cuda", dtype=torch.int32, generator=gen)
+    alpha = torch.ones(1, device="cuda")
+    quantized, scales = projection.inverse_rope_mxfp8(output, positions, cos_sin, groups)
+    k32 = projection._GroupedOutputTactic((256, 128), (2, 1))
+
+    def banded(quantize_output):
+        return projection.grouped_output_mxfp8(
+            output, positions, cos_sin, weight, weight_scale, alpha,
+            quantize_output=quantize_output, prequantized=(quantized, scales), early_release=True,
+        )  # fmt: skip
+
+    def reference(quantize_output, tactic=k32):
+        return projection._run_grouped_output_mxfp8(
+            quantized, scales, weight, weight_scale, alpha,
+            quantize_output=quantize_output, tactic=tactic,
+        )  # fmt: skip
+
+    got_bf16, ref_bf16 = banded(False), reference(False)
+    (got_q, got_sf), (ref_q, ref_sf) = banded(True), reference(True)
+    plain_bf16, (plain_q, plain_sf) = reference(False, band), reference(True, band)
+    torch.cuda.synchronize()
+    assert torch.equal(got_bf16, plain_bf16)
+    assert torch.equal(got_q.view(torch.uint8), plain_q.view(torch.uint8))
+    assert torch.equal(got_sf, plain_sf)
+    if not band.use_sm107_mma:
+        assert torch.equal(got_bf16, ref_bf16)
+        assert torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
+        assert torch.equal(got_sf, ref_sf)
+    else:
+        # One BF16 ULP, with a floor for outputs that cancel to near zero (FP32 order error ~ 2^-18 RMS).
+        ref32 = ref_bf16.float()
+        bound = torch.finfo(torch.bfloat16).eps * ref32.abs() + 1e-4 * ref32.square().mean().sqrt()
+        assert ((got_bf16.float() - ref32).abs() <= bound).all()
+        assert (got_q.view(torch.uint8) != ref_q.view(torch.uint8)).float().mean() < 1e-3
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed = banded(True)
+    assert replayed is not None
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(replayed[0].view(torch.uint8), got_q.view(torch.uint8))
 
 
 @skip_pre_blackwell

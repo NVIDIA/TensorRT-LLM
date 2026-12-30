@@ -260,6 +260,13 @@ at the next collective. `TRTLLM_WORKER_DISABLE_GC=1` disables Python's cyclic
 garbage collector in the worker processes, so a full collection over the
 in-flight requests cannot pause a rank. Memory held in reference cycles is then
 not freed until the run ends, so set it identically in every run you compare.
+The postprocess workers (`num_postprocess_workers`) are forked before that
+happens and keep automatic collection. A model can ask for them to follow the
+setting too: once the model is loaded, each one then freezes its heap and turns
+automatic collection off. A thread in each worker then collects the objects
+allocated since its previous pass every 5 seconds, and runs a full collection
+whenever the worker's resident memory has grown by 1 GiB since the last one,
+so the reference cycles of a postprocess worker stay bounded.
 
 With `TRTLLM_PROXY_BATCH_REQUESTS=1`, the executor proxy pickles each request on
 the submitting thread and a background thread sends each burst to the rank-0

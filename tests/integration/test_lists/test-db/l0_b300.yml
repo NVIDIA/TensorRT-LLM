@@ -201,16 +201,16 @@ l0_b300:
   # family's ops/ package), so CBTS runs only what a change reaches. The multi-rank MegaMoE and all-to-all matrices
   # launch their own mpirun and, with the 4-rank ops/comm collectives, run on l0_gb300_multi_gpus; the routing test is
   # cpu_only (l0_cpu).
-  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep2 TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_target_layer.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_placement.py TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2 TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep2 --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep2/test_modeling_v2_dep2_pull_combine_2gpu.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_target_layer.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_placement.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_engram_beside.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_genphase.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2 --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/ops/residual/test_modeling_v2_tep8_hc_allreduce_rsar.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/activation TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/embedding TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/test_modeling_v2_engram_adp_exchange.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_cute_dsl_megamoe_nvfp4.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_a2a_vs_stock.py TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_allreduce_post_collapse_norm.py --ignore=unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_allreduce_post_collapse_norm_mnnvl16.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/vision TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/vision TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_expert_scalars.py

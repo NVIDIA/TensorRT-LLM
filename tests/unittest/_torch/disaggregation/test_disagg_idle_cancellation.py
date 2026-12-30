@@ -150,6 +150,7 @@ def _make_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
     monkeypatch.setattr(coordinator_mod, "is_disagg_inflight_cancel_enabled", lambda: False)
     engine = object.__new__(PyExecutor)
+    engine.request_broadcaster = SimpleNamespace(holds_requests=False, drain=Mock())
     engine.enable_iter_perf_stats = False
     engine.model_engine = SimpleNamespace(wait_for_input_copy=Mock(), is_spec_decode=False)
     engine.dense_dwdp_manager = None
@@ -2262,7 +2263,9 @@ def test_pending_receive_retirement_keeps_idle_fetch_and_shutdown_live(
     executor._disable_mpi = False
     executor.request_accumulated = []
     executor.hang_detector = MagicMock()
-    executor.request_broadcaster = SimpleNamespace(broadcast=Mock(return_value=[]))
+    executor.request_broadcaster = SimpleNamespace(
+        holds_requests=False, drain=Mock(), broadcast=Mock(return_value=[])
+    )
     executor.executor_request_queue.batch_wait_timeout_ms = 1000.0
     queue = executor.executor_request_queue.request_queue
     original_get = queue.get
@@ -2305,7 +2308,9 @@ def test_shutdown_without_retirement_skips_batch_wait(
     executor._disable_mpi = False
     executor.request_accumulated = []
     executor.hang_detector = MagicMock()
-    executor.request_broadcaster = SimpleNamespace(broadcast=Mock(return_value=[]))
+    executor.request_broadcaster = SimpleNamespace(
+        holds_requests=False, drain=Mock(), broadcast=Mock(return_value=[])
+    )
     executor.executor_request_queue.batch_wait_timeout_ms = 1000.0
     queue = executor.executor_request_queue.request_queue
     original_get = queue.get
@@ -3082,7 +3087,9 @@ def test_pending_cancel_idle_hold_needs_the_consensus_vote(
     executor.request_accumulated = []
     executor.hang_detector = MagicMock()
     broadcast = Mock(return_value=[])
-    executor.request_broadcaster = SimpleNamespace(broadcast=broadcast)
+    executor.request_broadcaster = SimpleNamespace(
+        holds_requests=False, drain=Mock(), broadcast=broadcast
+    )
 
     def fetch_probe(timeout, *, wait_for_batch=True):
         # A busy-poll regression shows up as an endless timeout=0 wait; the idle

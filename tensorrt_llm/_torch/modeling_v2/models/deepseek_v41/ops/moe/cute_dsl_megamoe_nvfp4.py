@@ -17,6 +17,8 @@ from tensorrt_llm._torch.moe.core.mega_moe.workspace import (
     SUPPORTED_COMBINE_FORMATS as _COMBINE_FORMATS,
 )
 
+from .megamoe_workspace import megamoe_index_dtype
+
 
 def _swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
     return torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
@@ -72,7 +74,7 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
 
     - `activation` `[max_T, H/2]` u8 and `activation_sf` `[max_T, H/16]` u8: the bucket's **symmetric**
       regions (`megamoe_symm_regions`), written by `megamoe_stage_inputs`;
-    - `topk_slots` `[max_T, K]` **int64**, local, rows past `num_tokens` are -1; `topk_weights` `[max_T, K]` f32,
+    - `topk_slots` `[max_T, K]` int32 on SM107 or int64 on SM103. Padded rows hold -1. `topk_weights` `[max_T, K]` f32,
       symmetric, rows past `num_tokens` are 0;
     - `fc1_weight` `[S, 2I, H/2]`, `fc2_weight` `[S, H, I/2]` u8 and their scale atoms (`megamoe_pack_experts`);
       `fc1_alpha`, `fc2_alpha`, `fc1_norm_const` `[S]` f32 (`megamoe_expert_scalars`);
@@ -96,12 +98,27 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
     graph-safe. Hidden state behind the op: a process-wide local-workspace cache and a barrier-fence record,
     which the owning target feeds by keeping one workspace per bucket for its lifetime.
 
+    Weight scale codes (optional, SM107): `fc1_scale_codes` / `fc2_scale_codes` `[S, words]` int32 replace the routed
+    weights' E4M3 scales with 4-bit exponent offsets (`megamoe_scale_codes.encode`, an exact re-encoding of scales
+    that are pair-equal powers of two); `fc1_alpha` / `fc2_alpha` then carry each slot's base exponent
+    (`megamoe_scale_codes.fold_base`). The output is the same bits as with the plain scales.
+
+    NVFP4 combine wire (optional, SM107): with `fc2_wire_nvfp4` the FC2 returns travel as E2M1 codes with a BF16
+    maximum per 16 values in the BF16-sized plane (relative RMS 0.094 against the BF16 combine on DeepSeek-V4.1-Flash
+    layers); a target chooses the buckets it applies to at load.
+
+    Deferred reduce (optional, SM107 generation-phase kernel): with `topk_reduce=False` the launch leaves its polled
+    top-k reduce undone; the returned rows are then unfilled, and the caller reads and clears the plane
+    (`megamoe_polled_reduce.MegaMoePolledRows`) before the bucket's next launch.
+
+    `epilogue_warpgroups=2` (SM107 generation-phase kernel): two epilogue warpgroups share each tile; the same bits.
+
     Wire formats: `combine_format` `bf16` (default), `32e4m3xe8m0` (relative RMS 0.027 against 0.0023 for
     bf16), `16e2m1xbf16` (0.094). The fused shared expert is certified with `bf16` only. The target
     selects the wire format at load time and sizes the symmetric workspace for that format.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="EP4, one copy per expert (32 slots per rank), bf16 combine: busy, short, idle and single-row ranks",
@@ -113,18 +130,38 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
         ),
         Cell(
             why="EP4, replicated placement with the FP8 shared expert fused in (the deployed layer)",
-            spec=dict(world=4, slots=34, bucket=256, rows=_ROWS, shared=True, combine="bf16"),
+            spec=dict(
+                world=4,
+                slots=34,
+                bucket=256,
+                rows=_ROWS,
+                shared=True,
+                combine="bf16",
+                arch=Arch.SM_103,
+            ),
         ),
         Cell(
             why="EP4, replicated placement, 32e4m3xe8m0 combine wire format",
             spec=dict(
-                world=4, slots=34, bucket=256, rows=_ROWS, shared=False, combine="32e4m3xe8m0"
+                world=4,
+                slots=34,
+                bucket=256,
+                rows=_ROWS,
+                shared=False,
+                combine="32e4m3xe8m0",
+                arch=Arch.SM_103,
             ),
         ),
         Cell(
             why="EP4, replicated placement, 16e2m1xbf16 combine wire format",
             spec=dict(
-                world=4, slots=34, bucket=256, rows=_ROWS, shared=False, combine="16e2m1xbf16"
+                world=4,
+                slots=34,
+                bucket=256,
+                rows=_ROWS,
+                shared=False,
+                combine="16e2m1xbf16",
+                arch=Arch.SM_103,
             ),
         ),
     )
@@ -167,6 +204,11 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
         shared_intermediate_size: Optional[int] = None,
         shared_gate_up_clamp: Optional[float] = None,
         combine_output: Optional[torch.Tensor] = None,
+        fc1_scale_codes: Optional[torch.Tensor] = None,
+        fc2_scale_codes: Optional[torch.Tensor] = None,
+        fc2_wire_nvfp4: bool = False,
+        topk_reduce: bool = True,
+        epilogue_warpgroups: int = 1,
     ) -> torch.Tensor:
         n_slots, two_i, h_bytes = fc1_weight.shape
         hidden, inter = h_bytes * 2, two_i // 2
@@ -192,6 +234,14 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
                 shared_intermediate_size=shared_intermediate_size,
                 shared_gate_up_clamp=shared_gate_up_clamp,
             )
+        if fc1_scale_codes is not None:
+            shared_kwargs.update(fc1_scale_codes=fc1_scale_codes, fc2_scale_codes=fc2_scale_codes)
+        if fc2_wire_nvfp4:
+            shared_kwargs.update(fc2_wire_nvfp4=True)
+        if not topk_reduce:
+            shared_kwargs.update(topk_reduce=False)
+        if epilogue_warpgroups != 1:
+            shared_kwargs.update(epilogue_warpgroups=epilogue_warpgroups)
         torch.ops.trtllm.cute_dsl_megamoe_nvfp4_blackwell(
             activation=activation.view(torch.float4_e2m1fn_x2),
             activation_sf=activation_sf.view(torch.float8_e4m3fn),
@@ -289,6 +339,11 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
         shared_intermediate_size: Optional[int] = None,
         shared_gate_up_clamp: Optional[float] = None,
         combine_output: Optional[torch.Tensor] = None,
+        fc1_scale_codes: Optional[torch.Tensor] = None,
+        fc2_scale_codes: Optional[torch.Tensor] = None,
+        fc2_wire_nvfp4: bool = False,
+        topk_reduce: bool = True,
+        epilogue_warpgroups: int = 1,
     ) -> None:
         # Pure-metadata guards: the kernel reads every one of these as raw pointers and sizes.
         n_slots, two_i, h_bytes = fc1_weight.shape
@@ -308,7 +363,12 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
         assert topk_slots.shape == (max_tokens_per_rank, top_k), (
             "topk_slots must be the bucket buffer"
         )
-        assert topk_slots.dtype == torch.int64, "sm_103 reads int64 slot ids"
+        index_dtype = megamoe_index_dtype(activation.device)
+        assert topk_slots.dtype == index_dtype, f"MegaMoE reads {index_dtype} slot ids"
+        if index_dtype == torch.int32:
+            assert combine_format == "bf16" and shared_intermediate_size is None, (
+                "SM107 uses BF16 combine and a separate shared expert"
+            )
         assert (
             topk_weights.shape == (max_tokens_per_rank, top_k)
             and topk_weights.dtype == torch.float32
@@ -352,6 +412,47 @@ class CuteDslMegaMoeNvfp4(OpWrapper):
             assert (
                 combine_output.shape[1:] == (1, hidden) and combine_output.dtype == torch.bfloat16
             )
+        assert (fc1_scale_codes is None) == (fc2_scale_codes is None), (
+            "weight scale codes come in pairs"
+        )
+        if fc2_wire_nvfp4:
+            assert index_dtype == torch.int32, (
+                "the NVFP4 combine wire runs on the SM107 generation-phase kernel"
+            )
+            assert combine_format == "bf16" and shared_intermediate_size is None, (
+                "the NVFP4 combine wire uses the BF16-sized plane of the routed-only launch"
+            )
+            assert hidden % 128 == 0, "the NVFP4 combine wire sends whole 128-hidden segments"
+        if not topk_reduce:
+            assert index_dtype == torch.int32, (
+                "a deferred top-k reduce is the SM107 generation-phase kernel's"
+            )
+            assert (
+                not fc2_wire_nvfp4 and shared_intermediate_size is None and combine_format == "bf16"
+            ), "a deferred top-k reduce leaves the routed-only BF16 plane"
+        if epilogue_warpgroups != 1:
+            assert epilogue_warpgroups == 2 and index_dtype == torch.int32, (
+                "a second epilogue warpgroup runs on the SM107 generation-phase kernel"
+            )
+            assert (
+                not fc2_wire_nvfp4 and shared_intermediate_size is None and combine_format == "bf16"
+            ), "a second epilogue warpgroup shares the routed-only BF16 combine push"
+        if fc1_scale_codes is not None:
+            assert index_dtype == torch.int32, (
+                "weight scale codes run on the SM107 generation-phase kernel"
+            )
+            assert shared_intermediate_size is None, (
+                "weight scale codes do not cover a fused shared expert"
+            )
+            # One 32-bit word per row of every 128-row, 256-wide K tile of each slot (`megamoe_scale_codes.encode`).
+            for codes, rows, k in (
+                (fc1_scale_codes, two_i, hidden),
+                (fc2_scale_codes, hidden, inter),
+            ):
+                assert codes.dtype == torch.int32 and codes.is_contiguous()
+                assert codes.shape == (n_slots, rows // 128 * (k // 256) * 128), (
+                    "code chunks of every slot"
+                )
 
 
 cute_dsl_megamoe_nvfp4 = CuteDslMegaMoeNvfp4()

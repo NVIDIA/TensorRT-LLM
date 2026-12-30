@@ -21,8 +21,9 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_ll_al
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 3), (12, 0)),
-    reason="certified on sm_103 (GB300) and sm_120 (RTX PRO 6000)",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 3), (10, 7), (12, 0)),
+    reason="certified on sm_103 (GB300), sm_107 (VR200) and sm_120 (RTX PRO 6000)",
 )
 
 
@@ -61,16 +62,16 @@ def test_ll_allgather_cells(variant, cell, gather, certifying):  # noqa: F811
     """The gather moves bits: each variant equals its reference exactly, over repeated launches (the epoch advances
     every launch, single and pair share it), the pair interleaved with the single gather on the same epoch."""
     s, gen = cell.spec, gen_for(cell)
+    cap = s.get("max_programs")
     if variant == "single":
         certifying(engram_ll_allgather)
         for _ in range(3):
             x = torch.randn(s["rows"], s["width"], generator=gen, device=DEV).bfloat16()
             assert torch.equal(
-                engram_ll_allgather(gather, x), engram_ll_allgather.reference(gather, x)
+                engram_ll_allgather(gather, x, cap), engram_ll_allgather.reference(gather, x, cap)
             )
         return
     certifying(engram_ll_allgather_pair)
-    cap = s.get("max_programs")
     assert ll_allgather_pair_takes(gather, s["rows"], s["width"], torch.bfloat16)
     for _ in range(3):
         x0, x1 = (

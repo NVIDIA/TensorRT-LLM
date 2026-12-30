@@ -1,15 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Test for the csa2_o_projection entry: inverse RoPE + grouped O-A + O-B over quantized latents.
-
-Gate: relative RMS against the fp32 product with the same (requantized) weights and unquantized activations: 3e-2 for
-the small-M launch (one MXFP8 rounding, of the latent), 5e-2 beyond 16 rows (the activation and the latent are both
-quantized), 1e-2 for the low-M pair (cells marked `lowm` and `graph`: O-B's per-row scales passed, a bf16 latent; the
-pair runs only in a decode-graph step, so those cells run under `flashinfer_mxfp8_decode_graph_capture`, and a `lowm`
-cell without `graph` takes the small-M launch, as the engine's eager steps do).
-csa2_o_projection_fp8_in (the O-A input already E4M3 with per-128 scales): 3e-2 against the product of the dequantized
-input (one MXFP8 rounding, of the latent).
-"""
+"""Test for the csa2_o_projection entry: inverse RoPE + grouped O-A + O-B over quantized latents."""
 
 import contextlib
 
@@ -18,14 +9,20 @@ import torch
 from _v41_util import DEV, gen_for
 
 __extra_import_path__ = ["../../../.."]
-from _validating import certifying, validating  # noqa: E402,F401
+from _validating import certifying  # noqa: E402,F401
 
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.fp8_weights import grouped_o_a_parameters
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.loaders import load_o_a
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (  # noqa: E501
+    _quantized_gemm,
     mxfp8_row_scales,
     mxfp8_swizzled_scales,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_o_projection import (  # noqa: E501
+    csa2_o_a_lowm,
+    csa2_o_a_mxfp8,
     csa2_o_a_mxfp8_scales,
+    csa2_o_lowm_pair,
     csa2_o_projection,
     csa2_o_projection_fp8_in,
     requantize_block128,
@@ -37,6 +34,7 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_stor
     csa2_stock_rope_table,
 )
 from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_decode_graph_capture
+from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
@@ -52,9 +50,25 @@ def _rel(a, b):
 
 def _inputs(s, gen):
     m, g, r, d, n = s["m"], s["g"], s["r"], s["d"], s["n"]
-    dense = (torch.randn(g * r, d, generator=gen, device=DEV) * 0.05).bfloat16()
-    q, sc = requantize_block128(dense)
-    wo_a, wo_a_scale = q.view(g, r, d), sc.view(g, r // 128, d // 128)
+    if s.get("k32"):
+        # Exercise a nonzero TP offset and distinct scales within every 128-column tile.
+        start = 7 * r if g == 1 else 0
+        end = start + g * r
+        raw = torch.randn(end, d, generator=gen, device=DEV).to(torch.float8_e4m3fn)
+        codes = torch.randint(
+            117, 125, (end // 32, d // 32), generator=gen, device=DEV, dtype=torch.uint8
+        )
+        codes[:, ::4], codes[:, 1::4] = 117, 124
+        ckpt = {"wo_a.weight": raw, "wo_a.scale": codes.view(torch.float8_e8m0fnu)}
+        with torch.device(DEV):
+            q, sc = grouped_o_a_parameters(g * r, d, native_k32=True)
+        load_o_a(q, sc, ckpt, "wo_a.weight", DEV, (start, end))
+        assert torch.equal(q.view(torch.uint8), raw[start:].view(torch.uint8))
+        assert torch.equal(sc, codes[start // 32 :].repeat_interleave(32, 0))
+    else:
+        dense = (torch.randn(g * r, d, generator=gen, device=DEV) * 0.05).bfloat16()
+        q, sc = requantize_block128(dense)
+    wo_a, wo_a_scale = q.view(g, r, d), sc.unflatten(0, (g, -1))
     wo_b = (torch.randn(n, g * r, generator=gen, device=DEV) * 0.5).to(torch.float8_e4m3fn)
     blocks = torch.randint(
         121, 127, ((n + 31) // 32, g * r // 32), generator=gen, device=DEV, dtype=torch.uint8
@@ -81,21 +95,31 @@ def _inputs(s, gen):
     "cell", csa2_o_projection.CELLS, ids=[c.why[:48] for c in csa2_o_projection.CELLS]
 )
 def test_certified_cells(cell, certifying):  # noqa: F811
+    if cell.spec.get("k32") and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("SM107 K32 projection")
     certifying(csa2_o_projection)
     args, wo_b_scale = _inputs(cell.spec, gen_for(cell))
     lowm, graph = cell.spec.get("lowm", False), cell.spec.get("graph", False)
+    prequantized = cell.spec.get("prequantized", False)
+    inputs = {}
+    if prequantized:
+        att, *rest = args
+        groups = att.view(att.shape[0], cell.spec["g"], -1).unbind(1)
+        pairs = [torch.ops.trtllm.mxfp8_quantize(x.contiguous(), True) for x in groups]
+        inputs["att_mxfp8"] = tuple(torch.stack(parts) for parts in zip(*pairs))
+        args = (None, *rest)
     with flashinfer_mxfp8_decode_graph_capture() if graph else contextlib.nullcontext():
-        native = dict(native_eager=True) if cell.spec.get("native") else {}
-        got = (
-            csa2_o_projection(*args, wo_b_scale=wo_b_scale, **native)
-            if lowm
-            else csa2_o_projection(*args, **native)
+        got = csa2_o_projection(
+            *args,
+            wo_b_scale=wo_b_scale if lowm else None,
+            native_eager=cell.spec.get("native", False),
+            **inputs,
         )
-    ref = csa2_o_projection.reference(*args, wo_b_scale=wo_b_scale)
+    ref = csa2_o_projection.reference(*args, wo_b_scale=wo_b_scale, **inputs)
     assert (
         got.shape == ref.shape == (cell.spec["m"], cell.spec["n"]) and got.dtype == torch.bfloat16
     )
-    gate = 1e-2 if lowm and graph else 3e-2 if cell.spec["m"] <= 16 else 5e-2
+    gate = 1e-2 if lowm and graph else 3e-2 if cell.spec["m"] <= 16 or prequantized else 5e-2
     assert _rel(got, ref) < gate, _rel(got, ref)
 
 
@@ -103,18 +127,23 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     "cell", csa2_o_projection_fp8_in.CELLS, ids=[c.why[:48] for c in csa2_o_projection_fp8_in.CELLS]
 )
 def test_fp8_in_cells(cell, certifying):  # noqa: F811
+    if cell.spec.get("k32") and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("SM107 K32 context")
     certifying(csa2_o_projection_fp8_in)
     s, gen = cell.spec, gen_for(cell)
-    (_, _, _, wo_a, wo_a_scale, _, wo_b, wo_b_sw, alpha), wo_b_scale = _inputs(s, gen)
+    (_, _, _, wo_a, wo_a_scale, wo_a_mx, wo_b, wo_b_sw, alpha), wo_b_scale = _inputs(s, gen)
     m, g, d = s["m"], s["g"], s["d"]
     data = torch.randn(g, m, d, generator=gen, device=DEV).to(torch.float8_e4m3fn)
     scale = torch.rand(g, d // 128, (m + 3) // 4 * 4, generator=gen, device=DEV) * 0.02 + 0.001
+    scale[:, :, m:] = float("nan")
+    if s.get("token_major"):
+        scale = scale.transpose(1, 2).contiguous().transpose(1, 2)
     args = (data, scale, wo_a, wo_a_scale, wo_b, wo_b_sw, alpha)
-    with validating(csa2_o_projection_fp8_in):
-        got = csa2_o_projection_fp8_in(*args)
+    out = torch.empty((m, s["n"]), dtype=torch.bfloat16, device=DEV)
+    got = csa2_o_projection_fp8_in(*args, out, wo_a_mx=wo_a_mx)
     ref = csa2_o_projection_fp8_in.reference(*args, wo_b_scale=wo_b_scale)
+    assert got.data_ptr() == out.data_ptr()
     assert got.shape == ref.shape == (m, s["n"]) and got.dtype == torch.bfloat16
-    print(f"csa2_o_projection_fp8_in rel RMS {cell.why}: {_rel(got, ref):.4f}")
     assert _rel(got, ref) < 3e-2, _rel(got, ref)
 
 
@@ -189,3 +218,70 @@ def test_sm103_o_projection_tuning(monkeypatch):
         monkeypatch.setenv("TRTLLM_ENABLE_PDL", "0")
         assert torch.equal(out, run())
         assert tiles[-1] == 1
+
+
+@pytest.mark.parametrize("cell", csa2_o_a_lowm.CELLS, ids=[c.why[:48] for c in csa2_o_a_lowm.CELLS])
+def test_o_a_lowm_cells(cell, certifying):  # noqa: F811
+    if cell.spec.get("k32") and torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("SM107 K32 projection")
+    certifying(csa2_o_a_lowm)
+    s = dict(cell.spec, n=5120)
+    args, wo_b_scale = _inputs(s, gen_for(cell))
+    att, pos, cos_sin, wo_a, wo_a_scale, _, wo_b, _, _ = args
+    rotated_back = s.get("rotated_back", False)
+    with flashinfer_mxfp8_decode_graph_capture():
+        assert csa2_o_lowm_pair(s["m"], wo_a, wo_b, wo_b_scale)
+        latent = csa2_o_a_lowm(
+            att,
+            pos,
+            cos_sin,
+            wo_a,
+            wo_a_scale,
+            rotated_back=rotated_back,
+            sm107_ll=s.get("ll", False),
+        )
+        pair = None if rotated_back else csa2_o_projection(*args, wo_b_scale=wo_b_scale)
+    ref = csa2_o_a_lowm.reference(att, pos, cos_sin, wo_a, wo_a_scale, rotated_back=rotated_back)
+    assert latent.shape == ref.shape == (s["m"], s["g"] * s["r"]) and latent.dtype == torch.bfloat16
+    assert _rel(latent, ref) < 1e-2, _rel(latent, ref)
+    if pair is not None:
+        # the deferred form's O-B (the plain low-M GEMM, as the all-reduce boundary projects it) gives the pair's bits
+        y = mxfp8_lowm_linear(latent, wo_b, wo_b_scale)
+        assert torch.equal(y.view(torch.int16), pair.view(torch.int16))
+
+
+def _unswizzle(scales: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+    """The 128x4-swizzled UE8M0 scales of a `[rows, cols]` MXFP8 matrix as `[rows, cols / 32]` codes."""
+    tiles = scales.view(-1, cols // 128, 32, 4, 4)
+    return tiles.permute(0, 3, 2, 1, 4).reshape(-1, cols // 32)[:rows]
+
+
+@pytest.mark.parametrize(
+    "cell", csa2_o_a_mxfp8.CELLS, ids=[c.why[:48] for c in csa2_o_a_mxfp8.CELLS]
+)
+def test_o_a_mxfp8_cells(cell, certifying):  # noqa: F811
+    """The latent is the one `csa2_o_projection` hands its O-B (the same O-B output bit for bit), and dequantized it
+    matches the fp32 latent within one MXFP8 rounding (5e-2 with the activation quantized too)."""
+    if torch.cuda.get_device_capability() != (10, 7):
+        pytest.skip("SM107 K32 projection")
+    certifying(csa2_o_a_mxfp8)
+    s = cell.spec
+    args, _ = _inputs(s, gen_for(cell))
+    att, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, wo_b, wo_b_sw, alpha = args
+    inputs = {}
+    if s.get("prequantized"):
+        groups = att.view(att.shape[0], s["g"], -1).unbind(1)
+        pairs = [torch.ops.trtllm.mxfp8_quantize(x.contiguous(), True) for x in groups]
+        inputs["att_mxfp8"] = tuple(torch.stack(parts) for parts in zip(*pairs))
+        att = None
+    data, scales = csa2_o_a_mxfp8(att, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, alpha, **inputs)
+    full = csa2_o_projection(
+        att, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, wo_b, wo_b_sw, alpha, **inputs
+    )
+    assert torch.equal(_quantized_gemm(data, scales, wo_b, wo_b_sw, alpha), full)
+    m, k = s["m"], s["g"] * s["r"]
+    codes = _unswizzle(scales.view(torch.uint8), m, k)
+    latent = data.float() * torch.exp2(codes.float() - 127).repeat_interleave(32, 1)
+    ref = csa2_o_a_mxfp8.reference(att, pos, cos_sin, wo_a, wo_a_scale, wo_a_mx, alpha, **inputs)
+    assert latent.shape == ref.shape == (m, k)
+    assert _rel(latent, ref) < 5e-2, _rel(latent, ref)

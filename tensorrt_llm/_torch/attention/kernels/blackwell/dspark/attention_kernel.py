@@ -131,6 +131,8 @@ class DSparkAttentionKernel:
         # PDL: only setup (prefetch, barrier init, cluster sync) runs before griddepcontrol.wait;
         # the dependent grid is released once the epilogue has the final PV result.
         self.use_pdl = False
+        # Fold the draft keys into the window tile: one QK/softmax/PV pass per tile instead of two.
+        self.fold_draft = False
         self.seq_len_q = seq_len_q
         # Query tokens per M tile; with two, each CTA of the pair owns one token.
         self.q_tokens_per_tile = 1
@@ -213,7 +215,11 @@ class DSparkAttentionKernel:
         self.mma_o_stage = 1
         self.load_pt_stage = 4
 
-        self.tmem_o_offset = self.mma_s_stage * self.mma_qk_tiler[1] // self.warps_in_n
+        # Draft-key columns of the folded S tile: 16 rows per CTA fill one ring stage.
+        self.draft_n = 32
+        # The folded S stage holds the window columns, then the draft columns (32-aligned).
+        self.s_stage_cols = 96 if self.fold_draft else self.mma_qk_tiler[1] // self.warps_in_n
+        self.tmem_o_offset = self.mma_s_stage * self.s_stage_cols
         self.correction_factor_offset = self.tmem_o_offset + self.latent_dim // self.warps_in_n
 
     def _get_mma_qk_tiler_k(self) -> int:
@@ -458,6 +464,93 @@ class DSparkAttentionKernel:
         self.tma_copy_q_bytes = q_copy_size
         self.tma_copy_kc_bytes = kc_copy_size
 
+        fold_args = ()
+        pd_cosize = 0
+        if cutlass.const_expr(self.fold_draft):
+            # Draft rows ride one ring stage for K (4 latent chunks) and one for V^T (2 PV N passes).
+            qk_draft_tiled_mma = sm100_utils.make_trivial_tiled_mma(
+                self.q_dtype,
+                self.q_dtype,
+                self.q_major_mode,
+                self.k_major_mode,
+                self.acc_dtype,
+                cta_group,
+                (self.mma_qk_tiler[0], self.draft_n),
+            )
+            kd_tiler = (self.mma_qk_tiler[0], self.draft_n, self.mma_qk_tiler[2])
+            kd_rows = self.draft_n // qk_draft_tiled_mma.thr_id.shape
+            kd_stages = self.iterations_qk_latent * self.load_kv_stage
+            kd_smem_layout_staged = sm100_utils.make_smem_layout_b(
+                qk_draft_tiled_mma, kd_tiler, self.k_dtype, kd_stages
+            )
+            kd_smem_layout_for_tma = cute.tiled_divide(
+                sm100_utils.make_smem_layout(
+                    OperandMajorMode.K, (kd_rows, self.mma_qk_tiler[2]), self.k_dtype, kd_stages
+                ),
+                (kd_rows, self.mma_qk_tiler[2]),
+            )
+            vd_tiler = (self.mma_pv_tiler[0], self.mma_pv_tiler[1], self.draft_n)
+            vd_stages = self.iterations_pv_n * self.load_kv_stage
+            vd_smem_layout_staged = sm100_utils.make_smem_layout_b(
+                pv_tiled_mma, vd_tiler, self.v_dtype, vd_stages
+            )
+            vd_smem_layout_for_tma = cute.tiled_divide(
+                sm100_utils.make_smem_layout(
+                    OperandMajorMode.MN, (vc_pv_n, self.draft_n), self.v_dtype, vd_stages
+                ),
+                (vc_pv_n, self.draft_n),
+            )
+            pd_smem_layout_staged = cute.logical_divide(
+                sm100_utils.make_smem_layout_a(
+                    pv_tiled_mma, vd_tiler, self.q_dtype, self.p_mma_stage
+                ),
+                (None, None, None, 1),
+            )
+            pd_cosize = cute.cosize(pd_smem_layout_staged)
+            tma_atom_kd, tma_tensor_kd = self.make_paged_tiled_tma_atom(
+                tma_load_op,
+                c_latent_draft,
+                cute.select(kd_smem_layout_for_tma, mode=[0]),
+                (self.draft_n, self.mma_qk_tiler[2]),
+                qk_draft_tiled_mma,
+                is_k_load=True,
+                page_size=self.tma_page_size_draft,
+            )
+            tma_atom_vd, tma_tensor_vd = self.make_paged_tiled_tma_atom(
+                tma_load_op,
+                c_latent_draft_transpose,
+                cute.select(vd_smem_layout_for_tma, mode=[0]),
+                (self.mma_pv_tiler[1], self.draft_n),
+                pv_tiled_mma,
+                is_k_load=False,
+                page_size=self.tma_page_size_draft,
+            )
+            kd_copy_size = (
+                cute.size_in_bytes(self.k_dtype, cute.select(kd_smem_layout_staged, mode=[0, 1, 2]))
+                * cute.size(qk_draft_tiled_mma.thr_id.shape)
+                * self.iterations_qk_latent
+            )
+            vd_copy_size = (
+                cute.size_in_bytes(self.v_dtype, cute.select(vd_smem_layout_staged, mode=[0, 1, 2]))
+                * cute.size(pv_tiled_mma.thr_id.shape)
+                * self.iterations_pv_n
+            )
+            assert kd_copy_size == kc_copy_size and vd_copy_size == kc_copy_size, (
+                "each draft load must fill exactly one KV ring stage"
+            )
+            fold_args = (
+                qk_draft_tiled_mma,
+                tma_atom_kd,
+                tma_tensor_kd,
+                tma_atom_vd,
+                tma_tensor_vd,
+                kd_smem_layout_staged,
+                kd_smem_layout_for_tma,
+                vd_smem_layout_staged,
+                vd_smem_layout_for_tma,
+                pd_smem_layout_staged,
+            )
+
         tile_sched_params, grid = self._compute_grid(
             q_latent, self.cluster_shape_mnk, self.max_active_clusters
         )
@@ -492,8 +585,9 @@ class DSparkAttentionKernel:
                 cute.struct.MemRange[self.k_dtype, cute.cosize(kc_smem_layout_staged)],
                 1024,
             ]
+            # The folded tile's draft P follows the window P.
             smem_p: cute.struct.Align[
-                cute.struct.MemRange[self.q_dtype, cute.cosize(p_smem_layout_staged)],
+                cute.struct.MemRange[self.q_dtype, cute.cosize(p_smem_layout_staged) + pd_cosize],
                 1024,
             ]
             smem_page_table: cute.struct.MemRange[cutlass.Int32, 128 * self.load_pt_stage]
@@ -539,6 +633,7 @@ class DSparkAttentionKernel:
             vc_smem_layout_for_tma_draft,
             cta_layout_vmnk,
             tile_sched_params,
+            fold_args,
             AttentionKernelSharedStorage,
         ).launch(
             grid=grid,
@@ -616,6 +711,7 @@ class DSparkAttentionKernel:
         vc_smem_layout_for_tma_draft: cute.ComposedLayout,
         cta_layout_vmnk: cute.Layout,
         tile_sched_params,
+        fold_args: tuple,
         SharedStorage: cutlass.Constexpr,
     ):
         """Run the persistent, warp-specialized DSpark device pipeline.
@@ -632,6 +728,20 @@ class DSparkAttentionKernel:
         bidx, _, _ = cute.arch.block_idx()
         mma_tile_coord_v = bidx % cute.size(tiled_mma_qk.thr_id.shape)
         is_leader_cta = mma_tile_coord_v == 0
+        fold = SimpleNamespace()
+        if cutlass.const_expr(self.fold_draft):
+            (
+                fold.tiled_mma_qk_draft,
+                fold.tma_atom_kd,
+                fold.mKd,
+                fold.tma_atom_vd,
+                fold.mVd,
+                kd_smem_layout_staged,
+                kd_smem_layout_for_tma,
+                vd_smem_layout_staged,
+                vd_smem_layout_for_tma,
+                pd_smem_layout_staged,
+            ) = fold_args
 
         # Prefetch tma descriptor
         if warp_idx == self.mma_warp_id:
@@ -642,6 +752,9 @@ class DSparkAttentionKernel:
             for tile in cutlass.range_constexpr(len(self.history_tile_sizes)):
                 cpasync.prefetch_descriptor(tma_atom_c_latent_transpose_win[tile])
             cpasync.prefetch_descriptor(tma_atom_c_latent_transpose_draft)
+            if cutlass.const_expr(self.fold_draft):
+                cpasync.prefetch_descriptor(fold.tma_atom_kd)
+                cpasync.prefetch_descriptor(fold.tma_atom_vd)
 
         # Alloc
         smem = cutlass_memory.SmemAllocator()
@@ -715,6 +828,24 @@ class DSparkAttentionKernel:
             p_smem_layout_staged.outer, swizzle=p_smem_layout_staged.inner
         )
         sPT = storage.smem_page_table.get_tensor(cute.make_layout((128, self.load_pt_stage)))
+        if cutlass.const_expr(self.fold_draft):
+            # Draft K and V^T stages are views of the shared K/V ring.
+            fold.sKd = storage.smem_kc.get_tensor(
+                kd_smem_layout_staged.outer, swizzle=kd_smem_layout_staged.inner
+            )
+            fold.sKd_for_tma = storage.smem_kc.get_tensor(
+                kd_smem_layout_for_tma.outer, swizzle=kd_smem_layout_for_tma.inner
+            )
+            sVd_ptr = cute.recast_ptr(sKC.iterator, vd_smem_layout_staged.inner)
+            fold.sVd = cute.make_tensor(sVd_ptr, vd_smem_layout_staged.outer)
+            fold.sVd_for_tma = cute.make_tensor(sVd_ptr, vd_smem_layout_for_tma.outer)
+            fold.sPd = cute.make_tensor(
+                cute.recast_ptr(
+                    storage.smem_p.data_ptr() + cute.cosize(p_smem_layout_staged),
+                    pd_smem_layout_staged.inner,
+                ),
+                pd_smem_layout_staged.outer,
+            )
         # (compute_threads,)
         softmax_smem_exchange = storage.softmax_smem_exchange.get_tensor(
             cute.make_layout(self.num_compute_warps * self.threads_per_warp)
@@ -780,27 +911,7 @@ class DSparkAttentionKernel:
                 tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
             )
             work_tile = tile_sched.initial_work_tile_info()
-            while work_tile.is_valid_tile:
-                blk_coord = work_tile.tile_idx
-                # Construct fixed common/tma_qk/tma_pv params for load_tma
-                tma_common_params = SimpleNamespace(
-                    blk_coord=blk_coord,
-                    position=cutlass.Int32(cache_seqs[blk_coord[2]]),
-                    window_end=cutlass.Int32(cache_seqs[blk_coord[2]]) % 128,
-                    valid_start=max(
-                        0,
-                        cutlass.Int32(cache_seqs[blk_coord[2]])
-                        - cutlass.Int32(window_valid_lens[blk_coord[2]]),
-                    ),
-                    valid_end=min(
-                        cutlass.Int32(cache_seqs[blk_coord[2]]),
-                        cutlass.Int32(capacities[blk_coord[2]]),
-                    ),
-                    load_q_pipeline=load_q_pipeline,
-                    load_kv_pipeline=load_kv_pipeline,
-                    sPT=sPT,
-                    load_pt_pipeline=load_pt_pipeline,
-                )
+            if cutlass.const_expr(self.fold_draft):
                 tma_qk_params = SimpleNamespace(
                     tiled_mma_qk=tiled_mma_qk,
                     tma_atom_q_latent=tma_atom_q_latent,
@@ -812,6 +923,9 @@ class DSparkAttentionKernel:
                     sQ=sQ,
                     sKC_win=sKC_for_tma_win,
                     sKC_draft=sKC_for_tma_draft,
+                    tma_atom_kd=fold.tma_atom_kd,
+                    mKd=fold.mKd,
+                    sKd=fold.sKd_for_tma,
                 )
                 tma_pv_params = SimpleNamespace(
                     tiled_mma_pv=tiled_mma_pv,
@@ -823,23 +937,91 @@ class DSparkAttentionKernel:
                     mCLT_draft=mCLT_draft,
                     sVC_win=sVC_for_tma_win,
                     sVC_draft=sVC_for_tma_draft,
+                    tma_atom_vd=fold.tma_atom_vd,
+                    mVd=fold.mVd,
+                    sVd=fold.sVd_for_tma,
                 )
-                (
-                    load_q_producer_state,
-                    load_kv_producer_state,
-                    load_pt_consumer_state,
-                    load_pt_release_state,
-                ) = self.load_tma(
-                    tma_common_params,
-                    tma_qk_params,
-                    tma_pv_params,
-                    load_q_producer_state,
-                    load_kv_producer_state,
-                    load_pt_consumer_state,
-                    load_pt_release_state,
-                )
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
+                pipes = (load_q_pipeline, load_kv_pipeline, sPT, load_pt_pipeline)
+                while work_tile.is_valid_tile:
+                    (
+                        load_q_producer_state,
+                        load_kv_producer_state,
+                        load_pt_consumer_state,
+                        load_pt_release_state,
+                    ) = self.load_tma(
+                        self._tma_tile_params(
+                            work_tile.tile_idx, cache_seqs, window_valid_lens, capacities, pipes
+                        ),
+                        tma_qk_params,
+                        tma_pv_params,
+                        load_q_producer_state,
+                        load_kv_producer_state,
+                        load_pt_consumer_state,
+                        load_pt_release_state,
+                    )
+                    tile_sched.advance_to_next_work()
+                    work_tile = tile_sched.get_current_work()
+            else:
+                while work_tile.is_valid_tile:
+                    blk_coord = work_tile.tile_idx
+                    # Construct fixed common/tma_qk/tma_pv params for load_tma
+                    tma_common_params = SimpleNamespace(
+                        blk_coord=blk_coord,
+                        position=cutlass.Int32(cache_seqs[blk_coord[2]]),
+                        window_end=cutlass.Int32(cache_seqs[blk_coord[2]]) % 128,
+                        valid_start=max(
+                            0,
+                            cutlass.Int32(cache_seqs[blk_coord[2]])
+                            - cutlass.Int32(window_valid_lens[blk_coord[2]]),
+                        ),
+                        valid_end=min(
+                            cutlass.Int32(cache_seqs[blk_coord[2]]),
+                            cutlass.Int32(capacities[blk_coord[2]]),
+                        ),
+                        load_q_pipeline=load_q_pipeline,
+                        load_kv_pipeline=load_kv_pipeline,
+                        sPT=sPT,
+                        load_pt_pipeline=load_pt_pipeline,
+                    )
+                    tma_qk_params = SimpleNamespace(
+                        tiled_mma_qk=tiled_mma_qk,
+                        tma_atom_q_latent=tma_atom_q_latent,
+                        tma_atom_c_latent_win=tma_atom_c_latent_win,
+                        tma_atom_c_latent_draft=tma_atom_c_latent_draft,
+                        mQL=mQL,
+                        mCL_win=mCL_win,
+                        mCL_draft=mCL_draft,
+                        sQ=sQ,
+                        sKC_win=sKC_for_tma_win,
+                        sKC_draft=sKC_for_tma_draft,
+                    )
+                    tma_pv_params = SimpleNamespace(
+                        tiled_mma_pv=tiled_mma_pv,
+                        tma_atom_c_latent_transpose_win=tma_atom_c_latent_transpose_win,
+                        tma_atom_c_latent_transpose_draft=tma_atom_c_latent_transpose_draft,
+                        mCL_win=mCL_win,
+                        mCL_draft=mCL_draft,
+                        mCLT_win=mCLT_win,
+                        mCLT_draft=mCLT_draft,
+                        sVC_win=sVC_for_tma_win,
+                        sVC_draft=sVC_for_tma_draft,
+                    )
+                    (
+                        load_q_producer_state,
+                        load_kv_producer_state,
+                        load_pt_consumer_state,
+                        load_pt_release_state,
+                    ) = self.load_tma(
+                        tma_common_params,
+                        tma_qk_params,
+                        tma_pv_params,
+                        load_q_producer_state,
+                        load_kv_producer_state,
+                        load_pt_consumer_state,
+                        load_pt_release_state,
+                    )
+                    tile_sched.advance_to_next_work()
+                    work_tile = tile_sched.get_current_work()
 
             load_q_pipeline.producer_tail(load_q_producer_state)
             load_kv_pipeline.producer_tail(load_kv_producer_state)
@@ -873,49 +1055,101 @@ class DSparkAttentionKernel:
                 tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim()
             )
             work_tile = tile_sched.initial_work_tile_info()
-            while work_tile.is_valid_tile:
-                blk_coord = work_tile.tile_idx
+            if cutlass.const_expr(self.fold_draft):
+                tiled_mma_qk_draft = fold.tiled_mma_qk_draft
                 mma_common_params = SimpleNamespace(
-                    blk_coord=blk_coord,
                     load_q_pipeline=load_q_pipeline,
                     load_kv_pipeline=load_kv_pipeline,
                     tmem_ptr=tmem_ptr,
-                    is_leader_cta=is_leader_cta,
                     L=mCL_draft.shape[1],
                 )
                 mma_qk_params = SimpleNamespace(
-                    mma_s_pipeline=mma_s_pipeline,
-                    sQ=sQ,
-                    sKC=sKC,
+                    mma_s_pipeline=mma_s_pipeline, sQ=sQ, sKC=sKC, sKd=fold.sKd
                 )
                 mma_pv_params = SimpleNamespace(
                     p_mma_pipeline=p_mma_pipeline,
                     mma_o_pipeline=mma_o_pipeline,
                     sP=sP,
                     sVC=sVC,
+                    sPd=fold.sPd,
+                    sVd=fold.sVd,
                 )
-                (
-                    tiled_mma_qk,
-                    tiled_mma_pv,
-                    load_q_consumer_state,
-                    load_kv_consumer_state,
-                    mma_s_producer_state,
-                    p_mma_consumer_state,
-                    mma_o_producer_state,
-                ) = self.mma(
-                    mma_common_params,
-                    mma_qk_params,
-                    mma_pv_params,
-                    tiled_mma_qk,
-                    tiled_mma_pv,
-                    load_q_consumer_state,
-                    load_kv_consumer_state,
-                    mma_s_producer_state,
-                    p_mma_consumer_state,
-                    mma_o_producer_state,
-                )
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
+                if is_leader_cta:
+                    while work_tile.is_valid_tile:
+                        (
+                            tiled_mma_qk,
+                            tiled_mma_qk_draft,
+                            load_q_consumer_state,
+                            load_kv_consumer_state,
+                            mma_s_producer_state,
+                        ) = self.mma_qk_fold(
+                            mma_common_params,
+                            mma_qk_params,
+                            tiled_mma_qk,
+                            tiled_mma_qk_draft,
+                            load_q_consumer_state,
+                            load_kv_consumer_state,
+                            mma_s_producer_state,
+                        )
+                        (
+                            tiled_mma_pv,
+                            load_kv_consumer_state,
+                            p_mma_consumer_state,
+                            mma_o_producer_state,
+                        ) = self.mma_pv_fold(
+                            mma_common_params,
+                            mma_pv_params,
+                            tiled_mma_pv,
+                            load_kv_consumer_state,
+                            p_mma_consumer_state,
+                            mma_o_producer_state,
+                        )
+                        tile_sched.advance_to_next_work()
+                        work_tile = tile_sched.get_current_work()
+            else:
+                while work_tile.is_valid_tile:
+                    blk_coord = work_tile.tile_idx
+                    mma_common_params = SimpleNamespace(
+                        blk_coord=blk_coord,
+                        load_q_pipeline=load_q_pipeline,
+                        load_kv_pipeline=load_kv_pipeline,
+                        tmem_ptr=tmem_ptr,
+                        is_leader_cta=is_leader_cta,
+                        L=mCL_draft.shape[1],
+                    )
+                    mma_qk_params = SimpleNamespace(
+                        mma_s_pipeline=mma_s_pipeline,
+                        sQ=sQ,
+                        sKC=sKC,
+                    )
+                    mma_pv_params = SimpleNamespace(
+                        p_mma_pipeline=p_mma_pipeline,
+                        mma_o_pipeline=mma_o_pipeline,
+                        sP=sP,
+                        sVC=sVC,
+                    )
+                    (
+                        tiled_mma_qk,
+                        tiled_mma_pv,
+                        load_q_consumer_state,
+                        load_kv_consumer_state,
+                        mma_s_producer_state,
+                        p_mma_consumer_state,
+                        mma_o_producer_state,
+                    ) = self.mma(
+                        mma_common_params,
+                        mma_qk_params,
+                        mma_pv_params,
+                        tiled_mma_qk,
+                        tiled_mma_pv,
+                        load_q_consumer_state,
+                        load_kv_consumer_state,
+                        mma_s_producer_state,
+                        p_mma_consumer_state,
+                        mma_o_producer_state,
+                    )
+                    tile_sched.advance_to_next_work()
+                    work_tile = tile_sched.get_current_work()
 
             mma_s_pipeline.producer_tail(mma_s_producer_state)
             mma_o_pipeline.producer_tail(mma_o_producer_state)
@@ -955,6 +1189,7 @@ class DSparkAttentionKernel:
                 compute_common_params = SimpleNamespace(
                     blk_coord=blk_coord,
                     smem_exchange=softmax_smem_exchange,
+                    first_tile=tile_sched.current_work_linear_idx < tile_sched.num_persistent_sm,
                     mO=mO,
                     K=self.get_cache_seq_len(cache_seqs, blk_coord[2]),
                     window_valid_len=self.get_window_valid_len(
@@ -975,6 +1210,9 @@ class DSparkAttentionKernel:
                     p_mma_pipeline=p_mma_pipeline,
                     softmax_scale_log2=softmax_scale_log2,
                 )
+                if cutlass.const_expr(self.fold_draft):
+                    compute_softmax_params.tiled_mma_qk_draft = fold.tiled_mma_qk_draft
+                    compute_softmax_params.sPd = fold.sPd
                 mma_s_consumer_state, p_mma_producer_state, p_cor_producer_state = self.compute(
                     compute_common_params,
                     compute_softmax_params,
@@ -1011,6 +1249,7 @@ class DSparkAttentionKernel:
                 compute_common_params = SimpleNamespace(
                     blk_coord=blk_coord,
                     smem_exchange=epilogue_smem_exchange,
+                    first_tile=tile_sched.current_work_linear_idx < tile_sched.num_persistent_sm,
                     mO=mO,
                     K=self.get_cache_seq_len(cache_seqs, blk_coord[2]),
                     L=mCL_draft.shape[1],
@@ -1036,6 +1275,30 @@ class DSparkAttentionKernel:
                 work_tile = tile_sched.get_current_work()
 
         return
+
+    @cute.jit
+    def _tma_tile_params(
+        self,
+        blk_coord: cute.Coord,
+        cache_seqs: cute.Tensor,
+        window_valid_lens: cute.Tensor,
+        capacities: cute.Tensor,
+        pipes: tuple,
+    ) -> SimpleNamespace:
+        """Per-tile TMA parameters for the folded load sequence."""
+        load_q_pipeline, load_kv_pipeline, sPT, load_pt_pipeline = pipes
+        position = cutlass.Int32(cache_seqs[blk_coord[2]])
+        return SimpleNamespace(
+            blk_coord=blk_coord,
+            position=position,
+            window_end=position % 128,
+            valid_start=max(0, position - cutlass.Int32(window_valid_lens[blk_coord[2]])),
+            valid_end=min(position, cutlass.Int32(capacities[blk_coord[2]])),
+            load_q_pipeline=load_q_pipeline,
+            load_kv_pipeline=load_kv_pipeline,
+            sPT=sPT,
+            load_pt_pipeline=load_pt_pipeline,
+        )
 
     @cute.jit
     def get_cache_seq_len(
@@ -1116,11 +1379,13 @@ class DSparkAttentionKernel:
         load_pt_pipeline.producer_commit(load_pt_producer_state)
         load_pt_producer_state.advance()
 
-        load_pt_pipeline.producer_acquire(load_pt_producer_state)
-        if lane == 0:
-            common_params.sPT[0, load_pt_producer_state.index] = batch
-        load_pt_pipeline.producer_commit(load_pt_producer_state)
-        load_pt_producer_state.advance()
+        # The folded tile reads the draft block from its batch coordinate directly.
+        if cutlass.const_expr(not self.fold_draft):
+            load_pt_pipeline.producer_acquire(load_pt_producer_state)
+            if lane == 0:
+                common_params.sPT[0, load_pt_producer_state.index] = batch
+            load_pt_pipeline.producer_commit(load_pt_producer_state)
+            load_pt_producer_state.advance()
         return load_pt_producer_state
 
     @cute.jit
@@ -1255,6 +1520,118 @@ class DSparkAttentionKernel:
         v_params.tVCsVC_win = tVCsVC_win
         v_params.tVCsVC_draft = tVCsVC_draft
 
+        if cutlass.const_expr(self.fold_draft):
+            (
+                load_q_producer_state,
+                load_kv_producer_state,
+                load_pt_consumer_state,
+                load_pt_release_state,
+            ) = self.load_tma_fold(
+                common_params,
+                qk_params,
+                v_params,
+                load_q_producer_state,
+                load_kv_producer_state,
+                load_pt_consumer_state,
+                load_pt_release_state,
+            )
+        else:
+            load_q_producer_state, load_kv_producer_state, load_pt_consumer_state = (
+                self.load_tma_qk_one_k_tile(
+                    common_params,
+                    qk_params,
+                    load_q_producer_state,
+                    load_kv_producer_state,
+                    load_pt_consumer_state,
+                    is_window=True,
+                    load_q=True,
+                )
+            )
+            load_q_producer_state, load_kv_producer_state, load_pt_consumer_state = (
+                self.load_tma_qk_one_k_tile(
+                    common_params,
+                    qk_params,
+                    load_q_producer_state,
+                    load_kv_producer_state,
+                    load_pt_consumer_state,
+                    is_window=False,
+                    load_q=False,
+                )
+            )
+            load_kv_producer_state, load_pt_release_state = self.load_tma_v_one_k_tile(
+                common_params,
+                v_params,
+                load_kv_producer_state,
+                load_pt_release_state,
+                is_window=True,
+            )
+
+            load_kv_producer_state, load_pt_release_state = self.load_tma_v_one_k_tile(
+                common_params,
+                v_params,
+                load_kv_producer_state,
+                load_pt_release_state,
+                is_window=False,
+            )
+        return (
+            load_q_producer_state,
+            load_kv_producer_state,
+            load_pt_consumer_state,
+            load_pt_release_state,
+        )
+
+    @cute.jit
+    def load_tma_fold(
+        self,
+        common_params: SimpleNamespace,
+        qk_params: SimpleNamespace,
+        v_params: SimpleNamespace,
+        load_q_producer_state: pipeline.PipelineState,
+        load_kv_producer_state: pipeline.PipelineState,
+        load_pt_consumer_state: pipeline.PipelineState,
+        load_pt_release_state: pipeline.PipelineState,
+    ) -> tuple[
+        pipeline.PipelineState,
+        pipeline.PipelineState,
+        pipeline.PipelineState,
+        pipeline.PipelineState,
+    ]:
+        """Issue one tile's Q, draft K, window K, window V and draft V^T, in the MMA warp's order."""
+        batch = common_params.blk_coord[2]
+        cta = common_params.blk_coord[0] % qk_params.tiled_mma_qk.thr_id.shape
+        load_kv_pipeline = common_params.load_kv_pipeline
+        # Q and the draft rows need no page table, so they go out first.
+        common_params.load_q_pipeline.producer_acquire(load_q_producer_state)
+        tma_bar_ptr = common_params.load_q_pipeline.producer_get_barrier(load_q_producer_state)
+        for i in cutlass.range(self.iterations_qk_latent):
+            cute.copy(
+                qk_params.tma_atom_q_latent,
+                qk_params.tQLgQL[None, 0, i],
+                qk_params.tQsQ[None, (i, 0)],
+                tma_bar_ptr=tma_bar_ptr,
+            )
+        load_q_producer_state.advance()
+
+        kd_rows = self.draft_n // qk_params.tiled_mma_qk.thr_id.shape
+        gKd = cute.tiled_divide(qk_params.mKd, (kd_rows, self.mma_qk_tiler[2]))
+        tKdsKd, tKdgKd = cpasync.tma_partition(
+            qk_params.tma_atom_kd,
+            0,
+            cute.make_layout(1),
+            qk_params.sKd,
+            gKd[None, cta, None, None],
+        )
+        load_kv_pipeline.producer_acquire(load_kv_producer_state)
+        tma_bar_ptr = load_kv_pipeline.producer_get_barrier(load_kv_producer_state)
+        for i in cutlass.range_constexpr(self.iterations_qk_latent):
+            cute.copy(
+                qk_params.tma_atom_kd,
+                tKdgKd[None, i, batch],
+                tKdsKd[None, 0, 0, load_kv_producer_state.index * self.iterations_qk_latent + i],
+                tma_bar_ptr=tma_bar_ptr,
+            )
+        load_kv_producer_state.advance()
+
         load_q_producer_state, load_kv_producer_state, load_pt_consumer_state = (
             self.load_tma_qk_one_k_tile(
                 common_params,
@@ -1263,20 +1640,10 @@ class DSparkAttentionKernel:
                 load_kv_producer_state,
                 load_pt_consumer_state,
                 is_window=True,
-                load_q=True,
-            )
-        )
-        load_q_producer_state, load_kv_producer_state, load_pt_consumer_state = (
-            self.load_tma_qk_one_k_tile(
-                common_params,
-                qk_params,
-                load_q_producer_state,
-                load_kv_producer_state,
-                load_pt_consumer_state,
-                is_window=False,
                 load_q=False,
             )
         )
+
         load_kv_producer_state, load_pt_release_state = self.load_tma_v_one_k_tile(
             common_params,
             v_params,
@@ -1285,13 +1652,29 @@ class DSparkAttentionKernel:
             is_window=True,
         )
 
-        load_kv_producer_state, load_pt_release_state = self.load_tma_v_one_k_tile(
-            common_params,
-            v_params,
-            load_kv_producer_state,
-            load_pt_release_state,
-            is_window=False,
+        cta_n = self.mma_pv_tiler[1] // v_params.tiled_mma_pv.thr_id.shape
+        gVd = cute.flat_divide(v_params.mVd, (self.mma_pv_tiler[1], self.draft_n))
+        gVd = cute.logical_divide(gVd, (cta_n,))[
+            (None, common_params.blk_coord[0]), None, None, None, None
+        ]
+        tOgVd = cute.tiled_divide(gVd, (cta_n, self.draft_n))[None, 0, 0, None, None, None]
+        tVdsVd, tVdgVd = cpasync.tma_partition(
+            v_params.tma_atom_vd,
+            0,
+            cute.make_layout(1),
+            v_params.sVd,
+            tOgVd,
         )
+        load_kv_pipeline.producer_acquire(load_kv_producer_state)
+        tma_bar_ptr = load_kv_pipeline.producer_get_barrier(load_kv_producer_state)
+        for j in cutlass.range_constexpr(self.iterations_pv_n):
+            cute.copy(
+                v_params.tma_atom_vd,
+                tVdgVd[None, j, 0, batch],
+                tVdsVd[None, 0, 0, load_kv_producer_state.index * self.iterations_pv_n + j],
+                tma_bar_ptr=tma_bar_ptr,
+            )
+        load_kv_producer_state.advance()
         return (
             load_q_producer_state,
             load_kv_producer_state,
@@ -1760,6 +2143,183 @@ class DSparkAttentionKernel:
         )
 
     @cute.jit
+    def _consumer_wait_or_skip(
+        self, pipe, state: pipeline.PipelineState, flip: cutlass.Int32, stages: cutlass.Constexpr
+    ) -> None:
+        """``consumer_wait`` on ``state`` (flip 0), or skip it via the pipeline's try-wait token (flip 1, the dry pass);
+        a parity trick would block forever on the next phase once the producer has completed this one."""
+        pipe.consumer_wait(state, cutlass.Boolean(flip != 0))
+
+    @cute.jit
+    def _s_staged(
+        self, tiled_mma: cute.TiledMma, tmem_ptr: cute.Pointer, n: int, column: int
+    ) -> cute.Tensor:
+        """The ``n`` score columns starting at ``column`` of every folded S stage."""
+        frag = tiled_mma.make_fragment_C(tiled_mma.partition_shape_C((self.mma_qk_tiler[0], n)))
+        layout = cute.append(
+            frag.layout, cute.make_layout(self.mma_s_stage, stride=self.s_stage_cols)
+        )
+        return cute.make_tensor(tmem_ptr + column, layout)
+
+    @cute.jit
+    def mma_qk_fold(
+        self,
+        common_params: SimpleNamespace,
+        qk_params: SimpleNamespace,
+        tiled_mma_qk: cute.TiledMma,
+        tiled_mma_qk_draft: cute.TiledMma,
+        load_q_consumer_state: pipeline.PipelineState,
+        load_kv_consumer_state: pipeline.PipelineState,
+        mma_s_producer_state: pipeline.PipelineState,
+    ) -> tuple[
+        cute.TiledMma,
+        cute.TiledMma,
+        pipeline.PipelineState,
+        pipeline.PipelineState,
+        pipeline.PipelineState,
+    ]:
+        """Score one tile into one S stage: the draft rows (they land first), then the window."""
+        tSrQ = tiled_mma_qk.make_fragment_A(qk_params.sQ)
+        tSrKC = tiled_mma_qk.make_fragment_B(qk_params.sKC)
+        tSrQd = tiled_mma_qk_draft.make_fragment_A(qk_params.sQ)
+        tSrKd = tiled_mma_qk_draft.make_fragment_B(qk_params.sKd)
+        s_index = mma_s_producer_state.index
+        tStS = self._s_staged(tiled_mma_qk, common_params.tmem_ptr, self.mma_qk_tiler[1], 0)[
+            None, None, None, s_index
+        ]
+        tSdS = self._s_staged(
+            tiled_mma_qk_draft,
+            common_params.tmem_ptr,
+            self.draft_n,
+            self.mma_qk_tiler[1] // self.warps_in_n,
+        )[None, None, None, s_index]
+
+        qk_params.mma_s_pipeline.producer_acquire(mma_s_producer_state)
+        load_q_pipeline = common_params.load_q_pipeline
+        load_kv_pipeline = common_params.load_kv_pipeline
+        load_q_pipeline.consumer_wait(load_q_consumer_state)
+        load_q_release_state = load_q_consumer_state.clone()
+        load_q_consumer_state.advance()
+
+        load_kv_pipeline.consumer_wait(load_kv_consumer_state)
+        kd_base = load_kv_consumer_state.index * self.iterations_qk_latent
+        tiled_mma_qk_draft.set(tcgen05.Field.ACCUMULATE, False)
+        for q_stage in range(self.iterations_qk_latent):
+            for k_block in cutlass.range(cute.size(tSrQd.shape[2])):
+                cute.gemm(
+                    tiled_mma_qk_draft,
+                    tSdS,
+                    tSrQd[None, None, k_block, q_stage],
+                    tSrKd[None, None, k_block, kd_base + q_stage],
+                    tSdS,
+                )
+                tiled_mma_qk_draft.set(tcgen05.Field.ACCUMULATE, True)
+        load_kv_pipeline.consumer_release(load_kv_consumer_state)
+        load_kv_consumer_state.advance()
+
+        tiled_mma_qk.set(tcgen05.Field.ACCUMULATE, False)
+        for q_stage in range(self.iterations_qk_latent):
+            load_kv_pipeline.consumer_wait(load_kv_consumer_state)
+            kc_stage = load_kv_consumer_state.index
+            for k_block in cutlass.range(cute.size(tSrQ.shape[2])):
+                cute.gemm(
+                    tiled_mma_qk,
+                    tStS,
+                    tSrQ[None, None, k_block, q_stage],
+                    tSrKC[None, None, k_block, kc_stage],
+                    tStS,
+                )
+                tiled_mma_qk.set(tcgen05.Field.ACCUMULATE, True)
+            load_kv_pipeline.consumer_release(load_kv_consumer_state)
+            load_kv_consumer_state.advance()
+
+        qk_params.mma_s_pipeline.producer_commit(mma_s_producer_state)
+        mma_s_producer_state.advance()
+        load_q_pipeline.consumer_release(load_q_release_state)
+        return (
+            tiled_mma_qk,
+            tiled_mma_qk_draft,
+            load_q_consumer_state,
+            load_kv_consumer_state,
+            mma_s_producer_state,
+        )
+
+    @cute.jit
+    def mma_pv_fold(
+        self,
+        common_params: SimpleNamespace,
+        pv_params: SimpleNamespace,
+        tiled_mma_pv: cute.TiledMma,
+        load_kv_consumer_state: pipeline.PipelineState,
+        p_mma_consumer_state: pipeline.PipelineState,
+        mma_o_producer_state: pipeline.PipelineState,
+    ) -> tuple[
+        cute.TiledMma,
+        pipeline.PipelineState,
+        pipeline.PipelineState,
+        pipeline.PipelineState,
+    ]:
+        """Accumulate one tile's PV over the window keys, then the draft keys."""
+        tOrP = tiled_mma_pv.make_fragment_A(pv_params.sP)
+        tOrVC = tiled_mma_pv.make_fragment_B(pv_params.sVC)
+        tOrPd = tiled_mma_pv.make_fragment_A(pv_params.sPd)
+        tOrVd = tiled_mma_pv.make_fragment_B(pv_params.sVd)
+        tOtO_shape = tiled_mma_pv.partition_shape_C(cute.select(self.mma_pv_tiler, mode=[0, 1]))
+        tOtO_layout = cute.append(
+            tiled_mma_pv.make_fragment_C(tOtO_shape).layout,
+            cute.make_layout(
+                common_params.L // self.mma_pv_tiler[1],
+                stride=self.mma_pv_tiler[1] // self.warps_in_n,
+            ),
+        )
+        tOtO_staged = cute.make_tensor(common_params.tmem_ptr + self.tmem_o_offset, tOtO_layout)
+
+        pv_params.mma_o_pipeline.producer_acquire(mma_o_producer_state)
+        pv_params.p_mma_pipeline.consumer_wait(p_mma_consumer_state)
+        load_kv_pipeline = common_params.load_kv_pipeline
+        tiled_mma_pv.set(tcgen05.Field.ACCUMULATE, False)
+        for p_stage in range(self.iterations_pv_k):
+            accumulate_flag = tiled_mma_pv.get(tcgen05.Field.ACCUMULATE)
+            for acc_stage in range(self.iterations_pv_n):
+                load_kv_pipeline.consumer_wait(load_kv_consumer_state)
+                tiled_mma_pv.set(tcgen05.Field.ACCUMULATE, accumulate_flag)
+                vc_stage = load_kv_consumer_state.index
+                tOtO = tOtO_staged[None, None, None, acc_stage]
+                for k_block in cutlass.range(tOrP.shape[2]):
+                    cute.gemm(
+                        tiled_mma_pv,
+                        tOtO,
+                        tOrP[None, None, k_block, (p_stage, p_mma_consumer_state.index)],
+                        tOrVC[None, None, k_block, vc_stage],
+                        tOtO,
+                    )
+                    tiled_mma_pv.set(tcgen05.Field.ACCUMULATE, True)
+                load_kv_pipeline.consumer_release(load_kv_consumer_state)
+                load_kv_consumer_state.advance()
+
+        # The draft keys add one K=16 block per N pass; P and V^T beyond it are zero.
+        load_kv_pipeline.consumer_wait(load_kv_consumer_state)
+        vd_base = load_kv_consumer_state.index * self.iterations_pv_n
+        tiled_mma_pv.set(tcgen05.Field.ACCUMULATE, True)
+        for acc_stage in range(self.iterations_pv_n):
+            tOtO = tOtO_staged[None, None, None, acc_stage]
+            cute.gemm(
+                tiled_mma_pv,
+                tOtO,
+                tOrPd[None, None, 0, (0, p_mma_consumer_state.index)],
+                tOrVd[None, None, 0, vd_base + acc_stage],
+                tOtO,
+            )
+        load_kv_pipeline.consumer_release(load_kv_consumer_state)
+        load_kv_consumer_state.advance()
+
+        pv_params.p_mma_pipeline.consumer_release(p_mma_consumer_state)
+        p_mma_consumer_state.advance()
+        pv_params.mma_o_pipeline.producer_commit(mma_o_producer_state)
+        mma_o_producer_state.advance()
+        return tiled_mma_pv, load_kv_consumer_state, p_mma_consumer_state, mma_o_producer_state
+
+    @cute.jit
     def mma_qk(
         self,
         common_params: SimpleNamespace,
@@ -1928,50 +2488,68 @@ class DSparkAttentionKernel:
         correction_factor = self.acc_dtype(1)
         common_params.p_cor_pipeline.producer_acquire(p_cor_producer_state)
 
-        # Rolling-window tile: all physical columns are present; the softmax
-        # helper applies the runtime initialized-row mask when needed.
-        (
-            mma_s_consumer_state,
-            p_mma_producer_state,
-            p_cor_producer_state,
-            row_max,
-            row_sum,
-            correction_factor,
-        ) = self.softmax(
-            common_params,
-            softmax_params,
-            cutlass.Int32(0),
-            mma_s_consumer_state,
-            p_mma_producer_state,
-            p_cor_producer_state,
-            row_max,
-            row_sum,
-            correction_factor,
-            False,
-            False,
-        )
+        if cutlass.const_expr(self.fold_draft):
+            (
+                mma_s_consumer_state,
+                p_mma_producer_state,
+                p_cor_producer_state,
+                row_max,
+                row_sum,
+                correction_factor,
+            ) = self.softmax_fold(
+                common_params,
+                softmax_params,
+                mma_s_consumer_state,
+                p_mma_producer_state,
+                p_cor_producer_state,
+                row_max,
+                row_sum,
+            )
+        else:
+            # Rolling-window tile: all physical columns are present; the softmax
+            # helper applies the runtime initialized-row mask when needed.
+            (
+                mma_s_consumer_state,
+                p_mma_producer_state,
+                p_cor_producer_state,
+                row_max,
+                row_sum,
+                correction_factor,
+            ) = self.softmax(
+                common_params,
+                softmax_params,
+                cutlass.Int32(0),
+                mma_s_consumer_state,
+                p_mma_producer_state,
+                p_cor_producer_state,
+                row_max,
+                row_sum,
+                correction_factor,
+                False,
+                False,
+            )
 
-        # The draft-block tile is always the final, masked tile.
-        (
-            mma_s_consumer_state,
-            p_mma_producer_state,
-            p_cor_producer_state,
-            row_max,
-            row_sum,
-            correction_factor,
-        ) = self.softmax(
-            common_params,
-            softmax_params,
-            cutlass.Int32(1),
-            mma_s_consumer_state,
-            p_mma_producer_state,
-            p_cor_producer_state,
-            row_max,
-            row_sum,
-            correction_factor,
-            True,
-            True,
-        )
+            # The draft-block tile is always the final, masked tile.
+            (
+                mma_s_consumer_state,
+                p_mma_producer_state,
+                p_cor_producer_state,
+                row_max,
+                row_sum,
+                correction_factor,
+            ) = self.softmax(
+                common_params,
+                softmax_params,
+                cutlass.Int32(1),
+                mma_s_consumer_state,
+                p_mma_producer_state,
+                p_cor_producer_state,
+                row_max,
+                row_sum,
+                correction_factor,
+                True,
+                True,
+            )
 
         return mma_s_consumer_state, p_mma_producer_state, p_cor_producer_state
 
@@ -1983,23 +2561,30 @@ class DSparkAttentionKernel:
         p_cor_consumer_state: pipeline.PipelineState,
         mma_o_consumer_state: pipeline.PipelineState,
     ) -> tuple[pipeline.PipelineState, pipeline.PipelineState]:
-        """Consume two correction records, rescale, and run the epilogue."""
+        """Consume the tile's correction records, rescale (two-pass only), and run the epilogue."""
 
-        # First-tile metadata establishes the online-softmax state. The second
-        # tile may require rescaling the first PV accumulation before the final
-        # PV result is consumed by the epilogue.
-        p_cor_consumer_state, _, _, _, _ = self.get_correction_factor(
-            common_params, p_cor_consumer_state
-        )
-        p_cor_consumer_state, row_sum, row_max, correction_factor, no_correction = (
-            self.get_correction_factor(common_params, p_cor_consumer_state)
-        )
-        mma_o_consumer_state = self.rescale(
-            common_params,
-            mma_o_consumer_state,
-            correction_factor,
-            no_correction,
-        )
+        if cutlass.const_expr(self.fold_draft):
+            # The first tile runs the epilogue body twice: a dry pass (garbage O, row_sum 1, no stores, waits on
+            # completed parities) while the softmax / PV run, then the real pass from a warm I-cache.
+            return self.correction_fold(
+                common_params, epilogue_params, p_cor_consumer_state, mma_o_consumer_state
+            )
+        else:
+            # First-tile metadata establishes the online-softmax state. The second
+            # tile may require rescaling the first PV accumulation before the final
+            # PV result is consumed by the epilogue.
+            p_cor_consumer_state, _, _, _, _ = self.get_correction_factor(
+                common_params, p_cor_consumer_state
+            )
+            p_cor_consumer_state, row_sum, row_max, correction_factor, no_correction = (
+                self.get_correction_factor(common_params, p_cor_consumer_state)
+            )
+            mma_o_consumer_state = self.rescale(
+                common_params,
+                mma_o_consumer_state,
+                correction_factor,
+                no_correction,
+            )
         mma_o_consumer_state = self.epilogue(
             common_params,
             epilogue_params,
@@ -2009,6 +2594,151 @@ class DSparkAttentionKernel:
         )
 
         return p_cor_consumer_state, mma_o_consumer_state
+
+    @cute.jit
+    def correction_fold(
+        self,
+        common_params: SimpleNamespace,
+        epilogue_params: SimpleNamespace,
+        p_cor_consumer_state: pipeline.PipelineState,
+        mma_o_consumer_state: pipeline.PipelineState,
+    ) -> tuple[pipeline.PipelineState, pipeline.PipelineState]:
+        """The correction record + epilogue of a folded tile, with a dry warm-up pass on the first tile."""
+        n_pass = cutlass.Int32(1)
+        if common_params.first_tile:
+            n_pass = cutlass.Int32(2)
+        row_sum = self.acc_dtype(1.0)
+        for pass_idx in cutlass.range(n_pass, unroll=1):
+            dry = n_pass - 1 - pass_idx  # 1 on the dry pass (garbage record / O, no stores)
+            row_sum = self._correction_record(
+                common_params, p_cor_consumer_state, mma_o_consumer_state, dry
+            )
+            self._epilogue_body(common_params, epilogue_params, row_sum, dry)
+        if cutlass.const_expr(self.use_pdl):
+            griddepcontrol_launch_dependents()
+        # the record stage is released after the epilogue (stage 2 of 2 serves the next tile: no stall)
+        common_params.p_cor_pipeline.consumer_release(p_cor_consumer_state)
+        p_cor_consumer_state.advance()
+        cute.arch.fence_view_async_tmem_load()
+        common_params.mma_o_pipeline.consumer_release(mma_o_consumer_state)
+        mma_o_consumer_state.advance()
+        return p_cor_consumer_state, mma_o_consumer_state
+
+    @cute.jit
+    def _correction_record(
+        self,
+        common_params: SimpleNamespace,
+        p_cor_consumer_state: pipeline.PipelineState,
+        mma_o_consumer_state: pipeline.PipelineState,
+        dry: cutlass.Int32,
+    ) -> cutlass.Float32:
+        """The correction record (row sum), the warps' row-sum exchange and the O wait (no release, no state
+        advance). dry 1 (dry pass): both waits are skipped (garbage values)."""
+        tidx = common_params.tidx % (self.num_compute_warps * self.threads_per_warp)
+        self._consumer_wait_or_skip(
+            common_params.p_cor_pipeline, p_cor_consumer_state, dry, self.p_cor_stage
+        )
+        parts = self._tmem_load_partition(common_params, common_params.tiled_mma_pv, 0)
+        tAcc0 = parts[1]
+        corr_layout = cute.make_layout(
+            (tAcc0.shape[0], (4, tAcc0.shape[1][1]), self.p_cor_stage),
+            stride=(tAcc0.stride[0], (1, tAcc0.stride[1][1]), 4),
+        )
+        tCor = cute.make_tensor(common_params.tmem_ptr + self.correction_factor_offset, corr_layout)
+        cCor = cute.make_identity_tensor(tCor.shape)
+        corr_tmem_load_atom = cute.make_copy_atom(
+            tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(4)), self.acc_dtype
+        )
+        corr_tmem_load_tiled_copy = tcgen05.make_tmem_copy(corr_tmem_load_atom, tCor)
+        corr_tmem_load_thr_copy = corr_tmem_load_tiled_copy.get_slice(tidx)
+        tCor_for_copy = corr_tmem_load_thr_copy.partition_S(tCor)
+        cCor_for_copy = corr_tmem_load_thr_copy.partition_D(cCor)
+        rCor = cute.make_fragment_like(cCor_for_copy[None, None, None, 0], self.acc_dtype)
+        cute.copy(
+            corr_tmem_load_tiled_copy,
+            tCor_for_copy[None, None, None, p_cor_consumer_state.index],
+            rCor,
+        )
+        row_sum = rCor[0]
+        cute.arch.fence_view_async_tmem_load()
+        # exchange row_sum between warps (0, 1) and (2, 3)
+        if cutlass.const_expr(self.warps_in_n == 2):
+            common_params.smem_exchange[tidx] = row_sum
+            self.epilogue_exchange_sync_bar.wait()
+            row_sum = (
+                row_sum
+                + common_params.smem_exchange[
+                    (tidx + 64) % (self.num_compute_warps * self.threads_per_warp)
+                ]
+            )
+            self.epilogue_exchange_sync_bar.wait()
+        self._consumer_wait_or_skip(
+            common_params.mma_o_pipeline, mma_o_consumer_state, dry, self.mma_o_stage
+        )
+        return row_sum
+
+    @cute.jit
+    def _epilogue_body(
+        self,
+        common_params: SimpleNamespace,
+        epilogue_params: SimpleNamespace,
+        row_sum: cutlass.Float32,
+        dry: cutlass.Int32,
+    ) -> None:
+        """The epilogue's per-half loads, normalization, inverse RoPE and (real pass only: dry 0) stores."""
+        for iter_n in cutlass.range_constexpr(self.iterations_pv_n):
+            # tmem load tiled copy and partition results.
+            tmem_load_tiled_copy, tAcc, tTR_tAcc, tTR_gO, tTR_cO, tTR_rAcc = (
+                self._tmem_load_partition(common_params, common_params.tiled_mma_pv, iter_n)
+            )
+
+            # load o
+            cute.copy(tmem_load_tiled_copy, tTR_tAcc, tTR_rAcc)
+
+            # apply output scale and normalize by row_sum
+            for i in cutlass.range(cute.size(tTR_rAcc), vectorize=True, unroll_full=True):
+                tTR_rAcc[i] = tTR_rAcc[i] * 1.0 * cute.arch.rcp_approx(row_sum)
+
+            # store o to global memory
+            tR2G_rO_src = cute.make_fragment_like(tTR_gO, self.o_dtype)
+            tR2G_rO_dst = tTR_gO
+            # Round to the final output dtype before optional inverse RoPE.
+            tR2G_rO_src.store(tTR_rAcc.load().to(self.o_dtype))
+            # only the PV half holding channels >= latent - rope can rotate (exact).
+            if cutlass.const_expr(
+                self.inverse_rope_dim > 0
+                and (iter_n + 1) * self.mma_pv_tiler[1] > self.latent_dim - self.inverse_rope_dim
+            ):
+                nope_dim = self.latent_dim - self.inverse_rope_dim
+                token = common_params.blk_coord[1]
+                if cutlass.const_expr(self.q_tokens_per_tile == 2):
+                    token += common_params.blk_coord[0]
+                freqs_base = (
+                    common_params.blk_coord[2] * self.seq_len_q + token
+                ) * self.inverse_rope_dim
+                for i in cutlass.range_constexpr(0, cute.size(tTR_rAcc), 2):
+                    d = tTR_cO[i][1]
+                    if d >= nope_dim:
+                        pair_base = freqs_base + (d - nope_dim)
+                        cos = epilogue_params.mFreqs[pair_base]
+                        sin = epilogue_params.mFreqs[pair_base + 1]
+                        re = cutlass.Float32(tR2G_rO_src[i])
+                        im = cutlass.Float32(tR2G_rO_src[i + 1])
+                        tR2G_rO_src[i] = (re * cos + im * sin).to(self.o_dtype)
+                        tR2G_rO_src[i + 1] = (im * cos - re * sin).to(self.o_dtype)
+
+            store_valid = cute.elem_less(tTR_cO[0][0], common_params.H)
+            if cutlass.const_expr(self.q_tokens_per_tile == 2 and self.seq_len_q % 2 == 1):
+                # The overlapping last tile of an odd block repeats its first token.
+                store_valid = store_valid & (
+                    (common_params.blk_coord[1] % 2 == 0) | (common_params.blk_coord[0] == 1)
+                )
+            if store_valid & (dry == 0):
+                cute.autovec_copy(
+                    tR2G_rO_src,
+                    tR2G_rO_dst,
+                    l1c_evict_priority=cute.nvgpu.CacheEvictionPriority.NO_ALLOCATE,
+                )
 
     @cute.jit
     def exchange_p_cor_metadata(
@@ -2311,6 +3041,222 @@ class DSparkAttentionKernel:
         softmax_params.mma_s_pipeline.consumer_release(mma_s_consumer_state)
         mma_s_consumer_state.advance()
 
+        return (
+            mma_s_consumer_state,
+            p_mma_producer_state,
+            p_cor_producer_state,
+            row_max_new,
+            row_sum,
+            correction_factor,
+        )
+
+    @cute.jit
+    def _store_p(
+        self,
+        sP_staged: cute.Tensor,
+        stage: cutlass.Int32,
+        tmem_tiled_copy: cute.TiledCopy,
+        tidx: cutlass.Int32,
+        tTR_tS: cute.Tensor,
+        tTR_rAcc: cute.Tensor,
+        keys: int,
+    ) -> None:
+        """Round P to the MMA dtype into stage ``stage`` of a K-major P buffer ``keys`` wide per block."""
+        tTR_rS = cute.make_fragment_like(tTR_tS, self.q_dtype)
+        tTR_rS.store(tTR_rAcc.load().to(self.q_dtype))
+        sP = sP_staged[None, None, None, (None, stage)]
+        sP_mk_view = cute.make_tensor(
+            sP.iterator,
+            cute.make_layout(
+                (
+                    (sP.shape[0][0], sP.shape[1]),
+                    (sP.shape[0][1], sP.shape[2], sP.shape[3]),
+                ),
+                stride=(
+                    (sP.stride[0][0], sP.stride[1]),
+                    (sP.stride[0][1], sP.stride[2], sP.stride[3]),
+                ),
+            ),
+        )
+        swizzle_bits = int(math.log2(keys * self.q_dtype.width // 8 // 32)) + 1
+        swizzle_base = 3 if self.q_dtype.width == 16 else 4
+        sP_mk_view = cute.make_tensor(
+            cute.recast_ptr(sP.iterator, swizzle_=None),
+            cute.make_composed_layout(
+                cute.make_swizzle(swizzle_bits, swizzle_base, 3), 0, sP_mk_view.layout
+            ),
+        )
+        smem_copy_atom = cute.make_copy_atom(
+            cute.nvgpu.CopyUniversalOp(), self.q_dtype, num_bits_per_copy=128
+        )
+        smem_tiled_copy = cute.make_tiled_copy_D(smem_copy_atom, tmem_tiled_copy)
+        smem_thr_copy = smem_tiled_copy.get_slice(tidx)
+        cute.copy(
+            smem_tiled_copy,
+            smem_thr_copy.retile(tTR_rS),
+            smem_thr_copy.partition_D(sP_mk_view),
+        )
+
+    @cute.jit
+    def softmax_fold(
+        self,
+        common_params: SimpleNamespace,
+        softmax_params: SimpleNamespace,
+        mma_s_consumer_state: pipeline.PipelineState,
+        p_mma_producer_state: pipeline.PipelineState,
+        p_cor_producer_state: pipeline.PipelineState,
+        row_max: cutlass.Float32,
+        row_sum: cutlass.Float32,
+    ) -> tuple[
+        pipeline.PipelineState,
+        pipeline.PipelineState,
+        pipeline.PipelineState,
+        cutlass.Float32,
+        cutlass.Float32,
+        cutlass.Float32,
+    ]:
+        """One softmax pass over a tile's window and draft scores; stage P and the final record."""
+        softmax_params.p_mma_pipeline.producer_acquire(p_mma_producer_state)
+        softmax_params.mma_s_pipeline.consumer_wait(mma_s_consumer_state)
+
+        s_index = mma_s_consumer_state.index
+        tStS = self._s_staged(
+            softmax_params.tiled_mma_qk, common_params.tmem_ptr, self.mma_qk_tiler[1], 0
+        )[None, None, None, s_index]
+        tSdS = self._s_staged(
+            softmax_params.tiled_mma_qk_draft,
+            common_params.tmem_ptr,
+            self.draft_n,
+            self.mma_qk_tiler[1] // self.warps_in_n,
+        )[None, None, None, s_index]
+        tAcc = tStS[(None, None), 0, 0]
+        tAccd = tSdS[(None, None), 0, 0]
+        cta_rows = self.mma_qk_tiler[0] // self.cluster_shape_mnk[0]
+        cS = cute.make_identity_tensor((cta_rows, self.mma_qk_tiler[1]))
+        cSd = cute.make_identity_tensor((cta_rows, self.draft_n))
+        tidx = common_params.tidx % (self.num_compute_warps * self.threads_per_warp)
+
+        tmem_tiled_copy = tcgen05.make_tmem_copy(
+            cute.make_copy_atom(
+                tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), self.acc_dtype
+            ),
+            tAcc,
+        )
+        tmem_thr_copy = tmem_tiled_copy.get_slice(tidx)
+        tTR_tS = tmem_thr_copy.partition_D(cS)
+        tTR_rAcc = cute.make_fragment_like(tTR_tS, self.acc_dtype)
+        cute.copy(tmem_tiled_copy, tmem_thr_copy.partition_S(tAcc), tTR_rAcc)
+        draft_tiled_copy = tcgen05.make_tmem_copy(
+            cute.make_copy_atom(
+                tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(self.draft_n // self.warps_in_n)),
+                self.acc_dtype,
+            ),
+            tAccd,
+        )
+        draft_thr_copy = draft_tiled_copy.get_slice(tidx)
+        tTR_tSd = draft_thr_copy.partition_D(cSd)
+        tTR_rAccd = cute.make_fragment_like(tTR_tSd, self.acc_dtype)
+        cute.copy(draft_tiled_copy, draft_thr_copy.partition_S(tAccd), tTR_rAccd)
+
+        # A fully valid window passes every score (each ring age in [0, 128) is >= min_age 0 and below the
+        # valid length 128; K = window + block > 127): the mask is the identity, so skip its code (exact).
+        if not (
+            (common_params.window_min_age <= 0)
+            & (common_params.window_valid_len >= cutlass.Int32(self.window_len))
+        ):
+            for i in cutlass.range_constexpr(cute.size(tTR_rAcc)):
+                tTR_rAcc[i] = (
+                    tTR_rAcc[i]
+                    if self.is_score_valid(
+                        tTR_tS[i][1],
+                        cutlass.Int32(0),
+                        common_params.K,
+                        common_params.window_valid_len,
+                        common_params.window_end_pos,
+                        common_params.window_min_age,
+                    )
+                    else -self.acc_dtype.inf
+                )
+        # Draft column d scores draft row d; rows past the block (and CTA1's zero rows) are masked.
+        for i in cutlass.range_constexpr(cute.size(tTR_rAccd)):
+            tTR_rAccd[i] = (
+                tTR_rAccd[i]
+                if cute.elem_less(tTR_tSd[i][1], self.seq_len_q)
+                else -self.acc_dtype.inf
+            )
+        row_max_new = tTR_rAcc.load().reduce(cute.ReductionOp.MAX, row_max, 0)
+        row_max_new = tTR_rAccd.load().reduce(cute.ReductionOp.MAX, row_max_new, 0)
+
+        if cutlass.const_expr(self.warps_in_n == 2):
+            common_params.smem_exchange[tidx] = row_max_new
+            self.softmax_exchange_sync_bar.wait()
+            row_max_new = cute.arch.fmax(
+                row_max_new,
+                common_params.smem_exchange[
+                    (tidx + 64) % (self.num_compute_warps * self.threads_per_warp)
+                ],
+            )
+            self.softmax_exchange_sync_bar.wait()
+
+        correction_factor = cute.math.exp2(
+            (row_max - row_max_new) * softmax_params.softmax_scale_log2, fastmath=True
+        )
+        fma_b = softmax_params.softmax_scale_log2
+        fma_c = (0.0 - row_max_new) * softmax_params.softmax_scale_log2
+        for i in cutlass.range(cute.size(tTR_rAcc), vectorize=True, unroll_full=True):
+            tTR_rAcc[i] = tTR_rAcc[i] * fma_b + fma_c
+            tTR_rAcc[i] = cute.math.exp2(tTR_rAcc[i], fastmath=True)
+        for i in cutlass.range(cute.size(tTR_rAccd), vectorize=True, unroll_full=True):
+            tTR_rAccd[i] = tTR_rAccd[i] * fma_b + fma_c
+            tTR_rAccd[i] = cute.math.exp2(tTR_rAccd[i], fastmath=True)
+
+        self._store_p(
+            softmax_params.sP,
+            p_mma_producer_state.index,
+            tmem_tiled_copy,
+            tidx,
+            tTR_tS,
+            tTR_rAcc,
+            self.mma_pv_tiler[2],
+        )
+        self._store_p(
+            softmax_params.sPd,
+            p_mma_producer_state.index,
+            draft_tiled_copy,
+            tidx,
+            tTR_tSd,
+            tTR_rAccd,
+            self.draft_n,
+        )
+        # fence between smem store and mma o
+        cute.arch.fence_view_async_shared()
+        softmax_params.p_mma_pipeline.producer_commit(p_mma_producer_state)
+        p_mma_producer_state.advance()
+
+        row_sum = row_sum * correction_factor
+        row_sum_vec = (0.0, 0.0)
+        for i in cutlass.range_constexpr(0, cute.size(tTR_rAcc), 2):
+            row_sum_vec = cute.arch.add_packed_f32x2(row_sum_vec, (tTR_rAcc[i], tTR_rAcc[i + 1]))
+        for i in cutlass.range_constexpr(0, cute.size(tTR_rAccd), 2):
+            row_sum_vec = cute.arch.add_packed_f32x2(row_sum_vec, (tTR_rAccd[i], tTR_rAccd[i + 1]))
+        row_sum = row_sum_vec[0] + row_sum_vec[1] + row_sum
+
+        p_cor_producer_state, row_max_new = self.exchange_p_cor_metadata(
+            common_params,
+            softmax_params,
+            correction_factor,
+            row_sum,
+            row_max,
+            row_max_new,
+            tAcc,
+            tidx,
+            p_cor_producer_state,
+        )
+        common_params.p_cor_pipeline.producer_acquire(p_cor_producer_state)
+        # fence between tmem load and mma s
+        cute.arch.fence_view_async_tmem_load()
+        softmax_params.mma_s_pipeline.consumer_release(mma_s_consumer_state)
+        mma_s_consumer_state.advance()
         return (
             mma_s_consumer_state,
             p_mma_producer_state,

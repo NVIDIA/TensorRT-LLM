@@ -1,22 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Step-loop hooks of the DeepSeek-V4.1 targets, on CPU: every target declares the built-in model's hooks
-(``DeepseekV4ForCausalLM.runtime_hooks``), the speculative set exactly when a speculative config is present."""
+(``DeepseekV4ForCausalLM.runtime_hooks``), the speculative set exactly when a speculative config is present; the tep8
+target adds the latency-bound decode step's host hooks (``decode_host_hooks``), the dep target the steady decode
+staging (``steady_decode_hooks``) and the decode batch at the largest CUDA graph (``decode_batch_at_graph_cap``)."""
 
+import dataclasses
 import importlib
 from types import SimpleNamespace
 
 import pytest
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41 import step_hooks as step_hooks_module
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.step_hooks import (
+    DECODE_COPY_PLAN,
     SPEC_STEP_HOOKS,
     STEP_HOOKS,
+    decode_host_hooks,
+    steady_decode_hooks,
     step_hooks,
 )
 from tensorrt_llm._torch.models import modeling_deepseekv4 as builtin
 from tensorrt_llm._torch.models import modeling_deepseekv41 as v41
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, copy_plan_of
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import check_one_copy_path
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
+from tensorrt_llm._utils import get_sm_version
 
 pytestmark = pytest.mark.cpu_only
 
@@ -40,6 +50,41 @@ _TARGETS = {
 @pytest.fixture(autouse=True)
 def _clear_multistep_env(monkeypatch):
     monkeypatch.delenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", raising=False)
+
+
+@pytest.fixture(params=[True, False], ids=["sm100f", "other"])
+def sm_100f(request, monkeypatch):
+    """The load-time capability ``steady_decode_hooks`` reads, without a GPU."""
+    monkeypatch.setattr(step_hooks_module, "is_sm_100f", lambda: request.param)
+    return request.param
+
+
+def _expected(name, spec):
+    hooks = SPEC_STEP_HOOKS if spec and name not in ("cep2", "tp4") else STEP_HOOKS
+    if name == "tep8":
+        hooks = dataclasses.replace(hooks, **decode_host_hooks(object() if spec else None))
+    elif name == "dep":
+        hooks = dataclasses.replace(
+            hooks,
+            decode_batch_at_graph_cap=True,
+            disagg_gen_join_every=4,
+            executor_thread_pin_cores=1 if get_sm_version() == 107 else 0,
+            iteration_stats_mem_refresh_s=60.0,
+            iteration_timing_one_event=True,
+            merge_tuned_tactics_across_ranks=True,
+            **steady_decode_hooks(object() if spec else None),
+            lean_request_loops=True,
+            postproc_frozen_heap_gc=True,
+            warmup_placement_side_upload=True,
+        )
+    elif name == "dep2":
+        hooks = dataclasses.replace(
+            hooks,
+            iteration_timing_one_event=True,
+            merge_tuned_tactics_across_ranks=True,
+            lean_request_loops=True,
+        )
+    return hooks
 
 
 def test_multistep_requires_opted_in_embedded_dspark(monkeypatch):
@@ -81,7 +126,7 @@ def test_builtin_native_generation_admission_defaults_off(
 
 @pytest.mark.parametrize("name", sorted(_TARGETS))
 @pytest.mark.parametrize("spec", [False, True])
-def test_target_declares_the_builtin_hooks(name, spec):
+def test_target_declares_the_builtin_hooks(name, spec, sm_100f):
     module, cls_name = _TARGETS[name]
     if name == "tp4":
         # The SM120 package loads native ops that single-architecture SM103 builds omit.
@@ -93,7 +138,11 @@ def test_target_declares_the_builtin_hooks(name, spec):
     # The property reads only `spec_config`; a bare stand-in avoids building the model.
     stub = SimpleNamespace(spec_config=object() if spec else None)
     hooks = cls.runtime_hooks.fget(stub)
-    expected = SPEC_STEP_HOOKS if spec and name not in ("dep2", "cep2", "tp4") else STEP_HOOKS
-    assert hooks == expected
+    assert hooks == _expected(name, spec)
     assert not hooks.native_generation_admission
     assert runtime_hooks_of(SimpleNamespace(runtime_hooks=hooks)) is hooks
+    # Per-step copies go through the copy plan only (tep8's), never the step-input pack.
+    plan = copy_plan_of(cls)
+    assert plan == (DECODE_COPY_PLAN if name == "tep8" else CopyPlan())
+    assert not (hooks.pack_step_inputs or hooks.skip_unchanged_h2d or hooks.pack_spec_rng_uploads)
+    check_one_copy_path(cls, plan, hooks)

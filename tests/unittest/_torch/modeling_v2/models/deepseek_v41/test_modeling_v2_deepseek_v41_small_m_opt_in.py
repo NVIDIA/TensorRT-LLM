@@ -70,7 +70,12 @@ def test_every_linear_opts_in(target, monkeypatch):
     monkeypatch.setattr(shell, "__init__", shell_init)
     for hook in ("__post_init__", "__pp_init__"):  # the shell's quant-config and pipeline passes
         monkeypatch.setattr(cls, hook, lambda self: None, raising=False)
-    stub_core = lambda cfg: nn.Sequential(Linear(64, 32, bias=False))  # noqa: E731
+
+    def stub_core(cfg):
+        core = nn.Sequential(Linear(64, 32, bias=False))
+        core.mapping = core.attn_mapping = cfg.mapping  # one attention group: no TP replicas
+        return core
+
     if target == "flash_nvfp4__sm_103__default":
         monkeypatch.setattr(mod, "_path", lambda mapping: SimpleNamespace(ModelingV2Core=stub_core))
         mapping = Mapping(world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4, gpus_per_node=4)

@@ -391,6 +391,9 @@ class Distributed(ABC):
     # the payload round itself set this (TorchDist's CUDA object path) and
     # override ``broadcast_or_none`` with a single collective round.
     supports_single_round_broadcast = False
+    # Transports with a nonblocking fixed-size int64 broadcast
+    # (``ibroadcast_int64``) set this (MPIDist).
+    supports_nonblocking_int64_broadcast = False
 
     def broadcast_or_none(self, obj, root=0):
         """Broadcast ``obj`` from ``root``; ``None`` on the root means "nothing".
@@ -1368,6 +1371,19 @@ class MPIDist(Distributed):
         with self._record_mpi("broadcast_int64", payload=values, root=root):
             return self._broadcast_int64_comm(mpi_comm(), values, root)
 
+    supports_nonblocking_int64_broadcast = True
+
+    def ibroadcast_int64(self,
+                         values: ArrayLike,
+                         root: int = 0) -> "Int64Broadcast":
+        """Start a fixed-size int64 broadcast from *root*; ``wait()`` gives the
+        vector. Collective, in the same order on every world rank."""
+        buf = np.ascontiguousarray(
+            np.asarray(values, dtype=np.int64).reshape(-1))
+        with self._record_mpi("ibroadcast_int64", payload=buf, root=root):
+            request = mpi_comm().Ibcast([buf, MPI.INT64_T], root=root)
+        return Int64Broadcast(request, buf)
+
     def tp_cp_broadcast_int64(self,
                               values: ArrayLike,
                               root: int = 0) -> np.ndarray:
@@ -1395,6 +1411,19 @@ class MPIDist(Distributed):
                                   root=root):
                 buf = self._broadcast_int64_comm(self.cp_comm, buf, root)
         return buf
+
+
+class Int64Broadcast:
+    """A started nonblocking int64 broadcast (``MPIDist.ibroadcast_int64``)."""
+
+    def __init__(self, request: "MPIRequest", buf: np.ndarray) -> None:
+        self._request = request
+        self._buf = buf
+
+    def wait(self) -> np.ndarray:
+        """Complete the broadcast and return the root's vector."""
+        self._request.Wait()
+        return self._buf
 
 
 class MultiHandleWrapper:

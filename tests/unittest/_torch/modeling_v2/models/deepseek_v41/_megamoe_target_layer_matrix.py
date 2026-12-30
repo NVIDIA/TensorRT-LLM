@@ -8,11 +8,13 @@ cannot run in one process. `TARGET=dep python _megamoe_target_layer_matrix.py` r
 
 What runs is the TARGET's code, end to end for one layer: `resolve`-style config, `MegaMoeBuild` (every bucket's
 symmetric regions), the checkpoint loaders on a synthetic checkpoint in the checkpoint's own names (128 experts at
-H=5120, I=2304, a pure function of the expert id), `prime`, then `_MegaMoe.forward` on rows per rank `[64, 17, 0, 1]` (a
-busy rank, a short one, an idle one, a single row). Checked against a plain-torch fp32 reference that dequantizes the
-checkpoint tensors (clamped SwiGLU in real units, routing weight before the FC2 requantization, MXFP8 shared expert),
+H=5120, I=2304, a pure function of the expert id), `prime`, then `_MegaMoe.forward` on rows per rank `[200, 17, 0, 1]`
+(a busy rank, a short one, an idle one, a single row; the 256 rung). Checked against a plain-torch fp32 reference that
+dequantizes the checkpoint tensors (clamped SwiGLU in real units, routing weight before the FC2 requantization, MXFP8
+shared expert),
 with the engine MegaMoE tolerance (`|d| <= 0.15 + 0.1 |ref|` for >= 92% of elements): routed-only (relative RMS 0.0023
 at the op), with the fused FP8 shared expert (0.017), and with copies against one copy (identical bytes: same answer).
+On SM107 the fused case is left out (the target runs a separate shared expert there).
 """
 
 import importlib
@@ -31,7 +33,7 @@ _WORKER_FLAG = "--rank-worker"
 DEADLINE_S = 2000
 _FAMILY = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
 HIDDEN, INTER, EXPERTS, TOP_K, CLAMP = 5120, 2304, 128, 6, 5.0
-ROWS = [64, 17, 0, 1]
+ROWS = [200, 17, 0, 1]
 PREFIX = "layers.9.ffn."
 RTOL, ATOL, PERCENT = 0.1, 0.15, 0.92
 DEV = "cuda"
@@ -231,11 +233,14 @@ def _run(target):
     ck = _Checkpoint()
     x = _inputs()
     outs = {}
-    for label, slots, fused in (
+    cases = (
         ("routed, one copy", 128, False),
         ("routed + fused shared, copies", 136, True),
         ("routed, copies", 136, False),
-    ):
+    )
+    if torch.cuda.get_device_capability() == (10, 7):  # SM107 runs a separate shared expert
+        cases = tuple(c for c in cases if not c[2])
+    for label, slots, fused in cases:
         _say(label)
         layer = _build_layer(target, slots, fused, ck, mapping)
         out = layer(x, ROWS).clone()

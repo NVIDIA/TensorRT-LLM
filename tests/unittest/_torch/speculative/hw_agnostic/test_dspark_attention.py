@@ -238,6 +238,7 @@ def test_forward_stage_honors_enable_fused_hc(monkeypatch, enable_fused_hc):
     model = types.SimpleNamespace(
         use_real_mla=False,
         _attn_params={"window_size": 2, "head_dim": 1},
+        _projection_gemm=None,
         model_config=types.SimpleNamespace(
             mapping=types.SimpleNamespace(enable_attention_dp=False, tp_size=8)
         ),
@@ -768,9 +769,12 @@ def test_cold_k64_capture_preserves_eager_compilation(
     monkeypatch: pytest.MonkeyPatch, pdl: bool
 ) -> None:
     from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as attention
+    from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
 
-    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
-    ordinary = {(*attention._K64_SHAPE, mode): Mock() for mode in (False, True)}
+    # the import-time PDL switch the launch reads
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
+    fold = attention._fold_draft_for_arch(attention._K64_SHAPE[3])
+    ordinary = {(*attention._K64_SHAPE, mode, fold): Mock() for mode in (False, True)}
     monkeypatch.setattr(attention, "_dspark_attention_kernel_cache", ordinary)
     monkeypatch.setattr(attention, "_dspark_k64_cache", {})
     compile_kernel = Mock()
@@ -780,7 +784,7 @@ def test_cold_k64_capture_preserves_eager_compilation(
 
     ctas = 148
     fallback = attention._get_dspark_k64_kernel(ctas=ctas, pdl=pdl)
-    assert fallback is ordinary[(*attention._K64_SHAPE, pdl)]
+    assert fallback is ordinary[(*attention._K64_SHAPE, pdl, fold)]
     compile_kernel.assert_not_called()
     assert not attention._dspark_k64_cache
 
@@ -1017,6 +1021,8 @@ def test_post_load_weights_selects_dspark_linear_backend(
     bf16_bind = Mock()
     monkeypatch.setattr(DSv4DSparkDraftModel, "_bind_attn_projections", fp8_bind)
     monkeypatch.setattr(DSv4DSparkDraftModel, "_bind_bf16_attn_projections", bf16_bind)
+    # the draft-only side streams need a built draft (its mapping and MoE stages)
+    monkeypatch.setattr(DSv4DSparkDraftModel, "_prepare_draft_streams", Mock())
     weights = {}
 
     model.post_load_weights()
@@ -1056,6 +1062,7 @@ def test_post_load_weights_preserves_linear_backend_before_transform(
     bind = Mock(side_effect=lambda: events.append("bind"))
     monkeypatch.setattr(modeling_dspark, "get_sm_version", lambda: 107)
     monkeypatch.setattr(DSv4DSparkDraftModel, "_bind_attn_projections", bind)
+    monkeypatch.setattr(DSv4DSparkDraftModel, "_prepare_draft_streams", Mock())
 
     model.post_load_weights()
     model.post_load_weights({})
@@ -1211,6 +1218,7 @@ def test_zero_argument_post_load_transforms_non_attention_linears(monkeypatch):
             self.transforms += 1
 
     monkeypatch.setattr(modeling_dspark, "Linear", TestLinear)
+    monkeypatch.setattr(modeling_dspark.DSv4DSparkDraftModel, "_prepare_draft_streams", Mock())
     draft = object.__new__(modeling_dspark.DSv4DSparkDraftModel)
     torch.nn.Module.__init__(draft)
     draft._use_bf16_linear = False

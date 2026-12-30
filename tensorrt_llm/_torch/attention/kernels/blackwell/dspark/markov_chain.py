@@ -30,6 +30,9 @@ previous launch's slot.
 With ``packed`` every reduction compares one int64 key per candidate (``_okey`` of the value, then
 the inverted id), whose maximum is the candidate the comparisons above prefer, and an entry's low
 word carries that ordered value instead of the FP32 bits.
+
+With ``mcast`` (``packed`` only, ``ws[nranks + 2]`` the buffers' multicast address) CTA 0 stores each
+row's rank winner once with ``multimem.st``; every CTA polls its own copy, so a launch ends only after it lands.
 """
 
 from __future__ import annotations
@@ -131,6 +134,22 @@ def _st_relaxed_b64(addr: Int64, value: Int64, sys: bool, *, loc=None, ip=None) 
         None,
         [Int64(addr).ir_value(loc=loc, ip=ip), Int64(value).ir_value(loc=loc, ip=ip)],
         f"st.relaxed.{scope}.global.b64 [$0], $1;",
+        "l,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _multimem_st_b64(addr: Int64, value: Int64, *, loc=None, ip=None) -> None:
+    """One 8-byte store through a multicast address: every buffer bound to it receives it."""
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Int64(value).ir_value(loc=loc, ip=ip)],
+        "multimem.st.relaxed.sys.global.b64 [$0], $1;",
         "l,l,~{memory}",
         has_side_effects=True,
         is_align_stack=False,
@@ -278,6 +297,7 @@ class DSparkMarkovChainKernel:
       out    [B, K]                int32  draft tokens (-1 when no candidate exists)
       next   [B, K + 1]            int32  with ``next_tokens``: ``[int32(bonus), out]``
       ws     [nranks + 2]          int64  exchange buffers of every rank, flag words, layout words
+                                          (with ``mcast`` [nranks + 3]: also the buffers' multicast address)
 
     With ``packed``, candidates reduce as int64 keys and position 0's latent rows load with the
     base logits. With ``use_pdl`` only the static ``W2`` slice (and with ``packed`` the workspace
@@ -300,6 +320,7 @@ class DSparkMarkovChainKernel:
         use_pdl: bool = False,
         min_smem: int = 0,
         packed: bool = False,
+        mcast: bool = False,
     ):
         threads = self.threads
         if dim != 32 * VEC:
@@ -334,6 +355,7 @@ class DSparkMarkovChainKernel:
         self.use_pdl = use_pdl
         self.min_smem = min_smem
         self.packed = packed
+        self.mcast = mcast and packed
 
     def smem_bytes(self) -> int:
         w2 = self.rows_per_cta * self.row_stride * 2
@@ -499,7 +521,10 @@ class DSparkMarkovChainKernel:
             flag_addr = Int64(gWs[NR])
             layout_addr = Int64(gWs[NR + 1])
             own = Int64(gWs[rank])
-            peer = Int64(gWs[tidx % NR])
+            if cutlass.const_expr(self.mcast):
+                peer = Int64(gWs[NR + 2])
+            else:
+                peer = Int64(gWs[tidx % NR])
 
         if cutlass.const_expr(self.use_pdl):
             griddepcontrol_wait()
@@ -722,7 +747,7 @@ class DSparkMarkovChainKernel:
         neg_inf,
     ) -> None:
         """``_exchange`` on int64 keys (``push_k``: the CTA's per-warp keys); ``peer`` is the buffer
-        of rank ``tidx % ranks``."""
+        of rank ``tidx % ranks``, or with ``mcast`` the multicast address of every rank's buffer."""
         B: cutlass.Constexpr = self.batch
         NR: cutlass.Constexpr = self.nranks
         NC: cutlass.Constexpr = self.num_ctas
@@ -754,15 +779,28 @@ class DSparkMarkovChainKernel:
                 if lane == 0:
                     poll_k[warp, b] = lk
             cute.arch.sync_threads()
-            if tidx < B * NR:
-                row = tidx // NR
-                rk = poll_k[0, row]
-                for w in cutlass.range_constexpr(1, NW):
-                    other = poll_k[w, row]
-                    if other > rk:
-                        rk = other
-                rank_slot = Int64((k * B + row) * NR) + Int64(rank)
-                _st_relaxed_b64(peer + rank_off + rank_slot * Int64(8), _key_entry(rk, tag), True)
+            if cutlass.const_expr(self.mcast):
+                # One store per row reaches every rank's buffer, this rank's included (polled below).
+                if tidx < B:
+                    rk = poll_k[0, tidx]
+                    for w in cutlass.range_constexpr(1, NW):
+                        other = poll_k[w, tidx]
+                        if other > rk:
+                            rk = other
+                    rank_slot = Int64((k * B + tidx) * NR) + Int64(rank)
+                    _multimem_st_b64(peer + rank_off + rank_slot * Int64(8), _key_entry(rk, tag))
+            else:
+                if tidx < B * NR:
+                    row = tidx // NR
+                    rk = poll_k[0, row]
+                    for w in cutlass.range_constexpr(1, NW):
+                        other = poll_k[w, row]
+                        if other > rk:
+                            rk = other
+                    rank_slot = Int64((k * B + row) * NR) + Int64(rank)
+                    _st_relaxed_b64(
+                        peer + rank_off + rank_slot * Int64(8), _key_entry(rk, tag), True
+                    )
         # ---- every CTA: the ranks' winners of every row ----
         if tidx < B * NR:
             row = tidx // NR

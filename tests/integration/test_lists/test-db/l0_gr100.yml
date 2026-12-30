@@ -13,7 +13,52 @@ l0_gr100:
       stage: post_merge
       backend: pytorch
   tests:
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_replay_compression.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_swa_slots.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_o_projection.py -k K32 TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_o_projection.py -k o_a_mxfp8 TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/ops/residual/test_modeling_v2_ob_mhc_kplane.py TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_sparse_decode_sc.py TIMEOUT (15)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_sparse_decode.py -k direct_decode TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_store_rows.py TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_sparse_context_sm107.py TIMEOUT (5)
+  - unittest/_torch/modules/test_low_m_gemm.py::test_sm107_draft_q_b_matches_the_cute_kernel TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_shared_expert_fp8.py -k "shared_expert_k32" TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_megamoe_polled_reduce.py TIMEOUT (5)
+  - unittest/_torch/modules/test_mega_mhc_sm107_outputs.py TIMEOUT (10)
+  - unittest/_torch/modules/test_mhc.py -k "split_boundary_above_low_m or post_update_folds" TIMEOUT (10)
+  - unittest/_torch/kernels/parallel_hw_agnostic/test_cublas_mm.py -k cublaslt_bf16_gemm_runner TIMEOUT (5)
+  - unittest/_torch/kernels/serial/test_csa2_sparse_context.py TIMEOUT (15)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep2/ops/moe/test_modeling_v2_route_slots.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_coefficients.py -k fma TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_modeling_v2_tep8_nonfinite_flags.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_modeling_v2_tep8_attention_layer.py TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_modeling_v2_tep8_replica_select.py TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_modeling_v2_tep8_moe_tables.py TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/ops/moe/test_modeling_v2_tep8_lowm_moe_tables.py TIMEOUT (15)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/ops/moe/test_modeling_v2_tep8_lowm_moe_fold.py TIMEOUT (15)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/ops/moe/test_modeling_v2_tep8_shared_expert_split.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/ops/engram/test_modeling_v2_tep8_engram_gate_collapse_norm.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/ops/residual/test_modeling_v2_tep8_hc_embed_collapse_norm.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/test_modeling_v2_tep8_lowm_form.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/test_modeling_v2_engram_ll_allgather.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/test_modeling_v2_engram_lookup.py -k wkv_k64_cells TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_cute_dsl_moe_nvfp4.py -k SM107 TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_dsv4_routing.py -k "router_logits or partials" TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_compressor.py -k project TIMEOUT (10)
+  - unittest/_torch/attention/sparse/csa2/test_glue_unroll.py TIMEOUT (10)
+  - unittest/_torch/attention/sparse/csa2/test_lean_descriptors.py TIMEOUT (10)
+  - unittest/_torch/attention/sparse/csa2/test_block_select_hi.py TIMEOUT (15)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_indexer_holes.py TIMEOUT (20)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_indexer_decode.py -k test_certified_cells TIMEOUT (15)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_indexer_split_row.py -k "sparse_logits_topk or block_select" TIMEOUT (5)
+  - unittest/_torch/attention/sparse/csa2/test_kernel.py -k packed_scale_quantize_scatter TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_moe_pull_combine.py TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_pulled_post_mapping.py TIMEOUT (10)
   - unittest/_torch/modeling_v2/models/minimax_m3/test_shared_kernel_contracts.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_dsv4_router_gemm_topk.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_local_window.py TIMEOUT (5)
+  - unittest/_torch/attention/sparse/dsa/test_mqa_logits_pool.py TIMEOUT (5)
   # MiniMax-M3 family code shared with MiniMax-M3.1-Flash.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_step_hooks_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_compile_target_ops_gpu.py
@@ -125,6 +170,18 @@ l0_gr100:
   - unittest/_torch/attention/test_prims_ts_mla_context_geometry.py
   - unittest/_torch/speculative/test_dspark_cute_dsl_attention.py
   - unittest/_torch/speculative/test_dspark_cute_dsl_rmsnorm_rope.py
+  # The DSpark draft head / wo_b on pinned split-K-1 cuBLASLt algos in their SM107 row bands (F.linear's bits).
+  - unittest/_torch/speculative/test_dspark_draft_gemm_pin.py
+  - unittest/_torch/moe/models/deepseek_v41/test_dspark_draft_moe_tables.py
+  - unittest/_torch/speculative/test_dspark_context_draft.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_o_projection.py -k pair TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_o_projection.py -k o_a_lowm TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/spec/test_modeling_v2_v41_spec_offsets.py TIMEOUT (10)
+  - unittest/_torch/speculative/test_dspark_fused_accept.py -k tail_pdl TIMEOUT (10)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_mxfp8_linear.py -k test_cells TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/attention/test_modeling_v2_csa2_index_query_pack.py TIMEOUT (5)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__tep8_moe_tp4_ep2/ops/attention/test_modeling_v2_tep8_qb_swa_store.py TIMEOUT (5)
+  - unittest/_torch/speculative/test_dspark_stage0_table.py
   # DeepSeek-V4.1 on SM107: query/prefill GEMMs, Top-K routing and packed schedules in CUDA graphs.
   - unittest/_torch/attention/sparse/csa2/test_query_projection.py
   - unittest/_torch/attention/sparse/csa2/test_indexer.py::test_topk_opt_in_native_and_graph
@@ -136,6 +193,7 @@ l0_gr100:
   - unittest/_torch/attention/sparse/csa2/test_backend.py -k "prims_ts"
   - unittest/_torch/attention/sparse/csa2/test_module.py -k "prims_ts"
   - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py TIMEOUT (90)
+  - unittest/_torch/modules/test_gated_mlp.py::test_sm107_k32_shared_expert_refit
   - unittest/_torch/modules/test_mxfp8_linear.py::test_sm107_mxfp8_prefill_linear_matches_reference
   - unittest/_torch/modules/test_mxfp8_linear.py::test_sm107_mxfp8_o_b_loaded_tactic_graph
   - unittest/_torch/attention/sparse/csa2/test_block_select.py::test_block_select_matches_topk_decode
@@ -143,8 +201,13 @@ l0_gr100:
   - unittest/_torch/attention/sparse/csa2/test_direct_decode.py::test_graph_replay_follows_new_inputs
   - unittest/_torch/attention/sparse/csa2/test_direct_decode.py::test_waits_for_swa_indices
   - unittest/_torch/attention/sparse/csa2/test_direct_decode.py::test_exported_slots_replace_the_mapping_bitwise
+  - unittest/_torch/attention/sparse/csa2/test_direct_decode.py::test_exported_main_rows_replace_the_decode_bitwise
+  - unittest/_torch/attention/sparse/csa2/test_direct_decode.py::test_sm107_bf16x2_row_decode_is_bitwise
+  - unittest/_torch/attention/sparse/csa2/test_direct_decode.py::test_sm107_ready_window_rows_are_bitwise
+  - unittest/_torch/attention/sparse/csa2/test_direct_decode.py::test_sm107_cluster16_matches_the_8_cta_launch
   - unittest/_torch/attention/sparse/csa2/test_reindex_select.py::test_cluster_limit_is_cached_per_device
   - unittest/_torch/attention/sparse/csa2/test_reindex_select.py::test_indexer_consumer_fused_equals_two_launches
+  - unittest/_torch/attention/sparse/csa2/test_reindex_select.py::test_sm107_reindex_select_is_bitwise
   - unittest/_torch/attention/sparse/csa2/test_module.py::test_decode_graph_query_projections_match_unfused
   - unittest/_torch/attention/sparse/csa2/test_module.py::test_sm107_query_mma_options_at_decode_boundary
   - unittest/_torch/modeling/test_modeling_deepseekv41.py::test_engram_consumer_pair_schedule_at_row_limit
@@ -152,9 +215,11 @@ l0_gr100:
   - unittest/_torch/modeling/test_modeling_deepseekv41.py::test_engram_wkv_pair_joins_projection_once
   - unittest/_torch/modules/test_mhc.py::test_split_boundary_replicated_coefficients_one_launch
   - unittest/_torch/modules/test_low_m_gemm.py::test_shared_expert_piece_stores_the_swiglu
+  - unittest/_torch/modules/test_low_m_gemm.py::test_fp8_lowm_bf16_dequant_and_swap_ab_bitwise
   - unittest/_torch/moe/kernels/serial/decode/test_moe_lowm_fc2.py::test_runner_forward_dispatch
   - unittest/_torch/moe/kernels/serial/decode/test_moe_lowm_fc2.py::test_sm107_fc2_selector_rejects_incompatible_operands_and_cubin
   - unittest/_torch/moe/kernels/serial/decode/test_moe_lowm_fc2.py::test_cute_fc2_opt_in_matches_the_fc2_cubin
+  - unittest/_torch/moe/kernels/serial/decode/test_moe_lowm_fc2.py::test_sm107_cute_fc2_every_k128_tactic_is_bitwise
   - unittest/_torch/attention/sparse/qsa/test_qsa_prims_ts_core.py::test_auto_gates_small_decode_batches
   - unittest/_torch/attention/test_attention_backends.py::test_trtllm_native_page_sizes_outside_cubin_table
   - unittest/_torch/kernels/parallel/test_nvfp4_quant.py
@@ -205,6 +270,9 @@ l0_gr100:
   - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_nvfp4_fc1_tanh_clamped_relu2
   # The Rubin fused FC1+FC2 kernel at tile 256 runs its 2-CTA scheduler handoff only on SM107.
   - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_nvfp4_fc12_fused_rubin_matches_two_op_path
+  - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_nvfp4_fc12_fused_rubin_tactics_agree_bitwise
+  - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_nvfp4_fc12_fused_rubin_gather_staging_is_bitwise
+  - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_nvfp4_fc12_fused_rubin_1cta_token_staging_is_bitwise
   - unittest/_torch/moe/impls/test_moe_impl.py::test_moe_impl[e60_k4_h2048_i1408-seq=1-dtype=torch.bfloat16-impl=trtllm.cutedsl.grouped_gemm.nvfp4_plus-quant=NVFP4_PLUS-routing=Renormalize]
   - unittest/_torch/moe/impls/test_moe_impl.py::test_moe_impl[e60_k4_h2048_i1408-seq=8-dtype=torch.bfloat16-impl=trtllm.cutedsl.grouped_gemm.nvfp4_plus-quant=NVFP4_PLUS-routing=Renormalize]
   - unittest/_torch/moe/impls/test_moe_impl.py::test_fc1_prologue_wait_preserves_exhaustion
@@ -215,6 +283,21 @@ l0_gr100:
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu[e256_k6_h4096_i2048-seq=1-dtype=torch.bfloat16-impl=trtllm.cutedsl.mega_moe.nvfp4-quant=NVFP4-routing=DeepSeekV3]
   # Each SM107 gen-phase default tactic builds the gen-phase kernel (construction only).
   - unittest/_torch/moe/impls/test_moe_impl.py::test_megamoe_genphase_defaults_build_the_genphase_kernel
+  # MegaMoE CuteDSL on MXFP4 weights (QuantKind.mxfp4_mxfp8): the MXFP8 staging and the EP1 layer.
+  - unittest/_torch/moe/test_megamoe_mxfp4_sm107.py -k "staging or ep1" TIMEOUT (30)
+  # The DeepSeek-V4.1 dep target's mHC stream entry (hc copies and pre-mix) in one launch.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_entry.py TIMEOUT (5)
+  # The split mHC boundary's critical half on SM107, an FFN's (routed, shared) pair included.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_boundary.py -k "post_collapse_norm or (mega_boundary_cells and entry)" TIMEOUT (20)
+  # Its coefficient half and the split predicate on SM107 (the mma.sync kernel to 1023 rows).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_coefficients.py -k "lagged or split_enabled" TIMEOUT (20)
+  # A MegaMoE combine plane's polled top-k reduce folded into the next split attention entry (SM107).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_polled_fold.py TIMEOUT (20)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/residual/test_modeling_v2_hc_ops.py::test_hc_post_mapping_cells
+  # The DSpark draft's Markov W2 GEMM, base add and local argmax in one SM107 launch (the loop's token ids).
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/spec/test_modeling_v2_v41_dspark_w2_argmax.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/spec/test_modeling_v2_v41_dspark_smallm_gemm.py TIMEOUT (15)
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/spec/test_modeling_v2_v41_dspark_markov_chain.py TIMEOUT (15)
   # CuTe DSL GEMM/BMM kernels and their nvMatmulHeuristics-guided tactics.
   - unittest/_torch/kernels/parallel/test_cute_dsl_bf16_dense.py
   - unittest/_torch/kernels/parallel/test_fp4_linear.py::test_nvfp4_gemm_cutedsl

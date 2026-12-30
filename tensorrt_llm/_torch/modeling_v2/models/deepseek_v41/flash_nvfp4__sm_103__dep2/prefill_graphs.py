@@ -20,6 +20,18 @@ All buckets of a pass are captured on its first use (`_capture_all`): every buck
 compilation and allocation at every shape), then each is captured, largest first so the smaller ones reuse the pool.
 Breaks see no live rows during the warm runs and the captures, so they do no work there. In a server the first such
 forward is a warm-up forward, inside the memory profile.
+
+On SM107 the pass geometry follows the device (`_sm107_geometry`, read when the graphs are built):
+
+* the encoder pass's token buckets are 1K apart up to 12K and 2K apart up to 32K (`ENCODER_FINE_BUCKETS`), then
+  `SM107_ENCODER_STEP_ABOVE_32K` apart up to `max_num_tokens`, so a partly filled pass pads fewer rows (a pass of 33K
+  tokens replays 36K, not the 48K chunk);
+* the decoder pass's captures keep the shared expert's side-stream fork at every row count (`forks_any_size`; eager
+  steps and the encoder pass fork from 12K rows), so the shared expert runs beside the routed path: the same kernels
+  and the same add order.
+
+Padding rows route to no expert and the attention and engram breaks read the live rows only, so a bucket changes only
+the M of the graph segments' dense GEMMs (the mHC boundaries and the shared expert), whose rows are independent.
 """
 
 from __future__ import annotations
@@ -43,19 +55,53 @@ from tensorrt_llm.logger import logger
 
 # Token buckets of the encoder pass (stock's ENCODER_BUCKETS), capped by the engine's max_num_tokens.
 ENCODER_BUCKETS = (2048, 4096, 8192, 12288, 16384, 20480, 24576, 26624, 28672, 30720, 32768)
+# SM107: 1K steps up to 12K and 2K steps up to 32K, then one every SM107_ENCODER_STEP_ABOVE_32K tokens up to
+# max_num_tokens.
+ENCODER_FINE_BUCKETS = (*range(2048, 12288, 1024), *range(12288, 32768, 2048), 32768)
+SM107_ENCODER_STEP_ABOVE_32K = 4096
 # Padding rows a rank may carry in the encoder pass (stock's
 # ENCODER_MAX_PAD); None: any, as the MoE routes them nowhere.
 ENCODER_MAX_PAD = None
 # Decoder passes above this many rows run eagerly (stock's DECODER_MAX_ROWS).
 DECODER_MAX_ROWS = 8064
 
-_capture = threading.local()
+
+class _CaptureState(threading.local):
+    """The pass graph capture this thread is in (`_PassGraph._capture_all`): the class attributes are every thread's
+    defaults (no capture)."""
+
+    forks = False
+    any_size = False
+
+
+_capture = _CaptureState()
+
+
+def _sm107_geometry() -> bool:
+    """Whether the pass graphs being built take the SM107 geometry (see the module notes)."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
+
+
+def encoder_buckets(max_num_tokens: int, fine: bool) -> Tuple[int, ...]:
+    """The encoder pass's token buckets below `max_num_tokens` (the caller appends it): stock's, or with `fine` (SM107)
+    the fine ones plus one every `SM107_ENCODER_STEP_ABOVE_32K` tokens above 32K."""
+    if not fine:
+        return tuple(b for b in ENCODER_BUCKETS if b < max_num_tokens)
+    step = SM107_ENCODER_STEP_ABOVE_32K
+    above = tuple(range(ENCODER_FINE_BUCKETS[-1] + step, max_num_tokens, step))
+    return tuple(b for b in (*ENCODER_FINE_BUCKETS, *above) if b < max_num_tokens)
+
+
+def forks_any_size() -> bool:
+    """Whether the pass graph being captured forks the shared expert at any row count, not only from the eager overlap
+    threshold (the SM107 decoder pass)."""
+    return _capture.any_size
 
 
 def forks_in_capture() -> bool:
     """Whether the pass graph being captured keeps the eager side-stream forks (the shared expert beside the routed
     experts) as a fork and join inside the graph: the encoder pass, as stock's `eager_forks_in_capture`."""
-    return getattr(_capture, "forks", False)
+    return _capture.forks
 
 
 @dataclass
@@ -144,6 +190,8 @@ class _PassGraph:
     inputs_from_pass = False
     # Captures keep the eager side-stream forks (see `forks_in_capture`).
     forks_in_capture = False
+    # Captures fork at every row count (see `forks_any_size`).
+    forks_any_size = False
 
     def __init__(
         self, body: Callable[..., Tuple[torch.Tensor, ...]], pool: PassGraphPool, world: int
@@ -252,6 +300,7 @@ class _PassGraph:
                 self._stream.synchronize()
                 torch.cuda.empty_cache()
                 _capture.forks = self.forks_in_capture
+                _capture.any_size = self.forks_any_size
                 for bucket in reversed(
                     self.buckets
                 ):  # largest first, so the smaller captures reuse the pool
@@ -272,6 +321,7 @@ class _PassGraph:
             raise
         finally:
             _capture.forks = False
+            _capture.any_size = False
             current.wait_stream(self._stream)
         logger.info(
             f"DeepSeek-V4.1 dep2 {type(self).__name__} CUDA graphs captured: buckets {list(self.buckets)} in "
@@ -295,12 +345,16 @@ class EncoderPassGraph(_PassGraph):
     # The shared expert overlaps the routed experts from 12K rows, as in eager steps (stock's encoder pass).
     forks_in_capture = True
 
+    def __init__(self, body, pool: PassGraphPool, world: int):
+        super().__init__(body, pool, world)
+        self._fine = _sm107_geometry()
+
     def select(self, counts, max_num_tokens: int) -> Optional[int]:
         """The token bucket every rank replays, or None to run eagerly; from state every attention-DP rank shares."""
         if self._tuning():
             return None
         if self.buckets is None:
-            self.buckets = (*(b for b in ENCODER_BUCKETS if b < max_num_tokens), max_num_tokens)
+            self.buckets = (*encoder_buckets(max_num_tokens, self._fine), max_num_tokens)
         if not counts or min(counts) <= 0:
             return None
         bucket = next((b for b in self.buckets if b >= max(counts)), None)
@@ -320,6 +374,8 @@ class DecoderPassGraph(_PassGraph):
     def __init__(self, body, pool: PassGraphPool, world: int, window: int):
         super().__init__(body, pool, world)
         self._window = window
+        # SM107: the shared expert forks at every row count (see the module notes)
+        self.forks_in_capture = self.forks_any_size = _sm107_geometry()
 
     def select(self, counts, max_num_tokens: int, max_num_requests: int) -> Optional[int]:
         """The row bucket every rank replays, or None to run eagerly; from state every attention-DP rank shares."""

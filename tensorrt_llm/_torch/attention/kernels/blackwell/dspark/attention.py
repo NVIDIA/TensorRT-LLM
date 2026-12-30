@@ -255,6 +255,7 @@ class DSparkAttention(DSparkAttentionKernel):
         history_page_size: int = 32,
         num_heads: int = num_heads,
         use_pdl: bool = False,
+        fold_draft: bool = False,
     ):
         if num_heads not in (8, 16, 32, 64, 128):
             raise ValueError(f"DSpark num_heads must be 8, 16, 32, 64 or 128, got {num_heads}")
@@ -305,6 +306,8 @@ class DSparkAttention(DSparkAttentionKernel):
         # Subdivide the 64-row loads at physical-page and cyclic-window boundaries.
         self.history_tile_sizes = tuple(sorted({1, 4, 16, min(history_page_size, 64)}))
         self.use_pdl = use_pdl
+        # One QK / softmax / PV pass over a tile's window and draft keys (SM107) instead of two.
+        self.fold_draft = fold_draft
         # 64 heads fill only half of the M128 tile, so two consecutive draft
         # tokens share one tile and its K/V loads, one token per CTA. The FP8
         # output epilogue stores one token per tile.

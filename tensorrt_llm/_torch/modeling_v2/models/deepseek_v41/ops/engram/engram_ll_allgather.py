@@ -7,9 +7,13 @@ for the Engram head shards and the WKV column shards at decode sizes."""
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+from .engram_ll_allgather_pair import ENGRAM_SIDE_MAX_PROGRAMS
 
 
 def ll_allgather_workspace(mapping):
@@ -31,13 +35,13 @@ def ll_allgather_takes(gather, rows: int, width: int, dtype: torch.dtype) -> boo
 
 
 class EngramLlAllgather(OpWrapper):
-    """`(gather, x [rows, width])` -> `[rows, nranks * width]`: every rank's shard side by side in rank order, bit for
-    bit (what `torch.distributed` all-gather along the last dim returns).
+    """`(gather, x [rows, width], max_programs=None)` -> `[rows, nranks * width]`: the shards in rank order, bitwise
+    `torch.distributed`'s all-gather along the last dim; `max_programs` caps the grid.
 
     `gather` is the engine's `LowLatencyAllGather` of the tensor-parallel group, created once at load time (collective)
     and kept by the target; it owns the peer buffers and the launch epoch."""
 
-    ARCHS = frozenset({Arch.SM_103, Arch.SM_120})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107, Arch.SM_120})
     CELLS = (
         Cell(
             why="tep8 decode: the Engram head shard (3 heads of 256) of six rows",
@@ -51,6 +55,10 @@ class EngramLlAllgather(OpWrapper):
             why="tep8 verify of four requests: 24 rows of the WKV shard",
             spec=dict(rows=24, width=3200, nranks=1),
         ),
+        Cell(
+            why="TP16 LL decode: one Engram layer's WKV shard of six rows on the Engram stream, grid capped at 16",
+            spec=dict(rows=6, width=3200, nranks=1, max_programs=ENGRAM_SIDE_MAX_PROGRAMS),
+        ),
     )
     note = """
     A collective: every rank of the group must issue the same gathers in the same order on one stream (the epoch is
@@ -58,24 +66,27 @@ class EngramLlAllgather(OpWrapper):
     the same kernel and protocol; the multi-rank exchange is the engine's and is exercised by the model run.
     """
 
-    def __call__(self, gather, x: torch.Tensor) -> torch.Tensor:
-        out = gather.gather(x)
+    def __call__(self, gather, x: torch.Tensor, max_programs: Optional[int] = None) -> torch.Tensor:
+        out = gather.gather(x, max_programs=max_programs)
         assert out is not None, "the gather refused a shard that ll_allgather_takes admitted"
         return out
 
-    def reference(self, gather, x: torch.Tensor) -> torch.Tensor:
+    def reference(
+        self, gather, x: torch.Tensor, max_programs: Optional[int] = None
+    ) -> torch.Tensor:
         """One rank's view: the reference needs the other shards; the test attaches them as `gather.reference_shards`
         (a list in rank order), else the group is this rank alone."""
         shards = getattr(gather, "reference_shards", None) or [x]
         return torch.cat([s.reshape(x.shape) for s in shards], dim=-1)
 
-    def is_valid(self, gather, x: torch.Tensor) -> None:
+    def is_valid(self, gather, x: torch.Tensor, max_programs: Optional[int] = None) -> None:
         assert x.is_cuda and x.dim() == 2 and x.is_contiguous(), (
             "a contiguous [rows, width] CUDA shard"
         )
         assert ll_allgather_takes(gather, x.shape[0], x.shape[1], x.dtype), (
             "shard larger than the peer buffers (or rows not 4-byte aligned): the caller keeps NCCL for it"
         )
+        assert max_programs is None or max_programs >= 1, "a grid cap is at least one program"
 
 
 engram_ll_allgather = EngramLlAllgather()

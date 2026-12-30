@@ -787,6 +787,9 @@ class _EchoWorker:
 
     reads_lm_head_dtype_logits = False
 
+    def before_verify_head(self, *args):
+        pass
+
     def takes_vocab_sharded_target_logits(self, *args):
         return False
 

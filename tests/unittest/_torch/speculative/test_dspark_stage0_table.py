@@ -15,8 +15,8 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or not IS_CUTLASS_DSL_AVAILABLE
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="SM100/SM103 with CuTe DSL required",
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="SM100/SM103/SM107 with CuTe DSL required",
 )
 
 VOCAB, HIDDEN, HC, Q_RANK, HEADS, HEAD_DIM, ROPE, BLOCK = 3000, 5120, 4, 1280, 8, 512, 64, 5

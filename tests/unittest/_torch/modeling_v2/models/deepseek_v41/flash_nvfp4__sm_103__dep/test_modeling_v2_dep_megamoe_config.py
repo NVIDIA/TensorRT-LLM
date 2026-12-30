@@ -73,6 +73,7 @@ def _model_config(rank=0, backend="MEGAMOE_CUTEDSL", balancer="default", fuse=Tr
     return NS(
         moe_backend=backend, mapping=NS(**m), moe_load_balancer=_balancer() if balancer == "default" else balancer,
         megamoe_fuse_shared_expert=fuse, moe_max_num_tokens=MNT * WS, max_num_tokens=MNT,
+        use_low_precision_moe_combine=False,
     )  # fmt: skip
 
 
@@ -258,9 +259,13 @@ def test_megamoe_image_step_slices_warmup_placement_mask(monkeypatch, offset, ma
     m = object.__new__(mega._MegaMoe)
     torch.nn.Module.__init__(m)
     m.cfg = NS(routed_scaling_factor=2.5)
-    m.mc = NS(hidden=hidden, num_experts=8, ep_size=2, ep_rank=0, clamp=10.0, combine_format="bf16")
+    m.mc = NS(
+        hidden=hidden, num_experts=8, ep_size=2, ep_rank=0, clamp=10.0, combine_format="bf16",
+        wire_buckets=frozenset(),
+    )  # fmt: skip
     m.topk = topk
     m.shared_pack = None
+    m.scale_codes = False
     m.gate_weight = torch.zeros(8, hidden, dtype=torch.bfloat16)
     m.gate_bias = torch.zeros(8, dtype=torch.float32)
     m.gate_bias_vl = torch.ones(8, dtype=torch.float32)
@@ -284,6 +289,7 @@ def test_megamoe_image_step_slices_warmup_placement_mask(monkeypatch, offset, ma
         regions={bucket: region},
         idx={bucket: torch.zeros(bucket, topk, dtype=torch.int32)},
         x8={bucket: None},
+        two_epilogue_warpgroup_buckets=frozenset(),
     )
     seen = []
     monkeypatch.setattr(

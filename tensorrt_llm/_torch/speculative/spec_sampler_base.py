@@ -26,6 +26,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+import numpy as np
 import torch
 
 from ..._utils import current_cuda_stream, prefer_pinned
@@ -68,6 +69,7 @@ from .target_logprobs import UNAVAILABLE_KEY as TARGET_LOGPROBS_UNAVAILABLE_KEY
 
 _CPU_DEVICE = torch.device("cpu")
 _UPDATE_CONSTS = (LlmRequestState.GENERATION_COMPLETE, FinishReason.END_ID, FinishReason.LENGTH)
+_GENERATION_COMPLETE_VALUE = LlmRequestState.GENERATION_COMPLETE.value
 
 
 def _add_tokens_with_stop_words(
@@ -535,6 +537,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
     # Keep the stored rows' slot ids in a device buffer re-uploaded only when they change
     # (RuntimeHooks.spec_small_h2d).
     static_slot_ids: bool = False
+    # update_requests takes _update_requests_lean (enable_lean_request_loops).
+    _lean_update: bool = False
     _slot_ids_host: Optional[list[int]] = None
     _slot_ids_cuda: Optional[torch.Tensor] = None
     # Set where the engine's steady MTP prepare reads a step's output rows: the store update then
@@ -794,6 +798,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         # Recorded after the last step's host snapshot of the stores, which reads
         # them on the D2H side stream.
         self._store_copies_done: Optional[torch.cuda.Event] = None
+        # The side stream's copy of a step's non-finite request flags (_side_stream_flags_snapshot).
+        self._flags_snapshot: Optional[torch.Tensor] = None
         self.store = self.Store.allocate(
             num_slots=seq_slots,
             accepted_len=self.max_accepted_path_len,
@@ -837,6 +843,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         o_verify_lens: Optional[torch.Tensor],
         forward_stored_rows: bool,
         store_copies_done: Optional[torch.cuda.Event] = None,
+        flags_snapshot: Optional[torch.Tensor] = None,
     ) -> tuple[SampleStateTensorsSpec, Optional[torch.cuda.Event]]:
         """Host copies of the step's stored outputs, and the side-stream event to await them by (or None).
 
@@ -850,6 +857,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         the main stream unless the fold awaits them: with ``d2h_side_stream_copies`` and the fold's
         ``store_copies_done``, that event is recorded on the side stream after the copies and the forward waits
         on it before it writes the store.
+
+        With the copies on the side stream, ``flags_snapshot`` (``_side_stream_flags_snapshot``) is copied with them.
         """
         verify_lens = self._copy_to_host(o_verify_lens) if o_verify_lens is not None else None
         fold_awaits_copies = self.d2h_side_stream_copies and store_copies_done is not None
@@ -859,8 +868,12 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             return host, None
         with self._make_side_stream_copier() as copier:
             host_read = copier.stage_copy_to_host(self.store.host_read)
+            host_flags = (
+                copier.stage_copy_to_host(flags_snapshot) if flags_snapshot is not None else None
+            )
         host = self.store.views_of(host_read)
         host.verify_lens = verify_lens
+        host.nonfinite_request_flags = host_flags
         self._store_copies_done = copier.event
         if store_copies_done is not None and copier.event is not None:
             # The fold's forward waits on it before every store write, whoever stored this step's rows.
@@ -922,6 +935,10 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         self.spec_step_fold = spec_step_fold
         spec_step_fold.bind_sampler_store(self.store)
 
+    def enable_lean_request_loops(self) -> None:
+        """Let update_requests take _update_requests_lean (RuntimeHooks.lean_request_loops)."""
+        self._lean_update = True
+
     def update_requests(
         self,
         state: SampleStateSpec,
@@ -940,6 +957,14 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         state.sampler_event.synchronize()
         nonfinite = self._record_nonfinite_requests(state)
         if not nonfinite and self._update_requests_native(state):
+            return
+        if (
+            self._lean_update is True
+            and not nonfinite
+            and state.host.log_probs is None
+            and not state.host.unscored_request_ids
+            and self._update_requests_lean(state)
+        ):
             return
         new_tokens = state.host.new_tokens.tolist()
         new_tokens_lens_list = state.host.new_tokens_lens.tolist()
@@ -1023,6 +1048,79 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             req.py_rewind_len = verified_len - num_accepted
             req.py_draft_tokens = next_draft_tokens_list[seq_slot][:runtime_draft_len]
             req.py_decoding_iter += 1
+
+    def _update_requests_lean(self, state: SampleStateSpec) -> bool:
+        """update_requests for steps without target logprobs or unscored requests, reading only live rows, each once
+        (no update changes another request's state); returns False, unchanged, when a live request has no slot."""
+        host = state.host
+        beam_idx = DEFAULT_BEAM_IDX
+        runtime_draft_len = getattr(state, "runtime_draft_len", self.draft_len)
+        max_accepted_path_len = self.max_accepted_path_len
+        draft_lens = state.draft_lens
+        live = [
+            (index, request)
+            for index, request in enumerate(state.requests)
+            if request.state_value != _GENERATION_COMPLETE_VALUE
+        ]
+        try:
+            slots = np.array([request.py_seq_slot for _, request in live], dtype=np.intp)
+        except TypeError:
+            return False
+        # The stores hold one row per slot; take the live requests' rows, in live order.
+        token_rows = host.new_tokens.numpy()[:, slots, beam_idx].T.tolist()
+        new_tokens_lens_list = host.new_tokens_lens.numpy()[slots].tolist()
+        next_drafts = host.next_draft_tokens.numpy()[slots, :runtime_draft_len].tolist()
+        token_windows = host.verify_lens.tolist() if host.verify_lens is not None else None
+
+        if token_windows is not None:
+            for (request_index, _), num_new_tokens in zip(live, new_tokens_lens_list):
+                token_window = token_windows[request_index]
+                max_new_tokens = min(token_window, max_accepted_path_len)
+                if draft_lens is not None:
+                    max_new_tokens = min(max_new_tokens, draft_lens[request_index] + 1)
+                if not 1 <= token_window <= runtime_draft_len + 1 or not (
+                    1 <= num_new_tokens <= max_new_tokens
+                ):
+                    raise ValueError(
+                        "executed verify_lens must be positive and new_tokens_lens must fit "
+                        "the executed window, original proposals, and token storage"
+                    )
+
+        max_seq_len = self.max_seq_len
+        for (req_idx, req), num_new_tokens, row, next_draft in zip(
+            live, new_tokens_lens_list, token_rows, next_drafts
+        ):
+            # new_tokens is sized to this bound; fail clearly, not with an IndexError.
+            assert num_new_tokens <= max_accepted_path_len, (
+                f"accepted {num_new_tokens} tokens in one step, but new_tokens is "
+                f"sized for {max_accepted_path_len}"
+            )
+            end_id = req.py_end_id
+            room = max_token_room(req, max_seq_len, beam_idx)
+            stop_words = req.py_stop_words_list
+            for i in range(num_new_tokens):
+                new_token = row[i]
+                req.add_new_token(new_token, beam_idx)
+                if new_token == end_id:
+                    req.finish_by(FinishReason.END_ID, beam_idx)
+                    break
+                if i + 1 >= room:
+                    req.finish_by(FinishReason.LENGTH, beam_idx)
+                    break
+                if stop_words and meet_stop_token_criteria(req, new_token, beam_idx):
+                    req.finish_by(FinishReason.STOP_WORDS, beam_idx)
+                    break
+            num_accepted = num_new_tokens - 1
+            req.py_num_accepted_draft_tokens = num_accepted
+            verified_len = (
+                token_windows[req_idx] - 1 if token_windows is not None else runtime_draft_len
+            )
+            drafted_len = draft_lens[req_idx] if draft_lens is not None else 0
+            req.py_num_draft_tokens_verified = min(drafted_len, verified_len)
+            req.py_rewind_len = verified_len - num_accepted
+            req.py_draft_tokens = next_draft
+            req.py_decoding_iter += 1
+        return True
 
     def _record_nonfinite_requests(self, state: SampleStateSpec) -> list[LlmRequest]:
         """Add the requests whose verify rows held NaN or +-inf to ``state.nonfinite_requests``.
@@ -1210,6 +1308,20 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 _record_stream(outputs[name], side)
         return scattered
 
+    def _side_stream_flags_snapshot(self, flags: torch.Tensor) -> torch.Tensor:
+        """``flags`` copied into this sampler's device buffer on the D2H side stream, after its work so far."""
+        n = flags.numel()
+        with self._d2h_side_stream_ctx:
+            if self._flags_snapshot is None or self._flags_snapshot.numel() < n:
+                self._flags_snapshot = torch.empty(
+                    max(n, 8), dtype=torch.int32, device=flags.device
+                )
+            # A bool-to-int32 copy runs as a kernel: no copy-engine round trip ahead of stores_ready.
+            snapshot = self._flags_snapshot[:n].copy_(flags)
+        # Keep the caching allocator from reusing flags before the side stream read them.
+        _record_stream(flags, self._d2h_side_stream)
+        return snapshot
+
     def sample_async(
         self,
         scheduled_requests: ScheduledRequests,
@@ -1305,6 +1417,12 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         runtime_draft_len = outputs["next_draft_tokens"].shape[1]
         slots = slot_ids if slot_ids is not None else [r.py_seq_slot for r in sampling_requests]
         step_fold = self.spec_step_fold
+        nonfinite = outputs.get(NONFINITE_REQUEST_FLAGS_KEY)
+        if nonfinite is not None and self.fail_nonfinite_logits:
+            nonfinite = nonfinite[num_skip : num_skip + num_sampling_requests]
+        else:
+            nonfinite = None
+        flags_snapshot = None
         stores_ready, rows = None, None
         scattered = False
         if (
@@ -1316,6 +1434,9 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         ):
             scattered = self._scatter_on_side_stream(outputs, num_skip, slots)
             if scattered:
+                if nonfinite is not None:
+                    # Before stores_ready, which the next replay waits for before it rewrites the flags.
+                    flags_snapshot = self._side_stream_flags_snapshot(nonfinite)
                 stores_ready = torch.cuda.Event()
                 stores_ready.record(self._d2h_side_stream)
                 if num_skip == 0 and not finished_context_requests:
@@ -1364,17 +1485,14 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
 
         store_copies_done = getattr(step_fold, "store_copies_done", None) if step_fold else None
         host_tensors, side_stream_event = self._copy_outputs_to_host(
-            o_verify_lens, forward_stored_rows, store_copies_done
+            o_verify_lens, forward_stored_rows, store_copies_done, flags_snapshot
         )
         # [rows, width] scores ride on the host tensors, which every pipeline stage receives.
         host_tensors.log_probs, host_tensors.unscored_request_ids = (
             self._copy_target_logprobs_to_host(outputs, sampling_requests, num_skip)
         )
-        nonfinite = outputs.get(NONFINITE_REQUEST_FLAGS_KEY)
-        if nonfinite is not None and self.fail_nonfinite_logits:
-            host_tensors.nonfinite_request_flags = self._copy_to_host(
-                nonfinite[num_skip : num_skip + num_sampling_requests]
-            )
+        if nonfinite is not None and host_tensors.nonfinite_request_flags is None:
+            host_tensors.nonfinite_request_flags = self._copy_to_host(nonfinite)
         sampler_event = self._record_sampler_event(side_stream_event=side_stream_event)
 
         # Add dummy draft tokens to context requests for KV cache preparation

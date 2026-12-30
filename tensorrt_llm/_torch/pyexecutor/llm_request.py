@@ -1315,8 +1315,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # The largest id of a prompt the prompt-tail transport restored
         # (llmapi/engine_client/prompt_tail.py) when recorded; None: admission scans it.
         self.py_prompt_token_bound: Optional[int] = None
-        # Set once decoder-tail batching has held this context's final window for a pass.
-        self.py_ctx_decoder_held = False
+        # Passes in which decoder-tail batching held this context's final window.
+        self.py_ctx_decoder_holds = 0
+        # Passes in which context pass pairing ran this not-started context after the others.
+        self.py_ctx_pair_moves = 0
 
         # In-forward Mamba snapshot point P the scheduler let this context
         # chunk run past (the GDN cache manager consumes it).

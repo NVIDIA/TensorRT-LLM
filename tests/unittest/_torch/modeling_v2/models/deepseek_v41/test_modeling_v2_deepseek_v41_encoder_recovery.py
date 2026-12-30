@@ -205,10 +205,11 @@ def test_compress_masks_the_owner_slots_of_a_replay(monkeypatch, target, ratio):
     monkeypatch.setattr(att, "_pool", lambda ctx, layer, role: None)
     monkeypatch.setattr(att, "_table", lambda ctx, layer, role: None)
     monkeypatch.setattr(att, "csa2_bf16_lowm_proj", lambda x, w: x)
-    monkeypatch.setattr(att, "csa2_compressor_project", lambda *a: ("lat", "k"))
+    monkeypatch.setattr(att, "csa2_replay_compress", lambda *a, **k: ("lat", "k"))
     layer = NS(layer=3, sources=(3,), ratios={3: ratio}, ratio=ratio, c_wkv=None, c_wkvg=0, c_wkvg_bf16=0, c_norm=None,
                eps=None, i_wk=None)  # fmt: skip
-    ctx = NS(hist_end=torch.tensor([5, 0], dtype=torch.int32, device=DEV))
+    # a context step (`paged` False) and its per-step cache, as the targets' StepCtx declares them
+    ctx = NS(hist_end=torch.tensor([5, 0], dtype=torch.int32, device=DEV), paged=False, cache={})
     _, _, got, _ = att._Attention._compress(layer, ctx, torch.zeros(1), None)
     # request 0 (outputs 0-3) keeps the groups ending past 5; request 1 has no replay
     assert got.tolist() == (

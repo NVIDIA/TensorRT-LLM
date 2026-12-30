@@ -38,6 +38,7 @@ import torch
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.speculative.interface import (
     FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
+    SpecMetadata,
     SpecWorkerBase,
     get_force_num_accepted_tokens,
     get_force_num_accepted_tokens_float,
@@ -392,3 +393,65 @@ def test_forward_restores_spec_dec_state_on_failure() -> None:
         with pytest.raises(RuntimeError, match="simulated draft failure"):
             worker(attn_metadata=attn_metadata, spec_metadata=None)
         assert not attn_metadata.has_spec_dec_saved_state
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("target", [2.0, 2.5], ids=["integer", "fractional"])
+@pytest.mark.parametrize("pad_rows", [True, False], ids=["pad_rows", "mask_none"])
+def test_real_row_mask_matches_select_then_copy(
+    monkeypatch: pytest.MonkeyPatch, pad_rows: bool, target: float
+) -> None:
+    """The rejection accept's forced tokens and counts equal a select then a copy, bit for bit."""
+    num_gens, k, vocab = 8, 4, 16
+    rows = num_gens * (k + 1)
+    draft_tokens = torch.arange(num_gens * k, dtype=torch.int32).view(num_gens, k) % vocab
+    kernel_tokens = -torch.arange(1, rows + 1, dtype=torch.int32).view(num_gens, k + 1)
+    kernel_counts = torch.tensor([1, 2, 1, 5, 2, 1, 5, 1], dtype=torch.int32)
+    real = torch.tensor([1, 0, 1, 1, 0, 1, 0, 1], dtype=torch.bool) if pad_rows else None
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.speculative.interface.rejection_sampling_one_model",
+        lambda **kwargs: (kernel_tokens.clone(), kernel_counts.clone()),
+    )
+
+    def accept(force: float, real_draft_rows: Optional[torch.Tensor]):
+        # The constructor requires flashinfer; this path reads only these attributes.
+        worker = _StubSpecWorker.__new__(_StubSpecWorker)
+        torch.nn.Module.__init__(worker)
+        worker.force_num_accepted_tokens = force
+        worker._d2t = worker._force_accept_rng_pool = worker._force_accept_rng_counter = None
+        worker._compute_probs_from_logits = lambda mode, scores, *params: scores.softmax(-1)
+        worker._rng_state_per_request = lambda *args, slot: (None, None)
+        spec = SpecMetadata(
+            max_num_requests=num_gens,
+            max_draft_len=k,
+            max_total_draft_tokens=k,
+            runtime_draft_len=k,
+            real_draft_rows=real_draft_rows,
+            temperatures=torch.ones(rows),
+            top_ks=torch.full((rows,), vocab, dtype=torch.int32),
+            top_ps=torch.ones(rows),
+            min_ps=torch.zeros(rows),
+        )
+        return worker._sample_and_accept_draft_tokens_rejection(
+            torch.zeros(rows, vocab),
+            draft_tokens,
+            torch.full((num_gens, k, vocab), 1 / vocab),
+            0,
+            num_gens,
+            spec,
+        )
+
+    _, force_totals = accept(target, None)
+    assert force_totals.unique().tolist() == ([3, 4] if target % 1 else [3])
+    tokens, counts = accept(target, real)
+
+    mask = torch.ones(num_gens, dtype=torch.bool) if real is None else real
+    want_tokens, want_counts = kernel_tokens.clone(), kernel_counts.clone()
+    fill = torch.where(mask.unsqueeze(1), draft_tokens, want_tokens[:, 1 : k + 1])
+    want_tokens[:, 1 : k + 1].copy_(fill)
+    want_counts.copy_(torch.where(mask, force_totals, want_counts))
+    for got, want in ((tokens, want_tokens), (counts, want_counts)):
+        assert got.dtype == want.dtype == torch.int32
+        assert torch.equal(got, want)
+    assert torch.equal(tokens[~mask], kernel_tokens[~mask])
+    assert torch.equal(counts[~mask], kernel_counts[~mask])

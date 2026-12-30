@@ -51,6 +51,10 @@ SM103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="sm_103 (GB300)",
 )
+SM107 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="sm_107 (VR200)",
+)
 
 
 def _ids(c):
@@ -95,12 +99,35 @@ def test_cells(cell, certifying):  # noqa: F811
     if s.get("rms"):
         kw["rms_norm"] = (torch.randn(k, generator=gen, device=DEV).bfloat16(), 1e-6)
     args = (x, w, scale, sw, alpha, kw.get("split_n", 0), kw.get("rope"), kw.get("rms_norm"))
+    timing_kw = {f: True for f in ("release_at_exit", "rope_ready", "rope_pdl") if s.get(f)}
+    call_kw = dict(native_eager=s.get("native", False), sm107_ll=s.get("ll", False))
+    if s.get("x_mxfp8"):
+        call_kw["x_mxfp8"] = torch.ops.trtllm.mxfp8_quantize(x, True)  # as its producer wrote it
+    cap = s.get("lowm_max_weight_bytes", 16 << 20)
+    if "lowm_max_weight_bytes" in s:
+        call_kw["lowm_max_weight_bytes"] = cap
     with (
         flashinfer_mxfp8_decode_graph_capture() if s.get("graph") else contextlib.nullcontext()
     ):  # a decode-graph step
-        got = csa2_mxfp8_linear(*args, native_eager=s.get("native", False))
+        got = csa2_mxfp8_linear(*args, **call_kw, **timing_kw)
+        if "lowm_max_weight_bytes" in s:
+            # one launch over the whole weight is the bits of its two 128-row parts under the default cap
+            cut = n // 2 // 128 * 128
+            parts = [
+                csa2_mxfp8_linear(x, w[a:b], scale[a:b], mxfp8_swizzled_scales(scale[a:b]), alpha)
+                for a, b in ((0, cut), (cut, n))
+            ]
+            assert torch.equal(got, torch.cat(parts, dim=1))
+        if timing_kw:
+            # release point, early RoPE loads and the RoPE's PDL launch are timing only: the plain launch's bits
+            plain = csa2_mxfp8_linear(*args, **call_kw)
+            for g, p in zip(
+                got if isinstance(got, tuple) else (got,),
+                plain if isinstance(plain, tuple) else (plain,),
+            ):
+                assert torch.equal(g, p)
     ref = csa2_mxfp8_linear.reference(*args)
-    lowm = m <= SMALL_M_ROWS and s.get("graph") and w.numel() <= 16 << 20
+    lowm = m <= SMALL_M_ROWS and s.get("graph") and w.numel() <= cap
     gate = (1e-2 if kw.get("rope") or kw.get("rms_norm") else 4e-3) if lowm else 3e-2
     for g, r in zip(
         got if isinstance(got, tuple) else (got,), ref if isinstance(ref, tuple) else (ref,)

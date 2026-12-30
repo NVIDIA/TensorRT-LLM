@@ -21,11 +21,11 @@ from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.steady_graph import SteadyGraphs, SteadyStage, cu
 from tensorrt_llm._torch.pyexecutor.steady_spec_prepare import DynamicBatch, SteadyMtpPrepare
-from tensorrt_llm._utils import is_blackwell_datacenter, prefer_pinned
+from tensorrt_llm._utils import is_sm_100f, prefer_pinned
 
 blackwell = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_blackwell_datacenter(),
-    reason="The steady glue's one-launch Engram refresh runs on SM100 / SM103",
+    not torch.cuda.is_available() or not is_sm_100f(),
+    reason="The steady glue's one-launch Engram refresh runs on the SM100 family",
 )
 
 SLOTS, MAX_SEQ = 8, 4096

@@ -28,10 +28,11 @@ class Dsv4RouterLogits(OpWrapper):
     `dsv4_route_nvfp4_quant` sums (s = 0..S-1) as it loads them, so the split-K reduce launch (from 12 rows, the tuned
     gate GEMM) gives way. That is the engine's router at these sizes for DeepSeek-V4.1, which opts its MoEs into
     partials from `router_logit_partials.SMALL_M_MIN_ROWS` rows (`moe_router_partials_small_m`:
-    `applies(small_m=True)`). Only the summation order changes.
+    `applies(small_m=True)`). Only the summation order changes; SM107 sums 4 chunks instead of 8 at 213..256 rows
+    (`router_logit_partials.num_splits`).
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS = (
         Cell(
             why="tep8 decode: six rows (one token and five drafts)",
@@ -72,6 +73,14 @@ class Dsv4RouterLogits(OpWrapper):
         Cell(
             why="dep8 decode, 1280 rows: K-chunk partials (the largest)",
             spec=dict(m=1280, hidden=5120, experts=384, partials=True),
+        ),
+        Cell(
+            why="dep16 SM107 decode, 212 rows: the last 8-chunk count on SM107",
+            spec=dict(m=212, hidden=5120, experts=384, partials=True),
+        ),
+        Cell(
+            why="dep16 SM107 MID decode, 255 rows (51 requests x 5): 4 K chunks on SM107, 8 elsewhere",
+            spec=dict(m=255, hidden=5120, experts=384, partials=True),
         ),
     )
     note = (

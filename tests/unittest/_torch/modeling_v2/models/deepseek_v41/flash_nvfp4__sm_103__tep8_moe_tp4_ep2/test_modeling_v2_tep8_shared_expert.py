@@ -238,8 +238,11 @@ def test_shared_expert_lowm_cells(cell, certifying):  # noqa: F811
     )
     x = torch.randn(m, H, generator=gen, device=DEV).to(torch.bfloat16)
     args = (x, w13, s13, w2, s2, LIMIT)
+    kw = {"release_at_exit": True} if cell.spec.get("release_at_exit") else {}
     with validating(_lowm.shared_expert_lowm):
-        got = _lowm.shared_expert_lowm(*args)
+        got = _lowm.shared_expert_lowm(*args, **kw)
     ref = _lowm.shared_expert_lowm.reference(*args)
     err = (got.float() - ref.float()).norm() / ref.float().norm()
     assert got.shape == (m, H) and got.dtype == torch.bfloat16 and err < 1e-2, float(err)
+    if kw:  # where the down GEMM releases its dependents changes no bit
+        assert torch.equal(got, _lowm.shared_expert_lowm(*args))

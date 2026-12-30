@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, ove
 
 import torch
 
-from tensorrt_llm._utils import is_blackwell_datacenter, is_sm_100f
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.math_utils import pad_up
 
@@ -23,6 +23,9 @@ from ..autotuner import (
 from ..cute_dsl_utils import graph_safe_from_dlpack
 from ..flashinfer_utils import get_env_enable_pdl
 from . import low_m_mma_gemm
+
+# TRTLLM_ENABLE_PDL, read once at import: no per-call environment read on the forward path (P0.2).
+_ENABLE_PDL = get_env_enable_pdl()
 
 _BACKEND_ENV = "TRTLLM_LOW_M_GEMM_BACKEND"
 
@@ -1054,8 +1057,8 @@ def lowm_fp8_mma_fits(m: int, n: int, k: int) -> bool:
 
 @functools.lru_cache(maxsize=None)
 def lowm_mma_options() -> Tuple[bool, bool]:
-    """``(bf16_dequant, swap_ab)`` of the MMA kernel; both give the plain kernel's bits."""
-    return is_blackwell_datacenter(), is_blackwell_datacenter()
+    """``(bf16_dequant, swap_ab)`` of the MMA kernel, both on the SM100 family; both give the plain kernel's bits."""
+    return is_sm_100f(), is_sm_100f()
 
 
 @functools.lru_cache(maxsize=None)
@@ -1128,6 +1131,8 @@ def _compiled_mma(
     index_pack: bool = False,
     out_swiglu_limit: float = 0.0,
     release_after_wait: bool = False,
+    a_rope_smem: bool = False,
+    release_at_exit: bool = False,
 ):
     import cuda.bindings.driver as cuda
     import cutlass.cute as cute
@@ -1154,6 +1159,8 @@ def _compiled_mma(
         index_pack=index_pack,
         out_swiglu_limit=out_swiglu_limit,
         release_after_wait=release_after_wait,
+        a_rope_smem=a_rope_smem,
+        release_at_exit=release_at_exit,
     )
     dev = torch.device("cuda")
     groups = n // group_n if group_n else 1
@@ -1452,6 +1459,8 @@ def mxfp8_lowm_linear(
     swiglu_out_limit: Optional[float] = ...,
     release_after_wait: bool = ...,
     mma_options: tuple[bool, bool] | None = ...,
+    sm107_ll: bool = ...,
+    rope_ready: bool = ...,
 ) -> torch.Tensor: ...
 
 
@@ -1470,6 +1479,8 @@ def mxfp8_lowm_linear(
     swiglu_out_limit: Optional[float] = ...,
     release_after_wait: bool = ...,
     mma_options: tuple[bool, bool] | None = ...,
+    sm107_ll: bool = ...,
+    rope_ready: bool = ...,
 ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -1487,6 +1498,9 @@ def mxfp8_lowm_linear(
     swiglu_out_limit: Optional[float] = None,
     release_after_wait: bool = False,
     mma_options: tuple[bool, bool] | None = None,
+    release_at_exit: bool = False,
+    sm107_ll: bool = False,
+    rope_ready: bool = False,
 ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
     """y = x @ dequant(weight).T for small M, in BF16.
 
@@ -1505,6 +1519,9 @@ def mxfp8_lowm_linear(
     weight and the result ``swiglu(x @ dequant(weight).T, swiglu_limit=L)`` ``[M, I]``, bit for
     bit. ``release_after_wait``: dependents are released after this launch's dependency wait.
     ``mma_options`` overrides (BF16 dequantization, operand swap) for this call.
+    ``release_at_exit``: dependents launch only at this launch's completion (no early trigger).
+    ``sm107_ll``: a one-request decode call (fixed at load) that takes the ``lowm_decode_sm107`` parts.
+    ``rope_ready``: the RoPE positions and table are final early, so an ``sm107_ll`` launch reads them before its wait.
     """
     m, k = x.shape
     n = weight.shape[0]
@@ -1517,6 +1534,35 @@ def mxfp8_lowm_linear(
         if split_n or rope is not None or rms_norm is not None or scale_swizzled or n_tiles != 1:
             raise ValueError("swiglu_out_limit takes a plain launch")
         out_swiglu_limit = float(swiglu_out_limit)
+    if not (out_swiglu_limit or release_after_wait):
+        # SM107 low-M parts for batch-1 decode shapes (lowm_decode_sm107, lowm_qkva_sm107); None falls through
+        from ..kernels.blackwell.lowm_decode_sm107 import lowm_decode_sm107_linear
+        from ..kernels.blackwell.lowm_qkva_sm107 import lowm_qkva_sm107_gemm
+
+        y = lowm_decode_sm107_linear(
+            x,
+            weight,
+            scale_lin,
+            split_n=split_n,
+            rope=rope,
+            scale_swizzled=scale_swizzled,
+            rms_norm=rms_norm,
+            use_pdl=_ENABLE_PDL,
+            sm107_ll=sm107_ll,
+            release_at_exit=release_at_exit,
+            rope_ready=rope_ready,
+        )
+        if y is None and split_n and rope is None and rms_norm is None and not release_at_exit:
+            y = lowm_qkva_sm107_gemm(
+                x,
+                weight,
+                scale_lin,
+                split_n=split_n,
+                scale_swizzled=scale_swizzled,
+                use_pdl=_ENABLE_PDL,
+            )
+        if y is not None:
+            return y
     bf16_dequant, swap_ab = lowm_mma_options() if mma_options is None else mma_options
     fn, rows = _mma_kernel(
         m,
@@ -1535,6 +1581,7 @@ def mxfp8_lowm_linear(
         swap_ab=swap_ab,
         out_swiglu_limit=out_swiglu_limit,
         release_after_wait=release_after_wait,
+        **({"release_at_exit": True} if release_at_exit else {}),
     )
     x, x_view = _a_operand(x, rows)
     if out_swiglu_limit:
@@ -1596,13 +1643,35 @@ def mxfp8_lowm_index_query(
     scale_swizzled: torch.Tensor,
     positions: torch.Tensor,
     cos_sin: torch.Tensor,
+    sm107_ll: bool = False,
+    rms_norm: Optional[Tuple[torch.Tensor, float]] = None,
+    rope_ready: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """RoPE'd index queries ``x @ dequant(weight).T`` as ``(data int8 [M, H, 64], scales uint8
-    [M, H, 4])``, bit for bit ``pack_index_queries_split`` of the plain ``mxfp8_lowm_linear``."""
+    [M, H, 4])``, bit for bit ``pack_index_queries_split`` of the plain ``mxfp8_lowm_linear``.
+    ``sm107_ll``: a one-request decode on ``lowm_decode_sm107_index_query`` (the same bits), where ``rms_norm`` (gamma,
+    eps) packs the queries of ``rms_norm(x) * gamma``. ``rope_ready``: as ``mxfp8_lowm_linear``'s."""
     m, k = x.shape
     n = weight.shape[0]
     if n % 128:
         raise ValueError(f"N={n} is not a whole number of 128-wide heads")
+    if sm107_ll:
+        from ..kernels.blackwell.lowm_decode_sm107 import lowm_decode_sm107_index_query
+
+        packed = lowm_decode_sm107_index_query(
+            x,
+            weight,
+            scale_swizzled,
+            positions,
+            cos_sin,
+            use_pdl=_ENABLE_PDL,
+            rms_norm=rms_norm,
+            rope_ready=rope_ready,
+        )
+        if packed is not None:
+            return packed
+    if rms_norm is not None:
+        raise ValueError("the packed index queries fold the norm on the SM107 LL kernel only")
     heads = n // 128
     bf16_dequant, swap_ab = lowm_mma_options()
     fn, rows = _mma_kernel(
@@ -1711,6 +1780,8 @@ def fp8_grouped_lowm(
     inverse_rope: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
     n_tiles: int = 1,
     release_after_wait: bool = False,
+    mma_options: tuple[bool, bool] | None = None,
+    rope_smem: bool = False,
 ) -> torch.Tensor:
     """Grouped small-M GEMM over FP8 weights.
 
@@ -1722,13 +1793,15 @@ def fp8_grouped_lowm(
     64 columns of every head of x back as they load, as ``mla_rope_inplace(inverse=True)``.
     ``n_tiles``: 8-column tiles per CTA (``group_n`` a multiple of ``8 * n_tiles``), same result.
     ``release_after_wait``: dependents are released after this launch's dependency wait.
+    ``mma_options``: as :func:`mxfp8_lowm_linear`'s. ``rope_smem`` (with ``inverse_rope``): each CTA stages
+    its rows' cos/sin table rows in shared memory once (the same result).
     """
     m = x.shape[0]
     n, k = weight.shape
     if (group_n or n) % (8 * n_tiles):
         raise ValueError(f"N={group_n or n} is not a multiple of {8 * n_tiles}")
     block128 = scale.dtype == torch.float32
-    bf16_dequant, swap_ab = lowm_mma_options()
+    bf16_dequant, swap_ab = lowm_mma_options() if mma_options is None else mma_options
     fn, rows = _mma_kernel(
         m,
         n,
@@ -1743,6 +1816,7 @@ def fp8_grouped_lowm(
         bf16_dequant=bf16_dequant,
         swap_ab=swap_ab,
         release_after_wait=release_after_wait,
+        **({"a_rope_smem": True} if rope_smem and inverse_rope is not None else {}),
     )
     x, x_view = _a_operand(x, rows)
     out = torch.empty((rows, n), dtype=torch.bfloat16, device=x.device)

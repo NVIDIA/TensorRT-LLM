@@ -542,7 +542,7 @@ def applies(num_tokens: int, num_experts: int, top_k: int, routing_tiles: tuple[
         and num_experts == NUM_EXPERTS
         and top_k == TOP_K
         and 0 < len(routing_tiles) <= MAX_TILES
-        and get_sm_version() in (100, 103)
+        and get_sm_version() in (100, 103, 107)
     )
 
 
@@ -566,6 +566,9 @@ def route_one(
     """Route (and with ``x`` quantize) as ``dsv4_route`` / ``dsv4_route_nvfp4_quant`` with tables;
     False leaves the call to them (an input layout it does not take, or no compiled kernel)."""
     num_tokens = logits.shape[0]
+    if dynamic_ep is not None and int(dynamic_ep[1]) != 2:
+        # The kernel's dynamic split is the two-rank rule; the CuTe DSL launch serves the others.
+        return False
     if (
         logits.dtype != torch.float32
         or not logits.is_contiguous()

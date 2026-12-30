@@ -26,6 +26,7 @@ from cuda.bindings import runtime as cudart
 
 from tensorrt_llm._torch.kernels.spec_step_copies.op import slot_scatter_supported
 from tensorrt_llm._torch.pyexecutor.sampler.sampler import TorchSampler
+from tensorrt_llm._torch.speculative.interface import NONFINITE_REQUEST_FLAGS_KEY
 from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
 from tensorrt_llm._torch.speculative.spec_store_scatter import spec_store_scatter
 from tensorrt_llm._torch.utils import make_weak_ref
@@ -187,6 +188,44 @@ def test_side_stream_scatter_from_graph_output_views():
         assert state.device.stores_ready is not None
         state.sampler_event.synchronize()
         _assert_step(state, scheduled, eager)
+
+
+@requires_slot_scatter
+def test_side_stream_scatter_copies_each_replays_nonfinite_flags():
+    """Replays that each wait on the previous step's stores_ready, as the next step's staging does, report their own
+    non-finite flags (a graph output the next replay rewrites)."""
+    sampler = _sampler()
+    sampler.stores_on_side_stream = True
+    scheduled, eager = _step(5)
+    flags = torch.zeros(len(scheduled.generation_requests), dtype=torch.bool, device="cuda")
+    eager[NONFINITE_REQUEST_FLAGS_KEY] = flags
+    with ExitStack() as allocations:
+        captured = dict(eager)
+        tensors = {name: value for name, value in eager.items() if isinstance(value, torch.Tensor)}
+        for name, value in tensors.items():
+            (ptr,) = CUASSERT(cudart.cudaMalloc(value.numel() * value.element_size()))
+            allocations.callback(cudart.cudaFree, ptr)
+            captured[name] = convert_to_torch_tensor(TensorWrapper(ptr, value.dtype, value.shape))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for name, value in tensors.items():
+                captured[name].copy_(value)
+        outputs = make_weak_ref(captured)
+        states = []
+        for bad in (0, 1):
+            flags.zero_()
+            flags[bad] = True
+            if states:
+                torch.cuda.current_stream().wait_event(states[-1].device.stores_ready)
+            graph.replay()
+            states.append(sampler.sample_async(scheduled, outputs, []))
+        for state in states:
+            state.sampler_event.synchronize()
+            _assert_step(state, scheduled, eager)
+    assert [state.host.nonfinite_request_flags.tolist() for state in states] == [
+        [True, False],
+        [False, True],
+    ]
 
 
 @requires_slot_scatter
