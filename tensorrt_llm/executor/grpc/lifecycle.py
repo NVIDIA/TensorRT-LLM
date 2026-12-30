@@ -410,6 +410,7 @@ class DirectRankLifecycleSupervisor:
         """Execute full rank-0 lifecycle: signals -> load -> barrier -> serve -> drain/fault exit."""
         t_start = time.monotonic()
         metrics_ms: dict[str, float] = {}
+        server: _SupervisedServerProto | None = None
         signal_watcher = self._start_signal_watcher()
         try:
             self._set_phase(LifecyclePhase.LOADING)
@@ -498,7 +499,11 @@ class DirectRankLifecycleSupervisor:
             self.stop(grace_ms=remaining_ms)
             return self._make_signal_or_stop_report(metrics_ms, drain_reason)
         finally:
-            self._stop_signal_watcher(signal_watcher)
+            try:
+                if server is not None and server.is_running:
+                    self.stop(grace_ms=0)
+            finally:
+                self._stop_signal_watcher(signal_watcher)
 
     def _make_signal_or_stop_report(
         self, metrics_ms: dict[str, float], default_reason: str

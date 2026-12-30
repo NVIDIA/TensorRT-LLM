@@ -493,3 +493,34 @@ async def test_peer_death_during_graceful_drain_exits_with_rank_dead_code(
     assert len(reports) == 1
     assert getattr(reports[0], "exit_code") == EXIT_RANK_DEAD
     assert getattr(reports[0], "rank_death_detected") is True
+
+
+def test_on_ready_exception_stops_started_server(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """If on_ready(server) raises, run() must stop the already-started server before propagating."""
+    rm, sm = native_mods
+    worker = _ControllableFakeWorker(auto_finish=True)
+    created: list[DirectGrpcEngineServer] = []
+
+    def _build() -> DirectGrpcEngineServer:
+        srv = DirectGrpcEngineServer(
+            worker=cast(BaseWorker, worker),
+            config=DirectGrpcServerConfig(endpoint="127.0.0.1:0"),
+            ring_module=rm,
+            service_module=sm,
+        )
+        created.append(srv)
+        return srv
+
+    def _boom(_srv: object) -> None:
+        raise RuntimeError("on_ready boom")
+
+    sup = DirectRankLifecycleSupervisor(
+        config=DirectRankLifecycleConfig(install_signal_handlers=False, drain_grace_ms=100),
+        on_ready=_boom,
+    )
+    with pytest.raises(RuntimeError, match="on_ready boom"):
+        sup.run(_build, dead_state=sm.ServerHealthState.DEAD)
+    assert len(created) == 1
+    assert created[0].is_running is False

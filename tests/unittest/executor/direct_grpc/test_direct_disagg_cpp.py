@@ -783,3 +783,136 @@ def test_disagg_security_dp_rank_fail_closed_and_mapper_fields(svc_mod: ModuleTy
         pb.disagg_pb2.KvHandoff(disagg_request_id=12, ctx_instance_id="ctx-rot")
     )
     assert signed_extra.handoff.key_id == "k2" and len(signed_extra.handoff.mac) == 32
+
+
+def test_disagg_beam_width_array_enforcement_and_tombstone_kv_release(
+    ring_mod: ModuleType, svc_mod: ModuleType
+) -> None:
+    """beam_width_array must obey max_beam_width/logprobs caps, and tombstoned CONTEXT_DONE releases KV."""
+    from tensorrt_llm.executor.grpc.direct_adapter import DirectResponseItem
+    from tensorrt_llm.executor.grpc.direct_runtime import DirectSessionSink
+    from tensorrt_llm.executor.grpc.request_mapper import RequestMappingMeta
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    caps = _disagg_caps(require_hmac=False)
+    caps.disagg.max_beam_width = 1
+    req_arr = pb.request_pb2.Request(
+        handle=7,
+        prompt_tokens=[1, 2],
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        sampling=pb.request_pb2.SamplingParams(beam_width_array=[1, 4]),
+        stop=pb.request_pb2.StopParams(end_id=2, max_tokens=1),
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=701,
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        ),
+    )
+    ok_arr, code_arr, _scope_arr, field_arr, _ = svc_mod.validate_disagg_request_bytes(
+        req_arr.SerializeToString(), caps.SerializeToString(), {}, 2000, 30000
+    )
+    assert not ok_arr and code_arr == int(pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG)
+    assert field_arr == "sampling.beam_width"
+
+    # GENERATION_FIRST with beam_width_array=[1, 4] must also enforce gen_first_first_token_logprobs.
+    caps_gf = _disagg_caps(require_hmac=False)
+    caps_gf.disagg.max_beam_width = 4
+    caps_gf.disagg.gen_first_first_token_logprobs = False
+    kv_gf = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=702,
+        ctx_instance_id="ctx-01",
+        transfer_backend="NIXL",
+        ctx_endpoint="127.0.0.1:9000",
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+        rendezvous_ticket=pb.disagg_pb2.RendezvousTicket(
+            ctx_instance_id="ctx-01",
+            transfer_backend="NIXL",
+            endpoint="127.0.0.1:9000",
+            issued_at_unix_ms=1000,
+            ttl_ms=60000,
+        ),
+    )
+    req_gf_arr = pb.request_pb2.Request(
+        handle=8,
+        prompt_tokens=[1, 2],
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        sampling=pb.request_pb2.SamplingParams(beam_width_array=[1, 4]),
+        stop=pb.request_pb2.StopParams(end_id=2, max_tokens=2),
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=702,
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_gf.SerializeToString()),
+        ),
+    )
+    ok_gf, code_gf, _scope_gf, field_gf, _ = svc_mod.validate_disagg_request_bytes(
+        req_gf_arr.SerializeToString(), caps_gf.SerializeToString(), {}, 2000, 30000
+    )
+    assert not ok_gf and code_gf == int(pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG)
+    assert field_gf == "sampling.beam_width"
+
+    # Tombstoned context completion must still invoke engine KV release when CONTEXT_DONE is suppressed.
+    released_cids: list[int] = []
+
+    class _EngineWithCancel:
+        def _cancel_context_transfer(self, cid: int) -> None:
+            released_cids.append(cid)
+
+    class _WorkerWithEngine:
+        engine = _EngineWithCancel()
+
+    class _NoopServer:
+        def notify_session_egress(self, session_id: int) -> None:
+            _ = session_id
+
+        def close_session_slow_consumer(self, session_id: int, reason: str) -> None:
+            _ = (session_id, reason)
+
+    mgr = DisaggHandoffManager(
+        DisaggHandoffConfig(enabled=True, instance_id="ctx-tomb", transfer_backend="NIXL"),
+        service_mod=svc_mod,
+    )
+    accepted, _, _ = mgr.record_accepted(
+        int(pb.common_pb2.PHASE_CONTEXT_ONLY),
+        session_id=1,
+        handle=7,
+        disagg_request_id=701,
+        client_id=9001,
+    )
+    assert accepted
+    mgr.release_handoffs(
+        pb.control_pb2.ReleaseHandoffsRequest(
+            items=[pb.disagg_pb2.HandoffKey(ctx_instance_id="ctx-tomb", disagg_request_id=701)]
+        )
+    )
+    outbox = ring_mod.SessionOutbox(16, 1024 * 1024, 2 * 1024 * 1024)
+    sink = DirectSessionSink(
+        1,
+        outbox,
+        ring_mod,
+        _NoopServer(),
+        disagg_manager=mgr,
+        worker=cast(BaseWorker, _WorkerWithEngine()),
+    )
+    meta = RequestMappingMeta(
+        handle=7,
+        prompt_len=2,
+        streaming=True,
+        is_beam=False,
+        num_sequences=1,
+        requested_max_tokens=1,
+        want_logprobs=False,
+        want_cum_logprob=False,
+        phase=int(pb.common_pb2.PHASE_CONTEXT_ONLY),
+        disagg_request_id=701,
+    )
+    sink.register_request(meta, GenerationRequest([1, 2], SamplingParams(max_tokens=1)))
+    item = DirectResponseItem(
+        stream_id="session-1",
+        handle=7,
+        client_id=9001,
+        is_final=True,
+        token_ids=((42,),),
+        finish_reasons=(tllm.FinishReason.LENGTH,),
+        raw_response=None,
+    )
+    assert sink.try_push_batch([item]) is True
+    assert released_cids == [9001]

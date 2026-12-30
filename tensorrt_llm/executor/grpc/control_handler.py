@@ -8,6 +8,7 @@ import base64
 import contextlib
 import dataclasses
 import functools
+import itertools
 import json
 import os
 import threading
@@ -500,6 +501,8 @@ def _stats_row_key(row: pb.stats_pb2.IterationStats) -> tuple[int, int, int, int
 class _KvSubscriberState:
     cursors: dict[int, int]
     default_floor: int | None = None
+    last_ring_seq: int = 0
+    overflow_pending: bool = False
 
 
 @dataclasses.dataclass(slots=True)
@@ -551,14 +554,14 @@ class DirectControlHandler:
         self._last_peeked_protos: list[pb.stats_pb2.IterationStats] = []
 
         self._kv_pull_queue: deque[tuple[pb.stats_pb2.KvEvent, bool]] = deque(maxlen=kv_buf_max)
-        self._kv_replay_ring: deque[pb.stats_pb2.KvEvent] = deque(
+        self._kv_replay_ring: deque[tuple[pb.stats_pb2.KvEvent, bool]] = deque(
             maxlen=max(1, int(self._config.kv_event_replay_max))
         )
+        self._kv_ring_seq: int = 0
         self._kv_evicted_through_id: dict[int, int] = {}
         self._kv_next_event_id: dict[int, int] = {}
         self._last_kv_dropped = _read_native_kv_dropped_count(worker) or 0
         self._kv_pull_overflow_pending = False
-        self._kv_push_overflow_pending = False
         self._kv_subscribers: dict[int, _KvSubscriberState] = {}
         self._loras: dict[int, _LoraRecord] = {}
         self._loading_loras: dict[int, str] = {}
@@ -897,20 +900,20 @@ class DirectControlHandler:
                 self._unread_stats.clear()
             return _ok_proto(pb.control_pb2.GetIterationStatsResponse(stats=out))
 
-    def _pull_native_kv_events_locked(self) -> list[tuple[pb.stats_pb2.KvEvent, bool]]:
+    def _pull_native_kv_events_locked(self) -> None:
         fetcher = getattr(self._worker, "fetch_kv_cache_events", None)
         if not callable(fetcher):
-            return []
+            return
         raw_events = list(fetcher() or ())
         if (dropped := _read_native_kv_dropped_count(self._worker)) is not None and (
             dropped > self._last_kv_dropped
         ):
             self._kv_pull_overflow_pending = True
-            self._kv_push_overflow_pending = True
+            for sub in self._kv_subscribers.values():
+                sub.overflow_pending = True
             self._last_kv_dropped = dropped
         serializer = getattr(self._worker, "_kv_cache_events_serializer", None)
         append_pull = self._caps.kv.events.mode != pb.capabilities_pb2.KV_EVENTS_MODE_PUSH
-        ingested: list[tuple[pb.stats_pb2.KvEvent, bool]] = []
         for raw_ev in raw_events:
             ev = (
                 raw_ev
@@ -925,12 +928,13 @@ class DirectControlHandler:
                 self._kv_replay_ring.maxlen is not None
                 and len(self._kv_replay_ring) >= self._kv_replay_ring.maxlen
             ):
-                evicted = self._kv_replay_ring[0]
+                evicted, _ = self._kv_replay_ring[0]
                 ev_rank = _kv_dp_rank_key(evicted)
                 self._kv_evicted_through_id[ev_rank] = max(
                     self._kv_evicted_through_id.get(ev_rank, 0), int(evicted.event_id)
                 )
-            self._kv_replay_ring.append(ev)
+            self._kv_replay_ring.append((ev, gap))
+            self._kv_ring_seq += 1
             if append_pull:
                 if (
                     self._kv_pull_queue.maxlen is not None
@@ -938,8 +942,6 @@ class DirectControlHandler:
                 ):
                     self._kv_pull_overflow_pending = True
                 self._kv_pull_queue.append((ev, gap))
-            ingested.append((ev, gap))
-        return ingested
 
     def _push_kv_batch(self, sid: int, payload: bytes) -> None:
         if not self._bridge.push_kv_event_batch(sid, payload):
@@ -992,23 +994,33 @@ class DirectControlHandler:
                 self._pull_native_kv_events_locked()
                 from_id = int(ev.from_event_id) if ev.has_from_event_id else None
                 if from_id is not None:
-                    truncated = (
-                        any(from_id < eid for eid in self._kv_evicted_through_id.values())
-                        or self._kv_push_overflow_pending
-                    )
-                    replay = [item for item in self._kv_replay_ring if item.event_id > from_id]
+                    replay_pairs = [
+                        (item, gap) for item, gap in self._kv_replay_ring if item.event_id > from_id
+                    ]
+                    truncated = any(
+                        from_id < eid for eid in self._kv_evicted_through_id.values()
+                    ) or any(gap for _, gap in replay_pairs)
+                    replay = [item for item, _ in replay_pairs]
                     cursors: dict[int, int] = {}
                     for item in replay:
                         rk = _kv_dp_rank_key(item)
                         cursors[rk] = max(cursors.get(rk, from_id), int(item.event_id))
-                    self._kv_subscribers[sid] = _KvSubscriberState(cursors, default_floor=from_id)
+                    self._kv_subscribers[sid] = _KvSubscriberState(
+                        cursors,
+                        default_floor=from_id,
+                        last_ring_seq=self._kv_ring_seq,
+                    )
                     if replay or truncated:
                         replay_batch = pb.stats_pb2.KvEventBatch(events=replay, truncated=truncated)
                 else:
                     live_cursors = {
                         rk: nid - 1 for rk, nid in self._kv_next_event_id.items() if nid > 0
                     }
-                    self._kv_subscribers[sid] = _KvSubscriberState(live_cursors, default_floor=None)
+                    self._kv_subscribers[sid] = _KvSubscriberState(
+                        live_cursors,
+                        default_floor=None,
+                        last_ring_seq=self._kv_ring_seq,
+                    )
         if unsupported:
             self._bridge.finish_kv_stream(
                 sid,
@@ -1020,36 +1032,40 @@ class DirectControlHandler:
             self._push_kv_batch(sid, replay_batch.SerializeToString())
 
     def _pump_kv_subscribers(self) -> None:
-        deliveries: list[tuple[int, bytes]] = []
+        pending_batches: list[tuple[int, pb.stats_pb2.KvEventBatch]] = []
         with self._lock:
             if not self._kv_subscribers:
                 return
-            ingested = self._pull_native_kv_events_locked()
-            had_gap = any(gap for _, gap in ingested) or self._kv_push_overflow_pending
-            if had_gap:
-                self._kv_push_overflow_pending = False
-            if not ingested and not had_gap:
-                return
-            new_events = [ev for ev, _ in ingested]
+            self._pull_native_kv_events_locked()
+            ring_seq = self._kv_ring_seq
+            ring = self._kv_replay_ring
+            ring_start_seq = ring_seq - len(ring)
             for sid, sub in list(self._kv_subscribers.items()):
+                if sub.last_ring_seq >= ring_seq and not sub.overflow_pending:
+                    continue
+                sub_truncated = sub.overflow_pending
+                sub.overflow_pending = False
+                if sub.last_ring_seq < ring_start_seq:
+                    sub_truncated = True
+                    start_idx = 0
+                else:
+                    start_idx = sub.last_ring_seq - ring_start_seq
                 to_send: list[pb.stats_pb2.KvEvent] = []
-                for ev in new_events:
+                for ev, gap in itertools.islice(ring, start_idx, None):
                     rk = _kv_dp_rank_key(ev)
                     last_id = sub.cursors.get(rk, sub.default_floor)
                     if last_id is None or int(ev.event_id) > last_id:
                         to_send.append(ev)
                         sub.cursors[rk] = int(ev.event_id)
-                if to_send or had_gap:
-                    deliveries.append(
-                        (
-                            sid,
-                            pb.stats_pb2.KvEventBatch(
-                                events=to_send, truncated=had_gap
-                            ).SerializeToString(),
-                        )
+                        if gap:
+                            sub_truncated = True
+                sub.last_ring_seq = ring_seq
+                if to_send or sub_truncated:
+                    pending_batches.append(
+                        (sid, pb.stats_pb2.KvEventBatch(events=to_send, truncated=sub_truncated))
                     )
-        for sid, payload in deliveries:
-            self._push_kv_batch(sid, payload)
+        for sid, batch in pending_batches:
+            self._push_kv_batch(sid, batch.SerializeToString())
 
     def _handle_release_handoffs(self, req_bytes: bytes) -> tuple[int, str, bytes]:
         if self._disagg is None or not self._disagg.enabled:

@@ -481,7 +481,7 @@ ControlDispatchBridge::ControlDispatchBridge(
     size_t maxPendingUnary, size_t maxKvQueuePerStream, size_t maxKvEventStreams)
     : mMaxPendingUnary(std::max<size_t>(1U, maxPendingUnary))
     , mMaxKvQueuePerStream(std::max<size_t>(1U, maxKvQueuePerStream))
-    , mMaxKvEventStreams(std::max<size_t>(1U, maxKvEventStreams))
+    , mMaxKvEventStreams(std::clamp<size_t>(maxKvEventStreams, 1U, kMaxKvStreamEvents - 1U))
 {
 }
 
@@ -673,7 +673,7 @@ void ControlDispatchBridge::registerKvStream(std::shared_ptr<KvStreamRecord> rec
         {
             rejectStatus = grpc::Status(grpc::StatusCode::UNAVAILABLE, "control bridge shutting down");
         }
-        else if (mKvStreams.size() >= mMaxKvEventStreams)
+        else if (mKvStreams.size() >= mMaxKvEventStreams || mKvEvents.size() >= kMaxKvStreamEvents - mMaxKvEventStreams)
         {
             rejectStatus
                 = grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "Too many concurrent SubscribeKvEvents streams");
@@ -699,10 +699,18 @@ void ControlDispatchBridge::unregisterKvStream(uint64_t streamId, bool emitClose
         {
             --mInflightKvReactors;
         }
-        mKvStreams.erase(streamId);
-        if (emitClose && !mShutdown.load(std::memory_order_acquire))
+        bool const wasActive = (mKvStreams.erase(streamId) > 0U);
+        if (wasActive && emitClose && !mShutdown.load(std::memory_order_acquire))
         {
-            pushKvEventLocked(KvStreamEvent{.kind = KvStreamEventKind::kClosed, .streamId = streamId});
+            // If Python has not yet polled the matching kOpened event for this stream, cancel both
+            // lifecycle events in-place so repeated open/close churn cannot crowd out active streams.
+            size_t const removed = std::erase_if(mKvEvents,
+                [streamId](KvStreamEvent const& ev) noexcept
+                { return ev.kind == KvStreamEventKind::kOpened && ev.streamId == streamId; });
+            if (removed == 0U)
+            {
+                pushKvEventLocked(KvStreamEvent{.kind = KvStreamEventKind::kClosed, .streamId = streamId});
+            }
         }
     }
     if (emitClose)

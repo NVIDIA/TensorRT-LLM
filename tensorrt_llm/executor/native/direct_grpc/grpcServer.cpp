@@ -393,6 +393,8 @@ struct DirectGrpcServer::SessionRecord
     grpc::Status pendingFinishStatus = grpc::Status::OK;
     std::string closeReason{};
     std::deque<std::string> priorityMessages{};
+    std::deque<std::string> pendingStatsMessages{};
+    static constexpr size_t kMaxPendingStatsMessages = 64U;
     HandleSet activeHandles{};
     HandleSet cancelledHandles{};
 
@@ -949,6 +951,12 @@ public:
                 else if (!rec->priorityMessages.empty())
                 {
                     scheduleNextPriorityWrite();
+                }
+                else if (rec->accepted && !rec->finishing && !rec->pendingStatsMessages.empty())
+                {
+                    std::string wire = std::move(rec->pendingStatsMessages.front());
+                    rec->pendingStatsMessages.pop_front();
+                    scheduleWrite(std::move(wire));
                 }
                 else if (rec->accepted && !rec->finishing && rec->outbox != nullptr)
                 {
@@ -2118,7 +2126,11 @@ uint64_t DirectGrpcServer::pushIterationStatsBytes(std::string_view serializedIt
             std::lock_guard<std::mutex> lock(rec->mu);
             if (rec->accepted && rec->wantIterationStats && !rec->done && !rec->finishSent && !rec->finishing)
             {
-                rec->priorityMessages.push_back(std::move(wire));
+                if (rec->pendingStatsMessages.size() >= SessionRecord::kMaxPendingStatsMessages)
+                {
+                    rec->pendingStatsMessages.pop_front();
+                }
+                rec->pendingStatsMessages.push_back(std::move(wire));
                 queued = true;
             }
         }

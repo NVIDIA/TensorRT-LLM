@@ -31,7 +31,7 @@ __all__ = [
 _EPHEMERAL_SESSION_BASE = 1 << 62
 _MAX_TRACKED_EPHEMERAL_SESSIONS = 65_536
 _CUDA_IPC_HANDLE_BYTES = 64
-_SHM_DIR = "/dev/shm"
+_SHM_DIR = "/dev/shm"  # nosec B108
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 

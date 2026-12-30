@@ -540,6 +540,23 @@ bool asciiContainsInsensitive(std::string_view haystack, std::string_view needle
     return it != haystack.end();
 }
 
+uint32_t effectiveBeamWidth(pbv1::Request const& request)
+{
+    if (!request.has_sampling())
+    {
+        return 1U;
+    }
+    auto const& s = request.sampling();
+    uint32_t width = (s.beam_width() > 0U) ? s.beam_width() : 1U;
+    auto const& arr = s.beam_width_array();
+    // Explicit index loop avoids protobuf RepeatedField iterator symbols leaking from the leaf .so.
+    for (int i = 0; i < arr.size(); ++i)
+    {
+        width = std::max(width, arr.Get(i));
+    }
+    return width;
+}
+
 std::optional<DisaggValidationResult> validateDisaggCommon(pbv1::Request const& request, pbv1::Capabilities const& caps)
 {
     pbv1::Phase const phase = request.phase();
@@ -577,7 +594,7 @@ std::optional<DisaggValidationResult> validateDisaggCommon(pbv1::Request const& 
         return makeDisaggError(pbv1::ERROR_CODE_UNSUPPORTED_IN_DISAGG, "sampling.num_sequences",
             "Disaggregated serving does not support n > 1");
     }
-    uint32_t const beamWidth = request.has_sampling() ? request.sampling().beam_width() : 1U;
+    uint32_t const beamWidth = effectiveBeamWidth(request);
     uint32_t const maxDisaggBeam = (dc.max_beam_width() > 0U) ? dc.max_beam_width() : 1U;
     if (beamWidth > maxDisaggBeam)
     {
@@ -742,7 +759,7 @@ DisaggValidationResult validateDisaggRequest(pbv1::Request const& request, pbv1:
     auto const& dc = caps.disagg();
     auto const& dr = request.disagg();
     pbv1::ScheduleStyle const style = dr.schedule_style();
-    uint32_t const beamWidth = request.has_sampling() ? request.sampling().beam_width() : 1U;
+    uint32_t const beamWidth = effectiveBeamWidth(request);
 
     // PHASE_GENERATION_ONLY
     if (!dr.has_handoff())

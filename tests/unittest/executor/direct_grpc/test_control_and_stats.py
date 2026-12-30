@@ -587,3 +587,50 @@ async def test_control_service_lora_and_all_admin_commands_including_blob_fallba
             stream.cancel()
     finally:
         srv.stop(grace_ms=500)
+
+
+@pytest.mark.asyncio
+async def test_kv_events_both_mode_pull_and_second_subscriber_deliver_to_existing(
+    native_mods: tuple[ModuleType, ModuleType],
+) -> None:
+    """In BOTH mode, GetKvEvents or opening a new subscriber must not starve existing subscribers."""
+    rm, sm = native_mods
+    worker = _FullControlFakeWorker()
+    srv = DirectGrpcEngineServer(
+        worker=cast(BaseWorker, worker),
+        config=DirectGrpcServerConfig(
+            endpoint="127.0.0.1:0",
+            control_handler_config=DirectControlHandlerConfig(kv_push_interval_s=0.01),
+        ),
+        capabilities=_full_control_caps(),
+        ring_module=rm,
+        service_module=sm,
+    )
+    srv.start(mark_serving=True)
+    try:
+        async with grpc.aio.insecure_channel(srv.bound_address) as ch:
+            ctrl = grpc_stubs.ControlServiceStub(ch)
+            worker.kv_events.append({"id": 1, "window_size": 0, "data": {"type": "created"}})
+            sub_a = ctrl.SubscribeKvEvents(pb.control_pb2.SubscribeKvEventsRequest(from_event_id=0))
+            b1 = await asyncio.wait_for(sub_a.read(), timeout=5.0)
+            assert [e.event_id for e in b1.events] == [1]
+
+            # Pull drains event 2 into _kv_replay_ring before the push pump sees it.
+            worker.kv_events.append({"id": 2, "window_size": 0, "data": {"type": "created"}})
+            pulled = await ctrl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+            assert 2 in [e.event_id for e in pulled.events]
+            b2 = await asyncio.wait_for(sub_a.read(), timeout=5.0)
+            assert [e.event_id for e in b2.events] == [2]
+
+            # Opening a second subscriber also ingests event 3; sub_a must still receive it.
+            worker.kv_events.append({"id": 3, "window_size": 0, "data": {"type": "created"}})
+            sub_b = ctrl.SubscribeKvEvents(pb.control_pb2.SubscribeKvEventsRequest(from_event_id=2))
+            b3_b = await asyncio.wait_for(sub_b.read(), timeout=5.0)
+            assert [e.event_id for e in b3_b.events] == [3]
+            b3_a = await asyncio.wait_for(sub_a.read(), timeout=5.0)
+            assert [e.event_id for e in b3_a.events] == [3]
+
+            sub_a.cancel()
+            sub_b.cancel()
+    finally:
+        srv.stop(grace_ms=500)

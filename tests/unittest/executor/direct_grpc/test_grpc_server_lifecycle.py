@@ -49,10 +49,12 @@ class _AsyncBidiStream(Protocol):
     def cancel(self) -> bool: ...
 
 
-def _open_msg(label: str) -> pb.session_pb2.ClientMessage:
+def _open_msg(label: str, *, want_iteration_stats: bool = False) -> pb.session_pb2.ClientMessage:
     return pb.session_pb2.ClientMessage(
         open=pb.session_pb2.SessionOpen(
-            version=pb.common_pb2.ProtocolVersion(major=1, minor=3), frontend_label=label
+            version=pb.common_pb2.ProtocolVersion(major=1, minor=4),
+            frontend_label=label,
+            want=pb.session_pb2.SessionPreferences(want_iteration_stats=want_iteration_stats),
         )
     )
 
@@ -67,10 +69,10 @@ def _make_req(handle: int, *, request_id: str = "") -> pb.request_pb2.Request:
 
 
 async def _open_accepted_stream(
-    stub: grpc_stubs.SessionServiceStub, label: str
+    stub: grpc_stubs.SessionServiceStub, label: str, *, want_iteration_stats: bool = False
 ) -> tuple[_AsyncBidiStream, pb.session_pb2.SessionAccepted]:
     stream = cast(_AsyncBidiStream, stub.Stream())
-    await stream.write(_open_msg(label))
+    await stream.write(_open_msg(label, want_iteration_stats=want_iteration_stats))
     acc = await asyncio.wait_for(stream.read(), timeout=5.0)
     assert acc.WhichOneof("payload") == "accepted"
     return stream, acc.accepted
@@ -970,3 +972,63 @@ async def test_unary_control_watchdog_timeout_reclaims_slot(svc_mod: ModuleType)
         assert exc_stalled.value.code() == grpc.StatusCode.CANCELLED
 
         await _wait_for_control_health_serving(ctrl)
+
+
+@pytest.mark.asyncio
+async def test_iteration_stats_queue_bounded_and_kv_stream_churn_preserves_open(
+    svc_mod: ModuleType,
+) -> None:
+    """Slow stats subscribers drop oldest stats past cap; KV stream churn coalesces without evicting OPENED."""
+    cfg = svc_mod.DirectServerConfig()
+    cfg.bind_address = "127.0.0.1:0"
+    srv = svc_mod.DirectGrpcServer(cfg)
+    srv.update_capabilities_bytes(build_default_capabilities(vocab_size=128).SerializeToString())
+    srv.start()
+    srv.set_health_state(svc_mod.ServerHealthState.SERVING)
+    bridge = srv.control_bridge()
+    bridge.set_handler_active(True)
+    try:
+        opts = [("grpc.http2.bdp_probe", 0), ("grpc.http2.lookahead_bytes", 65536)]
+        async with grpc.aio.insecure_channel(srv.bound_address, options=opts) as ch:
+            sess_stub = grpc_stubs.SessionServiceStub(ch)
+            stream, acc = await _open_accepted_stream(
+                sess_stub, "stats-bounded", want_iteration_stats=True
+            )
+
+            # Push 200 large stats without reading; bounded queue retains latest <= 64 + in-flight.
+            pad = b'{"p":"' + (b"x" * 4096) + b'"}'
+            for idx in range(1, 201):
+                st = pb.stats_pb2.IterationStats(iter=idx, native_extra_json=pad)
+                assert srv.push_iteration_stats_bytes(st.SerializeToString()) == int(acc.session_id)
+
+            seen_iters: list[int] = []
+            while True:
+                try:
+                    msg = await asyncio.wait_for(stream.read(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    break
+                if msg.WhichOneof("payload") == "iteration_stats":
+                    seen_iters.append(int(msg.iteration_stats.iter))
+            assert seen_iters and seen_iters[-1] == 200
+            assert len(seen_iters) < 200
+            stream.cancel()
+
+            # Active KV stream A opens; repeated unpolled open/cancel churn coalesces in-place
+            # so A's OPENED event is never evicted and the lifecycle queue stays compact.
+            ctrl = grpc_stubs.ControlServiceStub(ch)
+            sub_a = ctrl.SubscribeKvEvents(pb.control_pb2.SubscribeKvEventsRequest())
+            await asyncio.sleep(0.05)
+            for _ in range(30):
+                tmp = ctrl.SubscribeKvEvents(pb.control_pb2.SubscribeKvEventsRequest())
+                await asyncio.sleep(0.005)
+                tmp.cancel()
+            await asyncio.sleep(0.1)
+            events = bridge.poll_kv_stream_events()
+            opened_ids = [
+                int(ev.stream_id) for ev in events if ev.kind == svc_mod.KvStreamEventKind.OPENED
+            ]
+            assert len(opened_ids) >= 1
+            assert len(events) < 30
+            sub_a.cancel()
+    finally:
+        srv.stop(500)

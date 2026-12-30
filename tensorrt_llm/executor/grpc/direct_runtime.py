@@ -540,7 +540,7 @@ class DirectSessionSink:
         metrics: _ResultMetrics,
         toks: Sequence[int],
         extra_msg: pb.output_pb2.RowExtra | None,
-    ) -> tuple[int, pb.output_pb2.RowExtra, tuple[int, int, int] | None]:
+    ) -> tuple[int, pb.output_pb2.RowExtra, tuple[int, int, int, bool]]:
         """Build CONTEXT_DONE (or tombstoned CANCELLED) RowExtra without yet registering handoff."""
         disagg = self._disagg
         if disagg is None:
@@ -551,7 +551,11 @@ class DirectSessionSink:
             out_extra.final_info.usage.prompt_tokens = track.meta.prompt_len
             out_extra.final_info.usage.completion_tokens = 0
             out_extra.final_info.cancel_reason = int(pb.common_pb2.CANCEL_REASON_HANDOFF_RELEASED)
-            return int(pb.common_pb2.FINISH_REASON_CANCELLED), out_extra, None
+            return (
+                int(pb.common_pb2.FINISH_REASON_CANCELLED),
+                out_extra,
+                (item.handle, disagg_id, int(item.client_id), True),
+            )
         handoff = _extract_native_context_handoff(item.raw_response, track, item, toks, metrics)
         handoff_extra = disagg.build_context_done_row_extra(
             handoff,
@@ -567,7 +571,7 @@ class DirectSessionSink:
         return (
             int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE),
             out_extra,
-            (item.handle, disagg_id, int(item.client_id)),
+            (item.handle, disagg_id, int(item.client_id), False),
         )
 
     @staticmethod
@@ -658,7 +662,7 @@ class DirectSessionSink:
         lp_slot: int = 0,
         override_lp_seq: object = None,
         stop_match_tokens: Sequence[int] | None = None,
-        pending_context_done: list[tuple[int, int, int]] | None = None,
+        pending_context_done: list[tuple[int, int, int, bool]] | None = None,
     ) -> object:
         rm = self._ring_mod
         finish_val = (
@@ -693,7 +697,7 @@ class DirectSessionSink:
                 finish_val, extra_msg, pending_cd = self._build_context_done_extra_locked(
                     item, track, metrics, toks, extra_msg
                 )
-                if pending_cd is not None and pending_context_done is not None:
+                if pending_context_done is not None:
                     pending_context_done.append(pending_cd)
                 toks = []
             else:
@@ -780,7 +784,7 @@ class DirectSessionSink:
     def _build_rows_for_item_locked(
         self,
         item: DirectResponseItem,
-        pending_context_done: list[tuple[int, int, int]] | None = None,
+        pending_context_done: list[tuple[int, int, int, bool]] | None = None,
     ) -> list[object]:
         if item.handle in self._forced_terminated:
             if item.is_final or item.is_cancelled or item.is_error:
@@ -946,9 +950,9 @@ class DirectSessionSink:
         return rows
 
     def _release_undelivered_context_handoffs(
-        self, pending_context_done: Sequence[tuple[int, int, int]]
+        self, pending_context_done: Sequence[tuple[int, int, int, bool]]
     ) -> None:
-        for cd_handle, cd_disagg_id, cd_cid in pending_context_done:
+        for cd_handle, cd_disagg_id, cd_cid, _ in pending_context_done:
             if self._disagg is not None:
                 self._disagg.mark_context_failed_or_cancelled(self.session_id, cd_handle)
             if self._worker is not None:
@@ -961,7 +965,7 @@ class DirectSessionSink:
 
     def try_push_batch(self, items: Sequence[DirectResponseItem]) -> bool:
         chunk_size = self._max_push_chunk
-        pending_context_done: list[tuple[int, int, int]] = []
+        pending_context_done: list[tuple[int, int, int, bool]] = []
         pushed_all = False
         with self._lock:
             outbox_closed = self._closed
@@ -980,7 +984,9 @@ class DirectSessionSink:
                     ):
                         did = int(track.meta.disagg_request_id or item.client_id)
                         if did != 0:
-                            pending_context_done.append((item.handle, did, int(item.client_id)))
+                            pending_context_done.append(
+                                (item.handle, did, int(item.client_id), False)
+                            )
             else:
                 rows: list[object] = []
                 for item in items:
@@ -1005,8 +1011,8 @@ class DirectSessionSink:
             self._release_undelivered_context_handoffs(pending_context_done)
             return False
         if pending_context_done and self._disagg is not None:
-            for cd_handle, cd_disagg_id, cd_cid in pending_context_done:
-                if not self._disagg.mark_context_done(
+            for cd_handle, cd_disagg_id, cd_cid, cd_suppressed in pending_context_done:
+                if cd_suppressed or not self._disagg.mark_context_done(
                     self.session_id, cd_handle, cd_disagg_id, client_id=cd_cid
                 ):
                     if self._worker is not None:
